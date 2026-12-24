@@ -2,9 +2,10 @@
 
 use super::{resolve_secret_plaintext, NativeRoutes, PaidChatRoute, ResolvedProviderTarget};
 use serde_json::Value;
+use tofu_model_routing::capability_rank::load_cached_aa_snapshot;
 use tofu_model_routing::domain::{NativeModelSelection, ProviderOfferingRef};
 use tofu_model_routing::native_route::{
-    capability_routes_for_authority, native_route_finalize, native_route_prepare,
+    capability_routes_for_authority_with_intelligence, native_route_finalize, native_route_prepare,
 };
 use tofu_model_routing::selection::CompiledAuthority;
 use tofu_model_routing::traversal::{compile_candidates, CompileOptions};
@@ -143,11 +144,13 @@ async fn resolve_inner(
     let selections = if let Some(structured) = structured {
         vec![structured.clone()]
     } else {
-        let choices = capability_routes_for_authority(
+        let aa_snapshot = load_cached_aa_snapshot(&routes.config_dir(), options.now);
+        let choices = capability_routes_for_authority_with_intelligence(
             &authority,
             capability,
             &options.required_protocols,
             options.now,
+            aa_snapshot.as_deref(),
         )
         .map_err(|_| unavailable())?;
 

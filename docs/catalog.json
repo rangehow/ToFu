@@ -8,7 +8,7 @@
   },
   "contracts": [
     {
-      "path": "contracts/api_v1.paths.yaml",
+      "path": "contracts/api_v1_paths/manifest.json",
       "generator": "packages/tofu-xtask/src/api_v1.rs"
     },
     {

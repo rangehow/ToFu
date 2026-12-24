@@ -1,0 +1,4621 @@
+  /api/v4/automations/skill-source:
+    get:
+      operationId: api_v1_automations_v4_skill_source_0_get
+      tags:
+      - automations
+      summary: Read owned skill provider configuration
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: Owned automation result
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      id:
+                        const: mtskills
+                      revision:
+                        type: integer
+                        minimum: 0
+                        maximum: 9007199254740991
+                      environment:
+                        type: string
+                        enum:
+                        - prod
+                        - test
+                        - dev
+                      active:
+                        type: boolean
+                      credentialConfigured:
+                        type: boolean
+                      createdAt:
+                        type: integer
+                        minimum: 1
+                      updatedAt:
+                        type: integer
+                        minimum: 1
+                    required:
+                    - id
+                    - revision
+                    - environment
+                    - active
+                    - credentialConfigured
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      security:
+      - bearerAuth:
+        - automations:read
+      x-tofu-http-response-contract: tofu.api/v4
+    put:
+      operationId: api_v1_automations_v4_update_skill_source_1_put
+      tags:
+      - automations
+      summary: Configure owned skill provider credentials
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: Owned automation result
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      id:
+                        const: mtskills
+                      revision:
+                        type: integer
+                        minimum: 0
+                        maximum: 9007199254740991
+                      environment:
+                        type: string
+                        enum:
+                        - prod
+                        - test
+                        - dev
+                      active:
+                        type: boolean
+                      credentialConfigured:
+                        type: boolean
+                      createdAt:
+                        type: integer
+                        minimum: 1
+                      updatedAt:
+                        type: integer
+                        minimum: 1
+                    required:
+                    - id
+                    - revision
+                    - environment
+                    - active
+                    - credentialConfigured
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                expectedRevision:
+                  type: integer
+                  minimum: 0
+                  maximum: 9007199254740991
+                requestId:
+                  type: string
+                  pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$
+                environment:
+                  type: string
+                  enum:
+                  - prod
+                  - test
+                  - dev
+                active:
+                  type: boolean
+                credential:
+                  anyOf:
+                  - type: 'null'
+                  - type: string
+                    minLength: 1
+                    maxLength: 8192
+                    pattern: ^[!-~]+(?![\s\S])
+              required:
+              - expectedRevision
+              - requestId
+              - environment
+              - active
+      security:
+      - bearerAuth:
+        - automations:manage
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/automations/actions:
+    get:
+      operationId: api_v1_automations_v4_actions_2_get
+      tags:
+      - automations
+      summary: List admitted automation action contracts
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: Owned automation result
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      items:
+                        type: array
+                        items:
+                          $ref: '#/paths/~1api~1v4~1automations~1actions/get/responses/200/content/application~1json/schema/properties/data/$defs/Action'
+                    required:
+                    - items
+                    $defs:
+                      Action:
+                        type: object
+                        additionalProperties: false
+                        properties:
+                          id:
+                            type: string
+                          version:
+                            type: integer
+                            minimum: 1
+                          input:
+                            type: object
+                          output:
+                            type: object
+                          effect:
+                            type: string
+                          recovery:
+                            type: string
+                          requiredScopes:
+                            type: array
+                            items:
+                              type: string
+                        required:
+                        - id
+                        - version
+                        - input
+                        - output
+                        - effect
+                        - recovery
+                        - requiredScopes
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      security:
+      - bearerAuth:
+        - automations:read
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/automations/definitions:
+    get:
+      operationId: api_v1_automations_v4_definitions_3_get
+      tags:
+      - automations
+      summary: Page owned automation definitions
+      description: ''
+      parameters:
+      - in: query
+        name: limit
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 8
+          default: 8
+      - in: query
+        name: after
+        schema:
+          type: string
+          maxLength: 256
+      responses:
+        '200':
+          description: Owned automation result
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      items:
+                        type: array
+                        maxItems: 8
+                        items:
+                          $ref: '#/paths/~1api~1v4~1automations~1definitions/get/responses/200/content/application~1json/schema/properties/data/$defs/Definition'
+                      nextCursor:
+                        type: string
+                        maxLength: 256
+                    required:
+                    - items
+                    - nextCursor
+                    $defs:
+                      Definition:
+                        type: object
+                        additionalProperties: false
+                        properties:
+                          id:
+                            type: string
+                            pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$
+                          revision:
+                            type: integer
+                            minimum: 1
+                          definition:
+                            $ref: '#/paths/~1api~1v4~1automations~1definitions/get/responses/200/content/application~1json/schema/properties/data/$defs/AutomationDefinition'
+                          digest:
+                            type: string
+                          status:
+                            enum:
+                            - draft
+                            - published
+                            - paused
+                            - retired
+                          updatedAt:
+                            type: number
+                            exclusiveMinimum: 0
+                        required:
+                        - id
+                        - revision
+                        - definition
+                        - digest
+                        - status
+                        - updatedAt
+                      AutomationDefinition:
+                        title: Versioned automation definition
+                        x-limits:
+                          definitionBytes: 131072
+                          recordBytes: 524288
+                          jsonDepth: 24
+                          jsonNodes: 16384
+                          recordDepth: 40
+                          recordNodes: 65536
+                          pageRows: 64
+                          triggerChain: 16
+                          safeIntegerMax: 9007199254740991
+                        x-runtime:
+                          contract: tofu.automation-run/v1
+                          runStates:
+                          - queued
+                          - running
+                          - waiting_agent
+                          - waiting_permission
+                          - reconciliation_required
+                          - cancelling
+                          - succeeded
+                          - failed
+                          - cancelled
+                          terminalRunStates:
+                          - succeeded
+                          - failed
+                          - cancelled
+                          stepStates:
+                          - pending
+                          - dispatching
+                          - waiting_agent
+                          - waiting_permission
+                          - reconciliation_required
+                          - succeeded
+                          - failed
+                          - skipped
+                          - cancelled
+                          terminalStepStates:
+                          - succeeded
+                          - failed
+                          - skipped
+                          - cancelled
+                          activeEffectStepStates:
+                          - dispatching
+                          - waiting_agent
+                          - reconciliation_required
+                          cancellablePendingStepStates:
+                          - pending
+                          - waiting_permission
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - schemaVersion
+                        - id
+                        - name
+                        - enabled
+                        - trigger
+                        - steps
+                        - policy
+                        properties:
+                          schemaVersion:
+                            const: 1
+                          id:
+                            $ref: '#/paths/~1api~1v4~1automations~1definitions/get/responses/200/content/application~1json/schema/properties/data/$defs/Definition_id'
+                          name:
+                            type: string
+                            minLength: 1
+                            maxLength: 160
+                          description:
+                            type: string
+                            maxLength: 4000
+                          enabled:
+                            type: boolean
+                          projectId:
+                            type: string
+                            minLength: 1
+                            maxLength: 200
+                          trigger:
+                            oneOf:
+                            - type: object
+                              additionalProperties: false
+                              required:
+                              - kind
+                              - schedule
+                              - timezone
+                              - catchUp
+                              properties:
+                                kind:
+                                  const: schedule
+                                schedule:
+                                  type: string
+                                  minLength: 1
+                                  maxLength: 160
+                                timezone:
+                                  type: string
+                                  minLength: 1
+                                  maxLength: 100
+                                catchUp:
+                                  enum:
+                                  - skip
+                                  - latest
+                            - type: object
+                              additionalProperties: false
+                              required:
+                              - kind
+                              - event
+                              - scope
+                              properties:
+                                kind:
+                                  const: event
+                                event:
+                                  enum:
+                                  - task.started
+                                  - skills.updated
+                                scope:
+                                  enum:
+                                  - human
+                                  - automation
+                                  - all
+                            - type: object
+                              additionalProperties: false
+                              required:
+                              - kind
+                              properties:
+                                kind:
+                                  const: manual
+                          steps:
+                            type: array
+                            minItems: 1
+                            maxItems: 64
+                            items:
+                              type: object
+                              additionalProperties: false
+                              required:
+                              - id
+                              - action
+                              - arguments
+                              - after
+                              properties:
+                                id:
+                                  $ref: '#/paths/~1api~1v4~1automations~1definitions/get/responses/200/content/application~1json/schema/properties/data/$defs/Definition_id'
+                                action:
+                                  $ref: '#/paths/~1api~1v4~1automations~1definitions/get/responses/200/content/application~1json/schema/properties/data/$defs/Definition_id'
+                                arguments:
+                                  type: object
+                                after:
+                                  type: array
+                                  maxItems: 64
+                                  uniqueItems: true
+                                  items:
+                                    $ref: '#/paths/~1api~1v4~1automations~1definitions/get/responses/200/content/application~1json/schema/properties/data/$defs/Definition_id'
+                                when:
+                                  $ref: '#/paths/~1api~1v4~1automations~1definitions/get/responses/200/content/application~1json/schema/properties/data/$defs/Definition_condition'
+                          policy:
+                            type: object
+                            additionalProperties: false
+                            required:
+                            - maxRuntimeSeconds
+                            - maxModelTokens
+                            - overlap
+                            - permissionMode
+                            properties:
+                              maxRuntimeSeconds:
+                                type: integer
+                                minimum: 1
+                                maximum: 86400
+                              maxModelTokens:
+                                type: integer
+                                minimum: 0
+                                maximum: 10000000
+                              overlap:
+                                enum:
+                                - serialize
+                                - coalesce
+                              permissionMode:
+                                enum:
+                                - auto
+                                - manual
+                              maxStepAttempts:
+                                type: integer
+                                minimum: 1
+                                maximum: 16
+                                default: 3
+                              model:
+                                type: string
+                                minLength: 1
+                                maxLength: 200
+                        x-schedule:
+                          planContract: tofu.automation-calendar/v1
+                          calendarCycleYears: 400
+                          precision: local calendar minute; identity is the exact UTC instant
+                          dayOfMonthAndWeek: and
+                          nonexistentLocalTime: skip
+                          repeatedLocalTime: both UTC instants
+                          catchUpLatest: at most the latest slot after the consumed cursor and at or before
+                            now
+                          catchUpSkip: only a slot in the current UTC minute
+                          lookahead: one Gregorian calendar cycle; no minute-by-minute replay
+                          occurrenceIdentity: UTC slot timestamp; timezone fold never aliases a slot
+                      Definition_id:
+                        type: string
+                        pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}(?![\s\S])
+                      Definition_condition:
+                        oneOf:
+                        - type: boolean
+                        - type: object
+                          additionalProperties: false
+                          required:
+                          - source
+                          - operator
+                          properties:
+                            source:
+                              $ref: '#/paths/~1api~1v4~1automations~1definitions/get/responses/200/content/application~1json/schema/properties/data/$defs/Definition_source'
+                            operator:
+                              enum:
+                              - exists
+                              - eq
+                              - ne
+                              - gt
+                              - gte
+                              - lt
+                              - lte
+                              - contains
+                            value: {}
+                          allOf:
+                          - if:
+                              properties:
+                                operator:
+                                  const: exists
+                            then:
+                              not:
+                                required:
+                                - value
+                            else:
+                              required:
+                              - value
+                        - type: object
+                          additionalProperties: false
+                          required:
+                          - all
+                          properties:
+                            all:
+                              type: array
+                              minItems: 1
+                              maxItems: 32
+                              items:
+                                $ref: '#/paths/~1api~1v4~1automations~1definitions/get/responses/200/content/application~1json/schema/properties/data/$defs/Definition_condition'
+                        - type: object
+                          additionalProperties: false
+                          required:
+                          - any
+                          properties:
+                            any:
+                              type: array
+                              minItems: 1
+                              maxItems: 32
+                              items:
+                                $ref: '#/paths/~1api~1v4~1automations~1definitions/get/responses/200/content/application~1json/schema/properties/data/$defs/Definition_condition'
+                        - type: object
+                          additionalProperties: false
+                          required:
+                          - not
+                          properties:
+                            not:
+                              $ref: '#/paths/~1api~1v4~1automations~1definitions/get/responses/200/content/application~1json/schema/properties/data/$defs/Definition_condition'
+                      Definition_source:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - from
+                        - pointer
+                        properties:
+                          from:
+                            type: string
+                            pattern: ^(event|steps/[A-Za-z0-9][A-Za-z0-9_.-]{0,159})(?![\s\S])
+                          pointer:
+                            type: string
+                            maxLength: 512
+                            pattern: ^(?:|/(?:[^~]|~[01])*)(?![\s\S])
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      security:
+      - bearerAuth:
+        - automations:read
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/automations/definitions/{entity_id}:
+    get:
+      operationId: api_v1_automations_v4_definition_4_get
+      tags:
+      - automations
+      summary: Read an owned automation definition
+      description: ''
+      parameters:
+      - name: entity_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Owned automation result
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      id:
+                        type: string
+                        pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$
+                      revision:
+                        type: integer
+                        minimum: 1
+                      definition:
+                        $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/get/responses/200/content/application~1json/schema/properties/data/$defs/AutomationDefinition'
+                      digest:
+                        type: string
+                      status:
+                        enum:
+                        - draft
+                        - published
+                        - paused
+                        - retired
+                      updatedAt:
+                        type: number
+                        exclusiveMinimum: 0
+                    required:
+                    - id
+                    - revision
+                    - definition
+                    - digest
+                    - status
+                    - updatedAt
+                    $defs:
+                      AutomationDefinition:
+                        title: Versioned automation definition
+                        x-limits:
+                          definitionBytes: 131072
+                          recordBytes: 524288
+                          jsonDepth: 24
+                          jsonNodes: 16384
+                          recordDepth: 40
+                          recordNodes: 65536
+                          pageRows: 64
+                          triggerChain: 16
+                          safeIntegerMax: 9007199254740991
+                        x-runtime:
+                          contract: tofu.automation-run/v1
+                          runStates:
+                          - queued
+                          - running
+                          - waiting_agent
+                          - waiting_permission
+                          - reconciliation_required
+                          - cancelling
+                          - succeeded
+                          - failed
+                          - cancelled
+                          terminalRunStates:
+                          - succeeded
+                          - failed
+                          - cancelled
+                          stepStates:
+                          - pending
+                          - dispatching
+                          - waiting_agent
+                          - waiting_permission
+                          - reconciliation_required
+                          - succeeded
+                          - failed
+                          - skipped
+                          - cancelled
+                          terminalStepStates:
+                          - succeeded
+                          - failed
+                          - skipped
+                          - cancelled
+                          activeEffectStepStates:
+                          - dispatching
+                          - waiting_agent
+                          - reconciliation_required
+                          cancellablePendingStepStates:
+                          - pending
+                          - waiting_permission
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - schemaVersion
+                        - id
+                        - name
+                        - enabled
+                        - trigger
+                        - steps
+                        - policy
+                        properties:
+                          schemaVersion:
+                            const: 1
+                          id:
+                            $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/get/responses/200/content/application~1json/schema/properties/data/$defs/Definition_id'
+                          name:
+                            type: string
+                            minLength: 1
+                            maxLength: 160
+                          description:
+                            type: string
+                            maxLength: 4000
+                          enabled:
+                            type: boolean
+                          projectId:
+                            type: string
+                            minLength: 1
+                            maxLength: 200
+                          trigger:
+                            oneOf:
+                            - type: object
+                              additionalProperties: false
+                              required:
+                              - kind
+                              - schedule
+                              - timezone
+                              - catchUp
+                              properties:
+                                kind:
+                                  const: schedule
+                                schedule:
+                                  type: string
+                                  minLength: 1
+                                  maxLength: 160
+                                timezone:
+                                  type: string
+                                  minLength: 1
+                                  maxLength: 100
+                                catchUp:
+                                  enum:
+                                  - skip
+                                  - latest
+                            - type: object
+                              additionalProperties: false
+                              required:
+                              - kind
+                              - event
+                              - scope
+                              properties:
+                                kind:
+                                  const: event
+                                event:
+                                  enum:
+                                  - task.started
+                                  - skills.updated
+                                scope:
+                                  enum:
+                                  - human
+                                  - automation
+                                  - all
+                            - type: object
+                              additionalProperties: false
+                              required:
+                              - kind
+                              properties:
+                                kind:
+                                  const: manual
+                          steps:
+                            type: array
+                            minItems: 1
+                            maxItems: 64
+                            items:
+                              type: object
+                              additionalProperties: false
+                              required:
+                              - id
+                              - action
+                              - arguments
+                              - after
+                              properties:
+                                id:
+                                  $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/get/responses/200/content/application~1json/schema/properties/data/$defs/Definition_id'
+                                action:
+                                  $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/get/responses/200/content/application~1json/schema/properties/data/$defs/Definition_id'
+                                arguments:
+                                  type: object
+                                after:
+                                  type: array
+                                  maxItems: 64
+                                  uniqueItems: true
+                                  items:
+                                    $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/get/responses/200/content/application~1json/schema/properties/data/$defs/Definition_id'
+                                when:
+                                  $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/get/responses/200/content/application~1json/schema/properties/data/$defs/Definition_condition'
+                          policy:
+                            type: object
+                            additionalProperties: false
+                            required:
+                            - maxRuntimeSeconds
+                            - maxModelTokens
+                            - overlap
+                            - permissionMode
+                            properties:
+                              maxRuntimeSeconds:
+                                type: integer
+                                minimum: 1
+                                maximum: 86400
+                              maxModelTokens:
+                                type: integer
+                                minimum: 0
+                                maximum: 10000000
+                              overlap:
+                                enum:
+                                - serialize
+                                - coalesce
+                              permissionMode:
+                                enum:
+                                - auto
+                                - manual
+                              maxStepAttempts:
+                                type: integer
+                                minimum: 1
+                                maximum: 16
+                                default: 3
+                              model:
+                                type: string
+                                minLength: 1
+                                maxLength: 200
+                        x-schedule:
+                          planContract: tofu.automation-calendar/v1
+                          calendarCycleYears: 400
+                          precision: local calendar minute; identity is the exact UTC instant
+                          dayOfMonthAndWeek: and
+                          nonexistentLocalTime: skip
+                          repeatedLocalTime: both UTC instants
+                          catchUpLatest: at most the latest slot after the consumed cursor and at or before
+                            now
+                          catchUpSkip: only a slot in the current UTC minute
+                          lookahead: one Gregorian calendar cycle; no minute-by-minute replay
+                          occurrenceIdentity: UTC slot timestamp; timezone fold never aliases a slot
+                      Definition_id:
+                        type: string
+                        pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}(?![\s\S])
+                      Definition_condition:
+                        oneOf:
+                        - type: boolean
+                        - type: object
+                          additionalProperties: false
+                          required:
+                          - source
+                          - operator
+                          properties:
+                            source:
+                              $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/get/responses/200/content/application~1json/schema/properties/data/$defs/Definition_source'
+                            operator:
+                              enum:
+                              - exists
+                              - eq
+                              - ne
+                              - gt
+                              - gte
+                              - lt
+                              - lte
+                              - contains
+                            value: {}
+                          allOf:
+                          - if:
+                              properties:
+                                operator:
+                                  const: exists
+                            then:
+                              not:
+                                required:
+                                - value
+                            else:
+                              required:
+                              - value
+                        - type: object
+                          additionalProperties: false
+                          required:
+                          - all
+                          properties:
+                            all:
+                              type: array
+                              minItems: 1
+                              maxItems: 32
+                              items:
+                                $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/get/responses/200/content/application~1json/schema/properties/data/$defs/Definition_condition'
+                        - type: object
+                          additionalProperties: false
+                          required:
+                          - any
+                          properties:
+                            any:
+                              type: array
+                              minItems: 1
+                              maxItems: 32
+                              items:
+                                $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/get/responses/200/content/application~1json/schema/properties/data/$defs/Definition_condition'
+                        - type: object
+                          additionalProperties: false
+                          required:
+                          - not
+                          properties:
+                            not:
+                              $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/get/responses/200/content/application~1json/schema/properties/data/$defs/Definition_condition'
+                      Definition_source:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - from
+                        - pointer
+                        properties:
+                          from:
+                            type: string
+                            pattern: ^(event|steps/[A-Za-z0-9][A-Za-z0-9_.-]{0,159})(?![\s\S])
+                          pointer:
+                            type: string
+                            maxLength: 512
+                            pattern: ^(?:|/(?:[^~]|~[01])*)(?![\s\S])
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      security:
+      - bearerAuth:
+        - automations:read
+      x-tofu-http-response-contract: tofu.api/v4
+    put:
+      operationId: api_v1_automations_v4_publish_5_put
+      tags:
+      - automations
+      summary: Atomically publish an approved automation revision
+      description: ''
+      parameters:
+      - name: entity_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Owned automation result
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      id:
+                        type: string
+                        pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$
+                      revision:
+                        type: integer
+                        minimum: 1
+                      definition:
+                        $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/put/responses/200/content/application~1json/schema/properties/data/$defs/AutomationDefinition'
+                      digest:
+                        type: string
+                      status:
+                        enum:
+                        - draft
+                        - published
+                        - paused
+                        - retired
+                      updatedAt:
+                        type: number
+                        exclusiveMinimum: 0
+                    required:
+                    - id
+                    - revision
+                    - definition
+                    - digest
+                    - status
+                    - updatedAt
+                    $defs:
+                      AutomationDefinition:
+                        title: Versioned automation definition
+                        x-limits:
+                          definitionBytes: 131072
+                          recordBytes: 524288
+                          jsonDepth: 24
+                          jsonNodes: 16384
+                          recordDepth: 40
+                          recordNodes: 65536
+                          pageRows: 64
+                          triggerChain: 16
+                          safeIntegerMax: 9007199254740991
+                        x-runtime:
+                          contract: tofu.automation-run/v1
+                          runStates:
+                          - queued
+                          - running
+                          - waiting_agent
+                          - waiting_permission
+                          - reconciliation_required
+                          - cancelling
+                          - succeeded
+                          - failed
+                          - cancelled
+                          terminalRunStates:
+                          - succeeded
+                          - failed
+                          - cancelled
+                          stepStates:
+                          - pending
+                          - dispatching
+                          - waiting_agent
+                          - waiting_permission
+                          - reconciliation_required
+                          - succeeded
+                          - failed
+                          - skipped
+                          - cancelled
+                          terminalStepStates:
+                          - succeeded
+                          - failed
+                          - skipped
+                          - cancelled
+                          activeEffectStepStates:
+                          - dispatching
+                          - waiting_agent
+                          - reconciliation_required
+                          cancellablePendingStepStates:
+                          - pending
+                          - waiting_permission
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - schemaVersion
+                        - id
+                        - name
+                        - enabled
+                        - trigger
+                        - steps
+                        - policy
+                        properties:
+                          schemaVersion:
+                            const: 1
+                          id:
+                            $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/put/responses/200/content/application~1json/schema/properties/data/$defs/Definition_id'
+                          name:
+                            type: string
+                            minLength: 1
+                            maxLength: 160
+                          description:
+                            type: string
+                            maxLength: 4000
+                          enabled:
+                            type: boolean
+                          projectId:
+                            type: string
+                            minLength: 1
+                            maxLength: 200
+                          trigger:
+                            oneOf:
+                            - type: object
+                              additionalProperties: false
+                              required:
+                              - kind
+                              - schedule
+                              - timezone
+                              - catchUp
+                              properties:
+                                kind:
+                                  const: schedule
+                                schedule:
+                                  type: string
+                                  minLength: 1
+                                  maxLength: 160
+                                timezone:
+                                  type: string
+                                  minLength: 1
+                                  maxLength: 100
+                                catchUp:
+                                  enum:
+                                  - skip
+                                  - latest
+                            - type: object
+                              additionalProperties: false
+                              required:
+                              - kind
+                              - event
+                              - scope
+                              properties:
+                                kind:
+                                  const: event
+                                event:
+                                  enum:
+                                  - task.started
+                                  - skills.updated
+                                scope:
+                                  enum:
+                                  - human
+                                  - automation
+                                  - all
+                            - type: object
+                              additionalProperties: false
+                              required:
+                              - kind
+                              properties:
+                                kind:
+                                  const: manual
+                          steps:
+                            type: array
+                            minItems: 1
+                            maxItems: 64
+                            items:
+                              type: object
+                              additionalProperties: false
+                              required:
+                              - id
+                              - action
+                              - arguments
+                              - after
+                              properties:
+                                id:
+                                  $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/put/responses/200/content/application~1json/schema/properties/data/$defs/Definition_id'
+                                action:
+                                  $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/put/responses/200/content/application~1json/schema/properties/data/$defs/Definition_id'
+                                arguments:
+                                  type: object
+                                after:
+                                  type: array
+                                  maxItems: 64
+                                  uniqueItems: true
+                                  items:
+                                    $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/put/responses/200/content/application~1json/schema/properties/data/$defs/Definition_id'
+                                when:
+                                  $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/put/responses/200/content/application~1json/schema/properties/data/$defs/Definition_condition'
+                          policy:
+                            type: object
+                            additionalProperties: false
+                            required:
+                            - maxRuntimeSeconds
+                            - maxModelTokens
+                            - overlap
+                            - permissionMode
+                            properties:
+                              maxRuntimeSeconds:
+                                type: integer
+                                minimum: 1
+                                maximum: 86400
+                              maxModelTokens:
+                                type: integer
+                                minimum: 0
+                                maximum: 10000000
+                              overlap:
+                                enum:
+                                - serialize
+                                - coalesce
+                              permissionMode:
+                                enum:
+                                - auto
+                                - manual
+                              maxStepAttempts:
+                                type: integer
+                                minimum: 1
+                                maximum: 16
+                                default: 3
+                              model:
+                                type: string
+                                minLength: 1
+                                maxLength: 200
+                        x-schedule:
+                          planContract: tofu.automation-calendar/v1
+                          calendarCycleYears: 400
+                          precision: local calendar minute; identity is the exact UTC instant
+                          dayOfMonthAndWeek: and
+                          nonexistentLocalTime: skip
+                          repeatedLocalTime: both UTC instants
+                          catchUpLatest: at most the latest slot after the consumed cursor and at or before
+                            now
+                          catchUpSkip: only a slot in the current UTC minute
+                          lookahead: one Gregorian calendar cycle; no minute-by-minute replay
+                          occurrenceIdentity: UTC slot timestamp; timezone fold never aliases a slot
+                      Definition_id:
+                        type: string
+                        pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}(?![\s\S])
+                      Definition_condition:
+                        oneOf:
+                        - type: boolean
+                        - type: object
+                          additionalProperties: false
+                          required:
+                          - source
+                          - operator
+                          properties:
+                            source:
+                              $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/put/responses/200/content/application~1json/schema/properties/data/$defs/Definition_source'
+                            operator:
+                              enum:
+                              - exists
+                              - eq
+                              - ne
+                              - gt
+                              - gte
+                              - lt
+                              - lte
+                              - contains
+                            value: {}
+                          allOf:
+                          - if:
+                              properties:
+                                operator:
+                                  const: exists
+                            then:
+                              not:
+                                required:
+                                - value
+                            else:
+                              required:
+                              - value
+                        - type: object
+                          additionalProperties: false
+                          required:
+                          - all
+                          properties:
+                            all:
+                              type: array
+                              minItems: 1
+                              maxItems: 32
+                              items:
+                                $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/put/responses/200/content/application~1json/schema/properties/data/$defs/Definition_condition'
+                        - type: object
+                          additionalProperties: false
+                          required:
+                          - any
+                          properties:
+                            any:
+                              type: array
+                              minItems: 1
+                              maxItems: 32
+                              items:
+                                $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/put/responses/200/content/application~1json/schema/properties/data/$defs/Definition_condition'
+                        - type: object
+                          additionalProperties: false
+                          required:
+                          - not
+                          properties:
+                            not:
+                              $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/put/responses/200/content/application~1json/schema/properties/data/$defs/Definition_condition'
+                      Definition_source:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - from
+                        - pointer
+                        properties:
+                          from:
+                            type: string
+                            pattern: ^(event|steps/[A-Za-z0-9][A-Za-z0-9_.-]{0,159})(?![\s\S])
+                          pointer:
+                            type: string
+                            maxLength: 512
+                            pattern: ^(?:|/(?:[^~]|~[01])*)(?![\s\S])
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                expectedRevision:
+                  type: integer
+                  minimum: 0
+                requestId:
+                  type: string
+                  pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$
+                definition:
+                  $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/put/requestBody/content/application~1json/schema/$defs/AutomationDefinition'
+              required:
+              - expectedRevision
+              - requestId
+              - definition
+              $defs:
+                AutomationDefinition:
+                  title: Versioned automation definition
+                  x-limits:
+                    definitionBytes: 131072
+                    recordBytes: 524288
+                    jsonDepth: 24
+                    jsonNodes: 16384
+                    recordDepth: 40
+                    recordNodes: 65536
+                    pageRows: 64
+                    triggerChain: 16
+                    safeIntegerMax: 9007199254740991
+                  x-runtime:
+                    contract: tofu.automation-run/v1
+                    runStates:
+                    - queued
+                    - running
+                    - waiting_agent
+                    - waiting_permission
+                    - reconciliation_required
+                    - cancelling
+                    - succeeded
+                    - failed
+                    - cancelled
+                    terminalRunStates:
+                    - succeeded
+                    - failed
+                    - cancelled
+                    stepStates:
+                    - pending
+                    - dispatching
+                    - waiting_agent
+                    - waiting_permission
+                    - reconciliation_required
+                    - succeeded
+                    - failed
+                    - skipped
+                    - cancelled
+                    terminalStepStates:
+                    - succeeded
+                    - failed
+                    - skipped
+                    - cancelled
+                    activeEffectStepStates:
+                    - dispatching
+                    - waiting_agent
+                    - reconciliation_required
+                    cancellablePendingStepStates:
+                    - pending
+                    - waiting_permission
+                  type: object
+                  additionalProperties: false
+                  required:
+                  - schemaVersion
+                  - id
+                  - name
+                  - enabled
+                  - trigger
+                  - steps
+                  - policy
+                  properties:
+                    schemaVersion:
+                      const: 1
+                    id:
+                      $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/put/requestBody/content/application~1json/schema/$defs/Definition_id'
+                    name:
+                      type: string
+                      minLength: 1
+                      maxLength: 160
+                    description:
+                      type: string
+                      maxLength: 4000
+                    enabled:
+                      type: boolean
+                    projectId:
+                      type: string
+                      minLength: 1
+                      maxLength: 200
+                    trigger:
+                      oneOf:
+                      - type: object
+                        additionalProperties: false
+                        required:
+                        - kind
+                        - schedule
+                        - timezone
+                        - catchUp
+                        properties:
+                          kind:
+                            const: schedule
+                          schedule:
+                            type: string
+                            minLength: 1
+                            maxLength: 160
+                          timezone:
+                            type: string
+                            minLength: 1
+                            maxLength: 100
+                          catchUp:
+                            enum:
+                            - skip
+                            - latest
+                      - type: object
+                        additionalProperties: false
+                        required:
+                        - kind
+                        - event
+                        - scope
+                        properties:
+                          kind:
+                            const: event
+                          event:
+                            enum:
+                            - task.started
+                            - skills.updated
+                          scope:
+                            enum:
+                            - human
+                            - automation
+                            - all
+                      - type: object
+                        additionalProperties: false
+                        required:
+                        - kind
+                        properties:
+                          kind:
+                            const: manual
+                    steps:
+                      type: array
+                      minItems: 1
+                      maxItems: 64
+                      items:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - id
+                        - action
+                        - arguments
+                        - after
+                        properties:
+                          id:
+                            $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/put/requestBody/content/application~1json/schema/$defs/Definition_id'
+                          action:
+                            $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/put/requestBody/content/application~1json/schema/$defs/Definition_id'
+                          arguments:
+                            type: object
+                          after:
+                            type: array
+                            maxItems: 64
+                            uniqueItems: true
+                            items:
+                              $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/put/requestBody/content/application~1json/schema/$defs/Definition_id'
+                          when:
+                            $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/put/requestBody/content/application~1json/schema/$defs/Definition_condition'
+                    policy:
+                      type: object
+                      additionalProperties: false
+                      required:
+                      - maxRuntimeSeconds
+                      - maxModelTokens
+                      - overlap
+                      - permissionMode
+                      properties:
+                        maxRuntimeSeconds:
+                          type: integer
+                          minimum: 1
+                          maximum: 86400
+                        maxModelTokens:
+                          type: integer
+                          minimum: 0
+                          maximum: 10000000
+                        overlap:
+                          enum:
+                          - serialize
+                          - coalesce
+                        permissionMode:
+                          enum:
+                          - auto
+                          - manual
+                        maxStepAttempts:
+                          type: integer
+                          minimum: 1
+                          maximum: 16
+                          default: 3
+                        model:
+                          type: string
+                          minLength: 1
+                          maxLength: 200
+                  x-schedule:
+                    planContract: tofu.automation-calendar/v1
+                    calendarCycleYears: 400
+                    precision: local calendar minute; identity is the exact UTC instant
+                    dayOfMonthAndWeek: and
+                    nonexistentLocalTime: skip
+                    repeatedLocalTime: both UTC instants
+                    catchUpLatest: at most the latest slot after the consumed cursor and at or before
+                      now
+                    catchUpSkip: only a slot in the current UTC minute
+                    lookahead: one Gregorian calendar cycle; no minute-by-minute replay
+                    occurrenceIdentity: UTC slot timestamp; timezone fold never aliases a slot
+                Definition_id:
+                  type: string
+                  pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}(?![\s\S])
+                Definition_condition:
+                  oneOf:
+                  - type: boolean
+                  - type: object
+                    additionalProperties: false
+                    required:
+                    - source
+                    - operator
+                    properties:
+                      source:
+                        $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/put/requestBody/content/application~1json/schema/$defs/Definition_source'
+                      operator:
+                        enum:
+                        - exists
+                        - eq
+                        - ne
+                        - gt
+                        - gte
+                        - lt
+                        - lte
+                        - contains
+                      value: {}
+                    allOf:
+                    - if:
+                        properties:
+                          operator:
+                            const: exists
+                      then:
+                        not:
+                          required:
+                          - value
+                      else:
+                        required:
+                        - value
+                  - type: object
+                    additionalProperties: false
+                    required:
+                    - all
+                    properties:
+                      all:
+                        type: array
+                        minItems: 1
+                        maxItems: 32
+                        items:
+                          $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/put/requestBody/content/application~1json/schema/$defs/Definition_condition'
+                  - type: object
+                    additionalProperties: false
+                    required:
+                    - any
+                    properties:
+                      any:
+                        type: array
+                        minItems: 1
+                        maxItems: 32
+                        items:
+                          $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/put/requestBody/content/application~1json/schema/$defs/Definition_condition'
+                  - type: object
+                    additionalProperties: false
+                    required:
+                    - not
+                    properties:
+                      not:
+                        $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/put/requestBody/content/application~1json/schema/$defs/Definition_condition'
+                Definition_source:
+                  type: object
+                  additionalProperties: false
+                  required:
+                  - from
+                  - pointer
+                  properties:
+                    from:
+                      type: string
+                      pattern: ^(event|steps/[A-Za-z0-9][A-Za-z0-9_.-]{0,159})(?![\s\S])
+                    pointer:
+                      type: string
+                      maxLength: 512
+                      pattern: ^(?:|/(?:[^~]|~[01])*)(?![\s\S])
+      security:
+      - bearerAuth:
+        - automations:read
+        - automations:manage
+      x-tofu-http-response-contract: tofu.api/v4
+    delete:
+      operationId: api_v1_automations_v4_retire_7_delete
+      tags:
+      - automations
+      summary: Retire an owned automation without deleting accepted runs
+      description: ''
+      parameters:
+      - name: entity_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Owned automation result
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      id:
+                        type: string
+                        pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$
+                      revision:
+                        type: integer
+                        minimum: 1
+                      definition:
+                        $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/delete/responses/200/content/application~1json/schema/properties/data/$defs/AutomationDefinition'
+                      digest:
+                        type: string
+                      status:
+                        enum:
+                        - draft
+                        - published
+                        - paused
+                        - retired
+                      updatedAt:
+                        type: number
+                        exclusiveMinimum: 0
+                    required:
+                    - id
+                    - revision
+                    - definition
+                    - digest
+                    - status
+                    - updatedAt
+                    $defs:
+                      AutomationDefinition:
+                        title: Versioned automation definition
+                        x-limits:
+                          definitionBytes: 131072
+                          recordBytes: 524288
+                          jsonDepth: 24
+                          jsonNodes: 16384
+                          recordDepth: 40
+                          recordNodes: 65536
+                          pageRows: 64
+                          triggerChain: 16
+                          safeIntegerMax: 9007199254740991
+                        x-runtime:
+                          contract: tofu.automation-run/v1
+                          runStates:
+                          - queued
+                          - running
+                          - waiting_agent
+                          - waiting_permission
+                          - reconciliation_required
+                          - cancelling
+                          - succeeded
+                          - failed
+                          - cancelled
+                          terminalRunStates:
+                          - succeeded
+                          - failed
+                          - cancelled
+                          stepStates:
+                          - pending
+                          - dispatching
+                          - waiting_agent
+                          - waiting_permission
+                          - reconciliation_required
+                          - succeeded
+                          - failed
+                          - skipped
+                          - cancelled
+                          terminalStepStates:
+                          - succeeded
+                          - failed
+                          - skipped
+                          - cancelled
+                          activeEffectStepStates:
+                          - dispatching
+                          - waiting_agent
+                          - reconciliation_required
+                          cancellablePendingStepStates:
+                          - pending
+                          - waiting_permission
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - schemaVersion
+                        - id
+                        - name
+                        - enabled
+                        - trigger
+                        - steps
+                        - policy
+                        properties:
+                          schemaVersion:
+                            const: 1
+                          id:
+                            $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/delete/responses/200/content/application~1json/schema/properties/data/$defs/Definition_id'
+                          name:
+                            type: string
+                            minLength: 1
+                            maxLength: 160
+                          description:
+                            type: string
+                            maxLength: 4000
+                          enabled:
+                            type: boolean
+                          projectId:
+                            type: string
+                            minLength: 1
+                            maxLength: 200
+                          trigger:
+                            oneOf:
+                            - type: object
+                              additionalProperties: false
+                              required:
+                              - kind
+                              - schedule
+                              - timezone
+                              - catchUp
+                              properties:
+                                kind:
+                                  const: schedule
+                                schedule:
+                                  type: string
+                                  minLength: 1
+                                  maxLength: 160
+                                timezone:
+                                  type: string
+                                  minLength: 1
+                                  maxLength: 100
+                                catchUp:
+                                  enum:
+                                  - skip
+                                  - latest
+                            - type: object
+                              additionalProperties: false
+                              required:
+                              - kind
+                              - event
+                              - scope
+                              properties:
+                                kind:
+                                  const: event
+                                event:
+                                  enum:
+                                  - task.started
+                                  - skills.updated
+                                scope:
+                                  enum:
+                                  - human
+                                  - automation
+                                  - all
+                            - type: object
+                              additionalProperties: false
+                              required:
+                              - kind
+                              properties:
+                                kind:
+                                  const: manual
+                          steps:
+                            type: array
+                            minItems: 1
+                            maxItems: 64
+                            items:
+                              type: object
+                              additionalProperties: false
+                              required:
+                              - id
+                              - action
+                              - arguments
+                              - after
+                              properties:
+                                id:
+                                  $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/delete/responses/200/content/application~1json/schema/properties/data/$defs/Definition_id'
+                                action:
+                                  $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/delete/responses/200/content/application~1json/schema/properties/data/$defs/Definition_id'
+                                arguments:
+                                  type: object
+                                after:
+                                  type: array
+                                  maxItems: 64
+                                  uniqueItems: true
+                                  items:
+                                    $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/delete/responses/200/content/application~1json/schema/properties/data/$defs/Definition_id'
+                                when:
+                                  $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/delete/responses/200/content/application~1json/schema/properties/data/$defs/Definition_condition'
+                          policy:
+                            type: object
+                            additionalProperties: false
+                            required:
+                            - maxRuntimeSeconds
+                            - maxModelTokens
+                            - overlap
+                            - permissionMode
+                            properties:
+                              maxRuntimeSeconds:
+                                type: integer
+                                minimum: 1
+                                maximum: 86400
+                              maxModelTokens:
+                                type: integer
+                                minimum: 0
+                                maximum: 10000000
+                              overlap:
+                                enum:
+                                - serialize
+                                - coalesce
+                              permissionMode:
+                                enum:
+                                - auto
+                                - manual
+                              maxStepAttempts:
+                                type: integer
+                                minimum: 1
+                                maximum: 16
+                                default: 3
+                              model:
+                                type: string
+                                minLength: 1
+                                maxLength: 200
+                        x-schedule:
+                          planContract: tofu.automation-calendar/v1
+                          calendarCycleYears: 400
+                          precision: local calendar minute; identity is the exact UTC instant
+                          dayOfMonthAndWeek: and
+                          nonexistentLocalTime: skip
+                          repeatedLocalTime: both UTC instants
+                          catchUpLatest: at most the latest slot after the consumed cursor and at or before
+                            now
+                          catchUpSkip: only a slot in the current UTC minute
+                          lookahead: one Gregorian calendar cycle; no minute-by-minute replay
+                          occurrenceIdentity: UTC slot timestamp; timezone fold never aliases a slot
+                      Definition_id:
+                        type: string
+                        pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}(?![\s\S])
+                      Definition_condition:
+                        oneOf:
+                        - type: boolean
+                        - type: object
+                          additionalProperties: false
+                          required:
+                          - source
+                          - operator
+                          properties:
+                            source:
+                              $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/delete/responses/200/content/application~1json/schema/properties/data/$defs/Definition_source'
+                            operator:
+                              enum:
+                              - exists
+                              - eq
+                              - ne
+                              - gt
+                              - gte
+                              - lt
+                              - lte
+                              - contains
+                            value: {}
+                          allOf:
+                          - if:
+                              properties:
+                                operator:
+                                  const: exists
+                            then:
+                              not:
+                                required:
+                                - value
+                            else:
+                              required:
+                              - value
+                        - type: object
+                          additionalProperties: false
+                          required:
+                          - all
+                          properties:
+                            all:
+                              type: array
+                              minItems: 1
+                              maxItems: 32
+                              items:
+                                $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/delete/responses/200/content/application~1json/schema/properties/data/$defs/Definition_condition'
+                        - type: object
+                          additionalProperties: false
+                          required:
+                          - any
+                          properties:
+                            any:
+                              type: array
+                              minItems: 1
+                              maxItems: 32
+                              items:
+                                $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/delete/responses/200/content/application~1json/schema/properties/data/$defs/Definition_condition'
+                        - type: object
+                          additionalProperties: false
+                          required:
+                          - not
+                          properties:
+                            not:
+                              $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}/delete/responses/200/content/application~1json/schema/properties/data/$defs/Definition_condition'
+                      Definition_source:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - from
+                        - pointer
+                        properties:
+                          from:
+                            type: string
+                            pattern: ^(event|steps/[A-Za-z0-9][A-Za-z0-9_.-]{0,159})(?![\s\S])
+                          pointer:
+                            type: string
+                            maxLength: 512
+                            pattern: ^(?:|/(?:[^~]|~[01])*)(?![\s\S])
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                expectedRevision:
+                  type: integer
+                  minimum: 0
+                requestId:
+                  type: string
+                  pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$
+              required:
+              - expectedRevision
+              - requestId
+      security:
+      - bearerAuth:
+        - automations:read
+        - automations:manage
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/automations/definitions/{entity_id}/pause:
+    post:
+      operationId: api_v1_automations_v4_pause_6_post
+      tags:
+      - automations
+      summary: Pause future automatic occurrences
+      description: ''
+      parameters:
+      - name: entity_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Owned automation result
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      id:
+                        type: string
+                        pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$
+                      revision:
+                        type: integer
+                        minimum: 1
+                      definition:
+                        $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}~1pause/post/responses/200/content/application~1json/schema/properties/data/$defs/AutomationDefinition'
+                      digest:
+                        type: string
+                      status:
+                        enum:
+                        - draft
+                        - published
+                        - paused
+                        - retired
+                      updatedAt:
+                        type: number
+                        exclusiveMinimum: 0
+                    required:
+                    - id
+                    - revision
+                    - definition
+                    - digest
+                    - status
+                    - updatedAt
+                    $defs:
+                      AutomationDefinition:
+                        title: Versioned automation definition
+                        x-limits:
+                          definitionBytes: 131072
+                          recordBytes: 524288
+                          jsonDepth: 24
+                          jsonNodes: 16384
+                          recordDepth: 40
+                          recordNodes: 65536
+                          pageRows: 64
+                          triggerChain: 16
+                          safeIntegerMax: 9007199254740991
+                        x-runtime:
+                          contract: tofu.automation-run/v1
+                          runStates:
+                          - queued
+                          - running
+                          - waiting_agent
+                          - waiting_permission
+                          - reconciliation_required
+                          - cancelling
+                          - succeeded
+                          - failed
+                          - cancelled
+                          terminalRunStates:
+                          - succeeded
+                          - failed
+                          - cancelled
+                          stepStates:
+                          - pending
+                          - dispatching
+                          - waiting_agent
+                          - waiting_permission
+                          - reconciliation_required
+                          - succeeded
+                          - failed
+                          - skipped
+                          - cancelled
+                          terminalStepStates:
+                          - succeeded
+                          - failed
+                          - skipped
+                          - cancelled
+                          activeEffectStepStates:
+                          - dispatching
+                          - waiting_agent
+                          - reconciliation_required
+                          cancellablePendingStepStates:
+                          - pending
+                          - waiting_permission
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - schemaVersion
+                        - id
+                        - name
+                        - enabled
+                        - trigger
+                        - steps
+                        - policy
+                        properties:
+                          schemaVersion:
+                            const: 1
+                          id:
+                            $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}~1pause/post/responses/200/content/application~1json/schema/properties/data/$defs/Definition_id'
+                          name:
+                            type: string
+                            minLength: 1
+                            maxLength: 160
+                          description:
+                            type: string
+                            maxLength: 4000
+                          enabled:
+                            type: boolean
+                          projectId:
+                            type: string
+                            minLength: 1
+                            maxLength: 200
+                          trigger:
+                            oneOf:
+                            - type: object
+                              additionalProperties: false
+                              required:
+                              - kind
+                              - schedule
+                              - timezone
+                              - catchUp
+                              properties:
+                                kind:
+                                  const: schedule
+                                schedule:
+                                  type: string
+                                  minLength: 1
+                                  maxLength: 160
+                                timezone:
+                                  type: string
+                                  minLength: 1
+                                  maxLength: 100
+                                catchUp:
+                                  enum:
+                                  - skip
+                                  - latest
+                            - type: object
+                              additionalProperties: false
+                              required:
+                              - kind
+                              - event
+                              - scope
+                              properties:
+                                kind:
+                                  const: event
+                                event:
+                                  enum:
+                                  - task.started
+                                  - skills.updated
+                                scope:
+                                  enum:
+                                  - human
+                                  - automation
+                                  - all
+                            - type: object
+                              additionalProperties: false
+                              required:
+                              - kind
+                              properties:
+                                kind:
+                                  const: manual
+                          steps:
+                            type: array
+                            minItems: 1
+                            maxItems: 64
+                            items:
+                              type: object
+                              additionalProperties: false
+                              required:
+                              - id
+                              - action
+                              - arguments
+                              - after
+                              properties:
+                                id:
+                                  $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}~1pause/post/responses/200/content/application~1json/schema/properties/data/$defs/Definition_id'
+                                action:
+                                  $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}~1pause/post/responses/200/content/application~1json/schema/properties/data/$defs/Definition_id'
+                                arguments:
+                                  type: object
+                                after:
+                                  type: array
+                                  maxItems: 64
+                                  uniqueItems: true
+                                  items:
+                                    $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}~1pause/post/responses/200/content/application~1json/schema/properties/data/$defs/Definition_id'
+                                when:
+                                  $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}~1pause/post/responses/200/content/application~1json/schema/properties/data/$defs/Definition_condition'
+                          policy:
+                            type: object
+                            additionalProperties: false
+                            required:
+                            - maxRuntimeSeconds
+                            - maxModelTokens
+                            - overlap
+                            - permissionMode
+                            properties:
+                              maxRuntimeSeconds:
+                                type: integer
+                                minimum: 1
+                                maximum: 86400
+                              maxModelTokens:
+                                type: integer
+                                minimum: 0
+                                maximum: 10000000
+                              overlap:
+                                enum:
+                                - serialize
+                                - coalesce
+                              permissionMode:
+                                enum:
+                                - auto
+                                - manual
+                              maxStepAttempts:
+                                type: integer
+                                minimum: 1
+                                maximum: 16
+                                default: 3
+                              model:
+                                type: string
+                                minLength: 1
+                                maxLength: 200
+                        x-schedule:
+                          planContract: tofu.automation-calendar/v1
+                          calendarCycleYears: 400
+                          precision: local calendar minute; identity is the exact UTC instant
+                          dayOfMonthAndWeek: and
+                          nonexistentLocalTime: skip
+                          repeatedLocalTime: both UTC instants
+                          catchUpLatest: at most the latest slot after the consumed cursor and at or before
+                            now
+                          catchUpSkip: only a slot in the current UTC minute
+                          lookahead: one Gregorian calendar cycle; no minute-by-minute replay
+                          occurrenceIdentity: UTC slot timestamp; timezone fold never aliases a slot
+                      Definition_id:
+                        type: string
+                        pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}(?![\s\S])
+                      Definition_condition:
+                        oneOf:
+                        - type: boolean
+                        - type: object
+                          additionalProperties: false
+                          required:
+                          - source
+                          - operator
+                          properties:
+                            source:
+                              $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}~1pause/post/responses/200/content/application~1json/schema/properties/data/$defs/Definition_source'
+                            operator:
+                              enum:
+                              - exists
+                              - eq
+                              - ne
+                              - gt
+                              - gte
+                              - lt
+                              - lte
+                              - contains
+                            value: {}
+                          allOf:
+                          - if:
+                              properties:
+                                operator:
+                                  const: exists
+                            then:
+                              not:
+                                required:
+                                - value
+                            else:
+                              required:
+                              - value
+                        - type: object
+                          additionalProperties: false
+                          required:
+                          - all
+                          properties:
+                            all:
+                              type: array
+                              minItems: 1
+                              maxItems: 32
+                              items:
+                                $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}~1pause/post/responses/200/content/application~1json/schema/properties/data/$defs/Definition_condition'
+                        - type: object
+                          additionalProperties: false
+                          required:
+                          - any
+                          properties:
+                            any:
+                              type: array
+                              minItems: 1
+                              maxItems: 32
+                              items:
+                                $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}~1pause/post/responses/200/content/application~1json/schema/properties/data/$defs/Definition_condition'
+                        - type: object
+                          additionalProperties: false
+                          required:
+                          - not
+                          properties:
+                            not:
+                              $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}~1pause/post/responses/200/content/application~1json/schema/properties/data/$defs/Definition_condition'
+                      Definition_source:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - from
+                        - pointer
+                        properties:
+                          from:
+                            type: string
+                            pattern: ^(event|steps/[A-Za-z0-9][A-Za-z0-9_.-]{0,159})(?![\s\S])
+                          pointer:
+                            type: string
+                            maxLength: 512
+                            pattern: ^(?:|/(?:[^~]|~[01])*)(?![\s\S])
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                expectedRevision:
+                  type: integer
+                  minimum: 0
+                requestId:
+                  type: string
+                  pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$
+              required:
+              - expectedRevision
+              - requestId
+      security:
+      - bearerAuth:
+        - automations:read
+        - automations:manage
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/automations/definitions/{entity_id}/runs:
+    post:
+      operationId: api_v1_automations_v4_start_8_post
+      tags:
+      - automations
+      summary: Admit or recover one manual occurrence of an exact revision
+      description: ''
+      parameters:
+      - name: entity_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Owned automation result
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      id:
+                        type: string
+                        pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$
+                      revision:
+                        type: integer
+                        minimum: 1
+                      definitionId:
+                        type: string
+                        pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$
+                      definitionRevision:
+                        type: integer
+                        minimum: 1
+                      definitionDigest:
+                        type: string
+                      status:
+                        type: string
+                      createdAt:
+                        type: number
+                        exclusiveMinimum: 0
+                      updatedAt:
+                        type: number
+                        exclusiveMinimum: 0
+                      deadlineAt:
+                        type: number
+                        exclusiveMinimum: 0
+                      trigger:
+                        type: object
+                      steps:
+                        type: object
+                        additionalProperties:
+                          $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}~1runs/post/responses/200/content/application~1json/schema/properties/data/$defs/Step'
+                      completedAt:
+                        type: number
+                        exclusiveMinimum: 0
+                      cancelReason:
+                        type: string
+                    required:
+                    - id
+                    - revision
+                    - definitionId
+                    - definitionRevision
+                    - definitionDigest
+                    - status
+                    - createdAt
+                    - updatedAt
+                    - deadlineAt
+                    - trigger
+                    - steps
+                    $defs:
+                      Step:
+                        type: object
+                        additionalProperties: false
+                        properties:
+                          status:
+                            type: string
+                          attempts:
+                            type: integer
+                            minimum: 0
+                          arguments: {}
+                          output: {}
+                          error: {}
+                          startedAt:
+                            type: number
+                            exclusiveMinimum: 0
+                          completedAt:
+                            type: number
+                            exclusiveMinimum: 0
+                          approval:
+                            $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}~1runs/post/responses/200/content/application~1json/schema/properties/data/$defs/Approval'
+                        required:
+                        - status
+                        - attempts
+                      Approval:
+                        type: object
+                        additionalProperties: false
+                        properties:
+                          requestId:
+                            type: string
+                            pattern: ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}(?![\s\S])
+                          approvedAt:
+                            type: number
+                            exclusiveMinimum: 0
+                        required:
+                        - requestId
+                        - approvedAt
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                expectedRevision:
+                  type: integer
+                  minimum: 1
+                requestId:
+                  type: string
+                  pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$
+              required:
+              - expectedRevision
+              - requestId
+      security:
+      - bearerAuth:
+        - automations:read
+        - automations:execute
+      x-tofu-http-response-contract: tofu.api/v4
+    get:
+      operationId: api_v1_automations_v4_history_9_get
+      tags:
+      - automations
+      summary: Page recent runs newest first
+      description: ''
+      parameters:
+      - name: entity_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - in: query
+        name: limit
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 8
+          default: 8
+      - in: query
+        name: before
+        schema:
+          type: string
+          maxLength: 256
+      responses:
+        '200':
+          description: Owned automation result
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      items:
+                        type: array
+                        maxItems: 8
+                        items:
+                          $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}~1runs/get/responses/200/content/application~1json/schema/properties/data/$defs/Run'
+                      nextCursor:
+                        type: string
+                        maxLength: 256
+                    required:
+                    - items
+                    - nextCursor
+                    $defs:
+                      Run:
+                        type: object
+                        additionalProperties: false
+                        properties:
+                          id:
+                            type: string
+                            pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$
+                          revision:
+                            type: integer
+                            minimum: 1
+                          definitionId:
+                            type: string
+                            pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$
+                          definitionRevision:
+                            type: integer
+                            minimum: 1
+                          definitionDigest:
+                            type: string
+                          status:
+                            type: string
+                          createdAt:
+                            type: number
+                            exclusiveMinimum: 0
+                          updatedAt:
+                            type: number
+                            exclusiveMinimum: 0
+                          deadlineAt:
+                            type: number
+                            exclusiveMinimum: 0
+                          trigger:
+                            type: object
+                          steps:
+                            type: object
+                            additionalProperties:
+                              $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}~1runs/get/responses/200/content/application~1json/schema/properties/data/$defs/Step'
+                          completedAt:
+                            type: number
+                            exclusiveMinimum: 0
+                          cancelReason:
+                            type: string
+                        required:
+                        - id
+                        - revision
+                        - definitionId
+                        - definitionRevision
+                        - definitionDigest
+                        - status
+                        - createdAt
+                        - updatedAt
+                        - deadlineAt
+                        - trigger
+                        - steps
+                      Step:
+                        type: object
+                        additionalProperties: false
+                        properties:
+                          status:
+                            type: string
+                          attempts:
+                            type: integer
+                            minimum: 0
+                          arguments: {}
+                          output: {}
+                          error: {}
+                          startedAt:
+                            type: number
+                            exclusiveMinimum: 0
+                          completedAt:
+                            type: number
+                            exclusiveMinimum: 0
+                          approval:
+                            $ref: '#/paths/~1api~1v4~1automations~1definitions~1{entity_id}~1runs/get/responses/200/content/application~1json/schema/properties/data/$defs/Approval'
+                        required:
+                        - status
+                        - attempts
+                      Approval:
+                        type: object
+                        additionalProperties: false
+                        properties:
+                          requestId:
+                            type: string
+                            pattern: ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}(?![\s\S])
+                          approvedAt:
+                            type: number
+                            exclusiveMinimum: 0
+                        required:
+                        - requestId
+                        - approvedAt
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      security:
+      - bearerAuth:
+        - automations:read
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/automations/runs/{entity_id}:
+    get:
+      operationId: api_v1_automations_v4_run_10_get
+      tags:
+      - automations
+      summary: Read one owned automation run
+      description: ''
+      parameters:
+      - name: entity_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Owned automation result
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      id:
+                        type: string
+                        pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$
+                      revision:
+                        type: integer
+                        minimum: 1
+                      definitionId:
+                        type: string
+                        pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$
+                      definitionRevision:
+                        type: integer
+                        minimum: 1
+                      definitionDigest:
+                        type: string
+                      status:
+                        type: string
+                      createdAt:
+                        type: number
+                        exclusiveMinimum: 0
+                      updatedAt:
+                        type: number
+                        exclusiveMinimum: 0
+                      deadlineAt:
+                        type: number
+                        exclusiveMinimum: 0
+                      trigger:
+                        type: object
+                      steps:
+                        type: object
+                        additionalProperties:
+                          $ref: '#/paths/~1api~1v4~1automations~1runs~1{entity_id}/get/responses/200/content/application~1json/schema/properties/data/$defs/Step'
+                      completedAt:
+                        type: number
+                        exclusiveMinimum: 0
+                      cancelReason:
+                        type: string
+                    required:
+                    - id
+                    - revision
+                    - definitionId
+                    - definitionRevision
+                    - definitionDigest
+                    - status
+                    - createdAt
+                    - updatedAt
+                    - deadlineAt
+                    - trigger
+                    - steps
+                    $defs:
+                      Step:
+                        type: object
+                        additionalProperties: false
+                        properties:
+                          status:
+                            type: string
+                          attempts:
+                            type: integer
+                            minimum: 0
+                          arguments: {}
+                          output: {}
+                          error: {}
+                          startedAt:
+                            type: number
+                            exclusiveMinimum: 0
+                          completedAt:
+                            type: number
+                            exclusiveMinimum: 0
+                          approval:
+                            $ref: '#/paths/~1api~1v4~1automations~1runs~1{entity_id}/get/responses/200/content/application~1json/schema/properties/data/$defs/Approval'
+                        required:
+                        - status
+                        - attempts
+                      Approval:
+                        type: object
+                        additionalProperties: false
+                        properties:
+                          requestId:
+                            type: string
+                            pattern: ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}(?![\s\S])
+                          approvedAt:
+                            type: number
+                            exclusiveMinimum: 0
+                        required:
+                        - requestId
+                        - approvedAt
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      security:
+      - bearerAuth:
+        - automations:read
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/automations/runs/{entity_id}/cancel:
+    post:
+      operationId: api_v1_automations_v4_cancel_11_post
+      tags:
+      - automations
+      summary: Record owned run cancellation intent
+      description: ''
+      parameters:
+      - name: entity_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Owned automation result
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      id:
+                        type: string
+                        pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$
+                      revision:
+                        type: integer
+                        minimum: 1
+                      definitionId:
+                        type: string
+                        pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$
+                      definitionRevision:
+                        type: integer
+                        minimum: 1
+                      definitionDigest:
+                        type: string
+                      status:
+                        type: string
+                      createdAt:
+                        type: number
+                        exclusiveMinimum: 0
+                      updatedAt:
+                        type: number
+                        exclusiveMinimum: 0
+                      deadlineAt:
+                        type: number
+                        exclusiveMinimum: 0
+                      trigger:
+                        type: object
+                      steps:
+                        type: object
+                        additionalProperties:
+                          $ref: '#/paths/~1api~1v4~1automations~1runs~1{entity_id}~1cancel/post/responses/200/content/application~1json/schema/properties/data/$defs/Step'
+                      completedAt:
+                        type: number
+                        exclusiveMinimum: 0
+                      cancelReason:
+                        type: string
+                    required:
+                    - id
+                    - revision
+                    - definitionId
+                    - definitionRevision
+                    - definitionDigest
+                    - status
+                    - createdAt
+                    - updatedAt
+                    - deadlineAt
+                    - trigger
+                    - steps
+                    $defs:
+                      Step:
+                        type: object
+                        additionalProperties: false
+                        properties:
+                          status:
+                            type: string
+                          attempts:
+                            type: integer
+                            minimum: 0
+                          arguments: {}
+                          output: {}
+                          error: {}
+                          startedAt:
+                            type: number
+                            exclusiveMinimum: 0
+                          completedAt:
+                            type: number
+                            exclusiveMinimum: 0
+                          approval:
+                            $ref: '#/paths/~1api~1v4~1automations~1runs~1{entity_id}~1cancel/post/responses/200/content/application~1json/schema/properties/data/$defs/Approval'
+                        required:
+                        - status
+                        - attempts
+                      Approval:
+                        type: object
+                        additionalProperties: false
+                        properties:
+                          requestId:
+                            type: string
+                            pattern: ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}(?![\s\S])
+                          approvedAt:
+                            type: number
+                            exclusiveMinimum: 0
+                        required:
+                        - requestId
+                        - approvedAt
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                requestId:
+                  type: string
+                  pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$
+                reason:
+                  type: string
+                  minLength: 1
+                  maxLength: 1000
+              required:
+              - requestId
+              - reason
+      security:
+      - bearerAuth:
+        - automations:read
+        - automations:manage
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/automations/runs/{entity_id}/approve:
+    post:
+      operationId: api_v1_automations_v4_approve_12_post
+      tags:
+      - automations
+      summary: Approve one reviewed automation step and wake its owned run
+      description: ''
+      parameters:
+      - name: entity_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Owned automation result
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      id:
+                        type: string
+                        pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$
+                      revision:
+                        type: integer
+                        minimum: 1
+                      definitionId:
+                        type: string
+                        pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$
+                      definitionRevision:
+                        type: integer
+                        minimum: 1
+                      definitionDigest:
+                        type: string
+                      status:
+                        type: string
+                      createdAt:
+                        type: number
+                        exclusiveMinimum: 0
+                      updatedAt:
+                        type: number
+                        exclusiveMinimum: 0
+                      deadlineAt:
+                        type: number
+                        exclusiveMinimum: 0
+                      trigger:
+                        type: object
+                      steps:
+                        type: object
+                        additionalProperties:
+                          $ref: '#/paths/~1api~1v4~1automations~1runs~1{entity_id}~1approve/post/responses/200/content/application~1json/schema/properties/data/$defs/Step'
+                      completedAt:
+                        type: number
+                        exclusiveMinimum: 0
+                      cancelReason:
+                        type: string
+                    required:
+                    - id
+                    - revision
+                    - definitionId
+                    - definitionRevision
+                    - definitionDigest
+                    - status
+                    - createdAt
+                    - updatedAt
+                    - deadlineAt
+                    - trigger
+                    - steps
+                    $defs:
+                      Step:
+                        type: object
+                        additionalProperties: false
+                        properties:
+                          status:
+                            type: string
+                          attempts:
+                            type: integer
+                            minimum: 0
+                          arguments: {}
+                          output: {}
+                          error: {}
+                          startedAt:
+                            type: number
+                            exclusiveMinimum: 0
+                          completedAt:
+                            type: number
+                            exclusiveMinimum: 0
+                          approval:
+                            $ref: '#/paths/~1api~1v4~1automations~1runs~1{entity_id}~1approve/post/responses/200/content/application~1json/schema/properties/data/$defs/Approval'
+                        required:
+                        - status
+                        - attempts
+                      Approval:
+                        type: object
+                        additionalProperties: false
+                        properties:
+                          requestId:
+                            type: string
+                            pattern: ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}(?![\s\S])
+                          approvedAt:
+                            type: number
+                            exclusiveMinimum: 0
+                        required:
+                        - requestId
+                        - approvedAt
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                expectedRevision:
+                  type: integer
+                  minimum: 1
+                requestId:
+                  type: string
+                  pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(?![\s\S])
+                stepId:
+                  type: string
+                  pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(?![\s\S])
+              required:
+              - expectedRevision
+              - requestId
+              - stepId
+      security:
+      - bearerAuth:
+        - automations:read
+        - automations:manage
+        - automations:execute
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/automations/conversations/{conversation_id}/attempts/{attempt_id}/presentations:
+    get:
+      operationId: api_v1_automations_v4_presentations_13_get
+      tags:
+      - automations
+      summary: Read owned task-start presentations from immutable run outputs
+      description: ''
+      parameters:
+      - name: conversation_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: attempt_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - in: query
+        name: limit
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 8
+          default: 8
+      - in: query
+        name: after
+        schema:
+          type: string
+          maxLength: 256
+      responses:
+        '200':
+          description: Owned automation result
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - items
+                    - nextCursor
+                    properties:
+                      items:
+                        type: array
+                        maxItems: 8
+                        items:
+                          $ref: '#/paths/~1api~1v4~1automations~1conversations~1{conversation_id}~1attempts~1{attempt_id}~1presentations/get/responses/200/content/application~1json/schema/properties/data/$defs/Presentation'
+                      nextCursor:
+                        type: string
+                        maxLength: 64
+                    $defs:
+                      Presentation:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - id
+                        - runId
+                        - stepId
+                        - conversationId
+                        - attemptId
+                        - turnId
+                        - output
+                        properties:
+                          id:
+                            type: string
+                            pattern: ^[a-f0-9]{64}(?![\s\S])
+                          runId:
+                            type: string
+                            maxLength: 160
+                          stepId:
+                            type: string
+                            maxLength: 64
+                          conversationId:
+                            type: string
+                            maxLength: 256
+                          attemptId:
+                            type: string
+                            maxLength: 128
+                          turnId:
+                            type: string
+                            maxLength: 256
+                          output:
+                            additionalProperties: false
+                            properties:
+                              startedAt:
+                                exclusiveMinimum: 0
+                                type: number
+                              text:
+                                maxLength: 200
+                                minLength: 1
+                                type: string
+                              timezone:
+                                maxLength: 100
+                                minLength: 1
+                                type: string
+                            required:
+                            - startedAt
+                            - timezone
+                            - text
+                            type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      security:
+      - bearerAuth:
+        - automations:read
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/automations/projects:
+    get:
+      operationId: api_v1_automations_v4_projects_14_get
+      tags:
+      - automations
+      summary: Page owned automation project bindings
+      description: ''
+      parameters:
+      - in: query
+        name: limit
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 8
+          default: 8
+      - in: query
+        name: after
+        schema:
+          type: string
+          maxLength: 256
+      responses:
+        '200':
+          description: Owned automation result
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      items:
+                        type: array
+                        maxItems: 8
+                        items:
+                          $ref: '#/paths/~1api~1v4~1automations~1projects/get/responses/200/content/application~1json/schema/properties/data/$defs/Project'
+                      nextCursor:
+                        type: string
+                        maxLength: 160
+                    required:
+                    - items
+                    - nextCursor
+                    $defs:
+                      Project:
+                        type: object
+                        additionalProperties: false
+                        properties:
+                          id:
+                            type: string
+                            pattern: ^project_[0-9a-f]{64}$
+                          revision:
+                            type: integer
+                            minimum: 1
+                            maximum: 9007199254740991
+                          root:
+                            type: string
+                            minLength: 1
+                            maxLength: 2048
+                          label:
+                            type: string
+                            minLength: 1
+                            maxLength: 160
+                          active:
+                            type: boolean
+                          createdAt:
+                            type: integer
+                            minimum: 1
+                            maximum: 9007199254740991
+                          updatedAt:
+                            type: integer
+                            minimum: 1
+                            maximum: 9007199254740991
+                        required:
+                        - id
+                        - revision
+                        - root
+                        - label
+                        - active
+                        - createdAt
+                        - updatedAt
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      security:
+      - bearerAuth:
+        - automations:read
+      x-tofu-http-response-contract: tofu.api/v4
+    put:
+      operationId: api_v1_automations_v4_update_project_16_put
+      tags:
+      - automations
+      summary: Register or revise an owned automation project binding
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: Owned automation result
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      id:
+                        type: string
+                        pattern: ^project_[0-9a-f]{64}$
+                      revision:
+                        type: integer
+                        minimum: 1
+                        maximum: 9007199254740991
+                      root:
+                        type: string
+                        minLength: 1
+                        maxLength: 2048
+                      label:
+                        type: string
+                        minLength: 1
+                        maxLength: 160
+                      active:
+                        type: boolean
+                      createdAt:
+                        type: integer
+                        minimum: 1
+                        maximum: 9007199254740991
+                      updatedAt:
+                        type: integer
+                        minimum: 1
+                        maximum: 9007199254740991
+                    required:
+                    - id
+                    - revision
+                    - root
+                    - label
+                    - active
+                    - createdAt
+                    - updatedAt
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                expectedRevision:
+                  type: integer
+                  minimum: 0
+                  maximum: 9007199254740991
+                requestId:
+                  type: string
+                  pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$
+                root:
+                  type: string
+                  minLength: 1
+                  maxLength: 2048
+                label:
+                  type: string
+                  minLength: 1
+                  maxLength: 160
+                active:
+                  type: boolean
+              required:
+              - expectedRevision
+              - requestId
+              - root
+              - label
+              - active
+      security:
+      - bearerAuth:
+        - automations:manage
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/automations/projects/{entity_id}:
+    get:
+      operationId: api_v1_automations_v4_project_15_get
+      tags:
+      - automations
+      summary: Read an owned automation project binding
+      description: ''
+      parameters:
+      - name: entity_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Owned automation result
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      id:
+                        type: string
+                        pattern: ^project_[0-9a-f]{64}$
+                      revision:
+                        type: integer
+                        minimum: 1
+                        maximum: 9007199254740991
+                      root:
+                        type: string
+                        minLength: 1
+                        maxLength: 2048
+                      label:
+                        type: string
+                        minLength: 1
+                        maxLength: 160
+                      active:
+                        type: boolean
+                      createdAt:
+                        type: integer
+                        minimum: 1
+                        maximum: 9007199254740991
+                      updatedAt:
+                        type: integer
+                        minimum: 1
+                        maximum: 9007199254740991
+                    required:
+                    - id
+                    - revision
+                    - root
+                    - label
+                    - active
+                    - createdAt
+                    - updatedAt
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      security:
+      - bearerAuth:
+        - automations:read
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/scheduler/tasks:
+    get:
+      operationId: api_v1_scheduler_v4_list_tasks_0_get
+      tags:
+      - scheduler
+      summary: List scheduled tasks
+      description: Set ``include_disabled=true`` to include paused tasks. A task an agent created also
+        carries ``created_by`` (role, conversation, Turn, Attempt, assignment, the delegating request,
+        project and lead), ``purpose`` and ``creator_state``.
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/scheduler/tasks/{task_id}:
+    get:
+      operationId: api_v1_scheduler_v4_get_task_1_get
+      tags:
+      - scheduler
+      summary: Get a scheduled task
+      description: ''
+      parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+    delete:
+      operationId: api_v1_scheduler_v4_delete_task_7_delete
+      tags:
+      - scheduler
+      summary: Delete a scheduled task
+      description: ''
+      parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/scheduler/tasks/{task_id}/history:
+    get:
+      operationId: api_v1_scheduler_v4_task_history_2_get
+      tags:
+      - scheduler
+      summary: Task execution history
+      description: ''
+      parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/scheduler/tasks/{task_id}/poll-log:
+    get:
+      operationId: api_v1_scheduler_v4_proactive_poll_log_3_get
+      tags:
+      - scheduler
+      summary: Proactive-agent poll-decision log
+      description: 'Recent poll entries for a proactive agent task: time, decision (act/skip), reason,
+        model, tokens, ``execution_task_id`` if triggered. Useful for debugging why a watcher did or did
+        not fire.'
+      parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/scheduler/proactive/status:
+    get:
+      operationId: api_v1_scheduler_v4_proactive_status_4_get
+      tags:
+      - scheduler
+      summary: Proactive-agent summary status
+      description: 'Aggregate state of all proactive agent tasks: total / active / currently-executing
+        counts plus per-task summary used by the scheduler badge / panel.'
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/scheduler/tasks/{task_id}/pause:
+    post:
+      operationId: api_v1_scheduler_v4_pause_task_5_post
+      tags:
+      - scheduler
+      summary: Pause (disable) a scheduled task
+      description: ''
+      parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/scheduler/tasks/{task_id}/resume:
+    post:
+      operationId: api_v1_scheduler_v4_resume_task_6_post
+      tags:
+      - scheduler
+      summary: Resume (enable) a scheduled task
+      description: ''
+      parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/scheduler/tasks/{task_id}/trigger:
+    post:
+      operationId: api_v1_scheduler_v4_trigger_proactive_task_8_post
+      tags:
+      - scheduler
+      summary: Manually trigger a proactive agent task
+      description: Skips the polling phase and goes directly to execution. Returns ``409`` if the task
+        is already running, ``400`` if the task is not an agent task.
+      parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/timer/list:
+    get:
+      operationId: api_v1_scheduler_v4_timer_list_9_get
+      tags:
+      - scheduler
+      summary: List timer watchers
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/timer/{timer_id}/status:
+    get:
+      operationId: api_v1_scheduler_v4_timer_status_10_get
+      tags:
+      - scheduler
+      summary: Timer details + recent poll log
+      description: ''
+      parameters:
+      - name: timer_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/timer/{timer_id}/cancel:
+    post:
+      operationId: api_v1_scheduler_v4_timer_cancel_11_post
+      tags:
+      - scheduler
+      summary: Cancel an active timer
+      description: ''
+      parameters:
+      - name: timer_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/timer/{timer_id}/trigger:
+    post:
+      operationId: api_v1_scheduler_v4_timer_trigger_12_post
+      tags:
+      - scheduler
+      summary: Force-trigger a timer (skip polling, execute now)
+      description: ''
+      parameters:
+      - name: timer_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/timer/{timer_id}/check:
+    post:
+      operationId: api_v1_scheduler_v4_timer_check_13_post
+      tags:
+      - scheduler
+      summary: Check a timer now; deliver its continuation only when ready
+      description: Runs one readiness check immediately. It counts against ``max_polls`` and is recorded
+        in the poll log. ``ready=false`` leaves the watcher active with ``decision``/``reason``; ``ready=true``
+        delivers the continuation as a background poll would and names the lane in ``delivery`` (``started``,
+        ``steered`` or ``queued``). ``/trigger`` delivers without checking.
+        A committed ready verdict is delivered without consuming another poll.
+        If the timer needs a new poll and the readiness executor is unavailable, the request returns 503.
+      parameters:
+      - name: timer_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Timer inactive or the continuation lane cannot accept delivery yet
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Timer readiness or continuation execution is unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4

@@ -48,7 +48,7 @@ registration, auth visibility (`public`), required OAuth/API scopes
    enforces this at compile time) and finish with `.handler(...)`.
    Set `.bridge()` or `.websocket()` explicitly where needed. For published
    operations use `.operation(...)`, overriding `.openapi_path(...)` for
-   captures. Edit `contracts/api_v1.paths.yaml` and `../openapi_components.rs`
+   captures. Edit `contracts/api_v1_paths/` and `../openapi_components.rs`
    when the OpenAPI surface changes.
 2. Run `make contracts` (`packages/tofu-xtask/src/api_v1.rs`) to regenerate
    `../generated_api_v1.rs` (`OPERATIONS`) and `contracts/api_endpoint_index_v1.json`.

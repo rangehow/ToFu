@@ -46,7 +46,7 @@
 
 - [价格目录](../contracts/commercial_offers_v1.json)是授权 API、设置页、管理台和官网共用的价格来源。官网脚本由 `make contracts` 生成。10 席、25 席按基础包，50 席按 25 席加每席每年 ¥590 或 $89，100 席取院系包。2 年减 10%，3 年减 15%，整份合同四舍五入至元或美元。打印链接仅携带语言、币种、人数和期限。
 - [授权合同](../contracts/commercial_entitlements_v1.schema.json)与 [Rust 授权模块](../packages/tofu-front-rs/host/src/licensing/)定义离线签名、设备、导出记录和权益。默认自建模式在没有显式激活授权时返回 `self_hosted`。发行包在构建时通过 `TOFU_DISTRIBUTION_PUBLIC_KEYS` 固定公钥。受控服务可在未固化时以 `TOFU_LICENSE_PUBLIC_KEYS` 配置。验签端只信任指定公钥，无授权时返回 `community`。轮换时一并配置仍有在用授权的旧公钥。离线吊销需要将吊销清单送达目标安装。
-- [授权路由](../packages/tofu-front-rs/host/src/routes/licensing.rs)要求私有模式的已认证管理员，开放实例、多人实例、进程代理和仅验签实例不能读取台账或操作签发。签发请求由 [OpenAPI 输入](../contracts/api_v1.paths.yaml)约束。商家可手工核款，或仅提交 `afdian_order` 让服务器按[官方查单协议](https://guide.afdian.com/creator/developer)核验。签发时复用现有 `issued.json`，跨进程文件锁保护同一数据目录，非空订单号重复返回 409。不同商家服务器不能各自维护一份独立账本为同一个店铺发货。
+- [授权路由](../packages/tofu-front-rs/host/src/routes/licensing.rs)要求私有模式的已认证管理员，开放实例、多人实例、进程代理和仅验签实例不能读取台账或操作签发。签发请求由 [OpenAPI 输入](../contracts/api_v1_paths/manifest.json)约束。商家可手工核款，或仅提交 `afdian_order` 让服务器按[官方查单协议](https://guide.afdian.com/creator/developer)核验。签发时复用现有 `issued.json`，跨进程文件锁保护同一数据目录，非空订单号重复返回 409。不同商家服务器不能各自维护一份独立账本为同一个店铺发货。
 - 首批订单沿用私有签发机。商家触发查单、验证收件人并在原渠道发货，ToFu 负责签名、验签、期限和去重。仅凭平台跳转或订单号无法确认收件人，暂不开放公众自助领码。爱发电早鸟年卡签发时起算 365 天，无额外宽限。付款订单必须设置有限期限。到达截止秒时结束，宽限只适用于明确配置的本地授权，在线任务库按原截止时间结束。
 - [管理台](../frontend/src/admin/studio-console.ts)提供 `/admin#subscriptions`，按待发货、已交付、到期与宽限、已退款、已吊销筛选。交付时间由商家确认，不能证明客户激活。按币种汇总核款订单，费用缺失时显示缺失数。未核款的试用、历史授权和库存不计入收款，旧 API 的两个预估 ARR 字段保留为零。累计实收是签发时的毛额，含后来吊销的订单。净收款扣除已确认的全额退款。仅吊销不冲减实收。对账 CSV 按分或美分导出，缺失成本留空。退款、折扣、税费及实际结算以支付渠道的账单为准。导出全部授权码的文件含有效密钥，必须单独保管。
 - 商业发行版由客户掌握运行环境。离线签名能证明签发者，无法在互相隔离的安装间实时统计席位或阻止复制。不得据此承诺在线并发治理、零数据外传、引文绝对正确、免招标或必定可报销。

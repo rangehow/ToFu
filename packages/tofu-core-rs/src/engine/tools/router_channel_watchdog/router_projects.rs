@@ -76,20 +76,25 @@ pub(super) fn commit_project_dispatch_lifecycle(
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        let current: ProjectLifecycle = head_state
-            .get("projectLifecycle")
+        let typed_head =
+            tofu_contracts::project_dispatch::ProjectDispatchHeadState::from_map(&head_state);
+        let current: ProjectLifecycle = typed_head
+            .project_lifecycle
+            .as_ref()
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
         if current.state == ProjectFollowUp::Archived && follow_action != FollowUpAction::Archive {
             return Err("owner_required_to_unarchive: Restoring archived follow-up requires the owner (docs/PROJECT_DISPATCH_DAG.md)".to_owned());
         }
         if follow_action == FollowUpAction::Archive {
-            let dag_rev = head_state
-                .get("dagPump")
-                .and_then(|p| p.get("dagRevision"))
-                .or_else(|| head_state.get("dagRevision"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
+            let dag_rev = if typed_head.dag_revision() > 0 {
+                typed_head.dag_revision()
+            } else {
+                head_state
+                    .get("dagRevision")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            };
             if let Some(ev_rev) = evidence_dag_revision {
                 if ev_rev != dag_rev {
                     return Err(format!(

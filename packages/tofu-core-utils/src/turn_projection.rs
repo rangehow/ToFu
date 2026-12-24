@@ -875,13 +875,8 @@ const SHARED_TOOL_DOCUMENT_TURN_STATUSES: &[&str] = &[
     "pending",
     "running",
 ];
-const BROWSER_PRIVATE_TOOL_ROUND_FIELDS: &[&str] = &[
-    "_responsesItems",
-    "_responses_items",
-    "_anthropicContentBlocks",
-    "_anthropic_content_blocks",
-    "thinkingSignature",
-];
+const BROWSER_PRIVATE_TOOL_ROUND_FIELDS: &[&str] =
+    &tofu_contracts::turn_meta_keys::BROWSER_PRIVATE_TOOL_ROUND_FIELDS;
 const BROWSER_PRIVATE_THINKING_SEGMENT_FIELDS: &[&str] = &["signature"];
 const BROWSER_TIMING_TRACE_FIELDS: &[&str] = &[
     "version",

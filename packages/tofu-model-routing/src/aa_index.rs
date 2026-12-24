@@ -351,7 +351,7 @@ fn row_has_any_score(row: &Value) -> bool {
 
 /// Pre-indexed AA rows for O(1)-ish exact and variant lookups across a whole
 /// catalog projection.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct AaDatasetIndex {
     full_keys: BTreeMap<String, Vec<usize>>,
     base_keys: BTreeMap<String, Vec<usize>>,

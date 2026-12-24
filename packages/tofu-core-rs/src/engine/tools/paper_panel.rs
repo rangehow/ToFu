@@ -535,13 +535,16 @@ pub(super) fn discover_local_cli_panel_candidates(
         .filter(|s| !s.is_empty())
         .collect();
 
+    let now_secs = now_millis() as f64 / 1000.0;
+    let aa_snapshot = ctx.data_root.and_then(|root| {
+        tofu_model_routing::capability_rank::load_cached_aa_snapshot(root, now_secs)
+    });
+
     struct ScoredCliCandidate {
         cand: LocalCliCandidate,
+        entry: tofu_model_routing::capability_rank::CapabilityEntry,
         is_auto_admitted: bool,
         is_speed_premium: u8,
-        is_free_rank: u8,
-        unpriced_rank: u8,
-        price_micros: u64,
         priority: u64,
     }
 
@@ -615,9 +618,9 @@ pub(super) fn discover_local_cli_panel_candidates(
             .and_then(Value::as_str);
         let model_val =
             explicit_creator.and_then(|cid| model_by_key.get(&(cid, model_id)).copied());
-        if req_set.is_empty()
-            && tofu_model_routing::auto_discovery::is_unverified_offering(off, model_val)
-        {
+        let is_unverified =
+            tofu_model_routing::auto_discovery::is_unverified_offering(off, model_val);
+        if req_set.is_empty() && is_unverified {
             continue;
         }
         // Skip image/audio/embedding-only models
@@ -652,20 +655,20 @@ pub(super) fn discover_local_cli_panel_candidates(
         }
         let family = iteration::infer_creator_family(model_id, explicit_creator);
         let is_auto_admitted = tofu_model_routing::auto_discovery::is_auto_admitted_offering(off);
-        let is_speed_premium = u8::from(tofu_model_routing::traversal::is_speed_premium_candidate(
-            model_id, off, model_val,
-        ));
+        let is_speed_premium_bool =
+            tofu_model_routing::traversal::is_speed_premium_candidate(model_id, off, model_val);
+        let is_speed_premium = u8::from(is_speed_premium_bool);
         let is_free = off.get("free_tier").and_then(Value::as_bool) == Some(true)
             || off.get("service_tier").and_then(Value::as_str) == Some("free");
-        let known_price = if is_free {
-            Some(0u64)
+        let known_price_usd = if is_free {
+            Some(0.0)
         } else {
-            let extract = |val: Option<&Value>| -> Option<u64> {
+            let extract = |val: Option<&Value>| -> Option<f64> {
                 let pricing = val.and_then(Value::as_object)?;
                 let inp = pricing.get("input").and_then(Value::as_f64)?;
                 let out = pricing.get("output").and_then(Value::as_f64)?;
                 if inp.is_finite() && out.is_finite() && inp >= 0.0 && out >= 0.0 {
-                    Some(((0.85 * inp + 0.15 * out) * 1_000_000.0) as u64)
+                    Some(0.85 * inp + 0.15 * out)
                 } else {
                     None
                 }
@@ -673,16 +676,34 @@ pub(super) fn discover_local_cli_panel_candidates(
             extract(off.get("actual_pricing"))
                 .or_else(|| model_val.and_then(|m| extract(m.get("list_pricing"))))
                 .or_else(|| {
-                    crate::engine::cost::lookup_model_pricing(model_id, None).map(|p| {
-                        ((0.85 * p.input_per_million + 0.15 * p.output_per_million) * 1_000_000.0)
-                            as u64
-                    })
+                    crate::engine::cost::lookup_model_pricing(model_id, None)
+                        .map(|p| 0.85 * p.input_per_million + 0.15 * p.output_per_million)
                 })
         };
-        let (unpriced_rank, price_micros) = match known_price {
-            Some(p) => (0u8, p),
-            None => (1u8, u64::MAX),
-        };
+        let context_window = off
+            .get("context_window")
+            .and_then(Value::as_i64)
+            .or_else(|| model_val.and_then(|m| m.get("context_window").and_then(Value::as_i64)))
+            .unwrap_or(0);
+        let display_name = model_val
+            .and_then(|m| m.get("display_name").and_then(Value::as_str))
+            .or_else(|| off.get("display_name").and_then(Value::as_str));
+        let entry = tofu_model_routing::capability_rank::build_capability_entry(
+            explicit_creator.unwrap_or(""),
+            model_id,
+            display_name,
+            off.as_object(),
+            model_val.and_then(Value::as_object),
+            is_unverified,
+            is_auto_admitted,
+            is_speed_premium_bool,
+            false,
+            u8::from(!is_free),
+            context_window,
+            known_price_usd,
+            aa_snapshot.as_deref(),
+            now_secs,
+        );
         let priority = off
             .get("priority")
             .and_then(Value::as_u64)
@@ -696,15 +717,14 @@ pub(super) fn discover_local_cli_panel_candidates(
                 driver: driver.to_string(),
                 subscription: subscription.to_string(),
             },
+            entry,
             is_auto_admitted,
             is_speed_premium,
-            is_free_rank: u8::from(!is_free),
-            unpriced_rank,
-            price_micros,
             priority,
         });
     }
 
+    let mut any_aa = false;
     if req_set.is_empty() {
         if raw.iter().any(|c| !c.is_auto_admitted) {
             raw.retain(|c| !c.is_auto_admitted);
@@ -712,23 +732,61 @@ pub(super) fn discover_local_cli_panel_candidates(
         if raw.iter().any(|c| c.is_speed_premium == 0) {
             raw.retain(|c| c.is_speed_premium == 0);
         }
-        raw.sort_by_key(|c| {
-            (
-                c.is_speed_premium,
-                c.is_free_rank,
-                c.unpriced_rank,
-                c.price_micros,
-                c.priority,
-                c.cand.model_id.clone(),
+        let mut entries: Vec<tofu_model_routing::capability_rank::CapabilityEntry> =
+            raw.iter().map(|c| c.entry.clone()).collect();
+        tofu_model_routing::capability_rank::annotate_pool_dominance(
+            &mut entries,
+            tofu_model_routing::capability_rank::CapabilityGoal::QualityFirst,
+        );
+        any_aa = entries.iter().any(|e| e.aa_intelligence.is_some());
+        for (cand, entry) in raw.iter_mut().zip(entries) {
+            cand.entry = entry;
+        }
+        raw.sort_by(|a, b| {
+            tofu_model_routing::capability_rank::compare_capability(
+                &a.entry,
+                &b.entry,
+                tofu_model_routing::capability_rank::CapabilityGoal::QualityFirst,
+                any_aa,
             )
+            .then_with(|| a.priority.cmp(&b.priority))
+            .then_with(|| a.cand.model_id.cmp(&b.cand.model_id))
         });
     }
 
-    // Prioritize diverse creator families first (Anthropic, Google, DeepSeek, OpenAI, Zhipu, xAI, ...)
+    // Prioritize diverse creator families among frontier non-superseded models
+    // first, then remaining frontier models, then remaining tail candidates.
+    let is_frontier = |c: &ScoredCliCandidate| -> bool {
+        !c.entry.is_speed_premium
+            && !c.entry.lineage_superseded
+            && if any_aa {
+                c.entry.aa_intelligence.is_some()
+            } else {
+                !c.entry.pareto_dominated
+            }
+    };
     let mut selected = Vec::new();
     let mut seen_fams = HashSet::new();
-    for entry in &raw {
+    for entry in raw.iter().filter(|c| is_frontier(c)) {
         if seen_fams.insert(entry.cand.creator_family.clone()) {
+            selected.push(entry.cand.clone());
+            if selected.len() >= limit {
+                return selected;
+            }
+        }
+    }
+    for entry in raw.iter().filter(|c| is_frontier(c)) {
+        if !selected.iter().any(|s| s.model_id == entry.cand.model_id) {
+            selected.push(entry.cand.clone());
+            if selected.len() >= limit {
+                return selected;
+            }
+        }
+    }
+    for entry in &raw {
+        if seen_fams.insert(entry.cand.creator_family.clone())
+            && !selected.iter().any(|s| s.model_id == entry.cand.model_id)
+        {
             selected.push(entry.cand.clone());
             if selected.len() >= limit {
                 return selected;
@@ -3649,312 +3707,5 @@ pub fn run_paper_novelty_audit(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extract_tex_title_handles_nested_texorpdfstring_and_formatting() {
-        let tex = r"\icmltitle{Why Epoch-Rescaled Allocation Fails:\texorpdfstring{\\}{ }A \textbf{Causal} Audit of Training Schedules}
-\begin{abstract}We study allocation.\end{abstract}";
-        let (title, abs) = extract_tex_title_and_abstract(tex);
-        assert_eq!(
-            title,
-            "Why Epoch-Rescaled Allocation Fails: A Causal Audit of Training Schedules"
-        );
-        assert_eq!(abs, "We study allocation.");
-    }
-
-    #[test]
-    fn parse_arxiv_atom_records_extracts_id_title_abstract_and_year() {
-        let xml = r#"<feed>
-          <entry>
-            <id>http://arxiv.org/abs/2504.12345v2</id>
-            <published>2025-04-18T12:00:00Z</published>
-            <title>  Sparse Routing   for Long Contexts </title>
-            <summary>We propose an exact routing mechanism.</summary>
-          </entry>
-        </feed>"#;
-        let rows = parse_arxiv_atom_records(xml);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["arxiv_id"], "2504.12345");
-        assert_eq!(rows[0]["title"], "Sparse Routing for Long Contexts");
-        assert_eq!(rows[0]["year"], 2025);
-        assert_eq!(
-            rows[0]["abstract"],
-            "We propose an exact routing mechanism."
-        );
-    }
-
-    #[test]
-    fn restart_from_scratch_archives_generation_writes_post_mortem_and_advances_ledger() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paper_dir = tmp.path().join("paper");
-        std::fs::create_dir_all(paper_dir.join("sections")).unwrap();
-        std::fs::write(
-            paper_dir.join("main.tex"),
-            "\\documentclass{article}\n\\begin{document}v1\\end{document}",
-        )
-        .unwrap();
-        std::fs::write(paper_dir.join("sections/intro.tex"), "Draft intro").unwrap();
-        std::fs::write(
-            paper_dir.join(".tofu_paper_meta.json"),
-            r#"{"venue":"ICML 2027","entry_tex":"main.tex"}"#,
-        )
-        .unwrap();
-
-        let web_cfg = WebToolConfig::default();
-        let cancel = CancelToken::new();
-        let ctx = PaperPanelContext {
-            workspace: tmp.path(),
-            owner_user_id: 1,
-            tenant_id: "default",
-            conversation_id: "conv-test-panel",
-            storage_client: None,
-            data_root: None,
-            oauth_manager: None,
-            circuit_breaker: None,
-            current_model: None,
-            web_config: &web_cfg,
-            cancel: &cancel,
-        };
-        let out_str = run_paper_panel_review(
-            &ctx,
-            &json!({
-                "action": "restart_from_scratch",
-                "project_dir": "paper",
-                "reason": "Novelty preempted by concurrent ICML 2026 method; pivoting to exact causal bf16 quantization invariant.",
-                "lessons_learned": ["Must run novelty prosecution before drafting.", "Need mechanistic causal intervention."],
-                "new_direction": "Causal BF16 Rounding Conservation Law"
-            }),
-        )
-        .expect("restart_from_scratch should succeed without model calls");
-        let out: Value = serde_json::from_str(&out_str).unwrap();
-        assert_eq!(out["ok"], true);
-        assert_eq!(out["archived_generation"], 1);
-        assert_eq!(out["new_generation"], 2);
-        assert!(paper_dir
-            .join(".tofu/paper_generations/gen_1/main.tex")
-            .is_file());
-        assert!(paper_dir
-            .join(".tofu/paper_generations/gen_1/sections/intro.tex")
-            .is_file());
-        assert!(paper_dir
-            .join(".tofu/paper_generations/gen_1/post_mortem.json")
-            .is_file());
-        assert!(paper_dir
-            .join(".tofu/paper_generations/gen_1/rebuild_contract.json")
-            .is_file());
-        assert!(paper_dir
-            .join(".tofu/paper_exemplar_dossier.json")
-            .is_file());
-
-        // `study_exemplars` (offline mode) produces domain-matched 22-paper targets & 4-category recipes.
-        let study_raw = run_paper_panel_review(
-            &ctx,
-            &json!({
-                "action": "study_exemplars",
-                "project_dir": "paper",
-                "title": "Scale-Calibrated Sub-Kilobyte Document Addressing for Compact RAG",
-                "abstract": "We study sparse retrieval addressing and abstention.",
-                "fetch_live": false
-            }),
-        )
-        .expect("study_exemplars offline should succeed");
-        let study_v: Value = serde_json::from_str(&study_raw).unwrap();
-        assert_eq!(study_v["ok"], true);
-        assert_eq!(
-            study_v["dossier"]["four_figure_categories"]
-                .as_array()
-                .map_or(0, Vec::len),
-            4
-        );
-
-        let ledger: IterationLedger = serde_json::from_slice(
-            &std::fs::read(paper_dir.join(".tofu/paper_iteration_ledger.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(ledger.current_generation, 2);
-        assert_eq!(ledger.post_mortems.len(), 1);
-        assert_eq!(
-            ledger.post_mortems[0].new_direction_hypothesis,
-            "Causal BF16 Rounding Conservation Law"
-        );
-    }
-
-    #[test]
-    fn extract_included_figure_paths_collects_main_and_input_figures() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paper = tmp.path().join("paper");
-        std::fs::create_dir_all(paper.join("figs")).unwrap();
-        std::fs::create_dir_all(paper.join("sections")).unwrap();
-        std::fs::write(paper.join("figs/fig1.pdf"), b"%PDF-1.4\n").unwrap();
-        std::fs::write(paper.join("figs/fig2.pdf"), b"%PDF-1.4\n").unwrap();
-        std::fs::write(
-            paper.join("sections/results.tex"),
-            "\\includegraphics[width=\\textwidth]{figs/fig2.pdf}\n",
-        )
-        .unwrap();
-        std::fs::write(
-            paper.join("main.tex"),
-            "% \\includegraphics{figs/ignored.pdf}\n\\includegraphics[width=\\textwidth]{figs/fig1}\n\\input{sections/results}\n",
-        )
-        .unwrap();
-        let figs = extract_included_figure_paths(&paper, &paper.join("main.tex"));
-        assert_eq!(
-            figs,
-            vec![paper.join("figs/fig1.pdf"), paper.join("figs/fig2.pdf")]
-        );
-    }
-
-    #[test]
-    fn extract_tex_from_arxiv_eprint_bytes_expands_gzipped_tar_inputs() {
-        use flate2::write::GzEncoder;
-        use flate2::Compression;
-        use std::io::Write as _;
-
-        fn append_tar_entry(buf: &mut Vec<u8>, name: &str, data: &[u8]) {
-            let mut hdr = [0u8; 512];
-            let nb = name.as_bytes();
-            hdr[..nb.len().min(100)].copy_from_slice(&nb[..nb.len().min(100)]);
-            hdr[100..107].copy_from_slice(b"0000644");
-            let size_oct = format!("{:011o}", data.len());
-            hdr[124..135].copy_from_slice(size_oct.as_bytes());
-            hdr[156] = b'0';
-            hdr[257..262].copy_from_slice(b"ustar");
-            buf.extend_from_slice(&hdr);
-            buf.extend_from_slice(data);
-            let pad = (512 - (data.len() % 512)) % 512;
-            buf.resize(buf.len() + pad, 0);
-        }
-
-        let mut tar = Vec::new();
-        append_tar_entry(
-            &mut tar,
-            "main.tex",
-            br"\documentclass{article}\begin{document}\begin{abstract}Clean summary.\end{abstract}\input{sections/intro}\end{document}",
-        );
-        append_tar_entry(
-            &mut tar,
-            "sections/intro.tex",
-            br"\section{Introduction}We present our method.",
-        );
-        tar.resize(tar.len() + 1024, 0);
-
-        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-        enc.write_all(&tar).unwrap();
-        let gz_bytes = enc.finish().unwrap();
-
-        let expanded = extract_tex_from_arxiv_eprint_bytes(&gz_bytes).expect("must extract tex");
-        assert!(expanded.contains("Clean summary."));
-        assert!(expanded.contains("We present our method."));
-    }
-
-    #[test]
-    fn missing_manuscript_placeholder_is_detected_and_normal_reject_is_preserved() {
-        let base_dims = PanelDimensionScores {
-            novelty_and_thesis: 1.0,
-            literature_and_positioning: 1.0,
-            technical_soundness: 1.0,
-            experimental_rigor: 1.0,
-            analysis_and_insight: 1.0,
-            figures_and_visual_clarity: 1.0,
-            writing_and_layout: 1.0,
-        };
-        let placeholder = PanelReviewerVerdict {
-            reviewer_id: "R2".into(),
-            role: "soundness".into(),
-            model_id: "subq-savant-1.4".into(),
-            creator_family: "opencode".into(),
-            provider_id: None,
-            vision_inspected: true,
-            venue_overall: 1.0,
-            confidence: 1.0,
-            decision: "borderline_reject".into(),
-            novelty_verdict: NoveltyVerdict::FatallyFlawed,
-            dimensions: base_dims.clone(),
-            section_audits: BTreeMap::new(),
-            strengths: vec![],
-            fatal_flaws: vec![
-                "No reviewable manuscript content is evidenced in the provided material.".into(),
-            ],
-            major_weaknesses: vec![],
-            minor_weaknesses: vec![],
-            missing_references: vec![],
-            recommended_action: Some(IterationAction::RestartFromScratch),
-            summary: "No paper was submitted for review.".into(),
-        };
-        assert!(is_missing_manuscript_placeholder(&placeholder));
-
-        let absent_placeholder = PanelReviewerVerdict {
-            model_id: "deepseek-v4.1-flash-1214".into(),
-            vision_inspected: false,
-            decision: "reject".into(),
-            fatal_flaws: vec![
-                "The manuscript is absent: no abstract, body sections, figures, tables, references, or appendix were provided, making the submission impossible to evaluate against CCF-A standards.".into(),
-            ],
-            summary: "No manuscript, figures, tables, references, or experimental details were included in the submission.".into(),
-            ..placeholder.clone()
-        };
-        assert!(is_missing_manuscript_placeholder(&absent_placeholder));
-
-        let real_reject = PanelReviewerVerdict {
-            fatal_flaws: vec!["Confounded horizon truncation across reasoning arms.".into()],
-            summary: "Clear writing but horizon confound weakens empirical attribution.".into(),
-            ..placeholder
-        };
-        assert!(!is_missing_manuscript_placeholder(&real_reject));
-    }
-
-    #[test]
-    fn missing_image_placeholder_and_degraded_novelty_guard_work_cleanly() {
-        assert!(is_missing_image_placeholder(&json!({
-            "reconstructed_mechanism": "Cannot assess because no image was provided.",
-            "ambiguities": ["No figure provided"]
-        })));
-        assert!(!is_missing_image_placeholder(&json!({
-            "reconstructed_mechanism": "Two-stage schema disclosure cuts prompt bloat by 71%.",
-            "ambiguities": ["Legend font slightly dense"]
-        })));
-
-        let mut v = json!({
-            "collision_severity": "fatal",
-            "verdict": "Unable to verify novelty because 0 papers retrieved."
-        });
-        cap_degraded_retrieval_prosecution(&mut v);
-        assert_eq!(v["collision_severity"], "inconclusive");
-        assert_eq!(v["retrieval_degraded"], true);
-
-        let rq = build_relaxed_topic_query(
-            "Two-Stage Lossless Schema Disclosure for Large-Catalog LLM Tool Calling",
-            "We reduce context bloat in tool calling.",
-        );
-        assert!(rq.contains("Schema") && rq.contains("Disclosure"));
-    }
-
-    #[test]
-    fn panel_snapshot_diff_tracks_uncommitted_manuscript_revisions() {
-        assert!(PANEL_REVIEW_MAX_TOKENS >= 16_384);
-        assert!(PANEL_SAC_MAX_TOKENS >= 16_384);
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir_all(dir.path().join("figures")).expect("figures dir");
-        std::fs::write(dir.path().join("main.tex"), "line1\nline2\n").expect("write main");
-        std::fs::write(dir.path().join("figures/fig1.pdf"), b"%PDF-1.4 v1").expect("write fig1");
-
-        save_panel_review_snapshot(dir.path());
-        let unchanged = capture_git_diff_stat(dir.path());
-        assert!(unchanged.contains("no manuscript .tex/.bib/.pdf changes"));
-
-        std::fs::write(
-            dir.path().join("main.tex"),
-            "line1\nline2\nline3\nline4\nline5\n",
-        )
-        .expect("update main");
-        std::fs::write(dir.path().join("figures/fig1.pdf"), b"%PDF-1.4 v2-updated")
-            .expect("update fig1");
-
-        let diff = capture_git_diff_stat(dir.path());
-        assert!(diff.contains("main.tex | MODIFIED (2 -> 5 lines, delta +3 lines"));
-        assert!(diff.contains("figures/fig1.pdf | MODIFIED (binary sha changed"));
-    }
-}
+#[path = "paper_panel_tests.rs"]
+mod tests;

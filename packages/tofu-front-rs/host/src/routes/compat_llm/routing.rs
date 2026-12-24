@@ -16,19 +16,21 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use tofu_model_routing::capability_rank::{load_cached_aa_snapshot, CapabilityGoal};
 use tofu_model_routing::domain::{NativeModelSelection, ProviderOfferingRef};
 use tofu_model_routing::health::{
     classify_failure, is_quota_exhausted_http_error, target_for_failure, HealthTarget,
 };
 use tofu_model_routing::native_route::{
-    capability_routes_for_authority, native_route_finalize, native_route_prepare,
+    capability_routes_for_authority_with_intelligence, native_route_finalize, native_route_prepare,
 };
 use tofu_model_routing::rate_limit::{
     parse_upstream_response_meta, resolve_exact_reset_at_ms, unwrap_provider_error_message,
 };
 use tofu_model_routing::selection::CompiledAuthority;
 use tofu_model_routing::traversal::{
-    compile_candidates, compile_fallbacks, diversify_fallback_candidates, CompileOptions,
+    compile_candidates, compile_fallbacks_with_intelligence,
+    diversify_fallback_candidates_with_intelligence, CompileOptions,
 };
 
 #[derive(Clone, Debug)]
@@ -232,6 +234,7 @@ pub(super) async fn resolve_compat_candidates(
                     allow_cross_model_fallback,
                 );
 
+                let aa_snapshot = load_cached_aa_snapshot(&routes.config_dir(), now);
                 let primary_selection = if let Some(m) =
                     req_model_trimmed.filter(|m| !is_abstract_model_alias(m))
                 {
@@ -249,28 +252,33 @@ pub(super) async fn resolve_compat_candidates(
                                 .ok()
                         })
                         .or_else(|| {
-                            capability_routes_for_authority(&authority, cap, &protocols, now)
-                                .ok()
-                                .and_then(|choices| {
-                                    choices.into_iter().find_map(|choice| {
-                                        let pid = choice["provider_id"].as_str()?;
-                                        let oid = choice["offering_id"].as_str()?;
-                                        Some(NativeModelSelection {
-                                            model: None,
-                                            provider_offering: Some(ProviderOfferingRef {
-                                                provider_id: pid.to_owned(),
-                                                offering_id: oid.to_owned(),
-                                            }),
-                                            preferred_provider_id: if !pref_provider_trimmed
-                                                .is_empty()
-                                            {
-                                                pref_provider_trimmed.to_owned()
-                                            } else {
-                                                pid.to_owned()
-                                            },
-                                        })
+                            capability_routes_for_authority_with_intelligence(
+                                &authority,
+                                cap,
+                                &protocols,
+                                now,
+                                aa_snapshot.as_deref(),
+                            )
+                            .ok()
+                            .and_then(|choices| {
+                                choices.into_iter().find_map(|choice| {
+                                    let pid = choice["provider_id"].as_str()?;
+                                    let oid = choice["offering_id"].as_str()?;
+                                    Some(NativeModelSelection {
+                                        model: None,
+                                        provider_offering: Some(ProviderOfferingRef {
+                                            provider_id: pid.to_owned(),
+                                            offering_id: oid.to_owned(),
+                                        }),
+                                        preferred_provider_id: if !pref_provider_trimmed.is_empty()
+                                        {
+                                            pref_provider_trimmed.to_owned()
+                                        } else {
+                                            pid.to_owned()
+                                        },
                                     })
                                 })
+                            })
                         })
                 };
 
@@ -311,20 +319,26 @@ pub(super) async fn resolve_compat_candidates(
                                 .first()
                                 .map(|c| c.score.provider_id.clone())
                                 .unwrap_or_else(|| pref_provider_trimmed.to_owned());
-                            if let Ok(fallbacks) = compile_fallbacks(
+                            if let Ok(fallbacks) = compile_fallbacks_with_intelligence(
                                 &authority,
                                 &selection,
                                 &options,
                                 Some(&mut health),
                                 &orig_provider,
                                 &[],
+                                aa_snapshot.as_deref(),
                             ) {
                                 // Deprioritize the primary candidate's provider and
-                                // interleave remaining healthy providers round-robin so a
-                                // 429/quota hit on an account/plan jumps straight to a
-                                // different source instead of retrying other models on it.
-                                let diversified =
-                                    diversify_fallback_candidates(fallbacks, &orig_provider, false);
+                                // interleave remaining healthy providers round-robin
+                                // inside capability tiers so frontier models always
+                                // precede dominated/superseded legacy models.
+                                let diversified = diversify_fallback_candidates_with_intelligence(
+                                    fallbacks,
+                                    &orig_provider,
+                                    CapabilityGoal::QualityFirst,
+                                    aa_snapshot.as_deref(),
+                                    now,
+                                );
                                 for fb in diversified {
                                     if !list.iter().any(|existing| {
                                         existing.score.deployment_id == fb.score.deployment_id

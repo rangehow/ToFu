@@ -32,8 +32,8 @@ use crate::engine::types::ToolRun;
 
 /// External storage page size contract for `project.dispatch.list`.
 const DISPATCH_LIST_PAGE_ROWS: usize = 64;
-const DAG_STATE_KEY: &str = "dagPump";
-const PENDING_EFFECTS_KEY: &str = "pendingDispatchEffects";
+use tofu_contracts::project_dispatch::HEAD_KEY_DAG_PUMP as DAG_STATE_KEY;
+use tofu_contracts::project_dispatch::HEAD_KEY_PENDING_DISPATCH_EFFECTS as PENDING_EFFECTS_KEY;
 
 fn dispatch_key_prefix(owner: u64, project_path: &str, collection: &str) -> String {
     format!(

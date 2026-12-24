@@ -103,6 +103,12 @@ that is rigorous instead of a vibe check.
 - All three tools are **read-only** (no write partition, no approval gate);
   the handler reuses `paper_build`'s document resolution and receipt lookup.
 
+## Reader-first comparisons
+
+A valid build can still obscure a claim. Section drafting and revision favor direct sentences, essential assumptions and one comparison per table. Keep adverse results and material costs visible. Link full derivations and secondary measurements in the appendix rather than dropping evidence. The prose lint checks Unicode and TeX em dashes and symbol-heavy formal statements before the appendix, not a global equation quota.
+
+Wide booktabs comparisons flag repeated timing units on uncertainty estimates. Move the unit to the header and define the uncertainty once. Figure authoring and blind review check panel gutters and usable axis width at print size. Finer ticks alone do not spread the data. The PDF graphic audit also checks vertical strokes of open vector annotations against numeric labels. It cannot infer occlusion from raster pixels or certify layouts without a rendered proof.
+
 ## Alternatives considered
 
 - **Subprocess TeXtidote/chktex**: extra install for every user, Java/
@@ -151,7 +157,7 @@ that is rigorous instead of a vibe check.
 - The scanner keeps complete TeX math spans intact through cleanup and sentence selection. Section bodies start after the closing brace of the heading. Floats contribute captions through the gallery and stay out of the section excerpt. The first step links to the source of the abstract when that supplies the excerpt. A method requires a matching heading or a figure. Missing evidence is shown explicitly.
 - The results step needs a matching section or an actual table. A conclusion alone leaves it empty. A PDF without TeX sources has no source-check verdict, so `passed_checks` stays false even when a review provides a score. Both the project showcase and Paper Mode distinguish this unverified state from a passed source check. Blockers and warnings take precedence over an empty check list. A source check does not establish experimental reproducibility.
 - Switching or reloading a manuscript invalidates its report, review, rebuttal, Q&A, viewer and derived caches through the library selection revision. A refresh can replace PDF bytes at the same URL. Late observer callbacks and hydration results cannot update the new selection.
-- `packages/tofu-front-rs/host/src/routes/paper/project_overview.rs` publishes the authenticated overview routes registered in `packages/tofu-api-contracts/src/route_registry/paper_and_research.rs` and `contracts/api_v1.paths.yaml`:
+- `packages/tofu-front-rs/host/src/routes/paper/project_overview.rs` publishes the authenticated overview routes registered in `packages/tofu-api-contracts/src/route_registry/paper_and_research.rs` and `contracts/api_v1_paths/`:
   - `GET /api/v4/projects/{project_id}/paper-overview` (deterministic `ETag`/`304 Not Modified`, owner/tenant authorization seam)
   - `GET /api/v4/paper/projects` (active paper-iteration project summaries for the Paper Mode quick-switcher)
   - `GET /api/v4/paper/project-asset` (path-confined, symlink-refusing PDF/figure/source serving with MIME allowlist, `X-Content-Type-Options: nosniff`, SVG sandbox CSP, and HTTP `Range` 206 support)

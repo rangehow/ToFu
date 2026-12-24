@@ -16,12 +16,12 @@ artifact is byte-for-byte fresh against its canonical contracts.
 Authority by surface:
 
 - **HTTP surface (`contracts/api_v1.yaml`)**: generated OpenAPI 3.1 document.
-  Never edit it; edit `contracts/api_v1.paths.yaml` (paths/operations) and
+  Never edit it; edit `contracts/api_v1_paths/` (paths/operations) and
   `packages/tofu-api-contracts/src/openapi_components.rs` (components) instead.
   OpenAPI paths use `{parameter}`; route rules use `<parameter>` in
   `route_registry.rs`. Generated `OPERATIONS` is the runtime registration table
   consumed by authz and the debug dispatch fence.
-- **HTTP paths (`contracts/api_v1.paths.yaml`)**: hand-authored paths,
+- **HTTP paths (`contracts/api_v1_paths/`)**: hand-authored paths,
   parameters, request/response documents and descriptions. It contains only a
   component marker; `make contracts` renders the full `api_v1.yaml` by injecting
   the Rust component registry.
@@ -66,8 +66,8 @@ Authority by surface:
 
 | Canonical contract(s) | Generated consumer(s) |
 |---|---|
-| `contracts/api_v1.paths.yaml` + `packages/tofu-api-contracts/src/openapi_components.rs` | `contracts/api_v1.yaml` |
-| `packages/tofu-api-contracts/src/route_registry.rs` + `contracts/api_v1.paths.yaml` | `packages/tofu-api-contracts/src/generated_api_v1.rs`, `contracts/api_endpoint_index_v1.json` |
+| `contracts/api_v1_paths/` + `packages/tofu-api-contracts/src/openapi_components.rs` | `contracts/api_v1.yaml` |
+| `packages/tofu-api-contracts/src/route_registry.rs` + `contracts/api_v1_paths/` | `packages/tofu-api-contracts/src/generated_api_v1.rs`, `contracts/api_endpoint_index_v1.json` |
 | `contracts/events_v1.json` | `packages/tofu-contracts/src/generated_events_v1.rs`, `frontend/src/api/event-contract.generated.ts` |
 | `contracts/events_v1.json` + `contracts/conversation_sync_v3.yaml` | `contracts/fixtures/events/*.json` (71), `contracts/fixtures/push/*.json` (37), `contracts/fixtures/sync_v3/*.json` (9) |
 | `contracts/storage_operations_v1.json` | `packages/tofu-contracts/src/generated_storage_operations.rs` |

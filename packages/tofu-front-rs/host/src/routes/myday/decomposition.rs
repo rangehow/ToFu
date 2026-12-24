@@ -251,9 +251,11 @@ async fn authorized_text_target_with_health(
     resolver_present: bool,
     route_health: &crate::routes::SharedOwnerRouteHealth,
 ) -> Result<TextTarget, Failure> {
+    use tofu_model_routing::capability_rank::load_cached_aa_snapshot;
     use tofu_model_routing::domain::{NativeModelSelection, ProviderOfferingRef};
     use tofu_model_routing::native_route::{
-        capability_routes_for_authority, native_route_finalize, native_route_prepare,
+        capability_routes_for_authority_with_intelligence, native_route_finalize,
+        native_route_prepare,
     };
     use tofu_model_routing::selection::CompiledAuthority;
     use tofu_model_routing::traversal::{compile_candidates, CompileOptions};
@@ -284,11 +286,13 @@ async fn authorized_text_target_with_health(
         health_now: Some(now),
         ..CompileOptions::default()
     };
-    let supported = capability_routes_for_authority(
+    let aa_snapshot = load_cached_aa_snapshot(config, options.now);
+    let supported = capability_routes_for_authority_with_intelligence(
         &authority,
         "text",
         &options.required_protocols,
         options.now,
+        aa_snapshot.as_deref(),
     )
     .map_err(|_| unavailable.clone())?;
     let mut stopped = false;

@@ -455,6 +455,124 @@ fn inc_rejection(rejections: &mut BTreeMap<String, i64>, reason: &str) {
     *rejections.entry(reason.to_owned()).or_insert(0) += 1;
 }
 
+fn extract_pricing_sum(pricing_val: Option<&Value>) -> Result<Option<f64>, RoutingError> {
+    let Some(pricing) = pricing_val.and_then(as_plain_object) else {
+        return Ok(None);
+    };
+    let has_input = pricing.get("input").is_some_and(|v| !v.is_null());
+    let has_output = pricing.get("output").is_some_and(|v| !v.is_null());
+    if !has_input && !has_output {
+        return Ok(None);
+    }
+    let input = py_float_or_zero(pricing.get("input"))?;
+    let output = py_float_or_zero(pricing.get("output"))?;
+    if !input.is_finite() || !output.is_finite() || input < 0.0 || output < 0.0 {
+        return Ok(None);
+    }
+    Ok(Some(input + output))
+}
+
+/// Resolve the effective comparable price (`input + output` per 1M tokens) for
+/// one offering, falling back from `offering.actual_pricing` to official
+/// `model.list_pricing`, and returning `0.0` ONLY when explicitly declared free
+/// (`free_tier: true` / `service_tier: "free"`).
+///
+/// Missing/unknown pricing returns `f64::INFINITY` so unpriced models (such as
+/// freshly discovered `-fast` variants lacking published rates) are NEVER
+/// treated as `$0.0` free models cheaper than priced standard models.
+pub fn effective_candidate_price(
+    offering: &Map<String, Value>,
+    model: Option<&Value>,
+) -> Result<f64, RoutingError> {
+    if let Some(sum) = extract_pricing_sum(offering.get("actual_pricing"))? {
+        return Ok(sum);
+    }
+    if let Some(sum) = extract_pricing_sum(model.and_then(|m| m.get("list_pricing")))? {
+        return Ok(sum);
+    }
+    if offering.get("free_tier").and_then(Value::as_bool) == Some(true)
+        || offering.get("service_tier").and_then(Value::as_str) == Some("free")
+    {
+        return Ok(0.0);
+    }
+    Ok(f64::INFINITY)
+}
+
+/// Zero-clone check over raw Offering/Model maps for whether a candidate names
+/// a speed-premium / accelerated variant (`-fast`, `-highspeed`, etc.) that is
+/// NOT explicitly marked free or `"cheap"`.
+pub fn is_speed_premium_offering_map(
+    model_id: &str,
+    offering: Option<&Map<String, Value>>,
+    model: Option<&Map<String, Value>>,
+) -> bool {
+    if !crate::creator_identity::is_speed_premium_model_id(model_id) {
+        return false;
+    }
+    if let Some(off_obj) = offering {
+        if off_obj.get("free_tier").and_then(Value::as_bool) == Some(true)
+            || off_obj.get("service_tier").and_then(Value::as_str) == Some("free")
+        {
+            return false;
+        }
+        if contains_str(off_obj.get("capabilities"), "cheap") {
+            return false;
+        }
+    }
+    if let Some(m_obj) = model {
+        if contains_str(m_obj.get("capabilities"), "cheap") {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when a candidate offering names a speed-premium / accelerated variant
+/// (`-fast`, `-highspeed`, etc.) that is NOT explicitly marked free or `"cheap"`.
+pub fn is_speed_premium_candidate(model_id: &str, offering: &Value, model: Option<&Value>) -> bool {
+    is_speed_premium_offering_map(
+        model_id,
+        as_plain_object(offering),
+        model.and_then(as_plain_object),
+    )
+}
+
+fn candidate_model_id(cand: &CompiledCandidate) -> &str {
+    cand.model
+        .as_ref()
+        .and_then(|m| m.get("model_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            cand.offering
+                .get("model")
+                .and_then(|m| m.get("model_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            cand.offering
+                .get("pending_model_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            cand.deployment
+                .get("wire_model_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("")
+}
+
+fn candidate_is_speed_premium(cand: &CompiledCandidate) -> bool {
+    is_speed_premium_candidate(
+        candidate_model_id(cand),
+        &cand.offering,
+        cand.model.as_ref(),
+    )
+}
+
 /// Core traversal of offerings × deployments × credentials × accounts (unsorted).
 pub fn traverse_candidates(
     authority: &CompiledAuthority,
@@ -609,10 +727,7 @@ pub fn traverse_candidates(
             subscriptions::channel_tier(&provider_id, &authority.plan_subscription_ids);
         let offering_priority = py_int_or(off_obj.get("priority"), 100);
         let price = LazyCell::new(|| -> Result<f64, RoutingError> {
-            let pricing = off_obj.get("actual_pricing").and_then(as_plain_object);
-            let input = py_float_or_zero(pricing.and_then(|p| p.get("input")))?;
-            let output = py_float_or_zero(pricing.and_then(|p| p.get("output")))?;
-            Ok(input + output)
+            effective_candidate_price(off_obj, bound_model.or(target_model_row))
         });
 
         for deployment in deployments {
@@ -951,6 +1066,8 @@ pub fn compile_fallbacks(
             } else {
                 1u8
             };
+        let a_speed = candidate_is_speed_premium(a);
+        let b_speed = candidate_is_speed_premium(b);
         let a_qual = a
             .model
             .as_ref()
@@ -963,7 +1080,9 @@ pub fn compile_fallbacks(
             .unwrap_or(0.0);
         a_orig
             .cmp(&b_orig)
+            .then_with(|| a_speed.cmp(&b_speed))
             .then_with(|| (-a_qual).total_cmp(&(-b_qual)))
+            .then_with(|| a.score.price_score.total_cmp(&b.score.price_score))
             .then_with(|| a.score.cmp_score(&b.score))
     });
     if let Some(limit) = opts.max_candidates {
@@ -1116,49 +1235,55 @@ pub fn compile_cost_optimal_fallbacks(
         all_candidates.retain(|c| !is_auto_admitted_offering(&c.offering));
     }
 
-    let mut keyed: Vec<(CompiledCandidate, f64, (u16, u8, u8))> = all_candidates
+    let mut keyed: Vec<(CompiledCandidate, bool, f64, (u16, u8, u8))> = all_candidates
         .into_iter()
         .map(|cand| {
+            let speed_premium = candidate_is_speed_premium(&cand);
             let qual = cand
                 .model
                 .as_ref()
                 .and_then(|m| py_float_or_zero(m.get("quality_rank")).ok())
                 .unwrap_or(0.0);
             let rel = candidate_release_date_key(&cand);
-            (cand, qual, rel)
+            (cand, speed_premium, qual, rel)
         })
         .collect();
 
-    keyed.sort_by(|(a, a_qual, a_rel), (b, b_qual, b_rel)| {
+    keyed.sort_by(|(a, a_speed, a_qual, a_rel), (b, b_speed, b_qual, b_rel)| {
         if prefer_cheap_fast {
             // For explicitly low-cost background workloads (compaction,
-            // watchdog, bulk_free): prefer lower channel tier (free/subscription),
-            // lower price, faster latency, then higher quality_rank and newer
-            // release generation.
-            a.score
-                .channel_tier
-                .cmp(&b.score.channel_tier)
+            // watchdog, bulk_free): prefer standard models ahead of
+            // speed-premium (-fast/-highspeed) variants, lower channel tier
+            // (free/subscription), lower known price (unpriced = INFINITY),
+            // faster latency, then higher quality_rank and newer generation.
+            a_speed
+                .cmp(b_speed)
+                .then_with(|| a.score.channel_tier.cmp(&b.score.channel_tier))
                 .then_with(|| a.score.price_score.total_cmp(&b.score.price_score))
                 .then_with(|| a.score.latency.total_cmp(&b.score.latency))
                 .then_with(|| (-a_qual).total_cmp(&(-b_qual)))
                 .then_with(|| b_rel.cmp(a_rel))
                 .then_with(|| a.score.cmp_score(&b.score))
         } else {
-            // For flagship / general autonomous workloads: prefer highest
-            // quality_rank first, then healthier/cheaper supply channel tier,
-            // then newer release generation (preventing equal-quality-rank
-            // legacy bargain models from outranking current-generation models
-            // solely on lower list price), then latency and price.
-            (-a_qual)
-                .total_cmp(&(-b_qual))
+            // For flagship / general autonomous workloads: prefer standard
+            // models strictly ahead of speed-premium (-fast/-highspeed)
+            // variants, then highest quality_rank, healthier/cheaper supply
+            // channel tier, newer release generation (preventing legacy
+            // bargain models from outranking current-generation models at
+            // equal quality_rank), then CHEAPER KNOWN PRICE ahead of
+            // latency (unpriced = INFINITY so unpriced models never beat
+            // priced peers).
+            a_speed
+                .cmp(b_speed)
+                .then_with(|| (-a_qual).total_cmp(&(-b_qual)))
                 .then_with(|| a.score.channel_tier.cmp(&b.score.channel_tier))
                 .then_with(|| b_rel.cmp(a_rel))
-                .then_with(|| a.score.latency.total_cmp(&b.score.latency))
                 .then_with(|| a.score.price_score.total_cmp(&b.score.price_score))
+                .then_with(|| a.score.latency.total_cmp(&b.score.latency))
                 .then_with(|| a.score.cmp_score(&b.score))
         }
     });
-    let all_candidates: Vec<CompiledCandidate> = keyed.into_iter().map(|(c, _, _)| c).collect();
+    let all_candidates: Vec<CompiledCandidate> = keyed.into_iter().map(|(c, _, _, _)| c).collect();
 
     let deprioritized = failed_selection.preferred_provider_id.trim();
     let mut diversified =
@@ -1193,8 +1318,8 @@ pub fn diversify_fallback_candidates(
 
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     enum BucketKey {
-        Tier(u8),
-        QualityAndTier(u64, u8),
+        Tier(bool, u8),
+        QualityAndTier(bool, u64, u8),
     }
 
     // Each index retains first appearance in the already ranked input.
@@ -1202,8 +1327,9 @@ pub fn diversify_fallback_candidates(
     type Providers = IndexMap<String, Slots>;
 
     let bucket_of = |c: &CompiledCandidate| -> BucketKey {
+        let speed_premium = candidate_is_speed_premium(c);
         if group_by_channel_tier {
-            BucketKey::Tier(c.score.channel_tier)
+            BucketKey::Tier(speed_premium, c.score.channel_tier)
         } else {
             let qual = c
                 .model
@@ -1211,7 +1337,7 @@ pub fn diversify_fallback_candidates(
                 .and_then(|m| py_float_or_zero(m.get("quality_rank")).ok())
                 .unwrap_or(0.0);
             let normalized = if qual == 0.0 { 0.0 } else { qual };
-            BucketKey::QualityAndTier(normalized.to_bits(), c.score.channel_tier)
+            BucketKey::QualityAndTier(speed_premium, normalized.to_bits(), c.score.channel_tier)
         }
     };
 
@@ -2317,6 +2443,244 @@ mod tests {
                 "gemini-3.8-flash",
                 "gemini-4-neon",
                 "gemini-future-preview",
+            ]
+        );
+    }
+
+    #[test]
+    fn cost_optimal_fallbacks_treat_unpriced_as_unknown_prefer_cheaper_equal_peers_and_demote_speed_premium(
+    ) {
+        // Reproduces live project failover hitting unpriced/expensive `-fast`
+        // models (`deepseek-v4.1-flash-fast`, `kimi-k3.1-pro-fast`) ahead of
+        // cheaper standard peers:
+        // 1. Missing `actual_pricing` falls back to `model.list_pricing`, and
+        //    models with neither (and not `free_tier`) get `f64::INFINITY`
+        //    instead of `$0.0`.
+        // 2. Speed-premium variants (`-fast`, `-highspeed`) always sort behind
+        //    healthy standard models even with higher `quality_rank`, lower
+        //    latency, or on another provider during round-robin diversification,
+        //    while staying available at the tail if every standard model fails.
+        // 3. Equal-quality, equal-tier, equal-generation standard models rank
+        //    strictly by lower known price ahead of latency, while xAI budget
+        //    `grok-4.1-fast` is NOT falsely penalized as speed-premium.
+        let authority = CompiledAuthority::from_normalized(json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [
+                {"creator_id": "deepseek", "name": "DeepSeek"},
+                {"creator_id": "moonshot", "name": "Moonshot"},
+                {"creator_id": "openai", "name": "OpenAI"},
+                {"creator_id": "xai", "name": "xAI"}
+            ],
+            "models": [
+                {
+                    "creator_id": "openai",
+                    "model_id": "gpt-primary",
+                    "capabilities": ["text"],
+                    "context_window": 200_000,
+                    "quality_rank": 90.0
+                },
+                {
+                    "creator_id": "deepseek",
+                    "model_id": "deepseek-v4.1-flash-fast",
+                    "capabilities": ["text"],
+                    "context_window": 1_000_000,
+                    "quality_rank": 99.0,
+                    "registration_metadata": {"release_date": "2026-12-14"}
+                },
+                {
+                    "creator_id": "moonshot",
+                    "model_id": "kimi-k2.7-code-highspeed",
+                    "capabilities": ["text"],
+                    "context_window": 262_144,
+                    "quality_rank": 95.0,
+                    "list_pricing": {"input": 0.95, "output": 8.0, "currency": "USD"},
+                    "registration_metadata": {"release_date": "2026-12-14"}
+                },
+                {
+                    "creator_id": "moonshot",
+                    "model_id": "peer-expensive",
+                    "capabilities": ["text"],
+                    "context_window": 200_000,
+                    "quality_rank": 50.0,
+                    "list_pricing": {"input": 5.0, "output": 25.0, "currency": "USD"},
+                    "registration_metadata": {"release_date": "2026-12-14"}
+                },
+                {
+                    "creator_id": "deepseek",
+                    "model_id": "peer-cheap",
+                    "capabilities": ["text"],
+                    "context_window": 200_000,
+                    "quality_rank": 50.0,
+                    "list_pricing": {"input": 0.15, "output": 0.60, "currency": "USD"},
+                    "registration_metadata": {"release_date": "2026-12-14"}
+                },
+                {
+                    "creator_id": "deepseek",
+                    "model_id": "peer-unpriced",
+                    "capabilities": ["text"],
+                    "context_window": 200_000,
+                    "quality_rank": 50.0,
+                    "registration_metadata": {"release_date": "2026-12-14"}
+                },
+                {
+                    "creator_id": "xai",
+                    "model_id": "grok-4.1-fast",
+                    "capabilities": ["text"],
+                    "context_window": 200_000,
+                    "quality_rank": 50.0,
+                    "list_pricing": {"input": 0.20, "output": 0.50, "currency": "USD"},
+                    "registration_metadata": {"release_date": "2026-12-14"}
+                }
+            ],
+            "providers": [
+                {"provider_id": "opencode_go", "name": "OpenCode Go", "scope": "public"},
+                {"provider_id": "kimi_code", "name": "Kimi Code", "scope": "public"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa-oc", "provider_id": "opencode_go", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa-kc", "provider_id": "kimi_code", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c-oc", "provider_access_id": "pa-oc", "base_url": "https://opencode.ai/v1", "protocol": "openai_chat", "enabled": true, "priority": 100},
+                {"connection_id": "c-kc", "provider_access_id": "pa-kc", "base_url": "https://api.kimi.example/v1", "protocol": "openai_chat", "enabled": true, "priority": 100}
+            ],
+            "credentials": [
+                {
+                    "credential_id": "k-oc",
+                    "provider_access_id": "pa-oc",
+                    "kind": "api_key",
+                    "secret_reference": "s-oc",
+                    "enabled": true,
+                    "authorization": {
+                        "connection_ids": ["c-oc"],
+                        "models": [
+                            {"creator_id": "openai", "model_id": "gpt-primary"},
+                            {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-fast"},
+                            {"creator_id": "moonshot", "model_id": "peer-expensive"},
+                            {"creator_id": "deepseek", "model_id": "peer-cheap"},
+                            {"creator_id": "deepseek", "model_id": "peer-unpriced"},
+                            {"creator_id": "xai", "model_id": "grok-4.1-fast"}
+                        ]
+                    }
+                },
+                {
+                    "credential_id": "k-kc",
+                    "provider_access_id": "pa-kc",
+                    "kind": "api_key",
+                    "secret_reference": "s-kc",
+                    "enabled": true,
+                    "authorization": {
+                        "connection_ids": ["c-kc"],
+                        "models": [
+                            {"creator_id": "moonshot", "model_id": "kimi-k2.7-code-highspeed"}
+                        ]
+                    }
+                }
+            ],
+            "offerings": [
+                {"offering_id": "off-prim", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-primary"}, "capabilities": ["text"], "context_window": 200_000, "enabled": true, "stale": false, "priority": 100},
+                {"offering_id": "off-ds-fast", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-fast"}, "capabilities": ["text"], "context_window": 1_000_000, "enabled": true, "stale": false, "priority": 1, "latency_ms": 10.0},
+                {"offering_id": "off-kimi-hs", "provider_access_id": "pa-kc", "identity_state": "confirmed", "model": {"creator_id": "moonshot", "model_id": "kimi-k2.7-code-highspeed"}, "capabilities": ["text"], "context_window": 262_144, "enabled": true, "stale": false, "priority": 1, "latency_ms": 20.0},
+                {"offering_id": "off-exp", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "moonshot", "model_id": "peer-expensive"}, "capabilities": ["text"], "context_window": 200_000, "enabled": true, "stale": false, "priority": 10, "latency_ms": 50.0},
+                {"offering_id": "off-cheap", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "deepseek", "model_id": "peer-cheap"}, "capabilities": ["text"], "context_window": 200_000, "enabled": true, "stale": false, "priority": 100, "latency_ms": 400.0},
+                {"offering_id": "off-unp", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "deepseek", "model_id": "peer-unpriced"}, "capabilities": ["text"], "context_window": 200_000, "enabled": true, "stale": false, "priority": 1, "latency_ms": 5.0},
+                {"offering_id": "off-grok", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "xai", "model_id": "grok-4.1-fast"}, "capabilities": ["text"], "context_window": 200_000, "enabled": true, "stale": false, "priority": 100, "latency_ms": 500.0}
+            ],
+            "deployments": [
+                {"deployment_id": "d-prim", "offering_id": "off-prim", "connection_id": "c-oc", "wire_model_id": "gpt-primary", "priority": 100},
+                {"deployment_id": "d-ds-fast", "offering_id": "off-ds-fast", "connection_id": "c-oc", "wire_model_id": "deepseek-v4.1-flash-fast", "priority": 1},
+                {"deployment_id": "d-kimi-hs", "offering_id": "off-kimi-hs", "connection_id": "c-kc", "wire_model_id": "kimi-k2.7-code-highspeed", "priority": 1},
+                {"deployment_id": "d-exp", "offering_id": "off-exp", "connection_id": "c-oc", "wire_model_id": "peer-expensive", "priority": 10},
+                {"deployment_id": "d-cheap", "offering_id": "off-cheap", "connection_id": "c-oc", "wire_model_id": "peer-cheap", "priority": 100},
+                {"deployment_id": "d-unp", "offering_id": "off-unp", "connection_id": "c-oc", "wire_model_id": "peer-unpriced", "priority": 1},
+                {"deployment_id": "d-grok", "offering_id": "off-grok", "connection_id": "c-oc", "wire_model_id": "grok-4.1-fast", "priority": 100}
+            ]
+        })).expect("compiled authority");
+        let failed = NativeModelSelection {
+            model: Some(ModelRef {
+                creator_id: "openai".into(),
+                model_id: "gpt-primary".into(),
+            }),
+            provider_offering: None,
+            preferred_provider_id: String::new(),
+        };
+        let opts = CompileOptions {
+            required_capabilities: vec!["text".into()],
+            now: 1_800_000_000.0,
+            ..Default::default()
+        };
+
+        let general =
+            compile_cost_optimal_fallbacks(&authority, &failed, &opts, None, &[], false).unwrap();
+        let general_ids: Vec<&str> = general
+            .iter()
+            .filter_map(|c| c.model.as_ref()?.get("model_id")?.as_str())
+            .collect();
+        // Standard models sorted by known price (`grok-4.1-fast` $0.70 < `peer-cheap` $0.75
+        // < `peer-expensive` $30.00 < `peer-unpriced` INFINITY), and BOTH speed-premium
+        // variants (`deepseek-v4.1-flash-fast`, `kimi-k2.7-code-highspeed`) strictly at the
+        // tail despite higher quality_rank, lower latency, and another provider.
+        assert_eq!(
+            general_ids,
+            vec![
+                "grok-4.1-fast",
+                "peer-cheap",
+                "peer-expensive",
+                "peer-unpriced",
+                "deepseek-v4.1-flash-fast",
+                "kimi-k2.7-code-highspeed",
+            ]
+        );
+        // Unpriced candidate reports `price_score = INFINITY` (serialized as `null`, never `0.0`).
+        let unpriced = general
+            .iter()
+            .find(|c| {
+                c.model
+                    .as_ref()
+                    .and_then(|m| m.get("model_id"))
+                    .and_then(Value::as_str)
+                    == Some("peer-unpriced")
+            })
+            .unwrap();
+        assert!(unpriced.score.price_score.is_infinite());
+        assert!(unpriced.score.to_json_array()[8].is_null());
+
+        // Cheap mode also demotes speed-premium and ranks priced cheaper models before unpriced.
+        let cheap =
+            compile_cost_optimal_fallbacks(&authority, &failed, &opts, None, &[], true).unwrap();
+        let cheap_ids: Vec<&str> = cheap
+            .iter()
+            .filter_map(|c| c.model.as_ref()?.get("model_id")?.as_str())
+            .collect();
+        assert_eq!(
+            cheap_ids,
+            vec![
+                "grok-4.1-fast",
+                "peer-cheap",
+                "peer-expensive",
+                "peer-unpriced",
+                "kimi-k2.7-code-highspeed",
+                "deepseek-v4.1-flash-fast",
+            ]
+        );
+
+        // `compile_fallbacks` (OpenAI-compat `/v1/*`) also keeps standard models ahead of
+        // speed-premium variants and prefers cheaper priced peers at equal quality.
+        let compat = compile_fallbacks(&authority, &failed, &opts, None, "", &[]).unwrap();
+        let compat_ids: Vec<&str> = compat
+            .iter()
+            .filter_map(|c| c.model.as_ref()?.get("model_id")?.as_str())
+            .collect();
+        assert_eq!(
+            compat_ids,
+            vec![
+                "grok-4.1-fast",
+                "peer-cheap",
+                "peer-expensive",
+                "peer-unpriced",
+                "deepseek-v4.1-flash-fast",
+                "kimi-k2.7-code-highspeed",
             ]
         );
     }

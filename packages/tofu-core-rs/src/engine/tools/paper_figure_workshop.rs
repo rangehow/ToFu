@@ -727,7 +727,11 @@ pub(super) fn run_dual_channel_visual_audit_for_figure(
         if let Some(g) = grounded_v {
             defects.extend(parse_string_vec(g.get("visual_defects")));
             fixes.extend(parse_string_vec(g.get("actionable_fixes")));
-            mismatches.extend(parse_string_vec(g.get("factual_mismatches")));
+            mismatches.extend(
+                parse_string_vec(g.get("factual_mismatches"))
+                    .into_iter()
+                    .filter(|s| !is_affirmative_no_mismatch(s)),
+            );
         }
         DualChannelJudgeVerdict {
             judge_model: model_id,
@@ -2480,4 +2484,37 @@ pub(super) fn run_autonomous_figure_workshop(
         "revision_rounds_run": manifest.synthesis_revisions.len(),
     });
     Ok((out.to_string(), staged))
+}
+
+fn is_affirmative_no_mismatch(entry: &str) -> bool {
+    let low = entry.trim().to_ascii_lowercase();
+    low.is_empty()
+        || matches!(
+            low.as_str(),
+            "none" | "n/a" | "na" | "nil" | "no mismatches" | "no mismatch"
+        )
+        || low.starts_with("no contradicting")
+        || low.starts_with("no factual mismatch")
+        || low.starts_with("no numerical mismatch")
+        || low.starts_with("no mismatch")
+        || low.starts_with("no inconsistency")
+        || low.starts_with("no inconsistencies")
+        || low.starts_with("all values match")
+        || low.starts_with("all numbers match")
+}
+
+#[cfg(test)]
+mod workshop_mismatch_filter_tests {
+    use super::is_affirmative_no_mismatch;
+
+    #[test]
+    fn filters_affirmative_no_mismatch_notes_but_preserves_real_defects() {
+        assert!(is_affirmative_no_mismatch(
+            "No contradicting EM numbers: all ToolHop values match the manuscript tables."
+        ));
+        assert!(is_affirmative_no_mismatch("None"));
+        assert!(!is_affirmative_no_mismatch(
+            "Panel (b) labels fixed beta = 0.95 as 19.5% EM while the table shows 19.4%."
+        ));
+    }
 }

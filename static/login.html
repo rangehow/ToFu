@@ -563,7 +563,13 @@
       if (!response.ok) return false;
       return response.json().then(function (payload) {
         var data = unwrapV4(payload) || {};
-        return data.authenticated === true;
+        if (data.authenticated !== true) return false;
+        // Open-mode synthetic local access (key_id === "local") is NOT an
+        // explicit login session and must never bounce visitors off /login.
+        var keyId = data.principal && typeof data.principal.key_id === 'string'
+          ? data.principal.key_id
+          : '';
+        return keyId !== '' && keyId !== 'local';
       });
     }).catch(function () { return false; });
   }

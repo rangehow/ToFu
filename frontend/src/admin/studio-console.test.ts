@@ -149,14 +149,18 @@ describe('studio commercial admin console', () => {
     root.remove();
   });
 
-  it('offers one-click graphical private-mode unlock when open mode blocks issuer console', async () => {
+  it('authenticates inline before switching open mode to private and unlocks in place without redirecting', async () => {
     const { ApiError } = await import('../api/transport');
     const root = document.createElement('div');
     document.body.replaceChildren(root);
+    const login = vi.fn(async () => ({ ok: true }));
     const setAuthMode = vi.fn(async () => ({ mode: 'private' as const }));
     const navigate = vi.fn();
+    const overview = vi.fn()
+      .mockRejectedValueOnce(new ApiError('forbidden', { status: 403, code: 'license_private_issuer_required' }))
+      .mockResolvedValueOnce(sampleOverview(true));
     const ctrl = mountStudioAdminConsole(root, {
-      overview: vi.fn().mockRejectedValue(new ApiError('forbidden', { status: 403, code: 'license_private_issuer_required' })),
+      overview,
       initKey: vi.fn(),
       mint: vi.fn(),
       fulfill: vi.fn(),
@@ -168,20 +172,24 @@ describe('studio commercial admin console', () => {
         owner_email: 'owner@example.com',
         owner_password_configured: true,
       })),
+      login,
       setAuthMode,
       setOwnerCredentials: vi.fn(),
       navigate,
     });
 
     await ctrl.refresh();
-    await vi.waitFor(() => expect(root.querySelector('[data-studio-enable-private]')).not.toBeNull());
-    expect(root.textContent).toContain('owner@example.com');
+    await vi.waitFor(() => expect(root.querySelector('[data-studio-inline-login]')).not.toBeNull());
+    expect(root.querySelector<HTMLInputElement>('[name="login_email"]')?.value).toBe('owner@example.com');
 
-    root.querySelector<HTMLButtonElement>('[data-studio-enable-private]')!.click();
+    root.querySelector<HTMLInputElement>('[name="login_password"]')!.value = 'secret-pass-123';
+    root.querySelector<HTMLButtonElement>('[data-studio-inline-login]')!.click();
     await vi.waitFor(() => {
+      expect(login).toHaveBeenCalledWith({ email: 'owner@example.com', password: 'secret-pass-123' });
       expect(setAuthMode).toHaveBeenCalledWith('private');
-      expect(navigate).toHaveBeenCalledWith(expect.stringMatching(/^\/login\?next=%2Fadmin/));
+      expect(root.querySelector('[data-studio-mint-submit]')).not.toBeNull();
     });
+    expect(navigate).not.toHaveBeenCalled();
     root.remove();
   });
 

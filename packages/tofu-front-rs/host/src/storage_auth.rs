@@ -847,7 +847,13 @@ impl Drop for AsyncInflightLeaderGuard {
 
 pub struct AuthGate {
     validator: Arc<dyn CredentialValidator>,
-    mode: AuthMode,
+    /// `Some(mode)` pins a fixed policy (tests and explicit overrides);
+    /// `None` resolves `AuthMode::current()` live (with exact `(mtime, len)`
+    /// caching on `auth.json`) so runtime `PUT /api/v4/auth/mode` changes
+    /// take effect immediately without restarting `tofu-server`.
+    fixed_mode: Option<AuthMode>,
+    /// Optional explicit `auth.json` override used by live-reload tests.
+    live_auth_path: Option<std::path::PathBuf>,
     open_allow_remote: bool,
     open_mode_admin: AuthContext,
     /// One-shot capability handed by the native desktop launcher to its own
@@ -866,7 +872,17 @@ pub struct AuthGate {
 
 impl AuthGate {
     pub fn new(validator: Arc<dyn CredentialValidator>) -> Self {
-        Self::with_policy(validator, AuthMode::current(), open_mode_allows_remote())
+        Self {
+            validator,
+            fixed_mode: None,
+            live_auth_path: None,
+            open_allow_remote: open_mode_allows_remote(),
+            open_mode_admin: local_admin_context(),
+            process_agent_token: None,
+            protected_hosts: ProtectedHosts::default(),
+            touch_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TOUCHES)),
+            async_inflight: Arc::new(Mutex::new(BTreeMap::new())),
+        }
     }
 
     pub fn with_policy(
@@ -876,7 +892,8 @@ impl AuthGate {
     ) -> Self {
         Self {
             validator,
-            mode,
+            fixed_mode: Some(mode),
+            live_auth_path: None,
             open_allow_remote,
             open_mode_admin: local_admin_context(),
             process_agent_token: None,
@@ -888,7 +905,7 @@ impl AuthGate {
 
     /// Bind the personal open-mode grant to the selected native authority's owner.
     pub fn with_open_mode_owner(mut self, owner_id: u64) -> Result<Self, String> {
-        if self.mode == AuthMode::Open {
+        if self.fixed_mode.is_none() || self.fixed_mode == Some(AuthMode::Open) {
             let owner_id = i64::try_from(owner_id)
                 .map_err(|_| "open-mode owner exceeds the supported identity range".to_owned())?;
             self.open_mode_admin = open_mode_admin_context(owner_id, None)?;
@@ -906,7 +923,15 @@ impl AuthGate {
     }
 
     pub fn mode(&self) -> AuthMode {
-        self.mode
+        if let Some(mode) = self.fixed_mode {
+            return mode;
+        }
+        if let Some(path) = &self.live_auth_path {
+            return crate::auth_mode::read_file_state_cached(path)
+                .map(|state| state.mode)
+                .unwrap_or(AuthMode::Open);
+        }
+        AuthMode::current()
     }
 
     pub fn invalidate_token(&self, token: &str) {
@@ -939,7 +964,7 @@ impl AuthGate {
     /// allowed peer may load the shell; API calls still pass through the
     /// ordinary operation/scope decision. Private modes never use this grant.
     pub fn open_mode_grants_shell(&self, peer: SocketAddr) -> bool {
-        self.mode == AuthMode::Open && (self.open_allow_remote || address_is_loopback(peer))
+        self.mode() == AuthMode::Open && (self.open_allow_remote || address_is_loopback(peer))
     }
 
     async fn authorize_bridge(
@@ -1143,7 +1168,7 @@ impl AuthGate {
                         .parse()
                         .is_ok_and(crate::auth_mode::is_loopback_ip)
             });
-        if self.mode == AuthMode::Open
+        if self.mode() == AuthMode::Open
             && !self.protected_hosts.request_is_tunneled(headers, host)
             && (self.open_allow_remote
                 || (address_is_loopback(peer) && (local_host || valid_origin_proof)))
@@ -1192,7 +1217,7 @@ impl AuthGate {
                 };
             }
             let tunneled = self.protected_hosts.request_is_tunneled(headers, host);
-            if self.mode == AuthMode::Open
+            if self.mode() == AuthMode::Open
                 && !tunneled
                 && (self.open_allow_remote || address_is_loopback(peer))
             {
@@ -1223,7 +1248,7 @@ impl AuthGate {
         };
 
         let tunneled = self.protected_hosts.request_is_tunneled(headers, host);
-        if self.mode == AuthMode::Open && !tunneled {
+        if self.mode() == AuthMode::Open && !tunneled {
             if let Some(context) = &context {
                 return decide_scopes(operation, context);
             }
@@ -2860,5 +2885,65 @@ mod real_storage_tests {
             unavailable_decision.status(),
             http::StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[tokio::test]
+    async fn auth_gate_reloads_live_auth_json_without_restart() {
+        struct RejectAllValidator;
+        impl CredentialValidator for RejectAllValidator {
+            fn validate(&self, _token: &str) -> Result<Option<AuthContext>, AuthError> {
+                Ok(None)
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let auth_path = dir.path().join("auth.json");
+        std::fs::write(&auth_path, r#"{"mode":"open","since":1.0,"set_by":"test"}"#).unwrap();
+
+        let validator: Arc<dyn CredentialValidator> = Arc::new(RejectAllValidator);
+        let mut gate = AuthGate::new(validator);
+        gate.live_auth_path = Some(auth_path.clone());
+        let headers = HeaderMap::new();
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 40000));
+
+        assert_eq!(gate.mode(), AuthMode::Open);
+        assert!(matches!(
+            gate.authorize(&headers, "GET", "/api/v4/usage", None, loopback, "127.0.0.1")
+                .await,
+            GateDecision::Allow(Some(ctx)) if ctx.via_open_mode
+        ));
+
+        // Simulate runtime `PUT /api/v4/auth/mode` switching to private without restart.
+        std::fs::write(
+            &auth_path,
+            r#"{"mode":"private","since":2.0,"set_by":"owner"}"#,
+        )
+        .unwrap();
+        assert_eq!(gate.mode(), AuthMode::Private);
+        assert_eq!(
+            gate.authorize(
+                &headers,
+                "GET",
+                "/api/v4/usage",
+                None,
+                loopback,
+                "127.0.0.1"
+            )
+            .await,
+            GateDecision::Unauthorized
+        );
+
+        // Switching back to open takes effect immediately too.
+        std::fs::write(
+            &auth_path,
+            r#"{"mode":"open","since":3.0,"set_by":"owner"}"#,
+        )
+        .unwrap();
+        assert_eq!(gate.mode(), AuthMode::Open);
+        assert!(matches!(
+            gate.authorize(&headers, "GET", "/api/v4/usage", None, loopback, "127.0.0.1")
+                .await,
+            GateDecision::Allow(Some(ctx)) if ctx.via_open_mode
+        ));
     }
 }

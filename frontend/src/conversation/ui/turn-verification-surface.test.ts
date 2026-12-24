@@ -44,7 +44,7 @@ function toolSeg(
 }
 
 describe('Proof-of-Work verification UI on ConversationSurface', () => {
-  it('renders verified verdict pill on settled tool panel, file-changes bar, and footer', () => {
+  it('renders verified verdict pill on settled tool panel and file-changes bar but not the footer', () => {
     const container = document.createElement('main');
     document.body.append(container);
     const state = createTurnState('conv');
@@ -95,8 +95,8 @@ describe('Proof-of-Work verification UI on ConversationSurface', () => {
       expect(fcBadge).not.toBeNull();
       expect(container.querySelector('.fc-verify-btn')).toBeNull();
 
-      const footerTag = container.querySelector<HTMLElement>('.finish-tag.verify-verified');
-      expect(footerTag).not.toBeNull();
+      expect(container.querySelector('.finish-tag.model-tag')?.textContent).toContain('claude-opus-4-6');
+      expect(container.querySelector('.finish-tag[class*="verify-"]')).toBeNull();
     } finally {
       surface.dispose();
       container.remove();

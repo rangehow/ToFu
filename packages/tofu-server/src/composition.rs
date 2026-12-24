@@ -163,6 +163,8 @@ fn native_execution(
         .with_command_registry(commands)
         .with_human_gates(human_gates)
         .with_push_hub(push_hub)
+        .with_circuit_breaker(factory.circuit_breaker())
+        .with_oauth_factory(Arc::clone(&factory))
         .with_compaction_storage(storage_client, config.data_dir.join("config"));
     let execution = Arc::new(match resident_control {
         Some(path) => execution.with_resident_control(path),
@@ -319,10 +321,13 @@ pub fn compose_with_resident(
             .ok()
             .filter(|owner| *owner > 0);
         if let Some(owner) = owner {
-            let primary_worker = Arc::new(crate::knowledge_enrichment::KnowledgeEnrichment::new(
-                client.clone(),
-                config.data_dir.clone(),
-            ));
+            let primary_worker = Arc::new(
+                crate::knowledge_enrichment::KnowledgeEnrichment::new(
+                    client.clone(),
+                    config.data_dir.clone(),
+                )
+                .with_circuit_breaker(execution.circuit_breaker()),
+            );
             let supervisor = KnowledgeEnrichmentSupervisor {
                 primary_owner: primary_owner_u64,
                 primary_worker: Arc::clone(&primary_worker),
@@ -956,12 +961,13 @@ impl Composition {
                 Arc::clone(&supervisor.primary_worker)
             } else {
                 match supervisor.storage.for_owner(owner) {
-                    Ok(owner_storage) => {
-                        Arc::new(crate::knowledge_enrichment::KnowledgeEnrichment::new(
+                    Ok(owner_storage) => Arc::new(
+                        crate::knowledge_enrichment::KnowledgeEnrichment::new(
                             owner_storage,
                             supervisor.data_dir.clone(),
-                        ))
-                    }
+                        )
+                        .with_circuit_breaker(supervisor.execution.circuit_breaker()),
+                    ),
                     Err(err) => {
                         logger.warn(
                             "server.knowledge_enrichment.owner_init",

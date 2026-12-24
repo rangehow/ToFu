@@ -64,8 +64,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 /// Shared Windows verbatim-path (`\\?\`) normalization and component-wise
-/// POSIX relative joins owned by `tofu-manager::win32`.
-pub use tofu_manager::win32::{
+/// POSIX relative joins owned by `tofu_bytes_util::path_norm`.
+pub use tofu_bytes_util::path_norm::{
     canonical_path as canonical_normalized_path, join_posix_rel, normalize_path,
 };
 use tokio::net::TcpListener;

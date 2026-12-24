@@ -3,7 +3,7 @@
 //! `operations_pkg/_tool_result_query`).
 
 mod generated_unicode_casefold;
-pub mod pyjson;
+pub use super::pyjson;
 mod tool_result_query;
 
 use serde_json::{json, Map, Value};

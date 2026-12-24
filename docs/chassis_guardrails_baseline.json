@@ -399,7 +399,7 @@
     "packages/tofu-server/src/cloudflared_install.rs": 3203,
     "packages/tofu-server/src/dispatch_effects.rs": 2919,
     "packages/tofu-server/src/execution_host/host.rs": 2688,
-    "packages/tofu-server/src/execution_host/storage.rs": 2879,
+    "packages/tofu-server/src/execution_host/storage.rs": 2571,
     "packages/tofu-sql-authority/src/ops/core/records.rs": 2839,
     "packages/tofu-sql-authority/src/ops/turns/write.rs": 3321,
     "packages/tofu-sql-authority/src/pg_wire.rs": 2254,

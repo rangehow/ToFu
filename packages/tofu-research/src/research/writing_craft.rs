@@ -380,10 +380,18 @@ fn lint_reader_load(latex: &str, findings: &mut Vec<String>) {
         .split_once(r"\begin{document}")
         .map_or(clean.as_str(), |(_, body)| body);
     let body = appendix_boundary().split(body).next().unwrap_or_default();
-    let body = EXCLUDED.get_or_init(|| Regex::new(r"(?s)\\begin\{(?:tabularx?|longtable|verbatim|lstlisting|minted|tikzpicture|thebibliography)\*?\}.*?\\end\{(?:tabularx?|longtable|verbatim|lstlisting|minted|tikzpicture|thebibliography)\*?\}|\\(?:url|cite\w*|ref|texttt|includegraphics)\s*\{[^{}]*\}|\$\$.*?\$\$").unwrap()).replace_all(body, " ");
-    let inline = INLINE.get_or_init(|| Regex::new(r"(?s)\\\(.*?\\\)|\$[^$]+\$").unwrap());
+    let body = EXCLUDED
+        .get_or_init(|| {
+            Regex::new(r"(?s)\\begin\{(?:tabularx?|longtable|verbatim|lstlisting|minted|tikzpicture|thebibliography)\*?\}.*?\\end\{(?:tabularx?|longtable|verbatim|lstlisting|minted|tikzpicture|thebibliography)\*?\}|\\(?:url|cite\w*|ref|texttt|includegraphics)\s*\{[^{}]*\}|\$\$.*?\$\$")
+                .expect("reader_load excluded regex")
+        })
+        .replace_all(body, " ");
+    let inline = INLINE.get_or_init(|| {
+        Regex::new(r"(?s)\\\(.*?\\\)|\$[^$]+\$").expect("reader_load inline math regex")
+    });
     let prose = prose_only_view(&body);
-    let dash = DASH.get_or_init(|| Regex::new(r"—|---|\\textemdash\b").unwrap());
+    let dash = DASH
+        .get_or_init(|| Regex::new(r"—|---|\\textemdash\b").expect("reader_load em-dash regex"));
     if let Some(hit) = dash.find(&inline.replace_all(&prose, " ")) {
         let spelling = if hit.as_str() == "—" {
             "raw Unicode em-dash"
@@ -393,7 +401,10 @@ fn lint_reader_load(latex: &str, findings: &mut Vec<String>) {
         findings.push(format!("[prose_em_dash] {spelling} in prose. State the claim directly. Split the aside or list into another sentence instead of changing dash encoding."));
     }
     // Review local symbol runs, not a paper-wide equation quota.
-    let formal = FORMAL.get_or_init(|| Regex::new(r"(?s)\\begin\{(theorem|lemma|proposition|corollary|thm|prop)\*?\}(.*?)\\end\{(?:theorem|lemma|proposition|corollary|thm|prop)\*?\}").unwrap());
+    let formal = FORMAL.get_or_init(|| {
+        Regex::new(r"(?s)\\begin\{(theorem|lemma|proposition|corollary|thm|prop)\*?\}(.*?)\\end\{(?:theorem|lemma|proposition|corollary|thm|prop)\*?\}")
+            .expect("reader_load formal env regex")
+    });
     for cap in formal.captures_iter(&body) {
         let spans = inline.find_iter(&cap[2]).count();
         let explanation = inline.replace_all(&cap[2], " ");
@@ -416,7 +427,7 @@ fn appendix_boundary() -> &'static Regex {
     static BOUNDARY: OnceLock<Regex> = OnceLock::new();
     BOUNDARY.get_or_init(|| {
         Regex::new(r"\\appendix\b|\\begin\s*\{appendix\}|\\label\s*\{tofu-pipeline-body-end\}")
-            .unwrap()
+            .expect("appendix boundary regex")
     })
 }
 

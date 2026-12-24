@@ -231,8 +231,8 @@ GET /api/v1/tasks/by-conv/<conv_id>      (scope: tasks; discovery)
 `admission_wait` 是唯一由**等待所有者产生的精确证据**折叠的等待段：
 `packages/tofu-project/` 在首次探测被阻塞时记下起点，
 在准入/取消/拒绝时把一条 `AdmissionWait` 交给显式观察端口
-`set_admission_wait_observer`（project_mod 不导入 tasks_pkg；由
-`lib.tasks_pkg.executor` 在导入时安装）；任务层用任务执行时钟
+`set_admission_wait_observer`（`tofu-project` 不导入执行层；由
+`tofu-core-rs` 执行器在初始化时安装）；任务层用任务执行时钟
 （`ExecutionClock.at_monotonic`）把单调时刻投影成 `waitStartedAtMs/waitEndedAtMs`，追加
 一条已注册的 `workspace_admission_wait` 事件。立即准入不产生任何证据；观察失败
 永不影响准入；没有执行时钟的任务载体不猜时间，直接不发。证据在等待**结束**时

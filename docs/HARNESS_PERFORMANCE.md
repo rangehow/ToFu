@@ -1790,17 +1790,12 @@ the next execution-host restart.
    in integration state); not re-recording intents of items that stay paused
    (the acknowledgement lives only on the in-memory task, so persisting it
    is a contract change of workspace delivery).
-8. **The execution host imports its turn executor with the application.**
-   Problem: py-spy of the first Turn after ready showed 0.2 s of first-use
-   imports (`lib.tasks_pkg.orchestrator.api` from `spawn._prepare_task_worker`,
-   `lib.llm.stream` through the `lib.llm` facade) inside the claimed attempt.
-   Decision: `execution_host.create_application` imports both after pinning;
-   the API host still never does. The cost is about 13 MiB before the first
-   Turn only: RSS after any Turn is unchanged (the same modules), and the
-   host's ready time moved within the noise of this host. Alternatives:
-   importing in a background thread after ready (same memory, and a Turn
-   arriving meanwhile waits on the import locks anyway); preloading the token
-   encoder (rejected above: +53 MiB).
+8. **The execution host pre-wires its turn executor with the application.**
+   Problem: first-Turn latency previously paid cold initialization overhead inside
+   the claimed attempt (e.g. lazy orchestrator/stream setup).
+   Decision: the resident `tofu-engine` / `execution_host` composition prepares
+   the executor wiring at boot; the HTTP front door never initializes execution
+   engines directly.
 
 Considered and not taken in this pass:
 

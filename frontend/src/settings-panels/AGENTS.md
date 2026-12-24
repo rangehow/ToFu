@@ -1,6 +1,6 @@
 # Settings panel fragments
 
-- This directory is the single authoring source for all 25 settings panel HTML
+- This directory is the single authoring source for all settings panel HTML
   fragments. `scripts/compose_settings_panels.mjs` publishes every fragment
   verbatim to `static/settings_panels/`; edit here and run
   `npm run generate:settings-panels` (never edit `static/settings_panels/` directly).

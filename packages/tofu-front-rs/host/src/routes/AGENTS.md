@@ -37,13 +37,12 @@ Owns Tofu's entire native Rust HTTP/SSE/WS domain route surface mounted by
     `office_reports`, `tests`).
   - `resources_hub/` (`mod`, `snapshot`, `snapshot_infra`, `snapshot_services`,
     `snapshot_supply`, `charter_supply`, `custom_items`, `tests`) + `resources_hub_cloud.rs`.
-  - `conversations/` (14 modules) & `conversations_ext/` (10 modules).
-  - `tasks/` (8 modules), `paper/` (8 modules), `channels/` (11 modules),
-    `projects/` (10 modules), `project_workspace/` (3 modules + `consultation/` &
-    `integration/`), `motion/` (8 modules), `memory/` (5 modules),
-    `automations/` (5 modules), `logs/` (5 modules), `scheduler/` (4 modules),
-    `skills/` (4 modules), `oauth_ext/` (6 modules), `orchestrations_ext/` (4 modules),
-    `research_ext/` (5 modules), `trading*.rs` (18 modules).
+  - `conversations/` (see `conversations/AGENTS.md`) & `conversations_ext/`.
+  - `tasks/`, `paper/`, `channels/` (see `channels/AGENTS.md`),
+    `projects/` (see `projects/AGENTS.md`), `project_workspace/` (`consultation/`,
+    `integration/`), `attention/`, `motion/`, `memory/`, `automations/`, `logs/`,
+    `scheduler/`, `skills/`, `oauth_ext/`, `orchestrations_ext/`,
+    `research_ext/`, `trading*.rs`.
 
 ## Core data flow
 

@@ -708,21 +708,10 @@ the owning crate's test suite.
 
 ### Lease API and identity
 
-```python
-from lib.project_mod.workspace_lease import (
-    WorkspaceBusyError, WorkspaceLeaseCancelled,
-    workspace_read_lease, workspace_write_lease,
-    workspace_file_write_lease, workspace_git_metadata_lease,
-    workspace_tree_write_lease,
-)
-
-with workspace_write_lease(checkout_or_descendant_path, timeout=0.0):
-    # Exclusive: read preimage, validate, mutate, finish journaling.
-    ...
-
-with workspace_read_lease(checkout_or_descendant_path, timeout=0.0):
-    # Explicit stable cooperative read; not an automatic test/build lease.
-    ...
+```rust
+// Canonical workspace lease & Git admin lock primitives live in
+// `packages/tofu-project/src/git_lanes_engine/` (`repo_admin_lock`) and
+// `packages/tofu-project/src/write_lease_arbiter.rs`.
 ```
 
 - `timeout` is finite, 0–600 seconds; the API default is zero (fail immediately).
@@ -999,7 +988,7 @@ Specs: the owning crate's test suite.
   exactly the acquisition span and drops it before the body; parallel waits of
   one task derive one marker from the acquisitions still in progress, so they
   may end in any order. The stuck-task reaper and the invocation stall guard
-  read one class owner (`lib.tasks_pkg.explained_wait`). A command proxy
+  read one class owner (`packages/tofu-core-rs/src/engine/`). A command proxy
   (`DetachableCommandTask`) drops another call's marker at creation. This
   grants no cancellation immunity: exit is explicit Stop, an execution
   deadline, or the operator bound above. Specs:

@@ -692,7 +692,7 @@ preserved. The Swarm owner derives dependencies from durable specs, current
 terminal receipts and unread inbox identities; advisory checklists/prose cannot
 create or settle them. Existing continuation resumes after required receipts
 settle, subject to cancellation, identity and budget fences. See
-[delivery dependencies](../RETAINED_AGENTS.md#delivery-dependencies).
+[delivery dependencies](../RETAINED_TEAM_AGENTS.md#delivery-dependencies).
 
 ## Single producer
 

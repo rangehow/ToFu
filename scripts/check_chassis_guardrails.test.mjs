@@ -6,6 +6,7 @@ import test from "node:test";
 
 import {
   BASELINE_FORMAT,
+  DEFAULT_FILE_LINE_CAP,
   evaluateGuardrails,
   isProductionRustFile,
   scanRustSource,
@@ -459,6 +460,75 @@ test("evaluateGuardrails gates panic-macro increases with exact file:line, allow
       ),
       JSON.stringify(pluginFail.errors),
     );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("evaluateGuardrails enforces monotonic oversizedFiles ratchet and readable JSON registries", () => {
+  const root = makeTempWorkspace();
+  try {
+    const baselinePath = path.join(root, "docs/chassis_guardrails_baseline.json");
+    const bigFile = path.join(root, "packages/sample/src/big.rs");
+    const mkLines = (n) => Array.from({ length: n }, (_, i) => `pub const C_${i}: usize = ${i};`).join("\n") + "\n";
+
+    fs.writeFileSync(path.join(root, "packages/sample/src/lib.rs"), "pub mod big;\n");
+    fs.writeFileSync(bigFile, mkLines(DEFAULT_FILE_LINE_CAP + 5));
+
+    const written = writeBaseline(root, baselinePath);
+    assert.equal(written.fileSizeLineCap, DEFAULT_FILE_LINE_CAP);
+    assert.equal(written.oversizedFiles["packages/sample/src/big.rs"], DEFAULT_FILE_LINE_CAP + 5);
+    assert.equal(evaluateGuardrails(root, baselinePath).ok, true);
+
+    // 1. Growing a baselined oversized file fails the file-size ratchet.
+    fs.writeFileSync(bigFile, mkLines(DEFAULT_FILE_LINE_CAP + 6));
+    const grew = evaluateGuardrails(root, baselinePath);
+    assert.equal(grew.ok, false);
+    assert.ok(
+      grew.errors.some(
+        (e) => e.includes("[file-size ratchet]") && e.includes("packages/sample/src/big.rs"),
+      ),
+      JSON.stringify(grew.errors),
+    );
+
+    // 2. Shrinking a baselined oversized file passes and emits a tighten hint.
+    fs.writeFileSync(bigFile, mkLines(DEFAULT_FILE_LINE_CAP + 2));
+    const shrunk = evaluateGuardrails(root, baselinePath);
+    assert.equal(shrunk.ok, true, JSON.stringify(shrunk.errors));
+    assert.ok(
+      shrunk.tightenHints.some((h) => h.includes("oversizedFiles.packages/sample/src/big.rs")),
+      JSON.stringify(shrunk.tightenHints),
+    );
+
+    // 3. Introducing a brand-new >2000-line file fails the ratchet.
+    const newMonolith = path.join(root, "packages/sample/src/new_monolith.rs");
+    fs.writeFileSync(newMonolith, mkLines(DEFAULT_FILE_LINE_CAP + 1));
+    const newFail = evaluateGuardrails(root, baselinePath);
+    assert.equal(newFail.ok, false);
+    assert.ok(
+      newFail.errors.some(
+        (e) => e.includes("[file-size ratchet]") && e.includes("new_monolith.rs"),
+      ),
+      JSON.stringify(newFail.errors),
+    );
+    fs.rmSync(newMonolith);
+
+    // 4. Minified >4KB tracked JSON registry fails; pretty-printed JSON passes.
+    const registry = path.join(root, "packages/sample/src/registry_static.json");
+    const bigObj = { entries: Array.from({ length: 200 }, (_, i) => ({ id: `item_${i}`, name: `Entry ${i}` })) };
+    fs.writeFileSync(registry, JSON.stringify(bigObj));
+    const minifiedFail = evaluateGuardrails(root, baselinePath);
+    assert.equal(minifiedFail.ok, false);
+    assert.ok(
+      minifiedFail.errors.some(
+        (e) => e.includes("[readable-json-registry]") && e.includes("registry_static.json"),
+      ),
+      JSON.stringify(minifiedFail.errors),
+    );
+
+    fs.writeFileSync(registry, `${JSON.stringify(bigObj, null, 2)}\n`);
+    const prettyPass = evaluateGuardrails(root, baselinePath);
+    assert.equal(prettyPass.ok, true, JSON.stringify(prettyPass.errors));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

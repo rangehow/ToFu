@@ -34,34 +34,17 @@
 底盘拥有**控制流 + 三处中止检查**(轮前 / 流后 / 工具间——第三处修过「Stop 点了没反应」的真 bug,不可省);
 你的引擎只提供几个钩子,所有引擎特定的 I/O(事件、内容缓冲、usage 累加)都留在钩子里。
 
-```python
-from lib.agent_loop.agent_loop import AbortSignal, LoopDirective, run_agent_loop
-
-# ① 中止信号:三种存量机制统一成一个谓词,按你的场景选一个构造器
-abort = AbortSignal.from_event(task['abort_event'])   # threading.Event(paper 引擎)
-abort = AbortSignal.from_task_flag(task)              # task['aborted'] 旗标(chat)
-abort = AbortSignal.from_callback(self.abort_check)   # 回调(swarm);None → 永不中止
-abort = AbortSignal.never()                           # 没有中止路径(如定时器轮询)
-
-# ② 钩子:一轮 LLM 调用(包 dispatch_stream,带上你自己的回调)
-def dispatch(rnd, tools):
-    return dispatch_stream(messages, model=model, tools=tools, ...)
-
-# ③ 钩子:执行一个工具调用并自己发事件/追加 tool 消息
-def execute_tool(rnd, tc): ...
-
-outcome = run_agent_loop(
-    abort=abort,
-    round_tools=MY_TOOLS,
-    dispatch=dispatch,
-    execute_tool=execute_tool,
-    on_round_result=lambda rnd, msg, finish, usage: accumulate(usage),   # 可选
-    on_tool_round=lambda rnd, msg: messages.append(assistant_turn(msg)), # 可选
-    retry_bonus=detect_premature_close,  # 可选:识别流过早关闭并重试
-)
-
-if outcome.aborted:
-    ...  # 不要落盘最终结果;outcome.exit_reason 说明在哪一处中止
+```rust
+// Resident Rust session loop: `packages/tofu-core-rs/src/engine/session.rs`
+// (`run_with_runtime`, `CancelToken`, `ProviderPort`, `ToolPort`, `DurableStore`)
+//
+// 1. Cancellation token (`packages/tofu-core-rs/src/engine/cancel.rs`):
+//    unified Stop / abort / quiesce fence checked before each round, after streaming,
+//    and between tool calls.
+// 2. Provider port: streams one model round and returns normalized events + usage.
+// 3. Tool port: executes admitted tools and commits durable `tool_effect` settlements.
+// 4. Aborted outcomes never commit final assistant prose; the cancel cause is recorded
+//    via `tofu_contracts::cancel_cause`.
 ```
 
 **契约要点:**

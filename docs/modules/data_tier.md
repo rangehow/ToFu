@@ -28,7 +28,7 @@ owners to the existing performance gates.
 | `packages/tofu-sql-authority/` | Sidecar only | External TLS PostgreSQL connections, durability/schema validation, Psycopg 3 demand-created connections, isolated read/write lease owners, idle reuse and SQLSTATE retry classification |
 | `packages/tofu-db/` | Supervised Rust authority | CONTROL/WAL engine, owner-scoped semantic operations and resource-budgeted `storage.v2` serving; selection and certification are separate ([native contract](../STORAGE_TOFUDB.md)) |
 | `packages/tofu-storage-client/` | Shared dependency-light policy | Launch-probed recent latency sample window for application and Sidecar metrics |
-| `packages/tofu-storage-client/` | Neutral shared contracts (application, Sidecar, storage-free runs) | Storage errors, JSON admission/encoding, wait-owner state, event residency policy, model-context revision and tool-assembly error types. They import no storage authority, execution runtime, route or browser owner. Historical `lib.agent_core.storage_*` / `model_context_revision` / `tool_errors` paths and `lib.storage.errors` / `protocol` re-export the same objects |
+| `packages/tofu-storage-client/` | Neutral shared contracts (application, Sidecar, storage-free runs) | Storage errors, JSON admission/encoding, wait-owner state, event residency policy, model-context revision and tool-assembly error types. They import no storage authority, execution runtime, route or browser owner |
 | `packages/tofu-core-rs/src/engine/` | Execution registry; neutral vocabulary in `packages/tofu-conversation-sync/` | Event/phase string constants are neutral so storage-side Turn projection does not initialize the execution event registry; the registry and typed constructors stay here and re-export the constants |
 | `packages/tofu-turn-lifecycle/` | Application process | Owner-scoped conversation projections; metadata-first lazy transcript scans with recursive frame splitting and, given a time bound, newest-first message windows for one transcript no response can carry; validated interval-count projection |
 
@@ -221,8 +221,6 @@ provisioned disposable database, never a production authority.
 - Release load, soak, fault, FUSE, restore, and handoff gates are defined only
   in the authoritative storage document.
 
-The backend-neutral error envelope lives in `lib.storage_contracts.errors`;
-`lib.agent_core.storage_errors` and `lib.storage.errors` re-export the same
-objects. This keeps transient execution independent of storage initialization
-while preserving adapter catches, wire classification and the existing import
-paths. Verify storage error diagnostics and the core persistence boundary.
+The backend-neutral error envelope lives in `packages/tofu-storage-client/`
+and `packages/tofu-contracts/`. This keeps transient execution independent of
+storage initialization while preserving adapter catches and wire classification.

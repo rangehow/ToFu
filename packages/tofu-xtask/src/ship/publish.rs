@@ -479,7 +479,7 @@ pub(super) fn prune_old_releases(root: &Path) {
             }
         }
     }
-    prune_stale_release_backups(&target_dir(root).join("release"));
+    prune_stale_release_backups(&target_dir(root).join("ship/release"));
 }
 
 /// Reclaim stale `*.bak-*` backup copies (e.g. `tofu-db.bak-YYYYMMDD`) in
@@ -1308,12 +1308,27 @@ impl Default for PublishHooks {
     }
 }
 
+pub(super) fn frontend_from(source: &Path) -> FrontendBuildFn {
+    let source = source.to_owned();
+    Box::new(move |_, output, quiet| build_frontend_stage(&source, output, quiet))
+}
+
 fn run_cargo_build(root: &Path, cargo_args: &[String], scratch: &Path) -> Result<u64, String> {
+    build_to(root, cargo_args, scratch, &target_dir(root).join("ship"))
+}
+
+fn build_to(
+    root: &Path,
+    cargo_args: &[String],
+    scratch: &Path,
+    target: &Path,
+) -> Result<u64, String> {
     let rs_start = Instant::now();
     let rs_out = Command::new("cargo")
         .args(cargo_args)
         .current_dir(root)
         .env("CARGO_INCREMENTAL", "0")
+        .env("CARGO_TARGET_DIR", target)
         .env("TMPDIR", scratch)
         .output()
         .map_err(|e| format!("spawn cargo build: {e}"))?;
@@ -1330,6 +1345,7 @@ fn run_cargo_build(root: &Path, cargo_args: &[String], scratch: &Path) -> Result
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_and_activate_release(
     root: &Path,
+    source: &Path,
     plan: &ShipPlan,
     head_at_start: &str,
     server_url: &str,
@@ -1341,6 +1357,7 @@ pub(super) fn build_and_activate_release(
     manager_script: &Path,
     json_output: bool,
 ) -> Result<ActivatedRelease, String> {
+    let rust_source = source.to_owned();
     build_and_activate_release_with(
         root,
         plan,
@@ -1353,7 +1370,13 @@ pub(super) fn build_and_activate_release(
         restart_script,
         manager_script,
         json_output,
-        PublishHooks::default(),
+        PublishHooks {
+            build_frontend: frontend_from(source),
+            build_rust: Box::new(move |live, args, scratch| {
+                build_to(&rust_source, args, scratch, &target_dir(live).join("ship"))
+            }),
+            ..PublishHooks::default()
+        },
     )
 }
 
@@ -1473,7 +1496,7 @@ pub(super) fn try_reuse_prewarmed_generation(
             return false;
         }
     }
-    let release_dir = target_dir(root).join("release");
+    let release_dir = target_dir(root).join("ship/release");
     for (name, src, _) in &needed {
         if stage_binary_atomic(src, &release_dir.join(name)).is_err() {
             return false;
@@ -1576,7 +1599,7 @@ pub(super) fn build_and_activate_release_with(
         .ok_or("missing frontend manifestSha256")?
         .to_owned();
 
-    let release_dir = target_dir(root).join("release");
+    let release_dir = target_dir(root).join("ship/release");
     let link_multicall_alias = |alias: &str| -> Result<(), String> {
         let server_path = release_dir.join("tofu-server");
         if !server_path.is_file() {

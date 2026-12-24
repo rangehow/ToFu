@@ -25,6 +25,50 @@ use super::verify_live::verify_live_usage;
 use super::*;
 
 #[test]
+fn ship_snapshot_excludes_index_worktree_and_untracked_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let git = |args: &[&str]| {
+        assert!(std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .status()
+            .unwrap()
+            .success())
+    };
+    git(&["init", "-q"]);
+    let file = root.join("Cargo.toml");
+    fs::write(&file, "committed").unwrap();
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.org",
+        "commit",
+        "-qm",
+        "base",
+    ]);
+    let head = git_head(root).unwrap();
+    fs::write(&file, "staged").unwrap();
+    git(&["add", "."]);
+    fs::write(&file, "unfinished").unwrap();
+    fs::write(root.join("extra.rs"), "private").unwrap();
+    let snapshot = deploy::ship_source(root, &head).unwrap();
+    let src = snapshot.path();
+    assert_eq!(
+        fs::read_to_string(src.join("Cargo.toml")).unwrap(),
+        "committed"
+    );
+    assert!(!src.join("extra.rs").exists());
+    assert!(git_changed_files_since(src, Some(&head))
+        .unwrap()
+        .is_empty());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "unfinished");
+    assert!(deploy::ship_source(root, &"0".repeat(40)).is_err());
+}
+
+#[test]
 fn ship_counts_both_owners_of_staged_and_committed_renames() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -4035,11 +4079,11 @@ fn prewarmed_generation_is_reused_only_for_clean_matching_runtime_roles() {
     // 1. Clean checkout with matching manifest & hashes stages binaries directly.
     assert!(try_reuse_prewarmed_generation(root, &plan, &head));
     assert_eq!(
-        sha256_file(&root.join("target/release/tofu-server")).unwrap(),
+        sha256_file(&root.join("target/ship/release/tofu-server")).unwrap(),
         srv_sha
     );
     assert_eq!(
-        sha256_file(&root.join("target/release/tofu-sql-authority")).unwrap(),
+        sha256_file(&root.join("target/ship/release/tofu-sql-authority")).unwrap(),
         sql_sha
     );
 

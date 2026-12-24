@@ -12,3 +12,6 @@ rustflags = ["-C", "link-arg=-fuse-ld=lld"]
 # Alpine, Ubuntu 18.04–24.04, Debian, and distroless/scratch containers.
 [target.x86_64-unknown-linux-musl]
 rustflags = ["-C", "target-feature=+crt-static", "-C", "relocation-model=static"]
+
+[target.aarch64-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "relocation-model=static"]

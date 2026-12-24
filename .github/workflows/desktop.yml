@@ -12,17 +12,15 @@ on:
       - 'scripts/build_desktop_bundle.sh'
       - 'scripts/stage_native_bundle.sh'
       - 'scripts/verify_macos_dmg.sh'
+      - 'scripts/frontend_bundle_digest.mjs'
+      - 'scripts/linux_desktop_arch.mjs'
+      - 'packages/tofu-cli/**'
+      - 'packages/tofu-node/**'
+      - 'packages/tofu-manager/**'
       - 'packages/tofu-resource-fabric/**'
       - 'desktop/**'
-      - 'packages/tofu-cli/src/main.rs'
-      - 'packages/tofu-cli/src/desktop_launcher*.rs'
-      - 'packages/tofu-cli/src/frontend_artifact.rs'
-      - 'packages/tofu-cli/src/ctl/config.rs'
-      - 'packages/tofu-manager/src/win32.rs'
-      - 'packages/tofu-manager/src/datapaths.rs'
-      - 'packages/tofu-manager/src/preparation.rs'
-      - 'packages/tofu-manager/src/resource_policy.rs'
-      - 'packages/tofu-manager/src/resident.rs'
+      - 'static/icons/**'
+      - 'contracts/desktop_*'
       - 'VERSION'
     tags:
       - "v*"
@@ -420,14 +418,32 @@ jobs:
             # Verify in-place upgrade succeeds cleanly EVEN WHILE Tofu services are
             # actively running (force-closing live launcher/manager/server/db processes
             # while preserving user data) before uninstalling.
-            "$smoke_dir/Tofu.exe" --no-browser --no-tray --port 19188 >/dev/null 2>&1 &
+            TOFU_DESKTOP_NO_DIALOG=1 "$smoke_dir/Tofu.exe" --no-browser --no-tray --port 19188 >/dev/null 2>&1 &
             live_pid=$!
-            for _ in $(seq 1 60); do
-              if curl -fsS http://127.0.0.1:19188/api/ready >/dev/null 2>&1; then
+            live_ready=0
+            for _ in $(seq 1 120); do
+              if ! kill -0 "$live_pid" 2>/dev/null; then
+                echo "Tofu.exe exited prematurely before live-upgrade test reached /api/ready" >&2
+                break
+              fi
+              ready_body="$(curl -fsS http://127.0.0.1:19188/api/ready 2>/dev/null || true)"
+              if [[ -n "$ready_body" ]] && node -e 'const d = JSON.parse(process.argv[1]); process.exit(d.ok === true && d.ready === true ? 0 : 1)' "$ready_body" 2>/dev/null; then
+                live_ready=1
                 break
               fi
               sleep 0.5
             done
+            if [[ "$live_ready" -ne 1 ]]; then
+              echo "Windows live-upgrade smoke failed: http://127.0.0.1:19188/api/ready never reported ready: true within 60s" >&2
+              for log_name in desktop.log server-manager.log native-storage-host.log server-console.log; do
+                if [[ -f "$smoke_dir/logs/$log_name" ]]; then
+                  echo "===== $log_name =====" >&2
+                  tail -n 80 "$smoke_dir/logs/$log_name" >&2 || true
+                fi
+              done
+              kill "$live_pid" >/dev/null 2>&1 || true
+              exit 1
+            fi
             install_tofu
             wait "$live_pid" >/dev/null 2>&1 || true
             [[ "$(cat "$smoke_dir/data/upgrade-test")" == preserved ]]

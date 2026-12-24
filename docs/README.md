@@ -24,7 +24,7 @@ tofu (CLI) ──> tofu-manager ──> tofu-server
 ## First reads for a model
 
 1. Read [`ARCHITECTURE.md`](ARCHITECTURE.md) for process and dependency boundaries.
-2. Find the crate in [`PACKAGE_MAP.md`](PACKAGE_MAP.md), then read its `AGENTS.md` or `README.md`. [`CRATE_STRUCTURE.md`](CRATE_STRUCTURE.md) records the 39-crate census and mixed-tail policy.
+2. Find the crate in [`PACKAGE_MAP.md`](PACKAGE_MAP.md), then read its `AGENTS.md` or `README.md`. [`CRATE_STRUCTURE.md`](CRATE_STRUCTURE.md) records the workspace crate census and mixed-tail policy.
 3. Read the single authority document or machine-readable contract under `contracts/` that owns the change.
 4. Run the smallest focused test (`cargo test --locked --offline -p <crate>`), then climb the ladder from [`TESTING_STRATEGY.md`](TESTING_STRATEGY.md).
 5. Treat `git ls-files`, crate sources, and `contracts/` as authoritative over narrative examples.

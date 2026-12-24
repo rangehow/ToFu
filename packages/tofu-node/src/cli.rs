@@ -20,7 +20,7 @@ const USAGE: &str = "usage: tofu node [--join PAIRING_LINK] [--server URL --brid
                  [--allow-codex-login] [--allow-all] [--poll-interval SECONDS]
                  [--root NAME=PATH]... [--tray] [--local-server URL]
        tofu node autostart [--enable | --disable | --status] [--app-path PATH] [--arg ARG]... [--cwd PATH] [--json]
-       tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services | share-page <URL> | unshare-page <URL> | share-site <URL> | unshare-site <URL> | share-http <ID> <URL> | unshare-http <ID> <URL> | share-tcp <ID> <URL> | unshare-tcp <ID> <URL>] [--json]
+       tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | list-roots | add-root <NAME=PATH> | remove-root <NAME> | merge-roots | save | remove-service <ID> | list-services | share-page <URL> | unshare-page <URL> | share-site <URL> | unshare-site <URL> | share-http <ID> <URL> | unshare-http <ID> <URL> | share-tcp <ID> <URL> | unshare-tcp <ID> <URL>] [--json]
        tofu node fetch <URL> [--home <attachment ID or name>] [--json]
        tofu node forward <service address or ID | public HTTP(S) URL> [--port <port>] [--home <attachment ID or name>]
        tofu node host-identity [--json]
@@ -170,7 +170,7 @@ fn node_main(argv: &[String]) -> ExitCode {
     };
     let mut own = Permissions::from_tiers(&args.tiers);
     let (restored, saved) = tray::load_computer_control(&config::load());
-    if args.tray {
+    if args.tray || args.tiers.is_empty() {
         tray::restore_permissions(&mut own, &saved);
     }
     let permissions = std::sync::Arc::new(std::sync::RwLock::new(own));
@@ -277,10 +277,45 @@ fn node_main(argv: &[String]) -> ExitCode {
     for label in &started {
         log::info(&format!("serving {label}"));
     }
-    // Serve until the process is stopped; a refused link ends by itself.
+    // Serve until the process is stopped, watching desktop_agent.json every 1s
+    // so external `set-permissions`, `add-root`, or `attach` edits hot-reload cleanly.
+    let mut last_stamp = config::config_file_stamp();
     loop {
-        std::thread::park();
+        std::thread::sleep(Duration::from_secs(1));
+        sync_headless_config(&permissions, &links, &mut last_stamp);
     }
+}
+
+fn sync_headless_config(
+    permissions: &crate::permissions::SharedPermissions,
+    links: &NodeLinks,
+    last_stamp: &mut Option<(std::time::SystemTime, u64)>,
+) -> bool {
+    let stamp = config::config_file_stamp();
+    if stamp.is_none() || stamp == *last_stamp {
+        return false;
+    }
+    *last_stamp = stamp;
+    let cfg = config::load();
+    let (_, saved_perms) = tray::load_computer_control(&cfg);
+    let mut changed = false;
+    if !saved_perms.is_empty() {
+        let mut perms = permissions.write().unwrap_or_else(|e| e.into_inner());
+        let before = perms.as_allow_map();
+        tray::restore_permissions(&mut perms, &saved_perms);
+        if perms.as_allow_map() != before {
+            changed = true;
+        }
+    }
+    match links.sync_from_config() {
+        Ok(true) => changed = true,
+        Ok(false) => {}
+        Err(err) => log::warn(&format!("Could not hot-reload joined servers: {err}")),
+    }
+    if changed {
+        log::info("Hot-reloaded external desktop_agent.json changes into headless node");
+    }
+    changed
 }
 
 fn next_flag_value(
@@ -790,6 +825,12 @@ enum ConfigAction {
         renew_route: bool,
     },
     UpdateAttachment(String),
+    ListRoots,
+    AddRoot {
+        name: String,
+        path: String,
+    },
+    RemoveRoot(String),
     MergeRoots,
     SaveSnapshot,
     ComputerControl {
@@ -828,7 +869,7 @@ struct ConfigArgs {
     platform: Option<String>,
 }
 
-const CONFIG_USAGE: &str = "usage: tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services | share-page <URL> | unshare-page <URL> | share-site <URL> | unshare-site <URL> | share-http <ID> <URL> | unshare-http <ID> <URL>] [--json]
+const CONFIG_USAGE: &str = "usage: tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | list-roots | add-root <NAME=PATH> | remove-root <NAME> | merge-roots | save | remove-service <ID> | list-services | share-page <URL> | unshare-page <URL> | share-site <URL> | unshare-site <URL> | share-http <ID> <URL> | unshare-http <ID> <URL>] [--json]
   show                              print the node config snapshot
   identity [--clear-predecessor]    resolve & persist this host's node_id and predecessor
   attachments [--raw]               list this host's joined servers (--raw includes secrets)
@@ -836,11 +877,14 @@ const CONFIG_USAGE: &str = "usage: tofu node config [show | identity | attachmen
                                     atomically save one attachment JSON from stdin
   update-attachment <ID> --stdin    atomically update fields of one attachment from stdin
   computer-control [--set --stdin]  read or persist tray computer-control state
+  list-roots                        list declared shared folders (share_roots)
+  add-root <NAME=PATH | NAME PATH>  persist a validated shared folder
+  remove-root <NAME>                remove a declared shared folder by name
   merge-roots --stdin               merge --root NAME=PATH specs from stdin JSON
   save --stdin                      atomically replace full config snapshot from stdin JSON
   set-permissions [--enable|--disable] [--allow-write|--deny-write] [--allow-exec|--deny-exec]
                   [--allow-gui|--deny-gui] [--allow-egress|--deny-egress]
-                  [--allow-codex-login|--deny-codex-login] [--allow-all|--deny-all]
+                  [--allow-codex-login|--deny-codex-login] [--allow-all|--deny-all|--read-only]
   list-services                     list this host's joined servers (secrets omitted)
   remove-service <ATTACHMENT_ID>    forget one joined server of this host
   share-page <URL>                   offer a public page to authorized Homes
@@ -893,13 +937,17 @@ fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
             }
             "--allow-all" => {
                 if allow_all == Some(false) {
-                    return Err("--allow-all and --deny-all are mutually exclusive".into());
+                    return Err(
+                        "--allow-all and --deny-all/--read-only are mutually exclusive".into(),
+                    );
                 }
                 allow_all = Some(true);
             }
-            "--deny-all" => {
+            "--deny-all" | "--read-only" => {
                 if allow_all == Some(true) {
-                    return Err("--allow-all and --deny-all are mutually exclusive".into());
+                    return Err(
+                        "--allow-all and --deny-all/--read-only are mutually exclusive".into(),
+                    );
                 }
                 allow_all = Some(false);
             }
@@ -962,6 +1010,39 @@ fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
                 return Err("`config update-attachment` requires <ID> and --stdin".into());
             }
             ConfigAction::UpdateAttachment(positional[1].trim().to_string())
+        }
+        "list-roots" => {
+            if positional.len() > 1 || has_perm_flags {
+                return Err("unexpected arguments for `config list-roots`".into());
+            }
+            ConfigAction::ListRoots
+        }
+        "add-root" => {
+            if has_perm_flags {
+                return Err("unexpected permission flags for `config add-root`".into());
+            }
+            if positional.len() == 2 {
+                let Some((name, path)) = positional[1].split_once('=') else {
+                    return Err("`config add-root` expects <NAME=PATH> or <NAME> <PATH>".into());
+                };
+                ConfigAction::AddRoot {
+                    name: name.trim().to_owned(),
+                    path: path.trim().to_owned(),
+                }
+            } else if positional.len() == 3 {
+                ConfigAction::AddRoot {
+                    name: positional[1].trim().to_owned(),
+                    path: positional[2].trim().to_owned(),
+                }
+            } else {
+                return Err("`config add-root` expects <NAME=PATH> or <NAME> <PATH>".into());
+            }
+        }
+        "remove-root" => {
+            if has_perm_flags || positional.len() != 2 || positional[1].trim().is_empty() {
+                return Err("`config remove-root` requires exactly one <NAME>".into());
+            }
+            ConfigAction::RemoveRoot(positional[1].trim().to_string())
         }
         "merge-roots" => {
             if positional.len() > 1 || has_perm_flags || !stdin {
@@ -1099,6 +1180,8 @@ fn config_main(argv: &[String]) -> ExitCode {
         ConfigAction::Show => {
             let cfg = config::load();
             let (cc_enabled, cc_perms) = config::load_computer_control_from(&cfg);
+            let mut effective_perms = Permissions::safe_default();
+            tray::restore_permissions(&mut effective_perms, &cc_perms);
             let share_roots = cfg.get("share_roots").cloned().unwrap_or_else(|| json!([]));
             let path = config::config_path().display().to_string();
             let payload = json!({
@@ -1115,6 +1198,25 @@ fn config_main(argv: &[String]) -> ExitCode {
             } else {
                 println!("config: {path}");
                 println!("computer_control: enabled={cc_enabled}");
+                println!(
+                    "permissions: read=true write={} exec={} gui={} egress={} codex_login={}",
+                    effective_perms.allows("write"),
+                    effective_perms.allows("exec"),
+                    effective_perms.allows("gui"),
+                    effective_perms.allows("egress"),
+                    effective_perms.allows("codex_login"),
+                );
+                let roots = share_roots.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                if roots.is_empty() {
+                    println!("share_roots: (none)");
+                } else {
+                    println!("share_roots:");
+                    for root in roots {
+                        let rname = root.get("name").and_then(Value::as_str).unwrap_or("");
+                        let rpath = root.get("path").and_then(Value::as_str).unwrap_or("");
+                        println!("  {rname} = {rpath}");
+                    }
+                }
             }
             ExitCode::SUCCESS
         }
@@ -1233,6 +1335,53 @@ fn config_main(argv: &[String]) -> ExitCode {
                 Err(err) => config_error(args.json, "update-attachment", "io", &err),
             }
         }
+        ConfigAction::ListRoots => {
+            let roots = config::share_roots();
+            if args.json {
+                println!("{}", json!({"share_roots": roots}));
+            } else if roots.is_empty() {
+                println!("(no shared folders)");
+            } else {
+                for root in &roots {
+                    println!(
+                        "{}  {}",
+                        root.get("name").and_then(Value::as_str).unwrap_or(""),
+                        root.get("path").and_then(Value::as_str).unwrap_or(""),
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        ConfigAction::AddRoot { name, path } => match config::add_share_root(&name, &path) {
+            Ok(roots) => {
+                if args.json {
+                    println!(
+                        "{}",
+                        json!({"name": name, "added": true, "share_roots": roots})
+                    );
+                } else {
+                    println!("added share root {name}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => config_error(args.json, "add-root", "value", &err),
+        },
+        ConfigAction::RemoveRoot(name) => match config::remove_share_root(&name) {
+            Ok((removed, roots)) => {
+                if args.json {
+                    println!(
+                        "{}",
+                        json!({"name": name, "removed": removed, "share_roots": roots})
+                    );
+                } else if removed {
+                    println!("removed share root {name}");
+                } else {
+                    println!("not found: {name}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => config_error(args.json, "remove-root", "value", &err),
+        },
         ConfigAction::MergeRoots => {
             let val = match read_stdin_json() {
                 Ok(v) => v,
@@ -2433,9 +2582,100 @@ mod tests {
                 tiers: vec![("write", true), ("exec", false)],
             }
         );
+        assert_eq!(
+            parse_config_args(&svec(&[
+                "set-permissions",
+                "--enable",
+                "--read-only",
+                "--json"
+            ]))
+            .unwrap()
+            .action,
+            ConfigAction::SetPermissions {
+                enabled: Some(true),
+                allow_all: Some(false),
+                tiers: vec![],
+            }
+        );
+        assert!(
+            parse_config_args(&svec(&["set-permissions", "--allow-all", "--read-only"])).is_err()
+        );
+        assert_eq!(
+            parse_config_args(&svec(&["list-roots", "--json"]))
+                .unwrap()
+                .action,
+            ConfigAction::ListRoots
+        );
+        assert_eq!(
+            parse_config_args(&svec(&["add-root", "work=/tmp/work", "--json"]))
+                .unwrap()
+                .action,
+            ConfigAction::AddRoot {
+                name: "work".into(),
+                path: "/tmp/work".into(),
+            }
+        );
+        assert_eq!(
+            parse_config_args(&svec(&["add-root", "work", "/tmp/work", "--json"]))
+                .unwrap()
+                .action,
+            ConfigAction::AddRoot {
+                name: "work".into(),
+                path: "/tmp/work".into(),
+            }
+        );
+        assert_eq!(
+            parse_config_args(&svec(&["remove-root", "work", "--json"]))
+                .unwrap()
+                .action,
+            ConfigAction::RemoveRoot("work".into())
+        );
+        assert!(parse_config_args(&svec(&["add-root", "missing-eq"])).is_err());
+        assert!(parse_config_args(&svec(&["remove-root"])).is_err());
         assert!(parse_config_args(&svec(&["remove-service"])).is_err());
         assert!(parse_config_args(&svec(&["set-permissions", "--enable", "--disable"])).is_err());
         assert!(parse_config_args(&svec(&["bogus"])).is_err());
+    }
+
+    #[test]
+    fn headless_config_watcher_hot_reloads_permissions() {
+        let _guard = config::TEST_CONFIG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("desktop_agent.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{"computer_control":{"enabled":true,"perms":{"allow_write":false,"allow_exec":false}},"attachments":[]}"#,
+        )
+        .unwrap();
+        let prev = std::env::var_os("TOFU_DESKTOP_CONFIG");
+        std::env::set_var("TOFU_DESKTOP_CONFIG", &cfg_path);
+
+        let perms = std::sync::Arc::new(std::sync::RwLock::new(Permissions::safe_default()));
+        let links = NodeLinks::new(
+            "headless-node",
+            perms.clone(),
+            1.0,
+            std::sync::Arc::new(|| {}),
+        );
+        let mut stamp = config::config_file_stamp();
+        assert!(!sync_headless_config(&perms, &links, &mut stamp));
+
+        std::fs::write(
+            &cfg_path,
+            r#"{"computer_control":{"enabled":true,"perms":{"allow_write":true,"allow_exec":true}},"attachments":[]}"#,
+        )
+        .unwrap();
+        assert!(sync_headless_config(&perms, &links, &mut stamp));
+        assert!(perms.read().unwrap().allows("write"));
+        assert!(perms.read().unwrap().allows("exec"));
+        assert!(!sync_headless_config(&perms, &links, &mut stamp));
+
+        match prev {
+            Some(v) => std::env::set_var("TOFU_DESKTOP_CONFIG", v),
+            None => std::env::remove_var("TOFU_DESKTOP_CONFIG"),
+        }
     }
 
     #[test]

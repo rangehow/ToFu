@@ -1,4 +1,4 @@
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, PROCESS_AGENT_KEY_ID};
 use crate::routes::{
     now_seconds, parse_json_body, query_param, require_owner_id, serve_conditional_file,
     tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_not_found,
@@ -13,6 +13,7 @@ use std::fs::{self};
 use std::path::{Path, PathBuf};
 use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 use tofu_core_utils::json_store::read_regular_nofollow_to_string_bounded;
+use tofu_core_utils::self_update::parse_semver;
 
 use super::node_registry::*;
 use super::policy::*;
@@ -526,12 +527,35 @@ fn read_version_file(path: &Path) -> String {
         .unwrap_or_else(|| "0.0.0-dev".to_owned())
 }
 
+fn read_server_version(project_root: &Path, fallback_root: &Path) -> String {
+    let primary = project_root.join("VERSION");
+    if let Some(version) = read_regular_nofollow_to_string_bounded(&primary, MAX_FRAME_BODY_BYTES)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        return version;
+    }
+    if fallback_root != project_root {
+        return read_version_file(&fallback_root.join("VERSION"));
+    }
+    "0.0.0-dev".to_owned()
+}
+
 pub(super) struct DesktopPresence {
     pub(super) nodes: Vec<Value>,
     pub(super) agents: Vec<Value>,
     pub(super) credentials: Vec<Map<String, Value>>,
     pub(super) pending_commands: usize,
     pub(super) observed_at: f64,
+    pub(super) server_version: String,
+}
+
+fn is_version_outdated(node_version: Option<&str>, server_semver: Option<(u64, u64, u64)>) -> bool {
+    node_version
+        .and_then(parse_semver)
+        .zip(server_semver)
+        .is_some_and(|(node_v, srv_v)| node_v < srv_v)
 }
 
 pub(super) async fn read_desktop_presence(
@@ -565,13 +589,22 @@ pub(super) async fn read_desktop_presence(
                 .is_some_and(|id| credential_rows.contains_key(id))
         })
         .collect::<Vec<_>>();
+    let project_root = routes.project_root();
+    let fallback_root = crate::routes::site_packs::repo_root_dir(routes);
+    let server_version =
+        crate::spawn_blocking(move || read_server_version(&project_root, &fallback_root))
+            .await
+            .unwrap_or_else(|_| "0.0.0-dev".to_owned());
+    let server_semver = parse_semver(&server_version);
     let observed_at = now_seconds();
     let owner_scope = dispatch::CommandBinding::owner_scope(owner, tenant);
     let engine = &routes.desktop_commands.engine;
     let mut by_binding = engine
-        .list_agents(observed_at, Some(&owner_scope))
+        .list_agents_with_wire_id(observed_at, Some(&owner_scope))
         .into_iter()
-        .filter_map(|agent| Some((agent["agent_id"].as_str()?.to_owned(), agent)))
+        .filter_map(|(wire_id, agent)| {
+            Some((agent["agent_id"].as_str()?.to_owned(), (wire_id, agent)))
+        })
         .collect::<HashMap<_, _>>();
 
     let mut live_by_node = HashMap::new();
@@ -590,9 +623,9 @@ pub(super) async fn read_desktop_presence(
             continue;
         };
         let binding = dispatch::CommandBinding::new(owner, tenant, node, credential);
-        if let Some(mut agent) = by_binding
+        if let Some((_, mut agent)) = by_binding
             .remove(&binding.agent_key)
-            .filter(|agent| agent["key_id"] == credential)
+            .filter(|(_, agent)| agent["key_id"] == credential)
         {
             agent["agent_id"] = json!(node);
             agent["user_id"] = json!(owner.to_string());
@@ -647,10 +680,111 @@ pub(super) async fn read_desktop_presence(
             {
                 row["platform"] = agent["platform"].clone();
             }
+            let online = agent["online"] == true;
+            row["tiers"] = if online {
+                tiers_from_capabilities(agent.get("capabilities").and_then(Value::as_object))
+            } else {
+                read_only_tiers()
+            };
+            row["rtt_ms"] = if online {
+                agent
+                    .get("rtt_ms")
+                    .and_then(Value::as_u64)
+                    .map(Value::from)
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
+            row["running"] = json!(if online {
+                agent.get("running").and_then(Value::as_u64).unwrap_or(0)
+            } else {
+                0
+            });
+            row["outdated"] = json!(is_version_outdated(
+                agent["version"].as_str(),
+                server_semver
+            ));
             agents.push(agent.clone());
         }
         nodes.push(row);
     }
+
+    // Surface live in-process desktop agents (the packaged app's own local node)
+    // alongside paired registry nodes so UI/policy callers see them immediately.
+    let mut process_agents: Vec<(String, String, Value)> = by_binding
+        .into_iter()
+        .filter_map(|(agent_key, (wire_id, agent))| {
+            if agent["key_id"].as_str() != Some(PROCESS_AGENT_KEY_ID) || agent["online"] != true {
+                return None;
+            }
+            let node_id = wire_id.filter(|id| !id.is_empty())?;
+            let expected =
+                dispatch::CommandBinding::new(owner, tenant, &node_id, PROCESS_AGENT_KEY_ID);
+            (expected.agent_key == agent_key).then_some((node_id, agent_key, agent))
+        })
+        .collect();
+    process_agents.sort_by(|a, b| a.0.cmp(&b.0));
+    for (node_id, agent_key, mut agent) in process_agents {
+        agent["agent_id"] = json!(node_id);
+        agent["user_id"] = json!(owner.to_string());
+        let name = agent
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(node_id.as_str())
+            .to_owned();
+        let platform = agent
+            .get("platform")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let version = agent
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let outdated = is_version_outdated(Some(version.as_str()), server_semver);
+        let tiers = tiers_from_capabilities(agent.get("capabilities").and_then(Value::as_object));
+        let rtt_ms = agent
+            .get("rtt_ms")
+            .and_then(Value::as_u64)
+            .map(Value::from)
+            .unwrap_or(Value::Null);
+        let running = agent.get("running").and_then(Value::as_u64).unwrap_or(0);
+        let share_roots = agent
+            .get("share_roots")
+            .filter(|v| v.is_array())
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        nodes.push(json!({
+            "node_id": node_id,
+            "name": name,
+            "state": "active",
+            "online": true,
+            "last_seen": agent.get("last_seen").cloned().unwrap_or(Value::Null),
+            "platform": platform,
+            "version": version,
+            "outdated": outdated,
+            "system": agent.get("system").cloned().unwrap_or(Value::Null),
+            "share_roots": share_roots,
+            "tiers": tiers,
+            "credential": Value::Null,
+            "attachment": "process",
+            "fingerprint": Value::Null,
+            "kind": "computer",
+            "paired_at": Value::Null,
+            "confirmed_at": Value::Null,
+            "route": agent.get("route").cloned().unwrap_or(Value::Null),
+            "rtt_ms": rtt_ms,
+            "running": running,
+            "replacement_fingerprint": Value::Null,
+            "conflict": Value::Null,
+            "predecessor": Value::Null,
+        }));
+        agents.push(agent);
+        bindings.insert(agent_key);
+    }
+
     for credential in &credentials {
         let Some(id) = credential.get("id").and_then(Value::as_str) else {
             continue;
@@ -666,6 +800,7 @@ pub(super) async fn read_desktop_presence(
         credentials,
         pending_commands: engine.pending_commands_for_agents(&owner_scope, &bindings),
         observed_at,
+        server_version,
     })
 }
 
@@ -748,10 +883,7 @@ pub(super) async fn handle_desktop_status(
         .unwrap_or("http");
     let server_url = format!("{scheme}://{host}");
     let reachability = host_reachability(host);
-    let version_file = crate::routes::site_packs::repo_root_dir(routes).join("VERSION");
-    let server_version = crate::spawn_blocking(move || read_version_file(&version_file))
-        .await
-        .unwrap_or_else(|_| "0.0.0-dev".to_owned());
+    let server_version = presence.server_version;
     let dist_dir = desktop_dist_dir(routes);
     let download_base = server_url.clone();
     let download_version = server_version.clone();

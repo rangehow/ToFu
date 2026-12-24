@@ -11,8 +11,28 @@ import java.util.Locale
  */
 object DeepLink {
     const val INVALID_LINK_MESSAGE = "Use a server URL or tofu://connect link without sign-in credentials. Remove tokens; use the password field or interactive sign-in."
+    const val DESKTOP_PAIR_LINK_MESSAGE = "This is a desktop node pairing link (tofu://pair) for pairing a computer or server in Tofu Desktop. On mobile, connect with a tofu://connect link (Mobile Connect QR) or paste the server's web address."
     private const val MAX_CONNECT_CHARS = 16_384
     data class Connect(val url: String, val alias: String?)
+
+    sealed interface Outcome {
+        data class Valid(val connect: Connect) : Outcome
+        data object DesktopPairLink : Outcome
+        data object Invalid : Outcome
+    }
+
+    fun isDesktopPairLink(payload: String?): Boolean {
+        val raw = payload?.trim().orEmpty()
+        if (raw.isEmpty() || raw.length > MAX_CONNECT_CHARS || !raw.startsWith("tofu://", ignoreCase = true)) return false
+        if (raw.any { it.code < 0x20 || it.code == 0x7F }) return false
+        val uri = try { URI(raw) } catch (_: Exception) { return false }
+        return uri.host.equals("pair", ignoreCase = true)
+    }
+
+    fun inspect(payload: String?): Outcome {
+        parse(payload)?.let { return Outcome.Valid(it) }
+        return if (isDesktopPairLink(payload)) Outcome.DesktopPairLink else Outcome.Invalid
+    }
 
     fun parse(payload: String?): Connect? {
         val raw = payload?.trim().orEmpty()

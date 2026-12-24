@@ -192,6 +192,7 @@ class BrowserPollTransport {
     this.retireRequest();
     this.ports.outbox.select(null);
     this.state.connected = false;
+    this.state.transport = 'poll';
     this.ports.log('Polling stopped');
   }
 
@@ -253,6 +254,7 @@ class BrowserPollTransport {
       request.receipt.acknowledge();
       this.state.connected = true;
       this.state.lastError = '';
+      this.state.transport = 'poll';
       this.resetAuthentication();
       ports.badge('on');
       if (commands && commands.length > 0) {

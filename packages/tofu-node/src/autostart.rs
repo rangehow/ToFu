@@ -436,6 +436,15 @@ impl FileAutostartBackend {
         }
     }
 
+    fn systemd_wants_link_path(unit_path: &Path) -> Option<PathBuf> {
+        Some(
+            unit_path
+                .parent()?
+                .join("default.target.wants")
+                .join(SYSTEMD_UNIT_NAME),
+        )
+    }
+
     fn platform_label(&self) -> &'static str {
         match self.kind {
             AutostartKind::LinuxDesktop | AutostartKind::LinuxSystemdUser => "linux",
@@ -445,6 +454,69 @@ impl FileAutostartBackend {
     }
 }
 
+#[cfg(unix)]
+fn apply_systemd_wants_symlink(unit_path: &Path, enable: bool) -> Result<(), AutostartError> {
+    let Some(wants_link) = FileAutostartBackend::systemd_wants_link_path(unit_path) else {
+        return Err(AutostartError::Value(
+            "systemd unit path has no parent directory".into(),
+        ));
+    };
+    if !enable {
+        return match fs::symlink_metadata(&wants_link) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                fs::remove_file(&wants_link).map_err(|err| {
+                    AutostartError::Io(format!("remove {}: {err}", wants_link.display()))
+                })
+            }
+            Ok(_) => Err(AutostartError::Value(format!(
+                "refusing to remove non-symlink wants entry {}",
+                wants_link.display()
+            ))),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(AutostartError::Io(format!(
+                "stat {}: {err}",
+                wants_link.display()
+            ))),
+        };
+    }
+    if let Some(wants_dir) = wants_link.parent() {
+        fs::create_dir_all(wants_dir)
+            .map_err(|err| AutostartError::Io(format!("create {}: {err}", wants_dir.display())))?;
+    }
+    match fs::symlink_metadata(&wants_link) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            fs::remove_file(&wants_link).map_err(|err| {
+                AutostartError::Io(format!("replace {}: {err}", wants_link.display()))
+            })?;
+        }
+        Ok(_) => {
+            return Err(AutostartError::Value(format!(
+                "refusing to overwrite non-symlink wants entry {}",
+                wants_link.display()
+            )));
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(AutostartError::Io(format!(
+                "stat {}: {err}",
+                wants_link.display()
+            )));
+        }
+    }
+    let rel_target = format!("../{SYSTEMD_UNIT_NAME}");
+    std::os::unix::fs::symlink(&rel_target, &wants_link).map_err(|err| {
+        AutostartError::Io(format!(
+            "symlink {} -> {rel_target}: {err}",
+            wants_link.display()
+        ))
+    })
+}
+
+#[cfg(not(unix))]
+fn apply_systemd_wants_symlink(_unit_path: &Path, _enable: bool) -> Result<(), AutostartError> {
+    Ok(())
+}
+
 impl AutostartBackend for FileAutostartBackend {
     fn kind(&self) -> AutostartKind {
         self.kind
@@ -452,9 +524,25 @@ impl AutostartBackend for FileAutostartBackend {
 
     fn status(&self) -> Result<AutostartStatus, AutostartError> {
         let target = self.entry_path()?;
+        let enabled = match self.kind {
+            AutostartKind::LinuxSystemdUser => {
+                #[cfg(unix)]
+                {
+                    let has_wants = Self::systemd_wants_link_path(&target).is_some_and(|link| {
+                        fs::symlink_metadata(&link).is_ok_and(|meta| meta.file_type().is_symlink())
+                    });
+                    target.is_file() && has_wants
+                }
+                #[cfg(not(unix))]
+                {
+                    target.is_file()
+                }
+            }
+            _ => target.is_file(),
+        };
         Ok(AutostartStatus {
             supported: true,
-            enabled: target.is_file(),
+            enabled,
             platform: self.platform_label(),
             entry: Some(target.display().to_string()),
         })
@@ -473,6 +561,9 @@ impl AutostartBackend for FileAutostartBackend {
             }
         };
         apply_file_entry(&target, true, Some(payload.as_bytes()))?;
+        if self.kind == AutostartKind::LinuxSystemdUser {
+            apply_systemd_wants_symlink(&target, true)?;
+        }
         Ok(AutostartStatus {
             supported: true,
             enabled: true,
@@ -483,6 +574,9 @@ impl AutostartBackend for FileAutostartBackend {
 
     fn disable(&self) -> Result<AutostartStatus, AutostartError> {
         let target = self.entry_path()?;
+        if self.kind == AutostartKind::LinuxSystemdUser {
+            apply_systemd_wants_symlink(&target, false)?;
+        }
         apply_file_entry(&target, false, None)?;
         Ok(AutostartStatus {
             supported: true,
@@ -1002,14 +1096,47 @@ mod tests {
         assert!(!systemd.status().unwrap().enabled);
         let st = systemd.enable(&argv, "/work/dir").unwrap();
         assert!(st.enabled);
-        let unit_text = fs::read_to_string(systemd.entry_path().unwrap()).unwrap();
+        let unit_path = systemd.entry_path().unwrap();
+        let unit_text = fs::read_to_string(&unit_path).unwrap();
         assert!(unit_text.contains("[Unit]\nDescription=Tofu Desktop Companion\n"));
         assert!(
             unit_text.contains("ExecStart=\"/opt/Tofu App/tofu\" \"desktop\" \"--no-browser\"\n")
         );
         assert!(unit_text.contains("WorkingDirectory=\"/work/dir\"\n"));
         assert!(unit_text.contains("WantedBy=default.target\n"));
+        #[cfg(unix)]
+        {
+            let wants_link = unit_path
+                .parent()
+                .unwrap()
+                .join("default.target.wants")
+                .join(SYSTEMD_UNIT_NAME);
+            assert!(
+                fs::symlink_metadata(&wants_link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "enable must create default.target.wants symlink"
+            );
+            assert_eq!(
+                fs::read_link(&wants_link).unwrap(),
+                PathBuf::from(format!("../{SYSTEMD_UNIT_NAME}"))
+            );
+            assert!(systemd.status().unwrap().enabled);
+            // Idempotent re-enable replaces wants symlink cleanly.
+            assert!(systemd.enable(&argv, "/work/dir").unwrap().enabled);
+        }
         assert!(!systemd.disable().unwrap().enabled);
+        #[cfg(unix)]
+        {
+            let wants_link = unit_path
+                .parent()
+                .unwrap()
+                .join("default.target.wants")
+                .join(SYSTEMD_UNIT_NAME);
+            assert!(fs::symlink_metadata(&wants_link).is_err());
+            assert!(!systemd.status().unwrap().enabled);
+        }
 
         // 3. macOS LaunchAgent backend inside temp home
         let macos = FileAutostartBackend::macos_launchagent(fake_home.path().to_path_buf());

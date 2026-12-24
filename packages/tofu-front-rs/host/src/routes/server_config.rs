@@ -525,16 +525,18 @@ async fn handle_get_server_config(
             .to_string_lossy()
             .into_owned();
         json!({
-            "Python": "3.12",
+            "Runtime": "Rust",
             "Config Path": cfg_path_str,
             "Model Routing": "/api/v1/model-routing",
         })
     } else {
         json!({
-            "Python": "3.12",
+            "Runtime": "Rust",
             "Model Routing": "/api/v1/model-routing",
         })
     };
+
+    let sandbox_info = sandbox_posture_view();
 
     let feishu_info = if is_admin {
         feishu_config_view(&saved)
@@ -744,6 +746,7 @@ async fn handle_get_server_config(
         "models": Value::Object(models),
         "search": search_info,
         "server_info": server_info,
+        "sandbox": sandbox_info,
         "feishu": feishu_info,
         "mcp_tool_summary": {"servers": [], "total": 0},
         "feature_flags": feature_flags,
@@ -778,6 +781,38 @@ async fn handle_get_server_config(
         Some("private, no-store"),
         &[],
     ))
+}
+
+fn sandbox_posture_view() -> Value {
+    #[cfg(target_os = "linux")]
+    let (mechanism, available) = {
+        use std::io::Read as _;
+        let mut raw = String::new();
+        let active = std::fs::File::open("/sys/kernel/security/lsm")
+            .and_then(|file| file.take(4096).read_to_string(&mut raw))
+            .is_ok()
+            && raw
+                .trim()
+                .split(',')
+                .any(|entry| entry.trim() == "landlock");
+        ("landlock", active)
+    };
+    #[cfg(target_os = "macos")]
+    let (mechanism, available) = (
+        "seatbelt",
+        std::path::Path::new("/usr/bin/sandbox-exec").is_file(),
+    );
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let (mechanism, available) = ("static_guards", true);
+
+    json!({
+        "mode": "workspace",
+        "mechanism": mechanism,
+        "available": available,
+        "platform": std::env::consts::OS,
+        "static_guards": true,
+        "read_only": true,
+    })
 }
 
 async fn handle_post_server_config(
@@ -2284,5 +2319,57 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert!(store.calls.lock().unwrap().is_empty());
         assert_eq!(pre_body["data"]["context"]["per_model"]["alpha"], 128_000);
+    }
+
+    #[tokio::test]
+    async fn server_config_omits_python_and_exposes_read_only_sandbox_posture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = routes_with_mode(tmp.path(), AuthMode::Private);
+        let admin = AuthContext {
+            key_id: "k-admin".into(),
+            name: "admin".into(),
+            scopes: ["admin".to_owned()].into_iter().collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        let member = AuthContext {
+            scopes: ["chat".to_owned()].into_iter().collect(),
+            ..admin.clone()
+        };
+
+        for actor in [&admin, &member] {
+            let (st, body) = read_json_resp(
+                handle(
+                    &routes,
+                    &Method::GET,
+                    "/api/v4/server-config",
+                    None,
+                    &HeaderMap::new(),
+                    b"",
+                    Some(actor),
+                    "r-sandbox",
+                )
+                .await
+                .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            assert!(
+                body["data"]["server_info"].get("Python").is_none(),
+                "stale Python version must not appear in server_info"
+            );
+            let sandbox = &body["data"]["sandbox"];
+            assert_eq!(sandbox["mode"], json!("workspace"));
+            assert!(matches!(
+                sandbox["mechanism"].as_str(),
+                Some("landlock" | "seatbelt" | "static_guards")
+            ));
+            assert!(sandbox["available"].is_boolean());
+            assert_eq!(sandbox["read_only"], json!(true));
+        }
     }
 }

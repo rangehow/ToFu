@@ -50,6 +50,10 @@ const SUPPORTED_BINARIES: &[TargetBinary] = &[
         bin: "tofu-node",
         package: "tofu-node",
     },
+    TargetBinary {
+        bin: "tofu-fabric",
+        package: "tofu-resource-fabric",
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,10 +194,10 @@ Options:
   --dist                   Shorthand for --profile dist
   --bin NAME               Binary to build/verify (repeatable; default: tofu)
                            Supported: tofu, tofu-server, tofu-db, tofu-sql-authority,
-                           tofu-overleaf-mcp, tofu-node
+                           tofu-overleaf-mcp, tofu-node, tofu-fabric
                            (Multicall aliases: tofu-manager -> tofu; tofu-engine,
                            tofu-mcp-host, tofu-project-cli -> tofu-server)
-  --all                    Build/verify all 6 supported workspace binaries
+  --all                    Build/verify all 7 supported workspace binaries
   --verify-only            Skip `cargo build` and audit existing target output(s)
   --path FILE              Audit a specific ELF binary file directly (implies --verify-only)
   --docker-verify          Execute the verified `tofu` binary inside real Docker containers
@@ -1099,6 +1103,21 @@ mod tests {
         let err_bin =
             parse_args(&["--bin".into(), "nonexistent".into()]).expect_err("unknown bin must fail");
         assert!(err_bin.contains("unknown --bin"), "{err_bin}");
+
+        let fabric_opts = parse_args(&["--bin".into(), "tofu-fabric".into()])
+            .expect("tofu-fabric must be supported");
+        assert_eq!(fabric_opts.bins, vec!["tofu-fabric"]);
+        assert_eq!(
+            find_supported_binary("tofu-fabric"),
+            Some(TargetBinary {
+                bin: "tofu-fabric",
+                package: "tofu-resource-fabric",
+            })
+        );
+
+        let all_opts = parse_args(&["--all".into()]).expect("--all must parse");
+        assert_eq!(all_opts.bins.len(), 7);
+        assert!(all_opts.bins.iter().any(|b| b == "tofu-fabric"));
     }
 
     #[test]

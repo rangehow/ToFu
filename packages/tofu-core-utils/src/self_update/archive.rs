@@ -1,19 +1,21 @@
-//! Streaming SHA-256 verification and hardened `.tar.zst` / `.tar.gz` extraction
-//! for remote Tofu release archives (`#![forbid(unsafe_code)]`).
+//! Streaming SHA-256 verification and hardened `.tar.zst` / `.tar.gz` / `.zip`
+//! extraction for remote Tofu release archives (`#![forbid(unsafe_code)]`).
 //!
 //! Security invariants:
 //! - Rejects absolute paths, `..` traversal, Windows prefixes, special device/FIFO
-//!   entries, and symlinks/hardlinks whose target resolves outside `dest_root`.
+//!   entries, and symlinks/hardlinks whose target resolves outside `dest_root`
+//!   (and rejects all symlinks inside `.zip` archives).
 //! - Enforces a bounded extraction total byte limit so a crafted zip/zstd bomb
 //!   cannot exhaust disk silently.
 //! - Uses constant-time digest comparison via `subtle::ConstantTimeEq`.
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
-use flate2::read::GzDecoder;
+use crc32fast::Hasher as Crc32Hasher;
+use flate2::read::{DeflateDecoder, GzDecoder};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tar::{Archive, EntryType};
@@ -99,11 +101,516 @@ pub fn extract_tar_archive(
             let decoder = GzDecoder::new(file);
             extract_tar_stream(decoder, dest_root)
         }
-        ArchiveCompression::Zip => Err(ReleaseError::Archive(
-            "zip extraction is handled by the Windows PowerShell installer; Unix slots use tar.zst/tar.gz"
-                .to_owned(),
-        )),
+        ArchiveCompression::Zip => {
+            extract_zip_reader_with_limit(file, dest_root, MAX_EXTRACTED_BYTES)
+        }
     }
+}
+
+/// Safely unpack a verified `.zip` archive into `dest_root`.
+pub fn extract_zip_archive(archive_path: &Path, dest_root: &Path) -> Result<u64, ReleaseError> {
+    extract_tar_archive(archive_path, ArchiveCompression::Zip, dest_root)
+}
+
+const ZIP_LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
+const ZIP_CENTRAL_DIR_HEADER_SIG: u32 = 0x0201_4b50;
+const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
+const ZIP64_EOCD_LOCATOR_SIG: u32 = 0x0706_4b50;
+const ZIP64_EOCD_SIG: u32 = 0x0606_4b50;
+const ZIP_EOCD_MIN_LEN: usize = 22;
+const ZIP_MAX_COMMENT_LEN: usize = 65_535;
+const ZIP_UNIX_S_IFMT: u32 = 0o170_000;
+const ZIP_UNIX_S_IFLNK: u32 = 0o120_000;
+const ZIP_UNIX_S_IFDIR: u32 = 0o040_000;
+const ZIP_UNIX_S_IFREG: u32 = 0o100_000;
+
+fn read_le_u16(slice: &[u8], offset: usize) -> Result<u16, ReleaseError> {
+    let bytes: [u8; 2] = slice
+        .get(offset..offset + 2)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| ReleaseError::Archive("truncated zip header".to_owned()))?;
+    Ok(u16::from_le_bytes(bytes))
+}
+
+fn read_le_u32(slice: &[u8], offset: usize) -> Result<u32, ReleaseError> {
+    let bytes: [u8; 4] = slice
+        .get(offset..offset + 4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| ReleaseError::Archive("truncated zip header".to_owned()))?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_le_u64(slice: &[u8], offset: usize) -> Result<u64, ReleaseError> {
+    let bytes: [u8; 8] = slice
+        .get(offset..offset + 8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| ReleaseError::Archive("truncated zip header".to_owned()))?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+/// Sanitize a raw ZIP entry path string cross-platform (rejecting both `/` and
+/// `\` traversal, drive letters, leading separators, NULs, and `..` segments).
+fn sanitize_zip_entry_name(raw_name: &str) -> Result<(PathBuf, bool), ReleaseError> {
+    if raw_name.is_empty() || raw_name.contains('\0') {
+        return Err(ReleaseError::Archive(format!(
+            "unsafe zip entry path: {raw_name:?}"
+        )));
+    }
+    if raw_name.starts_with('/') || raw_name.starts_with('\\') {
+        return Err(ReleaseError::Archive(format!(
+            "unsafe absolute zip entry path: {raw_name:?}"
+        )));
+    }
+    let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\');
+    let mut clean = PathBuf::new();
+    for part in raw_name.split(['/', '\\']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." || part.contains(':') {
+            return Err(ReleaseError::Archive(format!(
+                "unsafe zip entry path: {raw_name:?}"
+            )));
+        }
+        clean.push(part);
+    }
+    let verified = sanitize_relative_path(&clean)?;
+    Ok((verified, is_dir))
+}
+
+fn parse_zip64_extra(
+    extra: &[u8],
+    uncompressed: &mut u64,
+    compressed: &mut u64,
+    local_offset: &mut u64,
+) -> Result<(), ReleaseError> {
+    let mut pos = 0usize;
+    while pos + 4 <= extra.len() {
+        let tag = read_le_u16(extra, pos)?;
+        let size = usize::from(read_le_u16(extra, pos + 2)?);
+        pos += 4;
+        if pos + size > extra.len() {
+            return Err(ReleaseError::Archive(
+                "truncated zip extra field".to_owned(),
+            ));
+        }
+        if tag == 0x0001 {
+            let field = &extra[pos..pos + size];
+            let mut cur = 0usize;
+            if *uncompressed == u64::from(u32::MAX) {
+                *uncompressed = read_le_u64(field, cur)?;
+                cur += 8;
+            }
+            if *compressed == u64::from(u32::MAX) {
+                *compressed = read_le_u64(field, cur)?;
+                cur += 8;
+            }
+            if *local_offset == u64::from(u32::MAX) {
+                *local_offset = read_le_u64(field, cur)?;
+            }
+            return Ok(());
+        }
+        pos += size;
+    }
+    Ok(())
+}
+
+struct ZipEntryMeta {
+    rel_path: PathBuf,
+    is_dir: bool,
+    method: u16,
+    expected_crc32: u32,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    local_header_offset: u64,
+    unix_mode: Option<u32>,
+}
+
+fn extract_zip_reader_with_limit<R: Read + Seek>(
+    mut reader: R,
+    dest_root: &Path,
+    max_bytes: u64,
+) -> Result<u64, ReleaseError> {
+    ensure_real_dir_root(dest_root)?;
+    let file_len = reader
+        .seek(SeekFrom::End(0))
+        .map_err(|err| ReleaseError::Io(format!("seek zip end: {err}")))?;
+    if file_len < ZIP_EOCD_MIN_LEN as u64 {
+        return Err(ReleaseError::Archive(
+            "zip archive is truncated (smaller than EOCD)".to_owned(),
+        ));
+    }
+
+    let tail_len = usize::try_from(file_len.min((ZIP_EOCD_MIN_LEN + ZIP_MAX_COMMENT_LEN) as u64))
+        .unwrap_or(ZIP_EOCD_MIN_LEN + ZIP_MAX_COMMENT_LEN);
+    let tail_start = file_len - tail_len as u64;
+    reader
+        .seek(SeekFrom::Start(tail_start))
+        .map_err(|err| ReleaseError::Io(format!("seek zip tail: {err}")))?;
+    let mut tail = vec![0u8; tail_len];
+    reader
+        .read_exact(&mut tail)
+        .map_err(|err| ReleaseError::Archive(format!("read zip EOCD tail: {err}")))?;
+
+    let mut eocd_rel: Option<usize> = None;
+    for pos in (0..=tail_len - ZIP_EOCD_MIN_LEN).rev() {
+        if read_le_u32(&tail, pos)? == ZIP_EOCD_SIG {
+            let comment_len = usize::from(read_le_u16(&tail, pos + 20)?);
+            if pos + ZIP_EOCD_MIN_LEN + comment_len == tail_len {
+                eocd_rel = Some(pos);
+                break;
+            }
+        }
+    }
+    let eocd_pos = eocd_rel.ok_or_else(|| {
+        ReleaseError::Archive("invalid zip archive: end-of-central-directory not found".to_owned())
+    })?;
+    let eocd_abs = tail_start + eocd_pos as u64;
+
+    let disk_num = read_le_u16(&tail, eocd_pos + 4)?;
+    let cd_start_disk = read_le_u16(&tail, eocd_pos + 6)?;
+    let entries_on_disk = u64::from(read_le_u16(&tail, eocd_pos + 8)?);
+    let mut total_entries = u64::from(read_le_u16(&tail, eocd_pos + 10)?);
+    let mut cd_size = u64::from(read_le_u32(&tail, eocd_pos + 12)?);
+    let mut cd_offset = u64::from(read_le_u32(&tail, eocd_pos + 16)?);
+
+    let needs_zip64 = disk_num == u16::MAX
+        || cd_start_disk == u16::MAX
+        || entries_on_disk == u64::from(u16::MAX)
+        || total_entries == u64::from(u16::MAX)
+        || cd_size == u64::from(u32::MAX)
+        || cd_offset == u64::from(u32::MAX);
+    if needs_zip64 {
+        if eocd_abs < 20 {
+            return Err(ReleaseError::Archive(
+                "invalid zip64 archive: missing EOCD locator".to_owned(),
+            ));
+        }
+        let mut locator = [0u8; 20];
+        reader
+            .seek(SeekFrom::Start(eocd_abs - 20))
+            .map_err(|err| ReleaseError::Io(format!("seek zip64 locator: {err}")))?;
+        reader
+            .read_exact(&mut locator)
+            .map_err(|err| ReleaseError::Archive(format!("read zip64 locator: {err}")))?;
+        if read_le_u32(&locator, 0)? != ZIP64_EOCD_LOCATOR_SIG {
+            return Err(ReleaseError::Archive(
+                "invalid zip64 EOCD locator signature".to_owned(),
+            ));
+        }
+        let z64_offset = read_le_u64(&locator, 8)?;
+        let z64_total_disks = read_le_u32(&locator, 16)?;
+        if z64_total_disks > 1 || z64_offset.saturating_add(56) > eocd_abs {
+            return Err(ReleaseError::Archive(
+                "invalid or multi-disk zip64 archive".to_owned(),
+            ));
+        }
+        let mut z64 = [0u8; 56];
+        reader
+            .seek(SeekFrom::Start(z64_offset))
+            .map_err(|err| ReleaseError::Io(format!("seek zip64 EOCD: {err}")))?;
+        reader
+            .read_exact(&mut z64)
+            .map_err(|err| ReleaseError::Archive(format!("read zip64 EOCD: {err}")))?;
+        if read_le_u32(&z64, 0)? != ZIP64_EOCD_SIG {
+            return Err(ReleaseError::Archive(
+                "invalid zip64 EOCD signature".to_owned(),
+            ));
+        }
+        let z64_disk = read_le_u32(&z64, 16)?;
+        let z64_cd_disk = read_le_u32(&z64, 20)?;
+        let z64_disk_entries = read_le_u64(&z64, 24)?;
+        total_entries = read_le_u64(&z64, 32)?;
+        cd_size = read_le_u64(&z64, 40)?;
+        cd_offset = read_le_u64(&z64, 48)?;
+        if z64_disk != 0 || z64_cd_disk != 0 || z64_disk_entries != total_entries {
+            return Err(ReleaseError::Archive(
+                "multi-disk zip64 archive is unsupported".to_owned(),
+            ));
+        }
+    } else if disk_num != 0 || cd_start_disk != 0 || entries_on_disk != total_entries {
+        return Err(ReleaseError::Archive(
+            "multi-disk zip archive is unsupported".to_owned(),
+        ));
+    }
+
+    if cd_offset.saturating_add(cd_size) > eocd_abs || cd_size > max_bytes.max(64 * 1024 * 1024) {
+        return Err(ReleaseError::Archive(
+            "zip central directory out of bounds or exceeds safety limit".to_owned(),
+        ));
+    }
+    let cd_size_usize = usize::try_from(cd_size)
+        .map_err(|_| ReleaseError::Archive("zip central directory too large".to_owned()))?;
+    reader
+        .seek(SeekFrom::Start(cd_offset))
+        .map_err(|err| ReleaseError::Io(format!("seek zip central dir: {err}")))?;
+    let mut cd_buf = vec![0u8; cd_size_usize];
+    reader
+        .read_exact(&mut cd_buf)
+        .map_err(|err| ReleaseError::Archive(format!("read zip central dir: {err}")))?;
+
+    let mut entries = Vec::with_capacity(usize::try_from(total_entries).unwrap_or(0).min(4096));
+    let mut declared_total_uncompressed = 0u64;
+    let mut cursor = 0usize;
+    for _ in 0..total_entries {
+        if cursor + 46 > cd_buf.len() {
+            return Err(ReleaseError::Archive(
+                "truncated zip central directory entry".to_owned(),
+            ));
+        }
+        if read_le_u32(&cd_buf, cursor)? != ZIP_CENTRAL_DIR_HEADER_SIG {
+            return Err(ReleaseError::Archive(
+                "invalid zip central directory header signature".to_owned(),
+            ));
+        }
+        let version_made_by = read_le_u16(&cd_buf, cursor + 4)?;
+        let flags = read_le_u16(&cd_buf, cursor + 8)?;
+        if flags & 0x0001 != 0 {
+            return Err(ReleaseError::Archive(
+                "encrypted zip entries are not supported".to_owned(),
+            ));
+        }
+        let method = read_le_u16(&cd_buf, cursor + 10)?;
+        if method != 0 && method != 8 {
+            return Err(ReleaseError::Archive(format!(
+                "unsupported zip compression method {method}"
+            )));
+        }
+        let expected_crc32 = read_le_u32(&cd_buf, cursor + 16)?;
+        let mut compressed_size = u64::from(read_le_u32(&cd_buf, cursor + 20)?);
+        let mut uncompressed_size = u64::from(read_le_u32(&cd_buf, cursor + 24)?);
+        let name_len = usize::from(read_le_u16(&cd_buf, cursor + 28)?);
+        let extra_len = usize::from(read_le_u16(&cd_buf, cursor + 30)?);
+        let comment_len = usize::from(read_le_u16(&cd_buf, cursor + 32)?);
+        let external_attr = read_le_u32(&cd_buf, cursor + 38)?;
+        let mut local_header_offset = u64::from(read_le_u32(&cd_buf, cursor + 42)?);
+
+        let name_start = cursor + 46;
+        let extra_start = name_start + name_len;
+        let next_cursor = extra_start + extra_len + comment_len;
+        if next_cursor > cd_buf.len() {
+            return Err(ReleaseError::Archive(
+                "truncated zip central directory variable fields".to_owned(),
+            ));
+        }
+        let raw_name = std::str::from_utf8(&cd_buf[name_start..extra_start])
+            .map_err(|_| ReleaseError::Archive("zip entry name is not valid UTF-8".to_owned()))?;
+        let extra = &cd_buf[extra_start..extra_start + extra_len];
+        if uncompressed_size == u64::from(u32::MAX)
+            || compressed_size == u64::from(u32::MAX)
+            || local_header_offset == u64::from(u32::MAX)
+        {
+            parse_zip64_extra(
+                extra,
+                &mut uncompressed_size,
+                &mut compressed_size,
+                &mut local_header_offset,
+            )?;
+        }
+
+        let (rel_path, trailing_dir) = sanitize_zip_entry_name(raw_name)?;
+        let unix_attr = external_attr >> 16;
+        let unix_type = unix_attr & ZIP_UNIX_S_IFMT;
+        if unix_type == ZIP_UNIX_S_IFLNK {
+            return Err(ReleaseError::Archive(format!(
+                "refusing symlink entry in zip archive: {raw_name}"
+            )));
+        }
+        if unix_type != 0 && unix_type != ZIP_UNIX_S_IFREG && unix_type != ZIP_UNIX_S_IFDIR {
+            return Err(ReleaseError::Archive(format!(
+                "refusing special file entry in zip archive: {raw_name}"
+            )));
+        }
+        let is_unix_made = (version_made_by >> 8) == 3;
+        let is_dos_dir = (external_attr & 0x10) != 0 && uncompressed_size == 0;
+        let is_dir = trailing_dir || unix_type == ZIP_UNIX_S_IFDIR || is_dos_dir;
+        let unix_mode = if is_unix_made && unix_attr != 0 {
+            Some(unix_attr & 0o777)
+        } else {
+            None
+        };
+
+        if !is_dir {
+            declared_total_uncompressed =
+                declared_total_uncompressed.saturating_add(uncompressed_size);
+            if declared_total_uncompressed > max_bytes {
+                return Err(ReleaseError::Archive(
+                    "archive exceeds maximum extracted byte safety limit".to_owned(),
+                ));
+            }
+        }
+        if !rel_path.as_os_str().is_empty() {
+            entries.push(ZipEntryMeta {
+                rel_path,
+                is_dir,
+                method,
+                expected_crc32,
+                compressed_size,
+                uncompressed_size,
+                local_header_offset,
+                unix_mode,
+            });
+        }
+        cursor = next_cursor;
+    }
+
+    let mut total_written = 0u64;
+    for entry in entries {
+        if entry.is_dir {
+            ensure_real_dir(dest_root, &entry.rel_path)?;
+            continue;
+        }
+        if entry.local_header_offset.saturating_add(30) > cd_offset {
+            return Err(ReleaseError::Archive(format!(
+                "zip local header out of bounds for {}",
+                entry.rel_path.display()
+            )));
+        }
+        reader
+            .seek(SeekFrom::Start(entry.local_header_offset))
+            .map_err(|err| ReleaseError::Io(format!("seek zip local header: {err}")))?;
+        let mut lfh = [0u8; 30];
+        reader
+            .read_exact(&mut lfh)
+            .map_err(|err| ReleaseError::Archive(format!("read zip local header: {err}")))?;
+        if read_le_u32(&lfh, 0)? != ZIP_LOCAL_FILE_HEADER_SIG {
+            return Err(ReleaseError::Archive(format!(
+                "invalid zip local file header signature for {}",
+                entry.rel_path.display()
+            )));
+        }
+        let local_name_len = u64::from(read_le_u16(&lfh, 26)?);
+        let local_extra_len = u64::from(read_le_u16(&lfh, 28)?);
+        let data_start = entry
+            .local_header_offset
+            .saturating_add(30)
+            .saturating_add(local_name_len)
+            .saturating_add(local_extra_len);
+        if data_start.saturating_add(entry.compressed_size) > cd_offset {
+            return Err(ReleaseError::Archive(format!(
+                "zip entry data out of bounds for {}",
+                entry.rel_path.display()
+            )));
+        }
+        reader
+            .seek(SeekFrom::Start(data_start))
+            .map_err(|err| ReleaseError::Io(format!("seek zip entry data: {err}")))?;
+
+        let remaining_budget = max_bytes.saturating_sub(total_written);
+        if entry.uncompressed_size > remaining_budget {
+            return Err(ReleaseError::Archive(
+                "archive exceeds maximum extracted byte safety limit".to_owned(),
+            ));
+        }
+
+        let dest = ensure_real_dir_ancestors(dest_root, &entry.rel_path)?;
+        if prepare_file_dest(&dest, &entry.rel_path)? {
+            fs::remove_file(&dest)
+                .map_err(|err| ReleaseError::Io(format!("remove {}: {err}", dest.display())))?;
+        }
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .map_err(|err| ReleaseError::Io(format!("create {}: {err}", dest.display())))?;
+
+        let entry_limit = entry.uncompressed_size.min(remaining_budget);
+        let write_res: Result<u64, ReleaseError> = (|| {
+            let compressed_stream = (&mut reader).take(entry.compressed_size);
+            let mut hasher = Crc32Hasher::new();
+            let mut written_this = 0u64;
+            let mut buf = [0u8; 64 * 1024];
+
+            let mut copy_checked = |src: &mut dyn Read| -> Result<(), ReleaseError> {
+                loop {
+                    let n = src.read(&mut buf).map_err(|err| {
+                        ReleaseError::Archive(format!(
+                            "decompress {}: {err}",
+                            entry.rel_path.display()
+                        ))
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    written_this = written_this.saturating_add(n as u64);
+                    if written_this > entry_limit
+                        || total_written.saturating_add(written_this) > max_bytes
+                    {
+                        return Err(ReleaseError::Archive(
+                            "archive exceeds maximum extracted byte safety limit".to_owned(),
+                        ));
+                    }
+                    hasher.update(&buf[..n]);
+                    out.write_all(&buf[..n]).map_err(|err| {
+                        ReleaseError::Io(format!("write {}: {err}", dest.display()))
+                    })?;
+                }
+                Ok(())
+            };
+
+            match entry.method {
+                0 => {
+                    if entry.compressed_size != entry.uncompressed_size {
+                        return Err(ReleaseError::Archive(format!(
+                            "stored zip entry size mismatch for {}",
+                            entry.rel_path.display()
+                        )));
+                    }
+                    let mut bounded = BoundedReader::new(compressed_stream, entry_limit);
+                    copy_checked(&mut bounded)?;
+                }
+                8 => {
+                    let mut decoder =
+                        BoundedReader::new(DeflateDecoder::new(compressed_stream), entry_limit);
+                    copy_checked(&mut decoder)?;
+                }
+                other => {
+                    return Err(ReleaseError::Archive(format!(
+                        "unsupported zip compression method {other}"
+                    )));
+                }
+            }
+
+            if written_this != entry.uncompressed_size {
+                return Err(ReleaseError::Archive(format!(
+                    "zip entry size mismatch for {}: expected {}, got {written_this}",
+                    entry.rel_path.display(),
+                    entry.uncompressed_size
+                )));
+            }
+            let actual_crc = hasher.finalize();
+            if actual_crc != entry.expected_crc32 {
+                return Err(ReleaseError::Archive(format!(
+                    "zip CRC-32 mismatch for {}: expected {:08x}, got {:08x}",
+                    entry.rel_path.display(),
+                    entry.expected_crc32,
+                    actual_crc
+                )));
+            }
+            Ok(written_this)
+        })();
+
+        match write_res {
+            Ok(bytes) => {
+                total_written = total_written.saturating_add(bytes);
+                #[cfg(unix)]
+                if let Some(mode) = entry.unix_mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    let perms = fs::Permissions::from_mode(mode & 0o777);
+                    fs::set_permissions(&dest, perms).map_err(|err| {
+                        ReleaseError::Io(format!("chmod {}: {err}", dest.display()))
+                    })?;
+                }
+            }
+            Err(err) => {
+                drop(out);
+                let _ = fs::remove_file(&dest);
+                return Err(err);
+            }
+        }
+    }
+
+    Ok(total_written)
 }
 
 fn sanitize_relative_path(raw: &Path) -> Result<PathBuf, ReleaseError> {
@@ -1249,5 +1756,206 @@ mod tests {
             extract_tar_archive(&fifo_ext, ArchiveCompression::Gzip, &ext_dir)
         });
         assert!(matches!(ext_res, Err(ReleaseError::Io(_))));
+    }
+
+    fn build_test_zip(entries: &[(&str, &[u8], u16, u32, Option<u32>, Option<u32>)]) -> Vec<u8> {
+        use flate2::write::DeflateEncoder;
+        use flate2::Compression;
+
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+
+        for &(name, data, method, external_attr, override_crc, override_uncompressed) in entries {
+            let local_offset = out.len() as u32;
+            let mut crc_hasher = Crc32Hasher::new();
+            crc_hasher.update(data);
+            let crc = override_crc.unwrap_or_else(|| crc_hasher.finalize());
+            let compressed = match method {
+                0 => data.to_vec(),
+                8 => {
+                    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+                    enc.write_all(data).unwrap();
+                    enc.finish().unwrap()
+                }
+                _ => panic!("unsupported test method"),
+            };
+            let uncompressed_len = override_uncompressed.unwrap_or(data.len() as u32);
+            let compressed_len = compressed.len() as u32;
+            let name_bytes = name.as_bytes();
+            let name_len = name_bytes.len() as u16;
+
+            // Local file header
+            out.extend_from_slice(&ZIP_LOCAL_FILE_HEADER_SIG.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&compressed_len.to_le_bytes());
+            out.extend_from_slice(&uncompressed_len.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(&compressed);
+
+            // Central directory header
+            central.extend_from_slice(&ZIP_CENTRAL_DIR_HEADER_SIG.to_le_bytes());
+            central.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes()); // Unix made-by
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&method.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&compressed_len.to_le_bytes());
+            central.extend_from_slice(&uncompressed_len.to_le_bytes());
+            central.extend_from_slice(&name_len.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&external_attr.to_le_bytes());
+            central.extend_from_slice(&local_offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&central);
+
+        // End of Central Directory
+        out.extend_from_slice(&ZIP_EOCD_SIG.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn zip_extract_round_trip_supports_stored_and_deflate_entries() {
+        let tmp = TempDir::new().unwrap();
+        let big_payload = "tofu-windows-update-payload\n".repeat(512);
+        let zip_bytes = build_test_zip(&[
+            ("bin/", b"", 0, (0o040_755u32) << 16, None, None),
+            ("VERSION", b"0.20.0\n", 0, (0o100_644u32) << 16, None, None),
+            (
+                "bin/tofu.exe",
+                big_payload.as_bytes(),
+                8,
+                (0o100_755u32) << 16,
+                None,
+                None,
+            ),
+        ]);
+        let archive = tmp.path().join("release.zip");
+        fs::write(&archive, &zip_bytes).unwrap();
+        let dest = tmp.path().join("extracted");
+        let written = extract_tar_archive(&archive, ArchiveCompression::Zip, &dest).unwrap();
+        assert_eq!(written, (b"0.20.0\n".len() + big_payload.len()) as u64);
+        assert_eq!(
+            fs::read_to_string(dest.join("VERSION")).unwrap(),
+            "0.20.0\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("bin/tofu.exe")).unwrap(),
+            big_payload
+        );
+    }
+
+    #[test]
+    fn zip_extract_rejects_traversal_symlinks_bombs_and_bad_crc() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Path traversal (Unix slash, Windows backslash, absolute, drive prefix)
+        for bad_name in [
+            "../escape.txt",
+            "dir/../../escape.txt",
+            r"..\escape.txt",
+            "/etc/passwd",
+            r"C:\Windows\evil.dll",
+        ] {
+            let bytes = build_test_zip(&[(bad_name, b"pwn", 0, (0o100_644u32) << 16, None, None)]);
+            let dest = tmp.path().join("trav");
+            fs::create_dir_all(&dest).unwrap();
+            assert!(
+                matches!(
+                    extract_zip_reader_with_limit(io::Cursor::new(&bytes), &dest, 1024 * 1024),
+                    Err(ReleaseError::Archive(_))
+                ),
+                "expected traversal rejection for {bad_name}"
+            );
+        }
+
+        // 2. Unix symlink entry rejected
+        let symlink_zip = build_test_zip(&[(
+            "link.txt",
+            b"../outside",
+            0,
+            (0o120_777u32) << 16,
+            None,
+            None,
+        )]);
+        let dest_sym = tmp.path().join("sym");
+        fs::create_dir(&dest_sym).unwrap();
+        assert!(matches!(
+            extract_zip_reader_with_limit(io::Cursor::new(&symlink_zip), &dest_sym, 1024 * 1024),
+            Err(ReleaseError::Archive(ref m)) if m.contains("symlink")
+        ));
+
+        // 3. Zip bomb: both declared oversize AND forged small header with inflated payload > limit
+        let bomb_payload = vec![b'A'; 16_384];
+        let declared_bomb = build_test_zip(&[(
+            "bomb.bin",
+            &bomb_payload,
+            8,
+            (0o100_644u32) << 16,
+            None,
+            None,
+        )]);
+        let dest_b1 = tmp.path().join("bomb1");
+        fs::create_dir(&dest_b1).unwrap();
+        assert!(matches!(
+            extract_zip_reader_with_limit(io::Cursor::new(&declared_bomb), &dest_b1, 1024),
+            Err(ReleaseError::Archive(ref m)) if m.contains("safety limit")
+        ));
+
+        let forged_bomb = build_test_zip(&[(
+            "forged.bin",
+            &bomb_payload,
+            8,
+            (0o100_644u32) << 16,
+            None,
+            Some(128),
+        )]);
+        let dest_b2 = tmp.path().join("bomb2");
+        fs::create_dir(&dest_b2).unwrap();
+        assert!(matches!(
+            extract_zip_reader_with_limit(io::Cursor::new(&forged_bomb), &dest_b2, 1024),
+            Err(ReleaseError::Archive(_))
+        ));
+        assert!(!dest_b2.join("forged.bin").exists());
+
+        // 4. CRC-32 mismatch rejected and partial output cleaned up
+        let bad_crc = build_test_zip(&[(
+            "corrupt.txt",
+            b"hello world",
+            8,
+            (0o100_644u32) << 16,
+            Some(0xDEAD_BEEF),
+            None,
+        )]);
+        let dest_crc = tmp.path().join("crc");
+        fs::create_dir(&dest_crc).unwrap();
+        assert!(matches!(
+            extract_zip_reader_with_limit(io::Cursor::new(&bad_crc), &dest_crc, 1024 * 1024),
+            Err(ReleaseError::Archive(ref m)) if m.contains("CRC-32")
+        ));
+        assert!(!dest_crc.join("corrupt.txt").exists());
     }
 }

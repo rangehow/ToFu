@@ -3,11 +3,15 @@
  */
 import {resolvePath} from '../../api/transport';
 import {copyTextToClipboard} from '../../core/clipboard';
+import {featureRegistry} from '../../feature-registry';
 import {escapeHtml} from '../../html-safety';
 import {t} from '../../i18n';
 import {createButton} from '../../ui';
+import {openDevicesOverlay} from '../devices/navigation';
 import type {RemoteAccessStatus} from '../devices/remote_access';
 import type {SettingsReadSession} from './panel-read-session';
+
+export type ClientAccessDestination = 'chat' | 'resources';
 
 function parseIpv4(host: string): [number, number, number, number] | undefined {
   const parts = host.split('.');
@@ -56,7 +60,7 @@ function parseIpv6(host: string): number[] | undefined {
  * IPv6 :: and ::1, and IPv4-mapped IPv6 (::ffff:0:0/96) wrapping those ranges.
  * Mirrors `tofu_contracts::net::is_loopback_or_mapped` plus unspecified/0/8.
  */
-function isLocalOrUnspecifiedHost(hostname: string): boolean {
+export function isLocalOrUnspecifiedHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
   if (!host || /(?:^|\.)localhost\.?$/.test(host)) return true;
   const v4 = parseIpv4(host);
@@ -72,7 +76,7 @@ function isLocalOrUnspecifiedHost(hostname: string): boolean {
   return false;
 }
 
-function webBase(raw: string | undefined): URL | undefined {
+export function webBase(raw: string | undefined): URL | undefined {
   if (!raw) return;
   try {
     const url = new URL(raw);
@@ -84,14 +88,23 @@ function webBase(raw: string | undefined): URL | undefined {
   }
 }
 
-function shortcut(url: string, os: 'Windows' | 'macOS') {
+export function buildClientAccessUrl(base: URL, dest: ClientAccessDestination): string {
+  return dest === 'resources' ? new URL('#/resources', base).href : base.href;
+}
+
+export function downloadClientShortcut(
+  url: string,
+  os: 'Windows' | 'macOS',
+  dest: ClientAccessDestination = 'chat',
+): void {
   const mac = os === 'macOS';
   const text = mac
     ? '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>URL</key><string>' +
       escapeHtml(url) + '</string></dict></plist>'
     : '[InternetShortcut]\r\nURL=' + url + '\r\n';
   const a = document.createElement('a');
-  a.download = 'Tofu-Resources.' + (mac ? 'webloc' : 'url');
+  const stem = dest === 'resources' ? 'Tofu-Resources' : 'Tofu';
+  a.download = `${stem}.${mac ? 'webloc' : 'url'}`;
   const href = URL.createObjectURL(new Blob([text], {type: 'application/octet-stream'}));
   a.href = href;
   try {
@@ -105,15 +118,62 @@ function shortcut(url: string, os: 'Windows' | 'macOS') {
   setTimeout(() => URL.revokeObjectURL(href), 0);
 }
 
-function addressActions(url: string): HTMLElement {
+function addressActions(
+  baseUrl: URL,
+  initialDest: ClientAccessDestination,
+  onDestinationChange: (next: ClientAccessDestination) => void,
+): HTMLElement {
+  let dest: ClientAccessDestination = initialDest;
   const body = document.createElement('div');
   body.className = 'stg-client-address';
+
+  const destBar = document.createElement('div');
+  destBar.className = 'stg-client-dest-bar';
+  destBar.setAttribute('role', 'group');
+  destBar.setAttribute('aria-label', t('settings.clientDestLabel'));
+  const destLabel = document.createElement('span');
+  destLabel.className = 'stg-client-dest-label';
+  destLabel.textContent = t('settings.clientDestLabel');
+  destBar.append(destLabel);
+
   const address = document.createElement('code');
   address.dir = 'ltr';
-  address.textContent = url;
+  const currentUrl = () => buildClientAccessUrl(baseUrl, dest);
+  address.textContent = currentUrl();
+
+  const destButtons: Array<{ id: ClientAccessDestination; btn: HTMLButtonElement }> = [];
+  const syncDest = () => {
+    address.textContent = currentUrl();
+    for (const item of destButtons) {
+      const active = item.id === dest;
+      item.btn.classList.toggle('is-active', active);
+      item.btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+  };
+  for (const [id, labelKey] of [
+    ['chat', 'settings.clientDestChat'],
+    ['resources', 'settings.clientDestResources'],
+  ] as const) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'stg-client-dest-btn';
+    btn.dataset.clientDest = id;
+    btn.textContent = t(labelKey);
+    btn.addEventListener('click', () => {
+      if (dest === id) return;
+      dest = id;
+      onDestinationChange(id);
+      syncDest();
+    });
+    destButtons.push({ id, btn });
+    destBar.append(btn);
+  }
+  syncDest();
+
   const actions = document.createElement('div');
   actions.className = 'stg-client-actions';
   const copy = createButton({label: t('devicesPage.wizard.copy'), size: 'sm', onClick: async () => {
+    const url = currentUrl();
     const ok = await copyTextToClipboard(url);
     if (ok) {
       copy.textContent = t('devicesPage.wizard.copied');
@@ -126,17 +186,39 @@ function addressActions(url: string): HTMLElement {
   const platforms = /Macintosh/.test(navigator.userAgent) ? ['macOS', 'Windows'] as const : ['Windows', 'macOS'] as const;
   for (const os of platforms) {
     actions.append(createButton({label: t('settings.clientShortcut', {os}), size: 'sm', wrap: true,
-      onClick: () => shortcut(url, os)}));
+      onClick: () => downloadClientShortcut(currentUrl(), os, dest)}));
   }
-  body.append(address, actions);
+  body.append(destBar, address, actions);
   return body;
+}
+
+function buildLocalOnlyFallback(session: SettingsReadSession): HTMLElement {
+  const box = document.createElement('div');
+  box.className = 'stg-client-local-empty';
+  const text = document.createElement('span');
+  text.textContent = t('settings.clientLocalOnlyHint');
+  const openRemote = createButton({
+    label: t('settings.clientOpenRemoteQr'),
+    variant: 'secondary',
+    size: 'sm',
+    wrap: true,
+    onClick: () => {
+      if (!session.isCurrent()) return;
+      (featureRegistry as unknown as { closeSettings?: () => void }).closeSettings?.();
+      openDevicesOverlay('resources/remote');
+    },
+  });
+  openRemote.dataset.clientOpenRemote = 'true';
+  box.append(text, openRemote);
+  return box;
 }
 
 export function renderClientAccess(session: SettingsReadSession): (() => void) | undefined {
   const panel = document.getElementById('settingsClientAccess');
   if (!panel) return;
   const local = webBase(new URL(resolvePath('/'), location.origin).href);
-  const show = (status?: RemoteAccessStatus) => {
+  let selectedDest: ClientAccessDestination = 'chat';
+  const show = (status?: RemoteAccessStatus, settled = false) => {
     if (!session.isCurrent() || !panel.isConnected) return;
     const publicLink = status?.runtime?.state === 'running' ? status.connect : null;
     const link = local && local.href === webBase(status?.lan?.url)?.href
@@ -146,8 +228,19 @@ export function renderClientAccess(session: SettingsReadSession): (() => void) |
     // its path, and never attach a QR for a different host to this address.
     const url = local ?? base;
     panel.replaceChildren();
-    panel.hidden = !url;
-    if (!url) return;
+    if (!url) {
+      if (!settled) {
+        panel.hidden = true;
+        delete panel.dataset.clientAccessState;
+        return;
+      }
+      panel.hidden = false;
+      panel.dataset.clientAccessState = 'local-only';
+      panel.append(buildLocalOnlyFallback(session));
+      return;
+    }
+    panel.hidden = false;
+    panel.dataset.clientAccessState = 'ready';
     const same = url.href === base?.href;
     if (same && link?.web_qr?.startsWith('data:image/png;base64,')) {
       const image = document.createElement('img');
@@ -155,7 +248,7 @@ export function renderClientAccess(session: SettingsReadSession): (() => void) |
       image.alt = t('settings.clientScan');
       panel.append(image);
     }
-    const body = addressActions(new URL('#/resources', url).href);
+    const body = addressActions(url, selectedDest, (next) => { selectedDest = next; });
     if (panel.childElementCount) {
       const hint = document.createElement('strong');
       hint.textContent = t(link === status?.lan ? 'settings.clientScanLan' : 'settings.clientScan');
@@ -163,19 +256,19 @@ export function renderClientAccess(session: SettingsReadSession): (() => void) |
     }
     panel.append(body);
   };
-  show();
+  show(undefined, false);
   const load = async () => {
     const {createDevicesClient} = await import('../devices/client');
     if (!session.isCurrent()) return;
     const status = await createDevicesClient().remoteAccessStatus?.(session.scope.signal);
-    show(status);
+    show(status, true);
   };
   // Tunnel probes are only needed when the user reaches this card.
   let pending = false;
   const read = () => {
     if (!session.isCurrent() || pending) return;
     pending = true;
-    void load().catch(() => show()).finally(() => { pending = false; });
+    void load().catch(() => show(undefined, true)).finally(() => { pending = false; });
   };
   const card = panel.closest('.stg-mobile-card');
   if (!card || typeof IntersectionObserver === 'undefined') {

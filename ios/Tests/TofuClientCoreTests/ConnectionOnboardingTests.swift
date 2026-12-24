@@ -39,4 +39,34 @@ final class ConnectionOnboardingTests: XCTestCase {
             XCTAssertNil(ConnectionOnboarding.parse(raw), raw)
         }
     }
+
+    func test_desktop_pair_link_returns_actionable_guidance_without_echoing_payload() {
+        let pairLink = "tofu://pair?code=secret-pair-code&server=https%3A%2F%2Fh.example"
+        XCTAssertNil(ConnectionOnboarding.parse(pairLink))
+        XCTAssertTrue(ConnectionOnboarding.isDesktopPairLink(pairLink))
+        XCTAssertTrue(ConnectionOnboarding.isDesktopPairLink("  TOFU://PAIR/node  "))
+        XCTAssertFalse(ConnectionOnboarding.isDesktopPairLink("tofu://connect?url=https%3A%2F%2Fh.example"))
+        XCTAssertFalse(ConnectionOnboarding.isDesktopPairLink("tofu://other?url=https%3A%2F%2Fh.example"))
+
+        switch ConnectionOnboarding.parseDetailed(pairLink) {
+        case .desktopPairLink(let message):
+            XCTAssertEqual(message, ConnectionOnboarding.desktopPairLinkMessage)
+            XCTAssertTrue(message.contains("tofu://pair"))
+            XCTAssertTrue(message.contains("Tofu Desktop"))
+            XCTAssertTrue(message.contains("tofu://connect"))
+            XCTAssertFalse(message.contains("secret-pair-code"))
+            XCTAssertFalse(message.contains("h.example"))
+        default:
+            XCTFail("Expected .desktopPairLink guidance for tofu://pair")
+        }
+
+        XCTAssertEqual(
+            ConnectionOnboarding.parseDetailed("https://h.example/?token=secret"),
+            .invalid(message: ConnectionOnboarding.invalidLinkMessage)
+        )
+        XCTAssertEqual(
+            ConnectionOnboarding.parseDetailed("tofu://other?url=https%3A%2F%2Fh.example"),
+            .invalid(message: ConnectionOnboarding.invalidLinkMessage)
+        )
+    }
 }

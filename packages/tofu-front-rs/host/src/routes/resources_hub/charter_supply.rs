@@ -1,7 +1,7 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     load_owner_supply_health, now_millis, parse_json_body, parse_query_pairs, random_hex,
-    tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_json_response,
+    tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_conflict, v4_json_response,
     v4_storage_problem, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
@@ -45,7 +45,7 @@ pub(super) async fn load_charter(
     routes: &NativeRoutes,
     owner: i64,
     project_path: Option<&str>,
-) -> (ResourceCharter, bool) {
+) -> Result<(ResourceCharter, bool), RouteStorageError> {
     let now = now_millis();
     let owner_u64 = u64::try_from(owner).unwrap_or(0);
     if let Some(raw) = project_path.map(str::trim).filter(|s| !s.is_empty()) {
@@ -55,7 +55,7 @@ pub(super) async fn load_charter(
             .and_then(|p| p.to_str().map(str::to_owned))
             .unwrap_or_else(|| raw.to_owned());
         let pkey = ResourceCharter::project_storage_key(owner_u64, &canonical);
-        if let Ok(row) = routes
+        match routes
             .query(
                 "record.get",
                 json_map(json!({
@@ -66,18 +66,20 @@ pub(super) async fn load_charter(
             )
             .await
         {
-            if !row.is_null() {
-                if let Ok(mut charter) =
+            Ok(row) if !row.is_null() => {
+                let mut charter =
                     serde_json::from_value::<ResourceCharter>(row["value"].clone())
-                {
-                    charter.version = row["version"].as_i64();
-                    return (charter, false);
-                }
+                        .map_err(|_| integrity_err("Invalid project resource charter record"))?;
+                charter.version = row["version"].as_i64();
+                return Ok((charter, false));
             }
+            Ok(_) => {}
+            Err(err) if err.code == "not_found" => {}
+            Err(err) => return Err(err),
         }
     }
     let gkey = ResourceCharter::global_storage_key(owner_u64);
-    if let Ok(row) = routes
+    match routes
         .query(
             "record.get",
             json_map(json!({
@@ -88,15 +90,18 @@ pub(super) async fn load_charter(
         )
         .await
     {
-        if !row.is_null() {
-            if let Ok(mut charter) = serde_json::from_value::<ResourceCharter>(row["value"].clone())
-            {
-                charter.version = row["version"].as_i64();
-                return (charter, project_path.is_some());
-            }
+        Ok(row) if !row.is_null() => {
+            let mut charter = serde_json::from_value::<ResourceCharter>(row["value"].clone())
+                .map_err(|_| integrity_err("Invalid global resource charter record"))?;
+            charter.version = row["version"].as_i64();
+            Ok((charter, project_path.is_some()))
         }
+        Ok(_) => Ok((ResourceCharter::global_default(now), project_path.is_some())),
+        Err(err) if err.code == "not_found" => {
+            Ok((ResourceCharter::global_default(now), project_path.is_some()))
+        }
+        Err(err) => Err(err),
     }
-    (ResourceCharter::global_default(now), project_path.is_some())
 }
 
 type OpencodeCatalogStamp = Option<(std::time::SystemTime, u64)>;
@@ -182,7 +187,10 @@ pub(super) async fn handle_get_charter(
         .map(|(_, v)| v)
         .filter(|v| !v.trim().is_empty());
     let (charter, inherited_from_global) =
-        load_charter(routes, owner, project_path.as_deref()).await;
+        match load_charter(routes, owner, project_path.as_deref()).await {
+            Ok(pair) => pair,
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        };
     let payload = json!({
         "charter": charter,
         "inherited_from_global": inherited_from_global,
@@ -207,13 +215,38 @@ pub(super) async fn handle_put_charter(
         Ok(map) => map,
         Err(err) => return v4_bad_request(method, &err, path, request_id),
     };
+    let explicit_expected_version = match payload.get("expected_version") {
+        None | Some(Value::Null) => None,
+        Some(val) => match crate::routes::is_strict_int(val).filter(|&v| v >= 0) {
+            Some(v) => Some(v),
+            None => {
+                return v4_bad_request(
+                    method,
+                    "expected_version must be a non-negative integer.",
+                    path,
+                    request_id,
+                );
+            }
+        },
+    };
     let project_path = payload
         .get("path")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let (mut charter, _) = load_charter(routes, owner, project_path.as_deref()).await;
+    let (mut charter, inherited_from_global) =
+        match load_charter(routes, owner, project_path.as_deref()).await {
+            Ok(pair) => pair,
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        };
+    let expected_version = explicit_expected_version.unwrap_or_else(|| {
+        if inherited_from_global {
+            0
+        } else {
+            charter.version.unwrap_or(0)
+        }
+    });
     let owner_u64 = u64::try_from(owner).unwrap_or(0);
     let key = match project_path.as_deref() {
         Some(raw) => {
@@ -287,6 +320,7 @@ pub(super) async fn handle_put_charter(
                 "namespace": CHARTER_NAMESPACE,
                 "key": key,
                 "user_id": owner,
+                "expected_version": expected_version,
                 "value": charter,
             })),
             Some(format!("resource-charter-put:{suffix}")),
@@ -294,6 +328,14 @@ pub(super) async fn handle_put_charter(
         .await
     {
         Ok(r) => r,
+        Err(err) if err.code == "database_conflict" => {
+            return v4_conflict(
+                method,
+                "Resource charter changed concurrently; reload and retry.",
+                path,
+                request_id,
+            );
+        }
         Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
     };
     charter.version = receipt["version"].as_i64();
@@ -455,5 +497,167 @@ mod tests {
         assert!(read_opencode_free_catalog(big_dir.path(), 4)
             .await
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn charter_propagates_storage_errors_and_enforces_cas_conflict_409() {
+        use crate::routes::ApiStoragePort;
+        use std::sync::{Arc, Mutex};
+
+        struct CharterStore {
+            fail_reads: bool,
+            conflict_put: bool,
+            stored: Mutex<Option<(i64, Value)>>,
+            seen_expected_version: Mutex<Option<i64>>,
+        }
+
+        impl ApiStoragePort for CharterStore {
+            fn query(
+                &self,
+                op: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                assert_eq!(op, "record.get");
+                if self.fail_reads {
+                    return Err(RouteStorageError::new(
+                        "database_unavailable",
+                        "storage offline",
+                        true,
+                        Some(100),
+                        None,
+                    ));
+                }
+                Ok(match self.stored.lock().unwrap().as_ref() {
+                    Some((ver, val)) => json!({"version": ver, "value": val}),
+                    None => Value::Null,
+                })
+            }
+
+            fn command(
+                &self,
+                op: &str,
+                payload: &Map<String, Value>,
+                _idem: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                assert_eq!(op, "record.put");
+                *self.seen_expected_version.lock().unwrap() =
+                    payload.get("expected_version").and_then(Value::as_i64);
+                if self.conflict_put {
+                    return Err(RouteStorageError::new(
+                        "database_conflict",
+                        "stale version",
+                        false,
+                        None,
+                        None,
+                    ));
+                }
+                let next_ver = payload["expected_version"].as_i64().unwrap_or(0) + 1;
+                *self.stored.lock().unwrap() = Some((next_ver, payload["value"].clone()));
+                Ok(json!({"version": next_ver}))
+            }
+        }
+
+        let admin = AuthContext {
+            key_id: "k".into(),
+            name: "admin".into(),
+            scopes: ["admin".to_owned(), "capabilities".to_owned()]
+                .into_iter()
+                .collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        let mut json_hdrs = HeaderMap::new();
+        json_hdrs.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+
+        // 1. Storage failure fails closed on GET & PUT instead of synthesizing a default.
+        let failing_routes = NativeRoutes::with_store(Arc::new(CharterStore {
+            fail_reads: true,
+            conflict_put: false,
+            stored: Mutex::new(None),
+            seen_expected_version: Mutex::new(None),
+        }));
+        let get_err = handle_get_charter(
+            &failing_routes,
+            &Method::GET,
+            CHARTER_PATH,
+            None,
+            &HeaderMap::new(),
+            Some(&admin),
+            "req-err",
+        )
+        .await;
+        assert_eq!(get_err.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 2. True NotFound synthesizes default, PUT sends expected_version=0 -> v1,
+        //    next PUT sends expected_version=1 -> v2, conflict maps cleanly to 409.
+        let store = Arc::new(CharterStore {
+            fail_reads: false,
+            conflict_put: false,
+            stored: Mutex::new(None),
+            seen_expected_version: Mutex::new(None),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let get_ok = handle_get_charter(
+            &routes,
+            &Method::GET,
+            CHARTER_PATH,
+            None,
+            &HeaderMap::new(),
+            Some(&admin),
+            "req-get",
+        )
+        .await;
+        assert_eq!(get_ok.status(), StatusCode::OK);
+
+        let put1 = handle_put_charter(
+            &routes,
+            &Method::PUT,
+            CHARTER_PATH,
+            &json_hdrs,
+            br#"{"strategy":"balanced"}"#,
+            Some(&admin),
+            "req-put1",
+        )
+        .await;
+        assert_eq!(put1.status(), StatusCode::OK);
+        assert_eq!(*store.seen_expected_version.lock().unwrap(), Some(0));
+
+        let put2 = handle_put_charter(
+            &routes,
+            &Method::PUT,
+            CHARTER_PATH,
+            &json_hdrs,
+            br#"{"strategy":"quality_first"}"#,
+            Some(&admin),
+            "req-put2",
+        )
+        .await;
+        assert_eq!(put2.status(), StatusCode::OK);
+        assert_eq!(*store.seen_expected_version.lock().unwrap(), Some(1));
+
+        let conflict_routes = NativeRoutes::with_store(Arc::new(CharterStore {
+            fail_reads: false,
+            conflict_put: true,
+            stored: Mutex::new(None),
+            seen_expected_version: Mutex::new(None),
+        }));
+        let put_conflict = handle_put_charter(
+            &conflict_routes,
+            &Method::PUT,
+            CHARTER_PATH,
+            &json_hdrs,
+            br#"{"strategy":"balanced"}"#,
+            Some(&admin),
+            "req-conflict",
+        )
+        .await;
+        assert_eq!(put_conflict.status(), StatusCode::CONFLICT);
     }
 }

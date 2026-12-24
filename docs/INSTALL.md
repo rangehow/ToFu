@@ -81,7 +81,7 @@ From a checkout:
 bash install.sh --no-update
 bash install.sh --no-update --no-launch
 bash install.sh --no-update --result-json "$TMPDIR/tofu-install-result.json"
-bash install.sh --dir "$HOME/tofu" --version v0.19.4   # pinned release
+bash install.sh --dir "$HOME/tofu" --version v0.20.0   # pinned release
 bash install.sh --dir "$HOME/tofu" --source-only       # force a source build
 ```
 

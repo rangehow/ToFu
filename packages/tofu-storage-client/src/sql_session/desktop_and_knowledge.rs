@@ -249,6 +249,50 @@ pub(super) fn resource_record_kind(
             _ => None,
         };
     }
+    if namespace == &storage["charter"] {
+        let owned_charter_key = |k: &str| {
+            k.strip_prefix(&prefix).is_some_and(|rest| {
+                rest == "global"
+                    || rest
+                        .strip_prefix("project:")
+                        .is_some_and(|digest| lower_hex(digest, 24))
+            })
+        };
+        if !key.is_some_and(owned_charter_key) {
+            return None;
+        }
+        return match operation {
+            "record.get" => Some("query"),
+            "record.put" => {
+                let value = payload.get("value")?.as_object()?;
+                (value.get("schema").and_then(Value::as_str) == Some("tofu.resource-charter/v1")
+                    && payload
+                        .get("expected_version")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|version| version >= 0))
+                .then_some("command")
+            }
+            _ => None,
+        };
+    }
+    if namespace == &storage["supply_health"] {
+        let expected_key = format!("{owner_key}:ledger");
+        if key != Some(expected_key.as_str()) {
+            return None;
+        }
+        return match operation {
+            "record.get" => Some("query"),
+            "record.put" => {
+                let value = payload.get("value")?.as_object()?;
+                (!value.is_empty()
+                    && payload
+                        .get("expected_version")
+                        .is_none_or(|v| v.as_i64().is_some_and(|version| version >= 0)))
+                .then_some("command")
+            }
+            _ => None,
+        };
+    }
     if namespace == &storage["change"] {
         // The Colab inventory reads settled allocations only in its owner's page.
         return (operation == "record.list"
@@ -449,6 +493,8 @@ impl SqlSession {
                 "gdrive_authorization",
                 "hub_items",
                 "hub_credentials",
+                "charter",
+                "supply_health",
                 "change",
                 "workspace_write",
             ]

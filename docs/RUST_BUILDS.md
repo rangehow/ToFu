@@ -460,7 +460,7 @@ runner lives in `packages/tofu-xtask/src/native_proof.rs`.
 On 2026-11-27 the owner decided: “我们Rust不要采用远端构建了，以后就本地构建就好了。”
 Run `cargo build`, `test`, `check`, `clippy`, and `fmt` on the local host in
 the crate's own directory, using the task's authorized checkout. The old
-mandatory Hope/DolphinFS placement and remote rerun requirement are revoked.
+mandatory remote-cluster/network-FUSE placement and remote rerun requirement are revoked.
 For reproducible verification use the crate's lockfile; where network use is
 not authorized, also pass `--offline` and report missing dependencies rather
 than fetching them:
@@ -510,11 +510,11 @@ The following sections describe the former implementation and measurements;
 they are historical evidence, not the current entry point or an available
 remote service.
 
-1. The queue is checked against the owner's Hope queue policy
-   (`packages/tofu-core-rs/src/tools_catalog/`, the file named by
-   `TOFU_HOPE_QUEUE_POLICY`, project = the repository root) before anything is
-   written. The `hope` CLI it calls is also the policy-guarded shim on PATH.
-2. On DolphinFS, under the repository's Git common directory
+1. The queue is checked against the owner's remote queue policy
+   (`packages/tofu-core-rs/src/tools_catalog/`, project = the repository root)
+   before anything is written. The remote-job CLI it calls is also the
+   policy-guarded shim on PATH.
+2. On the shared network FUSE volume, under the repository's Git common directory
    (`<repo>/.git/tofu-remote-cargo/`, never versioned, shared by every
    worktree), it writes:
    - `jobs/<id>/src.tar.zst`: the snapshot (`tar | zstd -1`, 14.3k files,
@@ -527,13 +527,13 @@ remote service.
      `config.toml`, keyed by their listing; 105 MB, rebuilt when the registry
      gains crates.
    A new pack replaces the older pack of its kind.
-3. It submits one `ml-easy-job` (`hope run`) to the CPU queue. The job unpacks
+3. It submits one remote CPU build job to the batch queue. The job unpacks
    snapshot, toolchain and registry on the node's own disk at the fixed
    `/tmp/tofu-remote-cargo`, extracts the newest dependency seed of its family,
    runs `cargo` with `CARGO_HOME`, `RUSTC`, `RUSTDOC` and `CARGO_TARGET_DIR` on
    that disk, appends output to `jobs/<id>/log` and publishes `jobs/<id>/rc`
    (status and final log size; the wrapper reads the log up to that size,
-   because the rename of `rc` can reach this DolphinFS client before the log's
+   because the rename of `rc` can reach the FUSE client before the log's
    last bytes do).
 4. Only `CARGO_*` and `RUST*` variables of the caller reach cargo, except the
    ones the job owns (`CARGO_HOME`, `CARGO_TARGET_DIR`, `RUSTC`, `RUSTDOC`,
@@ -562,30 +562,25 @@ artifacts. A seed published before this manifest existed republishes once on
 the next run of its family; a family whose inputs never change does not
 republish.
 
-Files on DolphinFS: one seed per family, two packs, and three files per running
+Files on the shared network FUSE volume: one seed per family, two packs, and three files per running
 job; nothing per crate compiled. Measured: tofu-contracts seed 99 MB,
 tofu-core-rs seed (with the tofu-db dependency graph) 328 MB.
 
 ### Queue and job size
 
-`root.shxs_training_cluster.your-user.autoresearch_cpu`, 16 vcores and
-64 GiB per job. The queue sits beside this host's DolphinFS pool (sh02/shxs).
-The first design used `hlsc ... omni_production` (the compute patrol's queue):
-from there rustc read the toolchain and registry through FUSE at about 21 ms a
-request and took 5 min 24 s for 12 small crates that compile in about 1 min
-here, and writing a 130 MB seed back ran at about 0.3 MB/s for 7 min before
-the job was stopped. The job size is the remote container's request, a fixed
-property of the Hope job; it sizes nothing on the pod and limits no local work
-(design principle 3).
+The historical remote CPU queue allocated 16 vcores and 64 GiB per job adjacent
+to the shared network FUSE pool. A cross-pool queue earlier showed rustc reading
+the toolchain and registry through FUSE at about 21 ms a request (taking 5 min
+24 s for 12 small crates that compile in about 1 min locally) and writing a
+130 MB seed back at about 0.3 MB/s for 7 min before being stopped. The job size
+is the remote container's request, a fixed property of the remote batch job; it
+sizes nothing on the pod and limits no local work (design principle 3).
 
-Capacity is the queue's: `autoresearch_cpu` has 160 vcores, of which three
-long-lived 40-vcore debug machines held 120 on 2026-11-18 and 2026-11-19, so
-about two builds run at once and the rest wait in Hope's queue (not on the
-pod). Container start took 45 s to 8.5 min; on 2026-11-19 a submitted job waited
-57 s and 98 s for a free node in two samples, which is the largest single part
-of a run. `arl_cpu_job` (800 vcores, 668 free) and
-`agentic_cpu_job` (1200, 358 free) are in the same cluster but belong to other
-teams; moving there needs the owner's decision.
+Capacity belonged to the batch queue (160 vcores total, with 120 held by
+long-lived debug allocations on 2026-11-18 and 2026-11-19), so about two builds
+ran at once and the rest waited in the remote queue (not on the pod). Container
+start took 45 s to 8.5 min; on 2026-11-19 a submitted job waited 57 s and 98 s
+for a free node in two samples, which was the largest single part of a run.
 
 ## Verification (2026-11-18)
 
@@ -623,21 +618,21 @@ of repeating it.
 directory under this user's `/tmp/tofu-<uid>-*` placements, `/tmp/*target*`,
 `~/.cache/*target*` and the shared checkout's `packages/`, benchmarks/ (retired to git history) and
 root, plus `CARGO_HOME/registry` and the rustup home, with files, bytes and the
-owning checkout and live cargo/rustc PIDs. DolphinFS bytes are apparent sizes:
+owning checkout and live cargo/rustc PIDs. Network FUSE bytes are apparent sizes:
 its FUSE mount under-reports `st_blocks`.
 
-Directories / files / bytes. Before: 2026-11-18 16:44 (the DolphinFS
+Directories / files / bytes. Before: 2026-11-18 16:44 (the shared-volume
 packages/tofu-db/target row was measured at 16:55, after the census learned
 to recognize targets without Cargo's marker files). After: 17:46, with this
 work's own local baselines removed. The remote state directory adds 4 files
-(0.98 GB) on DolphinFS: two packs and two seeds.
+(0.98 GB) on the network FUSE volume: two packs and two seeds.
 
 | where | before | after |
 |---|---|---|
-| DolphinFS: `CARGO_HOME/registry` | 1 / 37,510 / 0.6 GiB | 1 / 42,296 / 0.8 GiB |
-| DolphinFS: rustup toolchains | 1 / 872 / 2.6 GiB | 1 / 872 / 2.6 GiB |
-| DolphinFS: shared checkout targets (packages/tofu-db/target) | 1 / 366 / 0.7 GiB | 1 / 366 / 0.7 GiB |
-| DolphinFS: `.git/tofu-remote-cargo` | none | 4 files / 0.98 GB |
+| Network FUSE: `CARGO_HOME/registry` | 1 / 37,510 / 0.6 GiB | 1 / 42,296 / 0.8 GiB |
+| Network FUSE: rustup toolchains | 1 / 872 / 2.6 GiB | 1 / 872 / 2.6 GiB |
+| Network FUSE: shared checkout targets (packages/tofu-db/target) | 1 / 366 / 0.7 GiB | 1 / 366 / 0.7 GiB |
+| Network FUSE: `.git/tofu-remote-cargo` | none | 4 files / 0.98 GB |
 | local `/tmp`: task checkouts | 27 / 89,014 / 60.2 GiB | 30 / 119,329 / 77.2 GiB |
 | local `/tmp`: task scratch (`$TMPDIR`) | 29 / 70,702 / 33.4 GiB | 66 / 190,735 / 100.3 GiB |
 | local `/tmp`: lanes | 9 / 42,166 / 30.5 GiB | 9 / 42,166 / 30.5 GiB |
@@ -648,10 +643,10 @@ The largest single target held 8.4k files (13.9k after), not 10^5. During that
 hour Workers that had not yet adopted the remote path created 46 new local
 targets (153k files, 83 GiB), every one inside a task checkout or its
 `$TMPDIR`. The 4,786 new registry files are crates that local builds extracted
-into the shared `CARGO_HOME/registry/src` on DolphinFS. Remote jobs extract
+into the shared `CARGO_HOME/registry/src` on the network FUSE volume. Remote jobs extract
 into the node's own `CARGO_HOME`, so they add none.
 
-The premise that per-worktree targets fill the DolphinFS file quota does not
+The premise that per-worktree targets fill the network FUSE file quota does not
 hold on this host: task checkouts, lanes and their targets live on the pod's
 node-local `/tmp` (an emptyDir on the node's md RAID). The account quota cannot
 be read from inside the container (`statvfs` shows the 28 PiB pool with 0
@@ -664,11 +659,11 @@ episodes of 2026-11-17 and 2026-11-18.
 
 Read from the Kubernetes API with the pod's service account (2026-11-18): the
 `pc` container declares only `cpu: 58` and `memory: 203Gi` (no
-`ephemeral-storage` request or limit), and the `pscvn-tmp-root` emptyDir behind
+`ephemeral-storage` request or limit), and the pod's emptyDir behind
 `/tmp` has no `sizeLimit`. Eviction can therefore come only from the node's
 disk-pressure threshold on the md RAID (`/tmp`: 5.9 TB, 371 GB used). Remote
 builds write nothing to `/tmp` beyond the wrapper's transient staging directory
-(two small files); the build output lives on the Hope node.
+(two small files); the build output lives on the remote build node.
 
 ### Lifecycle of local targets that remain
 
@@ -691,7 +686,7 @@ running in both windows, so B's throttling is theirs.
 
 | | A: 4 local builds | B: 4 remote builds | other time, other Workers' rustc only |
 |---|---|---|---|
-| duration | 60 s | 425 s (Hope queue waits) | 54 intervals |
+| duration | 60 s | 425 s (remote queue waits) | 54 intervals |
 | throttled periods | 35 of 604 (5.8%), 35/min | 82 of 4,240 (1.9%), 12/min | 131 of 5,501 (2.4%) |
 | throttled time | 128.8 s in 60 s | 308.3 s in 425 s (43.5 s/min) | |
 | peak `rustc` on the pod | 59 | 12 (all other Workers') | |
@@ -708,24 +703,24 @@ Cargo's default `-j` follows the CPU count, so concurrent builds oversubscribed
 the pod's 58-CPU CFS quota and throttled the server; `nice` does not prevent
 throttling. Targets also accumulated per checkout.
 
-**Decision.** Builds and tests run as Hope CPU jobs on a snapshot of the
+**Decision.** Builds and tests ran as remote CPU jobs on a snapshot of the
 checkout, with the toolchain, registry and a per-family dependency seed shipped
-as single files on DolphinFS and the target on the node. The pod keeps only the
+as single files on the network FUSE volume and the target on the node. The pod kept only the
 wrapper. No local cap: local work is unchanged when someone does run cargo
 locally, and nothing on the pod is sized from its CPU count.
 
 **Alternatives rejected.**
-- Running the job against the worktree on DolphinFS: task checkouts and lanes
-  are on the pod's node-local `/tmp`, which no Hope node can read; the shared
-  checkout's tree on DolphinFS would not hold a Worker's uncommitted edits.
+- Running the job against the worktree on the network FUSE volume: task checkouts and lanes
+  are on the pod's node-local `/tmp`, which no remote build node can read; the shared
+  checkout's tree on the network FUSE volume would not hold a Worker's uncommitted edits.
 - A Git snapshot commit instead of a tar: writes loose objects for every
   changed file into the shared object store and needs a Git on the node that
   understands this repository's format.
-- Reading toolchain and registry in place on DolphinFS: measured 5.4 min for
+- Reading toolchain and registry in place on the network FUSE volume: measured 5.4 min for
   12 small crates (per-request FUSE latency on the node).
-- One shared `CARGO_TARGET_DIR` on DolphinFS or the pod: it serializes
+- One shared `CARGO_TARGET_DIR` on the network FUSE volume or the pod: it serializes
   concurrent builds on Cargo's lock, workspace crates of different checkouts
-  overwrite each other's fingerprints, and on DolphinFS it is exactly the
+  overwrite each other's fingerprints, and on the network FUSE volume it is exactly the
   unbounded small-file tree the quota counts.
 - sccache: not installed here, needs a daemon or storage backend, and does not
   cache the workspace crates that dominate rebuilds.

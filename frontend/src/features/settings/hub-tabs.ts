@@ -23,6 +23,7 @@ export const SETTINGS_SUBTAB_META: Readonly<Record<string, SettingsSubTabMeta>> 
   'models': { hub: 'models-hub', i18n: 'settings.tabModels' },
   'preset': { hub: 'models-hub', i18n: 'settings.tabModelSelection' },
   'oauth': { hub: 'models-hub', i18n: 'settings.tabOAuth' },
+  'access': { hub: 'capabilities', i18n: 'settings.tabAccess' },
   'search': { hub: 'capabilities', i18n: 'settings.tabSearch' },
   'translate': { hub: 'capabilities', i18n: 'settings.tabTranslate' },
   'speech': { hub: 'capabilities', i18n: 'settings.tabSpeech' },
@@ -30,6 +31,7 @@ export const SETTINGS_SUBTAB_META: Readonly<Record<string, SettingsSubTabMeta>> 
   'skills': { hub: 'extensions', i18n: 'settings.tabSkills' },
   'tools': { hub: 'extensions', i18n: 'settings.tabTools' },
   'integrations': { hub: 'extensions', i18n: 'settings.tabIntegrations' },
+  'clients': { hub: 'connections', i18n: 'settings.tabClients' },
   'network': { hub: 'connections', i18n: 'settings.tabNetwork' },
   'devices': { hub: 'connections', i18n: 'settings.tabDevices' },
   'database': { hub: 'system', i18n: 'settings.tabDatabase' },
@@ -44,9 +46,9 @@ export interface SettingsHubSpec {
 
 export const SETTINGS_HUBS: readonly SettingsHubSpec[] = Object.freeze([
   { id: 'models-hub', subTabs: ['api', 'models', 'preset', 'oauth'] },
-  { id: 'capabilities', subTabs: ['search', 'translate', 'speech'] },
+  { id: 'capabilities', subTabs: ['access', 'search', 'translate', 'speech'] },
   { id: 'extensions', subTabs: ['mcp', 'skills', 'tools', 'integrations'] },
-  { id: 'connections', subTabs: ['network', 'devices'] },
+  { id: 'connections', subTabs: ['clients', 'network', 'devices'] },
   { id: 'system', subTabs: ['database', 'advanced', 'edition'] },
 ]);
 

@@ -2238,13 +2238,13 @@ mod storage_health_tests {
             })
         };
         // An authority that answers `ready: false` keeps the gate closed.
-        assert_eq!(routes.probe_storage_ready().await.unwrap(), false);
+        assert!(!routes.probe_storage_ready().await.unwrap());
         assert!(!routes.storage_ready());
         assert_eq!(routes.storage_health_snapshot()["state"], "starting");
         assert!(!waiter.is_finished());
 
         // The ready verdict opens the gate and wakes waiters.
-        assert_eq!(routes.probe_storage_ready().await.unwrap(), true);
+        assert!(routes.probe_storage_ready().await.unwrap());
         assert!(routes.storage_ready());
         assert_eq!(routes.storage_health_snapshot()["ready"], true);
         assert_eq!(routes.storage_health_snapshot()["state"], "ready");

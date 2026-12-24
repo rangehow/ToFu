@@ -1649,16 +1649,16 @@ mod tests {
     fn extracts_config_paths_from_both_object_and_string_discoveries() {
         let discovered = json!({
             "configs": [
-                {"pid": 7983, "config_path": "/mnt/rangehow/mihomo/config/config.yaml"},
+                {"pid": 7983, "config_path": "/var/lib/example/mihomo/config/config.yaml"},
                 "/etc/mihomo/config.yaml",
-                {"pid": 7984, "config_path": "/mnt/rangehow/mihomo/config/config.yaml"},
+                {"pid": 7984, "config_path": "/var/lib/example/mihomo/config/config.yaml"},
                 {"pid": 7985, "config_path": "   "}
             ]
         });
         assert_eq!(
             extract_discovered_config_paths(&discovered),
             vec![
-                "/mnt/rangehow/mihomo/config/config.yaml".to_owned(),
+                "/var/lib/example/mihomo/config/config.yaml".to_owned(),
                 "/etc/mihomo/config.yaml".to_owned(),
             ]
         );

@@ -59,8 +59,8 @@ launcher. Cross builds can pass an ARM64 or x86-64 output directory via
 - `contracts/` — runtime contracts (`storage_v2.json`,
   `native_storage_connection_v2.json`, `tofudb_ir_v1.json`,
   `release_signing_public_v1.json`), `VERSION`, and `.tofu-prebuilt`.
-- `install.sh` and `tofu.desktop` on Linux; `README-Windows.txt` and
-  `Create-Tofu-Shortcut.ps1` on Windows.
+- `install.sh` and `tofu.desktop` on Linux only (never bundled inside macOS
+  `Tofu.app`); `README-Windows.txt` and `Create-Tofu-Shortcut.ps1` on Windows.
 
 For a local resource center check, run `./bin/tofu fabric self-check </dev/null`
 from the extracted runtime root (on macOS, `Tofu.app/Contents/Resources`).
@@ -123,10 +123,10 @@ signed release.
 The app keeps `data/`, `logs/` and other durable state under the application
 root when it is writable. When installed read-only (for example `/opt/Tofu`,
 macOS `Tofu.app`, or `C:\Program Files\Tofu`), the launcher and manager store
-durable data and logs under the per-user directory:
+durable data and logs under the per-user directory resolved by
+`packages/tofu-manager/src/datapaths.rs`:
 
-- Linux: `$XDG_DATA_HOME/Tofu` (default `~/.local/share/Tofu`)
-- macOS: `~/Library/Application Support/Tofu`
+- Linux and macOS: `$XDG_DATA_HOME/Tofu` (default `~/.local/share/Tofu`)
 - Windows: `%LOCALAPPDATA%\Tofu` (fallback `%USERPROFILE%\AppData\Local\Tofu`)
 
 Override the runtime root explicitly with `TOFU_DATA_DIR`. Desktop lifecycle
@@ -174,9 +174,13 @@ npm run build:frontend
 bash scripts/build_desktop_bundle.sh --skip-build --bin-dir target/x86_64-pc-windows-gnu/release
 ```
 
-An EXE-only binary directory selects Windows packaging. The staging check
-rejects PE payloads that do not match the host CPU. Native Windows CI
-exercises installation, upgrade and removal on Windows itself.
+An EXE-only binary directory selects Windows packaging. `scripts/build_desktop_bundle.sh`
+reads the PE target architecture (`x86_64` or `aarch64`) directly from `tofu.exe`
+rather than host `uname -m`, and `scripts/stage_native_bundle.sh` rejects PE
+(or macOS Mach-O) payloads that do not match the detected target architecture.
+Native Windows CI exercises installation, live-running in-place upgrade
+(failing explicitly if `/api/ready` never reaches `ready: true`), and removal
+on Windows itself.
 
 For a portable archive, run `scripts/build_desktop_bundle.sh --portable-zip`
 in Git Bash with PowerShell and .NET ZipFile. Extract the whole archive
@@ -205,8 +209,9 @@ Runtime behavior on Windows:
   `%LOCALAPPDATA%\Tofu`.
 - **Shortcuts & login autostart**: run `.\Create-Tofu-Shortcut.ps1` (bundled in
   the ZIP alongside `README-Windows.txt`) to create Desktop and Start Menu
-  shortcuts, or add `-Autostart` to register login startup via
-  `bin\tofu-node.exe autostart --enable` (`HKCU\...\Run`).
+  shortcuts, or add `-Autostart` to register `Tofu.exe --no-browser` for login
+  startup via `bin\tofu-node.exe autostart --enable --app-path Tofu.exe --arg --no-browser --cwd <bundle_root>`
+  (`HKCU\...\Run`, avoiding any console window at login).
 
 The [installer definition](windows/Tofu.iss) consumes the checked native
 tree from `scripts/stage_native_bundle.sh`. The Windows job in

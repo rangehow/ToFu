@@ -146,6 +146,8 @@ pub enum Action {
     ToggleAutostart,
     ToggleComputerControl,
     TogglePermission(&'static str),
+    AddShareRoot,
+    RemoveShareRoot(String),
     Join,
     BrowserRelay(String),
     Leave(String),
@@ -200,6 +202,7 @@ pub struct View {
     pub lang: Lang,
     pub computer_control: bool,
     pub permissions: Permissions,
+    pub share_roots: Vec<(String, String)>,
     pub rows: Vec<LinkRow>,
     /// The page "Open Tofu" opens: the local server, else the first joined one.
     pub open_url: Option<String>,
@@ -269,8 +272,17 @@ pub fn menu(view: &View) -> Vec<Item> {
     }
     if let Some(comp) = &view.companion {
         let is_zh = lang == Lang::Zh;
+        let quick_ask_label = if comp.hotkey.is_empty() {
+            if is_zh {
+                "快速提问…".to_owned()
+            } else {
+                "Quick Ask…".to_owned()
+            }
+        } else {
+            fill("desktop.tray.quickAsk", lang, &[("hotkey", &comp.hotkey)])
+        };
         items.push(Item::Button {
-            label: fill("desktop.tray.quickAsk", lang, &[("hotkey", &comp.hotkey)]),
+            label: quick_ask_label,
             enabled: true,
             action: Some(Action::QuickAsk),
         });
@@ -367,16 +379,74 @@ pub fn menu(view: &View) -> Vec<Item> {
             })
             .collect(),
     });
+    let mut folder_children: Vec<Item> = view
+        .share_roots
+        .iter()
+        .map(|(name, path)| {
+            let remove_label = if lang == Lang::Zh {
+                format!("移除 {name}")
+            } else {
+                format!("Remove {name}")
+            };
+            Item::Submenu {
+                label: format!("{name} — {path}"),
+                children: vec![Item::Button {
+                    label: remove_label,
+                    enabled: true,
+                    action: Some(Action::RemoveShareRoot(name.clone())),
+                }],
+            }
+        })
+        .collect();
+    if folder_children.is_empty() {
+        folder_children.push(Item::Button {
+            label: t("desktop.tray.noServers", lang),
+            enabled: false,
+            action: None,
+        });
+    }
+    folder_children.push(Item::Separator);
+    folder_children.push(Item::Button {
+        label: if lang == Lang::Zh {
+            "添加目录…".to_owned()
+        } else {
+            "Add folder…".to_owned()
+        },
+        enabled: true,
+        action: Some(Action::AddShareRoot),
+    });
+    items.push(Item::Submenu {
+        label: if lang == Lang::Zh {
+            "共享目录".to_owned()
+        } else {
+            "Shared folders".to_owned()
+        },
+        children: folder_children,
+    });
     items.push(Item::Button {
         label: t("desktop.tray.join", lang),
         enabled: true,
         action: Some(Action::Join),
     });
-    let servers: Vec<Item> = view
-        .rows
-        .iter()
-        .filter(|row| !row.local)
-        .map(|row| Item::Submenu {
+    let mut servers: Vec<Item> = Vec::new();
+    for row in view.rows.iter().filter(|row| row.local) {
+        let local_label = if lang == Lang::Zh {
+            format!("本地桌面 ({})", row.label)
+        } else {
+            format!("Local desktop ({})", row.label)
+        };
+        servers.push(Item::Button {
+            label: fill(
+                "desktop.tray.serverRow",
+                lang,
+                &[("label", &local_label), ("status", &status_text(row, lang))],
+            ),
+            enabled: true,
+            action: Some(Action::Open(row.url.clone())),
+        });
+    }
+    for row in view.rows.iter().filter(|row| !row.local) {
+        servers.push(Item::Submenu {
             label: fill(
                 "desktop.tray.serverRow",
                 lang,
@@ -399,8 +469,8 @@ pub fn menu(view: &View) -> Vec<Item> {
                     action: Some(Action::Leave(row.id.clone())),
                 },
             ],
-        })
-        .collect();
+        });
+    }
     items.push(Item::Submenu {
         label: t("desktop.tray.servers", lang),
         children: if servers.is_empty() {
@@ -911,6 +981,151 @@ pub fn alert(title: &str, text: &str) {
     }
 }
 
+/// A native folder picker, falling back to a one-line path prompt.
+fn pick_folder(title: &str, text: &str) -> Option<String> {
+    if cfg!(windows) {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; \
+            [Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+            $dlg = New-Object System.Windows.Forms.FolderBrowserDialog; \
+            $dlg.Description = $env:TOFU_DIALOG_TEXT; \
+            if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath } else { exit 1 }";
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+            .env("TOFU_DIALOG_TEXT", text);
+        hide_console(&mut c);
+        if let Some(selected) = answered(&mut c).filter(|s| !s.is_empty()) {
+            return Some(selected);
+        }
+        return prompt(title, text);
+    }
+    if cfg!(target_os = "macos") {
+        if let Some(selected) = answered(Command::new("osascript").args([
+            "-e",
+            "on run argv",
+            "-e",
+            "POSIX path of (choose folder with prompt (item 1 of argv))",
+            "-e",
+            "end run",
+            text,
+        ]))
+        .filter(|s| !s.is_empty())
+        {
+            return Some(selected);
+        }
+        return prompt(title, text);
+    }
+    if found("zenity") {
+        return answered(Command::new("zenity").args([
+            "--file-selection",
+            "--directory",
+            &format!("--title={title}"),
+        ]));
+    }
+    if found("kdialog") {
+        return answered(Command::new("kdialog").args([
+            "--title",
+            title,
+            "--getexistingdirectory",
+        ]));
+    }
+    prompt(title, text)
+}
+
+/// A native informational message box (e.g. "Already up to date").
+pub fn notify_info(title: &str, text: &str) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND,
+        };
+        let title_w = wide_nul(title);
+        let text_w = wide_nul(text);
+        // SAFETY: NUL-terminated UTF-16 strings alive for the blocking call.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text_w.as_ptr(),
+                title_w.as_ptr(),
+                MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = if cfg!(target_os = "macos") {
+            let mut c = Command::new("osascript");
+            c.args([
+                "-e",
+                "on run argv",
+                "-e",
+                "display dialog (item 1 of argv) with title (item 2 of argv) buttons {\"OK\"} default button \"OK\"",
+                "-e",
+                "end run",
+                text,
+                title,
+            ]);
+            c
+        } else if found("zenity") {
+            let mut c = Command::new("zenity");
+            c.args([
+                "--info",
+                "--width=480",
+                &format!("--title={title}"),
+                &format!("--text={text}"),
+            ]);
+            c
+        } else if found("kdialog") {
+            let mut c = Command::new("kdialog");
+            c.args(["--title", title, "--msgbox", text]);
+            c
+        } else {
+            log::info(&format!("{title}: {text}"));
+            return;
+        };
+        let _ = answered(&mut command);
+    }
+}
+
+fn parse_share_roots_pairs(roots: &[Value]) -> Vec<(String, String)> {
+    roots
+        .iter()
+        .filter_map(|entry| {
+            let name = entry.get("name").and_then(Value::as_str)?.trim();
+            let path = entry.get("path").and_then(Value::as_str)?.trim();
+            (!name.is_empty() && !path.is_empty()).then(|| (name.to_owned(), path.to_owned()))
+        })
+        .collect()
+}
+
+fn suggest_unique_root_name(folder: &str, existing: &[(String, String)]) -> String {
+    let raw = std::path::Path::new(folder)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("shared");
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':'))
+        .take(96)
+        .collect();
+    let base = if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.contains("..")
+    {
+        "shared".to_owned()
+    } else {
+        cleaned
+    };
+    if !existing.iter().any(|(name, _)| name == &base) {
+        return base;
+    }
+    for n in 2..=999 {
+        let candidate = format!("{base}-{n}");
+        if !existing.iter().any(|(name, _)| name == &candidate) {
+            return candidate;
+        }
+    }
+    base
+}
+
 /// Re-render hook a backend installs; link threads call it on every change.
 pub type Refresh = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
 
@@ -922,6 +1137,7 @@ pub struct Tray {
     computer_control: AtomicBool,
     local: Option<(String, String)>,
     companion_state: Mutex<CompanionTrayState>,
+    last_share_roots: Mutex<Vec<(String, String)>>,
     refresh: Refresh,
     on_quit: Refresh,
 }
@@ -951,6 +1167,7 @@ impl Tray {
             comp_state.autostart_supported = st.supported;
             comp_state.autostart_enabled = st.enabled;
         }
+        let initial_roots = parse_share_roots_pairs(&config::share_roots());
         Arc::new(Self {
             links,
             permissions,
@@ -958,6 +1175,7 @@ impl Tray {
             computer_control: AtomicBool::new(false),
             local,
             companion_state: Mutex::new(comp_state),
+            last_share_roots: Mutex::new(initial_roots),
             refresh,
             on_quit: Arc::new(Mutex::new(None)),
         })
@@ -967,7 +1185,6 @@ impl Tray {
         *self.refresh.lock().unwrap_or_else(|e| e.into_inner()) = Some(refresh);
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn set_quit(&self, quit: Box<dyn Fn() + Send + Sync>) {
         *self.on_quit.lock().unwrap_or_else(|e| e.into_inner()) = Some(quit);
     }
@@ -1037,6 +1254,11 @@ impl Tray {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let share_roots = parse_share_roots_pairs(&config::share_roots());
+        *self
+            .last_share_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = share_roots.clone();
         View {
             lang: self.lang,
             computer_control: self.computer_control(),
@@ -1045,6 +1267,7 @@ impl Tray {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            share_roots,
             rows,
             open_url,
             companion: Some(companion),
@@ -1199,6 +1422,16 @@ impl Tray {
                             .available_update_tag = tag;
                         if !report.update_available {
                             log::info(&report.summary);
+                            let msg = if report.summary.trim().is_empty() {
+                                if self.lang == Lang::Zh {
+                                    "当前已是最新版本。".to_owned()
+                                } else {
+                                    "You are already up to date.".to_owned()
+                                }
+                            } else {
+                                report.summary.clone()
+                            };
+                            notify_info(&title, &msg);
                         }
                     }
                     Err(err) => alert(&title, &err),
@@ -1286,6 +1519,50 @@ impl Tray {
                 log::info(&format!("Computer control tier {tier} -> {on}"));
                 self.persist();
             }
+            Action::AddShareRoot => {
+                let title = if self.lang == Lang::Zh {
+                    "添加共享目录"
+                } else {
+                    "Add shared folder"
+                };
+                let text = if self.lang == Lang::Zh {
+                    "选择或输入要共享给 Tofu 的本地目录路径："
+                } else {
+                    "Choose or enter a local folder path to share with Tofu:"
+                };
+                let Some(folder) = pick_folder(title, text).filter(|s| !s.trim().is_empty()) else {
+                    return;
+                };
+                let existing = parse_share_roots_pairs(&config::share_roots());
+                let name = suggest_unique_root_name(&folder, &existing);
+                match config::add_share_root(&name, &folder) {
+                    Ok(roots) => {
+                        *self
+                            .last_share_roots
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = parse_share_roots_pairs(&roots);
+                        log::info(&format!("Added shared folder {name} -> {folder}"));
+                    }
+                    Err(err) => alert(title, &err),
+                }
+            }
+            Action::RemoveShareRoot(name) => {
+                let title = if self.lang == Lang::Zh {
+                    "移除共享目录"
+                } else {
+                    "Remove shared folder"
+                };
+                match config::remove_share_root(&name) {
+                    Ok((_, roots)) => {
+                        *self
+                            .last_share_roots
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = parse_share_roots_pairs(&roots);
+                        log::info(&format!("Removed shared folder {name}"));
+                    }
+                    Err(err) => alert(title, &err),
+                }
+            }
             Action::Join => self.join_dialog(),
             Action::Leave(id) => {
                 if let Err(error) = self.links.leave(&id) {
@@ -1328,15 +1605,12 @@ impl Tray {
 
     /// Detect external updates to `~/.tofu/desktop_agent.json` (for example from
     /// a `tofu://pair?...` one-click join or `tofu node attach`) and hot-reload
-    /// permissions + remote attachments into this running tray process.
+    /// permissions, shared folders, autostart status, and remote attachments.
     pub fn sync_external_config(
         &self,
         last_stamp: &mut Option<(std::time::SystemTime, u64)>,
     ) -> bool {
-        let path = config::config_path();
-        let stamp = std::fs::metadata(&path)
-            .ok()
-            .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())));
+        let stamp = config::config_file_stamp();
         if stamp.is_none() || stamp == *last_stamp {
             return false;
         }
@@ -1352,8 +1626,33 @@ impl Tray {
                 changed = true;
             }
         }
+        let next_roots = parse_share_roots_pairs(&config::share_roots_from(&cfg));
+        {
+            let mut last_roots = self
+                .last_share_roots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *last_roots != next_roots {
+                *last_roots = next_roots;
+                changed = true;
+            }
+        }
+        if let Ok(st) = autostart::status() {
+            let mut comp = self
+                .companion_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if comp.autostart_supported != st.supported || comp.autostart_enabled != st.enabled {
+                comp.autostart_supported = st.supported;
+                comp.autostart_enabled = st.enabled;
+                changed = true;
+            }
+        }
         if enabled && !self.computer_control() {
             self.enable();
+            changed = true;
+        } else if !enabled && self.computer_control() {
+            self.disable();
             changed = true;
         } else if self.computer_control() {
             match self.links.sync_from_config() {
@@ -1378,9 +1677,7 @@ pub fn run(tray: Arc<Tray>, restored: bool) -> Result<(), String> {
         let stop_flag = Arc::clone(&health_stop);
         let probe_tray = Arc::clone(&tray);
         let has_local = tray.local.is_some();
-        let mut last_config_stamp = std::fs::metadata(config::config_path())
-            .ok()
-            .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())));
+        let mut last_config_stamp = config::config_file_stamp();
         std::thread::Builder::new()
             .name("tofu-tray-monitor".into())
             .spawn(move || {
@@ -1419,11 +1716,20 @@ pub fn run(tray: Arc<Tray>, restored: bool) -> Result<(), String> {
     );
     match _hotkey_guard.status() {
         companion::HotkeyStatus::Active { hotkey, backend } => {
+            tray.companion_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .hotkey = hotkey.clone();
             log::info(&format!(
                 "Global Quick-Ask hotkey active ({hotkey} via {backend})"
             ));
         }
         companion::HotkeyStatus::HeadlessFallback { hotkey, reason } => {
+            tray.companion_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .hotkey
+                .clear();
             log::info(&format!(
                 "Global Quick-Ask hotkey ({hotkey}) using fallback: {reason}"
             ));
@@ -1562,6 +1868,7 @@ mod tests {
             lang: Lang::En,
             computer_control: true,
             permissions: Permissions::from_tiers(&["exec"]),
+            share_roots: vec![("work".into(), "/srv/work".into())],
             rows: vec![row("active", true, Some(Status::Ok { via_browser: false }))],
             open_url: Some("http://127.0.0.1:1".into()),
             companion: None,
@@ -1573,11 +1880,22 @@ mod tests {
                 "Open Tofu",
                 "Enable Computer Control",
                 "Permissions",
+                "Shared folders",
                 "Join a server…",
                 "Joined servers",
                 "Quit"
             ]
         );
+        let folders = submenu(&items, "Shared folders");
+        assert_eq!(labels(folders), ["work — /srv/work", "Add folder…"]);
+        let work_actions = submenu(folders, "work — /srv/work");
+        assert!(matches!(
+            &work_actions[0],
+            Item::Button {
+                action: Some(Action::RemoveShareRoot(n)),
+                ..
+            } if n == "work"
+        ));
         let tiers = submenu(&items, "Permissions");
         assert_eq!(tiers.len(), 5);
         let checked: Vec<(bool, bool)> = tiers
@@ -1642,11 +1960,11 @@ mod tests {
         assert!(join_error_text("unreachable", Lang::Zh).contains("服务器无响应"));
     }
 
-    static CONFIG_ENV_LOCK: Mutex<()> = Mutex::new(());
-
     #[test]
     fn computer_control_round_trips_in_the_launchers_keys() {
-        let _guard = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = config::TEST_CONFIG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("desktop_agent.json");
         std::fs::write(&path, r#"{"computer_control": {"enabled": true, "perms": {"allow_write": true, "allow_bogus": true}}}"#).unwrap();
@@ -1676,7 +1994,9 @@ mod tests {
 
     #[test]
     fn sync_external_config_hot_reloads_permissions_and_enables_node() {
-        let _guard = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = config::TEST_CONFIG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("desktop_agent.json");
         std::fs::write(
@@ -1687,16 +2007,14 @@ mod tests {
         std::env::set_var("TOFU_DESKTOP_CONFIG", &path);
         let permissions = Arc::new(std::sync::RwLock::new(Permissions::safe_default()));
         let tray = Tray::new("node-hot-reload", permissions.clone(), 1.0, None);
-        let mut stamp = std::fs::metadata(&path)
-            .ok()
-            .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())));
+        let mut stamp = config::config_file_stamp();
         assert!(!tray.sync_external_config(&mut stamp));
         assert!(!tray.computer_control());
 
         // Simulate an external `tofu://pair` join updating permissions and enabling computer_control.
         std::fs::write(
             &path,
-            r#"{"computer_control": {"enabled": true, "perms": {"allow_write": true, "allow_exec": true}}, "attachments": []}"#,
+            r#"{"computer_control": {"enabled": true, "perms": {"allow_write": true, "allow_exec": true}}, "share_roots": [{"name": "proj", "path": "/tmp"}], "attachments": []}"#,
         )
         .unwrap();
         assert!(tray.sync_external_config(&mut stamp));
@@ -1708,8 +2026,57 @@ mod tests {
         }
         // Second call with unchanged file is a no-op.
         assert!(!tray.sync_external_config(&mut stamp));
+
+        // External disable (`computer_control.enabled = false`) disables the running tray node.
+        std::fs::write(
+            &path,
+            r#"{"computer_control": {"enabled": false, "perms": {"allow_write": false, "allow_exec": false}}, "share_roots": [], "attachments": []}"#,
+        )
+        .unwrap();
+        assert!(tray.sync_external_config(&mut stamp));
+        assert!(!tray.computer_control());
+        assert!(!permissions.read().unwrap().allows("write"));
+
         tray.links.stop();
         std::env::remove_var("TOFU_DESKTOP_CONFIG");
+    }
+
+    #[test]
+    fn menu_model_shows_local_link_and_suppresses_headless_hotkey_suffix() {
+        let local_row = LinkRow {
+            id: "local".into(),
+            label: "http://127.0.0.1:15000".into(),
+            url: "http://127.0.0.1:15000".into(),
+            local: true,
+            state: "active".into(),
+            fingerprint: String::new(),
+            enabled: true,
+            last_status: Some(Status::Ok { via_browser: false }),
+        };
+        let view = View {
+            lang: Lang::En,
+            computer_control: true,
+            permissions: Permissions::safe_default(),
+            share_roots: vec![],
+            rows: vec![local_row],
+            open_url: Some("http://127.0.0.1:15000".into()),
+            companion: Some(CompanionTrayState {
+                hotkey: String::new(), // HeadlessFallback suppresses suffix
+                autostart_supported: false,
+                autostart_enabled: false,
+                server_health: Some(ServerHealthState::Running),
+                available_update_tag: None,
+            }),
+        };
+        let items = menu(&view);
+        let lbls = labels(&items);
+        assert!(lbls.contains(&"Quick Ask…".to_owned()));
+        assert!(!lbls.iter().any(|l| l.contains("Quick Ask… (")));
+        let servers = submenu(&items, "Joined servers");
+        assert_eq!(
+            labels(servers),
+            ["Local desktop (http://127.0.0.1:15000) — connected"]
+        );
     }
 
     #[test]
@@ -1718,6 +2085,7 @@ mod tests {
             lang: Lang::En,
             computer_control: false,
             permissions: Permissions::default(),
+            share_roots: vec![],
             rows: vec![],
             open_url: Some("http://127.0.0.1:15000".into()),
             companion: Some(CompanionTrayState {

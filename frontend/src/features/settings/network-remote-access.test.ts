@@ -145,7 +145,8 @@ describe('Settings → Network Remote Access summary card & owner credentials', 
 
     // Owner email is displayed directly without leaking any password hash.
     expect(document.getElementById('settingsNetworkOwnerAuthSummary')!.textContent).toContain('owner@example.com');
-    expect(document.getElementById('settingsNetworkOwnerAuthSummary')!.textContent).toContain('已设置密码');
+    expect(document.getElementById('settingsNetworkOwnerAuthSummary')!.textContent)
+      .toContain('settings.networkRemote.statusConfiguredSuffix');
 
     // Clicking primary magic-link button mints & copies ?token=... link instead of bare URL.
     document.getElementById('settingsNetworkRemoteMagicBtn')!.click();
@@ -201,8 +202,10 @@ describe('Settings → Network Remote Access summary card & owner credentials', 
       '</div>';
 
     syncNetworkOwnerAuthCard({ owner_password_configured: false, owner_email: null });
-    expect(document.getElementById('settingsNetworkOwnerAuthSummary')!.textContent).toContain('尚未设置公网登录账号密码');
-    expect(document.getElementById('settingsNetworkOwnerAuthToggleBtn')!.textContent).toContain('立即设置账号密码');
+    expect(document.getElementById('settingsNetworkOwnerAuthSummary')!.textContent)
+      .toContain('settings.networkRemote.statusUnconfigured');
+    expect(document.getElementById('settingsNetworkOwnerAuthToggleBtn')!.textContent)
+      .toContain('settings.networkRemote.setCredentials');
 
     mountNetworkRemoteAccessCard(document);
     await settle();
@@ -247,6 +250,6 @@ describe('Settings → Network Remote Access summary card & owner credentials', 
     const card = document.getElementById('settingsNetworkOwnerAuthCard')!;
     expect(card.dataset.authState).toBe('error');
     expect(document.getElementById('settingsNetworkOwnerAuthSummary')!.textContent)
-      .toContain('Could not check public login account status');
+      .toContain('settings.networkRemote.statusError');
   });
 });

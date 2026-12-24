@@ -61,10 +61,8 @@
 # Runtime scratch under lib/ (tmp/, tool-results/) — rode the old unanchored
 # rule; kept ignored explicitly.
 /lib/data/
-# The Internal package's built-in 大象 robot credential (docs/CHANNELS.md C6):
-# only an Internal export writes it, from data/config/dx_robot_builtin.json;
-# it never enters this repository's history, which the Open export derives from.
-/bundles/meituan/tofu_meituan/dx/robot_builtin.json
+# Overlay built-in channel robot credentials (never committed to public core).
+/bundles/**/robot_builtin.json
 # ── Database ──
 *.db
 

@@ -5,9 +5,9 @@
 //! Uses `ring::digest::SHA256` directly (zero additional dependencies).
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -157,6 +157,69 @@ pub struct StudioCertificate {
 }
 
 use tofu_bytes_util::sha256_hex_str as sha256_hex;
+
+fn open_ledger_append_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+
+        let fd = open(
+            path,
+            OFlags::CREATE
+                | OFlags::WRONLY
+                | OFlags::APPEND
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|err| match err {
+            rustix::io::Errno::LOOP => std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "deliverable ledger must not be a symlink",
+            ),
+            rustix::io::Errno::ISDIR | rustix::io::Errno::NXIO => std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "deliverable ledger must be a regular file",
+            ),
+            other => other.into(),
+        })?;
+        fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "deliverable ledger must not be a symlink",
+                    ));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "deliverable ledger must be a regular file",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "deliverable ledger must be a regular file",
+        ));
+    }
+    Ok(file)
+}
 
 fn sanitize_title(raw: &str) -> String {
     let cleaned: String = raw
@@ -326,7 +389,10 @@ impl LicenseStore {
         };
 
         let seq = RECEIPT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let receipt_id = format!("rcpt_{now_unix}_{seq}");
+        let rand_hex = crate::routes::random_hex(8).map_err(|msg| {
+            std::io::Error::other(format!("failed generating receipt randomness: {msg}"))
+        })?;
+        let receipt_id = format!("rcpt_{now_unix}_{seq}_{rand_hex}");
         let digest_input = format!(
             "tofu.deliverable.v1|{receipt_id}|{owner}|{}|{}|{clean_title}|{}|{:?}|{now_unix}",
             feature.as_str(),
@@ -355,14 +421,7 @@ impl LicenseStore {
         }
         {
             let _lock = self.ledger_mutation_lock();
-            let mut opts = OpenOptions::new();
-            opts.create(true).append(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&path)?;
+            let mut file = open_ledger_append_nofollow(&path)?;
             let mut line = serde_json::to_string(&receipt)?;
             line.push('\n');
             file.write_all(line.as_bytes())?;
@@ -825,5 +884,67 @@ mod tests {
             .ledger_summary("3", None)
             .expect("exact-limit ledger succeeds");
         assert_eq!(ok.total_exports, 0);
+    }
+
+    #[test]
+    fn ledger_append_uses_csprng_receipt_id_and_refuses_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = LicenseStore::new(dir.path(), vec![]);
+
+        let first = store
+            .evaluate_export_gate(
+                "1",
+                None,
+                DeliverableKind::PaperPdf,
+                "A",
+                None,
+                1_720_000_000,
+            )
+            .expect("first export");
+        let second = store
+            .evaluate_export_gate(
+                "1",
+                None,
+                DeliverableKind::PaperPdf,
+                "A",
+                None,
+                1_720_000_000,
+            )
+            .expect("second export");
+        assert_ne!(first.receipt.receipt_id, second.receipt.receipt_id);
+        let parts: Vec<&str> = first.receipt.receipt_id.split('_').collect();
+        assert_eq!(parts.len(), 4, "receipt_id={}", first.receipt.receipt_id);
+        assert_eq!(parts[0], "rcpt");
+        assert_eq!(parts[3].len(), 16);
+        assert!(parts[3].bytes().all(|b| b.is_ascii_hexdigit()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = dir.path().join("outside-target.jsonl");
+            fs::write(&outside, "keep\n").expect("write outside");
+            let ledger_path = store.ledger_file("2", None).expect("ledger path");
+            fs::create_dir_all(ledger_path.parent().expect("parent")).expect("mkdir");
+            symlink(&outside, &ledger_path).expect("symlink ledger");
+            let err = store
+                .evaluate_export_gate(
+                    "2",
+                    None,
+                    DeliverableKind::PaperPdf,
+                    "Symlink Test",
+                    None,
+                    1_720_000_000,
+                )
+                .expect_err("symlinked ledger must fail closed on append");
+            assert!(
+                matches!(err, StoreError::Io(ref io) if io.to_string().contains("symlink")),
+                "unexpected error: {err:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(&outside).expect("read outside"),
+                "keep\n"
+            );
+        }
     }
 }

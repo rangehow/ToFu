@@ -15,6 +15,39 @@ public enum ConnectionOnboarding {
     public static let maximumLinkBytes = 8192
     public static let maximumNameCharacters = 80
 
+    /// Outcome of inspecting an inbound connection link or pasted URL.
+    public enum ParseResult: Equatable, Sendable {
+        case draft(ConnectionDraft)
+        /// Desktop node-pairing link (`tofu://pair...`): never echoed because it
+        /// may carry pairing codes/tokens; direct mobile users to `tofu://connect`.
+        case desktopPairLink(message: String)
+        case invalid(message: String)
+    }
+
+    public static let desktopPairLinkMessage =
+        "This is a desktop node pairing link (tofu://pair) for pairing a computer or server in Tofu Desktop. On mobile, connect with a tofu://connect link (Mobile Connect QR) or paste the server's web address."
+
+    public static let invalidLinkMessage =
+        "Use a credential-free server URL or tofu://connect link. No password or token can be imported."
+
+    /// Detect a `tofu://pair` link without echoing its payload.
+    public static func isDesktopPairLink(_ input: String) -> Bool {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.utf8.count <= maximumLinkBytes, !ServerUrl.hasControls(text),
+              let parts = URLComponents(string: text) else { return false }
+        return parts.scheme?.lowercased() == "tofu" && parts.host?.lowercased() == "pair"
+    }
+
+    public static func parseDetailed(_ input: String) -> ParseResult {
+        if let draft = parse(input) {
+            return .draft(draft)
+        }
+        if isDesktopPairLink(input) {
+            return .desktopPairLink(message: desktopPairLinkMessage)
+        }
+        return .invalid(message: invalidLinkMessage)
+    }
+
     public static func parse(_ input: String) -> ConnectionDraft? {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.utf8.count <= maximumLinkBytes, !ServerUrl.hasControls(text),

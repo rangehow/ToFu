@@ -28,7 +28,7 @@ class KernelLayout(filesDir: File) {
     val previousPointer = File(payloadRoot, PREVIOUS)
     /** Tofu's data directory (bind-mounted at [GuestPaths.DATA]); never touched by the installer. */
     val data = File(root, "data")
-    /** The guest user's home (bind-mounted at [GuestPaths.HOME]): uv/npm caches, MCP servers, skills. */
+    /** The guest user's home (bind-mounted at [GuestPaths.HOME]): toolchain/npm caches, MCP servers, skills. */
     val home = File(root, "home")
     /** proot's scratch directory (`PROOT_TMP_DIR`); emptied before each generation. */
     val prootTmp = File(root, "proot-tmp")

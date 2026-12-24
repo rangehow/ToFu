@@ -25,7 +25,7 @@ class Tofu < Formula
   end
 
   def install
-    libexec.install Dir["*"]
+    libexec.install Dir["*", ".tofu-prebuilt"].select { |p| File.exist?(p) }
     bin.install_symlink libexec/"bin/tofu" => "tofu"
   end
 

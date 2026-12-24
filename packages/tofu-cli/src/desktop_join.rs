@@ -251,9 +251,62 @@ fn localized_join_error(code: &str, lang: DesktopLang) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapabilityPreset {
+    Full,
+    Developer,
+    ReadOnly,
+}
+
+impl CapabilityPreset {
+    fn from_action_payload(parsed: &Value) -> Self {
+        if let Some(raw) = parsed.get("preset").and_then(Value::as_str) {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "full" => return Self::Full,
+                "developer" | "dev" => return Self::Developer,
+                "read_only" | "readonly" | "read-only" => return Self::ReadOnly,
+                _ => {}
+            }
+        }
+        match parsed.get("fullPermissions").and_then(Value::as_bool) {
+            Some(false) => Self::ReadOnly,
+            _ => Self::Full,
+        }
+    }
+
+    fn set_permissions_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Full => &[
+                "config",
+                "set-permissions",
+                "--enable",
+                "--allow-all",
+                "--json",
+            ],
+            Self::Developer => &[
+                "config",
+                "set-permissions",
+                "--enable",
+                "--deny-all",
+                "--allow-write",
+                "--allow-exec",
+                "--json",
+            ],
+            Self::ReadOnly => &[
+                "config",
+                "set-permissions",
+                "--enable",
+                "--deny-all",
+                "--json",
+            ],
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct JoinRequestOptions {
-    full_permissions: bool,
+    preset: CapabilityPreset,
+    share_folder: Option<String>,
     enable_autostart: bool,
     start_background: bool,
 }
@@ -264,9 +317,35 @@ struct JoinResult {
     label: String,
     url: String,
     permissions_applied: bool,
+    permissions_note: Option<String>,
+    share_root_applied: Option<bool>,
+    share_root_note: Option<String>,
     autostart_applied: bool,
     autostart_note: Option<String>,
     background_started: bool,
+}
+
+#[derive(Default)]
+struct JoinCancelHandle {
+    cancelled: AtomicBool,
+    active_child: Mutex<Option<std::process::Child>>,
+    wake: Condvar,
+}
+
+impl JoinCancelHandle {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let mut guard = self.active_child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.wake.notify_all();
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -298,6 +377,9 @@ impl JoinState {
                 "label": r.label,
                 "url": r.url,
                 "permissionsApplied": r.permissions_applied,
+                "permissionsNote": r.permissions_note,
+                "shareRootApplied": r.share_root_applied,
+                "shareRootNote": r.share_root_note,
                 "autostartApplied": r.autostart_applied,
                 "autostartNote": r.autostart_note,
                 "backgroundStarted": r.background_started,
@@ -308,12 +390,20 @@ impl JoinState {
     }
 }
 
-type JoinExecutor =
-    Arc<dyn Fn(&ParsedJoinTarget, &JoinRequestOptions) -> Result<JoinResult, String> + Send + Sync>;
+type JoinExecutor = Arc<
+    dyn Fn(
+            &ParsedJoinTarget,
+            &JoinRequestOptions,
+            &Arc<JoinCancelHandle>,
+        ) -> Result<JoinResult, String>
+        + Send
+        + Sync,
+>;
 
 struct JoinServerInner {
     state: Mutex<JoinState>,
     done: Condvar,
+    cancel: Arc<JoinCancelHandle>,
     csrf_token: String,
     lang: DesktopLang,
     target: ParsedJoinTarget,
@@ -386,6 +476,7 @@ impl DesktopJoinServer {
         let inner = Arc::new(JoinServerInner {
             state: Mutex::new(JoinState::initial()),
             done: Condvar::new(),
+            cancel: Arc::new(JoinCancelHandle::default()),
             csrf_token,
             lang,
             target,
@@ -428,6 +519,7 @@ impl DesktopJoinServer {
 
     fn shutdown(&mut self) {
         self.inner.shutting_down.store(true, Ordering::SeqCst);
+        self.inner.cancel.cancel();
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(120));
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -591,11 +683,15 @@ fn handle_join_conn(mut stream: TcpStream, inner: &Arc<JoinServerInner>) {
             let action = parsed.get("action").and_then(Value::as_str).unwrap_or("");
             match action {
                 "join" => {
+                    let share_folder = parsed
+                        .get("shareFolder")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
                     let opts = JoinRequestOptions {
-                        full_permissions: parsed
-                            .get("fullPermissions")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(true),
+                        preset: CapabilityPreset::from_action_payload(&parsed),
+                        share_folder,
                         enable_autostart: parsed
                             .get("autostart")
                             .and_then(Value::as_bool)
@@ -625,7 +721,7 @@ fn handle_join_conn(mut stream: TcpStream, inner: &Arc<JoinServerInner>) {
                         let _ = std::thread::Builder::new()
                             .name("tofu-desktop-join-exec".into())
                             .spawn(move || {
-                                let outcome = (bg.executor)(&bg.target, &opts);
+                                let outcome = (bg.executor)(&bg.target, &opts, &bg.cancel);
                                 let mut guard = bg.state.lock().unwrap_or_else(|e| e.into_inner());
                                 match outcome {
                                     Ok(res) => {
@@ -649,6 +745,7 @@ fn handle_join_conn(mut stream: TcpStream, inner: &Arc<JoinServerInner>) {
                     );
                 }
                 "close" | "cancel" => {
+                    inner.cancel.cancel();
                     {
                         let mut guard = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                         guard.closed = true;
@@ -700,20 +797,107 @@ fn write_http(stream: &mut TcpStream, status: u16, reason: &str, content_type: &
     let _ = stream.flush();
 }
 
-fn run_node_json_command(node_bin: &Path, args: &[&str]) -> Result<Value, String> {
+fn run_node_json_command_cancellable(
+    node_bin: &Path,
+    args: &[&str],
+    cancel: &Arc<JoinCancelHandle>,
+) -> Result<Value, String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
     let mut cmd = Command::new(node_bin);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     tofu_manager::win32::configure_background_command(&mut cmd);
-    let output = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|err| format!("failed to launch {}: {err}", node_bin.display()))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    {
+        let mut guard = cancel
+            .active_child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(guard);
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err("cancelled".into());
+        }
+        *guard = Some(child);
+    }
+
+    let status = loop {
+        let mut guard = cancel
+            .active_child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cancel.is_cancelled() {
+            if let Some(mut running) = guard.take() {
+                let _ = running.kill();
+                let _ = running.wait();
+            }
+            drop(guard);
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err("cancelled".into());
+        }
+        let Some(running) = guard.as_mut() else {
+            drop(guard);
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err("cancelled".into());
+        };
+        match running.try_wait() {
+            Ok(Some(st)) => {
+                guard.take();
+                break st;
+            }
+            Ok(None) => {
+                let _ = cancel
+                    .wake
+                    .wait_timeout(guard, Duration::from_millis(25))
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            Err(err) => {
+                if let Some(mut running) = guard.take() {
+                    let _ = running.kill();
+                    let _ = running.wait();
+                }
+                drop(guard);
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(format!("failed waiting on {}: {err}", node_bin.display()));
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_reader.join().unwrap_or_default();
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
     let parsed = serde_json::from_str::<Value>(&stdout).ok();
-    if output.status.success() {
+    if status.success() {
         return Ok(parsed.unwrap_or_else(|| json!({ "raw": stdout })));
     }
     if let Some(code) = parsed
@@ -729,7 +913,25 @@ fn run_node_json_command(node_bin: &Path, args: &[&str]) -> Result<Value, String
     } else if !stdout.is_empty() {
         Err(stdout)
     } else {
-        Err(format!("tofu-node exited with status {}", output.status))
+        Err(format!("tofu-node exited with status {status}"))
+    }
+}
+
+fn derive_share_root_name(folder: &str) -> String {
+    let raw = Path::new(folder.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("shared");
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':'))
+        .take(96)
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.contains("..") {
+        "shared".to_owned()
+    } else {
+        cleaned
     }
 }
 
@@ -738,11 +940,12 @@ fn execute_node_join(
     node_bin: &Path,
     target: &ParsedJoinTarget,
     opts: &JoinRequestOptions,
+    cancel: &Arc<JoinCancelHandle>,
 ) -> Result<JoinResult, String> {
     // 1. Redeem the one-shot pairing link via `tofu-node attach`.
     //    `tofu-node attach` tries direct/LAN routes first and automatically
     //    falls back to BrowserRelay (127.0.0.1:15180-15189) if behind SSO.
-    let attach_res = run_node_json_command(
+    let attach_res = run_node_json_command_cancellable(
         node_bin,
         &[
             "attach",
@@ -751,7 +954,11 @@ fn execute_node_join(
             "computer",
             "--json",
         ],
+        cancel,
     )?;
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
     let fingerprint = attach_res
         .get("fingerprint")
         .and_then(Value::as_str)
@@ -770,28 +977,33 @@ fn execute_node_join(
         .unwrap_or(&target.server_url)
         .to_owned();
 
-    // 2. Enable computer control and apply the user's chosen capability level.
-    let perm_args: &[&str] = if opts.full_permissions {
-        &[
-            "config",
-            "set-permissions",
-            "--enable",
-            "--allow-all",
-            "--json",
-        ]
-    } else {
-        &[
-            "config",
-            "set-permissions",
-            "--enable",
-            "--read-only",
-            "--json",
-        ]
+    // 2. Enable computer control and apply the user's chosen capability preset.
+    let perm_args = opts.preset.set_permissions_args();
+    let (permissions_applied, permissions_note) =
+        match run_node_json_command_cancellable(node_bin, perm_args, cancel) {
+            Ok(_) => (true, None),
+            Err(err) => (false, Some(err)),
+        };
+
+    // 2b. Optionally add a shared folder via `tofu-node config add-root`.
+    let (share_root_applied, share_root_note) = match opts.share_folder.as_deref() {
+        Some(folder) if !folder.trim().is_empty() && !cancel.is_cancelled() => {
+            let root_name = derive_share_root_name(folder);
+            let spec = format!("{root_name}={}", folder.trim());
+            match run_node_json_command_cancellable(
+                node_bin,
+                &["config", "add-root", &spec, "--json"],
+                cancel,
+            ) {
+                Ok(_) => (Some(true), None),
+                Err(err) => (Some(false), Some(err)),
+            }
+        }
+        _ => (None, None),
     };
-    let permissions_applied = run_node_json_command(node_bin, perm_args).is_ok();
 
     // 3. Optionally enable login autostart so this PC reconnects automatically after reboot.
-    let (autostart_applied, autostart_note) = if opts.enable_autostart {
+    let (autostart_applied, autostart_note) = if opts.enable_autostart && !cancel.is_cancelled() {
         let exe_str = std::env::current_exe()
             .ok()
             .map(tofu_manager::win32::normalize_path)
@@ -799,7 +1011,7 @@ fn execute_node_join(
             .unwrap_or_default();
         let cwd_str = project.to_string_lossy().into_owned();
         if !exe_str.is_empty() {
-            match run_node_json_command(
+            match run_node_json_command_cancellable(
                 node_bin,
                 &[
                     "autostart",
@@ -812,12 +1024,16 @@ fn execute_node_join(
                     &cwd_str,
                     "--json",
                 ],
+                cancel,
             ) {
                 Ok(_) => (true, None),
                 Err(err) => (false, Some(err)),
             }
         } else {
-            (false, None)
+            (
+                false,
+                Some("could not resolve current executable path for autostart".into()),
+            )
         }
     } else {
         (false, None)
@@ -825,7 +1041,7 @@ fn execute_node_join(
 
     // 4. Ensure the background desktop tray/node is running (or let the
     //    already-running tray hot-reload ~/.tofu/desktop_agent.json within 1s).
-    let background_started = if opts.start_background {
+    let background_started = if opts.start_background && !cancel.is_cancelled() {
         desktop_launcher::ensure_background_desktop_running(project)
     } else {
         false
@@ -836,6 +1052,9 @@ fn execute_node_join(
         label,
         url,
         permissions_applied,
+        permissions_note,
+        share_root_applied,
+        share_root_note,
         autostart_applied,
         autostart_note,
         background_started,
@@ -892,8 +1111,9 @@ pub fn run_join_flow(
 
     let exec_project = project.clone();
     let exec_node = node_bin.clone();
-    let executor: JoinExecutor =
-        Arc::new(move |parsed, opts| execute_node_join(&exec_project, &exec_node, parsed, opts));
+    let executor: JoinExecutor = Arc::new(move |parsed, opts, cancel| {
+        execute_node_join(&exec_project, &exec_node, parsed, opts, cancel)
+    });
 
     let mut server = match DesktopJoinServer::start(
         lang,
@@ -962,15 +1182,61 @@ pub fn render_join_html(
     } else {
         "Target Home Server"
     };
-    let perm_title = if zh {
-        "授予完整协同能力（推荐）"
+    let preset_heading = if zh {
+        "能力授权档位"
     } else {
-        "Full collaboration access (recommended)"
+        "Capability Preset"
     };
-    let perm_desc = if zh {
-        "允许读写授权目录、运行构建/命令、桌面操作与网络协同；取消则仅只读。"
+    let preset_full_title = if zh {
+        "完整协同（推荐）"
     } else {
-        "Allow file edits, commands, desktop control, and network relay; uncheck for read-only."
+        "Full Collaboration (recommended)"
+    };
+    let preset_full_desc = if zh {
+        "允许读写授权目录、执行命令、桌面控制与网络中继。"
+    } else {
+        "Allow file edits, commands, desktop GUI control, and network egress."
+    };
+    let preset_dev_title = if zh {
+        "开发者模式（读 + 写 + 执行）"
+    } else {
+        "Developer (read + write + exec)"
+    };
+    let preset_dev_desc = if zh {
+        "允许读写授权目录和运行构建/命令，不开启桌面 GUI 与网络中继。"
+    } else {
+        "Allow reading/editing shared folders and running commands without GUI or egress."
+    };
+    let preset_ro_title = if zh { "仅只读" } else { "Read-Only" };
+    let preset_ro_desc = if zh {
+        "仅允许浏览授权目录与读取系统信息，拒绝所有写入与执行。"
+    } else {
+        "Only allow inspecting shared folders and system info; refuse writes and commands."
+    };
+    let share_label = if zh {
+        "共享目录路径（可选）"
+    } else {
+        "Shared Folder Path (optional)"
+    };
+    let share_placeholder = if zh {
+        "例如 ~/Projects（留空则稍后在托盘配置）"
+    } else {
+        "e.g. ~/Projects (leave blank to configure later in tray)"
+    };
+    let warn_perm_prefix = if zh {
+        "权限未能自动写入："
+    } else {
+        "Permissions were not applied automatically: "
+    };
+    let warn_auto_prefix = if zh {
+        "开机自启未能自动启用："
+    } else {
+        "Login autostart was not enabled: "
+    };
+    let warn_share_prefix = if zh {
+        "共享目录未能自动添加："
+    } else {
+        "Shared folder was not added: "
     };
     let auto_title = if zh {
         "开机自动上线"
@@ -1252,6 +1518,37 @@ button:disabled {{ opacity: 0.6; cursor: wait; }}
   line-height: 1.5;
   color: var(--err-ink);
 }}
+.warn-box {{
+  background: var(--err-bg);
+  border: 1px solid var(--err-border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--err-ink);
+  text-align: left;
+  width: 100%;
+}}
+.preset-group {{
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}}
+.field-label {{
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}}
+.text-input {{
+  width: 100%;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  padding: 8px 10px;
+  font-size: 12.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}}
 .ok-card {{
   background: var(--surface);
   border: 1px solid var(--border);
@@ -1320,13 +1617,34 @@ button:disabled {{ opacity: 0.6; cursor: wait; }}
 
   <section id="confirm-panel" class="status-panel active">
     <div class="options">
-      <label class="opt">
-        <input id="opt-full" type="checkbox" checked>
-        <div>
-          <div class="opt-title">{perm_title}</div>
-          <div class="opt-desc">{perm_desc}</div>
-        </div>
-      </label>
+      <div class="preset-group">
+        <div class="field-label">{preset_heading}</div>
+        <label class="opt">
+          <input name="opt-preset" type="radio" value="full" checked>
+          <div>
+            <div class="opt-title">{preset_full_title}</div>
+            <div class="opt-desc">{preset_full_desc}</div>
+          </div>
+        </label>
+        <label class="opt">
+          <input name="opt-preset" type="radio" value="developer">
+          <div>
+            <div class="opt-title">{preset_dev_title}</div>
+            <div class="opt-desc">{preset_dev_desc}</div>
+          </div>
+        </label>
+        <label class="opt">
+          <input name="opt-preset" type="radio" value="read_only">
+          <div>
+            <div class="opt-title">{preset_ro_title}</div>
+            <div class="opt-desc">{preset_ro_desc}</div>
+          </div>
+        </label>
+      </div>
+      <div class="preset-group">
+        <label class="field-label" for="opt-share-folder">{share_label}</label>
+        <input id="opt-share-folder" class="text-input" type="text" placeholder="{share_placeholder}">
+      </div>
       <label class="opt">
         <input id="opt-autostart" type="checkbox" checked>
         <div>
@@ -1356,6 +1674,7 @@ button:disabled {{ opacity: 0.6; cursor: wait; }}
       <div class="fp-label" id="fp-label">{fp_label}</div>
       <div class="fp-code" id="fp-code"></div>
       <p class="ok-hint">{joined_hint}</p>
+      <div id="joined-warnings" class="warn-box" style="display:none"></div>
     </div>
     <div class="actions">
       <button id="btn-done" class="btn-primary" type="button">{done_btn}</button>
@@ -1369,15 +1688,20 @@ button:disabled {{ opacity: 0.6; cursor: wait; }}
   const JOIN_LABEL = {join_btn_js};
   const JOINING_LABEL = {joining_btn_js};
   const RETRY_LABEL = {retry_btn_js};
+  const WARN_PERM = {warn_perm_js};
+  const WARN_AUTO = {warn_auto_js};
+  const WARN_SHARE = {warn_share_js};
   const confirmPanel = document.getElementById("confirm-panel");
   const joinedPanel = document.getElementById("joined-panel");
   const errBox = document.getElementById("err-box");
+  const warnBox = document.getElementById("joined-warnings");
   const btnJoin = document.getElementById("btn-join");
   const btnCancel = document.getElementById("btn-cancel");
   const btnDone = document.getElementById("btn-done");
   const fpLabel = document.getElementById("fp-label");
   const fpCode = document.getElementById("fp-code");
   let polling = false;
+  let wantAutostart = true;
 
   async function postAction(payload) {{
     await fetch("/action", {{
@@ -1398,11 +1722,17 @@ button:disabled {{ opacity: 0.6; cursor: wait; }}
     btnJoin.disabled = true;
     btnJoin.textContent = JOINING_LABEL;
     errBox.style.display = "none";
+    const chosen = document.querySelector('input[name="opt-preset"]:checked');
+    const preset = chosen ? chosen.value : "full";
+    const shareFolder = (document.getElementById("opt-share-folder").value || "").trim();
+    wantAutostart = document.getElementById("opt-autostart").checked;
     try {{
       await postAction({{
         action: "join",
-        fullPermissions: document.getElementById("opt-full").checked,
-        autostart: document.getElementById("opt-autostart").checked,
+        preset: preset,
+        fullPermissions: preset === "full",
+        shareFolder: shareFolder,
+        autostart: wantAutostart,
         startBackground: document.getElementById("opt-bg").checked
       }});
       if (!polling) {{
@@ -1423,7 +1753,8 @@ button:disabled {{ opacity: 0.6; cursor: wait; }}
       if (st.phase === "joined") {{
         confirmPanel.classList.remove("active");
         joinedPanel.classList.add("active");
-        const fp = (st.result && st.result.fingerprint) || "";
+        const r = st.result || {{}};
+        const fp = r.fingerprint || "";
         if (fp) {{
           fpLabel.style.display = "";
           fpCode.style.display = "";
@@ -1431,6 +1762,22 @@ button:disabled {{ opacity: 0.6; cursor: wait; }}
         }} else {{
           fpLabel.style.display = "none";
           fpCode.style.display = "none";
+        }}
+        const warnings = [];
+        if (r.permissionsApplied === false) {{
+          warnings.push(WARN_PERM + (r.permissionsNote || "unknown error"));
+        }}
+        if (r.shareRootApplied === false) {{
+          warnings.push(WARN_SHARE + (r.shareRootNote || "invalid directory"));
+        }}
+        if (wantAutostart && r.autostartApplied === false) {{
+          warnings.push(WARN_AUTO + (r.autostartNote || "unavailable"));
+        }}
+        if (warnings.length > 0) {{
+          warnBox.textContent = warnings.join("\n");
+          warnBox.style.display = "";
+        }} else {{
+          warnBox.style.display = "none";
         }}
         polling = false;
         return;
@@ -1461,6 +1808,12 @@ button:disabled {{ opacity: 0.6; cursor: wait; }}
         joining_btn_js =
             serde_json::to_string(joining_btn).unwrap_or_else(|_| "\"Connecting\"".into()),
         retry_btn_js = serde_json::to_string(retry_btn).unwrap_or_else(|_| "\"Retry\"".into()),
+        warn_perm_js =
+            serde_json::to_string(warn_perm_prefix).unwrap_or_else(|_| "\"Permissions: \"".into()),
+        warn_auto_js =
+            serde_json::to_string(warn_auto_prefix).unwrap_or_else(|_| "\"Autostart: \"".into()),
+        warn_share_js = serde_json::to_string(warn_share_prefix)
+            .unwrap_or_else(|_| "\"Shared folder: \"".into()),
     )
 }
 
@@ -1527,13 +1880,17 @@ mod tests {
         };
         let seen_opts = Arc::new(Mutex::new(None::<JoinRequestOptions>));
         let seen_clone = Arc::clone(&seen_opts);
-        let exec: JoinExecutor = Arc::new(move |parsed, opts| {
+        let exec: JoinExecutor = Arc::new(move |parsed, opts, _cancel| {
             *seen_clone.lock().unwrap() = Some(opts.clone());
             Ok(JoinResult {
                 fingerprint: "AB12-CD34".into(),
                 label: parsed.server_url.clone(),
                 url: parsed.server_url.clone(),
-                permissions_applied: opts.full_permissions,
+                permissions_applied: opts.preset != CapabilityPreset::ReadOnly,
+                permissions_note: (opts.preset == CapabilityPreset::ReadOnly)
+                    .then(|| "mock warning".into()),
+                share_root_applied: opts.share_folder.as_ref().map(|_| true),
+                share_root_note: None,
                 autostart_applied: opts.enable_autostart,
                 autostart_note: None,
                 background_started: opts.start_background,
@@ -1565,9 +1922,8 @@ mod tests {
         ));
         assert!(oversized.starts_with("HTTP/1.1 413"), "{oversized}");
 
-        // Valid CSRF triggers join executor.
-        let body =
-            r#"{"action":"join","fullPermissions":true,"autostart":true,"startBackground":false}"#;
+        // Valid CSRF triggers join executor with developer preset + share folder.
+        let body = r#"{"action":"join","preset":"developer","shareFolder":"/srv/work","autostart":true,"startBackground":false}"#;
         let ok = send(&format!(
             "POST /action HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Tofu-Token: {csrf}\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
@@ -1587,7 +1943,8 @@ mod tests {
         }
         assert!(joined, "join server did not transition to joined state");
         let opts = seen_opts.lock().unwrap().clone().expect("options captured");
-        assert!(opts.full_permissions);
+        assert_eq!(opts.preset, CapabilityPreset::Developer);
+        assert_eq!(opts.share_folder.as_deref(), Some("/srv/work"));
         assert!(opts.enable_autostart);
         assert!(!opts.start_background);
 
@@ -1600,5 +1957,84 @@ mod tests {
         assert!(closed.starts_with("HTTP/1.1 200"), "{closed}");
         srv.wait_until_closed(Duration::from_secs(1));
         srv.shutdown();
+    }
+
+    #[test]
+    fn capability_presets_use_deny_all_and_never_nonexistent_flags() {
+        assert_eq!(
+            CapabilityPreset::ReadOnly.set_permissions_args(),
+            &[
+                "config",
+                "set-permissions",
+                "--enable",
+                "--deny-all",
+                "--json"
+            ]
+        );
+        assert_eq!(
+            CapabilityPreset::Developer.set_permissions_args(),
+            &[
+                "config",
+                "set-permissions",
+                "--enable",
+                "--deny-all",
+                "--allow-write",
+                "--allow-exec",
+                "--json"
+            ]
+        );
+        assert_eq!(
+            CapabilityPreset::Full.set_permissions_args(),
+            &[
+                "config",
+                "set-permissions",
+                "--enable",
+                "--allow-all",
+                "--json"
+            ]
+        );
+        assert_eq!(
+            CapabilityPreset::from_action_payload(&json!({"fullPermissions": false})),
+            CapabilityPreset::ReadOnly
+        );
+        assert_eq!(
+            CapabilityPreset::from_action_payload(&json!({"preset": "developer"})),
+            CapabilityPreset::Developer
+        );
+        assert_eq!(
+            derive_share_root_name("/home/user/MyProjects"),
+            "MyProjects"
+        );
+        assert_eq!(derive_share_root_name("/"), "shared");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_terminates_and_reaps_running_child_without_orphan() {
+        let cancel = Arc::new(JoinCancelHandle::default());
+        let cancel_bg = Arc::clone(&cancel);
+        let worker = std::thread::spawn(move || {
+            run_node_json_command_cancellable(Path::new("/bin/sleep"), &["30"], &cancel_bg)
+        });
+        let wait_started = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_started {
+            if cancel.active_child.lock().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            cancel.active_child.lock().unwrap().is_some(),
+            "child should be tracked while running"
+        );
+        let t0 = Instant::now();
+        cancel.cancel();
+        let outcome = worker.join().expect("worker joined");
+        assert_eq!(outcome.unwrap_err(), "cancelled");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "cancellation must terminate child promptly"
+        );
+        assert!(cancel.active_child.lock().unwrap().is_none());
     }
 }

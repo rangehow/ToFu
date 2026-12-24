@@ -183,11 +183,15 @@ existing server and cannot supply this native runtime.
   and storage authority (`tofu-db.exe` / `tofu-sql-authority.exe`) drain cleanly
   on supervised stdin EOF before forced termination; the tray posts `WM_QUIT`
   and drops its notification icon before exit.
-- Read-only installs (such as `C:\Program Files\Tofu`) automatically fall back
-  to `%LOCALAPPDATA%\Tofu` (`data/` and `logs/`); run `Create-Tofu-Shortcut.ps1`
+- Read-only installs (such as `C:\Program Files\Tofu`, `/opt/Tofu`, or macOS
+  `Tofu.app`) automatically fall back to the per-user runtime root resolved by
+  `packages/tofu-manager/src/datapaths.rs`: `$XDG_DATA_HOME/Tofu` (default
+  `~/.local/share/Tofu`) on Linux and macOS, and `%LOCALAPPDATA%\Tofu` on
+  Windows (`data/` and `logs/`). On Windows, run `Create-Tofu-Shortcut.ps1`
   once as Administrator to materialize the `bin\` runtime aliases inside a
   read-only folder (and optionally create Desktop/Start Menu shortcuts or
-  `HKCU\...\Run` autostart).
+  `HKCU\...\Run` autostart pointing to `Tofu.exe --no-browser` via
+  `--app-path` / `--arg --no-browser` / `--cwd`).
 - The default Windows package is a per-user installer. The optional
   portable ZIP shares the same deduplicated payload. Repeating multicall
   aliases in the package would duplicate entire executables.
@@ -218,30 +222,41 @@ existing server and cannot supply this native runtime.
 
 Windows users previously had to extract a ZIP and find the launcher.
 The [Windows installer](../desktop/README.md#windows) now uses Inno Setup
-to install for the current user and create shortcuts. The Windows runner
-checks installation, reinstallation, runtime inventory, the frontend digest,
-**a live headless launch of `Tofu.exe --no-browser --no-tray` reaching
-`/api/ready` (`ready: true`) and `/`**, and removal while retaining user data.
-The EXE is unsigned. The optional
-`--portable-zip` path remains for manual deployments. Both paths check each
-staged executable's PE signature, 64-bit optional header, executable flags
-and machine type. The installer loader itself may be 32-bit.
-The installer explicitly includes the hidden `.tofu-prebuilt` marker. During
-first launch, storage preparation preserves the Windows drive or UNC share
-when resolving paths whose final components do not exist yet.
+to install for the current user and create shortcuts. The Windows runner in
+`.github/workflows/desktop.yml` checks installation, reinstallation, runtime
+inventory, the frontend digest, **a live headless launch of
+`Tofu.exe --no-browser --no-tray` reaching `/api/ready` (`ready: true`) and `/`**,
+live in-place upgrade while services are verified ready (failing closed if
+`/api/ready` does not reach `ready: true`), and removal while retaining user
+data. The EXE is unsigned. The optional `--portable-zip` path remains for
+manual deployments. `scripts/build_desktop_bundle.sh` detects the Windows PE
+machine architecture (`x86_64` vs `aarch64`) directly from `tofu.exe` so
+cross-packaging never depends on host `uname -m`, and both desktop and release
+paths check each staged executable's PE signature, 64-bit optional header,
+executable flags and machine type. The installer loader itself may be 32-bit.
+Both Inno Setup and `.NET ZipFile` release/portable ZIP paths explicitly
+include the hidden `.tofu-prebuilt` marker. During first launch, storage
+preparation preserves the Windows drive or UNC share when resolving paths
+whose final components do not exist yet.
 
 The macOS builder reads the architecture from the staged launcher with
-`lipo`. It calls `scripts/verify_macos_dmg.sh` on the final DMG before
-writing the checksum and attestation. The read-only mount must contain the
-expected app identity, version, frontend and runtime binaries of the same
-architecture. The verifier checks signature integrity for ad-hoc builds and
-requires the configured team, stapled ticket and Gatekeeper checks for
-Developer ID builds. Renaming a host-labelled image after packaging could
-leave an incorrect label on a mixed-architecture build.
+`lipo`, passes `--platform darwin-<arch>` to `scripts/stage_native_bundle.sh`
+so Mach-O architecture checks run at staging time, omits Linux-only
+`tofu.desktop`/`install.sh` from `Tofu.app`, and calls
+`scripts/verify_macos_dmg.sh` on the final DMG before writing the checksum and
+attestation. The read-only mount must contain the expected app identity,
+version, frontend and runtime binaries of the same architecture. The verifier
+checks signature integrity for ad-hoc builds and requires the configured team,
+stapled ticket and Gatekeeper checks for Developer ID builds. Renaming a
+host-labelled image after packaging could leave an incorrect label on a
+mixed-architecture build.
 
-Run `node --test tests/windows_desktop_packaging.test.cjs` for the isolated
-EXE, ZIP, updater, Linux archive and macOS verification fixtures. The fixtures
-simulate the installer compiler, PowerShell and Apple tools. Only native jobs exercise the OS tools.
+Run `node --test tests/windows_desktop_packaging.test.cjs` (executed
+automatically on every push/PR by `.github/workflows/ci.yml` alongside
+`tests/android_apk_verification.test.cjs` and the Linux `ios-core` Swift suite)
+for the isolated EXE, ZIP, updater, Linux archive and macOS verification
+fixtures. The fixtures simulate the installer compiler, PowerShell and Apple
+tools. Only native jobs exercise the OS tools.
 
 ## Linux bundle integration and login startup
 

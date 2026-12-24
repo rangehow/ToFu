@@ -1,8 +1,8 @@
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, PROCESS_AGENT_KEY_ID};
 use crate::routes::{
-    parse_json_body, random_hex, require_owner_id, v4_bad_request, v4_conditional_read_response,
-    v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
-    NativeRoutes, RouteStorageError,
+    now_seconds, parse_json_body, random_hex, require_owner_id, tenant_id_str, v4_bad_request,
+    v4_conditional_read_response, v4_json_response, v4_not_found, v4_problem_with_code,
+    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -10,6 +10,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use tofu_contracts::desktop_pairing::CEILING_TIERS;
 
+use super::dispatch::CommandBinding;
 use super::node_registry::*;
 use super::{integrity_err, LIVENESS_WINDOW_S};
 
@@ -160,6 +161,25 @@ pub(super) fn ceiling_tiers(record: &Map<String, Value>, node_id: &str) -> Value
     Value::Object(tiers)
 }
 
+pub(super) fn capability_enabled(caps: Option<&Map<String, Value>>, tier: &str) -> bool {
+    match caps.and_then(|map| map.get(tier)) {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(num)) => {
+            num.as_i64().is_some_and(|v| v != 0) || num.as_u64().is_some_and(|v| v != 0)
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn tiers_from_capabilities(caps: Option<&Map<String, Value>>) -> Value {
+    let mut tiers = Map::new();
+    tiers.insert("read".to_owned(), Value::Bool(true));
+    for tier in CEILING_TIERS {
+        tiers.insert(tier.to_owned(), Value::Bool(capability_enabled(caps, tier)));
+    }
+    Value::Object(tiers)
+}
+
 pub(super) fn read_only_tiers() -> Value {
     json!({
         "read": true,
@@ -171,18 +191,70 @@ pub(super) fn read_only_tiers() -> Value {
     })
 }
 
-pub(super) fn offline_permissions_view(
+pub(super) fn resolve_device_permissions(
     record: &Map<String, Value>,
     node_id: &str,
+    live_agent: Option<&Value>,
     rev: i64,
 ) -> Value {
+    let home = ceiling_tiers(record, node_id);
+    if let Some(agent) =
+        live_agent.filter(|agent| agent.get("online").and_then(Value::as_bool) == Some(true))
+    {
+        let device = tiers_from_capabilities(agent.get("capabilities").and_then(Value::as_object));
+        let mut effective = Map::new();
+        effective.insert("read".to_owned(), Value::Bool(true));
+        for tier in CEILING_TIERS {
+            let allowed = home.get(tier).and_then(Value::as_bool).unwrap_or(false)
+                && device.get(tier).and_then(Value::as_bool).unwrap_or(false);
+            effective.insert(tier.to_owned(), Value::Bool(allowed));
+        }
+        return json!({
+            "node_id": node_id,
+            "home": home,
+            "device": device,
+            "effective": Value::Object(effective),
+            "rev": rev,
+        });
+    }
     json!({
         "node_id": node_id,
-        "home": ceiling_tiers(record, node_id),
+        "home": home,
         "device": Value::Null,
         "effective": read_only_tiers(),
         "rev": rev,
     })
+}
+
+pub(super) fn live_bound_agent(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: &str,
+    node_id: &str,
+    credential_id: &str,
+    now: f64,
+) -> Option<Value> {
+    let binding = CommandBinding::new(owner, tenant, node_id, credential_id);
+    routes
+        .desktop_commands
+        .engine
+        .list_agents(now, Some(&binding.owner_scope))
+        .into_iter()
+        .find(|agent| {
+            agent["agent_id"].as_str() == Some(binding.agent_key.as_str())
+                && agent["key_id"].as_str() == Some(credential_id)
+                && agent["online"] == true
+        })
+}
+
+pub(super) fn live_process_agent(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: &str,
+    node_id: &str,
+    now: f64,
+) -> Option<Value> {
+    live_bound_agent(routes, owner, tenant, node_id, PROCESS_AGENT_KEY_ID, now)
 }
 
 pub(super) async fn handle_defaults(
@@ -223,7 +295,16 @@ pub(super) async fn handle_permissions(
     let Some(owner) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let nodes = match list_node_records(routes, owner).await {
+    let tenant = tenant_id_str(principal);
+    let credentials = match list_bridge_credentials(routes, owner, &tenant).await {
+        Ok(items) => items,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let allowed_credentials: HashSet<&str> = credentials
+        .iter()
+        .filter_map(|cred| cred.get("id").and_then(Value::as_str))
+        .collect();
+    let all_nodes = match list_node_records(routes, owner).await {
         Ok(items) => items,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
@@ -232,20 +313,72 @@ pub(super) async fn handle_permissions(
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
 
+    let observed_at = now_seconds();
+    let owner_scope = CommandBinding::owner_scope(owner, &tenant);
+    let mut by_binding: HashMap<String, (Option<String>, Value)> = routes
+        .desktop_commands
+        .engine
+        .list_agents_with_wire_id(observed_at, Some(&owner_scope))
+        .into_iter()
+        .filter_map(|(wire_id, agent)| {
+            let key = agent["agent_id"].as_str()?.to_owned();
+            Some((key, (wire_id, agent)))
+        })
+        .collect();
+
+    let mut foreign_node_ids: HashSet<String> = HashSet::new();
     let mut seen = HashSet::new();
     let mut ordered_ids: Vec<String> = Vec::new();
-    for node in &nodes {
+    let mut live_by_node: HashMap<String, Value> = HashMap::new();
+
+    for node in &all_nodes {
+        let Some(id) = node.get("nodeId").and_then(Value::as_str) else {
+            continue;
+        };
+        let cred_id = node.get("credentialId").and_then(Value::as_str);
+        if !cred_id.is_some_and(|cid| allowed_credentials.contains(cid)) {
+            foreign_node_ids.insert(id.to_owned());
+            continue;
+        }
         if node.get("state").and_then(Value::as_str) == Some("active") {
-            if let Some(id) = node.get("nodeId").and_then(Value::as_str) {
-                if seen.insert(id.to_owned()) {
-                    ordered_ids.push(id.to_owned());
+            if seen.insert(id.to_owned()) {
+                ordered_ids.push(id.to_owned());
+            }
+            if node.get("conflict").is_none_or(Value::is_null) {
+                if let Some(cid) = cred_id {
+                    let binding = CommandBinding::new(owner, &tenant, id, cid);
+                    if let Some((_, agent)) = by_binding.remove(&binding.agent_key) {
+                        if agent["key_id"].as_str() == Some(cid) && agent["online"] == true {
+                            live_by_node.insert(id.to_owned(), agent);
+                        }
+                    }
                 }
             }
         }
     }
+
+    let mut process_agents: Vec<(String, Value)> = by_binding
+        .into_iter()
+        .filter_map(|(agent_key, (wire_id, agent))| {
+            if agent["key_id"].as_str() != Some(PROCESS_AGENT_KEY_ID) || agent["online"] != true {
+                return None;
+            }
+            let node_id = wire_id.filter(|id| !id.is_empty())?;
+            let expected = CommandBinding::new(owner, &tenant, &node_id, PROCESS_AGENT_KEY_ID);
+            (expected.agent_key == agent_key).then_some((node_id, agent))
+        })
+        .collect();
+    process_agents.sort_by(|a, b| a.0.cmp(&b.0));
+    for (node_id, agent) in process_agents {
+        if seen.insert(node_id.clone()) {
+            ordered_ids.push(node_id.clone());
+        }
+        live_by_node.entry(node_id).or_insert(agent);
+    }
+
     if let Some(ceilings) = record.get("ceilings").and_then(Value::as_object) {
         for id in ceilings.keys() {
-            if seen.insert(id.clone()) {
+            if !foreign_node_ids.contains(id) && seen.insert(id.clone()) {
                 ordered_ids.push(id.clone());
             }
         }
@@ -253,7 +386,7 @@ pub(super) async fn handle_permissions(
 
     let mut permissions = Map::new();
     for node_id in ordered_ids {
-        let view = offline_permissions_view(&record, &node_id, rev);
+        let view = resolve_device_permissions(&record, &node_id, live_by_node.get(&node_id), rev);
         permissions.insert(node_id, view);
     }
 
@@ -396,19 +529,24 @@ pub(super) async fn handle_defaults_put(
                         return Some(v4_storage_problem(method, &err, path, request_id, false));
                     }
                 };
-                let Some((rec, ver)) =
+                if let Some((rec, ver)) =
                     row.filter(|(r, _)| r.get("state").and_then(Value::as_str) == Some("active"))
-                else {
-                    return Some(v4_not_found(
-                        method,
-                        &format!("Device not found for {kind}"),
-                        path,
-                        request_id,
-                    ));
-                };
-                witnesses
-                    .entry(node_id.clone())
-                    .or_insert_with(|| node_policy_witness(node_id, Some((&rec, ver)), true, None));
+                {
+                    witnesses.entry(node_id.clone()).or_insert_with(|| {
+                        node_policy_witness(node_id, Some((&rec, ver)), true, None)
+                    });
+                } else {
+                    let tenant = tenant_id_str(principal);
+                    if live_process_agent(routes, owner, &tenant, node_id, now_seconds()).is_none()
+                    {
+                        return Some(v4_not_found(
+                            method,
+                            &format!("Device not found for {kind}"),
+                            path,
+                            request_id,
+                        ));
+                    }
+                }
             }
             _ => {
                 return Some(v4_bad_request(
@@ -494,6 +632,7 @@ pub(super) async fn handle_defaults_put(
         request_id,
     ))
 }
+
 pub(super) async fn handle_ceiling_put(
     routes: &NativeRoutes,
     method: &Method,
@@ -517,13 +656,34 @@ pub(super) async fn handle_ceiling_put(
         Ok(m) => m,
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
     };
+    let tenant = tenant_id_str(principal);
+    let now = now_seconds();
     let row = match read_node_row(routes, owner, node_id).await {
         Ok(opt) => opt,
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
-    let Some((rec, node_ver)) =
+    let (witness, live_agent) = if let Some((rec, node_ver)) =
         row.filter(|(r, _)| r.get("state").and_then(Value::as_str) == Some("active"))
-    else {
+    {
+        let agent = if rec.get("conflict").is_none_or(Value::is_null) {
+            rec.get("credentialId")
+                .and_then(Value::as_str)
+                .and_then(|cred| live_bound_agent(routes, owner, &tenant, node_id, cred, now))
+        } else {
+            None
+        };
+        (
+            Some(node_policy_witness(
+                node_id,
+                Some((&rec, node_ver)),
+                true,
+                None,
+            )),
+            agent,
+        )
+    } else if let Some(agent) = live_process_agent(routes, owner, &tenant, node_id, now) {
+        (None, Some(agent))
+    } else {
         return Some(v4_not_found(method, "Device not found", path, request_id));
     };
 
@@ -585,7 +745,7 @@ pub(super) async fn handle_ceiling_put(
         ceiling.insert(tier.to_owned(), Value::Bool(enabled));
     }
     let ceiling_val = Value::Object(ceiling);
-    let witness = node_policy_witness(node_id, Some((&rec, node_ver)), true, None);
+    let witnesses: Vec<Value> = witness.into_iter().collect();
 
     for _ in 0..4 {
         let (mut record, version) = match read_device_policy(routes, owner).await {
@@ -601,28 +761,34 @@ pub(super) async fn handle_ceiling_put(
                     .and_then(|c| c.get(node_id))
                     == Some(&ceiling_val);
             if is_replay {
-                return match commit_device_policy(
-                    routes,
-                    owner,
-                    &record,
-                    version,
-                    vec![witness],
-                    true,
-                )
-                .await
-                {
-                    Ok(rev) => {
-                        let mut view = offline_permissions_view(&record, node_id, rev);
-                        if let Some(obj) = view.as_object_mut() {
-                            obj.insert(
-                                "execution".to_owned(),
-                                Value::String("not_split".to_owned()),
-                            );
+                let rev = if witnesses.is_empty() {
+                    version
+                } else {
+                    match commit_device_policy(
+                        routes,
+                        owner,
+                        &record,
+                        version,
+                        witnesses.clone(),
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(rev) => rev,
+                        Err(err) => {
+                            return Some(v4_storage_problem(method, &err, path, request_id, false))
                         }
-                        Some(v4_json_response(method, StatusCode::OK, &view, request_id))
                     }
-                    Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
                 };
+                let mut view =
+                    resolve_device_permissions(&record, node_id, live_agent.as_ref(), rev);
+                if let Some(obj) = view.as_object_mut() {
+                    obj.insert(
+                        "execution".to_owned(),
+                        Value::String("not_split".to_owned()),
+                    );
+                }
+                return Some(v4_json_response(method, StatusCode::OK, &view, request_id));
             }
             return Some(v4_problem_with_code(
                 method,
@@ -638,6 +804,16 @@ pub(super) async fn handle_ceiling_put(
             ceilings.insert(node_id.to_owned(), ceiling_val.clone());
         }
         let unchanged = record == orig;
+        if unchanged && witnesses.is_empty() {
+            let mut view = resolve_device_permissions(&orig, node_id, live_agent.as_ref(), version);
+            if let Some(obj) = view.as_object_mut() {
+                obj.insert(
+                    "execution".to_owned(),
+                    Value::String("not_split".to_owned()),
+                );
+            }
+            return Some(v4_json_response(method, StatusCode::OK, &view, request_id));
+        }
         let check_only = unchanged;
         if !check_only {
             record.insert(
@@ -651,13 +827,14 @@ pub(super) async fn handle_ceiling_put(
             owner,
             commit_doc,
             version,
-            vec![witness.clone()],
+            witnesses.clone(),
             check_only,
         )
         .await
         {
             Ok(rev) => {
-                let mut view = offline_permissions_view(commit_doc, node_id, rev);
+                let mut view =
+                    resolve_device_permissions(commit_doc, node_id, live_agent.as_ref(), rev);
                 if let Some(obj) = view.as_object_mut() {
                     obj.insert(
                         "execution".to_owned(),
@@ -683,4 +860,398 @@ pub(super) async fn handle_ceiling_put(
         path,
         request_id,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop_domain::state::AgentRegistration;
+    use crate::routes::devices::desktop_release::read_desktop_presence;
+    use crate::routes::devices::node_lifecycle::handle_desktop_node_remove;
+    use crate::routes::ApiStoragePort;
+    use http::header::CONTENT_TYPE;
+    use http_body_util::BodyExt;
+    use std::sync::{Arc, Mutex};
+
+    struct MemDeviceStore {
+        credentials: Mutex<HashMap<(i64, String), Vec<Value>>>,
+        records: Mutex<HashMap<(String, String), (i64, Value)>>,
+    }
+
+    impl MemDeviceStore {
+        fn new() -> Self {
+            Self {
+                credentials: Mutex::new(HashMap::new()),
+                records: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl ApiStoragePort for MemDeviceStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "credential.list" => {
+                    let owner = payload["owner_user_id"].as_i64().unwrap();
+                    let tenant = payload["tenant_id"].as_str().unwrap_or("").to_owned();
+                    Ok(json!(self
+                        .credentials
+                        .lock()
+                        .unwrap()
+                        .get(&(owner, tenant))
+                        .cloned()
+                        .unwrap_or_default()))
+                }
+                "record.get" => {
+                    let ns = payload["namespace"].as_str().unwrap().to_owned();
+                    let key = payload["key"].as_str().unwrap().to_owned();
+                    Ok(match self.records.lock().unwrap().get(&(ns, key)) {
+                        Some((ver, val)) => json!({"version": ver, "value": val}),
+                        None => Value::Null,
+                    })
+                }
+                "record.list" => {
+                    let ns = payload["namespace"].as_str().unwrap();
+                    let prefix = payload["prefix"].as_str().unwrap_or("");
+                    let rows: Vec<Value> = self
+                        .records
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|((rns, k), _)| rns == ns && k.starts_with(prefix))
+                        .map(|((_, k), (ver, val))| json!({"key": k, "version": ver, "value": val}))
+                        .collect();
+                    Ok(Value::Array(rows))
+                }
+                other => Err(RouteStorageError::new(
+                    "unsupported",
+                    format!("unexpected query {other}"),
+                    false,
+                    None,
+                    None,
+                )),
+            }
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            _idem: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "record.put" | "record.device_policy_commit" => {
+                    let ns = payload["namespace"].as_str().unwrap().to_owned();
+                    let key = payload["key"].as_str().unwrap().to_owned();
+                    let expected = payload["expected_version"].as_i64().unwrap_or(0);
+                    let mut map = self.records.lock().unwrap();
+                    let cur_ver = map.get(&(ns.clone(), key.clone())).map_or(0, |(v, _)| *v);
+                    if cur_ver != expected {
+                        return Err(RouteStorageError::new(
+                            "database_conflict",
+                            "version conflict",
+                            false,
+                            None,
+                            None,
+                        ));
+                    }
+                    let next_ver = cur_ver + 1;
+                    map.insert((ns, key), (next_ver, payload["value"].clone()));
+                    Ok(json!({"version": next_ver}))
+                }
+                other => Err(RouteStorageError::new(
+                    "unsupported",
+                    format!("unexpected command {other}"),
+                    false,
+                    None,
+                    None,
+                )),
+            }
+        }
+    }
+
+    fn admin_ctx(owner: i64, tenant: &str) -> AuthContext {
+        AuthContext {
+            key_id: "k-admin".into(),
+            name: "owner".into(),
+            scopes: ["admin".to_owned(), "capabilities".to_owned()]
+                .into_iter()
+                .collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(owner),
+            account_user_id: String::new(),
+            tenant_id: (!tenant.is_empty()).then(|| tenant.to_owned()),
+        }
+    }
+
+    async fn resp_json(resp: Response<BoxBody>) -> (StatusCode, Value) {
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[test]
+    fn resolve_device_permissions_intersects_home_and_live_device_caps() {
+        let mut record = empty_policy_record(1);
+        record["ceilings"]["n1"] = json!({
+            "write": true,
+            "exec": true,
+            "gui": false,
+            "egress": true,
+            "codex_login": true,
+        });
+        let live_agent = json!({
+            "online": true,
+            "capabilities": {
+                "write": true,
+                "exec": false,
+                "gui": true,
+                "egress": 1,
+                "codex_login": 1,
+            }
+        });
+        let online_view = resolve_device_permissions(&record, "n1", Some(&live_agent), 4);
+        assert_eq!(online_view["rev"], json!(4));
+        assert_eq!(online_view["device"]["read"], json!(true));
+        assert_eq!(online_view["device"]["write"], json!(true));
+        assert_eq!(online_view["device"]["exec"], json!(false));
+        assert_eq!(online_view["device"]["gui"], json!(true));
+        assert_eq!(online_view["device"]["egress"], json!(true));
+        assert_eq!(online_view["device"]["codex_login"], json!(true));
+        assert_eq!(
+            online_view["effective"],
+            json!({
+                "read": true,
+                "write": true,
+                "exec": false,
+                "gui": false,
+                "egress": true,
+                "codex_login": true,
+            })
+        );
+
+        let offline_agent = json!({"online": false, "capabilities": {"write": true}});
+        let offline_view = resolve_device_permissions(&record, "n1", Some(&offline_agent), 4);
+        assert_eq!(offline_view["device"], Value::Null);
+        assert_eq!(offline_view["effective"], read_only_tiers());
+    }
+
+    #[tokio::test]
+    async fn process_agent_and_tenant_isolation_work_across_permissions_ceiling_defaults_presence_and_remove(
+    ) {
+        let store = Arc::new(MemDeviceStore::new());
+        store.credentials.lock().unwrap().insert(
+            (1, "alpha".into()),
+            vec![json!({"id": "cred-a", "name": "Alpha", "scopes": ["agents:bridge"], "created_at": 1})],
+        );
+        store.records.lock().unwrap().insert(
+            (NODE_REGISTRY_NAMESPACE.into(), "1:paired-a".into()),
+            (
+                1,
+                json!({
+                    "version": 1,
+                    "owner": 1,
+                    "nodeId": "paired-a",
+                    "state": "active",
+                    "credentialId": "cred-a",
+                    "name": "Paired Alpha",
+                    "platform": "linux",
+                }),
+            ),
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("VERSION"), "0.20.0\n").unwrap();
+        let routes = NativeRoutes::with_store(store.clone()).with_project_root(tmp.path());
+
+        let now = now_seconds();
+        // Register live paired node in tenant "alpha" (older version -> outdated=true).
+        let paired_binding = CommandBinding::new(1, "alpha", "paired-a", "cred-a");
+        let paired_meta = json!({
+            "agent_id": "paired-a",
+            "name": "Paired Alpha",
+            "version": "0.19.4",
+            "platform": "linux",
+            "protocol_version": 3,
+            "execution_slots": 4,
+            "active_command_ids": ["cmd-running"],
+            "rtt_ms": 27,
+            "capabilities": {"write": true, "exec": true, "codex_login": 1},
+        });
+        routes
+            .desktop_commands
+            .engine
+            .register_agent(AgentRegistration {
+                agent_id: &paired_binding.agent_key,
+                meta: paired_meta.as_object().unwrap(),
+                user_id: &paired_binding.owner_scope,
+                key_id: "cred-a",
+                now,
+                merged_manifest: Value::Null,
+                resync_required: false,
+            })
+            .unwrap();
+
+        // Register live in-process desktop node in tenant "alpha" (current version -> outdated=false).
+        let proc_binding = CommandBinding::new(1, "alpha", "local-app", PROCESS_AGENT_KEY_ID);
+        let proc_meta = json!({
+            "agent_id": "local-app",
+            "name": "Local Mac",
+            "version": "0.20.0",
+            "platform": "darwin",
+            "protocol_version": 3,
+            "execution_slots": 4,
+            "active_command_ids": [],
+            "rtt_ms": 1,
+            "capabilities": {"write": true, "exec": false, "gui": true, "codex_login": 0},
+        });
+        routes
+            .desktop_commands
+            .engine
+            .register_agent(AgentRegistration {
+                agent_id: &proc_binding.agent_key,
+                meta: proc_meta.as_object().unwrap(),
+                user_id: &proc_binding.owner_scope,
+                key_id: PROCESS_AGENT_KEY_ID,
+                now,
+                merged_manifest: Value::Null,
+                resync_required: false,
+            })
+            .unwrap();
+
+        let alpha = admin_ctx(1, "alpha");
+        let beta = admin_ctx(1, "beta");
+        let mut json_hdrs = HeaderMap::new();
+        json_hdrs.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+
+        // 1. read_desktop_presence surfaces live tiers, rtt_ms, running, outdated, and process node.
+        let presence = read_desktop_presence(&routes, 1, "alpha").await.unwrap();
+        let paired_row = presence
+            .nodes
+            .iter()
+            .find(|n| n["node_id"] == "paired-a")
+            .expect("paired node");
+        assert_eq!(paired_row["online"], json!(true));
+        assert_eq!(paired_row["rtt_ms"], json!(27));
+        assert_eq!(paired_row["running"], json!(1));
+        assert_eq!(paired_row["outdated"], json!(true));
+        assert_eq!(paired_row["tiers"]["write"], json!(true));
+        assert_eq!(paired_row["tiers"]["codex_login"], json!(true));
+
+        let proc_row = presence
+            .nodes
+            .iter()
+            .find(|n| n["node_id"] == "local-app")
+            .expect("in-process node present in presence.nodes");
+        assert_eq!(proc_row["attachment"], json!("process"));
+        assert_eq!(proc_row["state"], json!("active"));
+        assert_eq!(proc_row["kind"], json!("computer"));
+        assert_eq!(proc_row["online"], json!(true));
+        assert_eq!(proc_row["outdated"], json!(false));
+        assert_eq!(proc_row["rtt_ms"], json!(1));
+        assert_eq!(proc_row["tiers"]["gui"], json!(true));
+        assert!(presence.agents.iter().any(|a| a["agent_id"] == "local-app"));
+
+        // 2. GET /api/v4/devices/permissions includes both paired-a and local-app for alpha,
+        //    and isolates paired-a away from tenant beta.
+        let (st_a, perms_a) = resp_json(
+            handle_permissions(
+                &routes,
+                &Method::GET,
+                "/api/v4/devices/permissions",
+                &HeaderMap::new(),
+                Some(&alpha),
+                "req-perm-a",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st_a, StatusCode::OK);
+        assert_eq!(
+            perms_a["data"]["permissions"]["paired-a"]["device"]["codex_login"],
+            json!(true)
+        );
+        assert_eq!(
+            perms_a["data"]["permissions"]["local-app"]["device"]["write"],
+            json!(true)
+        );
+
+        let (st_b, perms_b) = resp_json(
+            handle_permissions(
+                &routes,
+                &Method::GET,
+                "/api/v4/devices/permissions",
+                &HeaderMap::new(),
+                Some(&beta),
+                "req-perm-b",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st_b, StatusCode::OK);
+        assert!(perms_b["data"]["permissions"].get("paired-a").is_none());
+        assert!(perms_b["data"]["permissions"].get("local-app").is_none());
+
+        // 3. PUT /api/v4/devices/local-app/ceiling succeeds for live in-process node and returns LIVE effective tiers!
+        let (st_ceil, ceil_body) = resp_json(
+            handle_ceiling_put(
+                &routes,
+                &Method::PUT,
+                "/api/v4/devices/local-app/ceiling",
+                "local-app",
+                &json_hdrs,
+                br#"{"expected_revision":0,"tiers":{"read":true,"write":true,"exec":true,"gui":true,"egress":false,"codex_login":false}}"#,
+                Some(&alpha),
+                "req-ceil-proc",
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ceil, StatusCode::OK, "{ceil_body}");
+        assert_eq!(ceil_body["data"]["device"]["write"], json!(true));
+        assert_eq!(ceil_body["data"]["effective"]["write"], json!(true));
+        assert_eq!(ceil_body["data"]["effective"]["exec"], json!(false));
+        assert_eq!(ceil_body["data"]["effective"]["gui"], json!(true));
+
+        // 4. PUT /api/v4/devices/defaults admits live in-process node as computer default.
+        let (st_def, def_body) = resp_json(
+            handle_defaults_put(
+                &routes,
+                &Method::PUT,
+                "/api/v4/devices/defaults",
+                &json_hdrs,
+                br#"{"computer":"local-app"}"#,
+                Some(&alpha),
+                "req-def-proc",
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st_def, StatusCode::OK, "{def_body}");
+        assert_eq!(def_body["data"]["defaults"]["computer"], json!("local-app"));
+
+        // 5. DELETE /api/v4/desktop/nodes/local-app returns 409 in_process_node_cannot_be_removed!
+        let (st_del, del_body) = resp_json(
+            handle_desktop_node_remove(
+                &routes,
+                &Method::DELETE,
+                "/api/v4/desktop/nodes/local-app",
+                "local-app",
+                Some(&alpha),
+                "req-del-proc",
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st_del, StatusCode::CONFLICT, "{del_body}");
+        assert_eq!(del_body["code"], json!("in_process_node_cannot_be_removed"));
+    }
 }

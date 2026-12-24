@@ -1,6 +1,6 @@
 {
   "name": "@rangehow/tofu",
-  "version": "0.19.4",
+  "version": "0.20.0",
   "description": "Zero-dependency launcher for the native Rust Tofu runtime (verifies Ed25519-signed release slots automatically).",
   "license": "MIT",
   "repository": {

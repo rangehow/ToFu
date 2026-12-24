@@ -148,6 +148,11 @@ fn required_tier(cmd_type: &str, params: Option<&Map<String, Value>>) -> Option<
         | "desktop_read_file"
         | "desktop_system_info"
         | "paper_resolve"
+        | "resource_workspace_version"
+        | "resource_workspace_read"
+        | "resource_workspace_list"
+        | "resource_workspace_export"
+        | "resource_workspace_seal_mutation"
         | "project_list_dir"
         | "project_read_files"
         | "project_grep_search"
@@ -155,6 +160,8 @@ fn required_tier(cmd_type: &str, params: Option<&Map<String, Value>>) -> Option<
         "desktop_write_file"
         | "desktop_move_file"
         | "project_write_file"
+        | "resource_workspace_import"
+        | "resource_workspace_mutate"
         | "resource_workspace_upload_file"
         | "project_apply_diff"
         | "project_edit_file" => Some("write"),
@@ -162,13 +169,19 @@ fn required_tier(cmd_type: &str, params: Option<&Map<String, Value>>) -> Option<
         | "desktop_open_file"
         | "desktop_open_app"
         | "project_run_command"
-        | "paper_build" => Some("exec"),
-        "desktop_gui_action" | "desktop_screenshot" | "desktop_step" | "desktop_clipboard" => {
-            Some("gui")
-        }
+        | "paper_build"
+        | "resource_workspace_execute"
+        | "node_browser_exec" => Some("exec"),
+        "desktop_gui_action"
+        | "desktop_screenshot"
+        | "desktop_step"
+        | "desktop_clipboard"
+        | "desktop_ax_tree"
+        | "desktop_stream_control" => Some("gui"),
         "egress_http"
         | "egress_http_stream"
         | "resource_public_page_stream"
+        | "resource_public_web_probe"
         | "resource_tcp_open"
         | "adapter_ensure"
         | "adapter_status"
@@ -980,6 +993,19 @@ fn register_agent_merge(payload: &Value) -> OpsResult<Value> {
             .expect("desktop bridge contract declares route values")
             .contains(route)
     });
+    let rtt_ms = if meta.contains_key("rtt_ms") {
+        meta.get("rtt_ms")
+            .and_then(Value::as_u64)
+            .map(Value::from)
+            .unwrap_or(Value::Null)
+    } else if !reconnected {
+        prev.get("rtt_ms")
+            .and_then(Value::as_u64)
+            .map(Value::from)
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
     let registered_at = prev
         .get("registered_at")
         .and_then(Value::as_f64)
@@ -1003,6 +1029,7 @@ fn register_agent_merge(payload: &Value) -> OpsResult<Value> {
         "system": system,
         "kind": kind,
         "route": route,
+        "rtt_ms": rtt_ms,
         "user_id": owner,
         "key_id": key_id,
         "registered_at": registered_at,
@@ -1611,7 +1638,10 @@ fn take_pending_plan(payload: &Value) -> OpsResult<Value> {
             continue;
         }
 
-        let control = matches!(cmd_type, "egress_cancel" | "paper_build_cancel");
+        let control = matches!(
+            cmd_type,
+            "egress_cancel" | "paper_build_cancel" | "resource_workspace_cancel_execution"
+        );
         if pending.len() >= batch_limit {
             continue;
         }
@@ -1623,22 +1653,30 @@ fn take_pending_plan(payload: &Value) -> OpsResult<Value> {
         }
 
         let params_obj = cmd.get("params").and_then(Value::as_object);
-        let tier = required_tier(cmd_type, params_obj);
-        if claimed_by.is_none() {
-            if let Some(t) = tier {
-                if t != "control" && !is_truthy(home.get(t)) {
-                    let err = format!(
-                        "permission_denied: {cmd_type} needs the {t} permission, which the Home \
-                         no longer allows on this device; it was withdrawn before the device received it."
-                    );
-                    withdrawn.push(json!({
-                        "id": cmd_id,
-                        "error": err,
-                        "pop": drop_on_settle,
-                    }));
-                    continue;
-                }
+        let Some(t) = required_tier(cmd_type, params_obj) else {
+            if claimed_by.is_none() {
+                let err = format!(
+                    "permission_denied: unknown command {cmd_type}; it was withdrawn before the device received it."
+                );
+                withdrawn.push(json!({
+                    "id": cmd_id,
+                    "error": err,
+                    "pop": drop_on_settle,
+                }));
             }
+            continue;
+        };
+        if claimed_by.is_none() && t != "control" && !is_truthy(home.get(t)) {
+            let err = format!(
+                "permission_denied: {cmd_type} needs the {t} permission, which the Home \
+                 no longer allows on this device; it was withdrawn before the device received it."
+            );
+            withdrawn.push(json!({
+                "id": cmd_id,
+                "error": err,
+                "pop": drop_on_settle,
+            }));
+            continue;
         }
 
         let mut wire = Map::new();
@@ -1910,6 +1948,135 @@ mod tests {
     #[test]
     fn desktop_step_needs_gui_permission() {
         assert_eq!(required_tier("desktop_step", None), Some("gui"));
+    }
+
+    #[test]
+    fn required_tier_matches_every_contract_command_and_param_override() {
+        let contract: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/desktop_node_v1.schema.json"
+        ))
+        .expect("desktop_node_v1 contract JSON");
+        let tiers = contract["x-command-tiers"]
+            .as_object()
+            .expect("x-command-tiers");
+        for (cmd, expected) in tiers {
+            let expected_str = expected.as_str().expect("tier string");
+            assert_eq!(
+                required_tier(cmd, None),
+                Some(expected_str),
+                "command {cmd} tier mismatch with desktop_node_v1.schema.json"
+            );
+        }
+        let param_tiers = contract["x-command-param-tiers"]
+            .as_object()
+            .expect("x-command-param-tiers");
+        for (cmd, spec) in param_tiers {
+            let param_key = spec["param"].as_str().expect("param key");
+            let values = spec["values"].as_object().expect("param values");
+            for (param_val, expected) in values {
+                let mut map = Map::new();
+                map.insert(param_key.to_owned(), Value::String(param_val.clone()));
+                assert_eq!(
+                    required_tier(cmd, Some(&map)),
+                    expected.as_str(),
+                    "command {cmd}({param_key}={param_val}) tier mismatch"
+                );
+            }
+        }
+        assert_eq!(required_tier("unknown_custom_command", None), None);
+    }
+
+    #[test]
+    fn take_pending_plan_fails_closed_on_unknown_commands_and_register_stores_rtt_ms() {
+        let plan = dispatch(
+            "desktop_bridge_take_pending_plan",
+            &json!({
+                "agent_id": "a1",
+                "user_id": "7",
+                "home_tiers": {"read": true, "write": true, "exec": true, "gui": true, "egress": true, "codex_login": true},
+                "now": 200.0,
+                "connected_window_s": 15.0,
+                "command_ttl_s": 90.0,
+                "command_batch_limit": 8,
+                "protocol_version": 3,
+                "agents": {
+                    "a1": {"user_id": "7", "last_seen": 198.0, "protocol_version": 3, "active_command_ids": []}
+                },
+                "commands": [
+                    {"id": "c_unknown_unclaimed", "type": "totally_unknown_op", "params": {}, "user_id": "7", "target_agent_id": "a1", "created_at": 199.0, "event_set": false},
+                    {"id": "c_unknown_claimed", "type": "totally_unknown_op", "params": {}, "user_id": "7", "claimed_agent_id": "a1", "created_at": 199.0, "event_set": false},
+                    {"id": "c_ax_tree", "type": "desktop_ax_tree", "params": {}, "user_id": "7", "target_agent_id": "a1", "created_at": 199.0, "event_set": false},
+                ]
+            }),
+        )
+        .unwrap();
+        let pending_ids: Vec<&str> = plan["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(pending_ids, vec!["c_ax_tree"]);
+        assert_eq!(plan["withdrawn"].as_array().unwrap().len(), 1);
+        assert_eq!(plan["withdrawn"][0]["id"], json!("c_unknown_unclaimed"));
+        assert!(plan["withdrawn"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown command totally_unknown_op"));
+
+        // register_agent_merge validates and stores non-negative rtt_ms.
+        let reg_ok = dispatch(
+            "desktop_bridge_register_agent_merge",
+            &json!({
+                "agent_id": "a1", "user_id": "7", "key_id": "k1",
+                "now": 100.0, "connected_window_s": 15.0, "prev": {},
+                "meta": {"protocol_version": 3, "rtt_ms": 18}
+            }),
+        )
+        .unwrap();
+        assert_eq!(reg_ok["record"]["rtt_ms"], json!(18));
+
+        // Subsequent non-reconnected poll without rtt_ms retains last measured rtt_ms.
+        let reg_keep = dispatch(
+            "desktop_bridge_register_agent_merge",
+            &json!({
+                "agent_id": "a1", "user_id": "7", "key_id": "k1",
+                "now": 105.0, "connected_window_s": 15.0,
+                "prev": reg_ok["record"],
+                "meta": {"protocol_version": 3}
+            }),
+        )
+        .unwrap();
+        assert_eq!(reg_keep["record"]["rtt_ms"], json!(18));
+
+        // Invalid rtt_ms values are rejected (stored as null).
+        for bad in [json!(-5), json!(1.5), json!(true), json!("12")] {
+            let reg_bad = dispatch(
+                "desktop_bridge_register_agent_merge",
+                &json!({
+                    "agent_id": "a1", "user_id": "7", "key_id": "k1",
+                    "now": 106.0, "connected_window_s": 15.0,
+                    "prev": reg_ok["record"],
+                    "meta": {"protocol_version": 3, "rtt_ms": bad}
+                }),
+            )
+            .unwrap();
+            assert_eq!(reg_bad["record"]["rtt_ms"], Value::Null);
+        }
+
+        // Reconnect without rtt_ms clears stale rtt_ms.
+        let reg_reconn = dispatch(
+            "desktop_bridge_register_agent_merge",
+            &json!({
+                "agent_id": "a1", "user_id": "7", "key_id": "k1",
+                "now": 200.0, "connected_window_s": 15.0,
+                "prev": reg_ok["record"],
+                "meta": {"protocol_version": 3}
+            }),
+        )
+        .unwrap();
+        assert_eq!(reg_reconn["reconnected"], json!(true));
+        assert_eq!(reg_reconn["record"]["rtt_ms"], Value::Null);
     }
 
     #[test]

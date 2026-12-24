@@ -188,7 +188,22 @@ pub fn run(tray: Arc<Tray>) -> Result<(), String> {
     tray.set_refresh(Box::new(|| {
         dispatch2::DispatchQueue::main().exec_async(rebuild);
     }));
+    tray.set_quit(Box::new(|| {
+        dispatch2::DispatchQueue::main().exec_async(|| {
+            ICON.with(|slot| {
+                let _ = slot.borrow_mut().take();
+            });
+            if let Some(main) = MainThreadMarker::new() {
+                let app = NSApplication::sharedApplication(main);
+                app.stop(None);
+                app.terminate(None);
+            }
+        });
+    }));
     log::info("Tray running (status bar)");
     app.run();
+    ICON.with(|slot| {
+        let _ = slot.borrow_mut().take();
+    });
     Ok(())
 }

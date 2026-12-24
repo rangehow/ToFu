@@ -1,6 +1,45 @@
 # Changelog
 
 
+## [0.20.0] - 2026-12-24
+
+Major Pure-Rust milestone release featuring unified Multi-End Clients, centralized Capability & Authorization Management, CLI-grade autonomous execution, 2D AI Office, Academic Paper & Autonomous Figure Studio, Smart Model Routing with signed Hot-Data Sync, and 33-wave performance & robustness hardening.
+
+### Added
+- **Unified Capability & Authorization Management (`Settings → Capabilities → Capability & Authorization`):**
+  - Fleet-wide Device & Node Capability Matrix (`read`, `write`, `exec`, `gui`, `egress`, `codex_login`) projecting live two-ended permissions (`Home Ceiling ∩ Device Switch`) with CAS-protected Home ceiling toggles, 1-click Full Trust / Read-Only presets, live `rtt_ms` / `running` / `outdated` telemetry, and in-process desktop node visibility & control.
+  - Autonomous Worker & Resource Charter controls exposing supply strategy (`free_first`, `balanced`, `quality_first`, `local_private`), free-worker / auto-failover toggles, resource grants (`compute`, `storage`, `network`, `isolated_browser`), and interactive allowlist editors for `desktop_nodes` and `personal_browser_domains`.
+  - Consolidated Web, Network & Browser Boundaries (browser read denials, durable domain write grants, Fabric network exports, delegated public web shares), read-only OS Sandbox posture (Landlock / Seatbelt), tool/channel governance links, and unified scoped API / mobile token management with instant revocation.
+- **Multi-Client Center & Native Client Upgrades (`Settings → Connections → Clients`):**
+  - Unified multi-platform client hub spanning Desktop (Windows `.exe` / portable `.zip`, macOS `.dmg`, Linux `.tar.gz` / `.deb`, validated GitHub Releases fallback & one-line install commands), Web/PWA & Mobile (LAN/Public QR, 1-click passwordless Magic Login Link, Chat vs Resources destination switcher, localhost setup guidance, Android/iOS downloads), Browser Extension, Headless Node CLI, IDE/MCP integrations, and TypeScript SDK.
+  - Node-side local authorization & Shared Folders management: `tofu node config {list-roots, add-root, remove-root}` + `--read-only` alias, tray Shared Folders submenu, bidirectional tray hot-reload, graceful macOS/Linux tray teardown, headless config hot-reload, and enhanced `tofu://pair` consent dialog with capability presets, shared-folder registration, explicit error reporting, and cancel-safe child cleanup.
+  - Hardened pure-Rust `.zip` archive extraction in `tofu update` (`packages/tofu-core-utils`) for Windows self-updates.
+- **100% Pure-Rust Runtime (42-Crate Unified Workspace):**
+  - Retired the legacy Python backend, reverse-proxy, PyO3 FFI bridge, and Python test oracle; unified all 42 crates under root `Cargo.toml` + single `Cargo.lock` with Ed25519-signed multicall release bundles, atomic version slots (`tofu update` / `rollback`), and Homebrew/Scoop/npm launchers.
+  - Agent-native live verification & shipping (`make verify-live`, `make ship`).
+- **CLI-Grade Agent Loop, OS Sandboxing & Supervision:**
+  - Standalone `tofu run` / TUI with Time-Machine checkpoint diff & rewind, OS Landlock/Seatbelt sandbox (`--sandbox auto`), post-edit LSP 3.17 diagnostics, incremental AST search, Proof-of-Work verification receipts, and 5 `conv-supervision` primitives (`snapshot`, `tail`, `create`, `intervene`, `watches`/`watch-events`).
+- **Smart Model Routing, Quota Failover & Signed Hot-Data Sync:**
+  - `tofu.model-routing/v2` with smart thinking-depth adaptation, capability evidence, quota/429 failover preserving mid-turn progress, multi-subscription OAuth overflow, and Ed25519-signed Hot-Data Catalog Sync (`tofu.model-catalog-bundle/v1`) updating models, pricing, templates, MCPs, and skills without binary releases.
+- **2D AI Office (`#/world`), Academic Paper Studio & Autonomous Figure Workshop:**
+  - Redesigned Company Map & Project Studio Rooms, Unified Owner Attention inbox, DAG project dispatch, parallel Git-worktree swarms, and GitHub repo watch/reply policies.
+  - Extreme Paper Pipeline v2 (CCF-A mastery, DDL submission hub, annual ACL/EMNLP/ICLR/NeurIPS/ICML templates, panel snapshot diff, absent-manuscript guard) and 4-stage Autonomous Figure Workshop (multi-venue exemplars, dual-channel visual jury, headless SVG/icon studio, editable vector PPTX export).
+- **Browser Skydive v2 & Headless CDP:**
+  - Dual WebSocket (`tofu.browser.v2`) + HTTP long-poll browser bridge, full-duplex desktop WebSocket (`/api/desktop/ws`, Skydive v2 burst actions, ROI staleness, AX-tree grounding, tile delta streaming, `Esc-Esc` human takeover abort), and remote headless Chromium CDP.
+- **TypeScript SDK (`@rangehow/tofu-sdk` v0.20.0):**
+  - Expanded with `conversations` supervision, `knowledge`, `research`, `office`, `skills`, `projectDispatch`, `mcp` Streamable HTTP, `modelRouting` (`/v1/models`, `/v1/responses`), and `webhooks`.
+
+### Fixed
+- **Live Device Capability Projection & Command Tier Enforcement:** `GET /api/v4/devices/permissions`, `PUT /api/v4/devices/{id}/ceiling`, and `GET /api/v4/desktop/nodes` now project real online device tiers, effective (`home ∩ device`) permissions, `rtt_ms`, `running`, `outdated`, and in-process desktop nodes with strict tenant isolation; `tofu-runtime-ops` command tier enforcement now matches every command in `contracts/desktop_node_v1.schema.json` and fails closed on unknown commands.
+- **Authorization Boundary Hardening:** Enforced `expected_version` CAS & error propagation on Resource Charter updates, fail-closed parsing on corrupt `browser_access.json` and license `devices/<owner>.json`, `O_NOFOLLOW` append & CSPRNG nonces on license ledger writes, and license existence checks before revocation.
+- **Desktop Join & Autostart:** Fixed `desktop_join.rs` read-only consent (`--deny-all`), Windows `Create-Tofu-Shortcut.ps1` autostart arguments, Linux systemd user `default.target.wants` symlink, and `tofu-cli` multicall `tofu-manager` file logging & reload parity.
+- **iOS, Android & Browser Extension Clients:**
+  - Fixed iOS P0 compile error in `WebScreenView.swift` (`cancelAuthenticationChallenge`), added iOS 15+ `NavigationContainer` in `RootView.swift` so Add/Save/Cancel toolbars render, gated `webView.isInspectable` behind `#if DEBUG`, surfaced `.incompatible` version mismatches, and removed internal placeholder text.
+  - Added clear `tofu://pair` vs `tofu://connect` guidance in both Android and iOS, aligned mobile client versions to `0.20.0`, and added tag-triggered optional signed Android release APK publishing.
+  - Fixed Browser Extension cross-server `BRIDGE_SECRET` leakage by scoping secrets per normalized server origin, removed 6 unused permissions from `manifest.json` to match Chrome Web Store minimal permissions (12 exact permissions), and added multi-server quick-switch & transport badges to the extension popup.
+- **Release & Desktop CI Pipelines:** Upgraded retired `macos-14` runners to `macos-15`/`macos-15-intel`, exported `CC_<target>=musl-gcc` + `aarch64-unknown-linux-musl` static flags, built the canonical frontend release archive once to prevent cross-runner SHA-256 overwrites, fixed R2 CDN sync conditions, prevented Linux desktop files from entering macOS `Tofu.app`, added PE arch detection for Windows cross-packaging, and scrubbed internal development artifacts from the public tree.
+
+
 ## [0.19.4] - 2026-11-26
 
 ### Fixed

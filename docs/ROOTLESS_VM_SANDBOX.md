@@ -29,7 +29,7 @@ The current MVP enforces these defaults:
   user-mode NIC `restrict=on` and only an authenticated HTTP(S) proxy rejecting
   non-global IPs. Allowlist and arbitrary socket networking are not implemented.
 - Secrets are forbidden from QEMU arguments, images, and persistent disks.
-- QEMU and qemu-img receive a fixed minimal process environment, so Friday,
+- QEMU and qemu-img receive a fixed minimal process environment, so upstream gateway,
   proxy, shell, and provider credentials inherited by Harbor stop at the host
   adapter rather than propagating down the process tree.
 - Session deletion requires a private parent, an exact child path, and an
@@ -75,7 +75,7 @@ those child paths in its `runtime_storage` manifest.
 
 `rootless_vm.storage_probe` verifies named-file readback, fsync/rename, advisory
 locking and a pathname Unix-socket round trip before dispatch/start. Some
-DolphinFS deployments return ENOSYS for socket bind and ENOENT for reads of
+distributed FUSE deployments (e.g. BeeGFS/`bgfuse`) return ENOSYS for socket bind and ENOENT for reads of
 unlink-while-open temporary files. Named files alone working does not qualify
 such a volume for the current QMP/QGA/proxy transport. Fail before a task batch,
 never relocate silently to host `/tmp`. An inherited-fd IPC implementation must
@@ -92,7 +92,7 @@ relay multiplexing, FD hand-off through namespaces, chroot or cancellation.
 `-mon` still works in that version but is deprecated; production wiring should
 verify its `monitor-qmp` object syntax against the pinned executable.
 See the [evaluation owner](../evaluations/swebench/README.md) for the neutral
-catalog, DolphinFS setup and self-contained offline verification commands.
+catalog, shared FUSE volume setup and self-contained offline verification commands.
 
 ## Isolated project command port
 
@@ -117,7 +117,7 @@ native verification CLI first and make it available on `PATH`.
 ```bash
 cargo install --locked --path packages/tofu-runtime-ops
 
-# Run from the DolphinFS checkout; do not substitute host /tmp.
+# Run from the shared-volume checkout; do not substitute host /tmp.
 export TOFU_EVAL_ROOT="$PWD/.eval-runs/benchmarks"
 export TOFU_QEMU_ROOT="$TOFU_EVAL_ROOT/rootless-qemu"
 scripts/bootstrap_rootless_qemu.sh \
@@ -391,8 +391,8 @@ The harness is an explicit score/provenance dimension. Inspect the registry with
 | --- | --- | --- | --- |
 | `deepseek-minimal` | model and credentials host-only; tools in QEMU | ATIF-v1.7 plus redacted host dispatch audit | Published DeepSeek Harness Minimal result |
 | `tofu` | model and credentials host-only; tools in QEMU | ATIF-v1.7 plus redacted host dispatch audit | Tofu recovery/checkpoint harness |
-| `tofu-kimi` | production AgentRuntime and Kimi credentials host-only; two exclusive client tools in QEMU | native events + runtime/tool audit + ATIF-v1.7 | Formal Tofu candidate over the same Meituan Kimi |
-| `codex-kimi` | pinned Codex in QEMU; Kimi credential in launcher-owned host proxy | raw Codex JSONL + tagged proxy usage + ATIF-v1.7 | Codex CLI 0.149.1 over the same Meituan Kimi |
+| `tofu-kimi` | production AgentRuntime and Kimi credentials host-only; two exclusive client tools in QEMU | native events + runtime/tool audit + ATIF-v1.7 | Formal Tofu candidate over the same hosted Kimi endpoint |
+| `codex-kimi` | pinned Codex in QEMU; Kimi credential in launcher-owned host proxy | raw Codex JSONL + tagged proxy usage + ATIF-v1.7 | Codex CLI 0.149.1 over the same hosted Kimi endpoint |
 | `codex` | Codex CLI, model access, and credential inside QEMU | Harbor's native ATIF-v1.7 conversion | Harbor Codex installed agent |
 | `claude-code` | Claude Code CLI, model access, and credential inside QEMU | Harbor's native ATIF-v1.7 conversion | Harbor Claude Code installed agent |
 
@@ -422,7 +422,7 @@ The published DeepSeek-V4-Flash reference uses the exact one-line system prompt
 result must not be presented as a Minimal reproduction.
 
 The Minimal profile uses DeepSeek Harness's 256,000-token default output cap.
-For the physically selected Meituan deployment it records the observed 393,216
+For the physically selected upstream gateway deployment it records the observed 393,216
 combined context limit and conservatively shrinks the per-turn completion
 budget as the prompt grows. This preserves the official cap for ordinary turns
 while preventing `input + max_tokens` from becoming a harness-induced HTTP 400.
@@ -493,7 +493,7 @@ root-cause `layer`, confidence, evidence codes, and retry scope. The aggregate
 reports model, harness, provider, environment, verifier, routing, and security
 layers separately. `score` accepts only audited exact-model attempts with
 completed verification and exact binary rewards. Use `--output` under an
-owned DolphinFS directory to retain the same ledger atomically with mode 0600.
+owned persistent data directory to retain the same ledger atomically with mode 0600.
 `analyze` accepts that output contract as well. One-attempt and partial-task
 runs are diagnostics, not leaderboard reproductions. Legacy `formal_score_percent`
 is always null: final result snapshots cannot attest that internal retries did
@@ -530,7 +530,7 @@ after any run:
 python packages/tofu-runtime-ops/tests collect-trajectories \
   $TOFU_EVAL_ROOT/tb21/jobs/deepseek-v4-attempt-1 \
   --output-root $TOFU_EVAL_ROOT/tb21/trajectory-bundle \
-  --expected-model deepseek-v4-flash-meituan
+  --expected-model deepseek-v4-flash
 ```
 
 The bundle contains one sanitized ATIF file and `attribution.json` per trial,
@@ -548,7 +548,7 @@ from the matching redacted host audit and records
 
 `--agent-concurrency` is a per-job Harbor limit. Overlapping retry jobs share
 the separate `--global-dispatch-concurrency` gate under the private control
-root, so their limits cannot multiply into a Friday 429 storm. The gate is a
+root, so their limits cannot multiply into an upstream gateway 429 storm. The gate is a
 small set of mode-0600 advisory lock files in a mode-0700 directory: it opens
 no service, stores no request data or credentials, and records each request's
 queue delay as `gate_wait_ms` in the redacted audit transcript.
@@ -629,7 +629,7 @@ Long tool trajectories are checkpointed before 300,000 prompt tokens by
 default (`--context-checkpoint-tokens`). The disposable VM and its files keep
 running while old chat turns are replaced with the original task plus recent
 terminal evidence. A provider `PromptTooLongError` triggers the same recovery
-once as a defensive fallback. The threshold leaves room below the Meituan
+once as a defensive fallback. The threshold leaves room below the upstream
 route's observed context ceiling for the configured 32,768-token completion;
 checkpoint count and threshold remain in the audit metadata.
 If `submit_result` supplies the exact same command that immediately preceded
@@ -664,7 +664,7 @@ The agent also detects two consecutive output-only truncations or three
 identical terminal results. It then starts a fresh reasoning context while
 preserving the VM workspace and a bounded tail of terminal evidence. Empty
 assistant responses receive a placeholder before the retry prompt, avoiding
-same-role message repair in the Friday client. Full evaluation configs select
+same-role message repair in the upstream gateway client. Full evaluation configs select
 their output budget explicitly; truncated output-only turns receive a bounded
 retry and can trigger a fresh context recovery. Provider latency is measured
 separately: local QEMU/cache optimization cannot remove remote variance.

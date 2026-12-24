@@ -13,6 +13,8 @@
     "gdrive_authorization": "resource_fabric.gdrive.authorization.v1",
     "hub_items": "resource_hub.items.v1",
     "hub_credentials": "resource_hub.credentials.v1",
+    "charter": "resource_charter.v1",
+    "supply_health": "resource_supply_health.v1",
     "change": "resource_fabric.change.v1",
     "native_manifest": "desktop.resource_manifest.v1",
     "ssh_observation": "resource_fabric.ssh_observation.v1",

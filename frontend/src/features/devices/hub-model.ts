@@ -56,6 +56,7 @@ export interface ResourceCharterPatchPayload {
   allow_free_external_workers?: boolean;
   auto_fallback_on_free_failure?: boolean;
   worker_grants?: WorkerResourceGrants;
+  expected_version?: number;
 }
 
 export interface SupplyHealthRecord {

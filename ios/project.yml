@@ -21,8 +21,8 @@ targets:
       path: TofuClient/Info.plist
       properties:
         CFBundleDisplayName: Tofu
-        CFBundleShortVersionString: "0.1.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: "0.20.0"
+        CFBundleVersion: "2"
         CFBundleURLTypes:
           - CFBundleURLName: com.tofu.client.connect
             CFBundleURLSchemes:

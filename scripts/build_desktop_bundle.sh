@@ -56,6 +56,16 @@ fi
 STAGE="$OUT/desktop/Tofu"
 STAGE_ARGS=(--profile "${PROFILE:-release}")
 [[ -n "$BIN_DIR" ]] && STAGE_ARGS+=(--bin-dir "$BIN_DIR")
+RESOLVED_BIN_DIR="$BIN_DIR"
+if [[ -z "$RESOLVED_BIN_DIR" ]]; then
+  if [[ -d "$ROOT/target/${PROFILE:-release}" ]]; then
+    RESOLVED_BIN_DIR="$ROOT/target/${PROFILE:-release}"
+  elif [[ -d "$ROOT/target/dist" ]]; then
+    RESOLVED_BIN_DIR="$ROOT/target/dist"
+  else
+    RESOLVED_BIN_DIR="$ROOT/target/release"
+  fi
+fi
 HOST_OS="$(uname -s)"
 TARGET_OS="$HOST_OS"
 case "$HOST_OS" in
@@ -69,12 +79,50 @@ case "$HOST_OS" in
     ;;
 esac
 case "$TARGET_OS" in
-  Windows)
-    case "$(uname -m)" in
-      x86_64|amd64) ARCH=x86_64 ;;
-      aarch64|arm64) ARCH=aarch64 ;;
-      *) echo "unsupported Windows architecture: $(uname -m)" >&2; exit 1 ;;
+  Darwin)
+    # Cross-builds on Apple Silicon must resolve the payload architecture before
+    # staging so stage_native_bundle.sh validates Mach-O headers at staging time.
+    if [[ -f "$RESOLVED_BIN_DIR/tofu" ]] && command -v lipo >/dev/null 2>&1; then
+      ARCH="$(lipo -archs "$RESOLVED_BIN_DIR/tofu")"
+    else
+      case "$(uname -m)" in
+        arm64|aarch64) ARCH=arm64 ;;
+        x86_64|amd64) ARCH=x86_64 ;;
+        *) echo "unsupported macOS architecture: $(uname -m)" >&2; exit 1 ;;
+      esac
+    fi
+    case "$ARCH" in
+      arm64|x86_64) ;;
+      *) echo "unsupported macOS architecture: $ARCH" >&2; exit 1 ;;
     esac
+    STAGE_ARGS+=(--platform "darwin-$ARCH")
+    ;;
+  Windows)
+    # Detect Windows PE target architecture from tofu.exe (0x8664 vs 0xaa64) so
+    # cross-packaging uses the payload's CPU rather than host uname -m.
+    ARCH=""
+    if [[ -f "$RESOLVED_BIN_DIR/tofu.exe" ]] && command -v node >/dev/null 2>&1; then
+      ARCH="$(node - "$RESOLVED_BIN_DIR/tofu.exe" <<'NODE'
+const fs = require("node:fs");
+const bytes = fs.readFileSync(process.argv[2]);
+if (bytes.length >= 0x40 && bytes.toString("latin1", 0, 2) === "MZ") {
+  const pe = bytes.readUInt32LE(0x3c);
+  if (pe >= 0x40 && pe + 6 <= bytes.length && bytes.readUInt32LE(pe) === 0x4550) {
+    const machine = bytes.readUInt16LE(pe + 4);
+    if (machine === 0x8664) process.stdout.write("x86_64");
+    else if (machine === 0xaa64) process.stdout.write("aarch64");
+  }
+}
+NODE
+      )"
+    fi
+    if [[ -z "$ARCH" ]]; then
+      case "$(uname -m)" in
+        x86_64|amd64) ARCH=x86_64 ;;
+        aarch64|arm64) ARCH=aarch64 ;;
+        *) echo "unsupported Windows architecture: $(uname -m)" >&2; exit 1 ;;
+      esac
+    fi
     STAGE_ARGS+=(--platform "windows-$ARCH")
     ;;
 esac
@@ -150,9 +198,12 @@ elif [[ -f "$STAGE/target/release/tofu.exe" ]]; then
   cp "$STAGE/target/release/tofu.exe" "$STAGE/Tofu.exe"
 else
   cp "$STAGE/bin/tofu" "$STAGE/Tofu"
-  cp desktop/tofu.desktop "$STAGE/tofu.desktop"
-  cp desktop/install-linux.sh "$STAGE/install.sh"
-  chmod +x "$STAGE/Tofu" "$STAGE/install.sh" 2>/dev/null || true
+  if [[ "$TARGET_OS" == "Linux" ]]; then
+    cp desktop/tofu.desktop "$STAGE/tofu.desktop"
+    cp desktop/install-linux.sh "$STAGE/install.sh"
+    chmod +x "$STAGE/install.sh" 2>/dev/null || true
+  fi
+  chmod +x "$STAGE/Tofu" 2>/dev/null || true
 fi
 
 case "$TARGET_OS" in

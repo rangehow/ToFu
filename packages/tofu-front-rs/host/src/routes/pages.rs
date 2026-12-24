@@ -9,7 +9,7 @@ use crate::routes::database_panel::{
     read_regular_nofollow_bounded, read_regular_nofollow_to_string_bounded,
 };
 use crate::routes::{random_hex, serve_conditional_file, sha256_hex, NativeRoutes};
-use crate::static_http::{accepts_gzip, gzip_if_smaller};
+use crate::static_http::{accepts_gzip, gzip_if_smaller, serve_bytes, StaticOptions};
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
@@ -41,20 +41,6 @@ const FONT_PRELOAD_BASENAMES: &[&str] = &[
     "LDIbaomQNQcsA88c7O9yZ4KMCoOg4IA6-91aHEjcWuA_d0nNSg",
     "LDIbaomQNQcsA88c7O9yZ4KMCoOg4IA6-91aHEjcWuA_TknNSg",
 ];
-
-const EMBEDDED_FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-<defs><linearGradient id="t" x1="0" y1="0" x2=".5" y2="1"><stop offset="0%" stop-color="#fef8ec"/><stop offset="100%" stop-color="#fdf2d7"/></linearGradient>
-<linearGradient id="f" x1="0" y1="0" x2=".2" y2="1"><stop offset="0%" stop-color="#fdf4dc"/><stop offset="100%" stop-color="#f5e8c8"/></linearGradient>
-<linearGradient id="r" x1="0" y1="0" x2="1" y2=".7"><stop offset="0%" stop-color="#ecdcc0"/><stop offset="100%" stop-color="#dcc8a4"/></linearGradient></defs>
-<path d="M15.3 4.6 L6.4 9.6 L16.3 16 L26.2 10.5Z" fill="url(#t)"/>
-<path d="M6.4 9.6 L6.1 21.1 L17.2 27.2 L16.3 16Z" fill="url(#f)"/>
-<path d="M16.3 16 L17.2 27.2 L25.9 22.3 L26.2 10.5Z" fill="url(#r)"/>
-<path d="M15.3 4.6 L6.4 9.6 L6.1 21.1 L17.2 27.2 L25.9 22.3 L26.2 10.5Z" stroke="#1a1520" stroke-width=".6" stroke-linejoin="round" fill="none"/>
-<rect x="7.8" y="14.2" width="2.6" height="3.3" rx=".3" fill="#1a1520"/><rect x="9.2" y="14.5" width=".9" height="1.2" rx=".2" fill="white" opacity=".9"/>
-<rect x="13.1" y="16.5" width="2.6" height="3.8" rx=".3" fill="#1a1520"/><rect x="14.5" y="16.9" width=".9" height="1.3" rx=".2" fill="white" opacity=".9"/>
-<path d="M10.1 20.1 Q12 21.6 13.9 20.1" stroke="#1a1520" stroke-width=".5" fill="none" stroke-linecap="round" opacity=".45"/>
-<ellipse cx="8" cy="18.4" rx="1" ry=".7" fill="#ffaaa2" opacity=".5"/><ellipse cx="15" cy="21.3" rx="1.1" ry=".7" fill="#feaca5" opacity=".5"/>
-</svg>"##;
 
 fn private_index_unauthorized_html(
     login_token: Option<&str>,
@@ -1412,48 +1398,38 @@ pub(crate) async fn handle(
             ))
         }
         "/favicon.ico" | "/favicon.svg" => {
-            let fname = path.trim_start_matches('/');
-            let file = root.join("static").join(fname);
-            if tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_file()) {
-                let ct = if path.ends_with(".ico") {
-                    "image/x-icon"
-                } else {
-                    "image/svg+xml; charset=utf-8"
-                };
-                return Some(
-                    serve_conditional_file(
-                        method,
-                        headers,
-                        &file,
-                        ct,
-                        "public, max-age=86400",
-                        &[],
-                        "Not found",
-                        path,
-                        request_id,
-                    )
-                    .await,
-                );
+            let asset = crate::favicon_asset(path);
+            for relative in asset.candidates {
+                let file = root.join("static").join(relative);
+                if tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_file()) {
+                    return Some(
+                        serve_conditional_file(
+                            method,
+                            headers,
+                            &file,
+                            asset.content_type,
+                            "public, max-age=86400",
+                            &[],
+                            "Not found",
+                            path,
+                            request_id,
+                        )
+                        .await,
+                    );
+                }
             }
-            let bytes = EMBEDDED_FAVICON_SVG.as_bytes();
-            let body = if *method == Method::HEAD {
-                full_body(Bytes::new())
-            } else {
-                full_body(Bytes::from_static(bytes))
-            };
-            let mut resp = Response::new(body);
-            *resp.status_mut() = StatusCode::OK;
-            resp.headers_mut()
-                .insert(CONTENT_LENGTH, HeaderValue::from(bytes.len()));
-            resp.headers_mut().insert(
-                CONTENT_TYPE,
-                HeaderValue::from_static("image/svg+xml; charset=utf-8"),
-            );
-            resp.headers_mut().insert(
-                CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=86400"),
-            );
-            Some(resp)
+            Some(serve_bytes(
+                method,
+                headers,
+                Bytes::from_static(asset.embedded),
+                StaticOptions {
+                    content_type: Some(HeaderValue::from_static(asset.content_type)),
+                    cache_control: "public, max-age=86400",
+                    is_font: false,
+                    advertise_accept_ranges: false,
+                    cache_representation: true,
+                },
+            ))
         }
         _ => None,
     }

@@ -2755,9 +2755,15 @@ async fn wave8_non_v4_routes_and_standalone_zero_upstream_mode() {
         static_root.join("admin.html"),
     )
     .unwrap();
+    std::fs::create_dir_all(static_root.join("icons")).unwrap();
     std::fs::copy(
-        repo_root.join("static/icons/tofu-favicon.svg"),
-        static_root.join("favicon.svg"),
+        repo_root.join("static/icons/tofu.ico"),
+        static_root.join("icons/tofu.ico"),
+    )
+    .unwrap();
+    std::fs::copy(
+        repo_root.join("static/icons/tofu-welcome.svg"),
+        static_root.join("icons/tofu-welcome.svg"),
     )
     .unwrap();
     std::fs::write(
@@ -2889,6 +2895,27 @@ async fn wave8_non_v4_routes_and_standalone_zero_upstream_mode() {
         let (st, _, _) = send_http_raw(addr, m, p, &[], b"").await;
         assert_eq!(st, 200, "public non-v4 {m} {p} failed");
     }
+
+    let expected_favicon_ico = std::fs::read(repo_root.join("static/icons/tofu.ico")).unwrap();
+    let (st_favicon_ico, hdrs_favicon_ico, body_favicon_ico) =
+        send_http_raw(addr, "GET", "/favicon.ico", &[], b"").await;
+    assert_eq!(st_favicon_ico, 200);
+    assert_eq!(
+        hdrs_favicon_ico.get("content-type").map(String::as_str),
+        Some("image/x-icon")
+    );
+    assert_eq!(body_favicon_ico, expected_favicon_ico);
+
+    let expected_favicon_svg =
+        std::fs::read(repo_root.join("static/icons/tofu-welcome.svg")).unwrap();
+    let (st_favicon_svg, hdrs_favicon_svg, body_favicon_svg) =
+        send_http_raw(addr, "GET", "/favicon.svg", &[], b"").await;
+    assert_eq!(st_favicon_svg, 200);
+    assert_eq!(
+        hdrs_favicon_svg.get("content-type").map(String::as_str),
+        Some("image/svg+xml; charset=utf-8")
+    );
+    assert_eq!(body_favicon_svg, expected_favicon_svg);
 
     let (_, _, json_body) = send_http_raw(addr, "GET", "/api/openapi.json", &[], b"").await;
     let (_, _, yaml_body) = send_http_raw(addr, "GET", "/api/openapi.yaml", &[], b"").await;

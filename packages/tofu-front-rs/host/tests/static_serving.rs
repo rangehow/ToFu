@@ -297,33 +297,77 @@ async fn get_and_head_enforce_exact_cache_control_and_mime_across_static_routes(
         );
     }
 
-    // Embedded SVG favicon parity when no disk favicon exists.
-    for path in ["/favicon.ico", "/favicon.svg"] {
-        let get = send(address, "GET", path).await;
-        assert_eq!(get.status, 200, "GET {path}");
-        assert_eq!(
-            get.headers.get("content-type").map(String::as_str),
-            Some("image/svg+xml; charset=utf-8"),
-            "{path}"
-        );
-        assert_eq!(
-            get.headers.get("cache-control").map(String::as_str),
-            Some("public, max-age=86400"),
-            "{path}"
-        );
-        assert!(
-            String::from_utf8_lossy(&get.body).starts_with("<svg "),
-            "{path}"
-        );
+    // Favicon fallbacks match the app-shell logo: direct document tabs
+    // (PDFs, images) have no HTML <link rel="icon"> and fall back to these
+    // routes, so `/favicon.ico` must be a real multi-size ICO rather than the
+    // old padded 32x32 SVG.
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .unwrap();
+    let expected_ico = std::fs::read(repo_root.join("static/icons/tofu.ico")).unwrap();
+    let expected_svg = std::fs::read(repo_root.join("static/icons/tofu-welcome.svg")).unwrap();
 
-        let head = send(address, "HEAD", path).await;
-        assert_eq!(head.status, 200, "HEAD {path}");
-        assert!(head.body.is_empty(), "HEAD body empty for {path}");
-        assert_eq!(
-            head.headers.get("content-length"),
-            get.headers.get("content-length")
-        );
-    }
+    let ico = send(address, "GET", "/favicon.ico").await;
+    assert_eq!(ico.status, 200, "GET /favicon.ico");
+    assert_eq!(
+        ico.headers.get("content-type").map(String::as_str),
+        Some("image/x-icon"),
+        "/favicon.ico"
+    );
+    assert_eq!(
+        ico.headers.get("cache-control").map(String::as_str),
+        Some("public, max-age=86400"),
+        "/favicon.ico"
+    );
+    assert_eq!(ico.body, expected_ico, "/favicon.ico body");
+    assert_eq!(&ico.body[..4], b"\x00\x00\x01\x00");
+
+    let ico_head = send(address, "HEAD", "/favicon.ico").await;
+    assert_eq!(ico_head.status, 200, "HEAD /favicon.ico");
+    assert!(ico_head.body.is_empty(), "HEAD /favicon.ico body empty");
+    assert_eq!(
+        ico_head.headers.get("content-type"),
+        ico.headers.get("content-type"),
+        "HEAD content-type parity /favicon.ico"
+    );
+    assert_eq!(
+        ico_head.headers.get("content-length"),
+        ico.headers.get("content-length"),
+        "HEAD content-length parity /favicon.ico"
+    );
+
+    let svg = send(address, "GET", "/favicon.svg").await;
+    assert_eq!(svg.status, 200, "GET /favicon.svg");
+    assert_eq!(
+        svg.headers.get("content-type").map(String::as_str),
+        Some("image/svg+xml; charset=utf-8"),
+        "/favicon.svg"
+    );
+    assert_eq!(
+        svg.headers.get("cache-control").map(String::as_str),
+        Some("public, max-age=86400"),
+        "/favicon.svg"
+    );
+    assert_eq!(svg.body, expected_svg, "/favicon.svg body");
+    assert!(
+        String::from_utf8_lossy(&svg.body).contains("viewBox=\"47 33 166 188\""),
+        "/favicon.svg must stay tightly cropped to the app logo artwork"
+    );
+
+    let svg_head = send(address, "HEAD", "/favicon.svg").await;
+    assert_eq!(svg_head.status, 200, "HEAD /favicon.svg");
+    assert!(svg_head.body.is_empty(), "HEAD /favicon.svg body empty");
+    assert_eq!(
+        svg_head.headers.get("content-type"),
+        svg.headers.get("content-type"),
+        "HEAD content-type parity /favicon.svg"
+    );
+    assert_eq!(
+        svg_head.headers.get("content-length"),
+        svg.headers.get("content-length"),
+        "HEAD content-length parity /favicon.svg"
+    );
 
     // Public fonts carry anonymous CORS; JS does not.
     let font = send(address, "GET", "/static/fonts/inter.woff2").await;
@@ -983,4 +1027,51 @@ async fn apple_touch_icon_routes_never_404_with_or_without_png_and_repo_robots_e
         "expected static/robots.txt to exist at {}",
         repo_robots.display()
     );
+}
+
+#[tokio::test]
+async fn favicon_routes_prefer_static_overrides_then_icons_dir() {
+    let root = temp_static_dir("favicons-icons");
+    std::fs::create_dir_all(root.join("icons")).unwrap();
+    let ico = b"\x00\x00\x01\x00preferred-ico";
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\"/>";
+    std::fs::write(root.join("icons/tofu.ico"), ico).unwrap();
+    std::fs::write(root.join("icons/tofu-welcome.svg"), svg).unwrap();
+    let address = start_host(root.clone(), root.join("index.html")).await;
+
+    let served_ico = send(address, "GET", "/favicon.ico").await;
+    assert_eq!(served_ico.status, 200);
+    assert_eq!(
+        served_ico.headers.get("content-type").map(String::as_str),
+        Some("image/x-icon")
+    );
+    assert_eq!(served_ico.body.as_slice(), ico);
+
+    let served_svg = send(address, "GET", "/favicon.svg").await;
+    assert_eq!(served_svg.status, 200);
+    assert_eq!(
+        served_svg.headers.get("content-type").map(String::as_str),
+        Some("image/svg+xml; charset=utf-8")
+    );
+    assert_eq!(served_svg.body.as_slice(), svg);
+    let _ = std::fs::remove_dir_all(root);
+
+    let override_root = temp_static_dir("favicons-override");
+    std::fs::create_dir_all(override_root.join("icons")).unwrap();
+    let override_ico = b"\x00\x00\x01\x00override-ico";
+    let override_svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"/>";
+    std::fs::write(override_root.join("favicon.ico"), override_ico).unwrap();
+    std::fs::write(override_root.join("favicon.svg"), override_svg).unwrap();
+    std::fs::write(override_root.join("icons/tofu.ico"), ico).unwrap();
+    std::fs::write(override_root.join("icons/tofu-welcome.svg"), svg).unwrap();
+    let override_address =
+        start_host(override_root.clone(), override_root.join("index.html")).await;
+
+    let served_override_ico = send(override_address, "GET", "/favicon.ico").await;
+    assert_eq!(served_override_ico.status, 200);
+    assert_eq!(served_override_ico.body.as_slice(), override_ico);
+    let served_override_svg = send(override_address, "GET", "/favicon.svg").await;
+    assert_eq!(served_override_svg.status, 200);
+    assert_eq!(served_override_svg.body.as_slice(), override_svg);
+    let _ = std::fs::remove_dir_all(override_root);
 }

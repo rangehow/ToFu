@@ -523,6 +523,7 @@ pub struct AdoptedRecoveryView {
     pub source_events: Vec<Value>,
     pub guidance: Option<AdoptedGuidance>,
     pub rolled_back: Vec<Value>,
+    pub bg_command_injects: Vec<Value>,
     pub projection_revision: u64,
 }
 
@@ -2366,6 +2367,11 @@ pub fn verify_and_adopt_checkpoint(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let bg_command_injects = turn_projection
+        .and_then(|projection| projection.get("_bgCommandInjects"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     let mut guidance = None;
     let mut pending_messages = None;
     if lineage.successor_operation == "answer_guidance" {
@@ -2504,6 +2510,7 @@ pub fn verify_and_adopt_checkpoint(
         source_events,
         guidance,
         rolled_back,
+        bg_command_injects,
         projection_revision,
     })
 }

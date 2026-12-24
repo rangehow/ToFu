@@ -240,7 +240,8 @@ fn emit_refused_event_probe() {
         tool_call_fingerprints: Vec::new(),
         consecutive_repetition_aborts: 0,
         consecutive_empty_length_recoveries: 0,
-        background_wake_pending: None,
+        bg_ledger: crate::engine::tools::command_background_wake::BackgroundReceiptLedger::default(
+        ),
         trace: SessionOutcome {
             kind: TerminalKind::Error,
             terminal_committed: false,

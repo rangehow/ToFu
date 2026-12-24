@@ -141,12 +141,15 @@ pub struct StorageV2DurableStore {
     flow_root_attempt_id: Option<String>,
     model_continuation: Mutex<Option<Value>>,
     steer_deliveries: Mutex<HashMap<u32, BTreeSet<String>>>,
-    /// Confirmed wake batches awaiting their `background_command_inject`
-    /// event: round -> exact (queue_id, command_id) deliveries. Sent as
-    /// `background_command_ack` on that round's `round_end` record only,
-    /// so the queue rows are removed in the same transaction as the
-    /// projection that carries the `_bgCommandInjects` evidence block.
+    /// Confirmed background-command receipt batches awaiting commit on their
+    /// round's `background_command_inject` event: round -> exact
+    /// `(queue_id, command_id)` deliveries. Sent as `background_command_ack`
+    /// directly on that single `background_command_inject` record so the
+    /// `_bgCommandInjects` evidence block and queue-row removal commit in one
+    /// atomic storage transaction.
     background_deliveries: Mutex<HashMap<u32, Vec<(String, String)>>>,
+    background_receipt_delivery: bool,
+    background_records_root: Option<std::path::PathBuf>,
     checkpoint_created: AtomicBool,
     steers_known_empty_at_rev: Mutex<Option<u64>>,
     // A failed command may have committed: keep its exact prepared payload and
@@ -1095,6 +1098,8 @@ impl StorageV2DurableStore {
             model_continuation: Mutex::new(None),
             steer_deliveries: Mutex::new(HashMap::new()),
             background_deliveries: Mutex::new(HashMap::new()),
+            background_receipt_delivery: false,
+            background_records_root: None,
             checkpoint_created: AtomicBool::new(false),
             steers_known_empty_at_rev: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
@@ -1110,6 +1115,77 @@ impl StorageV2DurableStore {
         self.worker_claim = Some(worker_claim);
         self.flow_root_attempt_id = flow_root_attempt_id;
         self
+    }
+
+    /// Enable round-boundary draining of owner-scoped `background_receipt`
+    /// queue rows and immediate post-ACK cleanup of local command records
+    /// under `data_root` for this conversation Turn.
+    pub fn with_background_receipt_delivery(
+        mut self,
+        data_root: Option<std::path::PathBuf>,
+    ) -> Self {
+        self.background_receipt_delivery = true;
+        self.background_records_root = data_root;
+        self
+    }
+
+    fn background_queue_eligible(&self) -> bool {
+        self.worker_claim.is_some()
+            && self.flow_root_attempt_id.is_none()
+            && self.identity.task_id == format!("conversation-attempt:{}", self.identity.attempt_id)
+    }
+
+    fn finish_committed_deliveries(&self, entries: &[Value]) -> bool {
+        let mut deliveries = self
+            .steer_deliveries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut bg_deliveries = self
+            .background_deliveries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut any_steer_delivery = false;
+        let mut acked_command_ids: Vec<String> = Vec::new();
+        for entry in entries {
+            if let Some(round) = entry["steer_delivery"]["round"]
+                .as_u64()
+                .and_then(|round| u32::try_from(round).ok())
+            {
+                deliveries.remove(&round);
+                any_steer_delivery = true;
+            }
+            if let Some(ack) = entry.get("background_command_ack") {
+                if let Some(round) = entry["task_event"]["event"]["roundNum"]
+                    .as_u64()
+                    .and_then(|round| u32::try_from(round).ok())
+                {
+                    bg_deliveries.remove(&round);
+                }
+                if let Some(items) = ack.get("deliveries").and_then(Value::as_array) {
+                    for item in items {
+                        if let Some(cmd_id) = item.get("command_id").and_then(Value::as_str) {
+                            acked_command_ids.push(cmd_id.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        drop(deliveries);
+        drop(bg_deliveries);
+        #[cfg(target_os = "linux")]
+        if !acked_command_ids.is_empty() {
+            if let Some(data_root) = &self.background_records_root {
+                crate::engine::tools::command_background_records::remove_acknowledged_records(
+                    data_root,
+                    &self.client,
+                    &self.identity.conversation_id,
+                    &acked_command_ids,
+                );
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = acked_command_ids;
+        any_steer_delivery
     }
 
     pub fn identity(&self) -> &StorageIdentity {
@@ -1344,17 +1420,16 @@ impl StorageV2DurableStore {
                 }
             }
         }
-        if event["type"] == "round_end" {
+        if event["type"] == "background_command_inject" {
             if let Some(round) = event["roundNum"]
                 .as_u64()
                 .and_then(|round| u32::try_from(round).ok())
             {
-                // The prepared event for this round carries the
-                // `_bgCommandInjects` evidence block (see LiveProjection):
-                // send the ACK on this record only, never on a batch —
-                // both authorities refuse ACK-bearing batch entries, and
-                // the ACK must validate against this record's next
-                // projection, which the block is part of.
+                // The `background_command_inject` record itself updates
+                // `_bgCommandInjects` via its projection patch/document;
+                // attach `background_command_ack` right here on this single
+                // record so both storage authorities validate the new block
+                // and remove the exact queue rows atomically.
                 let pending = self
                     .background_deliveries
                     .lock()
@@ -1530,11 +1605,10 @@ impl StorageV2DurableStore {
         if events.is_empty() {
             return Ok(None);
         }
-        // An ACK-bearing round_end must travel as a single
+        // An ACK-bearing `background_command_inject` must travel as a single
         // `turn.event.record`: both authorities refuse ACK-bearing batch
-        // entries, and the ACK validates against that record's next
-        // projection. Split such a batch at the barrier, preserving order
-        // and sequences.
+        // entries, and the ACK validates against that record's own next
+        // projection. Preserve batching for contiguous non-ACK runs around it.
         if events.len() > 1 && terminal.is_none() {
             let ack_rounds: std::collections::BTreeSet<u32> = {
                 let pending = self
@@ -1543,32 +1617,32 @@ impl StorageV2DurableStore {
                     .unwrap_or_else(|p| p.into_inner());
                 pending.keys().copied().collect()
             };
-            let an_ack_must_travel_alone = !ack_rounds.is_empty()
-                && events.iter().any(|event| {
-                    event["type"] == "background_command_inject"
-                        || (event["type"] == "round_end"
-                            && event["roundNum"]
-                                .as_u64()
-                                .and_then(|round| u32::try_from(round).ok())
-                                .is_some_and(|round| ack_rounds.contains(&round)))
-                });
-            if an_ack_must_travel_alone {
+            let is_ack_event = |event: &Value| {
+                event["type"] == "background_command_inject"
+                    && event["roundNum"]
+                        .as_u64()
+                        .and_then(|round| u32::try_from(round).ok())
+                        .is_some_and(|round| ack_rounds.contains(&round))
+            };
+            if !ack_rounds.is_empty() && events.iter().any(is_ack_event) {
                 let mut sequences = Vec::with_capacity(events.len());
-                for event in events {
-                    let single = self.record_with_sequences(
-                        std::slice::from_ref(event),
-                        None,
-                        include_sequences,
-                    )?;
-                    match single {
-                        Some(mut seqs) if seqs.len() == 1 => sequences.append(&mut seqs),
-                        Some(_) => {
-                            return Err(acknowledgement(
-                                "Single-event record returned unexpected sequences",
-                            ));
+                let mut start = 0usize;
+                while start < events.len() {
+                    let end = if is_ack_event(&events[start]) {
+                        start + 1
+                    } else {
+                        let mut next = start + 1;
+                        while next < events.len() && !is_ack_event(&events[next]) {
+                            next += 1;
                         }
-                        None => {}
+                        next
+                    };
+                    let part =
+                        self.record_with_sequences(&events[start..end], None, include_sequences)?;
+                    if let Some(mut seqs) = part {
+                        sequences.append(&mut seqs);
                     }
+                    start = end;
                 }
                 return Ok(include_sequences.then_some(sequences));
             }
@@ -1782,31 +1856,7 @@ impl StorageV2DurableStore {
                                         .as_array()
                                         .map(Vec::as_slice)
                                         .unwrap_or_else(|| std::slice::from_ref(&payload));
-                                    let mut deliveries = self
-                                        .steer_deliveries
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner());
-                                    let mut bg_deliveries = self
-                                        .background_deliveries
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner());
-                                    for entry in entries_slice {
-                                        if let Some(round) = entry["steer_delivery"]["round"]
-                                            .as_u64()
-                                            .and_then(|round| u32::try_from(round).ok())
-                                        {
-                                            deliveries.remove(&round);
-                                        }
-                                        if entry.get("background_command_ack").is_some() {
-                                            if let Some(round) = entry["task_event"]["event"]
-                                                ["roundNum"]
-                                                .as_u64()
-                                                .and_then(|round| u32::try_from(round).ok())
-                                            {
-                                                bg_deliveries.remove(&round);
-                                            }
-                                        }
-                                    }
+                                    let _ = self.finish_committed_deliveries(entries_slice);
                                 }
                                 return Ok(if include_sequences {
                                     Some(extract_entry_sequences(&payload, events.len())?)
@@ -1886,34 +1936,7 @@ impl StorageV2DurableStore {
             return Err(acknowledgement("Storage did not apply every engine event"));
         }
         {
-            let mut deliveries = self
-                .steer_deliveries
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let mut bg_deliveries = self
-                .background_deliveries
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let mut any_steer_delivery = false;
-            for entry in entries {
-                if let Some(round) = entry["steer_delivery"]["round"]
-                    .as_u64()
-                    .and_then(|round| u32::try_from(round).ok())
-                {
-                    deliveries.remove(&round);
-                    any_steer_delivery = true;
-                }
-                if entry.get("background_command_ack").is_some() {
-                    // The ACK committed in this transaction: the queue rows
-                    // are gone, so the registration must not be resent.
-                    if let Some(round) = entry["task_event"]["event"]["roundNum"]
-                        .as_u64()
-                        .and_then(|round| u32::try_from(round).ok())
-                    {
-                        bg_deliveries.remove(&round);
-                    }
-                }
-            }
+            let any_steer_delivery = self.finish_committed_deliveries(entries);
             if !any_steer_delivery {
                 if let (Some(first_base), Some(last_target)) = (
                     entries
@@ -2609,20 +2632,32 @@ impl DurableStore for StorageV2DurableStore {
         Ok(())
     }
 
+    #[allow(private_interfaces)]
+    fn take_background_receipts(
+        &self,
+    ) -> Result<Vec<crate::engine::tools::command_background_wake::BackgroundReceipt>, StoreError>
+    {
+        if !self.background_receipt_delivery || !self.background_queue_eligible() {
+            return Ok(Vec::new());
+        }
+        crate::engine::tools::command_background_wake::list_pending_background_receipts(
+            &self.client,
+            &self.identity.conversation_id,
+        )
+        .map_err(storage_error)
+    }
+
     fn confirm_background_receipts(
         &self,
         round: u32,
         deliveries: &[(String, String)],
     ) -> Result<(), StoreError> {
         // Deferred-confirm, mirroring confirm_steers: registration only.
-        // The ACK is sent from build_record_payload on this round's
-        // round_end record, so an aborted or failed commit never removes
-        // the queue rows and a crash after provider consumption before
-        // commit redelivers — exactly the contract's stated semantics.
-        if self.worker_claim.is_none()
-            || self.flow_root_attempt_id.is_some()
-            || self.identity.task_id != format!("conversation-attempt:{}", self.identity.attempt_id)
-        {
+        // The ACK rides directly on this round's `background_command_inject`
+        // single record, so an aborted or failed commit never removes the
+        // queue rows and a crash after provider consumption before commit
+        // redelivers — exactly the contract's stated semantics.
+        if !self.background_queue_eligible() {
             return Ok(());
         }
         if round == 0 || deliveries.is_empty() {

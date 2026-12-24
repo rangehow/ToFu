@@ -3965,7 +3965,7 @@ fn execute_conversation_attempt(
         resumed_committed_thinking: String::new(),
         is_quiescing: Some(&is_quiescing_probe),
         on_resumable_boundary: Some(&on_resumable_boundary),
-        background_wake: None,
+        initial_background_receipts: Vec::new(),
         conversation_id: conversation_id.to_owned(),
         initial_event_seq: external_failover_handoff
             .as_ref()
@@ -4054,7 +4054,8 @@ fn execute_conversation_attempt(
                         attempt_started_instant,
                     )
                     .with_turn_metadata(Some(model.clone()), proj_provider_id, proj_thinking_depth)
-                    .with_recovery_history(resumed_usage, adopted.rolled_back),
+                    .with_recovery_history(resumed_usage, adopted.rolled_back)
+                    .with_initial_background_command_injects(adopted.bg_command_injects),
                 );
                 match StorageV2DurableStore::new(
                     Arc::clone(&ctx.client),
@@ -4071,7 +4072,17 @@ fn execute_conversation_attempt(
                 ) {
                     Err(err) => Err((err.code, err.message)),
                     Ok(base_store) => {
+                        let allow_bg_receipts = !planner
+                            && !restricted_project
+                            && consultation.is_none()
+                            && file_worker.is_none()
+                            && !staged_automation_agent;
                         let fenced = base_store.with_publication_fence(claim.to_json(), None);
+                        let fenced = if allow_bg_receipts {
+                            fenced.with_background_receipt_delivery(Some(ctx.data_root.clone()))
+                        } else {
+                            fenced
+                        };
                         let store = ResidentDurableStore::new(
                             fenced,
                             Arc::clone(&ctx.registry),
@@ -4242,7 +4253,7 @@ fn execute_conversation_attempt(
                 // skill recall (overlapping `hybrid_index.search` with history
                 // loading), watchdog advisories, and coordinator mailbox.
                 let (
-                    ((working_view, messages), wake_batch),
+                    ((working_view, messages), wake_receipts),
                     stable_ctx_opt,
                     res_ctx_opt,
                     prefetched_tail_injection,
@@ -4271,15 +4282,21 @@ fn execute_conversation_attempt(
                             None
                         };
                         if let Some((view_scope, view)) = working_view {
-                            ((Some(view_scope), Ok(view)), None)
+                            ((Some(view_scope), Ok(view)), Vec::new())
                         } else if let Some(admission) = &consultation {
-                            ((None, Ok(vec![Message::text(Role::User, admission.brief)])), None)
+                            (
+                                (None, Ok(vec![Message::text(Role::User, admission.brief)])),
+                                Vec::new(),
+                            )
                         } else if let Some(worker) = &file_worker {
-                            ((None, Ok(vec![Message::text(Role::User, worker.brief())])), None)
+                            (
+                                (None, Ok(vec![Message::text(Role::User, worker.brief())])),
+                                Vec::new(),
+                            )
                         } else {
-                            let mut wake_batch: Option<
-                                super::super::tools::command_background_wake::WakeBatch,
-                            > = None;
+                            let mut wake_receipts: Vec<
+                                super::super::tools::command_background_wake::BackgroundReceipt,
+                            > = Vec::new();
                             let loaded = load_initial_messages(
                                 &ctx.client,
                                 ctx.owner_user_id,
@@ -4290,7 +4307,7 @@ fn execute_conversation_attempt(
                             .and_then(|mut messages| {
                                 #[cfg(target_os = "linux")]
                                 {
-                                    wake_batch =
+                                    wake_receipts =
                                         super::super::tools::command_background_wake::add_receipt_messages(
                                             &ctx.client,
                                             conversation_id,
@@ -4302,7 +4319,7 @@ fn execute_conversation_attempt(
                                 }
                                 Ok(messages)
                             });
-                            ((None, loaded), wake_batch)
+                            ((None, loaded), wake_receipts)
                         }
                     });
                     let stable_h = scope.spawn(|| {
@@ -4415,7 +4432,10 @@ fn execute_conversation_attempt(
                     });
                     (
                         msg_h.join().unwrap_or_else(|_| {
-                            ((None, Err("initial message load panicked".into())), None)
+                            (
+                                (None, Err("initial message load panicked".into())),
+                                Vec::new(),
+                            )
                         }),
                         stable_h.join().ok().flatten(),
                         res_h.join().ok().flatten(),
@@ -4638,29 +4658,12 @@ fn execute_conversation_attempt(
                         startup_phase_attrs.insert("preSessionMs".into(), json!(t_pre_session_ms));
                         startup_phase_attrs
                             .insert("layer1SnapshotHit".into(), json!(layer1_snapshot_hit));
-                        let bg_command_injects = wake_batch
-                            .as_ref()
-                            .map(|batch| {
-                                vec![json!({
-                                    "blockId": super::super::tools::command_background_wake::wake_injection_block_id(
-                                        &identity.attempt_id,
-                                        &batch.receipts,
-                                    ),
-                                    "round": 1,
-                                    "count": batch.receipts.len(),
-                                    "previews": batch.receipts.iter()
-                                        .map(|receipt| receipt.preview.clone())
-                                        .collect::<Vec<_>>(),
-                                })]
-                            })
-                            .unwrap_or_default();
                         let projection = if let Some(handoff) = external_failover_handoff.take() {
                             handoff.projection.reconfigure_for_native_failover(
                                 Some(model.clone()),
                                 proj_provider_id,
                                 proj_thinking_depth,
                                 initial_evidence_ledger,
-                                bg_command_injects,
                             );
                             handoff.projection
                         } else {
@@ -4684,8 +4687,7 @@ fn execute_conversation_attempt(
                                     proj_thinking_depth,
                                 )
                                 .with_planner(planner_turn)
-                                .with_initial_evidence_ledger(initial_evidence_ledger)
-                                .with_background_command_injects(bg_command_injects),
+                                .with_initial_evidence_ledger(initial_evidence_ledger),
                             )
                         };
                         match StorageV2DurableStore::new(
@@ -4703,8 +4705,20 @@ fn execute_conversation_attempt(
                         ) {
                             Err(err) => Err((err.code, err.message)),
                             Ok(base_store) => {
+                                let allow_bg_receipts = !planner
+                                    && !restricted_project
+                                    && consultation.is_none()
+                                    && file_worker.is_none()
+                                    && !staged_automation_agent;
                                 let fenced =
                                     base_store.with_publication_fence(claim.to_json(), None);
+                                let fenced = if allow_bg_receipts {
+                                    fenced.with_background_receipt_delivery(Some(
+                                        ctx.data_root.clone(),
+                                    ))
+                                } else {
+                                    fenced
+                                };
                                 let mut store = ResidentDurableStore::new(
                                     fenced,
                                     Arc::clone(&ctx.registry),
@@ -4785,7 +4799,7 @@ fn execute_conversation_attempt(
                                 let use_ledger =
                                     working_view.is_none() && scheduled_scope.is_none();
                                 let run_options = RuntimeOptions {
-                                    background_wake: wake_batch.map(std::sync::Arc::new),
+                                    initial_background_receipts: wake_receipts,
                                     scheduled_summary: scheduled_scope.as_ref().map(|scope| {
                                         scope as &dyn super::super::context::ScheduledSummarySource
                                     }),

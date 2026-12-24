@@ -208,6 +208,8 @@ pub struct ProductionToolPort {
     pub frame_id: u64,
     pending_subframe_folds: Mutex<Vec<(u64, String)>>,
     pending_tool_images: Mutex<Vec<(String, super::types::MessageImage)>>,
+    pending_polled_background_receipts:
+        Mutex<HashMap<String, Vec<command_background_wake::BackgroundReceipt>>>,
     pub registry: Option<Arc<ActiveTurnRegistry>>,
     pub human_gates: Option<Arc<PendingHumanGateRegistry>>,
     pub(super) native_swarm: Option<super::serve::swarm_native::LaunchPort>,
@@ -340,6 +342,7 @@ impl ProductionToolPort {
             frame_id: 0,
             pending_subframe_folds: Mutex::new(Vec::new()),
             pending_tool_images: Mutex::new(Vec::new()),
+            pending_polled_background_receipts: Mutex::new(HashMap::new()),
             registry,
             human_gates: None,
             native_swarm: None,
@@ -1671,7 +1674,9 @@ impl ToolPort for ProductionToolPort {
     }
 
     fn permits_speculation_parsed(&self, call: &ToolCall, parsed_args: Option<&Value>) -> bool {
-        if crate::tools_catalog::gateway_schema::is_execution_gateway_name(&call.name) {
+        if crate::tools_catalog::gateway_schema::is_execution_gateway_name(&call.name)
+            || matches!(call.name.as_str(), "poll" | "check_background_command")
+        {
             return false;
         }
         if call.name != "read_files" {
@@ -1962,6 +1967,25 @@ impl ToolPort for ProductionToolPort {
             .clear_staged_images();
     }
 
+    #[allow(private_interfaces)]
+    fn take_polled_background_receipts(
+        &self,
+        tool_call_id: &str,
+    ) -> Vec<command_background_wake::BackgroundReceipt> {
+        self.pending_polled_background_receipts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(tool_call_id)
+            .unwrap_or_default()
+    }
+
+    fn discard_polled_background_receipts(&self) {
+        self.pending_polled_background_receipts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
+    }
+
     fn take_tool_evidence_delta(
         &self,
         tool_call_id: &str,
@@ -1975,6 +1999,22 @@ impl ToolPort for ProductionToolPort {
 }
 
 impl ProductionToolPort {
+    pub(super) fn record_polled_background_receipts(
+        &self,
+        tool_call_id: &str,
+        receipts: Vec<command_background_wake::BackgroundReceipt>,
+    ) {
+        if tool_call_id.is_empty() || receipts.is_empty() {
+            return;
+        }
+        self.pending_polled_background_receipts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .entry(tool_call_id.to_owned())
+            .or_default()
+            .extend(receipts);
+    }
+
     #[cfg(unix)]
     pub(super) fn permits_working_facts(config: &Map<String, Value>) -> bool {
         Self::permits_owner_conversation_tools(config)
@@ -3131,7 +3171,7 @@ impl ProductionToolPort {
                 }
                 "kill" | "kill_background_command" => command_background::kill(self, args, cancel),
                 "poll" | "check_background_command" => {
-                    command_background::poll(self, &call.name, args, cancel)
+                    command_background::poll(self, &call.id, &call.name, args, cancel)
                 }
                 "git_status" => self.run_git_readonly(call, "status --short --branch", cancel),
                 "git_diff" => {

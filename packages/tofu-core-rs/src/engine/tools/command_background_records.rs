@@ -304,6 +304,11 @@ impl Record {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if code.is_none() && signal.is_none() && !interrupted {
+                    // The supervisor/child is already proven exited with no
+                    // publishable completion sentinel. Retire the dead journal
+                    // directory so it never leaks on disk or permanently blocks
+                    // `drive_wakes` via `pending`.
+                    let _ = fs::remove_dir_all(&self.path);
                     return Ok(());
                 }
                 // Completion can race a timeout near the sentinel rename.
@@ -457,6 +462,52 @@ pub(in crate::engine) fn stop_conversation_records(
         }
     }
     stopped
+}
+
+/// Remove local `data/background_commands/<command_id>` journal directories
+/// once storage has atomically acknowledged their durable `background_receipt`
+/// rows. Validates strict `(format, backend, owner, tenant, conversation,
+/// command_id)` ownership before deleting anything, and ignores missing dirs
+/// (replay-safe).
+pub(in crate::engine) fn remove_acknowledged_records(
+    data_root: &Path,
+    storage: &StorageV2Client,
+    conversation: &str,
+    command_ids: &[String],
+) {
+    if conversation.is_empty() || command_ids.is_empty() {
+        return;
+    }
+    let root = records_root(data_root);
+    let backend = backend_label(storage);
+    for command_id in command_ids {
+        if !is_background_command_id(&Value::String(command_id.clone())) {
+            continue;
+        }
+        let path = root.join(command_id);
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        let Ok(bytes) = read_regular_nofollow_bounded(&path.join(RECORD), MAX_FRAME_BODY_BYTES)
+        else {
+            continue;
+        };
+        let Ok(source) = serde_json::from_slice::<Source>(&bytes) else {
+            continue;
+        };
+        if source.format == FORMAT
+            && source.backend == backend
+            && source.owner_user_id == storage.owner_id()
+            && source.tenant_id == storage.tenant_id()
+            && source.conversation == conversation
+            && source.command_id == *command_id
+        {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
 }
 
 fn owned_records(root: &Path, storage: &StorageV2Client) -> Vec<Record> {
@@ -799,6 +850,80 @@ mod tests {
             )
             .is_err(),
             "oversized record must fail closed in request_stop"
+        );
+    }
+
+    #[test]
+    fn publish_retires_dead_record_without_completion_sentinel() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = records_root(dir.path());
+        let command_id = "bg_abcdef012345";
+        let record_dir = root.join(command_id);
+        std::fs::create_dir_all(&record_dir).unwrap();
+        let source: Source = serde_json::from_str(&source_json(command_id)).unwrap();
+        replace_json_atomically(&record_dir.join(RECORD), &source).unwrap();
+        let record = Record {
+            path: record_dir.clone(),
+            source,
+            armed: true,
+        };
+        let storage = test_storage();
+        record
+            .publish(&storage, None, false)
+            .expect("dead unpublishable record must retire cleanly");
+        assert!(
+            !record_dir.exists(),
+            "dead record directory without exit_code/signal/stop must be removed so drive_wakes never wedges"
+        );
+    }
+
+    #[test]
+    fn remove_acknowledged_records_enforces_owner_and_conversation_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = records_root(dir.path());
+        let storage = test_storage();
+        let write_rec = |cmd_id: &str, conv: &str, owner: u64| {
+            let rec_dir = root.join(cmd_id);
+            std::fs::create_dir_all(&rec_dir).unwrap();
+            let raw = serde_json::json!({
+                "format": FORMAT,
+                "backend": "tofudb",
+                "owner_user_id": owner,
+                "tenant_id": 1,
+                "command_id": cmd_id,
+                "conversation": conv,
+                "command": "true",
+                "started_at_ms": 1u64,
+                "launcher": {},
+                "child": {"pid": 999999u64},
+                "stop_protocol": true,
+            });
+            replace_json_atomically(&rec_dir.join(RECORD), &raw).unwrap();
+            rec_dir
+        };
+        let owned = write_rec("bg_111111111111", "conv-a", 7);
+        let other_conv = write_rec("bg_222222222222", "conv-b", 7);
+        let other_owner = write_rec("bg_333333333333", "conv-a", 9);
+
+        remove_acknowledged_records(
+            dir.path(),
+            &storage,
+            "conv-a",
+            &[
+                "bg_111111111111".into(),
+                "bg_222222222222".into(),
+                "bg_333333333333".into(),
+                "../escape".into(),
+            ],
+        );
+        assert!(!owned.exists(), "acknowledged owned record must be removed");
+        assert!(
+            other_conv.exists(),
+            "record in another conversation must stay untouched"
+        );
+        assert!(
+            other_owner.exists(),
+            "record owned by another user must stay untouched"
         );
     }
 }

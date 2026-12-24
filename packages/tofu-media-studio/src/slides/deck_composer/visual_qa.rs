@@ -420,10 +420,7 @@ pub fn run_deck_cdp_layout_qa_and_repair(
         }
         let retry_jobs = build_jobs(&scratch_deck, &retry_indices);
         if let Ok(retry_outcomes) = execute_canvas_batch(&chromium, &retry_jobs) {
-            for ((idx, cand_page), retry_out) in repair_candidates
-                .into_iter()
-                .zip(retry_outcomes.into_iter())
-            {
+            for ((idx, cand_page), retry_out) in repair_candidates.into_iter().zip(retry_outcomes) {
                 let (next_f, next_lb, next_ws, next_dom) = analyze_one(&cand_page, idx, &retry_out);
                 let prev_score = page_reports[idx].0.len() * 2 + page_reports[idx].1.len();
                 let next_score = next_f.len() * 2 + next_lb.len();

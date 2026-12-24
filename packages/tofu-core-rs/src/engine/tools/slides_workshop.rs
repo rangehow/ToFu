@@ -1222,7 +1222,7 @@ mod tests {
         }))
         .expect("slides_qa deterministic");
 
-        assert_eq!(qa["pptx_qa"].is_null(), true, "top-level is pptx_qa fields");
+        assert!(qa["pptx_qa"].is_null(), "top-level is pptx_qa fields");
         assert_eq!(qa["slides"], 2);
         assert!(qa.get("layout_qa").is_some(), "must attach layout_qa");
         if qa["layout_qa"]["active"] == true {

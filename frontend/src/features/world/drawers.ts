@@ -16,6 +16,7 @@ import { backgroundActivityCounts, type BackgroundActivitySnapshot } from '../..
 import type { AttentionItem } from '../../api/endpoint-registry/attention';
 import type { AttentionStore } from '../../core/attention-store';
 import type { AttentionCenterController, AttentionFocusTarget } from '../../surfaces/attention-center';
+import type { SubmissionHubController } from '../../surfaces/submission-hub';
 import type { CatalogConversation } from './live';
 import type { DeskDocument, FailedWorkerIncident, Office, Team, Trophy } from './model';
 import {
@@ -26,7 +27,7 @@ import type { RouterOfficePayrollModel } from '../../api/router.generated';
 import { ago } from './panel';
 
 export type DrawerMode = 'closed' | 'payroll' | 'desk' | 'incidents';
-export type DeskTab = 'inbox' | 'sessions' | 'harness' | 'files';
+export type DeskTab = 'inbox' | 'submissions' | 'sessions' | 'harness' | 'files';
 export type SessionsFilter = 'all' | 'active' | 'personal' | 'projects' | 'idle';
 
 export interface IncidentsViewState {
@@ -71,6 +72,7 @@ export interface DeskViewState {
   payroll: PayrollIndex | null;
   activity: BackgroundActivitySnapshot | null;
   attentionCount?: number;
+  submissionsCount?: number;
   now: number;
 }
 
@@ -155,6 +157,7 @@ export function createOfficeDrawer(ports: DrawerPorts) {
   };
   const tabBtns: Record<DeskTab, HTMLButtonElement> = {
     inbox: makeTab('inbox', t('world.desk.tab.inbox'), 'bell'),
+    submissions: makeTab('submissions', t('world.desk.tab.submissions'), 'file'),
     sessions: makeTab('sessions', t('world.desk.tab.sessions'), 'messageSquare'),
     harness: makeTab('harness', t('world.desk.tab.harness'), 'zap'),
     files: makeTab('files', t('world.desk.tab.files'), 'inbox'),
@@ -212,12 +215,34 @@ export function createOfficeDrawer(ports: DrawerPorts) {
 
   const inboxHost = el('div', 'w-desk-inbox-host', deskWrap);
   inboxHost.hidden = true;
+  const submissionsHost = el('div', 'w-desk-submissions-host', deskWrap);
+  submissionsHost.hidden = true;
   const deskList = el('div', 'w-desk-body', deskWrap);
 
   let attentionCtrl: AttentionCenterController | null = null;
   let attentionLoading = false;
   let pendingAttentionFocus: AttentionFocusTarget | null = null;
+  let submissionsCtrl: SubmissionHubController | null = null;
+  let submissionsLoading = false;
   let disposed = false;
+
+  const ensureSubmissionsMounted = () => {
+    if (disposed || submissionsCtrl || submissionsLoading) return;
+    submissionsLoading = true;
+    void import('../../surfaces/submission-hub').then(({ mountSubmissionHub }) => {
+      submissionsLoading = false;
+      if (disposed || submissionsCtrl) return;
+      submissionsCtrl = mountSubmissionHub(submissionsHost, {
+        variant: 'embedded',
+        onLocateLead: (leadConversationId) => {
+          ports.openPersonBrief(leadConversationId);
+        },
+      });
+    }).catch((error) => {
+      submissionsLoading = false;
+      console.warn('[WorldDrawer] submission hub load failed', error);
+    });
+  };
 
   const ensureInboxMounted = () => {
     if (disposed || attentionCtrl || attentionLoading) return;
@@ -535,11 +560,12 @@ export function createOfficeDrawer(ports: DrawerPorts) {
 
     const counts: Record<DeskTab, number> = {
       inbox: inboxCount,
+      submissions: view.submissionsCount ?? 0,
       sessions: sessionCount,
       harness: harnessCount,
       files: filesCount,
     };
-    for (const id of ['inbox', 'sessions', 'harness', 'files'] as const) {
+    for (const id of ['inbox', 'submissions', 'sessions', 'harness', 'files'] as const) {
       const btn = tabBtns[id];
       btn.setAttribute('aria-selected', String(view.tab === id));
       btn.dataset.active = String(view.tab === id);
@@ -548,8 +574,10 @@ export function createOfficeDrawer(ports: DrawerPorts) {
       if (badge.textContent !== label) badge.textContent = label;
     }
     const isInbox = view.tab === 'inbox';
+    const isSubmissions = view.tab === 'submissions';
     inboxHost.hidden = !isInbox;
-    deskList.hidden = isInbox;
+    submissionsHost.hidden = !isSubmissions;
+    deskList.hidden = isInbox || isSubmissions;
     sessionsControls.hidden = view.tab !== 'sessions';
     for (const [id, btn] of filterBtns) {
       btn.dataset.active = String(view.filter === id);
@@ -558,6 +586,10 @@ export function createOfficeDrawer(ports: DrawerPorts) {
 
     if (isInbox) {
       ensureInboxMounted();
+      return;
+    }
+    if (isSubmissions) {
+      ensureSubmissionsMounted();
       return;
     }
     renderDeskBody(view, sessions);
@@ -1042,6 +1074,8 @@ export function createOfficeDrawer(ports: DrawerPorts) {
       disposed = true;
       attentionCtrl?.dispose();
       attentionCtrl = null;
+      submissionsCtrl?.dispose();
+      submissionsCtrl = null;
     },
     focus() {
       if (mode === 'desk' && lastDeskState?.tab === 'sessions') {

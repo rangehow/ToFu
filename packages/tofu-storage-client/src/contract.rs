@@ -349,6 +349,9 @@ pub const DAILY_REPORT_JOB_NAMESPACE: &str = "daily_report.job.v1";
 /// Owner-scoped durable VLM PDF parse task metadata records.
 pub const PAPER_VLM_TASK_NAMESPACE: &str = "paper.vlm_task.v1";
 
+/// Owner-scoped durable DDL submission campaign records (`paper.submission_campaign.v1`).
+pub const PAPER_SUBMISSION_CAMPAIGN_NAMESPACE: &str = "paper.submission_campaign.v1";
+
 /// Owner-scoped revocable public deliverable share links (`network/public_page`).
 pub const PUBLIC_PAGES_NAMESPACE: &str = "resource_public_page_v1";
 

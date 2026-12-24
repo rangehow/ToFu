@@ -12,6 +12,7 @@ const TASKS: Owner = owner!("routes/tasks", "routes/tasks/archive_and_trace");
 const PAPER_PIPELINE_PODCAST: Owner = owner!("routes/paper_pipeline/podcast");
 const PAPER_PROJECT_OVERVIEW: Owner = owner!("routes/paper/project_overview", "routes/paper");
 const PAPER_SUBMISSION_LEDGER: Owner = owner!("routes/paper/submission_ledger", "routes/paper");
+const PAPER_CAMPAIGNS: Owner = owner!("routes/paper/campaigns", "routes/paper");
 const TRANSLATE_WITH_PAPER_NOTES_REVIEW: Owner =
     owner!("routes/translate", "routes/paper/notes_review");
 const RESEARCH: Owner = owner!("routes/research", "routes/research/workspace_read");
@@ -268,6 +269,44 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v4_paper_projects_list_get")
         .describe(&["paper"], "List owned paper-centric projects for Paper Mode quick-switching")
         .handler(PAPER_PROJECT_OVERVIEW, "paper_projects_list"),
+    v4("GET", "/api/v4/paper/campaigns", Require(&["agents:paper"]))
+        .operation("api_v4_paper_campaigns_list_get")
+        .describe(&["paper"], "Read owner-scoped DDL submission campaigns, smart venue groups, and cross-project paper inventory")
+        .handler(PAPER_CAMPAIGNS, "handle_paper_campaigns"),
+    v4("POST", "/api/v4/paper/campaigns", Require(&["agents:paper"]))
+        .operation("api_v4_paper_campaigns_create_post")
+        .describe(&["paper"], "Create an owner-scoped DDL submission campaign with smart venue collection rules")
+        .handler(PAPER_CAMPAIGNS, "handle_paper_campaigns"),
+    v4("PUT", "/api/v4/paper/campaigns/<campaign_id>", Require(&["agents:paper"]))
+        .operation("api_v4_paper_campaigns_update_put")
+        .openapi_path("/api/v4/paper/campaigns/{campaign_id}")
+        .describe(&["paper"], "Update an owner-scoped DDL submission campaign, pins, exclusions, or manuscript submission status")
+        .handler(PAPER_CAMPAIGNS, "handle_paper_campaign_by_id"),
+    v4("DELETE", "/api/v4/paper/campaigns/<campaign_id>", Require(&["agents:paper"]))
+        .operation("api_v4_paper_campaigns_delete_delete")
+        .openapi_path("/api/v4/paper/campaigns/{campaign_id}")
+        .describe(&["paper"], "Delete an owner-scoped DDL submission campaign")
+        .handler(PAPER_CAMPAIGNS, "handle_paper_campaign_by_id"),
+    v4("POST", "/api/v4/paper/campaigns/<campaign_id>/export", Require(&["agents:paper"]))
+        .operation("api_v4_paper_campaigns_export_post")
+        .openapi_path("/api/v4/paper/campaigns/{campaign_id}/export")
+        .describe(&["paper"], "Collect and export a campaign's submission artifacts (PDF, clean LaTeX source ZIP, audit receipts, OpenReview card, manifest) to an owner directory")
+        .handler(PAPER_CAMPAIGNS, "handle_paper_campaign_export"),
+    v4("POST", "/api/v4/paper/campaigns/<campaign_id>/bundle.zip", Require(&["agents:paper"]))
+        .operation("api_v4_paper_campaigns_bundle_zip_post")
+        .openapi_path("/api/v4/paper/campaigns/{campaign_id}/bundle.zip")
+        .describe(&["paper"], "Download a deterministic ZIP archive containing a campaign's submission artifacts across all collected papers")
+        .raw_success()
+        .handler(PAPER_CAMPAIGNS, "handle_paper_campaign_bundle_zip"),
+    v4("POST", "/api/v4/paper/submissions/export", Require(&["agents:paper"]))
+        .operation("api_v4_paper_submissions_export_post")
+        .describe(&["paper"], "Collect and export selected manuscripts or a smart venue group to an owner directory")
+        .handler(PAPER_CAMPAIGNS, "handle_paper_submissions_export"),
+    v4("POST", "/api/v4/paper/submissions/bundle.zip", Require(&["agents:paper"]))
+        .operation("api_v4_paper_submissions_bundle_zip_post")
+        .describe(&["paper"], "Download a deterministic ZIP archive for selected manuscripts or a smart venue group")
+        .raw_success()
+        .handler(PAPER_CAMPAIGNS, "handle_paper_submissions_bundle_zip"),
     v4("GET", "/api/v4/projects/<project_id>/paper-overview", Require(&["agents:paper"]))
         .operation("api_v4_project_paper_overview_get")
         .openapi_path("/api/v4/projects/{project_id}/paper-overview")

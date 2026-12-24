@@ -449,13 +449,33 @@ pub struct PaperBriefSummary {
     pub id: String,
     pub title: String,
     pub venue_hint: Option<String>,
+    /// Target venue resolved from `.tofu_paper_meta.json` when declared, falling
+    /// back to `venue_hint` (e.g. `"ACL 2027"` rather than bare `"ACL"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_venue: Option<String>,
     pub compile_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiled_at_ms: Option<i64>,
+    #[serde(default)]
+    pub pdf_is_stale: bool,
     pub page_count: usize,
     pub main_tex_path: Option<String>,
     pub pdf_url: Option<String>,
     /// Honest submission readiness verdict (`green|amber|red|unknown`).
     #[serde(default)]
     pub verdict: String,
+    #[serde(default)]
+    pub open_blocker_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_scale_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_accepted_ccfa: Option<bool>,
+    #[serde(default)]
+    pub force_submit: bool,
 }
 
 /// Lightweight project-level summary for Paper Mode's "Project Papers" switcher.
@@ -6603,11 +6623,20 @@ fn analyze_tex_manuscript_summary_brief(
             id: stable_manuscript_id(&main_rel),
             title,
             venue_hint,
+            target_venue: None,
             compile_status,
+            compiled_at_ms,
+            pdf_is_stale,
             page_count,
             main_tex_path: Some(main_rel),
             pdf_url,
             verdict: "unknown".to_owned(),
+            open_blocker_count: 0,
+            panel_score: None,
+            panel_scale_max: None,
+            panel_decision: None,
+            panel_accepted_ccfa: None,
+            force_submit: false,
         },
         compiled_at_ms,
         pdf_is_stale,
@@ -7424,7 +7453,33 @@ pub fn analyze_paper_project_summary_with_manifest(
             if let Some(ref panel) = cand_panel {
                 apply_verified_panel_to_readiness(&mut readiness, panel);
             }
+            cand.brief.target_venue = readiness
+                .venue
+                .clone()
+                .or_else(|| cand.brief.venue_hint.clone());
             cand.brief.verdict = readiness.verdict.clone();
+            cand.brief.open_blocker_count = blockers;
+            cand.brief.force_submit = readiness
+                .user_override
+                .as_ref()
+                .is_some_and(|o| o.force_submit);
+            if let Some(panel) = readiness
+                .multi_model_panel
+                .as_ref()
+                .and_then(Value::as_object)
+            {
+                cand.brief.panel_score = panel
+                    .get("mean_venue_overall")
+                    .or_else(|| panel.get("ac_venue_overall"))
+                    .and_then(Value::as_f64);
+                cand.brief.panel_scale_max = panel.get("scale_max").and_then(Value::as_f64);
+                cand.brief.panel_decision = panel
+                    .get("consensus_decision")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                cand.brief.panel_accepted_ccfa =
+                    panel.get("accepted_ccfa").and_then(Value::as_bool);
+            }
             if idx == 0 {
                 primary_verdict = readiness.verdict;
             }
@@ -7571,11 +7626,20 @@ pub fn analyze_paper_project_summary_with_manifest(
             id: stable_manuscript_id(&rel),
             title,
             venue_hint: None,
+            target_venue: None,
             compile_status: "compiled".to_owned(),
+            compiled_at_ms: mtime,
+            pdf_is_stale: false,
             page_count: pages,
             main_tex_path: None,
             pdf_url: Some(build_asset_url(&input.asset_url_prefix, &rel)),
             verdict: "unknown".to_owned(),
+            open_blocker_count: 0,
+            panel_score: None,
+            panel_scale_max: None,
+            panel_decision: None,
+            panel_accepted_ccfa: None,
+            force_submit: false,
         };
         pdf_entries.push((brief, mtime, pdf));
     }
@@ -8180,15 +8244,48 @@ pub fn summarize_paper_project(overview: &PaperProjectOverview) -> Option<PaperP
     let papers = overview
         .manuscripts
         .iter()
-        .map(|m| PaperBriefSummary {
-            id: m.id.clone(),
-            title: m.title.clone(),
-            venue_hint: m.venue_hint.clone(),
-            compile_status: m.compile_status.clone(),
-            page_count: m.page_count,
-            main_tex_path: m.main_tex_path.clone(),
-            pdf_url: m.pdf_url.clone(),
-            verdict: m.submission_readiness.verdict.clone(),
+        .map(|m| {
+            let panel = m
+                .submission_readiness
+                .multi_model_panel
+                .as_ref()
+                .and_then(Value::as_object);
+            PaperBriefSummary {
+                id: m.id.clone(),
+                title: m.title.clone(),
+                venue_hint: m.venue_hint.clone(),
+                target_venue: m
+                    .submission_readiness
+                    .venue
+                    .clone()
+                    .or_else(|| m.venue_hint.clone()),
+                compile_status: m.compile_status.clone(),
+                compiled_at_ms: m.compiled_at_ms,
+                pdf_is_stale: m.pdf_is_stale,
+                page_count: m.page_count,
+                main_tex_path: m.main_tex_path.clone(),
+                pdf_url: m.pdf_url.clone(),
+                verdict: m.submission_readiness.verdict.clone(),
+                open_blocker_count: m.check_health.open_blocker_count,
+                panel_score: panel.and_then(|p| {
+                    p.get("mean_venue_overall")
+                        .or_else(|| p.get("ac_venue_overall"))
+                        .and_then(Value::as_f64)
+                }),
+                panel_scale_max: panel.and_then(|p| p.get("scale_max").and_then(Value::as_f64)),
+                panel_decision: panel.and_then(|p| {
+                    p.get("consensus_decision")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                }),
+                panel_accepted_ccfa: panel
+                    .and_then(|p| p.get("accepted_ccfa").and_then(Value::as_bool)),
+                force_submit: m
+                    .submission_readiness
+                    .user_override
+                    .as_ref()
+                    .is_some_and(|o| o.force_submit),
+            }
         })
         .collect();
     Some(PaperProjectSummary {

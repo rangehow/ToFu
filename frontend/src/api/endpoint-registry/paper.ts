@@ -139,6 +139,25 @@ export function createPaperEndpoints(ports: EndpointPorts) {
     videoLookup:  (body: JsonObject)               =>
       request('/api/v4/paper/video/lookup',
               { method: 'GET', query: { paper_hash: body.paper_hash }, onError: 'null' }),
+    // DDL smart submission campaigns & submission artifact collection.
+    campaignsList: (opts?: EndpointOptions) =>
+      request('/api/v4/paper/campaigns', Object.assign({ method: 'GET', onError: 'null' }, opts || {})),
+    campaignsCreate: (body: JsonObject, opts?: EndpointOptions) =>
+      post('/api/v4/paper/campaigns', body, Object.assign({ onError: 'throw' }, opts || {})),
+    campaignsUpdate: (campaignId: string, body: JsonObject, opts?: EndpointOptions) =>
+      put(`/api/v4/paper/campaigns/${encodeURIComponent(campaignId)}`, body, Object.assign({ onError: 'throw' }, opts || {})),
+    campaignsDelete: (campaignId: string, opts?: EndpointOptions) =>
+      del(`/api/v4/paper/campaigns/${encodeURIComponent(campaignId)}`, Object.assign({ onError: 'throw' }, opts || {})),
+    campaignsExport: (campaignId: string, body: JsonObject, opts?: EndpointOptions) =>
+      post(`/api/v4/paper/campaigns/${encodeURIComponent(campaignId)}/export`, body, Object.assign({ timeout: 0, onError: 'throw' }, opts || {})),
+    campaignsBundleZip: (campaignId: string, body: JsonObject = {}, opts?: EndpointOptions) =>
+      request<Response>(`/api/v4/paper/campaigns/${encodeURIComponent(campaignId)}/bundle.zip`,
+        Object.assign({ method: 'POST', json: body, parse: 'response', timeout: 0, onError: 'throw' }, opts || {})),
+    submissionsExport: (body: JsonObject, opts?: EndpointOptions) =>
+      post('/api/v4/paper/submissions/export', body, Object.assign({ timeout: 0, onError: 'throw' }, opts || {})),
+    submissionsBundleZip: (body: JsonObject, opts?: EndpointOptions) =>
+      request<Response>('/api/v4/paper/submissions/bundle.zip',
+        Object.assign({ method: 'POST', json: body, parse: 'response', timeout: 0, onError: 'throw' }, opts || {})),
   };
   return paper;
 }

@@ -19,6 +19,7 @@ import {
   isInspectableSourceFile,
 } from './project-paper-presenter';
 import { bindProjectManuscript, loadPaperProjects } from './library';
+import { loadSubmissionHub } from './submission-hub-client';
 import { destroyPaperPdfViewer, loadPaperPdf, syncPageNavUI } from './pdf-viewer';
 
 import { scheduleAnimationFrame } from '../../conversation/ui/animation-frame-scheduler';
@@ -210,7 +211,8 @@ export async function enterPaperMode(
   state._paperLibraryLoading = library.length === 0;
   state._renderPaperLibrary?.();
   if (!handoff) state._showPaperLanding?.();
-  void loadPaperProjects();
+  void loadPaperProjects(true);
+  void loadSubmissionHub(true);
 
   if (handoff) {
     await applyProjectPaperHandoff(handoff);

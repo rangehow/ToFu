@@ -5,7 +5,7 @@
  * Company Payroll Ledger, Owner's Command Desk), and per-person deliverables journals, coalesced to one
  * requestAnimationFrame per state change.
  * Entry point: mountWorld (returns teardown, route hook, and docked-chat launcher). */
-import { t } from '../../i18n';
+import { ensureI18nDomains, isI18nDomainLoaded, t } from '../../i18n';
 import { iconHtml } from '../../icons';
 import { createButton } from '../../ui';
 import type { ChoicePorts } from '../../rich-response/choices';
@@ -36,6 +36,8 @@ import type { OfficeFacility, OfficeViewMode, OpenTarget } from './scene';
 import { createDeliverableOpener, runtimeOpenPorts, type DeliverableOpener } from '../lead-deliverables/open';
 import { mergeDeliverable, reportDeliverable, type LeadDeliverable } from '../lead-deliverables/model';
 import { mountWorldEmptySurface } from '../../surfaces/world-empty';
+import { selectWorldHudDeadlineBadge } from '../../surfaces/submission-hub/model';
+import type { SubmissionHubData } from '../paper/submission-hub-client';
 
 let createDrawer: typeof import('./drawers').createOfficeDrawer | undefined;
 interface PanelBundle {
@@ -203,6 +205,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     classic: () => shell.classic(),
     openEdition: shell.openEdition,
     openPayroll: () => openPayrollDrawer(),
+    openSubmissions: () => openDeskDrawer('submissions'),
     openDesk: tab => openDeskDrawer(tab || 'sessions', 'all'),
     newChat: shell.startNewChat ? () => startNewChatInOffice() : undefined,
     focusChip: kind => handleChipClick(kind),
@@ -212,6 +215,27 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     openResources: shell.openResources,
     openSettings: shell.openSettings,
   });
+  let submissionHubData: SubmissionHubData | null = null;
+  let submissionHubUnsub: (() => void) | null = null;
+  let refreshSubmissionHub: ((force?: boolean) => void) | null = null;
+  void import('../paper/submission-hub-client').then((mod) => {
+    if (disposed) return;
+    refreshSubmissionHub = (force = false) => { void mod.loadSubmissionHub(force); };
+    submissionHubData = mod.getSubmissionHubState().data;
+    submissionHubUnsub = mod.subscribeSubmissionHub((st) => {
+      if (disposed) return;
+      submissionHubData = st.data;
+      if (st.data && (st.data.campaigns.length > 0 || st.data.all_papers.length > 0) && !isI18nDomainLoaded('paper')) {
+        void ensureI18nDomains('paper').then(() => { if (!disposed) schedule(); }).catch(() => {});
+      }
+      schedule();
+    });
+    if (mod.getSubmissionHubState().status === 'idle') {
+      void mod.loadSubmissionHub(false);
+    } else if (submissionHubData) {
+      schedule();
+    }
+  }).catch(() => {});
   if (shell.readEditionTier) {
     void shell.readEditionTier().then(tier => {
       if (tier) hud.setEditionBadge(tier);
@@ -1336,6 +1360,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     panel.setWide(dockWide);
     dock('desk');
     if (tab === 'inbox') void shell.attentionStore?.refresh(true);
+    if (tab === 'submissions') refreshSubmissionHub?.(true);
     if (tab === 'sessions') live.readConversations?.();
     if (tab === 'harness') live.readActivity?.();
     live.readPayroll?.();
@@ -1429,6 +1454,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
         payroll: lastPayrollIndex,
         activity: live.state.activity ?? null,
         attentionCount: shell.attentionStore?.getState().counts.actionRequired ?? 0,
+        submissionsCount: submissionHubData?.all_papers.length ?? 0,
         now: time,
       });
       if (deskTab === 'inbox' && pendingInboxFocus) {
@@ -1789,6 +1815,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       payrollReady: live.state.payrollStatus === 'ready',
       swarms: office.totalSwarms,
       commands: office.totalCommands,
+      ddlBadge: selectWorldHudDeadlineBadge(submissionHubData, time, (key, vars) => t(key as never, vars as never)),
     });
     const activePerson = panel.person();
     if (dockMode === 'brief' && activePerson) {
@@ -1900,6 +1927,8 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       window.removeEventListener('resize', onWindowResize);
       document.removeEventListener('keydown', onKey);
       attentionUnsub?.();
+      submissionHubUnsub?.();
+      submissionHubUnsub = null;
       try { resizeObserver?.disconnect(); } finally {
         try { emptySurface.dispose(); } finally {
           try { live.stop(); } finally {

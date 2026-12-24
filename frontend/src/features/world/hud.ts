@@ -9,6 +9,7 @@ import { t } from '../../i18n';
 import { iconHtml } from '../../icons';
 import { createButton, createIconButton } from '../../ui';
 import { formatWageCny } from './payroll';
+import type { HudDeadlineBadge } from '../../surfaces/submission-hub/model';
 
 export type PushState = 'live' | 'connecting' | 'offline';
 export type HudChipKind =
@@ -36,13 +37,16 @@ export interface HudView {
   /** Active swarms / background shell commands for tooltip context. */
   swarms?: number;
   commands?: number;
+  /** Compact DDL / paper submission progress badge (hidden when no paper projects exist). */
+  ddlBadge?: HudDeadlineBadge | null;
 }
 
 export interface HudPorts {
   classic(): void;
   openEdition?(): void;
   openPayroll?(): void;
-  openDesk?(tab?: 'inbox' | 'sessions' | 'harness' | 'files'): void;
+  openSubmissions?(): void;
+  openDesk?(tab?: 'inbox' | 'submissions' | 'sessions' | 'harness' | 'files'): void;
   newChat?(): void;
   focusChip?(kind: HudChipKind): void;
   openCommandPalette?(): void;
@@ -112,6 +116,21 @@ export function createHud(ports: HudPorts) {
     payrollAmount = el('span', 'w-payroll-amount', payrollBtn);
     payrollAmount.textContent = t('world.hud.payroll', { wage: '¥0.00' });
     payrollBtn.addEventListener('click', () => openPayroll());
+  }
+
+  // Compact DDL smart submission badge — hidden when user has no paper projects/campaigns
+  let ddlBtn: HTMLButtonElement | null = null;
+  let ddlText: HTMLSpanElement | null = null;
+  if (ports.openSubmissions) {
+    const openSubmissions = ports.openSubmissions;
+    ddlBtn = el('button', 'w-ddl-pill', bar);
+    ddlBtn.type = 'button';
+    ddlBtn.hidden = true;
+    ddlBtn.dataset.worldDdl = '';
+    const dot = el('span', 'w-ddl-dot', ddlBtn);
+    dot.setAttribute('aria-hidden', 'true');
+    ddlText = el('span', 'w-ddl-text', ddlBtn);
+    ddlBtn.addEventListener('click', () => openSubmissions());
   }
 
   // In-office Session & workspace launcher cluster
@@ -216,6 +235,15 @@ export function createHud(ports: HudPorts) {
         payrollBtn.title = saved >= 0.01
           ? t('world.hud.payrollHintSaved', { wage: formatted, saved: formatWageCny(saved) })
           : t('world.hud.payrollHint');
+      }
+      if (ddlBtn && ddlText) {
+        const badge = view.ddlBadge ?? null;
+        ddlBtn.hidden = !badge;
+        if (badge) {
+          if (ddlText.textContent !== badge.label) ddlText.textContent = badge.label;
+          if (ddlBtn.title !== badge.title) ddlBtn.title = badge.title;
+          if (ddlBtn.dataset.tone !== badge.tone) ddlBtn.dataset.tone = badge.tone;
+        }
       }
       const text = clock(view.now);
       if (time.textContent !== text) time.textContent = text;

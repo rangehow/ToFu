@@ -23,6 +23,12 @@ import {
   formatManuscriptDisplay,
   formatProjectSummaryTitle,
 } from './project-paper-presenter';
+import {
+  getSubmissionHubState,
+  loadSubmissionHub,
+  subscribeSubmissionHub,
+  type SubmissionPaperItem,
+} from './submission-hub-client';
 
 import {
   readBrowserStorage,
@@ -781,14 +787,47 @@ export function deletePaperEntry(id: string): void {
 
 const expandedProjects = new Set<string>();
 let paperProjectsRefreshing = false;
+let projectSwitcherMode: 'ddl' | 'projects' = 'ddl';
+let submissionHubSubBound = false;
+
+function ensureSubmissionHubSubscribed(): void {
+  if (submissionHubSubBound) return;
+  submissionHubSubBound = true;
+  subscribeSubmissionHub(() => {
+    renderPaperLibrary();
+  });
+}
+
+function openDdlHubModal(initialSelection?: { kind: 'campaign'; id: string } | { kind: 'venue'; key: string } | { kind: 'all' }): void {
+  void import('../../surfaces/submission-hub').then(({ openSubmissionHubModal }) => {
+    openSubmissionHubModal({
+      initialSelection,
+      onOpenPaper: (paper: SubmissionPaperItem) => {
+        openProjectInPaperMode({
+          projectPath: paper.project_path,
+          projectId: paper.project_id,
+          manuscriptId: paper.manuscript_id,
+          page: paper.page_count > 0 ? 1 : null,
+          tab: 'overview',
+        });
+      },
+    });
+  }).catch((error: unknown) => {
+    console.warn('[Paper:Library] failed to open DDL hub:', error);
+  });
+}
 
 export async function loadPaperProjects(force = false): Promise<PaperProjectSummary[]> {
+  ensureSubmissionHubSubscribed();
   if (force) {
     paperProjectsRefreshing = true;
     renderPaperLibrary();
   }
   try {
-    const list = await fetchPaperProjectsList({ force });
+    const [list] = await Promise.all([
+      fetchPaperProjectsList({ force }),
+      loadSubmissionHub(force),
+    ]);
     return list;
   } finally {
     paperProjectsRefreshing = false;
@@ -815,17 +854,98 @@ function toggleProjectPapersExpanded(proj: PaperProjectSummary): void {
   }
 }
 
+function ddlGroupsTemplate(activeProjId: string, activeMsId: string): TemplateResult | typeof nothing {
+  const hub = getSubmissionHubState().data;
+  if (!hub) return nothing;
+  const campaigns = hub.campaigns.filter(c => !c.archived);
+  const groups = hub.smart_venue_groups;
+  if (!campaigns.length && !groups.length) return nothing;
+
+  const renderPaperButton = (paper: SubmissionPaperItem) => {
+    const selected = paper.project_id === activeProjId && paper.manuscript_id === activeMsId;
+    const subMeta = [
+      paper.project_name,
+      paper.page_count > 0 ? translate('paper.showcase.pagesCount', `${paper.page_count}p`, { count: paper.page_count }) : '',
+      paper.panel_score !== null ? `Panel ${paper.panel_score.toFixed(1)}` : '',
+    ].filter(Boolean).join(' · ');
+    return html`<button
+      type="button"
+      class=${`paper-proj-child${selected ? ' active' : ''}`}
+      data-manuscript-id=${paper.manuscript_id}
+      title=${`${paper.title} · ${paper.project_name}`}
+      @click=${() => openProjectInPaperMode({
+        projectPath: paper.project_path,
+        projectId: paper.project_id,
+        manuscriptId: paper.manuscript_id,
+        page: paper.page_count > 0 ? 1 : null,
+        tab: 'overview',
+      })}
+    >
+      <span class="paper-proj-dot" data-status=${paper.compile_status} data-verdict=${paper.verdict} aria-hidden="true"></span>
+      <span class="paper-proj-child-title">${paper.title}</span>
+      ${subMeta ? html`<span class="paper-proj-child-meta">${subMeta}</span>` : nothing}
+    </button>`;
+  };
+
+  return html`<div class="paper-ddl-list" data-paper-ddl-switcher="true">
+    ${campaigns.map(c => {
+      const progress = c.target_count ? `${c.collected_count}/${c.target_count}` : String(c.collected_count);
+      return html`<div class="paper-ddl-group">
+        <div class="paper-ddl-group-head">
+          <button
+            type="button"
+            class="paper-ddl-group-title-btn"
+            @click=${() => openDdlHubModal({ kind: 'campaign', id: c.id })}
+          >
+            <span class="paper-ddl-group-name">${c.title}</span>
+            <span class="paper-proj-switcher-count">${progress}</span>
+          </button>
+        </div>
+        <div class="paper-proj-children">
+          ${c.items.map(renderPaperButton)}
+        </div>
+      </div>`;
+    })}
+    ${groups.map(g => html`<div class="paper-ddl-group">
+      <div class="paper-ddl-group-head">
+        <button
+          type="button"
+          class="paper-ddl-group-title-btn"
+          @click=${() => openDdlHubModal({ kind: 'venue', key: g.key })}
+        >
+          <span class="paper-ddl-group-name">${g.key === 'unassigned' ? translate('paper.ddl.unassignedVenue', 'Unassigned Venue') : g.venue}</span>
+          <span class="paper-proj-switcher-count">${g.paper_count}</span>
+        </button>
+      </div>
+      <div class="paper-proj-children">
+        ${g.items.map(renderPaperButton)}
+      </div>
+    </div>`)}
+  </div>`;
+}
+
 function projectPapersSwitcherTemplate(): TemplateResult | typeof nothing {
+  ensureSubmissionHubSubscribed();
   const projects = getCachedPaperProjects() ?? [];
-  if (!projects.length) return nothing;
+  const hub = getSubmissionHubState().data;
+  const hasHubItems = Boolean(hub && (hub.campaigns.length > 0 || hub.all_papers.length > 0));
+  if (!projects.length && !hasHubItems) return nothing;
   const activeState = getActiveProjectPaper();
   const activeProjId = activeState?.overview.project_id ?? '';
   const activeMsId = activeState?.manuscriptId ?? '';
+  const effectiveMode = projectSwitcherMode === 'ddl' && hasHubItems ? 'ddl' : 'projects';
+  const totalBadge = effectiveMode === 'ddl' && hub ? hub.all_papers.length : projects.length;
   return html`<div class="paper-proj-switcher" data-paper-project-switcher="true">
     <div class="paper-proj-switcher-head">
       <span class="paper-proj-switcher-label">${translate('paper.projectSwitcher.title', 'Project Papers')}</span>
       <span class="paper-proj-switcher-tools">
-        <span class="paper-proj-switcher-count">${projects.length}</span>
+        <span class="paper-proj-switcher-count">${totalBadge}</span>
+        <button
+          type="button"
+          class="paper-ddl-open-btn"
+          title=${translate('paper.ddl.hubTitle', 'DDL Submission Hub')}
+          @click=${() => openDdlHubModal()}
+        >${translate('paper.ddl.sidebarOpenHub', 'DDL Hub')}</button>
         <button
           type="button"
           class=${`paper-proj-refresh-btn${paperProjectsRefreshing ? ' is-spinning' : ''}`}
@@ -843,7 +963,35 @@ function projectPapersSwitcherTemplate(): TemplateResult | typeof nothing {
         </button>
       </span>
     </div>
-    ${repeat(
+    ${hasHubItems
+      ? html`<div class="paper-ddl-seg" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            class="paper-ddl-seg-btn"
+            data-active=${String(effectiveMode === 'ddl')}
+            aria-selected=${String(effectiveMode === 'ddl')}
+            @click=${() => {
+              projectSwitcherMode = 'ddl';
+              renderPaperLibrary();
+            }}
+          >${translate('paper.ddl.modeByDdl', 'By DDL / Venue')}</button>
+          <button
+            type="button"
+            role="tab"
+            class="paper-ddl-seg-btn"
+            data-active=${String(effectiveMode === 'projects')}
+            aria-selected=${String(effectiveMode === 'projects')}
+            @click=${() => {
+              projectSwitcherMode = 'projects';
+              renderPaperLibrary();
+            }}
+          >${translate('paper.ddl.modeByProject', 'By Project')}</button>
+        </div>`
+      : nothing}
+    ${effectiveMode === 'ddl'
+      ? ddlGroupsTemplate(activeProjId, activeMsId)
+      : repeat(
       projects,
       (proj) => proj.project_id,
       (proj) => {
@@ -851,17 +999,18 @@ function projectPapersSwitcherTemplate(): TemplateResult | typeof nothing {
         const cachedOv = getCachedProjectPaperOverview(proj.project_path)
           ?? getCachedProjectPaperOverview(proj.project_id);
         const classified = cachedOv?.is_paper_project ? classifyProjectManuscripts(cachedOv) : null;
-        const realCount = classified ? classified.papers.length : proj.manuscript_count;
+        const summaryPapers = proj.papers ?? [];
+        const realCount = classified ? classified.papers.length : Math.max(summaryPapers.length, proj.manuscript_count);
         const canExpand = realCount > 1 || proj.manuscript_count > 1;
         const isExpanded = canExpand && (isActiveProj || expandedProjects.has(proj.project_id));
-        const isMultiPaper = classified ? classified.papers.length > 1 : proj.manuscript_count > 1;
+        const isMultiPaper = realCount > 1;
         const heading = isMultiPaper
           ? { primary: proj.project_name || formatProjectSummaryTitle(proj).primary, secondary: '' }
           : formatProjectSummaryTitle(proj);
         const metaParts = [
           heading.secondary,
-          classified && classified.papers.length > 1
-            ? translate('paper.showcase.papersCount', `${classified.papers.length} papers`, { count: classified.papers.length })
+          (classified && classified.papers.length > 1) || summaryPapers.length > 1
+            ? translate('paper.showcase.papersCount', `${realCount} papers`, { count: realCount })
             : !classified && proj.manuscript_count > 1
               ? translate('paper.projectSwitcher.manuscriptsCount', `${proj.manuscript_count} manuscripts`, { count: proj.manuscript_count })
               : '',
@@ -909,9 +1058,7 @@ function projectPapersSwitcherTemplate(): TemplateResult | typeof nothing {
                 : nothing}
             </button>
           </div>
-          ${isExpanded && !classified
-            ? html`<div class="paper-proj-children"><span class="paper-proj-child-loading">${translate('common.loading', 'Loading…')}</span></div>`
-            : isExpanded && classified && classified.papers.length > 1
+          ${isExpanded && classified && classified.papers.length > 1
             ? html`<div class="paper-proj-children">
                 ${repeat(
                   classified.papers,
@@ -921,7 +1068,7 @@ function projectPapersSwitcherTemplate(): TemplateResult | typeof nothing {
                     const display = formatManuscriptDisplay(cand, proj.project_name);
                     const selected = isActiveProj && (cand.id === activeMsId || group.variants.some(v => v.id === activeMsId));
                     const subMeta = [
-                      cand.venue_hint || '',
+                      cand.submission_readiness?.venue || cand.venue_hint || '',
                       cand.page_count > 0 ? translate('paper.showcase.pagesCount', `${cand.page_count}p`, { count: cand.page_count }) : '',
                     ].filter(Boolean).join(' · ');
                     return html`<button
@@ -945,7 +1092,40 @@ function projectPapersSwitcherTemplate(): TemplateResult | typeof nothing {
                   },
                 )}
               </div>`
-            : nothing}
+            : isExpanded && summaryPapers.length > 1
+              ? html`<div class="paper-proj-children">
+                  ${repeat(
+                    summaryPapers,
+                    (paper) => paper.id,
+                    (paper) => {
+                      const selected = isActiveProj && paper.id === activeMsId;
+                      const subMeta = [
+                        paper.target_venue || paper.venue_hint || '',
+                        paper.page_count > 0 ? translate('paper.showcase.pagesCount', `${paper.page_count}p`, { count: paper.page_count }) : '',
+                      ].filter(Boolean).join(' · ');
+                      return html`<button
+                        type="button"
+                        class=${`paper-proj-child${selected ? ' active' : ''}`}
+                        data-manuscript-id=${paper.id}
+                        title=${paper.title}
+                        @click=${() => openProjectInPaperMode({
+                          projectPath: proj.project_path,
+                          projectId: proj.project_id,
+                          manuscriptId: paper.id,
+                          page: paper.page_count > 0 ? 1 : null,
+                          tab: 'overview',
+                        })}
+                      >
+                        <span class="paper-proj-dot" data-status=${paper.compile_status} aria-hidden="true"></span>
+                        <span class="paper-proj-child-title">${paper.title}</span>
+                        ${subMeta ? html`<span class="paper-proj-child-meta">${subMeta}</span>` : nothing}
+                      </button>`;
+                    },
+                  )}
+                </div>`
+              : isExpanded && !classified
+                ? html`<div class="paper-proj-children"><span class="paper-proj-child-loading">${translate('common.loading', 'Loading…')}</span></div>`
+                : nothing}
         </div>`;
       },
     )}

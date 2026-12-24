@@ -43,6 +43,7 @@ New or rewritten interactive UI goes here (`defineSurface` + `frontend/src/ui/li
 | `resource-hub` | `frontend/src/surfaces/resource-hub/` | yes | yes | yes | yes |
 | `shortcuts-help` | `frontend/src/surfaces/shortcuts-help/` | yes | yes | yes | yes |
 | `studio-launchpad` | `frontend/src/surfaces/studio-launchpad/` | yes | yes | no | yes |
+| `submission-hub` | `frontend/src/surfaces/submission-hub/` | yes | yes | yes | yes |
 | `turn-action-bar` | `frontend/src/surfaces/turn-action-bar/` | yes | yes | yes | yes |
 | `workspace-explorer` | `frontend/src/surfaces/workspace-explorer/` | yes | yes | yes | yes |
 | `workspace-terminal` | `frontend/src/surfaces/workspace-terminal/` | yes | yes | yes | yes |

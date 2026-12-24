@@ -717,14 +717,42 @@ fn attended_checkpoint_usage(events: &[Value]) -> Option<TurnUsageTotals> {
 }
 
 pub(super) fn attended_recovery_usage(checkpoint: &AdoptedRecoveryView) -> Option<TurnUsageTotals> {
-    let Some(guidance) = &checkpoint.guidance else {
-        return attended_checkpoint_usage(&checkpoint.source_events);
+    if let Some(guidance) = &checkpoint.guidance {
+        let event = &guidance.paid_usage;
+        let mut verified = TurnUsageTotals::default();
+        verified.record_round(1, event["model"].as_str()?, "R1", &event["usage"]);
+        verified.estimated_cost_usd = event["usage"]["estimated_cost_usd"].as_f64()?;
+        // Preserve multi-hop projection accounting and original round metadata
+        // when the durable Turn projection already encompasses the verified
+        // guidance round.
+        if checkpoint.prior_usage.rounds >= verified.rounds
+            && checkpoint.prior_usage.input_tokens >= verified.input_tokens
+            && checkpoint.prior_usage.output_tokens >= verified.output_tokens
+        {
+            return Some(checkpoint.prior_usage.clone());
+        }
+        return Some(verified);
+    }
+    let verified = attended_checkpoint_usage(&checkpoint.source_events)?;
+    // Fail-closed audit of the immediate source Attempt passed. Prefer the
+    // durable Turn projection when it matches (single-hop) or extends
+    // (multi-hop) the verified source usage, preserving earlier-hop lineage,
+    // original request timestamps, frozen cost quotes, and `lastRoundUsage`.
+    let proj = &checkpoint.prior_usage;
+    let proj_matches_or_extends = if checkpoint.lineage.source_inherits_working_view {
+        proj.rounds >= verified.rounds
+            && proj.input_tokens >= verified.input_tokens
+            && proj.output_tokens >= verified.output_tokens
+    } else {
+        proj.rounds == verified.rounds
+            && proj.input_tokens == verified.input_tokens
+            && proj.output_tokens == verified.output_tokens
     };
-    let event = &guidance.paid_usage;
-    let mut usage = TurnUsageTotals::default();
-    usage.record_round(1, event["model"].as_str()?, "R1", &event["usage"]);
-    usage.estimated_cost_usd = event["usage"]["estimated_cost_usd"].as_f64()?;
-    Some(usage)
+    if proj_matches_or_extends {
+        Some(proj.clone())
+    } else {
+        Some(verified)
+    }
 }
 
 fn load_owned_reference(
@@ -4295,6 +4323,77 @@ mod attended_usage_tests {
             );
             assert_eq!(attended_checkpoint_usage(&events), None);
         }
+    }
+
+    #[test]
+    fn attended_recovery_usage_preserves_multi_hop_prior_usage_and_still_refuses_unclosed_source() {
+        let mut prior = TurnUsageTotals::default();
+        prior.record_round(
+            1,
+            "gpt-4.1",
+            "R1",
+            &json!({"prompt_tokens": 200, "completion_tokens": 30}),
+        );
+        prior.record_round(
+            2,
+            "gpt-4.1",
+            "R2",
+            &json!({"prompt_tokens": 90, "completion_tokens": 10}),
+        );
+        let mk_view = |source_events: Vec<Value>| AdoptedRecoveryView {
+            lineage: crate::engine::recovery::AcceptedRecoveryLineage {
+                owner_user_id: 1,
+                conversation_id: "conv-multi".into(),
+                turn_id: "turn-multi".into(),
+                successor_attempt_id: "att-3".into(),
+                successor_task_id: "conversation-attempt:att-3".into(),
+                successor_operation: "continue".into(),
+                source_attempt_id: "att-2".into(),
+                source_task_id: "conversation-attempt:att-2".into(),
+                source_status: "interrupted".into(),
+                source_cause: "server_restart".into(),
+                source_inherits_working_view: true,
+            },
+            claim: WorkerClaim {
+                worker_id: "w".into(),
+                fencing_token: 1,
+            },
+            archive_id: "ckpt-att-2".into(),
+            checkpoint_receipt: json!({}),
+            messages: Vec::new(),
+            committed_content: String::new(),
+            committed_thinking: String::new(),
+            settled_tools: Vec::new(),
+            adopted_tool_rounds: Vec::new(),
+            announced_without_entry: Vec::new(),
+            interrupted_effects: Vec::new(),
+            source_events,
+            guidance: None,
+            rolled_back: Vec::new(),
+            bg_command_injects: Vec::new(),
+            prior_fallback_from: None,
+            prior_fallback_model: None,
+            prior_fallback_kind: None,
+            prior_fallback_reason: None,
+            prior_activity_timeline: None,
+            prior_usage: prior.clone(),
+            prior_timing: RecoveredTimingHistory::default(),
+            projection_revision: 10,
+        };
+
+        // Valid immediate source Attempt 2 events -> returns cumulative 2-hop prior_usage (290 in, 40 out).
+        let ok_view = mk_view(paid_round(1));
+        let usage = attended_recovery_usage(&ok_view).expect("multi-hop attended usage");
+        assert_eq!(usage.rounds, 2);
+        assert_eq!(usage.input_tokens, 290);
+        assert_eq!(usage.output_tokens, 40);
+        assert_eq!(usage.api_rounds.len(), 2);
+
+        // Unclosed trailing round on Attempt 2 -> STILL fails closed (`None`).
+        let mut bad_events = paid_round(1);
+        bad_events.push(round_start(2));
+        let bad_view = mk_view(bad_events);
+        assert_eq!(attended_recovery_usage(&bad_view), None);
     }
 
     #[test]

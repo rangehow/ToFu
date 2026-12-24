@@ -48,7 +48,7 @@ use super::provider_wire::{
 use super::recovery::{
     parse_checkpoint_messages, retire_dead_source_attempt, verify_and_adopt_checkpoint,
     verify_process_dead, AdoptRecoveryRequest, AdoptedRecoveryView, CheckpointPolicyExpectations,
-    DeadProcessProof, RetireSourceRequest,
+    DeadProcessProof, RecoveredTimingHistory, RetireSourceRequest,
 };
 use super::redaction::SettlementRedactor;
 use super::resident::{

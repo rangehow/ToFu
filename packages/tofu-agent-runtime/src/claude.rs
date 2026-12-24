@@ -1026,6 +1026,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-se
             model: "claude-sonnet-4-6".to_string(),
             workspace: dir.path().to_string_lossy().into_owned(),
             approval_policy: "never".to_string(),
+            local_images: Vec::new(),
             metadata: BTreeMap::new(),
         };
         let mut events = Vec::new();
@@ -1086,6 +1087,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-se
             model: String::new(),
             workspace: dir.path().to_string_lossy().into_owned(),
             approval_policy: "never".to_string(),
+            local_images: Vec::new(),
             metadata: BTreeMap::new(),
         };
         let err = runtime
@@ -1138,6 +1140,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-st
             model: "claude-sonnet-4-6".to_string(),
             workspace: dir.path().to_string_lossy().into_owned(),
             approval_policy: "never".to_string(),
+            local_images: Vec::new(),
             metadata: BTreeMap::new(),
         };
 

@@ -382,14 +382,14 @@ pub(super) async fn submit(
             .and_then(Value::as_array)
             .is_some_and(|items| !items.is_empty())
     });
-    let has_input_media = has_input_images
-        || has_input_videos
-        || input.as_ref().is_some_and(|(projection, _)| {
-            projection
-                .get("attachments")
-                .and_then(Value::as_array)
-                .is_some_and(|items| !items.is_empty())
-        });
+    let has_input_attachments = input.as_ref().is_some_and(|(projection, _)| {
+        projection
+            .get("attachments")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+    });
+    let has_input_non_image_media = has_input_videos || has_input_attachments;
+    let has_input_media = has_input_images || has_input_non_image_media;
     let can_promote_unproduced = !regenerate
         && !late_guidance
         && resume_anchor_is_empty(&parsed)
@@ -415,6 +415,7 @@ pub(super) async fn submit(
             has_media: has_input_media,
             has_images: has_input_images,
             has_videos: has_input_videos,
+            has_non_image_media: has_input_non_image_media,
             mid_turn_resume,
         },
         coordinator_required,
@@ -444,7 +445,8 @@ pub(super) async fn submit(
                 coordinator_required,
                 false,
                 false,
-                has_input_media,
+                has_input_images,
+                has_input_non_image_media,
                 &sources,
                 prefetched_routing,
                 true,
@@ -569,6 +571,12 @@ pub(super) async fn submit(
         ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY.into(),
         json!(request_started_at_ms),
     );
+    if has_input_images {
+        config.insert("hasImages".into(), Value::Bool(true));
+    }
+    if has_input_videos {
+        config.insert("hasVideos".into(), Value::Bool(true));
+    }
     let relay_destination = tofu_contracts::router_report_notice::ATTEMPT_DESTINATION;
     config.remove(relay_destination);
     if let Some(scope) = coordinator {

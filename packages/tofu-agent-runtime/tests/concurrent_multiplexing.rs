@@ -175,6 +175,7 @@ done
             model: "gpt-5.4".into(),
             workspace: cwd1,
             approval_policy: "never".into(),
+            local_images: Vec::new(),
             metadata: BTreeMap::new(),
         };
         let res = rt1
@@ -200,6 +201,7 @@ done
             model: "gpt-5.4".into(),
             workspace: cwd2,
             approval_policy: "never".into(),
+            local_images: Vec::new(),
             metadata: BTreeMap::new(),
         };
         let res = rt2
@@ -311,6 +313,7 @@ done
         model: "gpt-5.4".into(),
         workspace: cwd.clone(),
         approval_policy: "never".into(),
+        local_images: Vec::new(),
         metadata: BTreeMap::new(),
     };
     let result = runtime.run_turn(&session, &req, &mut |_| {}).unwrap();
@@ -417,6 +420,7 @@ done
         model: "m1".into(),
         workspace: cwd.clone(),
         approval_policy: "never".into(),
+        local_images: Vec::new(),
         metadata: BTreeMap::new(),
     };
     let res = bridged.run_turn(&session, &req, &mut |_| {}).unwrap();

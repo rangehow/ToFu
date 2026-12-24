@@ -109,6 +109,10 @@ function sameStreamingNonTailInputs(prev: TurnRecord, next: TurnRecord): boolean
     && a.fileChanges === b.fileChanges
     && a.modifiedFiles === b.modifiedFiles
     && a.activityTimeline === b.activityTimeline
+    && a.fallbackModel === b.fallbackModel
+    && a.fallbackFrom === b.fallbackFrom
+    && a.fallbackReason === b.fallbackReason
+    && a.fallbackKind === b.fallbackKind
     && a.timingTrace === b.timingTrace
     && a.routeSnapshot === b.routeSnapshot
     && a.contextSnapshot === b.contextSnapshot

@@ -342,8 +342,12 @@ export function renderTurnFooter(
   }
   if (!turn.metadata.fallbackInTimeline
       && (turn.metadata.fallback?.model || turn.metadata.fallback?.reason)) {
+    const modelSwitch = turn.metadata.fallback.from && turn.metadata.fallback.model
+      && turn.metadata.fallback.from !== turn.metadata.fallback.model
+      ? `${turn.metadata.fallback.from} → ${turn.metadata.fallback.model}`
+      : turn.metadata.fallback.model;
     appendTag('fallback-tag', [
-      turn.metadata.fallback.model,
+      modelSwitch,
       turn.metadata.fallback.reason,
     ].filter(Boolean).join(' · '));
   }

@@ -36,6 +36,29 @@ pub(super) const TOOL_PRESENTATION_FIELDS: &[&str] = &[
 /// `MAX_TURN_PROJECTION_PATCH_OPERATIONS`).
 const MAX_INCREMENTAL_SEGMENT_OPS: usize = 32;
 
+/// Contract ceiling from `contracts/conversation_sync_v3.yaml`
+/// (`TurnActivityTimeline.entries.maxItems`).
+const MAX_TURN_ACTIVITY_ENTRIES: usize = 128;
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
+}
+
+fn clean_fallback_activity_detail<'a>(reason: &'a str, kind: Option<&str>) -> &'a str {
+    let trimmed = reason.trim();
+    if let Some(k) = kind.map(str::trim).filter(|k| !k.is_empty()) {
+        if let Some(rest) = trimmed.strip_prefix(k) {
+            if let Some(after_colon) = rest.strip_prefix(':') {
+                let cleaned = after_colon.trim();
+                if !cleaned.is_empty() {
+                    return cleaned;
+                }
+            }
+        }
+    }
+    trimmed
+}
+
 /// The live Turn projection owner used by the resident engine. Exposed so a
 /// composed host can bind the same projection to `StorageV2DurableStore`
 /// instead of growing a second projection implementation.
@@ -119,6 +142,13 @@ pub(super) struct ProjectionAccumulator {
     model: Option<String>,
     provider_id: Option<String>,
     thinking_depth: Option<String>,
+    fallback_from: Option<String>,
+    fallback_model: Option<String>,
+    fallback_kind: Option<String>,
+    fallback_reason: Option<String>,
+    activity_entries: Arc<Vec<SharedValue>>,
+    activity_seq: u64,
+    activity_dropped: u64,
     started_at_ms: u64,
     started_instant: std::time::Instant,
     admission_wait_ms: u64,
@@ -971,6 +1001,27 @@ impl ProjectionAccumulator {
             "files": self.file_changes.values().take(MAX_PROJECTED_FILE_CHANGES).collect::<Vec<_>>(),
         }))
     }
+
+    fn active_display_model(&self) -> Option<&str> {
+        self.fallback_model
+            .as_deref()
+            .or(self.usage.last_model.as_deref())
+            .or(self.model.as_deref())
+    }
+
+    fn activity_timeline_json(&self) -> Option<Value> {
+        if self.activity_entries.is_empty() && self.activity_dropped == 0 {
+            return None;
+        }
+        let mut obj = Map::new();
+        obj.insert("blockId".into(), json!("activity-timeline"));
+        obj.insert("version".into(), json!(1));
+        obj.insert("entries".into(), json!(*self.activity_entries));
+        if self.activity_dropped > 0 {
+            obj.insert("droppedCount".into(), json!(self.activity_dropped));
+        }
+        Some(Value::Object(obj))
+    }
 }
 
 /// Typed failure for a persisted projection document whose entry shape is not
@@ -1034,6 +1085,13 @@ impl LiveProjection {
             model: None,
             provider_id: None,
             thinking_depth: None,
+            fallback_from: None,
+            fallback_model: None,
+            fallback_kind: None,
+            fallback_reason: None,
+            activity_entries: Arc::new(Vec::new()),
+            activity_seq: 0,
+            activity_dropped: 0,
             started_at_ms: now_unix_ms(),
             started_instant: std::time::Instant::now(),
             admission_wait_ms: 0,
@@ -1079,6 +1137,69 @@ impl LiveProjection {
             let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
             state.usage = usage;
             state.rolled_back = Arc::new(rolled_back.into_iter().map(SharedValue::new).collect());
+        }
+        self
+    }
+
+    /// Restore persisted model-fallback attribution and `activityTimeline`
+    /// entries from an adopted source Turn projection so restart/checkpoint
+    /// resumes keep the original switch explanation intact.
+    pub(super) fn with_recovered_fallback_and_activity(
+        self,
+        fallback_from: Option<String>,
+        fallback_model: Option<String>,
+        fallback_kind: Option<String>,
+        fallback_reason: Option<String>,
+        activity_timeline: Option<Value>,
+    ) -> Self {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            state.fallback_from = fallback_from.and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            });
+            state.fallback_model = fallback_model.and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            });
+            state.fallback_kind = fallback_kind.and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            });
+            state.fallback_reason = fallback_reason.and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            });
+            if let Some(timeline) = activity_timeline.as_ref().and_then(Value::as_object) {
+                let mut entries: Vec<SharedValue> = timeline
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|v| v.is_object())
+                            .cloned()
+                            .map(SharedValue::new)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut dropped = timeline
+                    .get("droppedCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if entries.len() > MAX_TURN_ACTIVITY_ENTRIES {
+                    let excess = entries.len() - MAX_TURN_ACTIVITY_ENTRIES;
+                    entries.drain(0..excess);
+                    dropped = dropped.saturating_add(excess as u64);
+                }
+                let max_seq = entries
+                    .iter()
+                    .filter_map(|e| e.get("seq").and_then(Value::as_u64))
+                    .max()
+                    .unwrap_or(entries.len() as u64);
+                state.activity_entries = Arc::new(entries);
+                state.activity_seq = max_seq;
+                state.activity_dropped = dropped;
+            }
         }
         self
     }
@@ -1230,6 +1351,7 @@ fn is_projection_noop_event(event_type_str: Option<&str>) -> bool {
             "delta"
                 | "delta_reset"
                 | "retry_reset"
+                | "model_fallback"
                 | "tool_start"
                 | "tool_progress"
                 | "tool_result"
@@ -1369,9 +1491,9 @@ impl LiveProjection {
                 }
             }
             // Fast path 2: projection-no-op lifecycle events (`round_start`,
-            // `round_end`, `approval_required`, `model_fallback`, `compaction`,
-            // `compaction_done`, etc.) emit an empty patch so TofuDB hits its
-            // witness / text_tail fast path without decoding the checkpoint.
+            // `round_end`, `approval_required`, `compaction`, `compaction_done`,
+            // etc.) emit an empty patch so TofuDB hits its witness / text_tail
+            // fast path without decoding the checkpoint.
             if is_projection_noop_event(event_type_str) {
                 let (seq, base_revision) = take_seq_rev(next_sequence, next_revision);
                 let mut event_payload = Map::new();
@@ -1386,7 +1508,7 @@ impl LiveProjection {
                     Some(event),
                     false,
                     &guard.tool_rounds,
-                    guard.usage.last_model.as_deref().or(guard.model.as_deref()),
+                    guard.active_display_model(),
                 ) {
                     event_payload.insert("phase".into(), phase_value);
                 }
@@ -1521,6 +1643,8 @@ impl LiveProjection {
         let mut text_reset = false;
         let mut evidence_changed = false;
         let mut file_changes_changed = false;
+        let mut fallback_changed = false;
+        let mut activity_changed = false;
 
         match event_type_str {
             Some("delta") => {
@@ -2406,6 +2530,176 @@ impl LiveProjection {
                     }
                 }
             }
+            Some("model_fallback") => {
+                let from_model = non_empty_str(event, "fallbackFrom")
+                    .or(guard.fallback_model.as_deref())
+                    .or(guard.model.as_deref())
+                    .map(str::to_owned);
+                let to_model = non_empty_str(event, "fallbackModel").map(str::to_owned);
+                let kind = non_empty_str(event, "fallbackKind").map(str::to_owned);
+                let reason = non_empty_str(event, "fallbackReason").map(str::to_owned);
+                let from_provider = non_empty_str(event, "fromProvider").map(str::to_owned);
+                let to_provider = non_empty_str(event, "toProvider").map(str::to_owned);
+                let occurred_at = event
+                    .get("emittedAt")
+                    .and_then(Value::as_u64)
+                    .or_else(|| event.get("executionAtMs").and_then(Value::as_u64))
+                    .unwrap_or_else(now_unix_ms);
+
+                // Preserve the original requested primary across chained hops
+                // (A → B → C records fallbackFrom = A, fallbackModel = C).
+                if guard.fallback_from.is_none() {
+                    if let Some(ref f) = from_model {
+                        guard.fallback_from = Some(f.clone());
+                        fallback_changed = true;
+                    }
+                }
+                if let Some(ref t) = to_model {
+                    if guard.fallback_model.as_deref() != Some(t.as_str()) {
+                        guard.fallback_model = Some(t.clone());
+                        fallback_changed = true;
+                    }
+                }
+                if let Some(ref k) = kind {
+                    if guard.fallback_kind.as_deref() != Some(k.as_str()) {
+                        guard.fallback_kind = Some(k.clone());
+                        fallback_changed = true;
+                    }
+                }
+                if let Some(ref r) = reason {
+                    if guard.fallback_reason.as_deref() != Some(r.as_str()) {
+                        guard.fallback_reason = Some(r.clone());
+                        fallback_changed = true;
+                    }
+                }
+
+                if to_model.is_some() || from_model.is_some() {
+                    let from_clean = from_model.as_deref().unwrap_or("");
+                    let to_clean = to_model.as_deref().unwrap_or("");
+                    let bounded_from =
+                        (!from_clean.is_empty()).then(|| truncate_chars(from_clean, 160));
+                    let bounded_to = (!to_clean.is_empty()).then(|| truncate_chars(to_clean, 160));
+                    let reason_code = kind.as_deref().map(|k| truncate_chars(k, 160));
+                    let detail = reason
+                        .as_deref()
+                        .map(|r| clean_fallback_activity_detail(r, kind.as_deref()))
+                        .filter(|d| !d.is_empty())
+                        .map(|d| truncate_chars(d, 400));
+                    let provider_id = to_provider
+                        .as_deref()
+                        .or(from_provider.as_deref())
+                        .map(|p| truncate_chars(p, 160));
+                    let action = if kind.as_deref() == Some("primary_retry") {
+                        "primary_retry"
+                    } else {
+                        "fallback"
+                    };
+
+                    let entries = Arc::make_mut(&mut guard.activity_entries);
+                    let coalesced = if let Some(last) = entries.last_mut() {
+                        let same_switch = last.get("kind").and_then(Value::as_str) == Some("model")
+                            && last.get("status").and_then(Value::as_str) == Some("switched")
+                            && last.get("fromModel").and_then(Value::as_str)
+                                == bounded_from.as_deref()
+                            && last.get("toModel").and_then(Value::as_str) == bounded_to.as_deref()
+                            && last.get("reasonCode").and_then(Value::as_str)
+                                == reason_code.as_deref()
+                            && last.get("detail").and_then(Value::as_str) == detail.as_deref();
+                        if same_switch {
+                            if let Some(obj) = last.as_object_mut() {
+                                let next_count = obj
+                                    .get("count")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(1)
+                                    .saturating_add(1)
+                                    .min(i32::MAX as u64);
+                                obj.insert("count".into(), json!(next_count));
+                                obj.insert("occurredAt".into(), json!(occurred_at));
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+
+                    if !coalesced {
+                        guard.activity_seq = guard.activity_seq.saturating_add(1);
+                        let seq_num = guard.activity_seq;
+                        let attempt_key = if identity.attempt_id.trim().is_empty() {
+                            "turn"
+                        } else {
+                            identity.attempt_id.trim()
+                        };
+                        let entry_id =
+                            truncate_chars(&format!("model-fallback:{attempt_key}:{seq_num}"), 160);
+                        let summary_text = match (bounded_from.as_deref(), bounded_to.as_deref()) {
+                            (Some(f), Some(t)) => {
+                                truncate_chars(&format!("Model switched: {f} → {t}"), 180)
+                            }
+                            (None, Some(t)) => {
+                                truncate_chars(&format!("Model switched to {t}"), 180)
+                            }
+                            (Some(f), None) => {
+                                truncate_chars(&format!("Model switched from {f}"), 180)
+                            }
+                            (None, None) => "Model switched".to_owned(),
+                        };
+
+                        let mut entry = Map::new();
+                        entry.insert("id".into(), json!(entry_id));
+                        entry.insert("spanId".into(), json!(entry_id));
+                        entry.insert("seq".into(), json!(seq_num));
+                        entry.insert("occurredAt".into(), json!(occurred_at));
+                        entry.insert("kind".into(), json!("model"));
+                        entry.insert("status".into(), json!("switched"));
+                        entry.insert("severity".into(), json!("warning"));
+                        entry.insert("count".into(), json!(1));
+                        entry.insert("summary".into(), json!(summary_text));
+                        if let (Some(ref f), Some(ref t)) = (&bounded_from, &bounded_to) {
+                            entry.insert("summaryKey".into(), json!("activity.model.switched"));
+                            entry.insert("summaryArgs".into(), json!({ "from": f, "to": t }));
+                        }
+                        if let Some(ref d) = detail {
+                            entry.insert("detail".into(), json!(d));
+                        }
+                        if let Some(ref rc) = reason_code {
+                            entry.insert("reasonCode".into(), json!(rc));
+                        }
+                        entry.insert("action".into(), json!(action));
+                        if let Some(ref f) = bounded_from {
+                            entry.insert("fromModel".into(), json!(f));
+                        }
+                        if let Some(ref t) = bounded_to {
+                            entry.insert("toModel".into(), json!(t));
+                            entry.insert("model".into(), json!(t));
+                        }
+                        if let Some(ref pid) = provider_id {
+                            entry.insert("providerId".into(), json!(pid));
+                        }
+                        entry.insert("llmRound".into(), json!(u64::from(guard.usage.rounds)));
+                        if !identity.task_id.trim().is_empty() {
+                            entry.insert(
+                                "taskId".into(),
+                                json!(truncate_chars(identity.task_id.trim(), 256)),
+                            );
+                        }
+                        if !identity.attempt_id.trim().is_empty() {
+                            entry.insert(
+                                "attemptId".into(),
+                                json!(truncate_chars(identity.attempt_id.trim(), 256)),
+                            );
+                        }
+                        if entries.len() >= MAX_TURN_ACTIVITY_ENTRIES {
+                            entries.remove(0);
+                            guard.activity_dropped = guard.activity_dropped.saturating_add(1);
+                        }
+                        entries.push(SharedValue::new(Value::Object(entry)));
+                    }
+                    activity_changed = true;
+                }
+            }
             Some("round_usage") => {
                 let round_num = event.get("roundNum").and_then(Value::as_u64).unwrap_or(1) as u32;
                 let model = event
@@ -2474,6 +2768,45 @@ impl LiveProjection {
                     }));
                 }
             }
+            if fallback_changed {
+                if let Some(ref from) = guard.fallback_from {
+                    ops.push(json!({
+                        "op": "set",
+                        "path": ["fallbackFrom"],
+                        "value": from,
+                    }));
+                }
+                if let Some(ref model) = guard.fallback_model {
+                    ops.push(json!({
+                        "op": "set",
+                        "path": ["fallbackModel"],
+                        "value": model,
+                    }));
+                }
+                if let Some(ref kind) = guard.fallback_kind {
+                    ops.push(json!({
+                        "op": "set",
+                        "path": ["fallbackKind"],
+                        "value": kind,
+                    }));
+                }
+                if let Some(ref reason) = guard.fallback_reason {
+                    ops.push(json!({
+                        "op": "set",
+                        "path": ["fallbackReason"],
+                        "value": reason,
+                    }));
+                }
+            }
+            if activity_changed {
+                if let Some(timeline) = guard.activity_timeline_json() {
+                    ops.push(json!({
+                        "op": "set",
+                        "path": ["activityTimeline"],
+                        "value": timeline,
+                    }));
+                }
+            }
             if touched_round.is_some() || text_reset {
                 apply_incremental_segment_ops(guard, touched_round, text_reset, &mut ops);
             }
@@ -2499,7 +2832,7 @@ impl LiveProjection {
                 Some(event),
                 false,
                 &guard.tool_rounds,
-                guard.usage.last_model.as_deref().or(guard.model.as_deref()),
+                guard.active_display_model(),
             ) {
                 event_payload.insert("phase".into(), phase_value);
             }
@@ -2623,6 +2956,21 @@ impl LiveProjection {
         }
         if let Some(ref ledger) = guard.evidence_ledger {
             projection.insert("evidenceLedger".into(), (**ledger).clone());
+        }
+        if let Some(ref from) = guard.fallback_from {
+            projection.insert("fallbackFrom".into(), json!(from));
+        }
+        if let Some(ref fb_model) = guard.fallback_model {
+            projection.insert("fallbackModel".into(), json!(fb_model));
+        }
+        if let Some(ref fb_kind) = guard.fallback_kind {
+            projection.insert("fallbackKind".into(), json!(fb_kind));
+        }
+        if let Some(ref fb_reason) = guard.fallback_reason {
+            projection.insert("fallbackReason".into(), json!(fb_reason));
+        }
+        if let Some(timeline) = guard.activity_timeline_json() {
+            projection.insert("activityTimeline".into(), timeline);
         }
         if terminal.is_some() && !identity.task_id.is_empty() {
             let total_ms = guard.started_instant.elapsed().as_millis() as u64;
@@ -3034,7 +3382,7 @@ impl StorageProjection for LiveProjection {
                         Some(event),
                         false,
                         &guard.tool_rounds,
-                        guard.usage.last_model.as_deref().or(guard.model.as_deref()),
+                        guard.active_display_model(),
                     ) {
                         event_payload.insert("phase".into(), phase_value);
                     }
@@ -3184,6 +3532,31 @@ fn derive_live_phase_for_event(
             }
         }
         Some("retry_reset") => Some(json!({"phase": "retrying"})),
+        Some("model_fallback") => {
+            let from = event.and_then(|e| non_empty_str(e, "fallbackFrom"));
+            let to = event
+                .and_then(|e| non_empty_str(e, "fallbackModel"))
+                .or_else(|| model.map(str::trim).filter(|m| !m.is_empty()));
+            let mut obj = Map::new();
+            obj.insert("phase".into(), json!("retrying"));
+            if let Some(m) = to {
+                obj.insert("model".into(), json!(m));
+            }
+            if let Some(p) = event.and_then(|e| non_empty_str(e, "toProvider")) {
+                obj.insert("providerId".into(), json!(p));
+            }
+            if let (Some(f), Some(t)) = (from, to) {
+                obj.insert("detailKey".into(), json!("activity.model.switched"));
+                obj.insert("detailArgs".into(), json!({"from": f, "to": t}));
+                obj.insert(
+                    "detail".into(),
+                    json!(truncate_chars(&format!("Model switched: {f} → {t}"), 180)),
+                );
+            } else if let Some(reason) = event.and_then(|e| non_empty_str(e, "fallbackReason")) {
+                obj.insert("detail".into(), json!(truncate_chars(reason, 400)));
+            }
+            Some(Value::Object(obj))
+        }
         Some("supply_wait") => {
             let mut obj = Map::new();
             obj.insert("phase".into(), json!("retrying"));
@@ -6891,7 +7264,186 @@ mod external_failover_handoff_tests {
             final_proj.get("providerId").is_none(),
             "stale external providerId must be cleared on native failover: {final_proj}"
         );
+        assert_eq!(final_proj["fallbackFrom"], "opencode-go/muse-ember-1.1");
+        assert_eq!(final_proj["fallbackModel"], "gemini-3.5-flash-lite");
+        assert_eq!(final_proj["fallbackKind"], "rate_limit");
+        assert_eq!(
+            final_proj["activityTimeline"]["blockId"],
+            "activity-timeline"
+        );
+        assert_eq!(
+            final_proj["activityTimeline"]["entries"][0]["status"],
+            "switched"
+        );
         assert_eq!(final_proj["content"], "Native answer after failover.");
+    }
+
+    #[test]
+    fn model_fallback_persists_incremental_patch_terminal_projection_and_recovery() {
+        let id = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: "conv-fb-persist".into(),
+            task_id: "conversation-attempt:att-fb-1".into(),
+            turn_id: "turn-fb-1".into(),
+            attempt_id: "att-fb-1".into(),
+        };
+        let proj = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new())
+            .with_turn_metadata(Some("gpt-6.3-astra".into()), None, None);
+
+        // 1. Round 1 starts and initializes projection.
+        let r1 = proj
+            .prepare(&id, &json!({"type": "round_start", "roundNum": 1}), None)
+            .unwrap();
+        assert_eq!(r1.projection["model"], "gpt-6.3-astra");
+
+        // 2. Primary fails quota and falls back to deepseek-v4.1-flash-1214.
+        let fb = proj
+            .prepare(
+                &id,
+                &json!({
+                    "type": "model_fallback",
+                    "fallbackFrom": "gpt-6.3-astra",
+                    "fallbackModel": "deepseek-v4.1-flash-1214",
+                    "fallbackKind": "quota",
+                    "fallbackReason": "quota: You have no credits remaining.",
+                    "fromProvider": "sub_credit_codex",
+                    "toProvider": "opencode_go",
+                    "emittedAt": 1_798_000_000_000_u64,
+                }),
+                None,
+            )
+            .unwrap();
+        let ops = fb
+            .patch_operations
+            .as_ref()
+            .expect("model_fallback must emit incremental patch ops");
+        assert!(
+            ops.iter()
+                .any(|op| op["path"] == json!(["fallbackFrom"]) && op["value"] == "gpt-6.3-astra"),
+            "missing fallbackFrom op: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| op["path"] == json!(["fallbackModel"])
+                && op["value"] == "deepseek-v4.1-flash-1214"),
+            "missing fallbackModel op: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| op["path"] == json!(["fallbackReason"])
+                && op["value"] == "quota: You have no credits remaining."),
+            "missing fallbackReason op: {ops:?}"
+        );
+        let timeline_op = ops
+            .iter()
+            .find(|op| op["path"] == json!(["activityTimeline"]))
+            .expect("missing activityTimeline op");
+        let entry = &timeline_op["value"]["entries"][0];
+        assert_eq!(entry["kind"], "model");
+        assert_eq!(entry["status"], "switched");
+        assert_eq!(entry["severity"], "warning");
+        assert_eq!(entry["summaryKey"], "activity.model.switched");
+        assert_eq!(entry["summaryArgs"]["from"], "gpt-6.3-astra");
+        assert_eq!(entry["summaryArgs"]["to"], "deepseek-v4.1-flash-1214");
+        assert_eq!(entry["detail"], "You have no credits remaining.");
+        assert_eq!(entry["reasonCode"], "quota");
+        assert_eq!(entry["providerId"], "opencode_go");
+        assert_eq!(entry["llmRound"], 0);
+        assert_eq!(
+            fb.event_payload["phase"]["detailKey"],
+            "activity.model.switched"
+        );
+        assert_eq!(
+            fb.event_payload["phase"]["model"],
+            "deepseek-v4.1-flash-1214"
+        );
+
+        // 3. Subsequent streaming delta, round_usage, and terminal done preserve fallback + timeline.
+        let _ = proj
+            .prepare(
+                &id,
+                &json!({"type": "delta", "content": "Fallback reply"}),
+                None,
+            )
+            .unwrap();
+        let _ = proj
+            .prepare(
+                &id,
+                &json!({
+                    "type": "round_usage",
+                    "roundNum": 1,
+                    "model": "deepseek-v4.1-flash-1214",
+                    "tag": "FALLBACK",
+                    "usage": {
+                        "prompt_tokens": 100,
+                        "completion_tokens": 20,
+                        "_dispatch": {
+                            "model": "deepseek-v4.1-flash-1214",
+                            "provider_id": "opencode_go"
+                        }
+                    }
+                }),
+                None,
+            )
+            .unwrap();
+        let done = proj
+            .prepare(
+                &id,
+                &json!({"type": "done", "finishReason": "stop"}),
+                Some(&json!({"status": "completed"})),
+            )
+            .unwrap();
+        assert_eq!(done.projection["fallbackFrom"], "gpt-6.3-astra");
+        assert_eq!(done.projection["fallbackModel"], "deepseek-v4.1-flash-1214");
+        assert_eq!(done.projection["fallbackKind"], "quota");
+        assert_eq!(
+            done.projection["fallbackReason"],
+            "quota: You have no credits remaining."
+        );
+        assert_eq!(
+            done.projection["activityTimeline"]["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 4. Checkpoint recovery restores prior fallback & timeline and coalesces identical re-entry.
+        let resumed = LiveProjection::new(5, 1, String::new(), String::new(), Vec::new())
+            .with_turn_metadata(Some("gpt-6.3-astra".into()), None, None)
+            .with_recovered_fallback_and_activity(
+                Some("gpt-6.3-astra".into()),
+                Some("deepseek-v4.1-flash-1214".into()),
+                Some("quota".into()),
+                Some("quota: You have no credits remaining.".into()),
+                done.projection.get("activityTimeline").cloned(),
+            );
+        let id2 = StorageIdentity {
+            attempt_id: "att-fb-2".into(),
+            task_id: "conversation-attempt:att-fb-2".into(),
+            ..id
+        };
+        let re_fb = resumed
+            .prepare(
+                &id2,
+                &json!({
+                    "type": "model_fallback",
+                    "fallbackFrom": "gpt-6.3-astra",
+                    "fallbackModel": "deepseek-v4.1-flash-1214",
+                    "fallbackKind": "quota",
+                    "fallbackReason": "quota: You have no credits remaining.",
+                    "toProvider": "opencode_go",
+                }),
+                None,
+            )
+            .unwrap();
+        let entries = re_fb.projection["activityTimeline"]["entries"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            entries.len(),
+            1,
+            "identical consecutive switch must coalesce"
+        );
+        assert_eq!(entries[0]["count"], 2);
     }
 
     #[test]

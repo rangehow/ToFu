@@ -151,3 +151,129 @@ describe('turn action decluttering (review action gating)', () => {
     expect(bgInjectedWithReview.map((a) => a.action)).not.toContain('review');
   });
 });
+
+describe('model fallback attribution and legacy FALLBACK round detection', () => {
+  it('surfaces persisted fallback metadata and activityTimeline switched block', () => {
+    const state = createTurnState('conv-fallback-live');
+    const turn = reply({
+      model: 'deepseek-v4.1-flash-1214',
+      providerId: 'opencode_go',
+      fallbackFrom: 'gpt-6.3-astra',
+      fallbackModel: 'deepseek-v4.1-flash-1214',
+      fallbackKind: 'quota',
+      fallbackReason: 'quota: You have no credits remaining.',
+      activityTimeline: {
+        blockId: 'activity-timeline',
+        version: 1,
+        entries: [{
+          id: 'model-fallback:att-1:1',
+          spanId: 'model-fallback:att-1:1',
+          seq: 1,
+          occurredAt: 1798000000000,
+          kind: 'model',
+          status: 'switched',
+          severity: 'warning',
+          count: 1,
+          summary: 'Model switched: gpt-6.3-astra → deepseek-v4.1-flash-1214',
+          summaryKey: 'activity.model.switched',
+          summaryArgs: { from: 'gpt-6.3-astra', to: 'deepseek-v4.1-flash-1214' },
+          detail: 'You have no credits remaining.',
+          reasonCode: 'quota',
+          action: 'fallback',
+          fromModel: 'gpt-6.3-astra',
+          toModel: 'deepseek-v4.1-flash-1214',
+          model: 'deepseek-v4.1-flash-1214',
+          providerId: 'opencode_go',
+          llmRound: 0,
+        }],
+      },
+    });
+    state.turnsById[turn.turnId] = turn;
+    state.laneOrder.main = [turn.turnId];
+
+    const vm = selectConversationViewModel(state).mainLane.turns[0];
+    expect(vm.metadata.fallback).toEqual({
+      from: 'gpt-6.3-astra',
+      model: 'deepseek-v4.1-flash-1214',
+      kind: 'quota',
+      reason: 'quota: You have no credits remaining.',
+    });
+    expect(vm.metadata.fallbackInTimeline).toBe(true);
+    expect(vm.blocks.some((b) => b.kind === 'activity-event'
+      && b.value.status === 'switched'
+      && b.value.detail === 'You have no credits remaining.')).toBe(true);
+  });
+
+  it('surfaces legacy FALLBACK-tagged turns using parent requested model without fabricating a reason', () => {
+    const state = createTurnState('my0z5ldtkik5a4');
+    const userTurn: TurnRecord = {
+      turnId: 'turn-human',
+      presentationId: 'turn-human',
+      conversationId: 'my0z5ldtkik5a4',
+      laneId: 'main',
+      ordinal: 0,
+      actor: 'human',
+      kind: 'input',
+      runId: '',
+      status: 'completed',
+      currentAttemptId: null,
+      createdAt: 1000,
+      updatedAt: 1000,
+      projectionRevision: 1,
+      settlement: {},
+      projection: {
+        content: 'check images',
+        contextSnapshot: {
+          blockId: 'turn-context',
+          snapshot: { model: 'gpt-6.3-astra' },
+        },
+      },
+    };
+    const assistantTurn: TurnRecord = {
+      ...reply({
+        model: 'deepseek-v4.1-flash-1214',
+        providerId: 'opencode_go',
+        lastRoundUsage: {
+          round: 12,
+          tag: 'FALLBACK',
+          model: 'deepseek-v4.1-flash-1214',
+          resolvedModel: 'deepseek-v4.1-flash-1214',
+          providerId: 'opencode_go',
+        },
+      }),
+      parentTurnId: 'turn-human',
+      ordinal: 1,
+    };
+    state.turnsById[userTurn.turnId] = userTurn;
+    state.turnsById[assistantTurn.turnId] = assistantTurn;
+    state.laneOrder.main = [userTurn.turnId, assistantTurn.turnId];
+
+    const vm = selectConversationViewModel(state).mainLane.turns[1];
+    expect(vm.metadata.fallback).toEqual({
+      from: 'gpt-6.3-astra',
+      model: 'deepseek-v4.1-flash-1214',
+    });
+    expect(vm.metadata.fallback?.reason).toBeUndefined();
+    expect(vm.metadata.fallbackInTimeline).toBe(false);
+  });
+
+  it('does not mark ordinary R1 turns as legacy fallback', () => {
+    const state = createTurnState('conv-normal');
+    const turn = reply({
+      model: 'gpt-6.3-astra',
+      lastRoundUsage: {
+        round: 1,
+        tag: 'R1',
+        model: 'gpt-6.3-astra',
+        resolvedModel: 'gpt-6.3-astra',
+        providerId: 'sub_credit_codex',
+      },
+    });
+    state.turnsById[turn.turnId] = turn;
+    state.laneOrder.main = [turn.turnId];
+
+    const vm = selectConversationViewModel(state).mainLane.turns[0];
+    expect(vm.metadata.fallback).toBeUndefined();
+    expect(vm.metadata.fallbackInTimeline).toBe(false);
+  });
+});

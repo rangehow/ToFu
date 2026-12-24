@@ -523,6 +523,11 @@ pub struct AdoptedRecoveryView {
     pub source_events: Vec<Value>,
     pub guidance: Option<AdoptedGuidance>,
     pub rolled_back: Vec<Value>,
+    pub prior_fallback_from: Option<String>,
+    pub prior_fallback_model: Option<String>,
+    pub prior_fallback_kind: Option<String>,
+    pub prior_fallback_reason: Option<String>,
+    pub prior_activity_timeline: Option<Value>,
     pub projection_revision: u64,
 }
 
@@ -2366,6 +2371,42 @@ pub fn verify_and_adopt_checkpoint(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let prior_proj_str = |key: &str| -> Option<String> {
+        turn_projection
+            .and_then(|projection| projection.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let prior_fallback_from = if rewound {
+        None
+    } else {
+        prior_proj_str("fallbackFrom")
+    };
+    let prior_fallback_model = if rewound {
+        None
+    } else {
+        prior_proj_str("fallbackModel")
+    };
+    let prior_fallback_kind = if rewound {
+        None
+    } else {
+        prior_proj_str("fallbackKind")
+    };
+    let prior_fallback_reason = if rewound {
+        None
+    } else {
+        prior_proj_str("fallbackReason")
+    };
+    let prior_activity_timeline = if rewound {
+        None
+    } else {
+        turn_projection
+            .and_then(|projection| projection.get("activityTimeline"))
+            .filter(|v| v.is_object())
+            .cloned()
+    };
     let mut guidance = None;
     let mut pending_messages = None;
     if lineage.successor_operation == "answer_guidance" {
@@ -2504,6 +2545,11 @@ pub fn verify_and_adopt_checkpoint(
         source_events,
         guidance,
         rolled_back,
+        prior_fallback_from,
+        prior_fallback_model,
+        prior_fallback_kind,
+        prior_fallback_reason,
+        prior_activity_timeline,
         projection_revision,
     })
 }

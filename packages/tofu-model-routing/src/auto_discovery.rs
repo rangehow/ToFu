@@ -2426,6 +2426,9 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
     let mut new_deployments: Vec<Value> = Vec::new();
     // (credential_id, creator_id, model_id)
     let mut new_grants: Vec<(String, String, String)> = Vec::new();
+    // Existing `oauth_codex` offerings previously marked `stale: true` that are
+    // now confirmed present in the live Codex accessible catalog.
+    let mut unstale_codex_pairs: BTreeSet<(String, (String, String))> = BTreeSet::new();
 
     for (access_id, provider_id) in accesses {
         let Some(conn_id) = primary_conn_by_access.get(&access_id).cloned() else {
@@ -2534,6 +2537,9 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
                 || existing_pending.contains(&wire_lower)
                 || existing_pending.contains(&mid.to_ascii_lowercase())
             {
+                if provider_id == "oauth_codex" {
+                    unstale_codex_pairs.insert((access_id.clone(), pair_lower.clone()));
+                }
                 // Repair orphaned enabled confirmed offerings (e.g., surfaced on
                 // `oauth_codex` before scoped-credential grant support) without
                 // ever touching disabled or revoked offerings.
@@ -2715,6 +2721,32 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
             report.changed = true;
         } else if grants_added {
             report.changed = true;
+        }
+    }
+
+    if !unstale_codex_pairs.is_empty() {
+        if let Some(offerings) = document
+            .as_object_mut()
+            .and_then(|d| d.get_mut("offerings"))
+            .and_then(Value::as_array_mut)
+        {
+            for offering in offerings.iter_mut().filter_map(Value::as_object_mut) {
+                if offering.get("stale").and_then(Value::as_bool) != Some(true) {
+                    continue;
+                }
+                let aid = py_text_or_empty(offering.get("provider_access_id"));
+                let Some(m) = offering.get("model").and_then(as_plain_object) else {
+                    continue;
+                };
+                let pair = (
+                    py_text_or_empty(m.get("creator_id")).to_ascii_lowercase(),
+                    py_text_or_empty(m.get("model_id")).to_ascii_lowercase(),
+                );
+                if unstale_codex_pairs.contains(&(aid, pair)) {
+                    offering.insert("stale".to_owned(), Value::Bool(false));
+                    report.changed = true;
+                }
+            }
         }
     }
 
@@ -3310,6 +3342,7 @@ pub fn apply_live_discovered_models(
     let mut new_offerings: Vec<Value> = Vec::new();
     let mut new_deployments: Vec<Value> = Vec::new();
     let mut new_grants: Vec<(String, String, String)> = Vec::new();
+    let mut live_confirmed_wires: BTreeSet<String> = BTreeSet::new();
 
     for raw_row in discovered_rows {
         if let Some(robj) = as_plain_object(raw_row) {
@@ -3336,6 +3369,7 @@ pub fn apply_live_discovered_models(
 
         let wire_lower = raw_wire.to_ascii_lowercase();
         if existing_wires.contains(&wire_lower) {
+            live_confirmed_wires.insert(wire_lower.clone());
             // Backfill missing non-revoked credential grants for live-confirmed
             // enabled offerings (e.g., `oauth_codex` credentials with
             // `codex_account_grants` whose active `/models` listing includes a
@@ -3818,6 +3852,42 @@ pub fn apply_live_discovered_models(
         }
     }
 
+    if !live_confirmed_wires.is_empty() {
+        let unstale_offering_ids: BTreeSet<String> = document
+            .get("deployments")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(as_plain_object)
+            .filter(|d| {
+                let w = py_text_or_empty(d.get("wire_model_id"))
+                    .trim()
+                    .to_ascii_lowercase();
+                live_confirmed_wires.contains(&w)
+            })
+            .map(|d| py_text_or_empty(d.get("offering_id")))
+            .filter(|oid| offering_ids.contains(oid))
+            .collect();
+        if !unstale_offering_ids.is_empty() {
+            if let Some(offerings) = document
+                .as_object_mut()
+                .and_then(|d| d.get_mut("offerings"))
+                .and_then(Value::as_array_mut)
+            {
+                for off in offerings.iter_mut().filter_map(Value::as_object_mut) {
+                    if off.get("stale").and_then(Value::as_bool) != Some(true) {
+                        continue;
+                    }
+                    let oid = py_text_or_empty(off.get("offering_id"));
+                    if unstale_offering_ids.contains(&oid) {
+                        off.insert("stale".to_owned(), Value::Bool(false));
+                        report.changed = true;
+                    }
+                }
+            }
+        }
+    }
+
     // Non-destructively backfill newly available upstream reasoning ladders,
     // context limits, and pricing onto existing `pending_metadata` models and
     // their offerings when `public_registry` is available.
@@ -4220,9 +4290,8 @@ mod tests {
             );
         }
 
-        // Reachable `gpt-6-luna` surfaces on `oauth_codex`, while the
-        // endpoint-unsupported `gpt-6.3-astra` is never surfaced and explicitly
-        // revoked `gpt-6.2-sol` is NEVER resurrected.
+        // Live-catalog `gpt-6.3-astra` and `gpt-6-luna` surface on `oauth_codex`,
+        // while explicitly revoked `gpt-6.2-sol` is NEVER resurrected.
         let codex_offerings: Vec<&Value> = doc["offerings"]
             .as_array()
             .unwrap()
@@ -4232,13 +4301,13 @@ mod tests {
         assert!(codex_offerings
             .iter()
             .any(|o| o["model"]["model_id"] == "gpt-6-luna" && o["enabled"] == true));
-        assert!(!codex_offerings
+        assert!(codex_offerings
             .iter()
-            .any(|o| o["model"]["model_id"] == "gpt-6.3-astra"));
+            .any(|o| o["model"]["model_id"] == "gpt-6.3-astra" && o["enabled"] == true));
         assert!(!codex_offerings
             .iter()
             .any(|o| o["model"]["model_id"] == "gpt-6.2-sol"));
-        assert!(!doc["credentials"][1]["authorization"]["models"]
+        assert!(doc["credentials"][1]["authorization"]["models"]
             .as_array()
             .unwrap()
             .iter()
@@ -4634,21 +4703,21 @@ mod tests {
             .as_array()
             .unwrap();
         assert!(
-            !grants
+            grants
                 .iter()
                 .any(|g| g["creator_id"] == "openai" && g["model_id"] == "gpt-6.3-astra"),
-            "endpoint-unsupported gpt-6.3-astra must NOT be granted on scoped Codex credential"
+            "live-catalog gpt-6.3-astra must be granted on scoped Codex credential"
         );
         let astra_off = doc["offerings"]
             .as_array()
             .unwrap()
             .iter()
             .find(|o| o["offering_id"] == "off_cur_astra")
-            .expect("orphaned astra offering retained");
-        assert_eq!(
+            .expect("astra offering retained");
+        assert_ne!(
             astra_off["stale"],
             json!(true),
-            "orphaned unsupported astra offering must be staled"
+            "live-catalog astra offering must stay callable (not stale)"
         );
         assert!(
             grants
@@ -4703,10 +4772,10 @@ mod tests {
             "live discovered Codex model must be granted on scoped Codex credential"
         );
         assert!(
-            !grants_after
+            grants_after
                 .iter()
                 .any(|g| g["creator_id"] == "openai" && g["model_id"] == "gpt-6.3-astra"),
-            "live discovery must never grant endpoint-unsupported gpt-6.3-astra on oauth_codex"
+            "live discovery must grant live-listed gpt-6.3-astra on oauth_codex"
         );
 
         // Second reconcile is idempotent.
@@ -5089,6 +5158,9 @@ mod tests {
             inference_profile: None,
             metadata_provenance: Some("official_catalog".into()),
         }];
+        // Mark `off_codex_astra` stale first to verify reconciliation un-stales it
+        // once live `codex_curated` lists `gpt-6.3-astra`.
+        doc["offerings"][0]["stale"] = json!(true);
         let report = reconcile_document_with_builtin_and_curated_scoped(
             &mut doc,
             &snapshot,
@@ -5109,8 +5181,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             codex_off["stale"],
-            json!(true),
-            "oauth_codex unsupported model must be non-callable"
+            json!(false),
+            "oauth_codex offering confirmed by live catalog must be un-staled"
         );
         let credit_off = doc["offerings"]
             .as_array()
@@ -5132,7 +5204,7 @@ mod tests {
                     && o["model"]["model_id"] == "gpt-6.3-astra")
                 .count(),
             1,
-            "reconcile must not surface an oauth_codex offering for gpt-6.3-astra"
+            "reconcile must not duplicate existing oauth_codex offering for gpt-6.3-astra"
         );
         let report2 = reconcile_document_with_builtin_and_curated_scoped(
             &mut doc,

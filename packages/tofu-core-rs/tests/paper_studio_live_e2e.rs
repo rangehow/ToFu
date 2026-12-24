@@ -308,6 +308,7 @@ fn live_opencode_acp_paper_opening() {
         text: format!("No tools or file access. Return only one JSON object with plain text, no TeX or markdown. Write an English methods note opening on why rankings reverse, and when to use each average. Use the same short input label on both paths. Include each pair of percentages and its winner on its path. No caption prefix. Use only these observations.\n{source}\nSchema\n{schema}"),
         workspace,
         approval_policy: "never".into(),
+        local_images: Vec::new(),
         metadata: Default::default(),
     };
     let result = runtime.run_turn(&session, &request, &mut |_| {});

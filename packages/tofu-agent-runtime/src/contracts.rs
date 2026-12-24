@@ -436,6 +436,8 @@ pub struct TurnRequest {
     #[serde(default = "default_approval_policy")]
     pub approval_policy: String,
     #[serde(default)]
+    pub local_images: Vec<String>,
+    #[serde(default)]
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
 
@@ -453,6 +455,9 @@ impl TurnRequest {
             "never" | "on-request" | "untrusted"
         ) {
             return Err(RuntimeError::invalid("unsupported approval policy"));
+        }
+        if self.local_images.iter().any(|path| path.trim().is_empty()) {
+            return Err(RuntimeError::invalid("local image path must be nonempty"));
         }
         Ok(())
     }
@@ -675,6 +680,7 @@ mod tests {
                 model: String::new(),
                 workspace: String::new(),
                 approval_policy: policy.to_string(),
+                local_images: Vec::new(),
                 metadata: BTreeMap::new(),
             };
             assert_eq!(req.validate(), Ok(()));
@@ -684,6 +690,7 @@ mod tests {
             model: String::new(),
             workspace: String::new(),
             approval_policy: "never".to_string(),
+            local_images: Vec::new(),
             metadata: BTreeMap::new(),
         };
         assert_eq!(
@@ -695,11 +702,24 @@ mod tests {
             model: String::new(),
             workspace: String::new(),
             approval_policy: "always".to_string(),
+            local_images: Vec::new(),
             metadata: BTreeMap::new(),
         };
         assert_eq!(
             bad_policy.validate(),
             Err(RuntimeError::invalid("unsupported approval policy"))
+        );
+        let blank_image = TurnRequest {
+            text: "hello".to_string(),
+            model: String::new(),
+            workspace: String::new(),
+            approval_policy: "never".to_string(),
+            local_images: vec!["  ".to_string()],
+            metadata: BTreeMap::new(),
+        };
+        assert_eq!(
+            blank_image.validate(),
+            Err(RuntimeError::invalid("local image path must be nonempty"))
         );
     }
 

@@ -41,6 +41,7 @@ members = [
     "packages/tofu-storage-client",
     "packages/tofu-tasks",
     "packages/tofu-turn-lifecycle",
+    "packages/tofu-visual",
     "packages/tofu-xtask",
     "plugins/tofu-trading",
 ]

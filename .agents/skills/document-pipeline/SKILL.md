@@ -183,6 +183,12 @@ evidence (runs/claims/selection are protected fields).
 
 ## 5. Conference talk
 
-`produce_slides` with the delivered paper as `material` produces a native
-editable PPTX with the paper's own figures; do not re-derive numbers from
-memory when the manuscript exists.
+Use `slides_workshop` (autonomous multi-candidate authoring with `contracts/slide_exemplar_pack_v1.json`,
+independent Dual-Channel Visual Jury, and monotonic refinement) or `produce_slides` with
+the delivered paper as `source_evidence`/`material` to produce a native editable PPTX.
+Embed the paper's own figures losslessly via `layout: "figure_embed"` (referencing
+`paper/figures/*.pptd.json` or `.html` with automatic dark/light theme-token remapping
+and `data-region` reveal animations), use `layout: "html_diagram"` for custom vector
+slides, and run `slides_qa(visual_audit=true)` to verify layout, numeric provenance,
+and visual craft before delivery. Do not re-derive numbers from memory when the
+manuscript exists.

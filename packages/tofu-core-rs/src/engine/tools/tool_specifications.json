@@ -4361,7 +4361,7 @@
     "type": "function",
     "function": {
       "name": "produce_slides",
-      "description": "Compose and export a fully editable native OOXML PPTX presentation + <stem>.pptd.json live-edit sidecar + automatic pptx_qa. Accepts high-level semantic slides[] (12 layouts, native charts/tables/components, speaker notes, PresentationML motion) OR raw PPTD deck{theme, pages}, OR single {page} for HTML preview.",
+      "description": "Compose and export a fully editable native OOXML PPTX presentation + <stem>.pptd.json live-edit sidecar + automatic single-pass Chromium CDP layout QA & deterministic auto-repair + optional ExactDecimal numeric grounding + pptx_qa. Accepts high-level semantic slides[] (16 layouts including freeform native-OOXML `html_diagram` & lossless paper-to-slide `figure_embed`, native charts/tables/components, `{{MATH:...}}` Computer Modern LaTeX equations, 300+ `{{ICON:...}}` flat duotone icons, speaker notes, PresentationML motion) OR raw PPTD deck{theme, pages}, OR single {page} for HTML preview.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4414,6 +4414,8 @@
                     "process",
                     "quote",
                     "code_demo",
+                    "html_diagram",
+                    "figure_embed",
                     "content",
                     "closing"
                   ]
@@ -4480,6 +4482,18 @@
                 "image": {
                   "type": "string"
                 },
+                "html": {
+                  "type": "string",
+                  "description": "HTML+CSS+SVG vector diagram source for `html_diagram` slides (supports `{{MATH:...}}`, `{{ICON:...}}`, `data-region`, `<table>`, SVG arrows; compiled into 100% native editable OOXML)."
+                },
+                "figure_path": {
+                  "type": "string",
+                  "description": "Workspace-relative path to a paper figure `.pptd.json`/`.pptx`/`.html` for lossless `figure_embed` slides."
+                },
+                "remap_theme_tokens": {
+                  "type": "boolean",
+                  "description": "Remap embedded paper figure colors onto slide theme tokens (`$bg`/`$ink`/`$primary`/`$accent`, default true)."
+                },
                 "notes": {
                   "type": "string",
                   "description": "Speaker notes embedded in PPTX and reusable for narration TTS."
@@ -4506,6 +4520,18 @@
           },
           "lang": {
             "type": "string"
+          },
+          "source_evidence": {
+            "type": "string",
+            "description": "Optional authoritative text/metrics for deterministic ExactDecimal numeric provenance checking across all slides."
+          },
+          "auto_repair": {
+            "type": "boolean",
+            "description": "Apply deterministic zero-LLM CJK line-break and geometry relayout repairs monotonically during CDP layout QA (default true)."
+          },
+          "skip_layout_qa": {
+            "type": "boolean",
+            "description": "Skip headless Chromium CDP layout QA (default false)."
           }
         }
       }
@@ -5670,7 +5696,7 @@
     "type": "function",
     "function": {
       "name": "slides_qa",
-      "description": "Inspect an exported PPTX presentation file for slide count, XML integrity, editable sidecar manifest, review_context projection, font/layout issues, and readability.",
+      "description": "Inspect an exported PPTX presentation file for OOXML integrity, editable sidecar manifest, review_context projection, single-pass Chromium CDP DOM layout QA (WCAG 2.1 contrast, ink overlaps, CJK line breaks, SVG arrow CTM, whitespace ratio, optional ExactDecimal numeric grounding), and optional independent multi-model Dual-Channel Visual Jury auditing (`visual_audit: true`).",
       "parameters": {
         "type": "object",
         "required": [
@@ -5689,6 +5715,126 @@
           },
           "request": {
             "type": "string"
+          },
+          "source_evidence": {
+            "type": "string",
+            "description": "Optional authoritative text/metrics for ExactDecimal numeric grounding and Visual Jury faithfulness checks."
+          },
+          "visual_audit": {
+            "type": "boolean",
+            "description": "Run independent multi-model Dual-Channel Visual Jury (Blind Comprehension + Craft + Evidence Faithfulness + Exemplar Alignment) and persist `.tofu/slides_visual_audits.json`."
+          },
+          "brief": {
+            "type": "string",
+            "description": "Presentation brief / intended message for Visual Jury evaluation."
+          },
+          "exemplar_pack": {
+            "type": "string",
+            "enum": [
+              "executive_editorial",
+              "academic_keynote",
+              "technical_architecture"
+            ]
+          },
+          "skip_layout_qa": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "slides_workshop": {
+    "type": "function",
+    "function": {
+      "name": "slides_workshop",
+      "description": "Autonomous 4-stage flagship Slide Deck Workshop: (Stage 0) resolves slide exemplar pack (`contracts/slide_exemplar_pack_v1.json`) & creative plan; (Stage 1) generates K=2-3 contrasting editable deck candidates in parallel supporting `html_diagram`, lossless paper-to-slide `figure_embed`, `{{MATH:...}}`, and 300+ `{{ICON:...}}`, compiling each through single-pass Chromium CDP layout QA + zero-LLM deterministic auto-repair + ExactDecimal numeric grounding; (Stage 2) convenes an independent multi-model Dual-Channel Visual Jury over rendered contact sheets; (Stage 3) runs strictly monotonic surgical slide/element refinement rounds; (Stage 4) publishes editable `.pptx` + `.pptd.json` + undo history + `.tofu/slides_workshop/<stem>/manifest.json` + `.tofu/slides_visual_audits.json`.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "out_path",
+          "topic"
+        ],
+        "properties": {
+          "out_path": {
+            "type": "string",
+            "description": "Workspace-relative `.pptx` output path (e.g. `slides/keynote.pptx`)."
+          },
+          "topic": {
+            "type": "string",
+            "description": "Presentation title or core thesis."
+          },
+          "brief": {
+            "type": "string",
+            "description": "Detailed narrative requirements, audience, and key messages."
+          },
+          "page_count": {
+            "type": "integer",
+            "description": "Target number of slides (default 8)."
+          },
+          "size": {
+            "type": "string",
+            "description": "Canvas aspect or dimensions (default `16:9`)."
+          },
+          "scenario": {
+            "type": "string",
+            "description": "Scenario or audience hint (e.g. `academic-research`, `tech-engineering`, `executive`)."
+          },
+          "exemplar_pack": {
+            "type": "string",
+            "enum": [
+              "executive_editorial",
+              "academic_keynote",
+              "technical_architecture"
+            ]
+          },
+          "theme_preset": {
+            "type": "string",
+            "enum": [
+              "editorial_ink",
+              "midnight_tech",
+              "executive_navy",
+              "warm_studio",
+              "academic_slate",
+              "botanical_calm",
+              "minimal_swiss",
+              "obsidian_gold"
+            ]
+          },
+          "source_evidence": {
+            "type": "string",
+            "description": "Authoritative source notes, paper excerpts, or verified metrics for ExactDecimal grounding and faithfulness auditing."
+          },
+          "figure_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional workspace paths to paper figure `.pptd.json`/`.pptx`/`.html` files to embed losslessly as native vector `figure_embed` slides."
+          },
+          "candidates": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3,
+            "description": "Number of contrasting initial deck candidates to generate in parallel (default 2)."
+          },
+          "max_refinement_rounds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 3,
+            "description": "Maximum monotonic surgical refinement rounds (default 2)."
+          },
+          "jury_size": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3,
+            "description": "Target independent vision judge models for Dual-Channel Visual Jury (default 2)."
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional preferred vision model IDs."
           }
         }
       }

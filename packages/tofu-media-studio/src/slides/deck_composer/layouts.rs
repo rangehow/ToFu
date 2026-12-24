@@ -28,6 +28,23 @@ pub(super) fn infer_semantic_layout(
     {
         return explicit;
     }
+    if page
+        .get("figure_path")
+        .or_else(|| page.get("figure_pptd"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return "figure_embed".to_owned();
+    }
+    if page
+        .get("html")
+        .or_else(|| page.get("diagram_html"))
+        .or_else(|| page.get("svg"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return "html_diagram".to_owned();
+    }
     if page.get("chart").is_some_and(Value::is_object) {
         return "chart_insight".to_owned();
     }
@@ -910,6 +927,114 @@ pub(super) fn compile_semantic_page(
                     ));
                 }
             }
+        }
+        "html_diagram" | "figure_embed" => {
+            let full_bleed = page_obj
+                .get("full_bleed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let top = if full_bleed {
+                h * 0.04
+            } else {
+                add_header_chrome(
+                    &mut elements,
+                    w,
+                    h,
+                    &kicker,
+                    &title,
+                    &subtitle,
+                    page_idx,
+                    total_pages,
+                )
+            };
+            let has_footer = !footer_note.is_empty();
+            let has_side_bullets = !bullets.is_empty() && !full_bleed;
+            let bottom_y = if has_footer { h * 0.80 } else { h * 0.90 };
+            let body_h = (bottom_y - top).max(200.0);
+            let gap = w * 0.025;
+            let diag_w = if has_side_bullets {
+                content_w * 0.64
+            } else if full_bleed {
+                w - w * 0.04
+            } else {
+                content_w
+            };
+            let diag_x = if full_bleed { w * 0.02 } else { margin_x };
+
+            if has_side_bullets {
+                let rx = diag_x + diag_w + gap;
+                let rw = content_w - diag_w - gap;
+                elements.push(make_shape_el(
+                    "diagram-insight-panel",
+                    (rx, top, rw, body_h),
+                    "roundRect",
+                    "$bg",
+                    Some("$hairline"),
+                    None,
+                ));
+                elements.push(make_text_el(
+                    "diagram-insight-heading",
+                    (rx + rw * 0.07, top + body_h * 0.05, rw * 0.86, h * 0.055),
+                    compact_ws(&py_str_or_empty(page_obj.get("insight_title")), 80)
+                        .if_empty_then("Key Takeaways"),
+                    "$body",
+                    ("left", "middle"),
+                    &[
+                        ("bold", json!(true)),
+                        ("color", json!("$primary")),
+                        ("fontSize", json!(19)),
+                    ],
+                ));
+                elements.push(make_text_el(
+                    "diagram-insight-body",
+                    (
+                        rx + rw * 0.07,
+                        top + body_h * 0.19,
+                        rw * 0.86,
+                        body_h * 0.76,
+                    ),
+                    bullet_rich_html(&bullets),
+                    "$body",
+                    ("left", "top"),
+                    &[("fontSize", json!(16))],
+                ));
+                reveal_ids.push("diagram-insight-body".into());
+            }
+            if has_footer {
+                elements.push(make_shape_el(
+                    "diagram-takeaway-bar",
+                    (margin_x, bottom_y + h * 0.018, 5.0, h * 0.075),
+                    "rect",
+                    "$accent",
+                    None,
+                    None,
+                ));
+                elements.push(make_text_el(
+                    "diagram-takeaway",
+                    (
+                        margin_x + 18.0,
+                        bottom_y + h * 0.018,
+                        content_w - 18.0,
+                        h * 0.075,
+                    ),
+                    footer_note.clone(),
+                    "$body",
+                    ("left", "middle"),
+                    &[
+                        ("bold", json!(true)),
+                        ("fontSize", json!(15)),
+                        ("color", json!("$primary")),
+                    ],
+                ));
+            }
+            // Transient placeholder consumed by `compile_deck_spec_with_assets` to
+            // extract native editable vector primitives from HTML/SVG or a paper figure.
+            elements.push(json!({
+                "__visual_slot__": {
+                    "kind": layout,
+                    "bounds": [diag_x, top, diag_w, body_h],
+                }
+            }));
         }
         "closing" => {
             elements.push(make_shape_el(

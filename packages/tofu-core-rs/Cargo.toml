@@ -53,6 +53,7 @@ tofu-compaction = { path = "../tofu-compaction" }
 tofu-orchestration = { path = "../tofu-orchestration" }
 tofu-research = { path = "../tofu-research" }
 tofu-paper = { path = "../tofu-paper" }
+tofu-visual = { path = "../tofu-visual" }
 tofu-business-domains = { path = "../tofu-business-domains" }
 tofu-scheduler = { path = "../tofu-scheduler" }
 tofu-tasks = { path = "../tofu-tasks" }

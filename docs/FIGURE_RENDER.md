@@ -121,18 +121,25 @@ Error codes: `invalid_request`, `missing_height`, `unknown_palette`,
 `converter_unavailable`, `unsupported_backend`, `renderer_failed`,
 `invalid_output`, `unexpected_page_count`, `page_size_mismatch`, `io_error`.
 
-## 4-Category Blueprint Composer & Real Computer Modern LaTeX Math
+## 4-Category Blueprint Composer, Shared `tofu-visual` Substrate & Real Computer Modern LaTeX Math
 
-Built on top of `figure_render`:
+Built on top of `tofu-visual` and `tofu-browser::visual_session` (see [`UNIFIED_VISUAL_PIPELINE.md`](UNIFIED_VISUAL_PIPELINE.md)):
 
-- **`packages/tofu-research/src/research/figure_math.rs`**: expands
-  `{{MATH:<latex>[|<pt>][|<hex>]}}` macros anywhere inside `compose_figure`,
-  `compose_diagram`, `render_html`, and `render_svg` through a batched
-  single-pass `latex` + `dvisvgm --no-fonts --exact-bbox --page=1-N` pipeline
-  with process-local caching, safe-TeX macro guards, and styled serif fallback
-  when TeX/dvisvgm is absent. Every equation, axis label, and symbol renders
-  as genuine Computer Modern vector `<path>` outlines with zero Unicode math
-  hacks (`≥`, `≤`, `→`, `−`) or ASCII math (`O(1)`, `g=.`).
+- **Single-pass isolated CDP (`render_figure_bundle`)**: renders the vector PDF,
+  runs the unified DOM/WCAG-contrast/arrow-CTM/whitespace audit, applies
+  deterministic zero-LLM CSS auto-repairs monotonically when needed, and
+  optionally extracts the editable `VisualScene` (including native `Table`,
+  semantic `PaletteTokens`, and `data-region` metadata) in ONE Chromium session.
+- **`packages/tofu-visual/src/math.rs`** (re-exported via `packages/tofu-research/src/research/figure_math.rs`):
+  expands `{{MATH:<latex>[|<pt>][|<hex>]}}` macros anywhere inside paper figures
+  AND slide decks through a batched single-pass `latex` + `dvisvgm --no-fonts
+  --exact-bbox --page=1-N` pipeline with process-local caching, safe-TeX macro
+  guards, and styled serif fallback when TeX/dvisvgm is absent. Every equation,
+  axis label, and symbol renders as genuine Computer Modern vector `<path>`
+  outlines with zero Unicode math hacks (`≥`, `≤`, `→`, `−`) or ASCII math
+  (`O(1)`, `g=.`).
+- **`packages/tofu-visual/src/icons.rs`** (re-exported via `figure_studio.rs`):
+  single authority for 304+ flat duotone vector icons (`{{ICON:<name>[:<tone|#hex>][:<px>]}}`).
 - **`packages/tofu-research/src/research/figure_blueprints.rs`**: Academic
   Editorial Design System (`Editorial` | `Nature` | `OkabeIto` | `Acl`) and
   unified `FigureBlueprintSpec` (`paper_figure(action='compose_figure')`)

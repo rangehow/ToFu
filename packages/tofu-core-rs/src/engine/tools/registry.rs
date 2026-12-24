@@ -374,7 +374,8 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "paper_audit"
         | "paper_panel_review"
         | "paper_novelty_audit"
-        | "venue_submission_policy" => Some(ToolRoute::Native),
+        | "venue_submission_policy"
+        | "slides_workshop" => Some(ToolRoute::Native),
         "paper_search" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Paper,
             op: "paper_search",

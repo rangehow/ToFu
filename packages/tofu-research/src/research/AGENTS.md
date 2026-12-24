@@ -39,9 +39,11 @@ planning, and writing-craft quality evaluation (`docs/DOCUMENT_PIPELINE.md`,
     identity across restarts.
 - **Manuscript, venue & quality evaluation**:
   - `document.rs` (longform document structure & sections), `figures.rs`
-    (figure specs & provenance), `figure_render.rs` (deterministic HTML/SVG ->
-    vector PDF figure workshop, receipt + house-style audit; CLI
-    `../bin/figure_render.rs`), `venue.rs` + `venue_catalog.json` (pinned
+    (figure specs & provenance), `figure_render.rs` (single-pass isolated CDP
+    HTML/SVG -> vector PDF + DOM QA + `VisualScene` bundle on `tofu-visual`;
+    CLI `../bin/figure_render.rs`), `figure_math.rs` & `figure_studio.rs`
+    (thin facades over `tofu-visual` Computer Modern math & 304+ flat icons),
+    `venue.rs` + `venue_catalog.json` (pinned
     edition templates & venue conformance rules), `venue_migrate.rs` (pure-Rust
     cross-conference LaTeX template migration, float adaptation, and section
     reconciliation), `writing_craft.rs`,

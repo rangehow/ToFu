@@ -220,6 +220,12 @@ pub(super) fn reexport_sidecar_deck(
     sidecar_path: &Path,
     deck: &Value,
 ) -> RpcResult<(Value, Value)> {
+    let existing_assets = std::fs::read_to_string(sidecar_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|doc| doc.get("resolved_assets").cloned())
+        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()));
+
     let mut export_payload = json!({
         "out_path": pptx_path.to_string_lossy(),
         "deck": deck,
@@ -227,15 +233,21 @@ pub(super) fn reexport_sidecar_deck(
     });
     // Resolve local pictures relative to this copy, without persisting a machine path.
     export_payload["deck"]["root"] = json!(media_root(deck, sidecar_path));
+    if let Some(ref assets) = existing_assets {
+        export_payload["resolved_assets"] = assets.clone();
+    }
     let export_res = write_pptx_package(&export_payload)?;
     let expected = deck.get("pages").and_then(Value::as_array).map(Vec::len);
     let qa = inspect_pptx_package(&pptx_path.to_string_lossy(), expected);
-    let sidecar_doc = json!({
+    let mut sidecar_doc = json!({
         "contract_version": "tofu.pptd/v1",
         "pptx_path": pptx_path.to_string_lossy(),
         "deck": deck,
         "pptx_qa": qa,
     });
+    if let Some(assets) = existing_assets {
+        sidecar_doc["resolved_assets"] = assets;
+    }
     let bytes = serde_json::to_vec_pretty(&sidecar_doc)
         .map_err(|e| RpcError::runtime_error(e.to_string()))?;
     atomic_write_bytes(sidecar_path, &bytes).map_err(RpcError::runtime_error)?;
@@ -1090,6 +1102,7 @@ pub fn inspect_deck_manifest(path: &Path) -> RpcResult<Value> {
                     "layout": py_str_or_empty(p.get("pageType")),
                     "background": bg_color,
                     "notes": py_str_or_empty(p.get("notes")),
+                    "motion": p.get("motion").cloned().unwrap_or(Value::Null),
                     "elements": elements,
                 })
             })

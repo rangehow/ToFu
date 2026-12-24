@@ -1,0 +1,22 @@
+[package]
+name = "tofu-visual"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Unified visual production substrate shared by slide decks and academic paper figures: LaTeX Computer Modern SVG math, 314 flat duotone icons, editable VisualScene IR, single-pass DOM/contrast/arrow QA, ExactDecimal numeric grounding, region-scoped patching, and domain-parametric Visual Jury convergence."
+publish = false
+
+[lib]
+name = "tofu_visual"
+crate-type = ["rlib"]
+
+[dependencies]
+tofu-browser = { path = "../tofu-browser" }
+tofu-bytes-util = { path = "../tofu-bytes-util" }
+regex.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+
+[lints]
+workspace = true

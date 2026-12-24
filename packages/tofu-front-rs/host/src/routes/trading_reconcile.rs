@@ -27,11 +27,11 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use tofu_bytes_util::sha256_hex;
-use tofu_storage_client::contract::{trading_row_key, TRADING_GET, TRADING_PUT};
-use tofu_trading::reconcile::{
+use tofu_contracts::trading_reconcile::{
     compute_adoption_summary, compute_reconcile_plan, compute_slippage_bps, validate_target_weight,
     ActionRecord, ActualPosition, ReconcilePolicy, TargetAllocation,
 };
+use tofu_storage_client::contract::{trading_row_key, TRADING_GET, TRADING_PUT};
 
 const CONFIG_TABLE: &str = "trading_user_config";
 const TARGETS_CONFIG_KEY: &str = "reconcile_targets";

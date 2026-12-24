@@ -4,14 +4,7 @@ use crate::SimulationError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AssetKind {
-    Stock,
-    Etf,
-    Bond,
-    Fund,
-}
+pub use tofu_contracts::trading_reconcile::AssetKind;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -184,22 +177,7 @@ impl FeeSchedule {
 }
 
 pub fn classify(code: &str) -> AssetKind {
-    if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
-        return AssetKind::Fund;
-    }
-    match &code[..2] {
-        "60" | "68" => AssetKind::Stock,
-        "51" | "15" | "16" => AssetKind::Etf,
-        "11" | "12" => AssetKind::Bond,
-        "00" if code.starts_with("000")
-            || code.starts_with("002")
-            || (code.starts_with("001") && code.as_bytes()[3] >= b'8') =>
-        {
-            AssetKind::Stock
-        }
-        "30" if code.starts_with("300") || code.starts_with("301") => AssetKind::Stock,
-        _ => AssetKind::Fund,
-    }
+    tofu_contracts::trading_reconcile::classify_symbol(code)
 }
 
 #[derive(Default)]

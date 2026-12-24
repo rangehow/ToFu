@@ -3,7 +3,7 @@
 //! `registry::ActionContract.from_document`.
 
 use serde_json::{json, Value};
-use tofu_business_domains::automations::definitions_and_events::validate_action_contract_doc;
+use tofu_contracts::automation_action::validate_action_contract_doc;
 
 use super::py::{
     check_json_bounds, clock_ahead, concat, get_or_none, item, item_by, iterate, or_empty, owner_prefix, seconds,

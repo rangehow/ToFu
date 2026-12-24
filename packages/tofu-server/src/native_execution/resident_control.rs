@@ -45,15 +45,13 @@ impl NativeExecution {
         }
         let valid = match (result_flag, result[result_flag].as_bool()) {
             ("resolved", Some(true)) if scoped_guidance => {
-                result.as_object().is_some_and(|row| row.len() == 2)
-                    && result["acceptance"]
-                        .as_object()
-                        .is_some_and(|receipt| receipt.len() == 2)
+                result.is_object()
+                    && result["acceptance"].is_object()
                     && result["acceptance"]["conversationRevision"].is_u64()
                     && result["acceptance"]["idempotentReplay"].is_boolean()
             }
-            ("resolved", Some(true)) => result.as_object().is_some_and(|row| row.len() == 1),
-            ("aborted", Some(true)) => result.as_object().is_some_and(|row| row.len() == 1),
+            ("resolved", Some(true)) => result.is_object(),
+            ("aborted", Some(true)) => result.is_object(),
             ("known", Some(true)) if method == "swarm_status" => Self::valid_swarm_status(&result),
             ("stopped", Some(true)) => result["status"] == "stopped",
             ("stopped", Some(false)) => {

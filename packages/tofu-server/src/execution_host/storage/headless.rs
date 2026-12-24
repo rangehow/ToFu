@@ -201,13 +201,17 @@ impl NativeEnginePortsFactory {
                     detail: "Headless model routing requires configured storage.".into(),
                 })?;
         let config = self.model_routing_config_dir();
-        let oauth = OAuthTokenManager::new(
-            Arc::new(Arc::clone(client)),
-            Arc::new(RustlsOAuthRefreshTransport {
-                web_config: Default::default(),
-            }),
-            SecretKeySource::ConfigDir(config.clone()),
-        );
+        let oauth = self
+            .oauth_manager_for_owner(task.identity.owner_user_id)
+            .unwrap_or_else(|| {
+                OAuthTokenManager::new(
+                    Arc::new(Arc::clone(client)),
+                    Arc::new(RustlsOAuthRefreshTransport {
+                        web_config: Default::default(),
+                    }),
+                    SecretKeySource::ConfigDir(config.clone()),
+                )
+            });
         let resolver = StorageProviderResolver::for_storage_client(Arc::clone(client), config)
             .with_oauth_manager(oauth);
         let resolved =

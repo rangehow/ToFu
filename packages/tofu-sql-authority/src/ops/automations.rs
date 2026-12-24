@@ -16,7 +16,7 @@ pub(crate) mod control_flow;
 mod definitions;
 mod events;
 mod py;
-mod pyjson;
+use super::pyjson;
 mod responsibility;
 mod runs;
 mod schema;

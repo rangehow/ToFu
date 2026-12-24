@@ -36,6 +36,7 @@ pub mod plugins;
 pub mod project_brain;
 pub mod project_dispatch;
 pub mod providers;
+pub mod pyjson;
 pub mod queue;
 pub mod research;
 pub mod scheduler;

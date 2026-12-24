@@ -142,6 +142,8 @@ pub(crate) fn approve(
         .as_str()
         .ok_or_else(|| integrity("invalid approval action"))?;
     let action = &run["actions"][action_id];
+    let _validated_action = tofu_contracts::automation_action::validate_action_contract_doc(action)
+        .map_err(|error| invalid(&error.message))?;
     runs::validate_principal(
         &json!({"principal":req.actor_principal,
         "actions":{action_id:action}}),

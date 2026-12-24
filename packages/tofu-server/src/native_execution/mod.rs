@@ -72,6 +72,7 @@ pub struct NativeExecution {
     pub(super) compaction_storage: Option<(Arc<tofu_storage_client::StorageV2Client>, PathBuf)>,
     pub(super) compaction_network: Mutex<Option<Arc<NativeNetworkBinding>>>,
     pub(super) circuit_breaker: Arc<ProviderCircuitBreaker>,
+    pub(super) oauth_factory: Option<Arc<crate::execution_host::NativeEnginePortsFactory>>,
     pub(super) oauth_manager: Mutex<Option<Arc<OAuthTokenManager>>>,
 }
 
@@ -86,8 +87,25 @@ impl NativeExecution {
             compaction_storage: None,
             compaction_network: Mutex::new(None),
             circuit_breaker: ProviderCircuitBreaker::new(3, std::time::Duration::from_secs(30)),
+            oauth_factory: None,
             oauth_manager: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_circuit_breaker(
+        mut self,
+        circuit_breaker: Arc<ProviderCircuitBreaker>,
+    ) -> Self {
+        self.circuit_breaker = circuit_breaker;
+        self
+    }
+
+    pub(crate) fn with_oauth_factory(
+        mut self,
+        factory: Arc<crate::execution_host::NativeEnginePortsFactory>,
+    ) -> Self {
+        self.oauth_factory = Some(factory);
+        self
     }
 
     pub(crate) fn circuit_breaker(&self) -> Arc<ProviderCircuitBreaker> {
@@ -96,7 +114,15 @@ impl NativeExecution {
 
     pub(crate) fn oauth_manager(&self) -> Option<Arc<OAuthTokenManager>> {
         let (storage, config_dir) = self.compaction_storage.as_ref()?;
-        let mut guard = self.oauth_manager.lock().ok()?;
+        if let Some(factory) = &self.oauth_factory {
+            if let Some(shared) = factory.oauth_manager_for_owner(storage.owner_id()) {
+                return Some(shared);
+            }
+        }
+        let mut guard = self
+            .oauth_manager
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         if guard.is_none() {
             *guard = Some(OAuthTokenManager::new(
                 Arc::new(Arc::clone(storage)),

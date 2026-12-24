@@ -8,55 +8,11 @@
 
 use std::path::{Path, PathBuf};
 
-/// Strip the Windows verbatim drive prefix (`\\?\C:\...` -> `C:\...`,
-/// `\\?\UNC\server\share` -> `\\server\share`) produced by
-/// `std::fs::canonicalize`, leaving all other paths untouched.
-pub fn normalize_path(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        normalize_windows_verbatim(path)
-    }
-    #[cfg(not(windows))]
-    {
-        path
-    }
-}
-
-/// Pure helper usable in cross-platform tests on any host OS.
-pub fn normalize_windows_verbatim(path: PathBuf) -> PathBuf {
-    let Some(raw) = path.to_str() else {
-        return path;
-    };
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
-    }
-    if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        let bytes = rest.as_bytes();
-        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            return PathBuf::from(rest);
-        }
-    }
-    path
-}
-
-/// `std::fs::canonicalize` with Windows `\\?\` verbatim drive normalization.
-pub fn canonical_path(path: &Path) -> PathBuf {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    normalize_path(resolved)
-}
-
-/// Join a POSIX-style slash-separated relative path onto `base` component by
-/// component so Windows verbatim (`\\?\`) paths never receive literal `/`
-/// separators (which the NT kernel rejects with `ERROR_INVALID_NAME`).
-pub fn join_posix_rel(base: &Path, relative: &str) -> PathBuf {
-    let mut path = base.to_path_buf();
-    for segment in relative.split('/') {
-        if !segment.is_empty() && segment != "." {
-            path.push(segment);
-        }
-    }
-    path
-}
+/// Pure cross-platform Windows verbatim-path normalization and component-wise
+/// POSIX relative joins owned by the leaf crate `tofu-bytes-util`.
+pub use tofu_bytes_util::path_norm::{
+    canonical_path, join_posix_rel, normalize_path, normalize_windows_verbatim,
+};
 
 /// Append the platform executable suffix (`.exe` on Windows, empty on Unix)
 /// unless `name` already carries it.

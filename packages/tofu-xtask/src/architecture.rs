@@ -53,11 +53,19 @@ pub fn run(root: &Path) -> Result<ExitCode, String> {
         .filter_map(|package| package.get("name").and_then(Value::as_str))
         .map(str::to_owned)
         .collect();
+    let mut plugins = BTreeSet::new();
     let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for package in packages {
         let Some(name) = package.get("name").and_then(Value::as_str) else {
             continue;
         };
+        if package
+            .get("manifest_path")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p.contains("/plugins/") || p.contains("\\plugins\\"))
+        {
+            plugins.insert(name.to_owned());
+        }
         let mut dependencies = Vec::new();
         for dependency in package
             .get("dependencies")
@@ -79,7 +87,7 @@ pub fn run(root: &Path) -> Result<ExitCode, String> {
         dependencies.dedup();
         graph.insert(name.to_owned(), dependencies);
     }
-    let mut errors = validate(&graph);
+    let mut errors = validate(&graph, &plugins);
     let tracked = crate::docs_paths::tracked_files(root)?;
     errors.extend(validate_workspace_hygiene(root, &tracked)?);
     if errors.is_empty() {
@@ -95,7 +103,7 @@ pub fn run(root: &Path) -> Result<ExitCode, String> {
     Ok(ExitCode::FAILURE)
 }
 
-fn validate(graph: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+fn validate(graph: &BTreeMap<String, Vec<String>>, plugins: &BTreeSet<String>) -> Vec<String> {
     let mut errors = Vec::new();
     for (name, dependencies) in graph {
         if name != "tofu-db" && dependencies.iter().any(|dep| dep == "tofu-db") {
@@ -103,9 +111,36 @@ fn validate(graph: &BTreeMap<String, Vec<String>>) -> Vec<String> {
                 "{name} has a normal dependency on tofu-db; use tofu-storage-client/tofu-contracts"
             ));
         }
+        if !plugins.contains(name) {
+            for dependency in dependencies {
+                if plugins.contains(dependency) {
+                    errors.push(format!(
+                        "{name} is a core package and must not normally depend on plugin crate {dependency}; share pure types via tofu-contracts"
+                    ));
+                }
+            }
+        }
+        if name == "tofu-front-host" && dependencies.iter().any(|dep| dep == "tofu-manager") {
+            errors.push(
+                "tofu-front-host must not normally depend on lifecycle supervisor tofu-manager; share leaf helpers via tofu-bytes-util/tofu-process-identity".to_owned(),
+            );
+        }
+        if name == "tofu-sql-authority"
+            && dependencies
+                .iter()
+                .any(|dep| dep == "tofu-business-domains")
+        {
+            errors.push(
+                "tofu-sql-authority must not normally depend on tofu-business-domains; share contract validators via tofu-contracts".to_owned(),
+            );
+        }
         if matches!(
             name.as_str(),
-            "tofu-api-contracts" | "tofu-bytes-util" | "tofu-contracts" | "tofu-xtask"
+            "tofu-api-contracts"
+                | "tofu-bytes-util"
+                | "tofu-contracts"
+                | "tofu-process-identity"
+                | "tofu-xtask"
         ) {
             for dependency in dependencies {
                 // `tofu-xtask` generates contract artifacts from the route
@@ -245,46 +280,88 @@ mod tests {
 
     #[test]
     fn accepts_an_acyclic_product_graph() {
-        let errors = validate(&graph(&[
-            ("tofu-contracts", &[]),
-            ("tofu-storage-client", &["tofu-contracts"]),
-            ("tofu-server", &["tofu-storage-client"]),
-        ]));
+        let errors = validate(
+            &graph(&[
+                ("tofu-contracts", &[]),
+                ("tofu-storage-client", &["tofu-contracts"]),
+                ("tofu-server", &["tofu-storage-client"]),
+            ]),
+            &BTreeSet::new(),
+        );
         assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]
     fn rejects_cycles_and_engine_dependents() {
-        let cycle = validate(&graph(&[("a", &["b"]), ("b", &["a"])]));
+        let empty_plugins = BTreeSet::new();
+        let cycle = validate(&graph(&[("a", &["b"]), ("b", &["a"])]), &empty_plugins);
         assert!(cycle.iter().any(|error| error.contains("cycle")));
 
-        let engine = validate(&graph(&[("tofu-db", &[]), ("tofu-core-rs", &["tofu-db"])]));
+        let engine = validate(
+            &graph(&[("tofu-db", &[]), ("tofu-core-rs", &["tofu-db"])]),
+            &empty_plugins,
+        );
         assert!(engine
             .iter()
             .any(|error| error.contains("normal dependency on tofu-db")));
 
-        let leaf = validate(&graph(&[
-            ("tofu-server", &[]),
-            ("tofu-contracts", &["tofu-server"]),
-        ]));
+        let leaf = validate(
+            &graph(&[("tofu-server", &[]), ("tofu-contracts", &["tofu-server"])]),
+            &empty_plugins,
+        );
         assert!(leaf
             .iter()
             .any(|error| error.contains("tofu-contracts is a leaf layer")));
 
         // The generator's one downward edge into the contracts leaf is the
         // registered exception; other leaf edges still fail.
-        let generator = validate(&graph(&[
-            ("tofu-contracts", &[]),
-            ("tofu-xtask", &["tofu-contracts"]),
-        ]));
+        let generator = validate(
+            &graph(&[("tofu-contracts", &[]), ("tofu-xtask", &["tofu-contracts"])]),
+            &empty_plugins,
+        );
         assert!(generator.is_empty(), "{generator:?}");
-        let generator_upward = validate(&graph(&[
-            ("tofu-server", &[]),
-            ("tofu-xtask", &["tofu-server"]),
-        ]));
+        let generator_upward = validate(
+            &graph(&[("tofu-server", &[]), ("tofu-xtask", &["tofu-server"])]),
+            &empty_plugins,
+        );
         assert!(generator_upward
             .iter()
             .any(|error| error.contains("tofu-xtask is a leaf layer")));
+
+        // Core crates must not depend on plugins, front-host must not depend on
+        // tofu-manager, and sql-authority must not depend on tofu-business-domains.
+        let plugins = BTreeSet::from(["tofu-trading".to_owned()]);
+        let plugin_leak = validate(
+            &graph(&[
+                ("tofu-trading", &[]),
+                ("tofu-front-host", &["tofu-trading"]),
+            ]),
+            &plugins,
+        );
+        assert!(plugin_leak
+            .iter()
+            .any(|error| error.contains("must not normally depend on plugin crate tofu-trading")));
+
+        let supervisor_leak = validate(
+            &graph(&[
+                ("tofu-manager", &[]),
+                ("tofu-front-host", &["tofu-manager"]),
+            ]),
+            &empty_plugins,
+        );
+        assert!(supervisor_leak.iter().any(|error| error.contains(
+            "tofu-front-host must not normally depend on lifecycle supervisor tofu-manager"
+        )));
+
+        let domain_leak = validate(
+            &graph(&[
+                ("tofu-business-domains", &[]),
+                ("tofu-sql-authority", &["tofu-business-domains"]),
+            ]),
+            &empty_plugins,
+        );
+        assert!(domain_leak.iter().any(|error| error
+            .contains("tofu-sql-authority must not normally depend on tofu-business-domains")));
     }
 
     #[test]

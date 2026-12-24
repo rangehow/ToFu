@@ -17,7 +17,6 @@ path = "src/main.rs"
 
 [dependencies]
 tofu-bytes-util = { path = "../tofu-bytes-util" }
-tofu-business-domains = { path = "../tofu-business-domains" }
 tofu-compaction = { path = "../tofu-compaction" }
 tofu-contracts = { path = "../tofu-contracts", default-features = false }
 tofu-process-identity = { path = "../tofu-process-identity" }

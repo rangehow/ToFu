@@ -517,6 +517,15 @@ impl<S: ModelRoutingStore> CachedModelRoutingStore<S> {
             .get(&(owner_user_id, tenant_id.to_owned()))
             .and_then(Clone::clone)
     }
+
+    /// Seed the Turn-scoped authority cache from a batched startup read
+    /// (`model_routing.get`) without issuing a second storage roundtrip.
+    pub fn seed_authority(&self, owner_user_id: u64, tenant_id: &str, authority: Option<Value>) {
+        self.authorities
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((owner_user_id, tenant_id.to_owned()), authority);
+    }
 }
 
 impl<S: ModelRoutingStore> ModelRoutingStore for CachedModelRoutingStore<S> {
@@ -4119,6 +4128,16 @@ mod tests {
         let s2 = cached.get_secret(7, "", "sec-1").unwrap();
         assert_eq!(s1, s2);
         assert_eq!(inner.secret_calls.load(Ordering::SeqCst), 1);
+
+        // Seeding from Group A's batched `model_routing.get` avoids any inner RPC.
+        let seeded_store = CachedModelRoutingStore::new(ArcStore(Arc::clone(&inner)));
+        let seeded_doc = json!({"revision": 9, "document": {"offerings": []}});
+        seeded_store.seed_authority(7, "t-batch", Some(seeded_doc.clone()));
+        assert_eq!(
+            seeded_store.get_authority(7, "t-batch").unwrap(),
+            Some(seeded_doc)
+        );
+        assert_eq!(inner.authority_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

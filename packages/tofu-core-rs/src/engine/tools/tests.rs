@@ -1568,6 +1568,52 @@ fn run_command_creates_tool_output_scratch_dir_before_exporting_tmpdir() {
     let _ = fs::remove_dir_all(&scratch_dir);
 }
 
+#[test]
+fn lazy_scratch_dir_resolver_defers_acquire_until_first_use_and_shares_single_lease() {
+    let ws = temp_workspace("lazy-scratch");
+    let scratch_root_dir = temp_workspace("lazy-scratch-root");
+    let scratch =
+        Arc::new(crate::engine::scratch::ScratchRoot::open_at(scratch_root_dir.clone()).unwrap());
+    let engine_dir = scratch.engine_dir().to_path_buf();
+
+    let count_task_dirs = || -> usize {
+        fs::read_dir(&engine_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .count()
+    };
+
+    let port = ProductionToolPort::new(ws.clone(), 7, "task-lazy-scratch", None, None)
+        .with_scratch(crate::engine::scratch::ScratchBinding::Ready(Arc::clone(
+            &scratch,
+        )));
+    let resolver = port
+        .lazy_scratch_dir_resolver()
+        .expect("managed scratch must yield a lazy resolver");
+    assert_eq!(
+        count_task_dirs(),
+        0,
+        "creating the lazy resolver before Round 1 must acquire zero scratch dirs"
+    );
+
+    let first = resolver().expect("first invocation acquires managed scratch dir");
+    assert_eq!(count_task_dirs(), 1);
+    let second = resolver().expect("second invocation reuses cached scratch dir");
+    assert_eq!(first, second);
+    assert_eq!(
+        port.session_scratch_dir().as_ref(),
+        Some(&first),
+        "resolver and ProductionToolPort must share the same OnceLock lease"
+    );
+    assert_eq!(count_task_dirs(), 1);
+
+    drop(resolver);
+    drop(port);
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&scratch_root_dir);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn run_command_sets_child_oom_score_adj_1000_scrubs_env_and_preserves_parent() {

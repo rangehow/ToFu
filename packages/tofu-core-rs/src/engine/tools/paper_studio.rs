@@ -2637,7 +2637,7 @@ fn run_paper_figure_with_context(
             fetch_online,
             2,
         );
-        let caption = args
+        let mut caption = args
             .get("caption")
             .and_then(Value::as_str)
             .unwrap_or("")
@@ -2647,13 +2647,45 @@ fn run_paper_figure_with_context(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if excerpt.trim().is_empty() {
+        if caption.trim().is_empty() || excerpt.trim().is_empty() {
             let main_tex = receipt_root.join("main.tex");
             if main_tex.is_file() {
-                excerpt = assemble_expanded_tex(&receipt_root, &main_tex)
-                    .chars()
-                    .take(12_000)
-                    .collect();
+                let expanded = assemble_expanded_tex(&receipt_root, &main_tex);
+                if caption.trim().is_empty() {
+                    if let Some(fname) = asset_path.file_name().and_then(|n| n.to_str()) {
+                        let stem = asset_path
+                            .file_stem()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(fname);
+                        if let Some(pos) = expanded.find(fname).or_else(|| expanded.find(stem)) {
+                            let tail = &expanded[pos..];
+                            if let Some(cap_idx) = tail.find("\\caption{") {
+                                let after = &tail[cap_idx + "\\caption{".len()..];
+                                let mut depth = 1usize;
+                                let mut end = 0usize;
+                                for (i, ch) in after.char_indices() {
+                                    match ch {
+                                        '{' => depth += 1,
+                                        '}' => {
+                                            depth -= 1;
+                                            if depth == 0 {
+                                                end = i;
+                                                break;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if end > 0 {
+                                    caption = after[..end].trim().to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+                if excerpt.trim().is_empty() {
+                    excerpt = expanded.chars().take(28_000).collect();
+                }
             }
         }
         let requested_models = super::paper_panel::parse_string_vec(args.get("models"));

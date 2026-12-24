@@ -117,7 +117,7 @@ function safeFile(root, relative) {
   return candidate;
 }
 
-function entryFile(artifactDir, manifestPath = path.join(artifactDir, 'manifest.json')) {
+function entryAssets(artifactDir, manifestPath = path.join(artifactDir, 'manifest.json')) {
   const resolved = path.resolve(manifestPath);
   if (!resolved.startsWith(path.resolve(artifactDir) + path.sep)) {
     throw new Error('canary manifest must stay inside its artifact directory');
@@ -129,10 +129,24 @@ function entryFile(artifactDir, manifestPath = path.join(artifactDir, 'manifest.
     throw new Error('canary manifest has no safe frontend/src/main.ts entry');
   }
   safeFile(artifactDir, entry);
-  return entry;
+  const sheets = new Set();
+  const seen = new Set();
+  function visit(key) {
+    if (seen.has(key)) return;
+    seen.add(key);
+    const owner = manifest[key];
+    for (const dep of owner.imports || []) visit(dep);
+    for (const file of owner.css || []) {
+      if (!/^assets\/[\w.-]+\.css$/.test(file)) throw new Error(`unsafe canary stylesheet: ${file}`);
+      safeFile(artifactDir, file);
+      sheets.add(file);
+    }
+  }
+  visit('frontend/src/main.ts');
+  return { entry, sheets };
 }
 
-function shell(entry) {
+function shell(entry, sheets) {
   const source = readFileSync(path.join(ROOT, 'index.html'), 'utf8');
   const marker = '<!-- TOFU_APP_ASSETS -->';
   if (source.split(marker).length !== 2) {
@@ -141,6 +155,7 @@ function shell(entry) {
   const boot = '<script type="application/json" id="tofu-boot-config">'
     + '{"entry":"main","uiLanguageHint":"en","viteBase":"static/vite/",'
     + '"transportProfile":"canary"}</script>\n'
+    + [...sheets].map(file => `<link rel="stylesheet" href="/static/vite/${file}">`).join('\n')
     + `<script type="module" src="/static/vite/${entry}"></script>`;
   return source.replace(marker, boot);
 }
@@ -377,8 +392,8 @@ const INIT_SCRIPT = `
 
 async function runCanary(artifactDir, manifestPath) {
   artifactDir = path.resolve(artifactDir);
-  const entry = entryFile(artifactDir, manifestPath);
-  const document = shell(entry);
+  const { entry, sheets } = entryAssets(artifactDir, manifestPath);
+  const document = shell(entry, sheets);
   const executable = resolveChromium();
   const launched = await launch(executable);
   const cdp = await connect(launched.ws);
@@ -444,12 +459,16 @@ async function runCanary(artifactDir, manifestPath) {
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
     const evaluated = await cdp.send('Runtime.evaluate', {
-      expression: 'window.__tofuCanary.unhandled',
+      expression: `({ unhandled: window.__tofuCanary.unhandled,
+        standalone: !!document.querySelector('link[rel="stylesheet"][href^="static/styles"], link[rel="stylesheet"][href^="static/project-integration"]'),
+        styled: !!getComputedStyle(document.documentElement).getPropertyValue('--control-h-md').trim() })`,
       returnByValue: true,
     }, sessionId);
-    const unhandled = evaluated.result?.value || [];
+    const { unhandled = [], standalone, styled } = evaluated.result?.value || {};
 
     const failures = [];
+    if (standalone) failures.push('main shell used an unversioned stylesheet outside the Vite graph');
+    if (!styled) failures.push('main manifest did not apply critical application styles');
     if (!observed.conversations) failures.push('conversation catalog request was not issued');
     if (!observed.folders) failures.push('folder catalog request was not issued');
     if (pageErrors.length) failures.push(`page errors: ${pageErrors.slice(0, 3).join(' | ')}`);

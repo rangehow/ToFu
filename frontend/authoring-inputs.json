@@ -5,6 +5,9 @@
   ],
   "configPaths": [
     "frontend/authoring-inputs.json",
+    "index.html",
+    "static/project-integration.css",
+    "static/styles.css",
     "package.json",
     "package-lock.json",
     "tsconfig.json",

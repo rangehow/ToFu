@@ -128,6 +128,8 @@ export function turnReasoningResolution(value: unknown, expected: ReasoningRecei
 export function presentTurnReasoningMapping(value: unknown): string {
   const turn = record(value) ?? {};
   const resolution = turnReasoningResolution(turn);
+  const actual = normalizeRecordedReasoningEffort(resolution);
+  if (!actual) return '';
   const requestedControl = (value: unknown): string => {
     const normalized = controlText(value);
     return /^(minimal|low|medium|high|xhigh|max|off|default|enabled|lowest|preset|exact)$/.test(normalized)
@@ -136,10 +138,8 @@ export function presentTurnReasoningMapping(value: unknown): string {
   const requested = requestedControl(resolution?.requestedValue)
     || requestedControl(resolution?.requested) || requestedControl(turn.thinkingDepth);
   const label = (depth: string) => depth ? depth[0].toUpperCase() + depth.slice(1) : '';
-  const actual = normalizeRecordedReasoningEffort(resolution);
-  if (actual) return requested && requested !== actual
+  return requested && requested !== actual
     ? `${label(requested)} → ${label(actual)}` : label(actual);
-  return requested ? `${label(requested)} (requested)` : '';
 }
 /** True only for a response-authoring agent row, including legacy untyped rows. */
 export function isAgentApiRound(value: unknown): boolean {

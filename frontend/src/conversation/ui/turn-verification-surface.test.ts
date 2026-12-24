@@ -44,7 +44,7 @@ function toolSeg(
 }
 
 describe('Proof-of-Work verification UI on ConversationSurface', () => {
-  it('keeps check commands and inferred verdicts out of summaries and footer', () => {
+  it.each([0, 1])('keeps check commands and inferred verdicts out of summaries and footer (exit %i)', (exitCode) => {
     const container = document.createElement('main');
     document.body.append(container);
     const state = createTurnState('conv');
@@ -69,7 +69,7 @@ describe('Proof-of-Work verification UI on ConversationSurface', () => {
         segments: [
           toolSeg('t1', 'read_file', { path: 'src/lib.rs' }),
           toolSeg('t2', 'edit_file', { path: 'src/lib.rs', target: 'a', replacement: 'b' }),
-          toolSeg('t3', 'run_command', { command: 'cargo test -p tofu-core-rs' }, { exitCode: 0 }),
+          toolSeg('t3', 'run_command', { command: 'cargo test -p tofu-core-rs' }, { exitCode }),
           { type: 'text', blockId: 'ans', llmRound: 2, ...scope, text: 'Fixed and verified.', terminal: true, deliverable: true },
         ],
         fileChanges: {
@@ -89,6 +89,7 @@ describe('Proof-of-Work verification UI on ConversationSurface', () => {
       expect(panel?.querySelector('.conversation-tool-panel__head')?.textContent).not.toContain('cargo test');
       expect(container.querySelector('.conversation-tool-panel__verdict, .fc-verify-badge')).toBeNull();
       expect(container.querySelector('.fc-verify-btn')).toBeNull();
+      expect(container.querySelector('.finish-tag.model-tag')?.textContent).toContain('claude-opus-4-6');
       expect(container.querySelector('.finish-tag[class*="verify-"]')).toBeNull();
     } finally {
       surface.dispose();

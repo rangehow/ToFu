@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { escapeHtml } from '../../html-safety';
 import { normalizeTokenUsage } from '../../token-usage';
 import {
+  presentTurnReasoningMapping,
   resolveTurnServingRoute,
   stripModelTransportPrefix,
 } from './turn-serving-route';
@@ -92,6 +93,7 @@ describe('resolveTurnServingRoute', () => {
       Icon: () => '<svg/>',
       escapeHtml,
       normalizeTokenUsage,
+      presentTurnReasoningMapping,
       resolveTurnServingRoute,
       calcCostCny: () => null,
       _modelBrand: () => 'gemini',
@@ -105,6 +107,8 @@ describe('resolveTurnServingRoute', () => {
 
     const html = renderFinishInfo({
       _turnStatus: 'completed',
+      thinkingDepth: 'medium',
+      _verification: { status: 'verified' },
       model: 'gemini-3.5-flash-lite',
       providerId: 'sub_credit_antigravity',
       lastRoundUsage: {
@@ -117,6 +121,7 @@ describe('resolveTurnServingRoute', () => {
       usage: { prompt_tokens: 1000, completion_tokens: 100, total_tokens: 1100 },
     });
 
+    expect(html).not.toContain('finish-tag verify-');
     expect(html).toContain('title="Model: gemini-3.5-flash-lite"');
     expect(html).toContain('<svg class="brand"/> gemini-3.5-flash-lite</span>');
     expect(html).not.toContain('title="Model: models/gemini-3.5-flash-lite"');

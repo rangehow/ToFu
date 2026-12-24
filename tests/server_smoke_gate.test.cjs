@@ -23,8 +23,13 @@ const script = path.join(__dirname, '..', 'scripts', 'smoke_server.sh');
 // A real chunk is far larger than 1 KiB; the gate uses that size to tell a chunk
 // from a JSON error body or a stub.
 const chunkBody = `/* entry chunk */\nconst pad = "${'x'.repeat(4096)}";\nexport default pad;\n`;
+const adminChunkBody = `/* admin chunk */\nconst adminPad = "${'y'.repeat(4096)}";\nexport default adminPad;\n`;
 const manifestBody = `${JSON.stringify({
   'frontend/src/main.ts': { file: 'assets/main-new.js', isEntry: true, css: ['assets/main-new.css'] },
+}, null, 2)}\n`;
+const privateManifestBody = `${JSON.stringify({
+  'frontend/src/main.ts': { file: 'assets/main-new.js', isEntry: true, css: ['assets/main-new.css'] },
+  'frontend/src/admin.ts': { file: 'assets/admin-new.js', isEntry: true },
 }, null, 2)}\n`;
 // Matches Vite Round-2 dynamic startup split (frontend/src/main.ts -> ~794-byte
 // bootstrap entry chunk dynamically importing the application chunk).
@@ -47,7 +52,9 @@ const stub = String.raw`
 const http = require('node:http');
 const mode = process.argv[1];
 const chunk = ${JSON.stringify(chunkBody)};
+const adminChunk = ${JSON.stringify(adminChunkBody)};
 const manifest = ${JSON.stringify(manifestBody)};
+const privateManifest = ${JSON.stringify(privateManifestBody)};
 const splitEntry = ${JSON.stringify(splitEntryBody)};
 const splitApp = ${JSON.stringify(splitAppBody)};
 const splitPreload = ${JSON.stringify(splitPreloadBody)};
@@ -61,16 +68,32 @@ const routes = {
 };
 function frontend(url) {
   if (url === '/') {
+    if (mode === 'private-good' || mode === 'private-fallback-admin') {
+      return { status: 401, body: '{"status":401,"code":"permission"}' };
+    }
+    if (mode === 'private-root-500') {
+      return { status: 500, body: '{"status":500,"code":"internal"}' };
+    }
     // A fallback shell loads a chunk the CURRENT manifest no longer names.
     const src = mode === 'fallback-shell'
       ? 'static/vite/assets/main-OLD.js'
       : 'static/vite/assets/main-new.js';
     return { body: '<html><head><script type="module" src="' + src + '"></script></head><body></body></html>' };
   }
+  if (url === '/admin') {
+    const src = mode === 'private-fallback-admin'
+      ? 'static/vite/assets/admin-OLD.js'
+      : 'static/vite/assets/admin-new.js';
+    return { body: '<html><head><script type="module" src="' + src + '"></script></head><body></body></html>' };
+  }
   if (url === '/static/vite/manifest.json') {
     if (mode === 'no-manifest') return { status: 404, body: '{"code":"not_found"}' };
     if (mode === 'split-entry' || mode === 'split-entry-missing-dynamic') return { body: splitManifest };
+    if (mode.startsWith('private-')) return { body: privateManifest };
     return { body: manifest };
+  }
+  if (url === '/static/vite/assets/admin-new.js' || url === '/static/vite/assets/admin-OLD.js') {
+    return { body: adminChunk };
   }
   if (url === '/static/vite/assets/main-new.css') return { body: 'body{margin:0}\n' };
   if (url === '/static/vite/assets/preload-helper.js') {
@@ -95,6 +118,10 @@ const server = http.createServer((request, response) => {
   let found = routes[url] === undefined ? frontend(url) : { body: routes[url] };
   if (mode === 'sign-in' && url === '/') {
     found = { body: '<h1>Sign in required</h1>' };
+  } else if (mode.startsWith('private-') && url === '/api/v4/auth/mode') {
+    found = { body: '{"data":{"mode":"private"}}' };
+  } else if (mode.startsWith('private-') && (url === '/api/v4/server-config' || url === '/api/v4/model-routing')) {
+    found = { status: 401, body: '{"status":401,"code":"permission"}' };
   } else if (mode === 'missing-config' && url === '/api/v4/server-config') {
     found = { status: 404, body: '{"code":"not_found"}' };
   } else if (mode === 'stale-ready' && url === '/api/ready') {
@@ -105,7 +132,7 @@ const server = http.createServer((request, response) => {
     response.end('{"code":"not_found"}');
     return;
   }
-  const type = url === '/' ? 'text/html; charset=utf-8'
+  const type = url === '/' || url === '/admin' ? 'text/html; charset=utf-8'
     : url.endsWith('.json') ? 'application/json'
       : 'text/javascript';
   response.writeHead(found.status || 200, { 'content-type': type });
@@ -287,4 +314,24 @@ test('rejects a ready payload without application checks', async () => {
   const result = await runCase('stale-ready');
   assert.equal(result.status, 1);
   assert.match(result.stdout, /no application checks/);
+});
+
+test('passes a private-mode host whose / requires auth and whose /admin shell serves the manifest bundle', async () => {
+  const digest = crypto.createHash('sha256').update(privateManifestBody).digest('hex');
+  const result = await runCase('private-good', { TOFU_SMOKE_FRONTEND_MANIFEST_SHA256: digest });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /smoke gate passed/);
+});
+
+test('rejects a private-mode host whose /admin shell loads a stale chunk not in the manifest', async () => {
+  const result = await runCase('private-fallback-admin');
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /admin-OLD\.js/);
+  assert.match(result.stdout, /fallback or stale shell/);
+});
+
+test('rejects a private-mode host whose / returns 500 instead of an auth challenge', async () => {
+  const result = await runCase('private-root-500');
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /GET \/ -> HTTP 500/);
 });

@@ -162,8 +162,42 @@ function fetchPath(urlPath) {
     fail("GET /api/ready has no application checks (stale binary)");
   }
 
+  let authMode = "";
+  if (authModeRes.status.startsWith("2")) {
+    try {
+      const parsedAuth = JSON.parse(authModeRes.body.toString("utf8"));
+      authMode = String(
+        (parsedAuth && parsedAuth.data && parsedAuth.data.mode) ||
+          (parsedAuth && parsedAuth.mode) ||
+          ""
+      )
+        .trim()
+        .toLowerCase();
+    } catch {}
+  }
+  const requiresAuth = authMode === "private" || authMode === "multi-user";
+  const adminRes = requiresAuth ? await fetchPath("/admin") : null;
+
   const rootHtml = rootRes.body.toString("utf8");
-  if (rootRes.status !== "200") {
+  let shellHtml = rootHtml;
+  let shellLabel = "/";
+  if (requiresAuth) {
+    if (!(rootRes.status === "401" || rootRes.status === "302" || rootRes.status === "303")) {
+      fail(`GET / -> HTTP ${rootRes.status} (expected 401/302/303 auth challenge in ${authMode} mode)`);
+    }
+    shellLabel = "/admin";
+    shellHtml = adminRes ? adminRes.body.toString("utf8") : "";
+    if (!adminRes || adminRes.status !== "200") {
+      fail(`GET /admin -> HTTP ${adminRes ? adminRes.status : "000"}`);
+    } else {
+      if (!shellHtml.includes("static/vite/")) {
+        fail("GET /admin has no Vite asset");
+      }
+      if (!shellHtml.includes('<script type="module"')) {
+        fail("GET /admin has no module application entry");
+      }
+    }
+  } else if (rootRes.status !== "200") {
     fail(`GET / -> HTTP ${rootRes.status}`);
   } else {
     if (!rootHtml.includes("static/vite/")) {
@@ -237,7 +271,7 @@ function fetchPath(urlPath) {
           }
 
           const sources = [];
-          for (const tag of rootHtml.match(/<script\b[^>]*>/gi) || []) {
+          for (const tag of shellHtml.match(/<script\b[^>]*>/gi) || []) {
             if (!/type\s*=\s*["']module["']/i.test(tag)) continue;
             const src = (tag.match(/src\s*=\s*["']([^"']+)["']/i) || [])[1];
             if (!src) continue;
@@ -246,23 +280,34 @@ function fetchPath(urlPath) {
             sources.push({ raw: src, normalised });
           }
           const served = sources.filter((source) => source.normalised.startsWith("static/vite/"));
+          const adminRecord =
+            manifest["frontend/src/admin.ts"] && typeof manifest["frontend/src/admin.ts"] === "object"
+              ? manifest["frontend/src/admin.ts"]
+              : null;
+          const expectedShellEntry = requiresAuth
+            ? (adminRecord && typeof adminRecord.file === "string"
+                ? adminRecord.file.replace(/^\/+/, "")
+                : "")
+            : entryNormalised;
           if (served.length === 0) {
-            bundleError = `the shell's module scripts (${sources.map((source) => source.raw).join(", ") || "none"}) load nothing from static/vite/, so it is not the application shell of a built bundle`;
+            bundleError = `the ${shellLabel} shell's module scripts (${sources.map((source) => source.raw).join(", ") || "none"}) load nothing from static/vite/, so it is not the application shell of a built bundle`;
           } else {
             for (const source of served) {
               const inside = source.normalised.slice("static/vite/".length);
               if (!named.has(inside)) {
-                bundleError = `the shell loads '${source.raw}', which the served manifest does not name (a fallback or stale shell: the deployed bundle is not the one being served)`;
+                bundleError = `the ${shellLabel} shell loads '${source.raw}', which the served manifest does not name (a fallback or stale shell: the deployed bundle is not the one being served)`;
                 break;
               }
             }
-            if (!bundleError) {
-              const expected = `static/vite/${entryNormalised}`;
+            if (!bundleError && expectedShellEntry) {
+              const expected = `static/vite/${expectedShellEntry}`;
               if (!served.some((source) => source.normalised === expected)) {
-                bundleError = `the shell does not load the served manifest's entry chunk '${expected}' (it loads ${served.map((source) => source.raw).join(", ")})`;
+                bundleError = `the ${shellLabel} shell does not load the served manifest's entry chunk '${expected}' (it loads ${served.map((source) => source.raw).join(", ")})`;
               } else {
                 servedScripts = served.map((source) => source.normalised.slice("static/vite/".length));
               }
+            } else if (!bundleError) {
+              servedScripts = served.map((source) => source.normalised.slice("static/vite/".length));
             }
           }
         }

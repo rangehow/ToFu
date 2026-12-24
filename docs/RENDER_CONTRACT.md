@@ -69,10 +69,14 @@ One structured scannable line per tool call inside the non-reparenting Execution
   controls) preceding one aligned outcome slot and disclosure caret column;
 - running steps carry primary ink and a 3px left accent rail; failed steps carry
   a 3px error rail, error chip, and inline failure reason;
-- panel header exposes one-click category/error filter pills (`read`, `run`,
-  `edit`, `other`, `error`) via sibling data attributes without reparenting
+- the closed header shows activity and a direct error filter. Opening it reveals
+  round counts and category filters (`read`, `run`, `edit`, `other`) without reparenting
   mounted leaves; parallel bursts of 3+ consecutive settled read-only calls in
   one model round fold seamlessly inside the same sheet with target previews.
+
+Check evidence belongs to the individual call, not a Turn-wide verdict in the
+header, file summary or footer. Unchecked edits retain the verification action.
+The footer reports confirmed reasoning depth only; a request is not proof of use.
 
 A routine `send_agent_message` row collapses to its first authored line.
 Failed and unconfirmed sends open by default, and the fold stays reader-owned

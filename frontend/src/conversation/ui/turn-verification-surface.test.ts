@@ -44,7 +44,7 @@ function toolSeg(
 }
 
 describe('Proof-of-Work verification UI on ConversationSurface', () => {
-  it('renders verified verdict pill on settled tool panel, file-changes bar, and footer', () => {
+  it('keeps check commands and inferred verdicts out of summaries and footer', () => {
     const container = document.createElement('main');
     document.body.append(container);
     const state = createTurnState('conv');
@@ -85,18 +85,11 @@ describe('Proof-of-Work verification UI on ConversationSurface', () => {
     try {
       surface.render(selectConversationViewModel(state));
       const panel = container.querySelector<HTMLElement>('.conversation-tool-panel');
-      expect(panel?.dataset.verificationStatus).toBe('verified');
-      const verdict = container.querySelector<HTMLElement>('.conversation-tool-panel__verdict');
-      expect(verdict?.hidden).toBe(false);
-      expect(verdict?.dataset.verdict).toBe('verified');
-      expect(verdict?.textContent).toContain('cargo test');
-
-      const fcBadge = container.querySelector<HTMLElement>('.fc-verify-badge--verified');
-      expect(fcBadge).not.toBeNull();
+      expect(panel).not.toBeNull();
+      expect(panel?.querySelector('.conversation-tool-panel__head')?.textContent).not.toContain('cargo test');
+      expect(container.querySelector('.conversation-tool-panel__verdict, .fc-verify-badge')).toBeNull();
       expect(container.querySelector('.fc-verify-btn')).toBeNull();
-
-      const footerTag = container.querySelector<HTMLElement>('.finish-tag.verify-verified');
-      expect(footerTag).not.toBeNull();
+      expect(container.querySelector('.finish-tag[class*="verify-"]')).toBeNull();
     } finally {
       surface.dispose();
       container.remove();
@@ -145,9 +138,7 @@ describe('Proof-of-Work verification UI on ConversationSurface', () => {
     });
     try {
       surface.render(selectConversationViewModel(state));
-      const verdict = container.querySelector<HTMLElement>('.conversation-tool-panel__verdict');
-      expect(verdict?.hidden).toBe(false);
-      expect(verdict?.dataset.verdict).toBe('unverified');
+      expect(container.querySelector('.conversation-tool-panel__verdict')).toBeNull();
 
       const verifyBtn = container.querySelector<HTMLButtonElement>('.fc-verify-btn');
       expect(verifyBtn).not.toBeNull();
@@ -214,8 +205,7 @@ describe('Proof-of-Work verification UI on ConversationSurface', () => {
     const surface = createConversationSurface(container, classicRenderers());
     try {
       surface.render(selectConversationViewModel(state));
-      const verdict = container.querySelector<HTMLElement>('.conversation-tool-panel__verdict');
-      expect(verdict?.hidden).toBe(true);
+      expect(container.querySelector('.conversation-tool-panel__verdict')).toBeNull();
     } finally {
       surface.dispose();
       container.remove();

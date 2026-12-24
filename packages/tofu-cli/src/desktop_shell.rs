@@ -23,7 +23,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub(crate) const EMBEDDED_FAVICON_SVG: &str =
-    include_str!("../../../static/icons/tofu-favicon.svg");
+    include_str!("../../../static/icons/tofu-welcome.svg");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DesktopLang {

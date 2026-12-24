@@ -261,20 +261,39 @@ fn build_id_provider_for_static_root(static_root: PathBuf) -> crate::push::socke
     })
 }
 
-/// Embedded SVG favicon matching `packages/tofu-front-rs/host/src/routes/mod.rs` byte-for-byte.
-const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-<defs><linearGradient id="t" x1="0" y1="0" x2=".5" y2="1"><stop offset="0%" stop-color="#fef8ec"/><stop offset="100%" stop-color="#fdf2d7"/></linearGradient>
-<linearGradient id="f" x1="0" y1="0" x2=".2" y2="1"><stop offset="0%" stop-color="#fdf4dc"/><stop offset="100%" stop-color="#f5e8c8"/></linearGradient>
-<linearGradient id="r" x1="0" y1="0" x2="1" y2=".7"><stop offset="0%" stop-color="#ecdcc0"/><stop offset="100%" stop-color="#dcc8a4"/></linearGradient></defs>
-<path d="M15.3 4.6 L6.4 9.6 L16.3 16 L26.2 10.5Z" fill="url(#t)"/>
-<path d="M6.4 9.6 L6.1 21.1 L17.2 27.2 L16.3 16Z" fill="url(#f)"/>
-<path d="M16.3 16 L17.2 27.2 L25.9 22.3 L26.2 10.5Z" fill="url(#r)"/>
-<path d="M15.3 4.6 L6.4 9.6 L6.1 21.1 L17.2 27.2 L25.9 22.3 L26.2 10.5Z" stroke="#1a1520" stroke-width=".6" stroke-linejoin="round" fill="none"/>
-<rect x="7.8" y="14.2" width="2.6" height="3.3" rx=".3" fill="#1a1520"/><rect x="9.2" y="14.5" width=".9" height="1.2" rx=".2" fill="white" opacity=".9"/>
-<rect x="13.1" y="16.5" width="2.6" height="3.8" rx=".3" fill="#1a1520"/><rect x="14.5" y="16.9" width=".9" height="1.3" rx=".2" fill="white" opacity=".9"/>
-<path d="M10.1 20.1 Q12 21.6 13.9 20.1" stroke="#1a1520" stroke-width=".5" fill="none" stroke-linecap="round" opacity=".45"/>
-<ellipse cx="8" cy="18.4" rx="1" ry=".7" fill="#ffaaa2" opacity=".5"/><ellipse cx="15" cy="21.3" rx="1.1" ry=".7" fill="#feaca5" opacity=".5"/>
-</svg>"##;
+/// Canonical app-shell logo (`<link rel="icon">` on `/`) and SVG favicon
+/// fallback. Direct document tabs (PDFs, images, assets) have no HTML
+/// `<link rel="icon">`, so browsers request `/favicon.ico`; both favicon
+/// routes resolve the same tightly-cropped artwork instead of a padded
+/// 32x32 placeholder.
+pub(crate) const EMBEDDED_FAVICON_SVG: &str =
+    include_str!("../../../../static/icons/tofu-welcome.svg");
+
+/// Multi-size ICO (16/32/48/256) favicon fallback served for `/favicon.ico`.
+pub(crate) const EMBEDDED_FAVICON_ICO: &[u8] = include_bytes!("../../../../static/icons/tofu.ico");
+
+/// Resolution order and fallback bytes for `/favicon.ico` and `/favicon.svg`.
+pub(crate) struct FaviconAsset {
+    pub(crate) content_type: &'static str,
+    pub(crate) candidates: [&'static str; 2],
+    pub(crate) embedded: &'static [u8],
+}
+
+pub(crate) fn favicon_asset(path: &str) -> FaviconAsset {
+    if path.ends_with(".ico") {
+        FaviconAsset {
+            content_type: "image/x-icon",
+            candidates: ["favicon.ico", "icons/tofu.ico"],
+            embedded: EMBEDDED_FAVICON_ICO,
+        }
+    } else {
+        FaviconAsset {
+            content_type: "image/svg+xml; charset=utf-8",
+            candidates: ["favicon.svg", "icons/tofu-welcome.svg"],
+            embedded: EMBEDDED_FAVICON_SVG.as_bytes(),
+        }
+    }
+}
 
 pub type BoxError = Box<dyn Error + Send + Sync>;
 pub type BoxBody = http_body_util::combinators::BoxBody<Bytes, BoxError>;
@@ -1196,30 +1215,33 @@ impl FrontHost {
     }
 
     async fn favicon(&self, method: &Method, headers: &HeaderMap, path: &str) -> Response<BoxBody> {
-        let file = self.static_root.join(&path[1..]);
-        if let Some(response) = self
-            .serve_optional_file(
-                method,
-                headers,
-                &file,
-                StaticOptions {
-                    content_type: content_type(&file),
-                    cache_control: "public, max-age=86400",
-                    is_font: false,
-                    advertise_accept_ranges: false,
-                    cache_representation: true,
-                },
-            )
-            .await
-        {
-            return response;
+        let asset = favicon_asset(path);
+        for relative in asset.candidates {
+            let file = self.static_root.join(relative);
+            if let Some(response) = self
+                .serve_optional_file(
+                    method,
+                    headers,
+                    &file,
+                    StaticOptions {
+                        content_type: Some(HeaderValue::from_static(asset.content_type)),
+                        cache_control: "public, max-age=86400",
+                        is_font: false,
+                        advertise_accept_ranges: false,
+                        cache_representation: true,
+                    },
+                )
+                .await
+            {
+                return response;
+            }
         }
         static_http::serve_bytes(
             method,
             headers,
-            Bytes::from_static(FAVICON_SVG.as_bytes()),
+            Bytes::from_static(asset.embedded),
             StaticOptions {
-                content_type: Some(HeaderValue::from_static("image/svg+xml; charset=utf-8")),
+                content_type: Some(HeaderValue::from_static(asset.content_type)),
                 cache_control: "public, max-age=86400",
                 is_font: false,
                 advertise_accept_ranges: false,
@@ -1250,7 +1272,7 @@ impl FrontHost {
         static_http::serve_bytes(
             method,
             headers,
-            Bytes::from_static(FAVICON_SVG.as_bytes()),
+            Bytes::from_static(EMBEDDED_FAVICON_SVG.as_bytes()),
             StaticOptions {
                 content_type: Some(HeaderValue::from_static("image/svg+xml; charset=utf-8")),
                 cache_control: "public, max-age=86400",

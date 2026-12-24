@@ -3171,6 +3171,7 @@ fn exercise_resident_local_background(
     let wake_release_rx = Arc::new(Mutex::new(wake_release_rx));
     let (poll_tx, poll_rx) = mpsc::channel();
     let (wait_tx, wait_rx) = mpsc::channel();
+    let (human_first_tx, human_first_rx) = mpsc::channel();
     let provider = MockHttpServer::start(move |mut socket| {
         let request = read_http_post_json(&mut socket);
         let messages = request["messages"].as_array().unwrap();
@@ -3192,7 +3193,12 @@ fn exercise_resident_local_background(
             })
         });
         let result = current_tool_result(messages);
-        let human_first = prompt == Some("Complete the newer request first.");
+        let human_first = messages.iter().any(|message| {
+            message["role"] == "user"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains("Complete the newer request first."))
+        });
         let tool_name = current_tool_name(messages);
         let stopped = result.filter(|_| tool_name == Some("kill"));
         let polled =
@@ -3243,6 +3249,7 @@ fn exercise_resident_local_background(
         } else if trailing_unresolved_tool_failure(messages) {
             sse_text("Failure inspected.\n\n[END_TURN: done]") + &sse_finish("stop")
         } else if human_first {
+            let _ = human_first_tx.send(request);
             sse_text("Newer request completed.") + &sse_finish("stop")
         } else if let Some(result) = result {
             let _ = resumed_tx.send(result["content"].clone());
@@ -3721,10 +3728,44 @@ fn exercise_resident_local_background(
             reply.contains(CAPTURED) && reply.contains("[exit code: 7]"),
             "{reply}"
         );
-        wait_until("poll Turn settled after receiving command results", || {
-            let state = read_turn_record(&client, OWNER_ID, conversation, &turn).ok()?;
-            (state["status"] == "completed").then_some(())
+        let settled_poll_turn =
+            wait_until("poll Turn settled after receiving command results", || {
+                let state = read_turn_record(&client, OWNER_ID, conversation, &turn).ok()?;
+                (state["status"] == "completed").then_some(state)
+            });
+        // Provider consumption of the `poll` tool result confirmed & ACKed the
+        // durable receipt atomically: `_bgCommandInjects` carries completion
+        // evidence, the queue is empty, the local journal is retired, and no
+        // duplicate proactive wake Turn fires.
+        let injects = settled_poll_turn["projection"]["_bgCommandInjects"]
+            .as_array()
+            .expect("poll Turn projection must carry _bgCommandInjects completion evidence");
+        assert_eq!(injects.len(), 1, "{injects:?}");
+        let completion = &injects[0]["previews"][0]["backgroundCommand"];
+        assert_eq!(completion["commandId"], command_id);
+        assert_eq!(completion["exitCode"], 7);
+        assert_eq!(completion["timedOut"], false);
+        assert!(
+            completion["resultPreview"]
+                .as_str()
+                .is_some_and(|p| p.contains(CAPTURED)),
+            "{completion}"
+        );
+        assert_eq!(list(&client)["items"], json!([]));
+        wait_until("poll ACK retired local journal", || {
+            (!record_dir.exists()).then_some(())
         });
+        CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
+        assert!(
+            wake_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "already-polled command must not trigger a redundant wake Turn"
+        );
+        child.terminate_and_expect_clean_exit();
+        drop(client);
+        drop(db);
+        drop(sidecar);
+        fs::remove_dir_all(root).unwrap();
+        return;
     }
     wait_until("real child reached exit after gate opened", || {
         data.join("background-exit-reached").is_file().then_some(())
@@ -3831,29 +3872,40 @@ fn exercise_resident_local_background(
         .unwrap();
         CommandControlClient::call(&replacement_endpoint, "wake", "", OWNER_ID, json!({}), None)
             .unwrap();
-        let resumed = wake_rx
+        // When the queued human Turn starts, round-boundary background-receipt
+        // delivery injects the finished command directly into that Turn and
+        // ACKs it atomically — no separate redundant wake Turn needed.
+        let human_req = human_first_rx
             .recv_timeout(Duration::from_secs(15))
-            .expect("replacement resident resumed the owner conversation after completion");
-        assert_wake_output(&resumed);
-        wake_release_tx
-            .send(())
-            .expect("release replacement wake provider");
-        wait_until("collective Wake Turn settled", || {
+            .expect("queued human Turn ran after dispatch");
+        assert!(
+            human_req["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["content"].as_str().is_some_and(|c| c.contains(CAPTURED))),
+            "queued human Turn must receive pending background receipt at Round 1: {human_req}"
+        );
+        wait_until("human Turn settled with delivered receipt", || {
             let scope = json!({"user_id":OWNER_ID,"conv_id":conversation,"derive_messages":true});
             let state = client
                 .query("conversation.get", scope.as_object(), None, None)
                 .ok()?;
             state
                 .to_string()
-                .contains("Background result reviewed.")
+                .contains("Newer request completed.")
                 .then_some(())
         });
-        wait_until("collective Wake ACK removed the delivered receipt", || {
+        wait_until("human Turn ACK removed the delivered receipt", || {
             (list(&client)["items"] == json!([])).then_some(())
         });
-        wait_until("committed wake retires the local journal", || {
+        wait_until("committed ACK retired the local journal", || {
             (!record_dir.exists()).then_some(())
         });
+        assert!(
+            wake_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "already-delivered receipt must not fire a redundant proactive wake Turn"
+        );
         child.terminate_and_expect_clean_exit();
         // Recreate just the witnessed local journal to model a crash between
         // durable Turn admission and journal cleanup. The real receipt stays in storage.
@@ -3961,6 +4013,226 @@ fn exercise_resident_local_background(
         let reopened = SqlSidecar::start(&root, &storage);
         assert_eq!(list(&reopened.client(&storage))["items"], json!([]));
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn split_resident_delivers_multiple_background_commands_mid_turn_and_via_poll() {
+    let root = unique_test_dir("midturn-bg-multi");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let storage = root.join("storage.json");
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    db.write_storage_config(&storage);
+    let client = db.client();
+    let control = root.join("control.json");
+
+    let gate_a = data.join("gate-a");
+    let gate_b = data.join("gate-b");
+    let gate_a_str = gate_a.display().to_string();
+    let gate_b_str = gate_b.display().to_string();
+    let (round_tx, round_rx) = mpsc::channel::<(usize, Value)>();
+    let (gate_b_tx, gate_b_rx) = mpsc::channel::<()>();
+    let gate_b_rx = Arc::new(Mutex::new(gate_b_rx));
+    let bg_ids = Arc::new(Mutex::new((String::new(), String::new())));
+    let bg_ids_provider = Arc::clone(&bg_ids);
+    let call_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter_provider = Arc::clone(&call_counter);
+    let data_provider = data.clone();
+
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        let step = counter_provider.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = round_tx.send((step, request.clone()));
+        let messages = request["messages"].as_array().unwrap();
+        let payload = match step {
+            // Round 1: launch two background commands (`bg_a` and `bg_b`) in one turn.
+            0 => {
+                let cmd_a = format!(
+                    "until test -f '{gate_a_str}'; do sleep .02; done; printf 'ALPHA_DONE_OK'"
+                );
+                let cmd_b = format!(
+                    "until test -f '{gate_b_str}'; do sleep .02; done; printf 'BETA_DONE_OK'"
+                );
+                sse_tool_call(
+                    "launch-a",
+                    "run_command",
+                    &json!({"command": cmd_a, "background": true}).to_string(),
+                ) + &sse_tool_call(
+                    "launch-b",
+                    "run_command",
+                    &json!({"command": cmd_b, "background": true}).to_string(),
+                ) + &sse_finish("tool_calls")
+            }
+            // Round 2: record both bg ids, release gate_a and wait inside a quick command
+            // until bg_a finishes and publishes its receipt while this Turn stays active!
+            1 => {
+                let mut id_a = String::new();
+                let mut id_b = String::new();
+                for msg in messages.iter().filter(|m| m["role"] == "tool") {
+                    let content = msg["content"].as_str().unwrap_or("");
+                    if let Some(bg_id) = content
+                        .strip_prefix("[backgrounded: command_id=")
+                        .and_then(|s| s.split_whitespace().next())
+                    {
+                        if msg["tool_call_id"] == "launch-a" {
+                            id_a = bg_id.to_owned();
+                        } else if msg["tool_call_id"] == "launch-b" {
+                            id_b = bg_id.to_owned();
+                        }
+                    }
+                }
+                assert!(id_a.starts_with("bg_") && id_b.starts_with("bg_"));
+                *bg_ids_provider.lock().unwrap() = (id_a.clone(), id_b.clone());
+                let wake_ready_a = data_provider
+                    .join("background_commands")
+                    .join(&id_a)
+                    .join("wake_ready.json");
+                let wait_cmd = format!(
+                    ": > '{gate_a_str}'; until test -f '{}'; do sleep .02; done; echo A_PUBLISHED",
+                    wake_ready_a.display()
+                );
+                sse_tool_call(
+                    "wait-a-publish",
+                    "run_command",
+                    &json!({"command": wait_cmd}).to_string(),
+                ) + &sse_finish("tool_calls")
+            }
+            // Round 3: `bg_a` MUST have been injected mid-turn right here!
+            // Now invoke `poll(id=bg_b, wait_s=30)` while the test verifies bg_a's ACK
+            // committed IMMEDIATELY before poll even completes, then releases gate_b.
+            2 => {
+                let (_, id_b) = bg_ids_provider.lock().unwrap().clone();
+                let _ = gate_b_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(15));
+                sse_tool_call(
+                    "poll-b",
+                    "poll",
+                    &json!({"id": id_b, "wait_s": 30}).to_string(),
+                ) + &sse_finish("tool_calls")
+            }
+            // Round 4: `poll` delivered `bg_b`; finish the Turn.
+            3 => sse_text("Both bg_a and bg_b handled cleanly.") + &sse_finish("stop"),
+            _ => {
+                panic!("unexpected extra round/wake step={step} messages={messages:?}");
+            }
+        };
+        send_sse_response(&mut socket, payload);
+    });
+
+    let child = ResidentChild::spawn(
+        &storage,
+        &data,
+        &control,
+        &provider.base_url(),
+        "midturn-bg-multi",
+        root.join("engine.stderr"),
+    );
+    let endpoint = ControlEndpoint::from_file(&control).unwrap();
+    let conversation = "conv-midturn-bg-multi";
+    let (turn, _, _) = enqueue_turn(
+        &client,
+        conversation,
+        "Run two background commands and handle both in this turn.",
+        json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key"}),
+        "midturn-bg-multi",
+    );
+    CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
+
+    let list_bg = |client: &StorageV2Client| {
+        let scope = json!({"user_id":OWNER_ID,"conv_id":conversation,"mode":"background_page"});
+        client
+            .query("queue.list", scope.as_object(), None, None)
+            .unwrap()["items"]
+            .clone()
+    };
+
+    // Wait for Round 3 request to arrive at provider: must already contain ALPHA_DONE_OK!
+    let mut r3_req = Value::Null;
+    for _ in 0..3 {
+        let (step, req) = round_rx.recv_timeout(WATCHDOG).expect("provider round");
+        if step == 2 {
+            r3_req = req;
+        }
+    }
+    let (id_a, id_b) = bg_ids.lock().unwrap().clone();
+    assert!(
+        r3_req["messages"].as_array().unwrap().iter().any(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("ALPHA_DONE_OK"))
+        }),
+        "Round 3 must receive bg_a mid-turn without waiting for Turn end: {r3_req}"
+    );
+    // Let Round 3 return `poll(bg_b)` so Round 3's `background_command_inject`
+    // + `background_command_ack` commits IMMEDIATELY while `poll(bg_b)` is still waiting!
+    gate_b_tx.send(()).unwrap();
+    let rec_a = data.join("background_commands").join(&id_a);
+    let rec_b = data.join("background_commands").join(&id_b);
+    wait_until(
+        "bg_a ACKed and journal removed immediately while Turn is still running",
+        || (list_bg(&client) == json!([]) && !rec_a.exists()).then_some(()),
+    );
+    // Now release bg_b so `poll(id=bg_b, wait_s=30)` finishes and delivers BETA_DONE_OK.
+    fs::write(&gate_b, []).unwrap();
+    let (step4, r4_req) = round_rx.recv_timeout(WATCHDOG).expect("Round 4 request");
+    assert_eq!(step4, 3);
+    // Round 4 must carry BETA_DONE_OK in the `poll` tool result and MUST NOT
+    // duplicate-inject BETA_DONE_OK as a user message!
+    let r4_msgs = r4_req["messages"].as_array().unwrap();
+    assert!(
+        r4_msgs.iter().any(|m| {
+            m["role"] == "tool"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("BETA_DONE_OK"))
+        }),
+        "Round 4 must carry poll tool result for bg_b: {r4_msgs:?}"
+    );
+    assert!(
+        !r4_msgs.iter().any(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("BETA_DONE_OK"))
+        }),
+        "poll-delivered bg_b must NOT be duplicate-injected as a User message: {r4_msgs:?}"
+    );
+
+    let settled = wait_until("multi-bg Turn settled", || {
+        let doc = read_turn_record(&client, OWNER_ID, conversation, &turn).ok()?;
+        (doc["status"] == "completed").then_some(doc)
+    });
+    assert_eq!(
+        settled["projection"]["content"],
+        "Both bg_a and bg_b handled cleanly."
+    );
+    let injects = settled["projection"]["_bgCommandInjects"]
+        .as_array()
+        .expect("Turn projection must carry both _bgCommandInjects blocks");
+    assert_eq!(injects.len(), 2, "{injects:?}");
+    assert_eq!(injects[0]["round"], 3);
+    assert_eq!(injects[0]["previews"][0]["commandId"], id_a);
+    assert_eq!(injects[1]["round"], 4);
+    assert_eq!(injects[1]["previews"][0]["commandId"], id_b);
+    assert_eq!(list_bg(&client), json!([]));
+    wait_until("bg_b local journal removed after poll ACK", || {
+        (!rec_b.exists()).then_some(())
+    });
+    // Confirm ZERO spurious follow-up wake Turns fire after Turn settles.
+    CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
+    assert!(
+        round_rx.recv_timeout(Duration::from_millis(400)).is_err(),
+        "no redundant follow-up wake Turn may fire after mid-turn + poll ACKs"
+    );
+
+    child.terminate_and_expect_clean_exit();
+    drop(client);
+    drop(db);
     fs::remove_dir_all(root).unwrap();
 }
 

@@ -269,6 +269,63 @@ claim the process, the accepted transfer returns a background command id, and
 the process remains under server shutdown supervision. A composition without
 that registry returns a typed refusal; it never fabricates a background id.
 
+### Unified background receipt delivery and deferred ACK (`command_background_wake.rs`, `command_background_records.rs`, `session.rs`, `adapters.rs`, `binding.rs`)
+
+- **Problem (2026-12-24, `my0yhn31qbf4er`)**: Finished background commands
+  piled up in `storage_queue_items` and `data/background_commands/` during
+  long-running or resumed Turns (7 backlogged rows in one Turn):
+  1. `session.rs` drained steers at round boundaries but never drained pending
+     `background_receipt` queue rows mid-turn, so completions waited until the
+     conversation became idle for a proactive `background-batch:*` wake Turn.
+  2. `poll` / `check_background_command` read completed durable receipts and
+     returned their full output to the model, but never recorded them for
+     provider-consumption confirmation, leaving already-polled rows stuck in
+     the queue forever and triggering redundant follow-up wake Turns.
+  3. `LiveProjection` pre-seeded a single round-1 `_bgCommandInjects` block
+     using a duplicate non-canonical `DefaultHasher` block ID and only tagged
+     `guard.bg_command_injects.first()` on `round_end`, making multi-round
+     mid-turn ACKs impossible, delaying ACK until after tools finished, and
+     erasing prior `_bgCommandInjects` on checkpoint resume.
+  4. `command_background_records::Record::publish` returned `Ok(())` without
+     removing dead unpublishable record directories (no `exit_code`, signal,
+     or `stop_requested`), which permanently left the conversation in
+     `drive_wakes`'s `pending` set and blocked later wakes.
+- **Decision**:
+  1. Unify all three delivery carriers — proactive wake startup
+     (`add_receipt_messages`), mid-turn round-boundary injection
+     (`DurableStore::take_background_receipts` / `inject_round_background_receipts`),
+     and `poll` / `check_background_command` tool results
+     (`ToolPort::take_polled_background_receipts`) — under one pure
+     `BackgroundReceiptLedger` mirroring `SteerLedger`, with `Message::bg_receipt_ids`
+     witnessing provider carriage across both ledger compilation and plain history.
+  2. Never inject a duplicate user message for a receipt already delivered via
+     `poll`, and never acknowledge a receipt during `poll` tool execution;
+     instead, confirm every carried receipt once on `RoundEnd::Answer`, emit
+     `background_command_inject`, and flush immediately.
+  3. Delete `wake_injection_block_id` and round-1 pre-seeding. `LiveProjection`
+     now builds each round's `_bgCommandInjects` block dynamically via the
+     single canonical authority `tofu_core_utils::turn_contracts::background_command_injection_record`,
+     preserves committed blocks across checkpoint resumes, and stamps
+     `backgroundCommandBlockId` directly on `background_command_inject`.
+  4. `StorageV2DurableStore` attaches `background_command_ack` directly to
+     that single `background_command_inject` record (splitting only ACK-bearing
+     events out of batches while keeping surrounding batches intact), so both
+     TofuDB and SQL authorities validate the new block and delete the exact
+     queue rows in one atomic commit, and immediately removes the acknowledged
+     local `data/background_commands/<id>` directories on commit.
+  5. `Record::publish` retires dead unpublishable record directories so they
+     never leak on disk or deadlock `drive_wakes`.
+- **Alternatives rejected**:
+  - Deleting queue rows inside `poll` tool execution violates the
+    provider-consumption authority invariant (a crash before the next LLM
+    return would lose the result).
+  - Keeping a separate `WakeBatch` / round-1 pre-seed path alongside mid-turn
+    injection would duplicate confirmation state, break multi-round ACKs, and
+    leak pre-seeded `_bgCommandInjects` on failed round-1 calls.
+  - Waiting until `round_end` to send `background_command_ack` leaves already
+    consumed receipts unacknowledged during long tool calls and across mid-tool
+    aborts or restarts.
+
 For interactive Linux commands, a child can write a prompt and block on
 stdin before either output reader has run. On observing that read, the engine
 captures the queued stdout and stderr byte counts once. Each pipe has one

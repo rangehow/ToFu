@@ -380,6 +380,22 @@ pub trait ToolPort: Send + Sync {
         let _ = self.drain_pending_tool_images();
     }
 
+    /// Take completed durable background-command receipts whose outputs were
+    /// returned to the model by the settled `poll` / `check_background_command`
+    /// call `tool_call_id`. The session loop tracks them for deferred provider
+    /// consumption confirmation without injecting a duplicate user message.
+    #[allow(private_interfaces)]
+    fn take_polled_background_receipts(
+        &self,
+        _tool_call_id: &str,
+    ) -> Vec<super::tools::command_background_wake::BackgroundReceipt> {
+        Vec::new()
+    }
+
+    /// Discard any staged polled background receipts from speculative read-only
+    /// calls whose provider stream was cancelled, dropped, or length-truncated.
+    fn discard_polled_background_receipts(&self) {}
+
     /// Drain any mid-turn MCP tool catalog delta (`notifications/tools/list_changed`)
     /// observed since the previous round. Returning `Some` appends a compact
     /// tail notice without mutating the Round-0 system prompt or wire `tools` prefix.
@@ -733,13 +749,23 @@ pub trait DurableStore: Send + Sync {
     fn confirm_steers(&self, steers: &[Value]) -> Result<(), StoreError>;
     /// Return unconsumed steers to the conversation queue (failed settlement).
     fn requeue_steers(&self, steers: &[Value]) -> Result<(), StoreError>;
-    /// Register a wake batch of durable background-command receipts as
+    /// Pending owner-scoped durable `background_receipt` rows for this
+    /// conversation, in delivery order, to inject at the round boundary.
+    /// Default empty for stores without the conversation queue lane
+    /// (replay/memory/headless/subagent/planner).
+    #[allow(private_interfaces)]
+    fn take_background_receipts(
+        &self,
+    ) -> Result<Vec<super::tools::command_background_wake::BackgroundReceipt>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Register a confirmed batch of durable background-command receipts as
     /// consumed after a verified provider return (`RoundEnd::Answer`),
-    /// mirroring `confirm_steers`: the store keeps the batch until the
-    /// round's `background_command_inject` event commits, whose
-    /// `background_command_ack` removes the queue rows in the same
-    /// transaction. Default no-op for stores without the queue lane
-    /// (replay/memory/headless/subagent), which never carry wake batches.
+    /// mirroring `confirm_steers`: the store attaches `background_command_ack`
+    /// directly onto that round's `background_command_inject` event record so
+    /// the `_bgCommandInjects` evidence block commits and the exact queue rows
+    /// are removed in one atomic storage transaction. Default no-op for stores
+    /// without the queue lane.
     fn confirm_background_receipts(
         &self,
         _round: u32,

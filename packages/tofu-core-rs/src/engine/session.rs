@@ -208,15 +208,13 @@ pub struct RuntimeOptions<'a> {
     /// Optional callback invoked strictly after a clean boundary checkpoint
     /// commits while quiescing (wired to `ActiveTurnRegistry::mark_resumable_boundary`).
     pub on_resumable_boundary: Option<&'a (dyn Fn() + Sync)>,
-    /// Wake batch of durable background-command receipts whose full texts
-    /// are already appended to the initial messages. After the first
-    /// verified provider return (`RoundEnd::Answer`, mirroring the steer
-    /// deferred-confirm) the loop confirms them through
-    /// [`DurableStore::confirm_background_receipts`]; an attempt that never
-    /// reaches a provider return confirms nothing, so the queue rows stay
-    /// pending for recovery. `None` on ordinary attempts.
+    /// Durable background-command receipts whose full texts are already
+    /// appended to the initial messages (proactive Wake Turns). Seeded into
+    /// [`BackgroundReceiptLedger`] alongside mid-turn round-boundary and
+    /// `poll`-delivered receipts so every carrier confirms under the same
+    /// verified-provider-return invariant. Empty on ordinary attempts.
     #[allow(private_interfaces)]
-    pub background_wake: Option<std::sync::Arc<super::tools::command_background_wake::WakeBatch>>,
+    pub initial_background_receipts: Vec<super::tools::command_background_wake::BackgroundReceipt>,
     /// Owning conversation id stamped into `event=tool.failed` diagnostics so
     /// `tofu inspect-conversation <id>` and the diagnostics endpoint can match
     /// the failure log line by whole id.
@@ -350,6 +348,7 @@ enum RoundEnd {
         finish_reason: String,
         reasoning_blocks: Vec<ReasoningBlock>,
         carried_steers: BTreeSet<String>,
+        carried_bg_receipts: BTreeSet<String>,
         pre_executed: PreExecutedMap,
     },
     /// The stream ended without a provider finish: resend the identical
@@ -452,11 +451,10 @@ struct Loop<'a> {
     tool_call_fingerprints: Vec<ToolCallFingerprint>,
     consecutive_repetition_aborts: u32,
     consecutive_empty_length_recoveries: u32,
-    /// Wake batch not yet confirmed to the store. Taken on the first
-    /// `RoundEnd::Answer` (verified provider return); cleared once the
-    /// confirmation is registered, so it can never be confirmed twice.
-    background_wake_pending:
-        Option<std::sync::Arc<super::tools::command_background_wake::WakeBatch>>,
+    /// Deferred-confirm ledger for durable background-command receipts across
+    /// all carriers (proactive wake startup, mid-turn round-boundary injection,
+    /// and `poll` tool results). Mirrors `ledger: SteerLedger`.
+    bg_ledger: super::tools::command_background_wake::BackgroundReceiptLedger,
     trace: SessionOutcome,
 }
 
@@ -578,7 +576,9 @@ pub fn run_with_runtime(
         tool_call_fingerprints: Vec::new(),
         consecutive_repetition_aborts: 0,
         consecutive_empty_length_recoveries: 0,
-        background_wake_pending: runtime.background_wake.clone(),
+        bg_ledger: super::tools::command_background_wake::BackgroundReceiptLedger::from_initial(
+            runtime.initial_background_receipts.clone(),
+        ),
         trace: SessionOutcome {
             kind: TerminalKind::Error,
             terminal_committed: false,
@@ -637,6 +637,10 @@ impl Loop<'_> {
             }
             match self.inject_round_steers(round) {
                 Ok(steered) => canonical_text_retry &= !steered,
+                Err(error) => return self.settle_storage_failure(&error),
+            }
+            match self.inject_round_background_receipts(round) {
+                Ok(injected) => canonical_text_retry &= !injected,
                 Err(error) => return self.settle_storage_failure(&error),
             }
             if native_round > 1 {
@@ -810,6 +814,7 @@ impl Loop<'_> {
                     finish_reason,
                     reasoning_blocks,
                     carried_steers,
+                    carried_bg_receipts,
                     pre_executed,
                 } => {
                     let confirmed = self.ledger.confirm_consumed(&carried_steers);
@@ -825,36 +830,40 @@ impl Loop<'_> {
                             self.trace.pending_steer_acks.extend(records);
                         }
                     }
-                    // Deferred-confirm for the wake batch, mirroring the steer
-                    // ledger above: this provider return verified consumption,
-                    // so register the batch once. Registration failure leaves
-                    // the queue rows pending for recovery (never confirmed,
-                    // never retried in this loop), exactly like a failed
-                    // steer confirmation above.
-                    if let Some(batch) = self.background_wake_pending.take() {
-                        self.emit(
-                            "background_command_inject",
-                            json!({
-                                "roundNum": round,
-                                "count": batch.receipts.len(),
-                                "previews": batch.receipts.iter()
-                                    .map(|receipt| receipt.preview.clone())
-                                    .collect::<Vec<_>>(),
-                            }),
-                        );
+                    // Unified deferred-confirm for every background-command
+                    // receipt carried in this verified provider request (wake
+                    // startup, mid-turn injection, or prior-round `poll` tool
+                    // result). Register the ACK before emitting so the single
+                    // `background_command_inject` record commits `_bgCommandInjects`
+                    // and removes the exact queue rows atomically right now.
+                    let confirmed_bg = self.bg_ledger.confirm_consumed(&carried_bg_receipts);
+                    if !confirmed_bg.is_empty() {
+                        let deliveries: Vec<(String, String)> = confirmed_bg
+                            .iter()
+                            .map(|receipt| (receipt.queue_id.clone(), receipt.command_id.clone()))
+                            .collect();
                         if let Err(error) = self.retry_transient(|store| {
-                            store.confirm_background_receipts(round, &batch.deliveries)
+                            store.confirm_background_receipts(round, &deliveries)
                         }) {
                             self.trace.control_errors.push(error);
                             self.trace.pending_background_acks.push(json!({
                                 "round": round,
-                                "deliveries": batch.deliveries.iter()
+                                "deliveries": deliveries
+                                    .iter()
                                     .map(|(queue_id, command_id)| json!({
                                         "queueId": queue_id, "commandId": command_id,
                                     }))
                                     .collect::<Vec<_>>(),
                             }));
                         }
+                        self.emit(
+                            "background_command_inject",
+                            super::tools::command_background_wake::build_inject_event(
+                                round,
+                                &confirmed_bg,
+                            ),
+                        );
+                        self.flush_events();
                     }
                     if tool_calls.is_empty() {
                         if is_empty_length_truncation(&text, &tool_calls, &finish_reason) {
@@ -1016,6 +1025,7 @@ impl Loop<'_> {
                             if (native_round == 1 || publishes_scheduled_retry)
                                 && finish_reason == "stop"
                                 && confirmed.is_empty()
+                                && confirmed_bg.is_empty()
                                 && pre_executed.is_empty()
                             {
                                 self.ports.store.stage_completed_model_view(
@@ -1128,6 +1138,40 @@ impl Loop<'_> {
             )?;
         }
         Ok(steered)
+    }
+
+    fn inject_round_background_receipts(&mut self, round: u32) -> Result<bool, StoreError> {
+        // Never append a user message inside an open assistant tool-call batch.
+        if self
+            .history
+            .last()
+            .is_some_and(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
+        {
+            return Ok(false);
+        }
+        self.bg_ledger.reconcile_history(&self.history);
+        let fetched = self.retry_transient(|store| store.take_background_receipts())?;
+        let batch = self.bg_ledger.take_new_for_injection(fetched);
+        if batch.is_empty() {
+            return Ok(false);
+        }
+        let before = self.history.len();
+        let joined = batch
+            .iter()
+            .map(|receipt| receipt.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let mut msg = Message::text(Role::User, joined);
+        msg.bg_receipt_ids = batch
+            .iter()
+            .map(|receipt| receipt.queue_id.clone())
+            .collect();
+        self.history.push(std::sync::Arc::new(msg));
+        self.append_ledger_delta_tagged(
+            before,
+            &format!("{}:{round}:bg_receipt", self.config.attempt_id),
+        )?;
+        Ok(true)
     }
 
     fn inject_mcp_catalog_delta(&mut self, round: u32) -> Result<(), StoreError> {
@@ -2117,6 +2161,7 @@ impl Loop<'_> {
                 }
                 if !keep_spec && had_spec {
                     tools.discard_pending_tool_images();
+                    tools.discard_polled_background_receipts();
                 }
                 (outcome, pre_map, facts_returned)
             });
@@ -2617,6 +2662,7 @@ impl Loop<'_> {
                         finish_reason,
                         reasoning_blocks,
                         carried_steers: self.ledger.carried_blocks(&request.messages),
+                        carried_bg_receipts: self.bg_ledger.carried_ids(&request.messages),
                         pre_executed,
                     };
                 }
@@ -4028,6 +4074,7 @@ impl Loop<'_> {
         }
         if self.tool_settlement_error.is_some() {
             self.ports.tools.discard_pending_tool_images();
+            self.ports.tools.discard_polled_background_receipts();
             return;
         }
         if !round_meta_notes.is_empty() {
@@ -4470,10 +4517,12 @@ impl Loop<'_> {
         // checkpoint recovery never fails `checkpoint_tool_prefix_mismatch`;
         // recovery hints and PostToolUse feedback ride in a trailing `is_meta`
         // user message emitted after the round's tool results close.
-        self.history.push(std::sync::Arc::new(Message::tool_result(
-            &call.id,
-            result.clone(),
-        )));
+        let mut tool_msg = Message::tool_result(&call.id, result.clone());
+        let polled_bg = self.ports.tools.take_polled_background_receipts(&call.id);
+        if !is_error && !polled_bg.is_empty() {
+            tool_msg.bg_receipt_ids = self.bg_ledger.record_polled(polled_bg);
+        }
+        self.history.push(std::sync::Arc::new(tool_msg));
         self.trace.tools.push(ToolRecord {
             round,
             call: call.clone(),
@@ -5121,6 +5170,8 @@ fn messages_from_compiled_view(
     let mut verified_images: HashMap<(String, String), MessageImage> = HashMap::new();
     let mut verified_videos: HashMap<(String, String), MessageVideo> = HashMap::new();
     let mut pending_steers: Vec<(&str, &Vec<String>)> = Vec::new();
+    let mut pending_user_bg: Vec<(&str, &Vec<String>)> = Vec::new();
+    let mut pending_tool_bg: HashMap<&str, &Vec<String>> = HashMap::new();
     for existing in verified_history {
         for image in &existing.images {
             let reference = image.reference();
@@ -5142,6 +5193,14 @@ fn messages_from_compiled_view(
         }
         if existing.role == Role::User && !existing.steer_blocks.is_empty() {
             pending_steers.push((existing.content.as_str(), &existing.steer_blocks));
+        }
+        if existing.role == Role::User && !existing.bg_receipt_ids.is_empty() {
+            pending_user_bg.push((existing.content.as_str(), &existing.bg_receipt_ids));
+        }
+        if existing.role == Role::Tool && !existing.bg_receipt_ids.is_empty() {
+            if let Some(call_id) = existing.tool_call_id.as_deref() {
+                pending_tool_bg.insert(call_id, &existing.bg_receipt_ids);
+            }
         }
     }
     let system_messages: Vec<&std::sync::Arc<Message>> = verified_history
@@ -5212,6 +5271,14 @@ fn messages_from_compiled_view(
                             })
                     }) {
                         parsed.steer_blocks = (*blocks).clone();
+                    }
+                    if let Some((_, ids)) = pending_user_bg.iter().rev().find(|(text, _)| {
+                        parsed.content == *text
+                            || parsed.content.strip_prefix(*text).is_some_and(|rest| {
+                                rest.starts_with("\n\n<recalled_archive_evidence")
+                            })
+                    }) {
+                        parsed.bg_receipt_ids = (*ids).clone();
                     }
                 }
                 if let Some(items) = message.get("images").and_then(Value::as_array) {
@@ -5323,6 +5390,9 @@ fn messages_from_compiled_view(
                     .unwrap_or("");
                 let mut parsed = Message::tool_result(call_id, content);
                 parsed.cache_breakpoint = breakpoint;
+                if let Some(ids) = pending_tool_bg.get(call_id) {
+                    parsed.bg_receipt_ids = (*ids).clone();
+                }
                 out.push(std::sync::Arc::new(parsed));
             }
             _ => {}
@@ -6978,7 +7048,7 @@ mod streaming_delta_tests {
 
     #[test]
     fn background_wake_confirms_once_after_provider_return_and_never_on_failure() {
-        use super::super::tools::command_background_wake::{WakeBatch, WakeReceipt};
+        use super::super::tools::command_background_wake::BackgroundReceipt;
 
         struct AnswerProvider;
         impl ProviderPort for AnswerProvider {
@@ -7072,15 +7142,18 @@ mod streaming_delta_tests {
             }
         }
 
-        let batch = Arc::new(WakeBatch {
-            receipts: vec![WakeReceipt {
-                queue_id: "background:bg_x".into(),
-                command_id: "bg_x".into(),
-                text: "exit_code=0\nok".into(),
-                preview: json!({"queueId": "background:bg_x", "commandId": "bg_x"}),
-            }],
-            deliveries: vec![("background:bg_x".into(), "bg_x".into())],
-        });
+        let receipt = BackgroundReceipt {
+            queue_id: "background:bg_x".into(),
+            command_id: "bg_x".into(),
+            text: "exit_code=0\nok".into(),
+            preview: json!({"queueId": "background:bg_x", "commandId": "bg_x"}),
+        };
+        let expected_deliveries = vec![("background:bg_x".to_owned(), "bg_x".to_owned())];
+        let wake_messages = || {
+            let mut msg = Message::text(Role::User, "exit_code=0\nok");
+            msg.bg_receipt_ids.push("background:bg_x".into());
+            vec![Message::text(Role::User, "batch done"), msg]
+        };
         let cfg = SessionConfig {
             task_id: "t-wake".into(),
             attempt_id: "a-wake".into(),
@@ -7101,12 +7174,12 @@ mod streaming_delta_tests {
             fail_confirm: false,
         };
         let runtime = RuntimeOptions {
-            background_wake: Some(Arc::clone(&batch)),
+            initial_background_receipts: vec![receipt.clone()],
             ..Default::default()
         };
         let outcome = run_with_runtime(
             &cfg,
-            vec![Message::text(Role::User, "batch done")],
+            wake_messages(),
             String::new(),
             &Ports {
                 provider: &AnswerProvider,
@@ -7121,7 +7194,7 @@ mod streaming_delta_tests {
         );
         assert_eq!(
             *store.confirmed.lock().unwrap(),
-            vec![(1, batch.deliveries.clone())]
+            vec![(1, expected_deliveries)]
         );
         assert!(outcome.pending_background_acks.is_empty());
         assert!(
@@ -7140,12 +7213,12 @@ mod streaming_delta_tests {
             fail_confirm: true,
         };
         let runtime = RuntimeOptions {
-            background_wake: Some(Arc::clone(&batch)),
+            initial_background_receipts: vec![receipt.clone()],
             ..Default::default()
         };
         let outcome = run_with_runtime(
             &cfg,
-            vec![Message::text(Role::User, "batch done")],
+            wake_messages(),
             String::new(),
             &Ports {
                 provider: &AnswerProvider,
@@ -7168,12 +7241,12 @@ mod streaming_delta_tests {
             fail_confirm: false,
         };
         let runtime = RuntimeOptions {
-            background_wake: Some(batch),
+            initial_background_receipts: vec![receipt],
             ..Default::default()
         };
         let _outcome = run_with_runtime(
             &cfg,
-            vec![Message::text(Role::User, "batch done")],
+            wake_messages(),
             String::new(),
             &Ports {
                 provider: &FailProvider,
@@ -7190,6 +7263,343 @@ mod streaming_delta_tests {
             store.confirmed.lock().unwrap().is_empty(),
             "a failed provider round must confirm nothing"
         );
+    }
+
+    #[test]
+    fn midturn_and_polled_background_receipts_inject_or_confirm_once_without_duplication() {
+        use super::super::tools::command_background_wake::BackgroundReceipt;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let mid_receipt = BackgroundReceipt {
+            queue_id: "background:bg_aaaaaaaaaaaa".into(),
+            command_id: "bg_aaaaaaaaaaaa".into(),
+            text: "<background-command id=\"bg_aaaaaaaaaaaa\" status=\"completed\">\nmidturn-ok\n</background-command>".into(),
+            preview: json!({
+                "queueId": "background:bg_aaaaaaaaaaaa",
+                "commandId": "bg_aaaaaaaaaaaa",
+                "text": "midturn-ok",
+                "backgroundCommand": {"commandId": "bg_aaaaaaaaaaaa", "status": "completed", "exitCode": 0}
+            }),
+        };
+        let polled_receipt = BackgroundReceipt {
+            queue_id: "background:bg_bbbbbbbbbbbb".into(),
+            command_id: "bg_bbbbbbbbbbbb".into(),
+            text: "<background-command id=\"bg_bbbbbbbbbbbb\" status=\"completed\">\npolled-ok\n</background-command>".into(),
+            preview: json!({
+                "queueId": "background:bg_bbbbbbbbbbbb",
+                "commandId": "bg_bbbbbbbbbbbb",
+                "text": "polled-ok",
+                "backgroundCommand": {"commandId": "bg_bbbbbbbbbbbb", "status": "completed", "exitCode": 0}
+            }),
+        };
+
+        struct ScriptedStore {
+            available: Mutex<Vec<BackgroundReceipt>>,
+            confirmed: Mutex<Vec<(u32, Vec<(String, String)>)>>,
+        }
+        impl DurableStore for ScriptedStore {
+            fn commit_tool_intent(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn commit_tool_settlement(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn save_checkpoint(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn record_events(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn settle_terminal(&self, _: &Value, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
+                Ok(Vec::new())
+            }
+            fn confirm_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn requeue_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn take_background_receipts(&self) -> Result<Vec<BackgroundReceipt>, StoreError> {
+                Ok(self.available.lock().unwrap().clone())
+            }
+            fn confirm_background_receipts(
+                &self,
+                round: u32,
+                deliveries: &[(String, String)],
+            ) -> Result<(), StoreError> {
+                let ids: BTreeSet<&str> = deliveries.iter().map(|(q, _)| q.as_str()).collect();
+                self.available
+                    .lock()
+                    .unwrap()
+                    .retain(|r| !ids.contains(r.queue_id.as_str()));
+                self.confirmed
+                    .lock()
+                    .unwrap()
+                    .push((round, deliveries.to_vec()));
+                Ok(())
+            }
+        }
+
+        struct ScriptedTools {
+            store: Arc<ScriptedStore>,
+            mid_receipt: BackgroundReceipt,
+            polled_receipt: BackgroundReceipt,
+            staged_polled: Mutex<HashMap<String, Vec<BackgroundReceipt>>>,
+        }
+        impl ToolPort for ScriptedTools {
+            fn effect_class(&self, _name: &str) -> EffectClass {
+                EffectClass::ReadOnly
+            }
+            fn run(&self, call: &ToolCall, _: &CancelToken) -> ToolRun {
+                if call.name == "work_step" {
+                    // Simulate bg_a finishing while Round 1's tool runs.
+                    self.store
+                        .available
+                        .lock()
+                        .unwrap()
+                        .push(self.mid_receipt.clone());
+                    ToolRun::Finished {
+                        output: "step1-ok".into(),
+                        is_error: false,
+                    }
+                } else if call.name == "poll" {
+                    // Simulate bg_b already in storage AND returned by `poll`.
+                    self.store
+                        .available
+                        .lock()
+                        .unwrap()
+                        .push(self.polled_receipt.clone());
+                    self.staged_polled
+                        .lock()
+                        .unwrap()
+                        .insert(call.id.clone(), vec![self.polled_receipt.clone()]);
+                    ToolRun::Finished {
+                        output:
+                            "== bg_bbbbbbbbbbbb (background command) ==\ncompleted:\n\npolled-ok"
+                                .into(),
+                        is_error: false,
+                    }
+                } else {
+                    unreachable!("unexpected tool {}", call.name)
+                }
+            }
+            fn take_polled_background_receipts(&self, call_id: &str) -> Vec<BackgroundReceipt> {
+                self.staged_polled
+                    .lock()
+                    .unwrap()
+                    .remove(call_id)
+                    .unwrap_or_default()
+            }
+            fn discard_polled_background_receipts(&self) {
+                self.staged_polled.lock().unwrap().clear();
+            }
+        }
+
+        struct ScriptedProvider {
+            calls: AtomicUsize,
+            seen_requests: Mutex<Vec<Vec<Message>>>,
+        }
+        impl ProviderPort for ScriptedProvider {
+            fn stream(
+                &self,
+                request: &ProviderRequest,
+                on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                let n = self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+                self.seen_requests
+                    .lock()
+                    .unwrap()
+                    .push(request.messages.iter().map(|m| (**m).clone()).collect());
+                match n {
+                    // Round 1: invoke work_step (causes bg_a to finish mid-turn).
+                    0 => ProviderOutcome::Completed {
+                        text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "call-work-1".into(),
+                            name: "work_step".into(),
+                            arguments: "{}".into(),
+                        }],
+                        finish_reason: "tool_calls".into(),
+                        usage: json!({"prompt_tokens": 10, "completion_tokens": 5}),
+                        reasoning_blocks: Vec::new(),
+                    },
+                    // Round 2 attempt 1: transient stream cut -> must resend without duplicating bg_a.
+                    1 => ProviderOutcome::Dropped {
+                        detail: "transient cut".into(),
+                        partial_text: String::new(),
+                    },
+                    // Round 2 resend (now round 3): sees bg_a injected once -> calls poll for bg_b.
+                    2 => ProviderOutcome::Completed {
+                        text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "call-poll-b".into(),
+                            name: "poll".into(),
+                            arguments: r#"{"id":"bg_bbbbbbbbbbbb"}"#.into(),
+                        }],
+                        finish_reason: "tool_calls".into(),
+                        usage: json!({"prompt_tokens": 20, "completion_tokens": 5}),
+                        reasoning_blocks: Vec::new(),
+                    },
+                    // Round 4: sees poll tool result for bg_b (NOT a duplicate user message) -> finishes.
+                    _ => {
+                        on_item(StreamItem::Text("all done [END_TURN: done]".into()));
+                        ProviderOutcome::Completed {
+                            text: "all done [END_TURN: done]".into(),
+                            tool_calls: Vec::new(),
+                            finish_reason: "stop".into(),
+                            usage: json!({"prompt_tokens": 30, "completion_tokens": 5}),
+                            reasoning_blocks: Vec::new(),
+                        }
+                    }
+                }
+            }
+        }
+
+        let store = Arc::new(ScriptedStore {
+            available: Mutex::new(Vec::new()),
+            confirmed: Mutex::new(Vec::new()),
+        });
+        let tools = ScriptedTools {
+            store: Arc::clone(&store),
+            mid_receipt,
+            polled_receipt,
+            staged_polled: Mutex::new(HashMap::new()),
+        };
+        let provider = ScriptedProvider {
+            calls: AtomicUsize::new(0),
+            seen_requests: Mutex::new(Vec::new()),
+        };
+        let cfg = SessionConfig {
+            task_id: "t-mid".into(),
+            attempt_id: "a-mid".into(),
+            turn_id: "turn-mid".into(),
+            owner_user_id: 1,
+            primary_model: "gpt-5.4".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 2,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let sink = RecordingSink(Mutex::new(Vec::new()));
+        let outcome = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "start long task")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &tools,
+                store: store.as_ref(),
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &RuntimeOptions::default(),
+            &CancelToken::new(),
+        );
+        assert_eq!(outcome.kind, TerminalKind::Done);
+        assert_eq!(
+            outcome.error_kind, None,
+            "unexpected failure: {:?}",
+            outcome.error_detail
+        );
+        assert!(
+            store.available.lock().unwrap().is_empty(),
+            "available={:?} confirmed={:?} requests={}",
+            store.available.lock().unwrap(),
+            store.confirmed.lock().unwrap(),
+            provider.seen_requests.lock().unwrap().len(),
+        );
+
+        let requests = provider.seen_requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        // After StreamCut resend, bg_a must appear ONCE in request[2] (never duplicated).
+        let bg_a_user_msgs = requests[2]
+            .iter()
+            .filter(|m| m.role == Role::User && m.content.contains("midturn-ok"))
+            .count();
+        assert_eq!(
+            bg_a_user_msgs, 1,
+            "resend must not duplicate bg_a injection"
+        );
+        // After `poll` delivered bg_b, request[3] must NOT inject a duplicate User message for bg_b.
+        let bg_b_user_msgs = requests[3]
+            .iter()
+            .filter(|m| m.role == Role::User && m.content.contains("polled-ok"))
+            .count();
+        assert_eq!(
+            bg_b_user_msgs, 0,
+            "poll-delivered bg_b must NOT be re-injected as a User message"
+        );
+        assert!(
+            requests[3]
+                .iter()
+                .any(|m| m.role == Role::Tool && m.content.contains("polled-ok")),
+            "poll tool result must carry bg_b to the model"
+        );
+
+        // Confirmations: round 3 confirmed bg_a, round 4 confirmed bg_b.
+        let confirmed = store.confirmed.lock().unwrap();
+        assert_eq!(
+            *confirmed,
+            vec![
+                (
+                    3,
+                    vec![(
+                        "background:bg_aaaaaaaaaaaa".to_owned(),
+                        "bg_aaaaaaaaaaaa".to_owned()
+                    )]
+                ),
+                (
+                    4,
+                    vec![(
+                        "background:bg_bbbbbbbbbbbb".to_owned(),
+                        "bg_bbbbbbbbbbbb".to_owned()
+                    )]
+                ),
+            ]
+        );
+        let inject_events: Vec<Value> = sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e["type"] == "background_command_inject")
+            .cloned()
+            .collect();
+        assert_eq!(inject_events.len(), 2, "{inject_events:?}");
+        assert_eq!(inject_events[0]["roundNum"], 3);
+        assert_eq!(inject_events[1]["roundNum"], 4);
+    }
+
+    #[test]
+    fn parse_compiled_ledger_messages_preserves_bg_receipt_ids_on_user_and_tool_messages() {
+        let mut user_bg = Message::text(
+            Role::User,
+            "<background-command id=\"bg_1\">ok</background-command>",
+        );
+        user_bg.bg_receipt_ids.push("background:bg_1".into());
+        let mut tool_bg = Message::tool_result("call-poll-99", "== bg_2 ==\ncompleted");
+        tool_bg.bg_receipt_ids.push("background:bg_2".into());
+        let history = vec![Arc::new(user_bg.clone()), Arc::new(tool_bg.clone())];
+        let compiled = vec![
+            json!({
+                "kind": "user",
+                "content": format!("{}\n\n<recalled_archive_evidence>x</recalled_archive_evidence>", user_bg.content),
+            }),
+            json!({
+                "kind": "tool_result",
+                "tool_call_id": "call-poll-99",
+                "content": "== bg_2 ==\ncompleted",
+            }),
+        ];
+        let parsed = messages_from_compiled_view(&compiled, &history);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].bg_receipt_ids, vec!["background:bg_1"]);
+        assert_eq!(parsed[1].bg_receipt_ids, vec!["background:bg_2"]);
     }
 
     #[test]
@@ -7310,7 +7720,8 @@ mod streaming_delta_tests {
             tool_call_fingerprints: Vec::new(),
             consecutive_repetition_aborts: 0,
             consecutive_empty_length_recoveries: 0,
-            background_wake_pending: None,
+            bg_ledger:
+                super::super::tools::command_background_wake::BackgroundReceiptLedger::default(),
             trace: SessionOutcome {
                 kind: TerminalKind::Error,
                 terminal_committed: false,
@@ -7473,7 +7884,8 @@ mod streaming_delta_tests {
             tool_call_fingerprints: Vec::new(),
             consecutive_repetition_aborts: 0,
             consecutive_empty_length_recoveries: 0,
-            background_wake_pending: None,
+            bg_ledger:
+                super::super::tools::command_background_wake::BackgroundReceiptLedger::default(),
             trace: SessionOutcome {
                 kind: TerminalKind::Error,
                 terminal_committed: false,

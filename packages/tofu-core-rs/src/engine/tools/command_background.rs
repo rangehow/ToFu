@@ -99,6 +99,7 @@ fn cancel_precedes_quiesce(cancel: &CancelToken, quiescing: bool) -> bool {
 
 pub(super) fn poll(
     port: &ProductionToolPort,
+    call_id: &str,
     name: &str,
     args: &Value,
     cancel: &CancelToken,
@@ -375,7 +376,7 @@ pub(super) fn poll(
     #[cfg(target_os = "linux")]
     if port.command_poll_allowed {
         if let Ok(delivery) = Delivery::owned(port) {
-            return poll_owned(port, &delivery, name, args, cancel);
+            return poll_owned(port, call_id, &delivery, name, args, cancel);
         }
     }
     if let Some(client) = &port.storage_client {
@@ -387,7 +388,7 @@ pub(super) fn poll(
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (port, name, args);
+    let _ = (port, call_id, name, args);
     ToolRun::RefusedBeforeEntry {
         reason: "Background command snapshots require the owning saved conversation.".into(),
     }
@@ -866,7 +867,10 @@ fn poll_swarm_only(
 
 #[cfg(target_os = "linux")]
 enum PolledHandle {
-    Command(Value),
+    Command(
+        Value,
+        Option<super::command_background_wake::BackgroundReceipt>,
+    ),
     Swarm(Value),
     SwarmRun(Vec<(String, String, String, Value)>),
 }
@@ -882,7 +886,7 @@ impl PolledHandle {
 
     fn finished(&self) -> bool {
         match self {
-            Self::Command(info) => info["status"] == "completed",
+            Self::Command(info, _) => info["status"] == "completed",
             Self::Swarm(info) => Self::is_member_settled(info),
             Self::SwarmRun(members) => {
                 !members.is_empty()
@@ -897,6 +901,7 @@ impl PolledHandle {
 #[cfg(target_os = "linux")]
 fn poll_owned(
     port: &ProductionToolPort,
+    call_id: &str,
     delivery: &Delivery,
     name: &str,
     args: &Value,
@@ -1017,15 +1022,24 @@ fn poll_owned(
                     }
                 }
             };
-        let mut snapshots: Vec<_> = ids.iter().map(|id| {
-            let key = format!("background:{id}");
-            let durable = completed.get(&key).and_then(|row| {
-                let content = row["payload"]["text"].as_str()?;
-                let result = background::background_completion_body(id, content).unwrap_or(content);
-                Some(json!({"command_id": id, "status":"completed", "elapsed_s":Value::Null, "result":result}))
-            });
-            durable.or_else(|| active.get(id).cloned()).map(PolledHandle::Command)
-        }).collect();
+        let mut snapshots: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let key = format!("background:{id}");
+                let durable = completed.get(&key).and_then(|row| {
+                    let receipt = super::command_background_wake::receipt_from_row(&key, row)?;
+                    let result = background::background_completion_body(id, &receipt.text)
+                        .unwrap_or(&receipt.text);
+                    Some((
+                        json!({"command_id": id, "status":"completed", "elapsed_s":Value::Null, "result":result}),
+                        Some(receipt),
+                    ))
+                });
+                durable
+                    .or_else(|| active.get(id).cloned().map(|info| (info, None)))
+                    .map(|(info, receipt)| PolledHandle::Command(info, receipt))
+            })
+            .collect();
 
         let swarms = if !legacy && snapshots.iter().any(Option::is_none) {
             read_swarms()
@@ -1207,17 +1221,17 @@ fn poll_owned(
                 })
                 .collect::<Vec<_>>()
                 .join("\n\n"),
-            Some(PolledHandle::Command(info)) if info["status"] == "publishing" => {
+            Some(PolledHandle::Command(info, _)) if info["status"] == "publishing" => {
                 format!("{id}: the command exited and its result is being saved.")
             }
-            Some(PolledHandle::Command(info)) if legacy => {
+            Some(PolledHandle::Command(info, _)) if legacy => {
                 background::format_check_background_result(id, info, &[], 0.0, 0.0, "")
                     ["tool_content"]
                     .as_str()
                     .unwrap_or_default()
                     .to_owned()
             }
-            Some(PolledHandle::Command(info)) => {
+            Some(PolledHandle::Command(info, _)) => {
                 background::format_poll_command_section(info, false, None, None)
             }
             None => {
@@ -1248,10 +1262,20 @@ fn poll_owned(
     {
         sections.push("The wait limit was reached. Pending work continues.".into());
     }
-    ToolRun::Finished {
-        output: sections.join("\n\n"),
-        is_error,
+    let output = sections.join("\n\n");
+    if !is_error && !call_id.is_empty() {
+        let polled_receipts: Vec<_> = snapshots
+            .into_iter()
+            .filter_map(|info| match info {
+                Some(PolledHandle::Command(_, Some(receipt))) => Some(receipt),
+                _ => None,
+            })
+            .collect();
+        if !polled_receipts.is_empty() {
+            port.record_polled_background_receipts(call_id, polled_receipts);
+        }
     }
+    ToolRun::Finished { output, is_error }
 }
 
 pub(super) fn kill(port: &ProductionToolPort, args: &Value, cancel: &CancelToken) -> ToolRun {
@@ -2476,6 +2500,7 @@ mod tests {
             is_error: false,
         } = poll(
             &port,
+            "call-poll-1",
             "poll",
             &json!({"id": bg_id, "wait_s": BACKGROUND_POLL_WAIT_CAP_S, "mode": "all"}),
             &CancelToken::new(),
@@ -2511,6 +2536,7 @@ mod tests {
             is_error: false,
         } = poll(
             &port,
+            "call-poll-legacy",
             "check_background_command",
             &json!({"command_id": bg_id}),
             &CancelToken::new(),
@@ -2609,7 +2635,13 @@ mod tests {
         let ToolRun::Finished {
             output: dash_a,
             is_error: false,
-        } = poll(&port_a, "poll", &json!({}), &CancelToken::new())
+        } = poll(
+            &port_a,
+            "call-dash",
+            "poll",
+            &json!({}),
+            &CancelToken::new(),
+        )
         else {
             panic!("dashboard poll must succeed");
         };
@@ -2621,6 +2653,7 @@ mod tests {
             is_error: true,
         } = poll(
             &port_other_conv,
+            "call-poll-b",
             "poll",
             &json!({"id": bg_id}),
             &CancelToken::new(),
@@ -2669,6 +2702,7 @@ mod tests {
             is_error: false,
         } = poll(
             &port_a,
+            "call-poll-after-kill",
             "poll",
             &json!({"id": bg_id, "wait_s": BACKGROUND_POLL_WAIT_CAP_S}),
             &CancelToken::new(),
@@ -2693,6 +2727,7 @@ mod tests {
         // Argument validation and cancellation edge cases.
         let mixed = poll(
             &port_a,
+            "call-mixed",
             "poll",
             &json!({"ids": ["review-loop-1", "asgn-2"]}),
             &CancelToken::new(),
@@ -2708,6 +2743,7 @@ mod tests {
 
         let missing_legacy = poll(
             &port_a,
+            "call-missing",
             "check_background_command",
             &json!({}),
             &CancelToken::new(),
@@ -2730,7 +2766,7 @@ mod tests {
         let cancelled = CancelToken::new();
         cancelled.cancel("user_abort");
         assert_eq!(
-            poll(&port_a, "poll", &json!({}), &cancelled),
+            poll(&port_a, "call-cancelled", "poll", &json!({}), &cancelled),
             ToolRun::Cancelled { entered: false }
         );
         assert_eq!(
@@ -2970,6 +3006,7 @@ mod tests {
         // Poll by live `run_id` returns BOTH members (`a1` and `a2`).
         let by_live_run = poll(
             &port,
+            "call-swarm-run",
             "poll",
             &json!({"ids": [live_run], "wait_s": 0}),
             &cancel,
@@ -2991,7 +3028,13 @@ mod tests {
         }
 
         // Poll by live `agent_id` returns that member cleanly.
-        let by_live_agent = poll(&port, "poll", &json!({"ids": ["a1"], "wait_s": 0}), &cancel);
+        let by_live_agent = poll(
+            &port,
+            "call-swarm-agent",
+            "poll",
+            &json!({"ids": ["a1"], "wait_s": 0}),
+            &cancel,
+        );
         match by_live_agent {
             ToolRun::Finished { output, is_error } => {
                 assert!(!is_error, "{output}");
@@ -3004,6 +3047,7 @@ mod tests {
         // Poll archived `agent_id` WITHOUT supplying `swarm_run_id` falls back to `swarm_archive`.
         let by_arch_agent = poll(
             &port,
+            "call-arch-agent",
             "poll",
             &json!({"ids": ["arch-1"], "wait_s": 0}),
             &cancel,
@@ -3022,6 +3066,7 @@ mod tests {
         // Poll archived `run_id` WITHOUT supplying `swarm_run_id` returns ALL archived members.
         let by_arch_run = poll(
             &port,
+            "call-arch-run",
             "poll",
             &json!({"ids": [archived_run], "wait_s": 0}),
             &cancel,

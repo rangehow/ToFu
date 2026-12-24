@@ -112,17 +112,22 @@ fn invalid(message: &str) -> StorageError {
     StorageError::new("database_protocol_error", message)
 }
 
-pub(super) fn background_rows(
+fn list_background_rows(
     storage: &StorageV2Client,
     conversation: &str,
-    selected: &BTreeSet<String>,
+    selected: Option<&BTreeSet<String>>,
 ) -> StorageResult<BTreeMap<String, Value>> {
+    if selected.is_some_and(BTreeSet::is_empty) {
+        return Ok(BTreeMap::new());
+    }
     let mut matches = BTreeMap::new();
     let mut cursor = Value::Null;
-    while matches.len() < selected.len() {
+    while selected.is_none_or(|wanted| matches.len() < wanted.len()) {
         let payload = json!({
-            "user_id": storage.owner_id(), "conv_id": conversation, "mode":"background_page",
-            "cursor":cursor,
+            "user_id": storage.owner_id(),
+            "conv_id": conversation,
+            "mode": "background_page",
+            "cursor": cursor,
         });
         let page = storage.query("queue.list", payload.as_object(), None, None)?;
         let rows = page["items"]
@@ -132,7 +137,7 @@ pub(super) fn background_rows(
             let Some(id) = row["queueId"].as_str() else {
                 continue;
             };
-            if selected.contains(id)
+            if selected.is_none_or(|wanted| wanted.contains(id))
                 && row["kind"] == "background_receipt"
                 && row["userId"] == storage.owner_id()
                 && row["payload"]["text"]
@@ -153,6 +158,38 @@ pub(super) fn background_rows(
         cursor = next.clone();
     }
     Ok(matches)
+}
+
+pub(super) fn background_rows(
+    storage: &StorageV2Client,
+    conversation: &str,
+    selected: &BTreeSet<String>,
+) -> StorageResult<BTreeMap<String, Value>> {
+    list_background_rows(storage, conversation, Some(selected))
+}
+
+/// Read every pending owner-scoped `background_receipt` row for `conversation`
+/// in deterministic `(priority, timestamp, queue_id)` delivery order.
+pub(in crate::engine) fn list_pending_background_receipts(
+    storage: &StorageV2Client,
+    conversation: &str,
+) -> StorageResult<Vec<BackgroundReceipt>> {
+    if conversation.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = list_background_rows(storage, conversation, None)?;
+    let mut ordered: Vec<(&String, &Value)> = rows.iter().collect();
+    ordered.sort_by_key(|(id, row)| {
+        (
+            row["priority"].as_u64(),
+            row["timestamp"].as_u64(),
+            id.as_str(),
+        )
+    });
+    Ok(ordered
+        .into_iter()
+        .filter_map(|(queue_id, row)| receipt_from_row(queue_id, row))
+        .collect())
 }
 
 fn command_id(owner: u64, conversation: &str, selected: &BTreeSet<String>) -> String {
@@ -374,24 +411,15 @@ pub(in crate::engine) fn wake_command_id(attempt: &Value) -> Option<&str> {
         .filter(|id| id.starts_with(COMMAND_PREFIX))
 }
 
-/// One durable background-command receipt admitted for a wake Turn: the
-/// full model-facing text plus the bounded evidence preview the Turn's
-/// `_bgCommandInjects` block carries at provider confirmation.
+/// One durable background-command completion receipt: the full model-facing
+/// text plus the bounded evidence preview that `_bgCommandInjects` carries and
+/// both storage authorities validate on `background_command_ack`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::engine) struct WakeReceipt {
+pub(in crate::engine) struct BackgroundReceipt {
     pub queue_id: String,
     pub command_id: String,
     pub text: String,
     pub preview: Value,
-}
-
-/// The wake batch this attempt must confirm after a verified provider
-/// return. `deliveries` is the exact ACK identity set both storage
-/// authorities validate against the Turn's `_bgCommandInjects` block.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::engine) struct WakeBatch {
-    pub receipts: Vec<WakeReceipt>,
-    pub deliveries: Vec<(String, String)>,
 }
 
 /// Bounded preview for one receipt row: the queue row's own
@@ -424,46 +452,189 @@ fn receipt_preview(queue_id: &str, row: &Value) -> Value {
     })
 }
 
-/// Stable evidence-block identity for a wake batch, mirroring
-/// `background_command_injection_record` in `tofu-core-utils`: a digest of
-/// (attempt, round, previews) so the block is deterministic on replay and
-/// the ACK's `block_id` names exactly this batch.
-pub(in crate::engine) fn wake_injection_block_id(
-    attempt_id: &str,
-    receipts: &[WakeReceipt],
-) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    attempt_id.hash(&mut hasher);
-    1u64.hash(&mut hasher);
-    for receipt in receipts {
-        receipt.queue_id.hash(&mut hasher);
-        receipt.command_id.hash(&mut hasher);
-        receipt.text.hash(&mut hasher);
-        receipt.preview.to_string().hash(&mut hasher);
-    }
-    format!("injection:background-command:{:016x}", hasher.finish())
+/// Parse one validated durable `background_receipt` queue row into its
+/// canonical [`BackgroundReceipt`]. Shared across wake admission, mid-turn
+/// round-boundary injection, and `poll` deferred confirmation.
+pub(in crate::engine) fn receipt_from_row(
+    queue_id: &str,
+    row: &Value,
+) -> Option<BackgroundReceipt> {
+    let text = row["payload"]["text"]
+        .as_str()
+        .filter(|text| !text.is_empty())?
+        .to_owned();
+    let command_id = row["payload"]["_backgroundCommand"]
+        .as_str()
+        .filter(|id| !id.is_empty())?
+        .to_owned();
+    let preview = receipt_preview(queue_id, row);
+    Some(BackgroundReceipt {
+        queue_id: queue_id.to_owned(),
+        command_id,
+        text,
+        preview,
+    })
 }
 
-/// Include the owner-scoped durable evidence in the model request without
-/// publishing the complete command logs as a user transcript message.
+/// Canonical `background_command_inject` event payload emitted after a verified
+/// provider return confirms consumption of `receipts`.
+pub(in crate::engine) fn build_inject_event(round: u32, receipts: &[BackgroundReceipt]) -> Value {
+    json!({
+        "roundNum": round,
+        "count": receipts.len(),
+        "previews": receipts
+            .iter()
+            .map(|receipt| receipt.preview.clone())
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// Pure deferred-confirm ledger for durable background-command receipts in one
+/// Turn attempt, mirroring [`crate::engine::steer::SteerLedger`].
 ///
-/// Returns the admitted batch so the caller can seed the Turn projection
-/// with its `_bgCommandInjects` evidence and confirm the batch after a
-/// verified provider return; `None` for ordinary attempts.
+/// Unifies all three delivery carriers under one provider-consumption invariant:
+/// 1. Proactive Wake Turn startup receipts (`from_initial`, `Role::User`),
+/// 2. Mid-turn round-boundary injections (`take_new_for_injection`, `Role::User`),
+/// 3. Completed receipts returned to the model via `poll` (`record_polled`, `Role::Tool`).
+///
+/// A receipt is never injected twice, never re-injected after `poll` already
+/// showed it, and never acknowledged until a verified provider return proves
+/// the actual request carried its message.
+#[derive(Debug, Default, Clone)]
+pub(in crate::engine) struct BackgroundReceiptLedger {
+    /// Receipts currently in model history awaiting a verified provider return.
+    pending: BTreeMap<String, BackgroundReceipt>,
+    /// Queue IDs already confirmed consumed in this attempt.
+    delivered: BTreeSet<String>,
+}
+
+impl BackgroundReceiptLedger {
+    pub(in crate::engine) fn from_initial(receipts: Vec<BackgroundReceipt>) -> Self {
+        let mut ledger = Self::default();
+        for receipt in receipts {
+            ledger
+                .pending
+                .entry(receipt.queue_id.clone())
+                .or_insert(receipt);
+        }
+        ledger
+    }
+
+    /// Record completed durable receipts already delivered to the model via a
+    /// `poll` / `check_background_command` tool result. Returns the `queue_id`s
+    /// to stamp onto that `Role::Tool` message so the next verified provider
+    /// return confirms and ACKs them without injecting a duplicate user message.
+    pub(in crate::engine) fn record_polled(
+        &mut self,
+        receipts: Vec<BackgroundReceipt>,
+    ) -> Vec<String> {
+        let mut carried = Vec::new();
+        for receipt in receipts {
+            if self.delivered.contains(&receipt.queue_id) {
+                continue;
+            }
+            carried.push(receipt.queue_id.clone());
+            self.pending
+                .entry(receipt.queue_id.clone())
+                .or_insert(receipt);
+        }
+        carried
+    }
+
+    /// If compaction removed an unconfirmed carrier from `history`, drop its
+    /// `pending` entry so the standing durable queue row stays eligible for
+    /// clean re-injection on the next round instead of being stranded.
+    pub(in crate::engine) fn reconcile_history<M: std::borrow::Borrow<Message>>(
+        &mut self,
+        history: &[M],
+    ) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let live: BTreeSet<&str> = history
+            .iter()
+            .flat_map(|m| m.borrow().bg_receipt_ids.iter().map(String::as_str))
+            .collect();
+        self.pending
+            .retain(|queue_id, _| live.contains(queue_id.as_str()));
+    }
+
+    /// Filter newly polled durable queue receipts to those neither already
+    /// in-flight (`pending`) nor already confirmed (`delivered`), register them
+    /// as `pending`, and return them in input order for round-boundary injection.
+    pub(in crate::engine) fn take_new_for_injection(
+        &mut self,
+        fetched: Vec<BackgroundReceipt>,
+    ) -> Vec<BackgroundReceipt> {
+        let mut to_inject = Vec::new();
+        for receipt in fetched {
+            if self.delivered.contains(&receipt.queue_id)
+                || self.pending.contains_key(&receipt.queue_id)
+            {
+                continue;
+            }
+            self.pending
+                .insert(receipt.queue_id.clone(), receipt.clone());
+            to_inject.push(receipt);
+        }
+        to_inject
+    }
+
+    /// Collect the subset of `pending` queue IDs actually carried by the
+    /// outgoing provider request's messages (either injected/wake `Role::User`
+    /// carriers or `poll` `Role::Tool` carriers).
+    pub(in crate::engine) fn carried_ids<M: std::borrow::Borrow<Message>>(
+        &self,
+        messages: &[M],
+    ) -> BTreeSet<String> {
+        if self.pending.is_empty() {
+            return BTreeSet::new();
+        }
+        messages
+            .iter()
+            .flat_map(|m| m.borrow().bg_receipt_ids.iter())
+            .filter(|queue_id| self.pending.contains_key(queue_id.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// Move provider-confirmed receipts from `pending` to `delivered` and return
+    /// them in deterministic `queue_id` order for atomic `background_command_ack`.
+    pub(in crate::engine) fn confirm_consumed(
+        &mut self,
+        carried: &BTreeSet<String>,
+    ) -> Vec<BackgroundReceipt> {
+        if carried.is_empty() || self.pending.is_empty() {
+            return Vec::new();
+        }
+        let mut confirmed = Vec::new();
+        for queue_id in carried {
+            if let Some(receipt) = self.pending.remove(queue_id) {
+                self.delivered.insert(queue_id.clone());
+                confirmed.push(receipt);
+            }
+        }
+        confirmed
+    }
+}
+
+/// Include the owner-scoped durable evidence in a proactive wake Turn's initial
+/// model request without publishing complete command logs as a user transcript
+/// message. Each appended message carries its `bg_receipt_ids` witness so the
+/// unified [`BackgroundReceiptLedger`] confirms and ACKs it after a verified
+/// provider return; returns an empty list for ordinary attempts.
 pub(in crate::engine) fn add_receipt_messages(
     storage: &StorageV2Client,
     conversation: &str,
     attempt: &Value,
     config: &Map<String, Value>,
     messages: &mut Vec<Message>,
-) -> StorageResult<Option<WakeBatch>> {
+) -> StorageResult<Vec<BackgroundReceipt>> {
     let Some(id) = wake_command_id(attempt) else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let Some(ids) = config.get(RECEIPT_IDS).and_then(Value::as_array) else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let ids = ids
         .iter()
@@ -481,33 +652,14 @@ pub(in crate::engine) fn add_receipt_messages(
     }
     let mut receipts = Vec::with_capacity(rows.len());
     for (queue_id, row) in &rows {
-        let text = row["payload"]["text"]
-            .as_str()
-            .expect("validated receipt text")
-            .to_owned();
-        let command_id = row["payload"]["_backgroundCommand"]
-            .as_str()
-            .expect("validated receipt command identity")
-            .to_owned();
-        let preview = receipt_preview(queue_id, row);
-        receipts.push(WakeReceipt {
-            queue_id: queue_id.clone(),
-            command_id,
-            text,
-            preview,
-        });
+        let receipt = receipt_from_row(queue_id, row)
+            .ok_or_else(|| invalid("Background wake receipt row is malformed"))?;
+        let mut msg = Message::text(Role::User, receipt.text.clone());
+        msg.bg_receipt_ids.push(receipt.queue_id.clone());
+        messages.push(msg);
+        receipts.push(receipt);
     }
-    for receipt in &receipts {
-        messages.push(Message::text(Role::User, receipt.text.clone()));
-    }
-    let deliveries = receipts
-        .iter()
-        .map(|receipt| (receipt.queue_id.clone(), receipt.command_id.clone()))
-        .collect();
-    Ok(Some(WakeBatch {
-        receipts,
-        deliveries,
-    }))
+    Ok(receipts)
 }
 
 #[cfg(test)]
@@ -789,28 +941,23 @@ mod tests {
         let wake_attempt_id = wake_output["currentAttemptId"].as_str().unwrap();
         let wake_attempt_doc = read_attempt(&client, owner, wake_attempt_id, true).unwrap();
         let mut messages = vec![Message::text(Role::User, BATCH_PROMPT)];
-        let batch = add_receipt_messages(
+        let receipts = add_receipt_messages(
             &client,
             conv_id,
             &wake_attempt_doc,
             wake_attempt_doc["config"].as_object().unwrap(),
             &mut messages,
         )
-        .unwrap()
-        .expect("wake attempt admits its batch");
-        assert_eq!(
-            batch.deliveries,
-            vec![("background:job-42".to_owned(), "job-42".to_owned())]
-        );
-        assert_eq!(batch.receipts.len(), 1);
-        assert_eq!(batch.receipts[0].text, "exit_code=0\nok");
-        assert_eq!(
-            batch.receipts[0].preview["queueId"],
-            json!("background:job-42")
-        );
-        assert_eq!(batch.receipts[0].preview["commandId"], json!("job-42"));
+        .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].queue_id, "background:job-42");
+        assert_eq!(receipts[0].command_id, "job-42");
+        assert_eq!(receipts[0].text, "exit_code=0\nok");
+        assert_eq!(receipts[0].preview["queueId"], json!("background:job-42"));
+        assert_eq!(receipts[0].preview["commandId"], json!("job-42"));
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1].content, "exit_code=0\nok");
+        assert_eq!(messages[1].bg_receipt_ids, vec!["background:job-42"]);
 
         // Wrong batch identity is refused, never partially admitted.
         let mut forged_config = wake_attempt_doc["config"].clone();
@@ -1123,5 +1270,62 @@ mod tests {
         drop(lease);
         let _ = worker.join();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn background_receipt_ledger_unifies_wake_midturn_poll_retry_and_compaction() {
+        let make = |cmd: &str| BackgroundReceipt {
+            queue_id: format!("background:{cmd}"),
+            command_id: cmd.to_owned(),
+            text: format!("result for {cmd}"),
+            preview: json!({"queueId": format!("background:{cmd}"), "commandId": cmd}),
+        };
+        let r_wake = make("bg_000000000001");
+        let r_mid = make("bg_000000000002");
+        let r_poll = make("bg_000000000003");
+
+        // 1. Seeded wake receipt is skipped by mid-turn take_new_for_injection.
+        let mut ledger = BackgroundReceiptLedger::from_initial(vec![r_wake.clone()]);
+        let fresh = ledger.take_new_for_injection(vec![r_wake.clone(), r_mid.clone()]);
+        assert_eq!(fresh, vec![r_mid.clone()]);
+
+        // 2. Retrying before confirmation must NOT re-inject already-pending receipts.
+        assert!(ledger
+            .take_new_for_injection(vec![r_wake.clone(), r_mid.clone()])
+            .is_empty());
+
+        // 3. `poll` registers completed receipts without allowing duplicate user injection.
+        let poll_ids = ledger.record_polled(vec![r_poll.clone()]);
+        assert_eq!(poll_ids, vec!["background:bg_000000000003"]);
+        assert!(ledger
+            .take_new_for_injection(vec![r_poll.clone()])
+            .is_empty());
+
+        // 4. Only receipts actually carried in the provider request confirm.
+        let mut msg_wake = Message::text(Role::User, r_wake.text.clone());
+        msg_wake.bg_receipt_ids.push(r_wake.queue_id.clone());
+        let mut msg_poll = Message::tool_result("call-poll-1", "completed");
+        msg_poll.bg_receipt_ids = poll_ids;
+        let carried = ledger.carried_ids(&[msg_wake.clone(), msg_poll.clone()]);
+        assert_eq!(
+            carried,
+            BTreeSet::from([r_wake.queue_id.clone(), r_poll.queue_id.clone()])
+        );
+        let confirmed = ledger.confirm_consumed(&carried);
+        assert_eq!(confirmed, vec![r_wake.clone(), r_poll.clone()]);
+
+        // 5. Already-confirmed receipts are never re-injected or re-polled.
+        assert!(ledger
+            .take_new_for_injection(vec![r_wake.clone(), r_poll.clone()])
+            .is_empty());
+        assert!(ledger.record_polled(vec![r_poll]).is_empty());
+
+        // 6. If compaction dropped `r_mid`'s unconfirmed carrier from history,
+        // `reconcile_history` releases it so it can be cleanly re-injected.
+        ledger.reconcile_history(&[msg_wake, msg_poll]);
+        assert_eq!(
+            ledger.take_new_for_injection(vec![r_mid.clone()]),
+            vec![r_mid]
+        );
     }
 }

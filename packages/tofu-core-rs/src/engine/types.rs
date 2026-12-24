@@ -335,6 +335,10 @@ pub struct Message {
     pub(crate) retained_user_history: Vec<Value>,
     /// Local provenance for a steer carrier. The provider encoders omit it.
     pub steer_blocks: Vec<String>,
+    /// Local provenance for a durable background-command receipt carrier
+    /// (injected/wake `Role::User` or `poll` `Role::Tool`). The provider
+    /// encoders omit it.
+    pub bg_receipt_ids: Vec<String>,
     /// Structured thinking blocks that must be replayed even when the body is
     /// rendered as an L1 skeleton.
     pub reasoning_blocks: Vec<ReasoningBlock>,
@@ -385,6 +389,7 @@ impl Message {
             is_meta: false,
             retained_user_history: Vec::new(),
             steer_blocks: Vec::new(),
+            bg_receipt_ids: Vec::new(),
             estimated_tokens: TokenEstimateCache::new(),
         }
     }
@@ -402,6 +407,7 @@ impl Message {
             is_meta: false,
             retained_user_history: Vec::new(),
             steer_blocks: Vec::new(),
+            bg_receipt_ids: Vec::new(),
             estimated_tokens: TokenEstimateCache::new(),
         }
     }

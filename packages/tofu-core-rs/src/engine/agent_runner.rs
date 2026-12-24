@@ -2172,6 +2172,18 @@ impl ToolPort for StandaloneLedgerToolPort {
         self.inner.discard_pending_tool_images();
     }
 
+    #[allow(private_interfaces)]
+    fn take_polled_background_receipts(
+        &self,
+        tool_call_id: &str,
+    ) -> Vec<super::tools::command_background_wake::BackgroundReceipt> {
+        self.inner.take_polled_background_receipts(tool_call_id)
+    }
+
+    fn discard_polled_background_receipts(&self) {
+        self.inner.discard_polled_background_receipts();
+    }
+
     fn drain_mcp_catalog_delta(&self) -> Option<super::ports::McpCatalogTailNotice> {
         self.inner.drain_mcp_catalog_delta()
     }

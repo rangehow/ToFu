@@ -1428,13 +1428,19 @@ impl NativeRoutes {
     }
 
     pub(crate) fn logs_dir(&self) -> PathBuf {
-        self.logs_dir_override.clone().unwrap_or_else(|| {
-            let data = self.data_dir();
-            data.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."))
-                .join("logs")
-        })
+        if let Some(dir) = self.logs_dir_override.clone() {
+            return dir;
+        }
+        #[cfg(test)]
+        if self.data_dir_override.is_none() {
+            return std::env::temp_dir()
+                .join(format!("tofu-front-host-test-logs-{}", std::process::id()));
+        }
+        let data = self.data_dir();
+        data.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("logs")
     }
 
     pub(crate) fn uploads_dir(&self) -> PathBuf {

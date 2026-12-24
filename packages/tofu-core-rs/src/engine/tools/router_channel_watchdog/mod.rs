@@ -83,8 +83,6 @@ pub(super) const REVERSIBLE_OWNER_SETTINGS_ALLOWLIST: &[&str] = &[
 pub(super) const REVERSIBLE_PROJECT_SETTINGS_ALLOWLIST: &[&str] = &[
     "name",
     "color",
-    "projectPaths",
-    "readOnlyPaths",
     "collapsed",
     "order",
     "model",

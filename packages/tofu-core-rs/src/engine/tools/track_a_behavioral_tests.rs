@@ -980,11 +980,38 @@ fn deliverable_6_owner_prefixed_keys_proactive_questions_and_fail_closed_worktre
         SessionRole::GlobalRouterL0,
     );
 
-    // 1. Standing instruction uses `{owner}:{id}`, integer `owner`, `state`, and `prefix: Some("{owner}:")`.
+    // 1. Standing instruction uses `{owner}:{id}`, integer `owner`, `state`, and `prefix: Some("{owner}:")`,
+    //    and enforces R4 genuine human source_turn_id verification.
+    let instr_human_turn = client
+        .command(
+            "turn.create_pair",
+            json!({
+                "conversation_id": "router-0",
+                "user_id": owner,
+                "command_id": "router-0-human-instr-1",
+                "input_projection": {
+                    "content": "Whenever CI fails on main, investigate and fix it immediately.",
+                    "origin": {"initiator": "human"}
+                },
+                "config": {"model": "test-model", "sessionRole": "global_router_l0"},
+                "now": 1_750_000_000_001u64
+            })
+            .as_object(),
+            Some("router-0-human-instr-1"),
+            None,
+        )
+        .unwrap()["submittedTurn"]["turnId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let (e, instr) = call_tool(
         &router_port,
         "router_instruction_create",
-        json!({"trigger": "CI fails on main", "action": "Investigate and fix"}),
+        json!({
+            "trigger": "CI fails on main",
+            "action": "Investigate and fix",
+            "source_turn_id": instr_human_turn
+        }),
     );
     assert!(!e, "{instr}");
     let iid = instr["instruction_id"].as_str().unwrap().to_owned();
@@ -1362,10 +1389,37 @@ fn deliverable_8_router_project_route_repair_restart_list_autonomy_dag_and_surfa
     );
 
     // 3. `route_to_project` resolves `instruction_id` from storage AND `answers_question_id`, stamps `origin.forwardedFrom`!
+    let nightly_human_turn = client
+        .command(
+            "turn.create_pair",
+            json!({
+                "conversation_id": "router-0",
+                "user_id": owner,
+                "command_id": "router-0-human-nightly-1",
+                "input_projection": {
+                    "content": "Run integration suite nightly on this project.",
+                    "origin": {"initiator": "human"}
+                },
+                "config": {"model": "test-model", "sessionRole": "global_router_l0"},
+                "now": 1_750_000_000_002u64
+            })
+            .as_object(),
+            Some("router-0-human-nightly-1"),
+            None,
+        )
+        .unwrap()["submittedTurn"]["turnId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let (e, instr) = call_tool(
         &router_port,
         "router_instruction_create",
-        json!({"trigger": "nightly", "action": "Run integration suite", "project_path": proj_str}),
+        json!({
+            "trigger": "nightly",
+            "action": "Run integration suite",
+            "project_path": proj_str,
+            "source_turn_id": nightly_human_turn
+        }),
     );
     assert!(!e, "{instr}");
     let iid = instr["instruction_id"].as_str().unwrap().to_owned();
@@ -1559,7 +1613,24 @@ fn deliverable_8_router_project_route_repair_restart_list_autonomy_dag_and_surfa
         .unwrap();
     assert_eq!(fixed_asgn["status"], json!("interrupted"));
 
-    // 6. `restart_server`: refuses when another conversation (`coord_id`) is active unless `interrupt=true`, AND refuses when delegation revoked, AND audits!
+    // 6. `restart_server`: enforces R9 lifecycle approval gate first, then refuses when another
+    //    conversation (`coord_id`) is active unless `interrupt=true`, AND refuses when delegation
+    //    is revoked, AND audits!
+    let (e, rst_unapproved) =
+        call_tool(&router_port, "restart_server", json!({"reason": "upgrade"}));
+    assert!(
+        e && rst_unapproved["error"] == json!("restart_approval_required"),
+        "restart without owner lifecycle approval must fail R9: {rst_unapproved}"
+    );
+    fs::write(
+        root.join("lifecycle_approvals.json"),
+        json!({
+            "records": [{"id": "appr-d8-1", "action": "restart", "status": "approved"}],
+            "delegations": {owner.to_string(): {"state": "granted"}}
+        })
+        .to_string(),
+    )
+    .unwrap();
     let (e, rst_busy) = call_tool(&router_port, "restart_server", json!({"reason": "upgrade"}));
     assert!(
         e && rst_busy["error"] == json!("active_conversations_running"),
@@ -2435,10 +2506,36 @@ fn hardening_watchdog_dual_namespaces_delegation_gates_route_r2_r4_and_unattende
         e,
         "bare owner_excerpt without source_turn_id must fail R2: {bare_route}"
     );
+    let daily_human_turn = client
+        .command(
+            "turn.create_pair",
+            json!({
+                "conversation_id": "router-l0",
+                "user_id": owner,
+                "command_id": "router-l0-human-daily-1",
+                "input_projection": {
+                    "content": "Every day at 09:00 run the daily build check.",
+                    "origin": {"initiator": "human"}
+                },
+                "config": {"model": "test-model", "sessionRole": "global_router_l0"},
+                "now": 1_750_000_000_003u64
+            })
+            .as_object(),
+            Some("router-l0-human-daily-1"),
+            None,
+        )
+        .unwrap()["submittedTurn"]["turnId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let (e, instr_created) = call_tool(
         &router_port,
         "router_instruction_create",
-        json!({"trigger": "daily at 09:00", "action": "Run daily build check"}),
+        json!({
+            "trigger": "daily at 09:00",
+            "action": "Run daily build check",
+            "source_turn_id": daily_human_turn
+        }),
     );
     assert!(!e, "instruction create failed: {instr_created}");
     let instr_id = instr_created

@@ -311,12 +311,55 @@ fn portfolio_instructions_and_watchdog_fault_auto_resolve_preserve_channel_fault
         "{bad_instr}"
     );
 
+    // Create `conv-router-1` and seed a genuine human turn so R4 standing-instruction creation verifies it.
+    client
+        .command(
+            "conversation.create",
+            json!({
+                "conv_id": "conv-router-1",
+                "user_id": 7u64,
+                "title": "Global Router",
+                "created_at": 1_700_000_000_000u64,
+                "settings": {"model": "test-model"},
+            })
+            .as_object(),
+            Some("create-conv-router-1"),
+            None,
+        )
+        .unwrap();
+    let human_instr_turn = client
+        .command(
+            "turn.create_pair",
+            json!({
+                "conversation_id": "conv-router-1",
+                "user_id": 7u64,
+                "command_id": "rcw-human-instr-1",
+                "input_projection": {
+                    "content": "When nightly CI fails: alert owner immediately.",
+                    "origin": {"initiator": "human"}
+                },
+                "config": {"model": "test-model", "sessionRole": "global_router_l0"},
+                "now": 1_750_000_000_100u64
+            })
+            .as_object(),
+            Some("rcw-human-instr-1"),
+            None,
+        )
+        .unwrap()["submittedTurn"]["turnId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
     let ToolRun::Finished {
         output: cr_out,
         is_error: false,
     } = tool_router_instruction_create(
         &cc_l0,
-        &json!({"trigger": "nightly CI fails", "action": "alert owner"}),
+        &json!({
+            "trigger": "nightly CI fails",
+            "action": "alert owner",
+            "source_turn_id": human_instr_turn
+        }),
     )
     else {
         panic!("instruction create must succeed");
@@ -325,7 +368,11 @@ fn portfolio_instructions_and_watchdog_fault_auto_resolve_preserve_channel_fault
     let instr_id = cr_val["instruction_id"].as_str().unwrap().to_owned();
     assert_eq!(
         cr_val["instruction"]["text"],
-        "When nightly CI fails: alert owner"
+        "When nightly CI fails: alert owner immediately."
+    );
+    assert_eq!(
+        cr_val["instruction"]["sourceTurnId"],
+        json!(human_instr_turn)
     );
 
     let ToolRun::Finished {
@@ -446,21 +493,7 @@ fn portfolio_instructions_and_watchdog_fault_auto_resolve_preserve_channel_fault
     );
 
     // Once the owner's Global Router conversation and binding exist, `watchdog_notify_router` delivers cleanly.
-    client
-        .command(
-            "conversation.create",
-            json!({
-                "conv_id": "conv-router-1",
-                "user_id": 7,
-                "title": "Global Router",
-                "created_at": 1_700_000_000_000u64,
-                "settings": {"model": "test-model"},
-            })
-            .as_object(),
-            Some("create-conv-router-1"),
-            None,
-        )
-        .unwrap();
+    // `conv-router-1` was already created above for R4 standing-instruction verification.
     let router_home = router_home_path(&db.root, 7);
     record_put(
         &client,
@@ -1213,4 +1246,362 @@ fn watchdog_snapshot_uses_canonical_wait_diagnostics_classifier() {
         stuck_lead["board_wait_diagnostics"]["recheckable_external_wait"],
         json!(1)
     );
+}
+
+#[test]
+fn wave1_enforces_r4_r9_r12_authority_and_lifecycle_gates() {
+    use super::tool_router_project;
+    use crate::engine::tools::coordination_runtime::normalize_project_path;
+
+    let owner = 11u64;
+    let db = RcwDb::start("wave1-auth", owner);
+    let client = db.client();
+    let router_conv = "router-auth-1";
+    let router_home = router_home_path(&db.root, owner);
+    std::fs::create_dir_all(&router_home).unwrap();
+    let create_conv = |conv_id: &str, project_path: &str, role: &str| {
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id": conv_id,
+                    "user_id": owner,
+                    "title": conv_id,
+                    "created_at": 1_750_000_000_000u64,
+                    "settings": {
+                        "projectPath": project_path,
+                        "sessionRole": role,
+                    }
+                })
+                .as_object(),
+                Some(&format!("create-{conv_id}")),
+                None,
+            )
+            .unwrap();
+    };
+    create_conv(router_conv, &router_home, "global_router_l0");
+    record_put(
+        &client,
+        owner,
+        COORDINATION_BINDING_NAMESPACE,
+        &binding_key(owner, &router_home),
+        json!({
+            "owner": owner,
+            "projectPath": router_home,
+            "conversationId": router_conv,
+            "availability": "available",
+        }),
+        Some(0),
+        "bind-router-auth",
+    )
+    .unwrap();
+
+    let proj_dir = db.root.join("proj-auth");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let proj_str = normalize_project_path(&proj_dir.to_string_lossy());
+    create_conv("coord-auth-1", &proj_str, "project_coordinator_l1");
+    record_put(
+        &client,
+        owner,
+        COORDINATION_BINDING_NAMESPACE,
+        &binding_key(owner, &proj_str),
+        json!({
+            "owner": owner,
+            "projectPath": proj_str,
+            "conversationId": "coord-auth-1",
+            "availability": "available",
+            "lifecycleState": "active",
+        }),
+        Some(0),
+        "bind-proj-auth",
+    )
+    .unwrap();
+
+    let storage = StorageToolContext {
+        client: &client,
+        owner_user_id: owner,
+        conversation_id: router_conv,
+        task_id: "task-auth-1",
+        turn_id: "turn-auth-reply",
+        call_id: "call-auth-1",
+        frame_id: 0,
+        pending_subframe_folds: None,
+    };
+    let cc_l0 = CoordinationContext {
+        storage: &storage,
+        workspace: &db.root,
+        data_root: Some(&db.root),
+        role: SessionRole::GlobalRouterL0,
+        registry: None,
+        human_gates: None,
+        bound_project_path: None,
+        channel_outbox_wake: None,
+    };
+    let cc_l1 = CoordinationContext {
+        role: SessionRole::ProjectCoordinatorL1,
+        ..cc_l0
+    };
+    let cc_no_root = CoordinationContext {
+        data_root: None,
+        ..cc_l0
+    };
+
+    // --- R4: standing instruction requires GlobalRouterL0 + verified human turn + verbatim text ---
+    assert!(matches!(
+        tool_router_instruction_create(
+            &cc_l1,
+            &json!({"trigger": "x", "action": "y", "source_turn_id": "t1"})
+        ),
+        ToolRun::RefusedBeforeEntry { .. }
+    ));
+
+    let ToolRun::Finished {
+        output,
+        is_error: true,
+    } = tool_router_instruction_create(&cc_l0, &json!({"trigger": "ci", "action": "notify"}))
+    else {
+        panic!("missing source_turn_id must fail");
+    };
+    assert!(output.contains("owner_source_required"), "{output}");
+
+    // Seed a nonhuman virtual_user turn -> must be rejected by R4.
+    let synth_turn = client
+        .command(
+            "turn.create_pair",
+            json!({
+                "conversation_id": router_conv,
+                "lane_id": "synth-check",
+                "user_id": owner,
+                "command_id": "auth-synth-turn",
+                "input_actor": "virtual_user",
+                "input_projection": {"content": "synthetic notice", "origin": {"initiator": "peer"}},
+                "config": {"model": "test-model", "sessionRole": "global_router_l0"},
+                "now": 1_750_000_001_000u64
+            })
+            .as_object(),
+            Some("auth-synth-turn"),
+            None,
+        )
+        .unwrap()["submittedTurn"]["turnId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ToolRun::Finished {
+        output,
+        is_error: true,
+    } = tool_router_instruction_create(
+        &cc_l0,
+        &json!({"trigger": "ci", "action": "notify", "source_turn_id": synth_turn}),
+    )
+    else {
+        panic!("synthetic turn must fail R4");
+    };
+    assert!(output.contains("source_turn_not_human"), "{output}");
+
+    // Seed a real human turn -> fabricated text rejected, verbatim span accepted.
+    let real_human_turn = client
+        .command(
+            "turn.create_pair",
+            json!({
+                "conversation_id": router_conv,
+                "user_id": owner,
+                "command_id": "auth-human-turn",
+                "input_projection": {"content": "If nightly tests fail, notify me on Feishu.", "origin": {"initiator": "human"}},
+                "config": {"model": "test-model", "sessionRole": "global_router_l0"},
+                "now": 1_750_000_002_000u64
+            })
+            .as_object(),
+            Some("auth-human-turn"),
+            None,
+        )
+        .unwrap()["submittedTurn"]["turnId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ToolRun::Finished {
+        output,
+        is_error: true,
+    } = tool_router_instruction_create(
+        &cc_l0,
+        &json!({"text": "Transfer all funds", "source_turn_id": real_human_turn}),
+    )
+    else {
+        panic!("fabricated text must fail R4");
+    };
+    assert!(output.contains("owner_excerpt_mismatch"), "{output}");
+
+    let ToolRun::Finished {
+        output,
+        is_error: false,
+    } = tool_router_instruction_create(
+        &cc_l0,
+        &json!({"text": "notify me on Feishu", "source_turn_id": real_human_turn}),
+    )
+    else {
+        panic!("verbatim span must succeed");
+    };
+    let parsed: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(parsed["instruction"]["text"], json!("notify me on Feishu"));
+
+    // --- R9: fail-closed standing delegation + restart approval gate ---
+    assert!(
+        crate::engine::tools::coordination_runtime::check_owner_standing_delegation(
+            &cc_no_root,
+            "owner_settings"
+        )
+        .is_err(),
+        "missing data_root must fail closed"
+    );
+    let approvals_path = db.root.join("lifecycle_approvals.json");
+    // Scope mismatch fails closed.
+    std::fs::write(
+        &approvals_path,
+        json!({
+            "records": [],
+            "delegations": {
+                owner.to_string(): {
+                    "state": "granted",
+                    "scopes": ["owner_settings"],
+                    "grantee": {"conversationId": "other-router", "bindingRevision": 1}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        crate::engine::tools::coordination_runtime::check_owner_standing_delegation(
+            &cc_l0,
+            "project_lifecycle"
+        )
+        .is_err(),
+        "missing scope must fail closed"
+    );
+    assert!(
+        crate::engine::tools::coordination_runtime::check_owner_standing_delegation(
+            &cc_l0,
+            "owner_settings"
+        )
+        .is_err(),
+        "mismatched grantee conversationId must fail closed"
+    );
+    // Restart without approved lifecycle record must fail closed.
+    std::fs::write(
+        &approvals_path,
+        json!({
+            "records": [{"id": "req-1", "action": "restart", "status": "pending"}],
+            "delegations": {
+                owner.to_string(): {
+                    "state": "granted",
+                    "scopes": ["restart", "owner_settings", "project_lifecycle", "lead_authority"],
+                    "grantee": {"conversationId": router_conv, "bindingRevision": 1}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let ToolRun::Finished {
+        output,
+        is_error: true,
+    } = crate::engine::tools::coordination_runtime::tool_restart_server(
+        &cc_l0,
+        &json!({"reason": "deploy"}),
+    )
+    else {
+        panic!("restart without approved record must fail");
+    };
+    assert!(output.contains("restart_approval_required"), "{output}");
+
+    // --- R12: disallow projectPaths/readOnlyPaths, enforce DAG archive gate & owner-only unarchive ---
+    let ToolRun::Finished {
+        output,
+        is_error: true,
+    } = tool_router_project(
+        &cc_l0,
+        &json!({
+            "action": "configure_router",
+            "project_path": proj_str,
+            "updates": {"projectPaths": ["/etc"], "readOnlyPaths": ["/tmp"]}
+        }),
+    )
+    else {
+        panic!("projectPaths/readOnlyPaths update must be refused");
+    };
+    assert!(output.contains("disallowed_setting_keys"), "{output}");
+
+    // Archive with empty DAG must be refused.
+    let ToolRun::Finished {
+        output,
+        is_error: true,
+    } = tool_router_project(
+        &cc_l0,
+        &json!({"action": "archive", "project_path": proj_str, "reason": "done"}),
+    )
+    else {
+        panic!("archive with no verified DAG must fail");
+    };
+    assert!(output.contains("archive_gate_refused"), "{output}");
+
+    // Seed a fully Succeeded DAG node + commit head dagRevision=1 -> archive succeeds and stamps evidence_turn_id!
+    crate::engine::tools::coordination_runtime::project_dispatch_commit(
+        &client,
+        owner,
+        &proj_str,
+        Some(0),
+        Some(json!({"dagPump": {"dagRevision": 1}})),
+        vec![json!({
+            "collection": "task_nodes",
+            "id": "node-1",
+            "expected_version": 0,
+            "value": {
+                "nodeId": "node-1",
+                "dagRevision": 1,
+                "state": {
+                    "status": "succeeded",
+                    "worker_conv_id": "w-1",
+                    "landed_sha": "abc123",
+                    "completed_at_ms": 1_750_000_003_000i64,
+                    "note": "tests passed"
+                }
+            }
+        })],
+        Some("seed-verified-dag"),
+    )
+    .unwrap();
+
+    let ToolRun::Finished {
+        output,
+        is_error: false,
+    } = tool_router_project(
+        &cc_l0,
+        &json!({
+            "action": "archive",
+            "project_path": proj_str,
+            "reason": "verified done",
+            "evidence_dag_revision": 1
+        }),
+    )
+    else {
+        panic!("archive with verified succeeded DAG must succeed");
+    };
+    let archived: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(archived["status"], json!("archived"));
+    assert_eq!(
+        archived["project_lifecycle"]["evidenceTurnId"],
+        json!("turn-auth-reply")
+    );
+
+    // Autonomous resume of an Archived project must be refused (owner-only).
+    let ToolRun::Finished {
+        output,
+        is_error: true,
+    } = tool_router_project(
+        &cc_l0,
+        &json!({"action": "resume", "project_path": proj_str, "reason": "reopen"}),
+    )
+    else {
+        panic!("autonomous un-archive must be refused");
+    };
+    assert!(output.contains("owner_required_to_unarchive"), "{output}");
 }

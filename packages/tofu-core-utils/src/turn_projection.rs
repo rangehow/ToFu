@@ -877,7 +877,9 @@ const SHARED_TOOL_DOCUMENT_TURN_STATUSES: &[&str] = &[
 ];
 const BROWSER_PRIVATE_TOOL_ROUND_FIELDS: &[&str] = &[
     "_responsesItems",
+    "_responses_items",
     "_anthropicContentBlocks",
+    "_anthropic_content_blocks",
     "thinkingSignature",
 ];
 const BROWSER_PRIVATE_THINKING_SEGMENT_FIELDS: &[&str] = &["signature"];
@@ -3551,7 +3553,9 @@ mod tests {
                     "toolCallId": "c1",
                     "toolName": "ls",
                     "_responsesItems": [{"type": "x"}],
+                    "_responses_items": [{"type": "x2"}],
                     "_anthropicContentBlocks": [{"type": "y"}],
+                    "_anthropic_content_blocks": [{"type": "y2"}],
                     "thinkingSignature": "sig-round",
                 }],
                 "segments": [{
@@ -3565,7 +3569,9 @@ mod tests {
         assert!(changed);
         let r0 = &stripped["projection"]["toolRounds"][0];
         assert!(r0.get("_responsesItems").is_none());
+        assert!(r0.get("_responses_items").is_none());
         assert!(r0.get("_anthropicContentBlocks").is_none());
+        assert!(r0.get("_anthropic_content_blocks").is_none());
         assert!(r0.get("thinkingSignature").is_none());
         assert_eq!(r0["toolName"], "ls");
         assert!(stripped["projection"]["segments"][0]

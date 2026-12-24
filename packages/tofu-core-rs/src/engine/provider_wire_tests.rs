@@ -3928,4 +3928,120 @@ mod delivery_safety_tests {
         assert!(over.line_buf.is_empty());
         assert!(over.finish("stop").is_none());
     }
+
+    #[test]
+    fn h2_keepalive_sends_ping_for_responsive_peer_and_evicts_stalled_peer() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // 1. Responsive H2 server: responds to PING frames so the connection
+            //    stays healthy across multiple keepalive intervals.
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let server_task = tokio::spawn(async move {
+                let mut srv = h2::server::handshake(server_io).await.unwrap();
+                let mut ping_pong = srv.ping_pong().unwrap();
+                // Drive server connection so automatic PONGs are sent while open.
+                let _ = tokio::time::timeout(Duration::from_millis(180), async {
+                    let _ = srv.accept().await;
+                    let _ = ping_pong.ping(h2::Ping::opaque()).await;
+                })
+                .await;
+            });
+            let (send_req, h2_conn) = h2::client::Builder::new()
+                .handshake::<_, Bytes>(client_io)
+                .await
+                .unwrap();
+            let conn_driver = tokio::spawn(drive_h2_connection_with_keepalive(
+                h2_conn,
+                Duration::from_millis(25),
+                Duration::from_millis(120),
+            ));
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            assert!(
+                !conn_driver.is_finished(),
+                "responsive H2 peer must remain alive across multiple PING/PONG intervals"
+            );
+            drop(send_req);
+            server_task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(250), conn_driver).await;
+
+            // 2. Stalled/half-open peer (stops reading/writing after H2 handshake):
+            //    driver MUST terminate once pong_timeout expires so H2Pool evicts it.
+            let (client_io2, server_io2) = tokio::io::duplex(64 * 1024);
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+            let hung_server = tokio::spawn(async move {
+                let srv = h2::server::handshake(server_io2).await.unwrap();
+                let _ = ready_tx.send(());
+                // Hold `srv` without polling it so client PING frames never get PONG.
+                let _hold = srv;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+            let (_send_req2, h2_conn2) = h2::client::Builder::new()
+                .handshake::<_, Bytes>(client_io2)
+                .await
+                .unwrap();
+            let _ = ready_rx.await;
+            let started = Instant::now();
+            drive_h2_connection_with_keepalive(
+                h2_conn2,
+                Duration::from_millis(20),
+                Duration::from_millis(40),
+            )
+            .await;
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(50) && elapsed < Duration::from_secs(2),
+                "stalled H2 peer must terminate promptly after ping_interval + pong_timeout, took {elapsed:?}"
+            );
+            hung_server.abort();
+        });
+    }
+
+    #[test]
+    fn h2_pool_deduplicates_drop_reports_for_multiplexed_streams_on_same_conn() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let pool = Arc::new(H2Pool::default());
+        let key = KeepAliveKey {
+            scheme: HttpScheme::Https,
+            host: "chatgpt.com".into(),
+            port: 443,
+            proxy: None,
+        };
+        let cancel = CancelToken::new();
+        let H2Acquire::ClaimedDial(dial_guard) = pool.acquire_or_claim_dial(&key, &cancel).unwrap()
+        else {
+            panic!("expected ClaimedDial");
+        };
+        let (send, _server_io) = rt.block_on(async {
+            let (c, s) = tokio::io::duplex(4096);
+            let _srv = tokio::spawn(async move { h2::server::handshake(s).await });
+            let (send, _conn) = h2::client::Builder::new()
+                .handshake::<_, Bytes>(c)
+                .await
+                .unwrap();
+            (send, _srv)
+        });
+        let (_conn_id, first_flag) = dial_guard.finish_h2(send);
+        let mut flags = vec![first_flag];
+        for _ in 0..4 {
+            match pool.acquire_or_claim_dial(&key, &cancel).unwrap() {
+                H2Acquire::Ready { drop_reported, .. } => flags.push(drop_reported),
+                _ => panic!("expected Ready pooled slot"),
+            }
+        }
+        // All 5 multiplexed streams failing simultaneously on the same H2 conn
+        // must emit at most ONE route-health report.
+        let reported_count = flags
+            .iter()
+            .filter(|flag| !flag.swap(true, Ordering::AcqRel))
+            .count();
+        assert_eq!(reported_count, 1);
+    }
 }

@@ -24,6 +24,101 @@ pub(in crate::engine) fn h2_io_handle() -> &'static tokio::runtime::Handle {
     })
 }
 
+// RFC 9113 §6.7 HTTP/2 keepalive liveness contract matching `tofu-front-rs`:
+// sends a PING frame every 30s so long-thinking model pauses (120s+ TTFT)
+// do not trigger silent NAT/proxy/edge idle EOFs, and evicts half-open sockets
+// if the peer fails to return PONG within 20s.
+pub(in crate::engine) const H2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+pub(in crate::engine) const H2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Enable OS-level TCP keepalive (`SO_KEEPALIVE`) using the host kernel's
+/// default probe timers (zero application-level tuning knobs).
+#[cfg(unix)]
+fn enable_tcp_keepalive(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    let enabled: libc::c_int = 1;
+    // SAFETY: `stream.as_raw_fd()` is a live socket descriptor for the duration
+    // of this call, and `enabled` is a valid aligned `c_int` of matching size.
+    unsafe {
+        let _ = libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            (&raw const enabled).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn enable_tcp_keepalive(_stream: &TcpStream) {}
+
+enum H2KeepaliveState {
+    Idle(std::pin::Pin<Box<tokio::time::Sleep>>),
+    WaitingPong(std::pin::Pin<Box<tokio::time::Sleep>>),
+}
+
+/// Drive an HTTP/2 client connection concurrently with RFC 9113 `PING`/`PONG`
+/// keepalive. Returns when the connection closes cleanly, errors, or fails to
+/// respond with `PONG` within `pong_timeout`.
+pub(in crate::engine) async fn drive_h2_connection_with_keepalive<T, B>(
+    mut h2_conn: h2::client::Connection<T, B>,
+    ping_interval: Duration,
+    pong_timeout: Duration,
+) where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: bytes::Buf,
+{
+    let Some(mut ping_pong) = h2_conn.ping_pong() else {
+        let _ = h2_conn.await;
+        return;
+    };
+    let mut state = H2KeepaliveState::Idle(Box::pin(tokio::time::sleep(ping_interval)));
+    let mut h2_conn = std::pin::pin!(h2_conn);
+    poll_fn(|cx| {
+        if h2_conn.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(());
+        }
+        loop {
+            match &mut state {
+                H2KeepaliveState::Idle(sleep) => {
+                    if sleep.as_mut().poll(cx).is_pending() {
+                        return std::task::Poll::Pending;
+                    }
+                    if ping_pong.send_ping(h2::Ping::opaque()).is_err() {
+                        return std::task::Poll::Ready(());
+                    }
+                    state =
+                        H2KeepaliveState::WaitingPong(Box::pin(tokio::time::sleep(pong_timeout)));
+                    // Drive the connection once so the queued PING frame is
+                    // flushed immediately instead of waiting for another wakeup.
+                    if h2_conn.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready(());
+                    }
+                }
+                H2KeepaliveState::WaitingPong(timeout) => match ping_pong.poll_pong(cx) {
+                    std::task::Poll::Ready(Ok(_)) => {
+                        state = H2KeepaliveState::Idle(Box::pin(tokio::time::sleep(ping_interval)));
+                    }
+                    std::task::Poll::Ready(Err(_)) => {
+                        return std::task::Poll::Ready(());
+                    }
+                    std::task::Poll::Pending => {
+                        if timeout.as_mut().poll(cx).is_ready() {
+                            // Peer stopped responding to HTTP/2 PING frames
+                            // (half-open/silent proxy drop). Terminate and
+                            // let the caller evict this connection from H2Pool.
+                            return std::task::Poll::Ready(());
+                        }
+                        return std::task::Poll::Pending;
+                    }
+                },
+            }
+        }
+    })
+    .await;
+}
+
 pub(in crate::engine) enum H2Slot {
     Dialing {
         dial_id: u64,
@@ -31,6 +126,9 @@ pub(in crate::engine) enum H2Slot {
     Ready {
         conn_id: u64,
         send: h2::client::SendRequest<Bytes>,
+        /// Ensures N multiplexed streams failing on the same dead H2 socket
+        /// report at most one route-health observation for that connection.
+        drop_reported: Arc<std::sync::atomic::AtomicBool>,
     },
     Http1Only,
 }
@@ -46,6 +144,7 @@ pub(in crate::engine) enum H2Acquire {
     Ready {
         conn_id: u64,
         send: h2::client::SendRequest<Bytes>,
+        drop_reported: Arc<std::sync::atomic::AtomicBool>,
     },
     ClaimedDial(H2DialGuard),
     Http1Only,
@@ -63,13 +162,24 @@ impl H2DialGuard {
         self.dial_id
     }
 
-    pub(in crate::engine) fn finish_h2(mut self, send: h2::client::SendRequest<Bytes>) -> u64 {
+    pub(in crate::engine) fn finish_h2(
+        mut self,
+        send: h2::client::SendRequest<Bytes>,
+    ) -> (u64, Arc<std::sync::atomic::AtomicBool>) {
         self.finished = true;
         let conn_id = self.dial_id;
+        let drop_reported = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut slots = self.pool.slots.lock().unwrap_or_else(|e| e.into_inner());
-        slots.insert(self.key.clone(), H2Slot::Ready { conn_id, send });
+        slots.insert(
+            self.key.clone(),
+            H2Slot::Ready {
+                conn_id,
+                send,
+                drop_reported: Arc::clone(&drop_reported),
+            },
+        );
         self.pool.changed.notify_all();
-        conn_id
+        (conn_id, drop_reported)
     }
 
     pub(in crate::engine) fn finish_http1(mut self) {
@@ -114,10 +224,15 @@ impl H2Pool {
             }
             match slots.get(key) {
                 Some(H2Slot::Http1Only) => return Ok(H2Acquire::Http1Only),
-                Some(H2Slot::Ready { conn_id, send }) => {
+                Some(H2Slot::Ready {
+                    conn_id,
+                    send,
+                    drop_reported,
+                }) => {
                     return Ok(H2Acquire::Ready {
                         conn_id: *conn_id,
                         send: send.clone(),
+                        drop_reported: Arc::clone(drop_reported),
                     });
                 }
                 Some(H2Slot::Dialing { .. }) => {
@@ -728,6 +843,7 @@ impl HttpStreamingTransport {
         let mut stream =
             connect_tcp_with_cancel(connect_host, connect_port, connect_timeout, cancel)?;
         let _ = stream.set_nodelay(true);
+        enable_tcp_keepalive(&stream);
         let cancel_socket = stream.try_clone().map_err(|err| {
             DialFailure::Internal(TransportFailure::Internal(format!(
                 "socket clone failed: {err}"
@@ -859,7 +975,12 @@ impl HttpStreamingTransport {
                 match h2_res {
                     Ok((send_req, h2_conn)) => {
                         tokio::spawn(async move {
-                            let _ = h2_conn.await;
+                            drive_h2_connection_with_keepalive(
+                                h2_conn,
+                                H2_KEEPALIVE_INTERVAL,
+                                H2_KEEPALIVE_TIMEOUT,
+                            )
+                            .await;
                             h2_pool.evict_if_conn(&key_owned, conn_id);
                         });
                         let _ = tx.send(Ok(AlpnDialOutcome::H2(send_req)));
@@ -1035,7 +1156,7 @@ impl HttpStreamingTransport {
             for attempt in 0..2 {
                 match self.h2_pool.acquire_or_claim_dial(&pool_key, cancel)? {
                     H2Acquire::Http1Only => break,
-                    H2Acquire::Ready { conn_id, send } => {
+                    H2Acquire::Ready { conn_id, send, .. } => {
                         match send_on_h2(send, target, request, trace_id, cancel) {
                             Ok(body) => return Ok(body),
                             Err(H2SendError::StaleBeforeSend(_)) => {
@@ -1429,7 +1550,11 @@ impl StreamingTransportPort for HttpStreamingTransport {
                 for attempt in 0..2 {
                     match self.h2_pool.acquire_or_claim_dial(&pool_key, cancel)? {
                         H2Acquire::Http1Only => break,
-                        H2Acquire::Ready { conn_id, send } => {
+                        H2Acquire::Ready {
+                            conn_id,
+                            send,
+                            drop_reported,
+                        } => {
                             match send_on_h2(send, &target, request, trace_id, cancel) {
                                 Ok(body) => {
                                     received(&body);
@@ -1454,7 +1579,14 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                 }
                                 Err(H2SendError::Dropped(detail)) => {
                                     self.h2_pool.evict_if_conn(&pool_key, conn_id);
-                                    report(Some("network"));
+                                    // Request body was already uploaded over an
+                                    // established H2 tunnel; deduplicate per
+                                    // `conn_id` and classify as `midstream` so
+                                    // one long-thinking EOF on N multiplexed
+                                    // streams never trips global `AllUnhealthy`.
+                                    if !drop_reported.swap(true, Ordering::AcqRel) {
+                                        report(Some("midstream"));
+                                    }
                                     return Err(TransportFailure::response_head_lost(detail));
                                 }
                                 Err(H2SendError::Internal(detail)) => {
@@ -1472,7 +1604,8 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                 cancel,
                             ) {
                                 Ok(AlpnDialOutcome::H2(send)) => {
-                                    let _ = dial_guard.finish_h2(send.clone());
+                                    let (_conn_id, drop_reported) =
+                                        dial_guard.finish_h2(send.clone());
                                     match send_on_h2(send, &target, request, trace_id, cancel) {
                                         Ok(body) => {
                                             received(&body);
@@ -1501,7 +1634,9 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                         }
                                         Err(H2SendError::Dropped(detail)) => {
                                             self.h2_pool.evict_if_conn(&pool_key, conn_id);
-                                            report(Some("network"));
+                                            if !drop_reported.swap(true, Ordering::AcqRel) {
+                                                report(Some("midstream"));
+                                            }
                                             return Err(TransportFailure::response_head_lost(
                                                 detail,
                                             ));

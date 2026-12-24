@@ -43,7 +43,10 @@ use super::coordination_runtime::{
 use super::storage_tools::storage_err_run;
 use super::tool_role_policy::SessionRole;
 use crate::engine::resident::{ActiveTurnRegistry, PendingHumanGateRegistry};
-use crate::engine::storage_v2::commit_human_guidance_answer;
+use crate::engine::storage_v2::{
+    commit_human_guidance_answer, create_successor_attempt, dispatch_attempt_worker,
+    read_turn_record,
+};
 use crate::engine::types::ToolRun;
 
 const MAX_CONVERSATION_CATALOG_PAGE: usize = 50;
@@ -1644,6 +1647,113 @@ fn build_target_turn_config(
     cfg
 }
 
+/// Select the highest-fidelity in-place resume operation offered by a failed
+/// or interrupted Turn, preferring `checkpoint_resume` when backed by a tool
+/// checkpoint before falling back to `continue`.
+fn select_in_place_resume_operation(turn: &Value) -> Option<&'static str> {
+    let status = turn.get("status").and_then(Value::as_str)?;
+    if !matches!(status, "failed" | "interrupted") {
+        return None;
+    }
+    let options = turn
+        .pointer("/settlement/resumeOptions")
+        .and_then(Value::as_array)?;
+    if options
+        .iter()
+        .any(|o| o.get("operation").and_then(Value::as_str) == Some("answer_guidance"))
+    {
+        return None;
+    }
+    let has_tool_checkpoint = options.iter().any(|o| {
+        o.get("operation").and_then(Value::as_str) == Some("checkpoint_resume")
+            && (o.pointer("/anchor/type").and_then(Value::as_str) == Some("tool_checkpoint")
+                || o.pointer("/anchor/keptToolRounds")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > 0)
+                || o.pointer("/anchor/replayableToolRounds")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > 0))
+    });
+    if has_tool_checkpoint {
+        return Some("checkpoint_resume");
+    }
+    if options
+        .iter()
+        .any(|o| o.get("operation").and_then(Value::as_str) == Some("continue"))
+    {
+        return Some("continue");
+    }
+    if options
+        .iter()
+        .any(|o| o.get("operation").and_then(Value::as_str) == Some("checkpoint_resume"))
+    {
+        return Some("checkpoint_resume");
+    }
+    None
+}
+
+fn try_resume_failed_turn_in_place(
+    client: &StorageV2Client,
+    owner: u64,
+    conv_id: &str,
+    target_doc: &Value,
+    cfg: &Map<String, Value>,
+    cmd_id: &str,
+) -> Option<Value> {
+    let last_msg = target_doc
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|msgs| msgs.last())?;
+    let actor = last_msg
+        .get("_turnActor")
+        .or_else(|| last_msg.get("role"))
+        .and_then(Value::as_str)?;
+    let status = last_msg.get("_turnStatus").and_then(Value::as_str)?;
+    if actor != "assistant" || !matches!(status, "failed" | "interrupted") {
+        return None;
+    }
+    let turn_id = last_msg
+        .get("_turnId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let turn = read_turn_record(client, owner, conv_id, turn_id).ok()?;
+    let operation = select_in_place_resume_operation(&turn)?;
+    let expected_revision = turn.get("projectionRevision").and_then(Value::as_u64)?;
+    let create_cmd = format!("{cmd_id}:in-place-resume");
+    let created = create_successor_attempt(
+        client,
+        owner,
+        conv_id,
+        turn_id,
+        operation,
+        expected_revision,
+        Value::Object(cfg.clone()),
+        &create_cmd,
+    )
+    .ok()?;
+    let new_attempt_id = created
+        .pointer("/attempt/attemptId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let dispatch_cmd = format!("{cmd_id}:in-place-dispatch");
+    let _ = dispatch_attempt_worker(client, owner, new_attempt_id, now_unix_ms(), &dispatch_cmd)
+        .ok()?;
+    Some(json!({
+        "ok": true,
+        "action": "resume",
+        "conv_id": conv_id,
+        "conversation_id": conv_id,
+        "status": "resumed",
+        "delivery": operation,
+        "turn_id": turn_id,
+        "attempt_id": new_attempt_id,
+        "queue_id": Value::Null,
+        "idempotent_replay": false,
+    }))
+}
+
 pub(super) fn tool_conversation_intervene(cc: &CoordinationContext<'_>, args: &Value) -> ToolRun {
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
@@ -1934,42 +2044,63 @@ pub(super) fn tool_conversation_intervene(cc: &CoordinationContext<'_>, args: &V
                     cc.data_root,
                     &target_doc,
                 );
-                let resume_prompt = text_arg.map(str::to_owned).unwrap_or_else(|| {
-                    format!(
-                        "[Supervisor Resume from {}]\nReason: {reason}\nContinue from where this conversation left off and complete the remaining work.",
-                        cc.storage.conversation_id
+                // When resuming without a replacement message, prefer in-place
+                // `checkpoint_resume` / `continue` on a failed or interrupted
+                // assistant Turn so tool checkpoints and KV cache are preserved
+                // instead of appending a cold `virtual_user` follow-up turn.
+                if let Some(resumed) = if text_arg.is_none() {
+                    try_resume_failed_turn_in_place(
+                        cc.storage.client,
+                        owner,
+                        target_conv_id,
+                        &target_doc,
+                        &cfg,
+                        &cmd_id,
                     )
-                });
-                match enqueue_or_steer_live_turn(
-                    cc.storage.client,
-                    owner,
-                    target_conv_id,
-                    &resume_prompt,
-                    "virtual_user",
-                    cfg,
-                    None,
-                    None,
-                    false,
-                    false,
-                    "peer_msg",
-                    &cmd_id,
-                ) {
-                    Ok(res) => Ok((
-                        json!({
-                            "ok": true,
-                            "action": "resume",
-                            "conv_id": target_conv_id,
-                            "conversation_id": target_conv_id,
-                            "status": "resumed",
-                            "delivery": res["delivery"],
-                            "turn_id": res["turn"]["turnId"].as_str(),
-                            "attempt_id": res["attempt"]["attemptId"].as_str().or_else(|| res["attempt_id"].as_str()),
-                            "queue_id": res["queue_id"],
-                            "idempotent_replay": false,
-                        }),
+                } else {
+                    None
+                } {
+                    Ok((resumed, None))
+                } else {
+                    let resume_prompt = text_arg.map(str::to_owned).unwrap_or_else(|| {
+                        format!(
+                            "[Supervisor Resume from {}]\nReason: {reason}\nContinue from where this conversation left off and complete the remaining work.",
+                            cc.storage.conversation_id
+                        )
+                    });
+                    match enqueue_or_steer_live_turn(
+                        cc.storage.client,
+                        owner,
+                        target_conv_id,
+                        &resume_prompt,
+                        "virtual_user",
+                        cfg,
                         None,
-                    )),
-                    Err(err) => Err(json!({"ok": false, "error": "resume_failed", "detail": err})),
+                        None,
+                        false,
+                        false,
+                        "peer_msg",
+                        &cmd_id,
+                    ) {
+                        Ok(res) => Ok((
+                            json!({
+                                "ok": true,
+                                "action": "resume",
+                                "conv_id": target_conv_id,
+                                "conversation_id": target_conv_id,
+                                "status": "resumed",
+                                "delivery": res["delivery"],
+                                "turn_id": res["turn"]["turnId"].as_str(),
+                                "attempt_id": res["attempt"]["attemptId"].as_str().or_else(|| res["attempt_id"].as_str()),
+                                "queue_id": res["queue_id"],
+                                "idempotent_replay": false,
+                            }),
+                            None,
+                        )),
+                        Err(err) => {
+                            Err(json!({"ok": false, "error": "resume_failed", "detail": err}))
+                        }
+                    }
                 }
             }
         }
@@ -3325,4 +3456,48 @@ pub fn dispatch_conversation_watch_transition(
         }
     }
     woken
+}
+
+#[cfg(test)]
+mod resume_selection_tests {
+    use super::*;
+
+    #[test]
+    fn select_in_place_resume_operation_prefers_tool_checkpoint_over_replay_continue() {
+        let failed_turn = json!({
+            "status": "failed",
+            "settlement": {
+                "resumeOptions": [
+                    {"operation": "continue", "anchor": {"type": "replay_only", "contentChars": 0}},
+                    {"operation": "checkpoint_resume", "anchor": {"type": "tool_checkpoint", "keptToolRounds": 19, "replayableToolRounds": 18}},
+                    {"operation": "regenerate", "anchor": {"type": "turn_start"}}
+                ]
+            }
+        });
+        assert_eq!(
+            select_in_place_resume_operation(&failed_turn),
+            Some("checkpoint_resume")
+        );
+
+        let guidance_turn = json!({
+            "status": "failed",
+            "settlement": {
+                "resumeOptions": [
+                    {"operation": "answer_guidance", "anchor": {}},
+                    {"operation": "checkpoint_resume", "anchor": {"type": "tool_checkpoint", "keptToolRounds": 5}}
+                ]
+            }
+        });
+        assert_eq!(select_in_place_resume_operation(&guidance_turn), None);
+
+        let completed_turn = json!({
+            "status": "completed",
+            "settlement": {
+                "resumeOptions": [
+                    {"operation": "checkpoint_resume", "anchor": {"type": "tool_checkpoint", "keptToolRounds": 5}}
+                ]
+            }
+        });
+        assert_eq!(select_in_place_resume_operation(&completed_turn), None);
+    }
 }

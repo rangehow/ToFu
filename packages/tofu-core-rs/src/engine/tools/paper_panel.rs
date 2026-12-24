@@ -1302,6 +1302,8 @@ fn resolve_manuscript_paths(
 ) -> Result<(PathBuf, PathBuf, Option<PathBuf>, Value), String> {
     let raw_dir = args
         .get("project_dir")
+        .or_else(|| args.get("tex_path"))
+        .or_else(|| args.get("manuscript_path"))
         .or_else(|| args.get("path"))
         .and_then(Value::as_str)
         .map(str::trim)

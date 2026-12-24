@@ -226,7 +226,8 @@ fn extract_bbox_text_metrics(bbox_xml: &str) -> (Vec<String>, usize, Option<f64>
         }
         let mut block_non_tick_lines: Vec<String> = Vec::new();
         for line_xml in line_slices {
-            let mut line_words: Vec<String> = Vec::new();
+            let mut line_words: Vec<(String, f64)> = Vec::new();
+            let mut line_max_h: f64 = 0.0;
             for cap in re_word.captures_iter(line_xml) {
                 let y0: f64 = cap[2].parse().unwrap_or(0.0);
                 let y1: f64 = cap[4].parse().unwrap_or(0.0);
@@ -241,11 +242,31 @@ fn extract_bbox_text_metrics(bbox_xml: &str) -> (Vec<String>, usize, Option<f64>
                 }
                 let h = (y1 - y0).abs();
                 if (2.0..=60.0).contains(&h) {
-                    heights.push(h);
+                    line_max_h = line_max_h.max(h);
                 }
-                line_words.push(txt);
+                line_words.push((txt, h));
             }
-            let line_text = line_words.join(" ");
+            for (txt, h) in &line_words {
+                if !(2.0..=60.0).contains(h) {
+                    continue;
+                }
+                // Skip standalone non-alphanumeric combining marks (e.g. LaTeX math `ˆ` accents)
+                // and genuine math sub/superscripts (< 78% of an already legible line's base height)
+                // so standard Computer Modern math subscripts like `\hat{\beta}_{\mathrm{emp}}`
+                // do not falsely trip the 7pt house font floor while uniformly tiny labels still do.
+                let is_lone_symbol = txt.chars().count() == 1
+                    && !txt.chars().next().is_some_and(char::is_alphanumeric);
+                let is_math_script =
+                    line_max_h >= 7.5 && *h < line_max_h * 0.78 && txt.chars().count() <= 4;
+                if !is_lone_symbol && !is_math_script {
+                    heights.push(*h);
+                }
+            }
+            let line_text = line_words
+                .into_iter()
+                .map(|(w, _)| w)
+                .collect::<Vec<_>>()
+                .join(" ");
             if line_text.is_empty() || is_pure_numeric_tick_line(&line_text) {
                 continue;
             }
@@ -255,8 +276,30 @@ fn extract_bbox_text_metrics(bbox_xml: &str) -> (Vec<String>, usize, Option<f64>
             block_non_tick_lines.push(line_text);
         }
         if !block_non_tick_lines.is_empty() {
-            let block_text = block_non_tick_lines.join(" ");
-            max_block_prose_chars = max_block_prose_chars.max(block_text.chars().count());
+            // `pdftotext -bbox-layout` groups vertical columns of axis tick labels or legend
+            // entries into a single `<block>`. Distinguish a stacked list of short discrete
+            // axis/legend labels from an actual multi-line wrapped prose paragraph.
+            let is_discrete_label_column = block_non_tick_lines.len() >= 3
+                && block_non_tick_lines.iter().all(|l| {
+                    let chars = l.chars().count();
+                    let words = l.split_whitespace().count();
+                    let starts_lower = l.chars().next().is_some_and(|c| c.is_ascii_lowercase());
+                    let has_sentence_punct = l.contains(". ")
+                        || l.contains("; ")
+                        || l.ends_with('.')
+                        || l.ends_with('!');
+                    chars <= 28 && words <= 4 && !starts_lower && !has_sentence_punct
+                });
+            let block_prose = if is_discrete_label_column {
+                block_non_tick_lines
+                    .iter()
+                    .map(|l| l.chars().count())
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                block_non_tick_lines.join(" ").chars().count()
+            };
+            max_block_prose_chars = max_block_prose_chars.max(block_prose);
         }
     };
 
@@ -2684,7 +2727,43 @@ fn run_paper_figure_with_context(
                     }
                 }
                 if excerpt.trim().is_empty() {
-                    excerpt = expanded.chars().take(28_000).collect();
+                    let head: String = expanded.chars().take(28_000).collect();
+                    let head_byte_end = head.len();
+                    let mut combined = head;
+                    // Append tabular blocks from the remainder (e.g. `\input{appendix}` tables)
+                    // so vision judges can verify appendix-referenced figure values directly.
+                    if head_byte_end < expanded.len() {
+                        let tail = &expanded[head_byte_end..];
+                        let mut cursor = 0usize;
+                        let mut extra_budget = 28_000usize;
+                        while extra_budget > 200 {
+                            let Some(rel_start) = tail[cursor..].find("\\begin{table") else {
+                                break;
+                            };
+                            let start = cursor + rel_start;
+                            let end = tail[start..]
+                                .find("\\end{table*}")
+                                .map(|i| start + i + "\\end{table*}".len())
+                                .or_else(|| {
+                                    tail[start..]
+                                        .find("\\end{table}")
+                                        .map(|i| start + i + "\\end{table}".len())
+                                })
+                                .unwrap_or(tail.len());
+                            let tbl = &tail[start..end];
+                            let tbl_chars = tbl.chars().count();
+                            if tbl_chars <= extra_budget {
+                                combined.push_str("\n\n% [Appendix table excerpt]\n");
+                                combined.push_str(tbl);
+                                extra_budget = extra_budget.saturating_sub(tbl_chars);
+                            }
+                            cursor = end;
+                            if cursor >= tail.len() {
+                                break;
+                            }
+                        }
+                    }
+                    excerpt = combined;
                 }
             }
         }
@@ -4142,18 +4221,45 @@ fn validate_main_file<'a>(project_dir: &Path, raw: &'a str) -> Result<&'a str, S
     Ok(raw)
 }
 
+fn resolve_compile_project_and_main(
+    workspace: &Path,
+    args: &Value,
+) -> Result<(PathBuf, Option<String>), String> {
+    let raw_target = args
+        .get("project_dir")
+        .or_else(|| args.get("tex_path"))
+        .or_else(|| args.get("manuscript_path"))
+        .or_else(|| args.get("path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("paper");
+    let resolved = resolve_confined_path(workspace, raw_target)?;
+    if resolved.is_file()
+        && resolved
+            .extension()
+            .is_some_and(|e| e == "tex" || e == "ltx")
+    {
+        let dir = resolved
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| workspace.to_path_buf());
+        let fname = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string);
+        Ok((dir, fname))
+    } else {
+        Ok((resolved, None))
+    }
+}
+
 fn run_paper_compile(
     workspace: &Path,
     _owner_user_id: u64,
     args: &Value,
 ) -> Result<(String, Option<(String, MessageImage)>), String> {
-    let raw_dir = args
-        .get("project_dir")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("paper");
-    let project_dir = resolve_confined_path(workspace, raw_dir)?;
+    let (project_dir, explicit_main) = resolve_compile_project_and_main(workspace, args)?;
     if !project_dir.is_dir() {
         return Err(format!(
             "project_dir does not exist: {} (call paper_frame first)",
@@ -4161,7 +4267,8 @@ fn run_paper_compile(
         ));
     }
     let meta = load_paper_meta(&project_dir);
-    let default_main_owned = tofu_paper::tex_diagnostics::declared_entry_tex(&meta)
+    let default_main_owned = explicit_main
+        .or_else(|| tofu_paper::tex_diagnostics::declared_entry_tex(&meta))
         .unwrap_or_else(|| "main.tex".to_string());
     let main_file = match args.get("main_file") {
         None | Some(Value::Null) => default_main_owned.as_str(),
@@ -4559,6 +4666,8 @@ fn load_or_refresh_bib_verification_cache(
 fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
     let raw_dir = args
         .get("project_dir")
+        .or_else(|| args.get("tex_path"))
+        .or_else(|| args.get("manuscript_path"))
         .or_else(|| args.get("path"))
         .and_then(Value::as_str)
         .map(str::trim)
@@ -6362,6 +6471,65 @@ mod tests {
             wall_chars > 160,
             "expected real prose wall > 160 chars, got {wall_chars}"
         );
+
+        // Regression test 1: vertical column of short axis tick labels must NOT trigger large_prose_block.
+        let axis_ticks_xml = r#"<doc><page width="400.0" height="200.0">
+          <flow>
+            <block xMin="10" yMin="10" xMax="140" yMax="180">
+              <line xMin="10" yMin="10" xMax="120" yMax="19"><word xMin="10" yMin="10" xMax="70" yMax="19">Foata-Hybrid</word><word xMin="74" yMin="10" xMax="120" yMax="19">(Ours)</word></line>
+              <line xMin="10" yMin="25" xMax="120" yMax="34"><word xMin="10" yMin="25" xMax="60" yMax="34">Serial</word><word xMin="64" yMin="25" xMax="120" yMax="34">(Reactive)</word></line>
+              <line xMin="10" yMin="40" xMax="135" yMax="49"><word xMin="10" yMin="40" xMax="90" yMax="49">Flash-Searcher</word><word xMin="94" yMin="40" xMax="135" yMax="49">(ICLR'26)</word></line>
+              <line xMin="10" yMin="55" xMax="120" yMax="64"><word xMin="10" yMin="55" xMax="60" yMax="64">Naive</word><word xMin="64" yMin="55" xMax="120" yMax="64">Parallel</word></line>
+              <line xMin="10" yMin="70" xMax="120" yMax="79"><word xMin="10" yMin="70" xMax="50" yMax="79">DTA</word><word xMin="54" yMin="70" xMax="120" yMax="79">(ACL'25)</word></line>
+              <line xMin="10" yMin="85" xMax="130" yMax="94"><word xMin="10" yMin="85" xMax="130" yMax="94">LLMCompiler+Joiner</word></line>
+              <line xMin="10" yMin="100" xMax="130" yMax="109"><word xMin="10" yMin="100" xMax="130" yMax="109">LLMCompiler+Retry</word></line>
+              <line xMin="10" yMin="115" xMax="130" yMax="124"><word xMin="10" yMin="115" xMax="130" yMax="124">Foata-CascAlloc</word></line>
+              <line xMin="10" yMin="130" xMax="130" yMax="139"><word xMin="10" yMin="130" xMax="130" yMax="139">Foata-Downstream</word></line>
+            </block>
+          </flow>
+        </page></doc>"#;
+        let (_, axis_prose, _) = extract_bbox_text_metrics(axis_ticks_xml);
+        assert!(
+            axis_prose <= 28,
+            "stacked axis tick labels should not be summed as prose wall, got {axis_prose}"
+        );
+
+        // Regression test 2: math subscripts like `\hat{\beta}_{\mathrm{emp}}` on a 9pt line
+        // must not drag p10 font size below the 7pt house floor.
+        let math_sub_xml = r#"<doc><page width="400.0" height="200.0">
+          <flow>
+            <block xMin="10" yMin="10" xMax="200" yMax="40">
+              <line xMin="10" yMin="10" xMax="180" yMax="19">
+                <word xMin="10" yMin="10" xMax="55" yMax="19">Cascading</word>
+                <word xMin="58" yMin="10" xMax="88" yMax="19">Ratio</word>
+                <word xMin="92" yMin="10" xMax="99" yMax="19">β</word>
+                <word xMin="93" yMin="10" xMax="97" yMax="13">ˆ</word>
+                <word xMin="99" yMin="14" xMax="115" yMax="20.4">emp</word>
+              </line>
+            </block>
+          </flow>
+        </page></doc>"#;
+        let (_, _, math_p10) = extract_bbox_text_metrics(math_sub_xml);
+        assert_eq!(
+            math_p10,
+            Some(9.0),
+            "math subscript/accent should not drag p10 below 9.0pt"
+        );
+    }
+
+    #[test]
+    fn resolve_compile_project_and_main_supports_tex_path_alias() {
+        let root = tempfile::tempdir().unwrap();
+        let sub = root.path().join("paper/acl2027");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("main.tex"), "\\documentclass{article}").unwrap();
+        let (dir, mf) = resolve_compile_project_and_main(
+            root.path(),
+            &json!({"tex_path": "paper/acl2027/main.tex", "venue": "acl"}),
+        )
+        .expect("tex_path should resolve cleanly");
+        assert_eq!(dir, sub);
+        assert_eq!(mf.as_deref(), Some("main.tex"));
     }
 
     #[test]

@@ -83,3 +83,11 @@ test('rejects malformed frozen-copy metadata before publishing CSS', async t => 
   await assert.rejects((await composer())({ projectRoot: f.root }), /legacyTokenSha256/);
   assert.throws(() => readFileSync(join(f.root, 'static/styles.css')), /ENOENT/);
 });
+
+test('the main shell loads critical styles only with the entry manifest, before body paint', () => {
+  const html = readFileSync(join(__dirname, '../index.html'), 'utf8');
+  const marker = html.indexOf('<!-- TOFU_APP_ASSETS -->');
+  assert.ok(marker > html.indexOf('<head>') && marker < html.indexOf('</head>'));
+  const active = html.replace(/<template\b[^>]*>[\s\S]*?<\/template>/g, '');
+  assert.equal(/href=["'](?:\.\/)?\/?static\/(?:styles|project-integration)\.css/.test(active), false);
+});

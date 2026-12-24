@@ -6,6 +6,10 @@ Task-time reads follow visible demand and explicit invalidation: forced paints a
 `contracts/frontend_conversation_architecture_v1.json`. The one-hop map for
 conversation browser work is `frontend/src/conversation/README.md`. Update status cards use component-scoped `--space-4` sibling spacing in `02-update-shell.css`: the local-code restart notice and release verdict remain separate without global badge margins; the owning crate's test suite verifies all themes and narrow layouts.
 
+## Main shell asset generation
+
+The main entry imports the composed application CSS and project integration sheet before fonts. The server emits their hashed stylesheet links and the module script together in the head from the same Vite manifest. Independently hashing live CSS would allow edits to change the cascade before matching JavaScript is published. The browser canary follows static import CSS edges and checks that the design tokens actually apply before publication. Only a legacy fonts-only manifest activates the inert standalone links during migration or rollback. The canary rejects that path for new builds.
+
 ## First-screen bootstrap aggregation & Day-1 onboarding
 
 **Problem:** Cold page loads previously issued 7 chained/parallel HTTP round-trips (`users/me`, `users/me/ui-language`, `server-config`, `model-routing`, `folders`, `conversations?meta=1`, `conversations/pending-resume`), compounding latency on mobile and Remote Access tunnels. Meanwhile, the first-run onboarding wizard only exposed raw API keys and Claude/Codex OAuth, rejecting keyless local servers and omitting Google Gemini and free model pools.

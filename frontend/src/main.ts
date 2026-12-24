@@ -3,6 +3,9 @@
  * boot failure through the existing shell boundary. The application owner alone
  * announces readiness. Dependencies: i18n, self-hosted fonts, lazy application.
  */
+// The server resolves these render-blocking sheets and the module from one manifest.
+import '../../static/styles.css';
+import '../../static/project-integration.css';
 import './styles/fonts.css';
 import { ready as i18nReady } from './i18n';
 

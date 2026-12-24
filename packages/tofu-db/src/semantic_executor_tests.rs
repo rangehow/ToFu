@@ -30056,3 +30056,280 @@ fn turn_create_pair_chains_parent_turn_id_to_lane_tail_when_omitted_and_preserve
     assert_eq!(turns[2]["parentTurnId"], turns[1]["turnId"]);
     assert_eq!(turns[3]["parentTurnId"], turns[2]["turnId"]);
 }
+
+#[test]
+fn attended_tofudb_resume_admits_uncapped_interrupted_usage_incomplete_but_blocks_bounded_and_failed(
+) {
+    let principal = json!({
+        "kind": "user",
+        "subject_id": "account:browser",
+        "owner_user_id": 11,
+        "tenant_id": "7",
+        "scopes": [],
+    });
+
+    let run_case =
+        |conv: &str, status: &str, cause: &str, limits: Option<Value>, expect_admitted: bool| {
+            let directory = tempfile::tempdir().unwrap();
+            let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+            let mut config = json!({
+                "model": "fixture",
+                "_dispatchRequestStartedAtMs": 1_000,
+                "_conversationExecutionIdentity": {
+                    "version": 1,
+                    "attended": true,
+                    "principal": principal,
+                },
+            });
+            if let Some(lim) = limits {
+                config["executionLimits"] = lim;
+            }
+            let birth = format!("birth-{conv}");
+            let source = execute(
+                &mut database,
+                &request(
+                    "turn.create_pair",
+                    11,
+                    json!({
+                        "conversation_id": conv,
+                        "user_id": 11,
+                        "command_id": birth,
+                        "input_projection": {"content": "Long multi-round task"},
+                        "conversation_defaults": {"allowCreate": true},
+                        "dispatch_mode": "conversation_executor",
+                        "dispatch_worker": true,
+                        "dispatch_principal": principal,
+                        "config": config,
+                        "now": 1_000,
+                    }),
+                    Some(&birth),
+                ),
+                1_000,
+            )
+            .unwrap();
+            let attempt = source["attempt"]["attemptId"].as_str().unwrap().to_owned();
+            let turn = source["turn"]["turnId"].as_str().unwrap().to_owned();
+            let task = source["attempt"]["taskId"].as_str().unwrap().to_owned();
+            let claim_cmd = format!("claim-{conv}");
+            let job = execute(
+                &mut database,
+                &request(
+                    "worker_job.claim_next",
+                    11,
+                    json!({
+                        "worker_id": "worker-1",
+                        "task_kinds": ["conversation-attempt"],
+                        "now_ms": 1_010,
+                        "lease_ms": 60_000,
+                    }),
+                    Some(&claim_cmd),
+                ),
+                1_010,
+            )
+            .unwrap();
+            let claim = json!({"worker_id": "worker-1", "fencing_token": job["fencingToken"]});
+            let start_cmd = format!("start-{conv}");
+            execute(
+                &mut database,
+                &request(
+                    "turn.attempt.start",
+                    11,
+                    json!({
+                        "user_id": 11,
+                        "attempt_id": attempt,
+                        "task_id": task,
+                        "worker_claim": claim,
+                        "now": 1_020,
+                    }),
+                    Some(&start_cmd),
+                ),
+                1_020,
+            )
+            .unwrap();
+            let archive = format!("ckpt-{attempt}");
+            let arch_create = format!("arch-create-{conv}");
+            execute(
+                &mut database,
+                &request(
+                    "compaction_archive.create",
+                    11,
+                    json!({
+                        "user_id": 11,
+                        "conversation_id": conv,
+                        "archive_id": archive,
+                        "archive_scope": "",
+                        "messages": [],
+                        "summary": "",
+                        "trigger": "checkpoint",
+                        "task_id": task,
+                        "now": 1_030,
+                    }),
+                    Some(&arch_create),
+                ),
+                1_030,
+            )
+            .unwrap();
+            let arch_done = format!("arch-done-{conv}");
+            execute(
+                &mut database,
+                &request(
+                    "compaction_archive.update_summary",
+                    11,
+                    json!({
+                        "user_id": 11,
+                        "conversation_id": conv,
+                        "archive_id": archive,
+                        "archive_scope": "",
+                        "summary": "",
+                        "tokens_after": 0,
+                        "msgs_after": 3,
+                        "receipt": {
+                            "status": "completed",
+                            "implementation": "suspended_working_context",
+                            "trigger": "checkpoint",
+                            "attemptId": attempt,
+                            "turnId": turn,
+                            "resumeWitness": {"version": 1, "turnId": turn, "toolRoundCount": 1},
+                        },
+                        "post_messages": [{"role": "user", "content": "Long multi-round task"}],
+                        "now": 1_040,
+                    }),
+                    Some(&arch_done),
+                ),
+                1_040,
+            )
+            .unwrap();
+            let settle_cmd = format!("settle-{conv}");
+            execute(
+                &mut database,
+                &request(
+                    "turn.event.record",
+                    11,
+                    json!({
+                        "user_id": 11,
+                        "attempt_id": attempt,
+                        "task_id": task,
+                        "worker_claim": claim,
+                        "event_type": "terminal_settlement",
+                        "terminal": true,
+                        "status": status,
+                        "projection": {
+                            "content": "",
+                            "thinking": "18 tokens of thinking",
+                            "usageComplete": false,
+                            "toolRounds": [{
+                                "toolCallId": "c1",
+                                "toolName": "read_file",
+                                "toolContent": "ok",
+                                "status": "done",
+                            }],
+                        },
+                        "settlement": {
+                            "outcome": status,
+                            "cause": cause,
+                            "resumeOptions": [
+                                {"operation": "continue", "anchor": {"type": "replay_only", "contentChars": 0}},
+                                {"operation": "regenerate", "anchor": {"type": "turn_start"}},
+                            ],
+                        },
+                        "now": 1_050,
+                    }),
+                    Some(&settle_cmd),
+                ),
+                1_050,
+            )
+            .unwrap();
+            let complete_cmd = format!("complete-{conv}");
+            execute(
+                &mut database,
+                &request(
+                    "worker_job.complete",
+                    11,
+                    json!({
+                        "task_id": task,
+                        "worker_id": "worker-1",
+                        "fencing_token": job["fencingToken"],
+                        "terminal_status": "cancelled",
+                        "now_ms": 1_060,
+                    }),
+                    Some(&complete_cmd),
+                ),
+                1_060,
+            )
+            .unwrap();
+            let snap = execute(
+                &mut database,
+                &request(
+                    "turn.sync.snapshot",
+                    11,
+                    json!({"user_id": 11, "conversation_id": conv}),
+                    None,
+                ),
+                1_070,
+            )
+            .unwrap();
+            let head = execute(
+                &mut database,
+                &request(
+                    "turn.get",
+                    11,
+                    json!({"user_id": 11, "conversation_id": conv, "turn_id": turn}),
+                    None,
+                ),
+                1_070,
+            )
+            .unwrap();
+            let resume_cmd = format!("continue-{conv}");
+            let res = execute(
+                &mut database,
+                &request(
+                    "turn.attempt.create",
+                    11,
+                    json!({
+                        "user_id": 11,
+                        "conversation_id": conv,
+                        "turn_id": turn,
+                        "command_id": resume_cmd,
+                        "expected_conversation_revision": snap["conversationRevision"],
+                        "expected_projection_revision": head["projectionRevision"],
+                        "operation": "continue",
+                        "dispatch_mode": "conversation_executor",
+                        "dispatch_principal": principal,
+                        "config": config,
+                        "resume_anchor": {"type": "replay_only", "contentChars": 0},
+                        "now": 1_080,
+                    }),
+                    Some(&resume_cmd),
+                ),
+                1_080,
+            );
+            if expect_admitted {
+                let ok = res.unwrap_or_else(|e| panic!("{conv} should admit continue: {e:?}"));
+                assert_eq!(ok["attempt"]["operation"], "continue");
+            } else {
+                assert!(res.is_err(), "{conv} must refuse continue");
+            }
+        };
+
+    run_case(
+        "uncapped-interrupted",
+        "interrupted",
+        "server_restart",
+        None,
+        true,
+    );
+    run_case(
+        "bounded-interrupted",
+        "interrupted",
+        "server_restart",
+        Some(json!({"max_tokens": 1000, "max_tool_calls": null, "deadline": null})),
+        false,
+    );
+    run_case(
+        "failed-usage-incomplete",
+        "failed",
+        "model_error",
+        None,
+        false,
+    );
+}

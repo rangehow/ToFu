@@ -518,6 +518,51 @@ Alternatives rejected: keeping separate `resumeOptions` builders per crate (caus
 the failed-Turn divergence), or advertising `continue` unconditionally on `failed`
 Turns without checkpoint/progress verification (would fabricate checkpoints for
 round-1 failures).
+
+### Mid-stream interruption continuity & multi-hop checkpoint resume (2026-12-24)
+
+Problem: When an uncapped multi-round conversation (e.g. `my15b5tpvbhmpj`, 46 completed
+LLM rounds and 436 tool calls) was interrupted mid-LLM-stream after streaming partial
+reasoning/text (such as a planned-restart drain escalating after the cooperative
+window while round 47 streamed thinking tokens), `session.rs` recorded honest estimated
+partial usage (`usage.estimated: true`, `usageComplete: false`) for telemetry display.
+`LiveProjection::prepare` in `adapters.rs` treated `usageComplete: false` on
+`status == "interrupted"` identically to a hard billing refusal, stripping `continue`
+and `checkpoint_resume` from `settlement.resumeOptions` and leaving only `regenerate`.
+Because `continue` was absent, planned-restart auto-resume (`select_restart_resume_operation`)
+stood down without creating a successor, and both storage authorities (`tofu-db`,
+`tofu-sql-authority`) also rejected attended `continue`/`checkpoint_resume` whenever
+`projection.usageComplete == false`. Three adjacent continuity gaps existed on the same
+path: (a) `select_restart_resume_operation` ignored `checkpoint_resume` when a restart
+interrupted mid-prose; (b) `session.rs` overwrote an already-committed clean tool-round
+checkpoint's empty `executionDigest` with uncommitted partial prose during terminal
+interruption/failure; (c) multi-hop attended checkpoint continuation compared cumulative
+`toolRoundCount` against attempt-scoped `settled_tools.len()` in `execute_job.rs`,
+and `is_attended_checkpoint_recovery` excluded manually continued uncapped Turns from
+subsequent planned-restart/crash auto-resume.
+
+Decision:
+1. Keep honest mid-stream partial telemetry (`projection.usageComplete = false`,
+   `usage.estimated = true`) intact, but gate `usage_unconfirmed` on `status == "interrupted"`
+   only on bounded executions (`has_bounded_execution_limits` in
+   `packages/tofu-contracts/src/turn_settlement_resume.rs`, wired into `LiveProjection`,
+   `tofu-db`, and `tofu-sql-authority`) or explicit non-budget `execution_token_usage_unknown`
+   errors. Failed Turns with `usageComplete: false` and all bounded/budget-refused Turns
+   retain their existing stand-down to `regenerate` / explicit `usageRecovery`.
+2. Preserve already-committed clean empty-prose tool-round checkpoints in `session.rs`
+   when terminal settlement occurs after partial prose streamed at the same tool-round
+   frontier, allow `select_restart_resume_operation` to select `checkpoint_resume` when
+   `continue` is absent, and verify both unattended and multi-hop `checkpoint_resume`
+   rewinds cleanly in `recovery.rs`.
+3. Expose `attempt_tool_rounds` on `AdoptedRecoveryView` so `execute_job.rs` checks
+   `attempt_tool_rounds == settled_tools.len()` (correct on both single-hop and multi-hop
+   resumes), and allow uncapped manually-continued Turns to auto-resume across subsequent
+   planned restarts and crashes (while keeping bounded/project/coordinator exclusions).
+
+Alternatives rejected: omitting estimated partial usage on mid-stream interruption (would
+regress honest cost/token telemetry and `golden_streaming_e2e` Scenario 7b); adding a
+longer restart drain timeout knob (violates Principle 5 and still fails whenever a slow
+reasoning round exceeds any fixed window).
 rewound to the same boundary, before any context is composed, so the resent
 request keeps every context carrier, steer and tool result in place and only
 genuinely changed context is appended at the resume point; the retained rounds

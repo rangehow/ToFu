@@ -1545,13 +1545,14 @@ fn attended_recovery_checkpoint(
     let error_kind = public["settlement"]["error"]["kind"].as_str().unwrap_or("");
     let usage_unconfirmed_err =
         tofu_contracts::turn_settlement_resume::is_usage_unconfirmed_error(&public["settlement"]["error"]);
+    let usage_complete_false = public["projection"]["usageComplete"] == false;
     if !matches!(turn_status.as_str(), "interrupted" | "failed")
         || source_status != turn_status
         || source.text("task_id") != task_id
         || !matches!(source_operation.as_str(), "generate" | "continue" | "checkpoint_resume" | "answer_guidance")
         || !(anchor.is_empty() || get(anchor, "type") == anchor_type)
         || truthy(&public["projection"]["content"]) != rewind
-        || public["projection"]["usageComplete"] == false
+        || (usage_complete_false && turn_status != "interrupted")
         || usage_unconfirmed_err
         || error_kind == "budget_exceeded"
         || truthy(&public["settlement"]["error"]["unknownEffects"])
@@ -1563,6 +1564,9 @@ fn attended_recovery_checkpoint(
         return unavailable();
     };
     let source_config = load(source_row.get("config_json"))?;
+    if usage_complete_false && tofu_contracts::turn_settlement_resume::has_bounded_execution_limits(&source_config) {
+        return unavailable();
+    }
     let source_identity = &source_config["_conversationExecutionIdentity"];
     if source_identity["attended"] != true
         || source_identity["principal"]["kind"] != "user"

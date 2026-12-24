@@ -2416,9 +2416,8 @@ conversation's live task has authoritative frames withheld on storage retries
 live authority inside the storage client, per the
 [client retry contract](../STORAGE.md#client-retry-contract)), the withheld
 frames themselves can never report it, so
-`packages/tofu-front-rs/host/src/routes/` polls
-`lib.tasks_pkg.manager.runtime.push_withheld_for_conv` and marks heartbeats
-`degraded` with reason `storage-write-wedged` (distinct from the read-side
+`packages/tofu-front-rs/host/src/routes/` checks the storage write-wedge
+indicator and marks heartbeats `degraded` with reason `storage-write-wedged` (distinct from the read-side
 `storage-read-degraded`). The browser folds the flag into `TurnState`
 (snapshot fold + heartbeat action) and the live-status block presents the
 honest `storage_wedged` phase label instead of the generic waiting

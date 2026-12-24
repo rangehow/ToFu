@@ -8,6 +8,28 @@
   },
   "contracts": [
     {
+      "path": "contracts/api_v1.paths.yaml",
+      "generator": "packages/tofu-xtask/src/api_v1.rs"
+    },
+    {
+      "path": "contracts/commercial_offers_v1.json"
+    },
+    {
+      "path": "contracts/conversation_supervision_v1.schema.json"
+    },
+    {
+      "path": "contracts/paper_submission_campaigns_v1.schema.json"
+    },
+    {
+      "path": "contracts/paper_submission_ledger_v1.schema.json"
+    },
+    {
+      "path": "contracts/plugin_manifest_v1.schema.json"
+    },
+    {
+      "path": "contracts/project_memory_v1.schema.json"
+    },
+    {
       "path": "contracts/trading_storage_v1.json",
       "guard": "plugins/tofu-trading/tests/storage.rs"
     },
@@ -633,7 +655,7 @@
     "docs/MULTI_DEVICE_NETWORK_DESIGN.md",
     "docs/ORCHESTRATION_PRODUCT_SURFACES.md",
     "docs/PROJECT_FILE_UNDO.md",
-    "docs/RETAINED_AGENTS.md",
+    "docs/RETAINED_TEAM_AGENTS.md",
     "docs/TASK_EXECUTION_MODES.md",
     "docs/TOFUDB_EMBEDDED_PHASES.md",
     "docs/TOFUDB_EMBEDDED_RESPONSE.md",
@@ -660,8 +682,14 @@
     "docs/MEDIA_SOURCE_ADMISSION.md",
     "docs/SLIDE_MOTION.md",
     "docs/SLIDES_BENCHMARK.md",
+    "docs/BENCHMARKS_AUTOMATION_BENCH.md",
     "docs/BENCHMARKS_TERMINAL_BENCH.md",
+    "docs/CCFA_CORPUS_ANALYSIS.md",
+    "docs/CLI.md",
     "docs/CRATE_STRUCTURE.md",
+    "docs/FRONTEND_MAP.md",
+    "docs/PAPER_FIGURE_WORKSHOP.md",
+    "docs/PROJECT_MEMORY.md",
     "docs/WORKSPACE_HYGIENE.md",
     "docs/DECISION_MODEL_EVALUATION.md",
     "docs/PDF_RELAYOUT.md",

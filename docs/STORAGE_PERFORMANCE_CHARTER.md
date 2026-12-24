@@ -1831,12 +1831,10 @@ production Agent fleet grows 3-5x, because the fleet's real traffic
 heartbeats, browser sync polling, execution-host bookkeeping reads, sidebar,
 search and pruning) never runs together against one authority.
 
-**Decision:** `scripts/` starts one isolated authority
-through the production `StorageSupervisor` and drives that mix through the
-application's own storage code (`lib.turn_lifecycle` create/dispatch/start/
-record/settle, `lib.durable_worker.StorageWorkerJobStore`,
-`lib.conversation_sync` changes/snapshot, `lib.conversations` list/search,
-`lib.tasks_pkg.event_log.prune_task_event_retention`) at multiples of a peak
+**Decision:** the benchmark runner starts one isolated authority
+and drives that mix through the Rust semantic storage operations
+(`tofu-turn-lifecycle`, `tofu-storage-client`, `tofu-conversation-sync`,
+conversation list/search, and task event retention pruning) at multiples of a peak
 measured on production. Its `PRODUCTION_PROFILE` records each input next to
 its source:
 

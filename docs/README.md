@@ -65,7 +65,7 @@ tofu (CLI) ──> tofu-manager ──> tofu-server
 See [`WORKSPACE_HYGIENE.md`](WORKSPACE_HYGIENE.md) for current source trees, retained data under `lib/`, and local caches.
 
 - Edit browser behavior in `frontend/src/` and styles in `frontend/src/styles/`. `frontend/src/runtime/app-runtime.js`, `static/*.css`, `*.generated.ts`, and `contracts/api_endpoint_index_v1.json` are generator outputs — never hand-edit them.
-- Edit wire contracts under `contracts/` first, then run `make contracts` (`make contracts-check` checks all 168 generated files).
+- Edit wire contracts under `contracts/` first, then run `make contracts` (`make contracts-check` verifies every generated file).
 - Tracked files under `lib/` are retained runtime data (model facts, capability taxonomy, design-system data, longform calibration). `docs/evidence/` retains only the retirement ledger.
 - `data/`, `logs/`, `uploads/`, `output/`, and `target/` are runtime or build state and are never edited as source.
 

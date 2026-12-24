@@ -23,6 +23,9 @@ import { fileURLToPath } from "node:url";
 
 export const BASELINE_FORMAT = "tofu.chassis-guardrails/v1";
 export const DEFAULT_BASELINE_REL = "docs/chassis_guardrails_baseline.json";
+export const DEFAULT_FILE_LINE_CAP = 2000;
+const MINIFIED_JSON_BYTE_LIMIT = 4096;
+const MINIFIED_JSON_MIN_LINES = 5;
 const VALID_RESOURCE_CLASSES = new Set(["unlimited", "fixed", "retention"]);
 
 const EXCLUDED_DIR_NAMES = new Set([
@@ -642,6 +645,104 @@ export function validateResourcePolicy(root) {
   return errors;
 }
 
+const HANDWRITTEN_CODE_EXTS = new Set([".rs", ".ts", ".tsx", ".js", ".mjs"]);
+const HANDWRITTEN_SCAN_ROOTS = ["packages", "plugins", "frontend/src", "scripts"];
+
+export function isHandwrittenSizeTrackedFile(relPosixPath) {
+  const ext = path.posix.extname(relPosixPath);
+  if (!HANDWRITTEN_CODE_EXTS.has(ext)) return false;
+  if (
+    !HANDWRITTEN_SCAN_ROOTS.some(
+      (prefix) => relPosixPath === prefix || relPosixPath.startsWith(`${prefix}/`),
+    )
+  ) {
+    return false;
+  }
+  const segments = relPosixPath.split("/");
+  for (const seg of segments) {
+    if (
+      seg === "target" ||
+      seg === "node_modules" ||
+      seg === "vendor" ||
+      seg === ".git" ||
+      seg === "fixtures"
+    ) {
+      return false;
+    }
+  }
+  const base = segments[segments.length - 1];
+  if (
+    base === "app-runtime.js" ||
+    base === "unicode_tables.rs" ||
+    base === "unicode_re_tables.rs" ||
+    base.startsWith("generated_") ||
+    base.endsWith("_generated.rs") ||
+    base.includes(".generated.")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function measureOversizedFiles(root, lineCap = DEFAULT_FILE_LINE_CAP) {
+  const oversized = {};
+  for (const relRoot of HANDWRITTEN_SCAN_ROOTS) {
+    const absRoot = path.join(root, relRoot);
+    if (!fs.existsSync(absRoot)) continue;
+    const files = walkFiles(absRoot, root);
+    for (const relPath of files) {
+      if (!isHandwrittenSizeTrackedFile(relPath)) continue;
+      const buf = fs.readFileSync(path.join(root, relPath));
+      let lines = 0;
+      for (let i = 0; i < buf.length; i += 1) {
+        if (buf[i] === 0x0a) lines += 1;
+      }
+      if (buf.length > 0 && buf[buf.length - 1] !== 0x0a) lines += 1;
+      if (lines > lineCap) {
+        oversized[relPath] = lines;
+      }
+    }
+  }
+  const sorted = {};
+  for (const file of Object.keys(oversized).sort()) {
+    sorted[file] = oversized[file];
+  }
+  return sorted;
+}
+
+export function validateReadableJsonRegistries(root) {
+  const errors = [];
+  for (const relRoot of ["packages", "plugins", "contracts"]) {
+    const absRoot = path.join(root, relRoot);
+    if (!fs.existsSync(absRoot)) continue;
+    const files = walkFiles(absRoot, root);
+    for (const relPath of files) {
+      if (!relPath.endsWith(".json")) continue;
+      const segments = relPath.split("/");
+      if (
+        segments.some((seg) =>
+          ["fixtures", "generated", "target", "node_modules", "vendor", ".git"].includes(seg),
+        )
+      ) {
+        continue;
+      }
+      const stat = fs.statSync(path.join(root, relPath));
+      if (stat.size <= MINIFIED_JSON_BYTE_LIMIT) continue;
+      const buf = fs.readFileSync(path.join(root, relPath));
+      let lines = 1;
+      for (let i = 0; i < buf.length; i += 1) {
+        if (buf[i] === 0x0a) lines += 1;
+      }
+      if (lines < MINIFIED_JSON_MIN_LINES) {
+        errors.push(
+          `[readable-json-registry] ${relPath} is ${stat.size} bytes on ${lines} line(s); pretty-print tracked JSON registries (> ${MINIFIED_JSON_BYTE_LIMIT} bytes) so LLMs can read and diff them cleanly`,
+        );
+      }
+    }
+  }
+  return errors;
+}
+
 export function measureWorkspace(root) {
   const crates = listWorkspaceCrates(root);
   const unwrapCounts = {};
@@ -690,6 +791,7 @@ export function measureWorkspace(root) {
   for (const file of Object.keys(panicMacroFileCounts).sort()) {
     sortedPanicMacroFileCounts[file] = panicMacroFileCounts[file];
   }
+  const oversizedFiles = measureOversizedFiles(root, DEFAULT_FILE_LINE_CAP);
 
   return {
     crates: crates.map((c) => c.name),
@@ -700,6 +802,7 @@ export function measureWorkspace(root) {
     lockPoisonLocations,
     panicMacroLocations,
     panicMacroFileCounts: sortedPanicMacroFileCounts,
+    oversizedFiles,
   };
 }
 
@@ -728,6 +831,12 @@ export function evaluateGuardrails(root, baselinePath) {
       const baseUnwraps = baseline.unwrapCounts ?? {};
       const basePanicMacros = baseline.panicMacros ?? {};
       const basePanicMacroFiles = baseline.panicMacroFiles ?? {};
+      const hasFileSizeRatchet =
+        baseline.oversizedFiles !== undefined && baseline.oversizedFiles !== null;
+      const baseOversizedFiles = baseline.oversizedFiles ?? {};
+      const lineCap = Number.isInteger(baseline.fileSizeLineCap)
+        ? baseline.fileSizeLineCap
+        : DEFAULT_FILE_LINE_CAP;
 
       for (const crateName of measured.crates) {
         const curLock = measured.lockPoisonCounts[crateName] ?? 0;
@@ -795,10 +904,37 @@ export function evaluateGuardrails(root, baselinePath) {
           );
         }
       }
+
+      if (hasFileSizeRatchet) {
+        const currentOversized =
+          lineCap === DEFAULT_FILE_LINE_CAP
+            ? measured.oversizedFiles
+            : measureOversizedFiles(root, lineCap);
+        for (const [file, lines] of Object.entries(currentOversized)) {
+          const ceiling = baseOversizedFiles[file];
+          if (ceiling === undefined) {
+            errors.push(
+              `[file-size ratchet] new/grown hand-written file \`${file}\` has ${lines} lines (cap: ${lineCap}). Decompose into domain-named submodules instead of growing a monolith.`,
+            );
+          } else if (lines > ceiling) {
+            errors.push(
+              `[file-size ratchet] \`${file}\` grew ${ceiling} -> ${lines} lines (baseline ceiling: ${ceiling}). Split by domain module or extract inline tests instead of inflating this file.`,
+            );
+          } else if (lines < ceiling) {
+            tightenHints.push(`oversizedFiles.${file}: ${ceiling} -> ${lines}`);
+          }
+        }
+        for (const file of Object.keys(baseOversizedFiles)) {
+          if (currentOversized[file] === undefined) {
+            tightenHints.push(`oversizedFiles.${file}: ${baseOversizedFiles[file]} -> <=${lineCap}`);
+          }
+        }
+      }
     }
   }
 
   errors.push(...validateResourcePolicy(root));
+  errors.push(...validateReadableJsonRegistries(root));
 
   const pyFiles = findPythonFiles(root);
   if (pyFiles.length > 0) {
@@ -825,11 +961,13 @@ export function writeBaseline(root, baselinePath) {
   const measured = measureWorkspace(root);
   const payload = {
     format: BASELINE_FORMAT,
-    note: "Monotonic non-increasing production panic ratchet generated by `make guardrails-baseline`. Counts may only decrease; never raise ceilings without owner review.",
+    note: "Monotonic non-increasing production panic and file-size ratchet generated by `make guardrails-baseline`. Counts may only decrease; never raise ceilings without owner review.",
     lockPoison: measured.lockPoisonCounts,
     unwrapCounts: measured.unwrapCounts,
     panicMacros: measured.panicMacroCounts,
     panicMacroFiles: measured.panicMacroFileCounts,
+    fileSizeLineCap: DEFAULT_FILE_LINE_CAP,
+    oversizedFiles: measured.oversizedFiles,
   };
   fs.mkdirSync(path.dirname(baselinePath), { recursive: true });
   fs.writeFileSync(baselinePath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");

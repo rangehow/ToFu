@@ -626,14 +626,11 @@ the owning crate's test suite, which needs no build
 ([testing strategy](TESTING_STRATEGY.md), "Agent wheel boundary guard"). Problem: the wheel excludes `lib.storage` and `frontend/`, yet
 `tofu-agent run` imported storage-hosted pure helpers and the frontend UI
 language manifest at import time and died before its first model request.
-Decision: helpers that storage-free runs share with storage owners live outside
-`packages/tofu-storage-client/` (`lib.task_replay.persistence_projection`,
-`lib.agent_core.storage_event_policy`, `lib.agent_core.storage_errors`, the
-in-call wait port `lib.agent_core.storage_waits`, the command-value encoder
-`lib.agent_core.storage_json` that sizes pre-compaction archives, and the round
-drain's `lib.tasks_pkg.inbox_delivery` flag); the agent core reaches Project
-Brain settlement through `ConversationStore.flush_file_signals`; modules a run imports catch
-`StorageError` from `lib.agent_core.storage_errors`, never `lib.storage.errors`.
+Decision: helpers that storage-free runs share with storage owners live in
+neutral Rust crates (`tofu-storage-client`, `tofu-contracts`, `tofu-tasks`,
+`tofu-turn-lifecycle`) so storage-free runs never pull storage authorities or
+frontend bundles; callers catch typed `StorageError` from
+`packages/tofu-storage-client/` rather than backend-specific errors.
 This includes `lib.oauth.account_dispatch`: ordinary API-key attempts enter its
 account scope too, without loading storage or changing credential selection.
 the owning crate's test suite verifies that scope in a
@@ -668,7 +665,7 @@ Request JSON never installs a repository, workspace grant or authorization port.
 | Round boundary reads | No durable requests for an ordinary transient job label; decide required reads before resolving a storage client | Turn/Attempt, requirement-source, inbox and working-fact owners; inherited issued requirements are not discarded merely because a child is transient |
 | Project dispatch admission | Existing common predicates still run; no dispatch carrier means no durable authority lookup | Human grants, continuation/delegation/dependency records, live revocation and publication receipts require `ProjectDispatchRepository`'s owned storage/Turn/conversation ports |
 | Command workspace scratch | Local commands retain their caller's temporary environment and do not acquire server checkout lifecycle | `task_spares`/`integration_control` own pooled checkout scratch, placement, delivery and reclamation |
-| Semantic Turn revision | `lib.agent_core.model_context_revision` owns the pure value projection used by both compositions | Storage continuation consumes that same projection, not a copied implementation |
+| Semantic Turn revision | `packages/tofu-turn-lifecycle/` owns the pure value projection used by both compositions | Storage continuation consumes that same projection, not a copied implementation |
 | Durable completion and cross-conversation state | Not provided by the public runtime; capabilities must not imply a saved conversation | `ConversationStore`, terminal persistence, knowledge/memory, scheduler, billing and application lifecycle |
 
 Modules present in the broad wheel manifest are not a promise that their server
@@ -1226,7 +1223,7 @@ Explicit installation and shared installed-executable admission are defined in
 [NATIVE_IMAGE_ADMISSION.md](NATIVE_IMAGE_ADMISSION.md). They preserve separate
 distribution/executable pins and do not change default selection.
 
-The internal `lib.agent_core.native_process` port invokes an installed native archive from an async Linux host. Construct NativeProcessClient with the trusted manifest binary checksum/protocol version, an explicit PrincipalContext and a Budget supplied by launch policy. Pass `run()` a previously authorized bounded native configuration, matching admitted read-tool callbacks and an absolute working directory. ToolRequest carries the same principal and exact task/request identity. The returned dictionary is the native terminal event; no second model loop or task terminal is fabricated by the host. Close the client before disposing its event loop. Callbacks must quiesce on cancellation; callback errors retain cause under NativeToolError and never become tool evidence or automatic retries.
+The internal native-process port in `packages/tofu-runtime-ops/` invokes an installed native archive from an async Linux host. Construct NativeProcessClient with the trusted manifest binary checksum/protocol version, an explicit PrincipalContext and a Budget supplied by launch policy. Pass `run()` a previously authorized bounded native configuration, matching admitted read-tool callbacks and an absolute working directory. ToolRequest carries the same principal and exact task/request identity. The returned dictionary is the native terminal event; no second model loop or task terminal is fabricated by the host. Close the client before disposing its event loop. Callbacks must quiesce on cancellation; callback errors retain cause under NativeToolError and never become tool evidence or automatic retries.
 
 The adapter is fail-fast at its declared admission bound. It validates and seals a cached executable image, so source-path replacement does not change launched bytes. Configuration and tool content never enter subprocess arguments or stderr logs. Close drains/cancels and joins native execution before releasing admission and the image. Older Linux builds use the kernel memfd/seal UAPI when stdlib bindings are absent; unsupported kernel/ABI execution fails closed. The native runtime test suite (`cargo test -p tofu-runtime -p tofu-core-rs`) verifies real host/native/model/tool integration against synthetic loopback provider fixtures. This port is not yet selected by AgentRuntime/serve; v2 route compilation, durable account policy, write approval, durable checkpoints and progress remain owned integration work. No production backend is silently switched.
 
@@ -1599,7 +1596,7 @@ Validated worker control frames retain the same owner/sequence envelope after in
 
 **Durable retry-reference confirmation loss:** real SDK/task terminal cases now cover SQLite, current-source TofuDB daemon and its attested same-build embedded library, with full and reference modes. The canonical writer actually commits; Task/Turn/replay readback succeeds before its first successful return is withheld. Host explicitly requests retry, not replay after unknown native transport delivery. Each of six cases retains two model calls, one read-tool call, one projection, two writer calls and one terminal event. Reference mode reuses identical frozen event/receipt byte objects. Business replay content is unchanged; existing checkpoint version/updated/completed bookkeeping may advance on retry. Problem: transient ACK loss did not prove durable effect behavior. Decision: retain the `system_native_durable_retry_reference_20261013.json` and executable storage test, with no default/performance admission. Alternatives: mocking persistence misses commit/readback; asserting whole-row identity confuses bookkeeping with business effects; using an unmatched library splits authority. Verify packages/tofu-storage-client/tests with explicit TOFU_NATIVE_USAGE_TEST_BINARY and a source-matched TOFUDB_BIN/library pair. Ordinary HTTP ROOT/Flow, paid wallet, concurrent recovery, crash/restart and resource/performance gates remain pending. No live deployment/backend changed.
 
-The installed execution graph uses `lib.agent_core.storage_errors` for typed
+The installed execution graph uses `packages/tofu-storage-client/` `StorageError` for typed
 port failures and diagnostics. `lib.storage.errors` re-exports these exact
 objects for application adapters. Problem: importing the storage facade solely
 for error formatting loaded an excluded package in standalone SDK execution.

@@ -2604,21 +2604,15 @@ pub(super) fn build_provider_with_routing_store_and_health(
                             "tts",
                             "video_gen",
                         ];
-                        let mut excluded_models: std::collections::HashSet<String> =
-                            std::collections::HashSet::new();
-                        excluded_models.insert(model.to_owned());
-                        excluded_models.insert(effective_model.clone());
-                        for existing in &context.fallback_models {
-                            excluded_models.insert(existing.clone());
-                        }
-                        for existing in &model_order {
-                            excluded_models.insert(existing.clone());
-                        }
-                        // Defer `model_routing.secret.get`, Fernet decryption, and OAuth
-                        // token refreshes for catalog fallback models until a primary
-                        // failure actually selects one; populate model order, providers,
-                        // capabilities, context windows, and zero-secret circuit-breaker
-                        // probes directly from `ranked` in O(1) memory.
+                        let excluded_models: std::collections::HashSet<String> = [
+                            model.to_owned(),
+                            effective_model.clone(),
+                        ]
+                        .into_iter()
+                        .chain(context.fallback_models.iter().cloned())
+                        .chain(model_order.iter().cloned())
+                        .collect();
+                        // Defer secret RPCs/Fernet/OAuth for catalog fallbacks until selected.
                         for cand in ranked {
                             let proto = cand
                                 .connection

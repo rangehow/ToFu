@@ -1059,7 +1059,6 @@ impl LaunchPort {
                         None
                     };
 
-                // Resolve optional fast/bulk_free admitted route using the cached routing store.
                 let fast_route = prov_resolver
                     .resolve_cheap_compaction_routes_vs_main_with_health(
                         self.owner_user_id,

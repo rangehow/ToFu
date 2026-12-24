@@ -945,7 +945,6 @@ fn has_healthy_native_fallback_for_policy(
     health: &mut tofu_model_routing::health::HealthTable,
     now_s: f64,
     policy: LocalCliAutoPolicy,
-    aa: Option<&tofu_model_routing::capability_rank::AaCapabilitySnapshot>,
 ) -> bool {
     let mut required_capabilities = vec!["text".to_owned()];
     if policy.has_images {
@@ -963,14 +962,13 @@ fn has_healthy_native_fallback_for_policy(
         max_candidates: Some(1),
         ..Default::default()
     };
-    tofu_model_routing::traversal::compile_cost_optimal_fallbacks_with_intelligence(
+    tofu_model_routing::traversal::compile_cost_optimal_fallbacks(
         authority,
         sel,
         &opts,
         Some(health),
         &[],
         false,
-        aa,
     )
     .is_ok_and(|cands| !cands.is_empty())
 }
@@ -1218,20 +1216,9 @@ pub(super) async fn resolve_local_cli_external_pair(
             .or_else(|| config.get("disable_model_fallback"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let aa_snapshot = tofu_model_routing::capability_rank::load_cached_aa_snapshot(
-            &routes.config_dir(),
-            now_s,
-        );
         if has_native
             && !fallback_disabled
-            && has_healthy_native_fallback_for_policy(
-                &authority,
-                &sel,
-                &mut health,
-                now_s,
-                policy,
-                aa_snapshot.as_deref(),
-            )
+            && has_healthy_native_fallback_for_policy(&authority, &sel, &mut health, now_s, policy)
         {
             return Ok(None);
         }

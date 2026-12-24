@@ -399,24 +399,92 @@ pub fn read_antigravity_models(data_root: &Path, owner_user_id: u64) -> Vec<Stri
     out
 }
 
-pub(crate) fn filter_healthy_cli_candidates(
+fn rank_cli_models_by_capability(
+    models: Vec<String>,
+    aa: Option<&tofu_model_routing::capability_rank::AaCapabilitySnapshot>,
+    now_secs: f64,
+) -> Vec<String> {
+    if models.len() <= 1 {
+        return models;
+    }
+    let mut entries: Vec<tofu_model_routing::capability_rank::CapabilityEntry> = models
+        .iter()
+        .map(|id| {
+            let is_speed = tofu_model_routing::creator_identity::is_speed_premium_model_id(id);
+            tofu_model_routing::capability_rank::build_capability_entry(
+                "",
+                id,
+                None,
+                None,
+                None,
+                false,
+                false,
+                is_speed,
+                false,
+                0,
+                0,
+                Some(0.0),
+                aa,
+                now_secs,
+            )
+        })
+        .collect();
+    tofu_model_routing::capability_rank::annotate_pool_dominance(
+        &mut entries,
+        tofu_model_routing::capability_rank::CapabilityGoal::QualityFirst,
+    );
+    let any_aa = entries.iter().any(|e| e.aa_intelligence.is_some());
+    let mut paired: Vec<(
+        usize,
+        String,
+        tofu_model_routing::capability_rank::CapabilityEntry,
+    )> = models
+        .into_iter()
+        .zip(entries)
+        .enumerate()
+        .map(|(idx, (id, entry))| (idx, id, entry))
+        .collect();
+    paired.sort_by(|(idx_a, _, a), (idx_b, _, b)| {
+        tofu_model_routing::capability_rank::compare_capability(
+            a,
+            b,
+            tofu_model_routing::capability_rank::CapabilityGoal::QualityFirst,
+            any_aa,
+        )
+        .then_with(|| idx_a.cmp(idx_b))
+    });
+    paired.into_iter().map(|(_, id, _)| id).collect()
+}
+
+pub(crate) fn filter_healthy_cli_candidates_with_intelligence(
     subscription: &str,
     cached_models: Vec<String>,
     ledger: &SupplyHealthLedger,
     explicit_model: Option<&str>,
     now_ms: i64,
+    aa: Option<&tofu_model_routing::capability_rank::AaCapabilitySnapshot>,
 ) -> (Vec<String>, Vec<String>) {
-    let mut ordered_candidates = Vec::new();
+    let explicit_trimmed = explicit_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let mut seen = BTreeSet::new();
-    if let Some(exp) = explicit_model.map(str::trim).filter(|s| !s.is_empty()) {
-        seen.insert(exp.to_owned());
-        ordered_candidates.push(exp.to_owned());
+    let mut tail_candidates = Vec::new();
+    if let Some(ref exp) = explicit_trimmed {
+        seen.insert(exp.clone());
     }
     for id in cached_models {
         if seen.insert(id.clone()) {
-            ordered_candidates.push(id);
+            tail_candidates.push(id);
         }
     }
+    let ranked_tail = rank_cli_models_by_capability(tail_candidates, aa, now_ms as f64 / 1000.0);
+    let mut ordered_candidates = Vec::with_capacity(ranked_tail.len() + 1);
+    if let Some(exp) = explicit_trimmed {
+        ordered_candidates.push(exp);
+    }
+    ordered_candidates.extend(ranked_tail);
+
     let mut healthy = Vec::new();
     let mut skipped = Vec::new();
     for id in ordered_candidates {
@@ -430,6 +498,25 @@ pub(crate) fn filter_healthy_cli_candidates(
     (healthy, skipped)
 }
 
+#[cfg(test)]
+pub(crate) fn filter_healthy_cli_candidates(
+    subscription: &str,
+    cached_models: Vec<String>,
+    ledger: &SupplyHealthLedger,
+    explicit_model: Option<&str>,
+    now_ms: i64,
+) -> (Vec<String>, Vec<String>) {
+    filter_healthy_cli_candidates_with_intelligence(
+        subscription,
+        cached_models,
+        ledger,
+        explicit_model,
+        now_ms,
+        None,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn filter_healthy_opencode_candidates(
     cached_free: Vec<String>,
     ledger: &SupplyHealthLedger,
@@ -441,7 +528,7 @@ pub(crate) fn filter_healthy_opencode_candidates(
 
 /// Return `(healthy_ordered_models, skipped_cooled_models)` for OpenCode free workers.
 /// If `explicit_model` is provided and admissible, it is placed first while keeping
-/// remaining healthy free models in the rotation tail for automatic failover.
+/// remaining healthy free models ranked by capability in the rotation tail.
 pub fn select_healthy_opencode_models(
     data_root: &Path,
     client: &StorageV2Client,
@@ -451,11 +538,23 @@ pub fn select_healthy_opencode_models(
 ) -> (Vec<String>, Vec<String>) {
     let ledger = load_supply_health(client, owner_user_id);
     let cached_free = read_opencode_free_models(data_root, owner_user_id);
-    filter_healthy_opencode_candidates(cached_free, &ledger, explicit_model, now_ms)
+    let aa = tofu_model_routing::capability_rank::load_cached_aa_snapshot(
+        data_root,
+        now_ms as f64 / 1000.0,
+    );
+    filter_healthy_cli_candidates_with_intelligence(
+        "opencode",
+        cached_free,
+        &ledger,
+        explicit_model,
+        now_ms,
+        aa.as_deref(),
+    )
 }
 
 /// Return `(healthy_ordered_models, skipped_cooled_models)` for Antigravity CLI
-/// workers/swarms from `runtime-catalog-cache/antigravity_u{owner}.json`.
+/// workers/swarms from `runtime-catalog-cache/antigravity_u{owner}.json`, ranked
+/// by the unified capability authority (with `explicit_model` pinned first when set).
 pub fn select_healthy_antigravity_models(
     data_root: &Path,
     client: &StorageV2Client,
@@ -465,7 +564,18 @@ pub fn select_healthy_antigravity_models(
 ) -> (Vec<String>, Vec<String>) {
     let ledger = load_supply_health(client, owner_user_id);
     let cached = read_antigravity_models(data_root, owner_user_id);
-    filter_healthy_cli_candidates("antigravity", cached, &ledger, explicit_model, now_ms)
+    let aa = tofu_model_routing::capability_rank::load_cached_aa_snapshot(
+        data_root,
+        now_ms as f64 / 1000.0,
+    );
+    filter_healthy_cli_candidates_with_intelligence(
+        "antigravity",
+        cached,
+        &ledger,
+        explicit_model,
+        now_ms,
+        aa.as_deref(),
+    )
 }
 
 /// Collect normalized intelligence supply units across OpenCode free CLI,
@@ -1318,5 +1428,91 @@ mod tests {
         assert!(or_free
             .iter()
             .all(|u| u.runtime.as_deref() == Some("tofu_native") && u.model_id.is_some()));
+    }
+
+    #[test]
+    fn cli_candidate_selector_ranks_by_aa_and_lineage_while_honoring_explicit_pin() {
+        let now_ms = 1_800_000_000_000i64;
+        let now_secs = now_ms as f64 / 1000.0;
+        let aa = tofu_model_routing::capability_rank::AaCapabilitySnapshot::from_rows(
+            vec![
+                json!({
+                    "aa_slug": "gemini-4-neon",
+                    "aa_name": "Gemini 4 Neon",
+                    "aa_creator": "Google",
+                    "intelligence": 59.0,
+                    "release_date": "2026-11-12"
+                }),
+                json!({
+                    "aa_slug": "gemini-helium",
+                    "aa_name": "Gemini Helium",
+                    "aa_creator": "Google",
+                    "intelligence": 55.0,
+                    "release_date": "2026-12-18"
+                }),
+            ],
+            now_secs,
+        );
+        let ledger = SupplyHealthLedger::default();
+        let raw_models = vec![
+            "gemini-3.5-flash".to_owned(),
+            "gemini-3.8-flash".to_owned(),
+            "gemini-helium".to_owned(),
+            "gemini-4-neon".to_owned(),
+        ];
+
+        // 1. Auto selection ranks AA frontier models first, then newer lineage,
+        //    then superseded `gemini-3.5-flash` last.
+        let (ranked, skipped) = filter_healthy_cli_candidates_with_intelligence(
+            "antigravity",
+            raw_models.clone(),
+            &ledger,
+            None,
+            now_ms,
+            Some(&aa),
+        );
+        assert!(skipped.is_empty());
+        assert_eq!(
+            ranked,
+            vec![
+                "gemini-4-neon".to_owned(),
+                "gemini-helium".to_owned(),
+                "gemini-3.8-flash".to_owned(),
+                "gemini-3.5-flash".to_owned(),
+            ]
+        );
+
+        // 2. Without AA cache, `gemini-3.8-flash` still supersedes `gemini-3.5-flash`.
+        let (offline, _) = filter_healthy_cli_candidates_with_intelligence(
+            "antigravity",
+            vec!["gemini-3.5-flash".to_owned(), "gemini-3.8-flash".to_owned()],
+            &ledger,
+            None,
+            now_ms,
+            None,
+        );
+        assert_eq!(
+            offline,
+            vec!["gemini-3.8-flash".to_owned(), "gemini-3.5-flash".to_owned()]
+        );
+
+        // 3. Explicit pin stays strictly first while the failover tail stays capability-ranked.
+        let (pinned, _) = filter_healthy_cli_candidates_with_intelligence(
+            "antigravity",
+            raw_models,
+            &ledger,
+            Some("gemini-3.5-flash"),
+            now_ms,
+            Some(&aa),
+        );
+        assert_eq!(
+            pinned,
+            vec![
+                "gemini-3.5-flash".to_owned(),
+                "gemini-4-neon".to_owned(),
+                "gemini-helium".to_owned(),
+                "gemini-3.8-flash".to_owned(),
+            ]
+        );
     }
 }

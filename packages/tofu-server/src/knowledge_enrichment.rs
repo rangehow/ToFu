@@ -21,7 +21,8 @@ use tofu_knowledge_studio::knowledge::enrichment::{
     op_build_asset_update, op_parse_stream_result, op_vision_prompt,
 };
 use tofu_model_routing::{
-    native_route::capability_routes_for_authority, selection::CompiledAuthority,
+    capability_rank::load_cached_aa_snapshot,
+    native_route::capability_routes_for_authority_with_intelligence, selection::CompiledAuthority,
 };
 use tofu_storage_client::{StorageError, StorageV2Client};
 use tokio::sync::Notify;
@@ -189,11 +190,13 @@ impl KnowledgeEnrichment {
             .duration_since(UNIX_EPOCH)
             .ok()?
             .as_secs_f64();
-        let offered = capability_routes_for_authority(
+        let aa_snapshot = load_cached_aa_snapshot(&self.data_dir, now);
+        let offered = capability_routes_for_authority_with_intelligence(
             &authority,
             "vision",
             &["openai".into(), "local".into(), "local_serve".into()],
             now,
+            aa_snapshot.as_deref(),
         )
         .ok()?;
         let resolver = StorageProviderResolver::for_storage_client(

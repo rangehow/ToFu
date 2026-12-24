@@ -236,9 +236,12 @@ impl LazyCompactionSpec {
             }),
             tofu_core_rs::engine::provider_routing::SecretKeySource::ConfigDir(config_dir.clone()),
         );
-        let resolver =
-            StorageProviderResolver::for_storage_client(Arc::clone(&self.client), config_dir)
-                .with_oauth_manager(Arc::clone(&oauth));
+        let resolver = StorageProviderResolver::for_storage_client(
+            Arc::clone(&self.client),
+            config_dir.clone(),
+        )
+        .with_aa_cache_root(config_dir)
+        .with_oauth_manager(Arc::clone(&oauth));
         let circuit_breaker = Arc::clone(&self.circuit_breaker);
         let cheap = if let Some(model) = self.explicit_model.as_deref() {
             let lookup = RouteLookup {
@@ -252,10 +255,11 @@ impl LazyCompactionSpec {
                 .map(|routes| (model.to_owned(), routes))
         } else {
             resolver
-                .resolve_cheap_compaction_routes_vs_main(
+                .resolve_cheap_compaction_routes_vs_main_with_health(
                     self.identity.owner_user_id,
                     &tenant,
                     Some(&self.model),
+                    Some(circuit_breaker.as_ref()),
                 )
                 .ok()
                 .flatten()

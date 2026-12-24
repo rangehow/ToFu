@@ -14,6 +14,10 @@ use crate::auto_discovery::{
     is_auto_admitted_offering, is_chat_picker_excluded, is_unverified_offering,
 };
 use crate::candidate::{self, AccountRow, QuotaSnapshot, QuotaWindow};
+use crate::capability_rank::{
+    annotate_pool_dominance, build_capability_entry, compare_capability, AaCapabilitySnapshot,
+    CapabilityEntry, CapabilityGoal,
+};
 use crate::domain::{ModelRef, NativeModelSelection};
 use crate::error::RoutingError;
 use crate::health::HealthTable;
@@ -996,14 +1000,90 @@ pub fn compile_candidates(
     Ok(output)
 }
 
+fn candidate_capability_entry(
+    cand: &CompiledCandidate,
+    aa: Option<&AaCapabilitySnapshot>,
+    now_secs: f64,
+) -> CapabilityEntry {
+    let model_obj = cand.model.as_ref().and_then(as_plain_object);
+    let offering_obj = as_plain_object(&cand.offering);
+    let creator_id = model_obj
+        .and_then(|m| m.get("creator_id"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            offering_obj
+                .and_then(|o| o.get("model"))
+                .and_then(|m| m.get("creator_id"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("");
+    let model_id = candidate_model_id(cand);
+    let display_name = model_obj
+        .and_then(|m| m.get("display_name"))
+        .and_then(Value::as_str);
+    let context_window = offering_obj
+        .and_then(|o| o.get("context_window"))
+        .and_then(as_exact_i64)
+        .or_else(|| {
+            model_obj
+                .and_then(|m| m.get("context_window"))
+                .and_then(as_exact_i64)
+        })
+        .unwrap_or(0);
+    let weighted_price = (cand.score.price_score.is_finite() && cand.score.price_score >= 0.0)
+        .then_some(cand.score.price_score);
+    let is_unverified = is_unverified_offering(&cand.offering, cand.model.as_ref());
+    let is_auto_admitted = is_auto_admitted_offering(&cand.offering);
+    let is_speed_premium = candidate_is_speed_premium(cand);
+    build_capability_entry(
+        creator_id,
+        model_id,
+        display_name,
+        offering_obj,
+        model_obj,
+        is_unverified,
+        is_auto_admitted,
+        is_speed_premium,
+        false,
+        cand.score.channel_tier,
+        context_window,
+        weighted_price,
+        aa,
+        now_secs,
+    )
+}
+
 /// Compile quality-ranked model fallback candidates after one model fails.
 pub fn compile_fallbacks(
+    authority: &CompiledAuthority,
+    failed_selection: &NativeModelSelection,
+    opts: &CompileOptions,
+    health: Option<&mut HealthTable>,
+    original_provider_id: &str,
+    excluded_models: &[ModelRef],
+) -> Result<Vec<CompiledCandidate>, RoutingError> {
+    compile_fallbacks_with_intelligence(
+        authority,
+        failed_selection,
+        opts,
+        health,
+        original_provider_id,
+        excluded_models,
+        None,
+    )
+}
+
+/// Intelligence-aware variant of [`compile_fallbacks`] powered by the unified
+/// [`crate::capability_rank`] authority (AA intelligence, same-lineage version
+/// supersession, objective Pareto dominance, and release recency).
+pub fn compile_fallbacks_with_intelligence(
     authority: &CompiledAuthority,
     failed_selection: &NativeModelSelection,
     opts: &CompileOptions,
     mut health: Option<&mut HealthTable>,
     original_provider_id: &str,
     excluded_models: &[ModelRef],
+    aa: Option<&AaCapabilitySnapshot>,
 ) -> Result<Vec<CompiledCandidate>, RoutingError> {
     let mut excluded: BTreeSet<ModelRef> = excluded_models.iter().cloned().collect();
     if let Some(ref mref) = failed_selection.model {
@@ -1017,6 +1097,10 @@ pub fn compile_fallbacks(
     } else {
         failed_selection.preferred_provider_id.as_str()
     };
+    let require_chat = opts
+        .required_capabilities
+        .iter()
+        .any(|cap| cap == "text" || cap == "thinking" || cap == "cheap");
 
     let mut all_candidates = Vec::new();
     for (mref, model) in &authority.models {
@@ -1030,6 +1114,19 @@ pub fn compile_fallbacks(
             .any(|cap| !contains_str(m_caps, cap))
         {
             continue;
+        }
+        if require_chat {
+            let cap_strings: Vec<String> = m_caps
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if is_chat_picker_excluded(&mref.model_id, &cap_strings) {
+                continue;
+            }
         }
         let m_ctx = model
             .get("context_window")
@@ -1047,7 +1144,29 @@ pub fn compile_fallbacks(
         all_candidates.extend(sub.candidates);
     }
 
-    all_candidates.sort_by(|a, b| {
+    let has_verified = all_candidates
+        .iter()
+        .any(|c| !is_unverified_offering(&c.offering, c.model.as_ref()));
+    if has_verified {
+        all_candidates.retain(|c| !is_unverified_offering(&c.offering, c.model.as_ref()));
+    }
+    let has_non_auto_admitted = all_candidates
+        .iter()
+        .any(|c| !is_auto_admitted_offering(&c.offering));
+    if has_non_auto_admitted {
+        all_candidates.retain(|c| !is_auto_admitted_offering(&c.offering));
+    }
+
+    let mut entries: Vec<CapabilityEntry> = all_candidates
+        .iter()
+        .map(|cand| candidate_capability_entry(cand, aa, opts.now))
+        .collect();
+    annotate_pool_dominance(&mut entries, CapabilityGoal::QualityFirst);
+    let any_aa = entries.iter().any(|e| e.aa_intelligence.is_some());
+
+    let mut paired: Vec<(CompiledCandidate, CapabilityEntry)> =
+        all_candidates.into_iter().zip(entries).collect();
+    paired.sort_by(|(a, a_cap), (b, b_cap)| {
         let a_orig =
             if !original_provider_id.is_empty() && a.score.provider_id == original_provider_id {
                 0u8
@@ -1060,89 +1179,17 @@ pub fn compile_fallbacks(
             } else {
                 1u8
             };
-        let a_speed = candidate_is_speed_premium(a);
-        let b_speed = candidate_is_speed_premium(b);
-        let a_qual = a
-            .model
-            .as_ref()
-            .and_then(|m| py_float_or_zero(m.get("quality_rank")).ok())
-            .unwrap_or(0.0);
-        let b_qual = b
-            .model
-            .as_ref()
-            .and_then(|m| py_float_or_zero(m.get("quality_rank")).ok())
-            .unwrap_or(0.0);
         a_orig
             .cmp(&b_orig)
-            .then_with(|| a_speed.cmp(&b_speed))
-            .then_with(|| (-a_qual).total_cmp(&(-b_qual)))
-            .then_with(|| a.score.price_score.total_cmp(&b.score.price_score))
+            .then_with(|| compare_capability(a_cap, b_cap, CapabilityGoal::QualityFirst, any_aa))
+            .then_with(|| a.score.latency.total_cmp(&b.score.latency))
             .then_with(|| a.score.cmp_score(&b.score))
     });
+    let mut out: Vec<CompiledCandidate> = paired.into_iter().map(|(c, _)| c).collect();
     if let Some(limit) = opts.max_candidates {
-        all_candidates.truncate(limit);
+        out.truncate(limit);
     }
-    Ok(all_candidates)
-}
-
-/// Parse an ISO-8601 release date (`YYYY-MM-DD`, `YYYY-MM`, or `YYYY`) into a
-/// monotonic `(year, month, day)` sort key. Missing or malformed dates yield
-/// `(0, 0, 0)` so known releases always outrank undated entries.
-fn parse_release_date_key(raw: &str) -> (u16, u8, u8) {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return (0, 0, 0);
-    }
-    let mut parts = trimmed.split('-');
-    let Some(year) = parts
-        .next()
-        .filter(|s| s.len() == 4)
-        .and_then(|s| s.parse::<u16>().ok())
-    else {
-        return (0, 0, 0);
-    };
-    let month = match parts.next() {
-        None => 0,
-        Some(m) => match m.parse::<u8>().ok().filter(|&v| (1..=12).contains(&v)) {
-            Some(v) => v,
-            None => return (0, 0, 0),
-        },
-    };
-    let day = match parts.next() {
-        None => 0,
-        Some(d) => match d.parse::<u8>().ok().filter(|&v| (1..=31).contains(&v)) {
-            Some(v) => v,
-            None => return (0, 0, 0),
-        },
-    };
-    (year, month, day)
-}
-
-/// Resolve the factual release-date sort key for one compiled fallback
-/// candidate from its canonical model record (`registration_metadata.release_date`,
-/// `release_date`) or the built-in/overlay release-date knowledge table.
-fn candidate_release_date_key(cand: &CompiledCandidate) -> (u16, u8, u8) {
-    let Some(model) = cand.model.as_ref() else {
-        return (0, 0, 0);
-    };
-    if let Some(rd) = model
-        .get("registration_metadata")
-        .and_then(|rm| rm.get("release_date"))
-        .and_then(Value::as_str)
-        .or_else(|| model.get("release_date").and_then(Value::as_str))
-    {
-        let key = parse_release_date_key(rd);
-        if key != (0, 0, 0) {
-            return key;
-        }
-    }
-    let Some(mid) = model.get("model_id").and_then(Value::as_str) else {
-        return (0, 0, 0);
-    };
-    if let Ok(Value::String(rd)) = crate::model_info::op_release_date(&json!({ "model": mid })) {
-        return parse_release_date_key(&rd);
-    }
-    (0, 0, 0)
+    Ok(out)
 }
 
 /// Compile cross-provider healthy alternative models ranked deterministically by
@@ -1154,9 +1201,34 @@ pub fn compile_cost_optimal_fallbacks(
     authority: &CompiledAuthority,
     failed_selection: &NativeModelSelection,
     opts: &CompileOptions,
+    health: Option<&mut HealthTable>,
+    excluded_models: &[ModelRef],
+    prefer_cheap_fast: bool,
+) -> Result<Vec<CompiledCandidate>, RoutingError> {
+    compile_cost_optimal_fallbacks_with_intelligence(
+        authority,
+        failed_selection,
+        opts,
+        health,
+        excluded_models,
+        prefer_cheap_fast,
+        None,
+    )
+}
+
+/// Intelligence-aware variant of [`compile_cost_optimal_fallbacks`] backed by
+/// [`crate::capability_rank`] so live AA intelligence, same-lineage version
+/// supersession (`gemini-3.8-flash` > `gemini-3.5-flash`), and objective
+/// Pareto dominance actively steer failover away from superseded/dominated
+/// legacy models.
+pub fn compile_cost_optimal_fallbacks_with_intelligence(
+    authority: &CompiledAuthority,
+    failed_selection: &NativeModelSelection,
+    opts: &CompileOptions,
     mut health: Option<&mut HealthTable>,
     excluded_models: &[ModelRef],
     prefer_cheap_fast: bool,
+    aa: Option<&AaCapabilitySnapshot>,
 ) -> Result<Vec<CompiledCandidate>, RoutingError> {
     let mut excluded: BTreeSet<ModelRef> = excluded_models.iter().cloned().collect();
     if let Some(ref mref) = failed_selection.model {
@@ -1229,63 +1301,121 @@ pub fn compile_cost_optimal_fallbacks(
         all_candidates.retain(|c| !is_auto_admitted_offering(&c.offering));
     }
 
-    let mut keyed: Vec<(CompiledCandidate, bool, f64, (u16, u8, u8))> = all_candidates
-        .into_iter()
-        .map(|cand| {
-            let speed_premium = candidate_is_speed_premium(&cand);
-            let qual = cand
-                .model
-                .as_ref()
-                .and_then(|m| py_float_or_zero(m.get("quality_rank")).ok())
-                .unwrap_or(0.0);
-            let rel = candidate_release_date_key(&cand);
-            (cand, speed_premium, qual, rel)
-        })
+    let goal = if prefer_cheap_fast {
+        CapabilityGoal::ValueFirst
+    } else {
+        CapabilityGoal::QualityFirst
+    };
+    let mut entries: Vec<CapabilityEntry> = all_candidates
+        .iter()
+        .map(|cand| candidate_capability_entry(cand, aa, opts.now))
         .collect();
+    annotate_pool_dominance(&mut entries, goal);
+    let any_aa = entries.iter().any(|e| e.aa_intelligence.is_some());
 
-    keyed.sort_by(|(a, a_speed, a_qual, a_rel), (b, b_speed, b_qual, b_rel)| {
-        if prefer_cheap_fast {
-            // For explicitly low-cost background workloads (compaction,
-            // watchdog, bulk_free): prefer standard models ahead of
-            // speed-premium (-fast/-highspeed) variants, lower channel tier
-            // (free/subscription), lower known price (unpriced = INFINITY),
-            // faster latency, then higher quality_rank and newer generation.
-            a_speed
-                .cmp(b_speed)
-                .then_with(|| a.score.channel_tier.cmp(&b.score.channel_tier))
-                .then_with(|| a.score.price_score.total_cmp(&b.score.price_score))
-                .then_with(|| a.score.latency.total_cmp(&b.score.latency))
-                .then_with(|| (-a_qual).total_cmp(&(-b_qual)))
-                .then_with(|| b_rel.cmp(a_rel))
-                .then_with(|| a.score.cmp_score(&b.score))
-        } else {
-            // For flagship / general autonomous workloads: prefer standard
-            // models strictly ahead of speed-premium (-fast/-highspeed)
-            // variants, then highest quality_rank, healthier/cheaper supply
-            // channel tier, newer release generation (preventing legacy
-            // bargain models from outranking current-generation models at
-            // equal quality_rank), then CHEAPER KNOWN PRICE ahead of
-            // latency (unpriced = INFINITY so unpriced models never beat
-            // priced peers).
-            a_speed
-                .cmp(b_speed)
-                .then_with(|| (-a_qual).total_cmp(&(-b_qual)))
-                .then_with(|| a.score.channel_tier.cmp(&b.score.channel_tier))
-                .then_with(|| b_rel.cmp(a_rel))
-                .then_with(|| a.score.price_score.total_cmp(&b.score.price_score))
-                .then_with(|| a.score.latency.total_cmp(&b.score.latency))
-                .then_with(|| a.score.cmp_score(&b.score))
-        }
+    let mut keyed: Vec<(CompiledCandidate, CapabilityEntry)> =
+        all_candidates.into_iter().zip(entries).collect();
+
+    keyed.sort_by(|(a, a_cap), (b, b_cap)| {
+        compare_capability(a_cap, b_cap, goal, any_aa)
+            .then_with(|| a.score.latency.total_cmp(&b.score.latency))
+            .then_with(|| a.score.cmp_score(&b.score))
     });
-    let all_candidates: Vec<CompiledCandidate> = keyed.into_iter().map(|(c, _, _, _)| c).collect();
 
     let deprioritized = failed_selection.preferred_provider_id.trim();
     let mut diversified =
-        diversify_fallback_candidates(all_candidates, deprioritized, prefer_cheap_fast);
+        diversify_fallback_candidates_with_capability(keyed, deprioritized, goal, any_aa);
     if let Some(limit) = opts.max_candidates {
         diversified.truncate(limit);
     }
     Ok(diversified)
+}
+
+/// Capability-aware provider diversification backed by [`crate::capability_rank`]:
+/// keeps frontier AA-scored models strictly ahead of unscored/superseded/dominated
+/// legacy models while interleaving distinct healthy providers round-robin and
+/// moving `deprioritized_provider_id` to the tail.
+pub fn diversify_fallback_candidates_with_intelligence(
+    candidates: Vec<CompiledCandidate>,
+    deprioritized_provider_id: &str,
+    goal: CapabilityGoal,
+    aa: Option<&AaCapabilitySnapshot>,
+    now_secs: f64,
+) -> Vec<CompiledCandidate> {
+    if candidates.len() <= 1 {
+        return candidates;
+    }
+    let mut entries: Vec<CapabilityEntry> = candidates
+        .iter()
+        .map(|cand| candidate_capability_entry(cand, aa, now_secs))
+        .collect();
+    annotate_pool_dominance(&mut entries, goal);
+    let any_aa = entries.iter().any(|e| e.aa_intelligence.is_some());
+    let paired: Vec<(CompiledCandidate, CapabilityEntry)> =
+        candidates.into_iter().zip(entries).collect();
+    diversify_fallback_candidates_with_capability(paired, deprioritized_provider_id, goal, any_aa)
+}
+
+fn diversify_fallback_candidates_with_capability(
+    candidates: Vec<(CompiledCandidate, CapabilityEntry)>,
+    deprioritized_provider_id: &str,
+    goal: CapabilityGoal,
+    any_aa_in_pool: bool,
+) -> Vec<CompiledCandidate> {
+    if candidates.len() <= 1 {
+        return candidates.into_iter().map(|(c, _)| c).collect();
+    }
+    let deprioritized = deprioritized_provider_id.trim();
+
+    type BucketKey = (bool, bool, bool, u8, u64, u8);
+    type Slots = IndexMap<String, Vec<CompiledCandidate>>;
+    type Providers = IndexMap<String, Slots>;
+
+    let model_slot_key = |c: &CompiledCandidate| -> String {
+        if let Some(m) = c.model.as_ref() {
+            let cid = py_text_or_empty(m.get("creator_id"));
+            let mid = py_text_or_empty(m.get("model_id"));
+            if !mid.is_empty() {
+                return format!("{cid}/{mid}");
+            }
+        }
+        py_text_or_empty(c.offering.get("offering_id"))
+    };
+
+    let count = candidates.len();
+    let mut other = IndexMap::<BucketKey, Providers>::new();
+    let mut failed = IndexMap::<BucketKey, Providers>::new();
+    for (candidate, cap) in candidates {
+        let provider = &candidate.score.provider_id;
+        let buckets = if !deprioritized.is_empty() && provider == deprioritized {
+            &mut failed
+        } else {
+            &mut other
+        };
+        let bucket = cap.diversity_bucket_key(goal, any_aa_in_pool);
+        buckets
+            .entry(bucket)
+            .or_default()
+            .entry(provider.clone())
+            .or_default()
+            .entry(model_slot_key(&candidate))
+            .or_insert_with(|| Vec::with_capacity(1))
+            .push(candidate);
+    }
+
+    let mut out = Vec::with_capacity(count);
+    for providers in other.into_values().chain(failed.into_values()) {
+        let mut active: VecDeque<_> = providers.into_values().map(IndexMap::into_values).collect();
+        while let Some(mut slots) = active.pop_front() {
+            if let Some(group) = slots.next() {
+                out.extend(group);
+                if slots.len() > 0 {
+                    active.push_back(slots);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Deterministically reorder ranked fallback candidates to diversify across
@@ -2679,5 +2809,349 @@ mod tests {
                 "kimi-k2.7-code-highspeed",
             ]
         );
+    }
+
+    #[test]
+    fn intelligence_fallbacks_demote_superseded_and_pareto_dominated_gemini_35_flash_across_goals_and_diversification(
+    ) {
+        let now = 1_800_000_000.0;
+        let aa = AaCapabilitySnapshot::from_rows(
+            vec![
+                json!({
+                    "aa_slug": "gemini-4-neon",
+                    "aa_name": "Gemini 4 Neon",
+                    "aa_creator": "Google",
+                    "intelligence": 59.0,
+                    "release_date": "2026-11-12"
+                }),
+                json!({
+                    "aa_slug": "gemini-helium",
+                    "aa_name": "Gemini Helium",
+                    "aa_creator": "Google",
+                    "intelligence": 55.0,
+                    "release_date": "2026-12-18"
+                }),
+                json!({
+                    "aa_slug": "gpt-6-2-sol",
+                    "aa_name": "GPT-6.2 Sol",
+                    "aa_creator": "OpenAI",
+                    "intelligence": 54.0,
+                    "release_date": "2026-11-15"
+                }),
+                json!({
+                    "aa_slug": "kimi-k3-2-flash",
+                    "aa_name": "Kimi K3.2 Flash",
+                    "aa_creator": "Moonshot AI",
+                    "intelligence": 43.0,
+                    "release_date": "2026-12-21"
+                }),
+                json!({
+                    "aa_slug": "deepseek-v4-1-flash-1214",
+                    "aa_name": "DeepSeek V4.1 Flash 1214",
+                    "aa_creator": "DeepSeek",
+                    "intelligence": 38.0,
+                    "release_date": "2026-12-14"
+                }),
+                json!({
+                    "aa_slug": "muse-ember-1-1",
+                    "aa_name": "Muse Ember 1.1",
+                    "aa_creator": "Meta",
+                    "intelligence": 37.0,
+                    "release_date": "2026-12-08"
+                }),
+            ],
+            now,
+        );
+
+        let authority = CompiledAuthority::from_normalized(json!({
+            "revision": 1,
+            "contract_version": "tofu.model-routing/v2",
+            "creators": [
+                {"creator_id": "openai", "name": "OpenAI"},
+                {"creator_id": "google", "name": "Google"},
+                {"creator_id": "deepseek", "name": "DeepSeek"},
+                {"creator_id": "meta", "name": "Meta"},
+                {"creator_id": "moonshot", "name": "Moonshot"}
+            ],
+            "models": [
+                {"creator_id": "openai", "model_id": "gpt-6.3-astra", "capabilities": ["text"], "context_window": 400_000, "quality_rank": 90.0, "list_pricing": {"input": 8.0, "output": 40.0, "currency": "USD"}, "registration_metadata": {"release_date": "2026-11-15"}},
+                {"creator_id": "openai", "model_id": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol", "capabilities": ["text"], "context_window": 400_000, "quality_rank": 50.0, "list_pricing": {"input": 2.0, "output": 10.0, "currency": "USD"}, "registration_metadata": {"release_date": "2026-11-15"}},
+                {"creator_id": "google", "model_id": "gemini-4-neon", "display_name": "Gemini 4 Neon", "capabilities": ["text"], "context_window": 1_048_576, "quality_rank": 50.0, "list_pricing": {"input": 3.0, "output": 15.0, "currency": "USD"}, "registration_metadata": {"release_date": "2026-11-12"}},
+                {"creator_id": "google", "model_id": "gemini-helium", "display_name": "Gemini Helium", "capabilities": ["text"], "context_window": 1_048_576, "quality_rank": 50.0, "list_pricing": {"input": 1.50, "output": 7.50, "currency": "USD"}, "registration_metadata": {"release_date": "2026-12-18"}},
+                {"creator_id": "google", "model_id": "gemini-3.8-flash", "display_name": "Gemini 3.8 Flash", "capabilities": ["text"], "context_window": 1_000_000, "quality_rank": 50.0, "list_pricing": {"input": 1.50, "output": 7.50, "currency": "USD"}, "registration_metadata": {"release_date": "2026-09-02"}},
+                {"creator_id": "google", "model_id": "gemini-3.5-flash", "display_name": "Gemini 3.5 Flash", "capabilities": ["text"], "context_window": 1_048_576, "quality_rank": 90.0, "list_pricing": {"input": 1.49, "output": 8.95, "currency": "USD"}, "registration_metadata": {"release_date": "2026-05-19"}},
+                {"creator_id": "moonshot", "model_id": "kimi-k3.2-flash", "display_name": "Kimi K3.2 Flash", "capabilities": ["text"], "context_window": 262_144, "quality_rank": 50.0, "list_pricing": {"input": 0.30, "output": 1.20, "currency": "USD"}, "registration_metadata": {"release_date": "2026-12-21"}},
+                {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214", "display_name": "DeepSeek V4.1 Flash 1214", "capabilities": ["text"], "context_window": 131_072, "quality_rank": 50.0, "list_pricing": {"input": 0.15, "output": 0.60, "currency": "USD"}, "registration_metadata": {"release_date": "2026-12-14"}},
+                {"creator_id": "meta", "model_id": "muse-ember-1.1", "display_name": "Muse Ember 1.1", "capabilities": ["text"], "context_window": 131_072, "quality_rank": 50.0, "list_pricing": {"input": 0.07, "output": 0.35, "currency": "USD"}, "registration_metadata": {"release_date": "2026-12-08"}}
+            ],
+            "providers": [
+                {"provider_id": "openai_byo", "name": "OpenAI", "scope": "public"},
+                {"provider_id": "google_direct", "name": "Google", "scope": "public"},
+                {"provider_id": "opencode_go", "name": "OpenCode Go", "scope": "public"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa-oai", "provider_id": "openai_byo", "enabled": true},
+                {"provider_access_id": "pa-gem", "provider_id": "google_direct", "enabled": true},
+                {"provider_access_id": "pa-oc", "provider_id": "opencode_go", "enabled": true}
+            ],
+            "connections": [
+                {"connection_id": "c-oai", "provider_access_id": "pa-oai", "base_url": "https://api.openai.com/v1", "protocol": "openai", "priority": 10, "enabled": true},
+                {"connection_id": "c-gem", "provider_access_id": "pa-gem", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "protocol": "openai", "priority": 10, "enabled": true},
+                {"connection_id": "c-oc", "provider_access_id": "pa-oc", "base_url": "https://opencode.ai/v1", "protocol": "openai", "priority": 10, "enabled": true}
+            ],
+            "credentials": [
+                {
+                    "credential_id": "k-oai",
+                    "provider_access_id": "pa-oai",
+                    "kind": "api_key",
+                    "secret_reference": "s-oai",
+                    "enabled": true,
+                    "authorization": {
+                        "connection_ids": ["c-oai"],
+                        "models": [
+                            {"creator_id": "openai", "model_id": "gpt-6.3-astra"},
+                            {"creator_id": "openai", "model_id": "gpt-6.2-sol"}
+                        ]
+                    }
+                },
+                {
+                    "credential_id": "k-gem",
+                    "provider_access_id": "pa-gem",
+                    "kind": "api_key",
+                    "secret_reference": "s-gem",
+                    "enabled": true,
+                    "authorization": {
+                        "connection_ids": ["c-gem"],
+                        "models": [
+                            {"creator_id": "google", "model_id": "gemini-4-neon"},
+                            {"creator_id": "google", "model_id": "gemini-helium"},
+                            {"creator_id": "google", "model_id": "gemini-3.8-flash"},
+                            {"creator_id": "google", "model_id": "gemini-3.5-flash"}
+                        ]
+                    }
+                },
+                {
+                    "credential_id": "k-oc",
+                    "provider_access_id": "pa-oc",
+                    "kind": "api_key",
+                    "secret_reference": "s-oc",
+                    "enabled": true,
+                    "authorization": {
+                        "connection_ids": ["c-oc"],
+                        "models": [
+                            {"creator_id": "moonshot", "model_id": "kimi-k3.2-flash"},
+                            {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"},
+                            {"creator_id": "meta", "model_id": "muse-ember-1.1"}
+                        ]
+                    }
+                }
+            ],
+            "offerings": [
+                {"offering_id": "o-astra", "provider_access_id": "pa-oai", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-6.3-astra"}, "capabilities": ["text"], "context_window": 400_000, "enabled": true, "stale": false, "priority": 10},
+                {"offering_id": "o-sol", "provider_access_id": "pa-oai", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-6.2-sol"}, "capabilities": ["text"], "context_window": 400_000, "enabled": true, "stale": false, "priority": 10},
+                {"offering_id": "o-neon", "provider_access_id": "pa-gem", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-4-neon"}, "capabilities": ["text"], "context_window": 1_048_576, "enabled": true, "stale": false, "priority": 10},
+                {"offering_id": "o-helium", "provider_access_id": "pa-gem", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-helium"}, "capabilities": ["text"], "context_window": 1_048_576, "enabled": true, "stale": false, "priority": 10},
+                {"offering_id": "o-38", "provider_access_id": "pa-gem", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-3.8-flash"}, "capabilities": ["text"], "context_window": 1_000_000, "enabled": true, "stale": false, "priority": 20},
+                {"offering_id": "o-35", "provider_access_id": "pa-gem", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-3.5-flash"}, "capabilities": ["text"], "context_window": 1_048_576, "enabled": true, "stale": false, "priority": 1},
+                {"offering_id": "o-kimi", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "moonshot", "model_id": "kimi-k3.2-flash"}, "capabilities": ["text"], "context_window": 262_144, "enabled": true, "stale": false, "priority": 30},
+                {"offering_id": "o-ds", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"}, "capabilities": ["text"], "context_window": 131_072, "enabled": true, "stale": false, "priority": 30},
+                {"offering_id": "o-muse", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "meta", "model_id": "muse-ember-1.1"}, "capabilities": ["text"], "context_window": 131_072, "enabled": true, "stale": false, "priority": 30}
+            ],
+            "deployments": [
+                {"deployment_id": "d-astra", "offering_id": "o-astra", "connection_id": "c-oai", "wire_model_id": "gpt-6.3-astra", "priority": 10},
+                {"deployment_id": "d-sol", "offering_id": "o-sol", "connection_id": "c-oai", "wire_model_id": "gpt-6.2-sol", "priority": 10},
+                {"deployment_id": "d-neon", "offering_id": "o-neon", "connection_id": "c-gem", "wire_model_id": "gemini-4-neon", "priority": 10},
+                {"deployment_id": "d-helium", "offering_id": "o-helium", "connection_id": "c-gem", "wire_model_id": "gemini-helium", "priority": 10},
+                {"deployment_id": "d-38", "offering_id": "o-38", "connection_id": "c-gem", "wire_model_id": "gemini-3.8-flash", "priority": 20},
+                {"deployment_id": "d-35", "offering_id": "o-35", "connection_id": "c-gem", "wire_model_id": "gemini-3.5-flash", "priority": 1},
+                {"deployment_id": "d-kimi", "offering_id": "o-kimi", "connection_id": "c-oc", "wire_model_id": "kimi-k3.2-flash", "priority": 30},
+                {"deployment_id": "d-ds", "offering_id": "o-ds", "connection_id": "c-oc", "wire_model_id": "deepseek-v4.1-flash-1214", "priority": 30},
+                {"deployment_id": "d-muse", "offering_id": "o-muse", "connection_id": "c-oc", "wire_model_id": "muse-ember-1.1", "priority": 30}
+            ]
+        })).expect("compiled authority");
+
+        let failed = NativeModelSelection {
+            model: Some(ModelRef {
+                creator_id: "openai".into(),
+                model_id: "gpt-6.3-astra".into(),
+            }),
+            provider_offering: None,
+            preferred_provider_id: String::new(),
+        };
+        let opts = CompileOptions {
+            required_capabilities: vec!["text".into()],
+            now,
+            ..Default::default()
+        };
+
+        // 1. QualityFirst: AA-scored frontier models strictly lead in AA order
+        //    (including `gpt-6.2-sol` ahead of cheaper `muse-ember-1.1`), while
+        //    `gemini-3.8-flash` precedes superseded `gemini-3.5-flash` despite
+        //    `gemini-3.5-flash` having placeholder `quality_rank: 90.0`.
+        let quality = compile_cost_optimal_fallbacks_with_intelligence(
+            &authority,
+            &failed,
+            &opts,
+            None,
+            &[],
+            false,
+            Some(&aa),
+        )
+        .unwrap();
+        let quality_ids: Vec<&str> = quality
+            .iter()
+            .filter_map(|c| c.model.as_ref()?.get("model_id")?.as_str())
+            .collect();
+        assert_eq!(
+            quality_ids,
+            vec![
+                "gemini-4-neon",
+                "gemini-helium",
+                "gpt-6.2-sol",
+                "kimi-k3.2-flash",
+                "deepseek-v4.1-flash-1214",
+                "muse-ember-1.1",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash",
+            ]
+        );
+
+        // 2. ValueFirst: Pareto-frontier bargain models (`muse-ember-1.1`,
+        //    `deepseek-v4.1-flash-1214`, `kimi-k3.2-flash`) strictly precede
+        //    dominated/superseded legacy models, with `gemini-3.5-flash` last.
+        let value = compile_cost_optimal_fallbacks_with_intelligence(
+            &authority,
+            &failed,
+            &opts,
+            None,
+            &[],
+            true,
+            Some(&aa),
+        )
+        .unwrap();
+        let value_ids: Vec<&str> = value
+            .iter()
+            .filter_map(|c| c.model.as_ref()?.get("model_id")?.as_str())
+            .collect();
+        assert_eq!(value_ids[0], "muse-ember-1.1");
+        assert_eq!(value_ids[1], "deepseek-v4.1-flash-1214");
+        assert_eq!(value_ids[2], "kimi-k3.2-flash");
+        let pos_38 = value_ids
+            .iter()
+            .position(|&m| m == "gemini-3.8-flash")
+            .unwrap();
+        let pos_35 = value_ids
+            .iter()
+            .position(|&m| m == "gemini-3.5-flash")
+            .unwrap();
+        assert!(
+            pos_38 < pos_35,
+            "3.8-flash must precede 3.5-flash: {value_ids:?}"
+        );
+        assert_eq!(value_ids.last().copied(), Some("gemini-3.5-flash"));
+
+        // 3. Offline (no AA cache): `gemini-3.8-flash` (SI 1_000_000) still
+        //    supersedes `gemini-3.5-flash` (IEC 1_048_576) on lineage alone.
+        let only_flash_excluded = vec![
+            ModelRef {
+                creator_id: "openai".into(),
+                model_id: "gpt-6.2-sol".into(),
+            },
+            ModelRef {
+                creator_id: "google".into(),
+                model_id: "gemini-4-neon".into(),
+            },
+            ModelRef {
+                creator_id: "google".into(),
+                model_id: "gemini-helium".into(),
+            },
+            ModelRef {
+                creator_id: "moonshot".into(),
+                model_id: "kimi-k3.2-flash".into(),
+            },
+            ModelRef {
+                creator_id: "deepseek".into(),
+                model_id: "deepseek-v4.1-flash-1214".into(),
+            },
+            ModelRef {
+                creator_id: "meta".into(),
+                model_id: "muse-ember-1.1".into(),
+            },
+        ];
+        let offline = compile_cost_optimal_fallbacks_with_intelligence(
+            &authority,
+            &failed,
+            &opts,
+            None,
+            &only_flash_excluded,
+            false,
+            None,
+        )
+        .unwrap();
+        let offline_ids: Vec<&str> = offline
+            .iter()
+            .filter_map(|c| c.model.as_ref()?.get("model_id")?.as_str())
+            .collect();
+        assert_eq!(offline_ids, vec!["gemini-3.8-flash", "gemini-3.5-flash"]);
+
+        // 4. `/v1/*` fallback diversification keeps frontier models ahead of
+        //    dominated/superseded legacy models while deprioritizing failed provider.
+        let compat = compile_fallbacks_with_intelligence(
+            &authority,
+            &failed,
+            &opts,
+            None,
+            "openai_byo",
+            &[],
+            Some(&aa),
+        )
+        .unwrap();
+        let diversified = diversify_fallback_candidates_with_intelligence(
+            compat,
+            "openai_byo",
+            CapabilityGoal::QualityFirst,
+            Some(&aa),
+            now,
+        );
+        let div_ids: Vec<&str> = diversified
+            .iter()
+            .filter_map(|c| c.model.as_ref()?.get("model_id")?.as_str())
+            .collect();
+        let div_pos_muse = div_ids.iter().position(|&m| m == "muse-ember-1.1").unwrap();
+        let div_pos_38 = div_ids
+            .iter()
+            .position(|&m| m == "gemini-3.8-flash")
+            .unwrap();
+        let div_pos_35 = div_ids
+            .iter()
+            .position(|&m| m == "gemini-3.5-flash")
+            .unwrap();
+        assert!(
+            div_pos_muse < div_pos_38 && div_pos_38 < div_pos_35,
+            "got {div_ids:?}"
+        );
+
+        // 5. Graceful last-resort fallback: if every newer/stronger model is
+        //    excluded, `gemini-3.5-flash` is still returned instead of failing.
+        let mut all_newer = only_flash_excluded;
+        all_newer.push(ModelRef {
+            creator_id: "google".into(),
+            model_id: "gemini-3.8-flash".into(),
+        });
+        let last_resort = compile_cost_optimal_fallbacks_with_intelligence(
+            &authority,
+            &failed,
+            &opts,
+            None,
+            &all_newer,
+            false,
+            Some(&aa),
+        )
+        .unwrap();
+        let last_ids: Vec<&str> = last_resort
+            .iter()
+            .filter_map(|c| c.model.as_ref()?.get("model_id")?.as_str())
+            .collect();
+        assert_eq!(last_ids, vec!["gemini-3.5-flash"]);
     }
 }

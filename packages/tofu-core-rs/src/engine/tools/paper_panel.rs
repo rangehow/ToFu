@@ -535,13 +535,16 @@ pub(super) fn discover_local_cli_panel_candidates(
         .filter(|s| !s.is_empty())
         .collect();
 
+    let now_secs = now_millis() as f64 / 1000.0;
+    let aa_snapshot = ctx.data_root.and_then(|root| {
+        tofu_model_routing::capability_rank::load_cached_aa_snapshot(root, now_secs)
+    });
+
     struct ScoredCliCandidate {
         cand: LocalCliCandidate,
+        entry: tofu_model_routing::capability_rank::CapabilityEntry,
         is_auto_admitted: bool,
         is_speed_premium: u8,
-        is_free_rank: u8,
-        unpriced_rank: u8,
-        price_micros: u64,
         priority: u64,
     }
 
@@ -615,9 +618,9 @@ pub(super) fn discover_local_cli_panel_candidates(
             .and_then(Value::as_str);
         let model_val =
             explicit_creator.and_then(|cid| model_by_key.get(&(cid, model_id)).copied());
-        if req_set.is_empty()
-            && tofu_model_routing::auto_discovery::is_unverified_offering(off, model_val)
-        {
+        let is_unverified =
+            tofu_model_routing::auto_discovery::is_unverified_offering(off, model_val);
+        if req_set.is_empty() && is_unverified {
             continue;
         }
         // Skip image/audio/embedding-only models
@@ -652,20 +655,20 @@ pub(super) fn discover_local_cli_panel_candidates(
         }
         let family = iteration::infer_creator_family(model_id, explicit_creator);
         let is_auto_admitted = tofu_model_routing::auto_discovery::is_auto_admitted_offering(off);
-        let is_speed_premium = u8::from(tofu_model_routing::traversal::is_speed_premium_candidate(
-            model_id, off, model_val,
-        ));
+        let is_speed_premium_bool =
+            tofu_model_routing::traversal::is_speed_premium_candidate(model_id, off, model_val);
+        let is_speed_premium = u8::from(is_speed_premium_bool);
         let is_free = off.get("free_tier").and_then(Value::as_bool) == Some(true)
             || off.get("service_tier").and_then(Value::as_str) == Some("free");
-        let known_price = if is_free {
-            Some(0u64)
+        let known_price_usd = if is_free {
+            Some(0.0)
         } else {
-            let extract = |val: Option<&Value>| -> Option<u64> {
+            let extract = |val: Option<&Value>| -> Option<f64> {
                 let pricing = val.and_then(Value::as_object)?;
                 let inp = pricing.get("input").and_then(Value::as_f64)?;
                 let out = pricing.get("output").and_then(Value::as_f64)?;
                 if inp.is_finite() && out.is_finite() && inp >= 0.0 && out >= 0.0 {
-                    Some(((0.85 * inp + 0.15 * out) * 1_000_000.0) as u64)
+                    Some(0.85 * inp + 0.15 * out)
                 } else {
                     None
                 }
@@ -673,16 +676,34 @@ pub(super) fn discover_local_cli_panel_candidates(
             extract(off.get("actual_pricing"))
                 .or_else(|| model_val.and_then(|m| extract(m.get("list_pricing"))))
                 .or_else(|| {
-                    crate::engine::cost::lookup_model_pricing(model_id, None).map(|p| {
-                        ((0.85 * p.input_per_million + 0.15 * p.output_per_million) * 1_000_000.0)
-                            as u64
-                    })
+                    crate::engine::cost::lookup_model_pricing(model_id, None)
+                        .map(|p| 0.85 * p.input_per_million + 0.15 * p.output_per_million)
                 })
         };
-        let (unpriced_rank, price_micros) = match known_price {
-            Some(p) => (0u8, p),
-            None => (1u8, u64::MAX),
-        };
+        let context_window = off
+            .get("context_window")
+            .and_then(Value::as_i64)
+            .or_else(|| model_val.and_then(|m| m.get("context_window").and_then(Value::as_i64)))
+            .unwrap_or(0);
+        let display_name = model_val
+            .and_then(|m| m.get("display_name").and_then(Value::as_str))
+            .or_else(|| off.get("display_name").and_then(Value::as_str));
+        let entry = tofu_model_routing::capability_rank::build_capability_entry(
+            explicit_creator.unwrap_or(""),
+            model_id,
+            display_name,
+            off.as_object(),
+            model_val.and_then(Value::as_object),
+            is_unverified,
+            is_auto_admitted,
+            is_speed_premium_bool,
+            false,
+            u8::from(!is_free),
+            context_window,
+            known_price_usd,
+            aa_snapshot.as_deref(),
+            now_secs,
+        );
         let priority = off
             .get("priority")
             .and_then(Value::as_u64)
@@ -696,15 +717,14 @@ pub(super) fn discover_local_cli_panel_candidates(
                 driver: driver.to_string(),
                 subscription: subscription.to_string(),
             },
+            entry,
             is_auto_admitted,
             is_speed_premium,
-            is_free_rank: u8::from(!is_free),
-            unpriced_rank,
-            price_micros,
             priority,
         });
     }
 
+    let mut any_aa = false;
     if req_set.is_empty() {
         if raw.iter().any(|c| !c.is_auto_admitted) {
             raw.retain(|c| !c.is_auto_admitted);
@@ -712,23 +732,61 @@ pub(super) fn discover_local_cli_panel_candidates(
         if raw.iter().any(|c| c.is_speed_premium == 0) {
             raw.retain(|c| c.is_speed_premium == 0);
         }
-        raw.sort_by_key(|c| {
-            (
-                c.is_speed_premium,
-                c.is_free_rank,
-                c.unpriced_rank,
-                c.price_micros,
-                c.priority,
-                c.cand.model_id.clone(),
+        let mut entries: Vec<tofu_model_routing::capability_rank::CapabilityEntry> =
+            raw.iter().map(|c| c.entry.clone()).collect();
+        tofu_model_routing::capability_rank::annotate_pool_dominance(
+            &mut entries,
+            tofu_model_routing::capability_rank::CapabilityGoal::QualityFirst,
+        );
+        any_aa = entries.iter().any(|e| e.aa_intelligence.is_some());
+        for (cand, entry) in raw.iter_mut().zip(entries) {
+            cand.entry = entry;
+        }
+        raw.sort_by(|a, b| {
+            tofu_model_routing::capability_rank::compare_capability(
+                &a.entry,
+                &b.entry,
+                tofu_model_routing::capability_rank::CapabilityGoal::QualityFirst,
+                any_aa,
             )
+            .then_with(|| a.priority.cmp(&b.priority))
+            .then_with(|| a.cand.model_id.cmp(&b.cand.model_id))
         });
     }
 
-    // Prioritize diverse creator families first (Anthropic, Google, DeepSeek, OpenAI, Zhipu, xAI, ...)
+    // Prioritize diverse creator families among frontier non-superseded models
+    // first, then remaining frontier models, then remaining tail candidates.
+    let is_frontier = |c: &ScoredCliCandidate| -> bool {
+        !c.entry.is_speed_premium
+            && !c.entry.lineage_superseded
+            && if any_aa {
+                c.entry.aa_intelligence.is_some()
+            } else {
+                !c.entry.pareto_dominated
+            }
+    };
     let mut selected = Vec::new();
     let mut seen_fams = HashSet::new();
-    for entry in &raw {
+    for entry in raw.iter().filter(|c| is_frontier(c)) {
         if seen_fams.insert(entry.cand.creator_family.clone()) {
+            selected.push(entry.cand.clone());
+            if selected.len() >= limit {
+                return selected;
+            }
+        }
+    }
+    for entry in raw.iter().filter(|c| is_frontier(c)) {
+        if !selected.iter().any(|s| s.model_id == entry.cand.model_id) {
+            selected.push(entry.cand.clone());
+            if selected.len() >= limit {
+                return selected;
+            }
+        }
+    }
+    for entry in &raw {
+        if seen_fams.insert(entry.cand.creator_family.clone())
+            && !selected.iter().any(|s| s.model_id == entry.cand.model_id)
+        {
             selected.push(entry.cand.clone());
             if selected.len() >= limit {
                 return selected;

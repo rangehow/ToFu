@@ -184,8 +184,61 @@ pub fn plan_next_dispatch(
         };
     }
 
+    // Precompute exact zero-hyperparameter lineage-supersession and Pareto
+    // dominance flags across admissible non-primary standard slots so legacy
+    // models (e.g. `gemini-3.5-flash`) never outrank newer same-lineage
+    // upgrades (`gemini-3.8-flash`) or strictly stronger cheaper peers.
+    let slot_lineages: Vec<Option<crate::capability_rank::ModelLineageKey>> = candidates
+        .iter()
+        .map(|c| crate::capability_rank::parse_model_lineage("", &c.route.logical_model_id))
+        .collect();
+    let slot_speed: Vec<bool> = candidates
+        .iter()
+        .map(|c| crate::creator_identity::is_speed_premium_model_id(&c.route.logical_model_id))
+        .collect();
+    let mut slot_superseded_or_dominated = vec![false; candidates.len()];
+    for &ia in &admissible_indices {
+        let a = &candidates[ia];
+        if a.is_primary_model {
+            continue;
+        }
+        for &ib in &admissible_indices {
+            if ia == ib {
+                continue;
+            }
+            let b = &candidates[ib];
+            if b.is_primary_model || slot_speed[ib] {
+                continue;
+            }
+            if b.supply_tier_rank > a.supply_tier_rank {
+                continue;
+            }
+            let same_lineage_upgrade = match (&slot_lineages[ia], &slot_lineages[ib]) {
+                (Some(la), Some(lb)) if lb.supersedes(la) => {
+                    let quality_ok = b.quality_rank >= a.quality_rank;
+                    let price_ok = !policy.prefer_low_cost
+                        || cost_sort_key(b.unit_cost_usd_per_mtok)
+                            <= cost_sort_key(a.unit_cost_usd_per_mtok);
+                    quality_ok && price_ok
+                }
+                _ => false,
+            };
+            let pareto_dom = policy.prefer_low_cost
+                && b.quality_rank > a.quality_rank
+                && b.unit_cost_usd_per_mtok.is_finite()
+                && b.unit_cost_usd_per_mtok >= 0.0
+                && cost_sort_key(b.unit_cost_usd_per_mtok)
+                    <= cost_sort_key(a.unit_cost_usd_per_mtok);
+            if same_lineage_upgrade || pareto_dom {
+                slot_superseded_or_dominated[ia] = true;
+                break;
+            }
+        }
+    }
+
     // 2. Deterministic zero-hyperparameter lexicographic ordering:
-    //    (ladder_step, deprioritized_provider, sticky_kv_affinity, quality/cost order,
+    //    (ladder_step, deprioritized_provider, sticky_kv_affinity,
+    //     speed_premium, superseded_or_dominated, quality/cost order,
     //     observed_used_percent, original_index).
     admissible_indices.sort_by(|&ia, &ib| {
         let a = &candidates[ia];
@@ -217,14 +270,18 @@ pub fn plan_next_dispatch(
         } else {
             // Cross-model failover: always prefer standard models strictly
             // ahead of speed-premium (-fast/-highspeed) variants of equal or
-            // lower underlying capability; among equal-tier/equal-quality
+            // lower underlying capability, and frontier models ahead of
+            // superseded/Pareto-dominated legacy models; among equal-tier/equal-quality
             // models, always prefer the cheaper known-priced model.
-            let speed_a =
-                crate::creator_identity::is_speed_premium_model_id(&a.route.logical_model_id);
-            let speed_b =
-                crate::creator_identity::is_speed_premium_model_id(&b.route.logical_model_id);
+            let speed_a = slot_speed[ia];
+            let speed_b = slot_speed[ib];
             if speed_a != speed_b {
                 return speed_a.cmp(&speed_b);
+            }
+            let dom_a = slot_superseded_or_dominated[ia];
+            let dom_b = slot_superseded_or_dominated[ib];
+            if dom_a != dom_b {
+                return dom_a.cmp(&dom_b);
             }
             if policy.prefer_low_cost {
                 let cost_a = cost_sort_key(a.unit_cost_usd_per_mtok);
@@ -921,5 +978,128 @@ mod tests {
             ),
             other => panic!("expected last-resort -fast Dispatch, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn planner_demotes_superseded_gemini_35_flash_behind_38_flash_and_pareto_frontier() {
+        let auth = SupplyHealthAuthority::new();
+        let now = 1_750_000_000_000u64;
+
+        let mut g35 = make_slot(
+            "gemini-3.5-flash",
+            "google",
+            "c1",
+            "",
+            false,
+            false,
+            50,
+            1,
+            0,
+        );
+        g35.context_window = Some(1_048_576);
+        g35.unit_cost_usd_per_mtok = 2.61;
+
+        let mut g38 = make_slot(
+            "gemini-3.8-flash",
+            "google",
+            "c1",
+            "",
+            false,
+            false,
+            50,
+            1,
+            1,
+        );
+        g38.context_window = Some(1_000_000);
+        g38.unit_cost_usd_per_mtok = 2.40;
+
+        let mut ds = make_slot(
+            "deepseek-v4.1-flash-1214",
+            "opencode_go",
+            "c2",
+            "",
+            false,
+            false,
+            60,
+            1,
+            2,
+        );
+        ds.context_window = Some(131_072);
+        ds.unit_cost_usd_per_mtok = 0.22;
+
+        let candidates = vec![g35, g38, ds];
+        let d1 = plan_next_dispatch(
+            &auth,
+            "t1",
+            7,
+            1,
+            &candidates,
+            &RequestRequirements::default(),
+            &FailoverPolicy::default(),
+            "",
+            100,
+            &HashSet::new(),
+            &HashSet::new(),
+            now,
+        );
+        let idx1 = match d1 {
+            DispatchDecision::Dispatch {
+                candidate_index, ..
+            } => candidate_index,
+            other => panic!("expected deepseek Dispatch, got {other:?}"),
+        };
+        assert_eq!(
+            candidates[idx1].route.logical_model_id,
+            "deepseek-v4.1-flash-1214"
+        );
+
+        // After deepseek is tried, `gemini-3.8-flash` (SI 1_000_000) must beat
+        // superseded `gemini-3.5-flash` (IEC 1_048_576) despite appearing later.
+        let mut tried = HashSet::from([candidates[idx1].endpoint_key.clone()]);
+        let d2 = plan_next_dispatch(
+            &auth,
+            "t1",
+            7,
+            1,
+            &candidates,
+            &RequestRequirements::default(),
+            &FailoverPolicy::default(),
+            "",
+            100,
+            &HashSet::new(),
+            &tried,
+            now,
+        );
+        let idx2 = match d2 {
+            DispatchDecision::Dispatch {
+                candidate_index, ..
+            } => candidate_index,
+            other => panic!("expected gemini-3.8-flash Dispatch, got {other:?}"),
+        };
+        assert_eq!(candidates[idx2].route.logical_model_id, "gemini-3.8-flash");
+
+        // Only when both newer/stronger candidates are tried does `gemini-3.5-flash` run.
+        tried.insert(candidates[idx2].endpoint_key.clone());
+        let d3 = plan_next_dispatch(
+            &auth,
+            "t1",
+            7,
+            1,
+            &candidates,
+            &RequestRequirements::default(),
+            &FailoverPolicy::default(),
+            "",
+            100,
+            &HashSet::new(),
+            &tried,
+            now,
+        );
+        let idx3 = match d3 {
+            DispatchDecision::Dispatch {
+                candidate_index, ..
+            } => candidate_index,
+            other => panic!("expected last-resort gemini-3.5-flash Dispatch, got {other:?}"),
+        };
+        assert_eq!(candidates[idx3].route.logical_model_id, "gemini-3.5-flash");
     }
 }

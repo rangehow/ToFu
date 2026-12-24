@@ -2786,7 +2786,7 @@ where
     if let Some(url) = non_empty("GEMINI_BASE_URL") {
         return (
             url,
-            explicit_model.unwrap_or_else(|| "gemini-2.5-pro".to_owned()),
+            explicit_model.unwrap_or_else(|| "gemini-3.8-flash".to_owned()),
         );
     }
     if let Some(url) = non_empty("OPENROUTER_BASE_URL") {
@@ -2833,7 +2833,7 @@ where
     if non_empty("GEMINI_API_KEY").is_some() || non_empty("GOOGLE_API_KEY").is_some() {
         return (
             "https://generativelanguage.googleapis.com/v1beta".to_owned(),
-            explicit_model.unwrap_or_else(|| "gemini-2.5-pro".to_owned()),
+            explicit_model.unwrap_or_else(|| "gemini-3.8-flash".to_owned()),
         );
     }
     if non_empty("OPENROUTER_API_KEY").is_some() {
@@ -6164,7 +6164,7 @@ mod sandbox_and_timeout_cli_tests {
             |_| None,
         );
         assert_eq!(url, "https://generativelanguage.googleapis.com/v1beta");
-        assert_eq!(model, "gemini-2.5-pro");
+        assert_eq!(model, "gemini-3.8-flash");
 
         // Local running tofu-server detected when no cloud API keys are set.
         let (url, model) = resolve_ambient_provider_and_model_with(

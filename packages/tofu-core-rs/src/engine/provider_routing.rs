@@ -34,7 +34,12 @@ use base64::Engine;
 use serde_json::{json, Map, Value};
 use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 use tofu_core_utils::json_store::read_regular_nofollow_bounded;
+#[cfg(test)]
 use tofu_model_routing::aa_index::{AaDatasetIndex, AA_CACHE_SCHEMA, AA_CACHE_TTL_SECS};
+use tofu_model_routing::capability_rank::{
+    annotate_pool_dominance, build_capability_entry, compare_capability, load_cached_aa_snapshot,
+    AaCapabilitySnapshot, CapabilityEntry, CapabilityGoal,
+};
 use tofu_storage_client::{CredentialRedactor, KnownCredentialRedactor, StorageV2Client};
 
 use crate::wire::Protocol;
@@ -60,8 +65,6 @@ const SECRET_KEY_FILE: &str = ".secret_encryption.key";
 const CREDENTIAL_ENVELOPE_FORMAT: &str = "tofu.credential-secret/v1";
 /// `lib/secret_envelope._binding`: record IDs hold 1..=256 characters.
 const MAX_RECORD_ID_CHARS: usize = 256;
-/// Shared AA enrichment cache ceiling written by `tofu-front-host`.
-const AA_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 fn now_seconds_f64() -> f64 {
     std::time::SystemTime::now()
@@ -70,44 +73,20 @@ fn now_seconds_f64() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Load the fresh AA enrichment cache for routing evidence. `config_dir` may
-/// be `<data_root>/config` or `<data_root>`; both layouts are accepted and a
-/// missing/stale/malformed cache leaves routing on its existing price-only
+/// Load the fresh AA enrichment cache for routing evidence via the unified
+/// O(1) file-metadata-cached [`tofu_model_routing::capability_rank`] loader.
+/// `config_dir` may be `<data_root>/config` or `<data_root>`; both layouts are
+/// accepted and a missing/stale/malformed cache leaves routing on its existing
 /// ranking (`None`).
+#[cfg(test)]
 fn load_fresh_aa_snapshot(
     config_dir: &Path,
     now_secs: f64,
 ) -> Option<(AaDatasetIndex, Vec<Value>, f64)> {
-    let mut roots = vec![config_dir.to_path_buf(), config_dir.join("config")];
-    if let Some(parent) = config_dir.parent() {
-        roots.push(parent.to_path_buf());
-    }
-    for root in roots {
-        let path = root.join("aa_index").join("models.json");
-        let Ok(raw) = read_regular_nofollow_bounded(&path, AA_CACHE_MAX_BYTES) else {
-            continue;
-        };
-        let Ok(Value::Object(cached)) = serde_json::from_slice::<Value>(&raw) else {
-            continue;
-        };
-        if cached.get("schema").and_then(Value::as_i64) != Some(AA_CACHE_SCHEMA) {
-            continue;
-        }
-        let Some(fetched_at) = cached.get("fetched_at").and_then(Value::as_f64) else {
-            continue;
-        };
-        let age = now_secs - fetched_at;
-        if !age.is_finite() || age > AA_CACHE_TTL_SECS {
-            continue;
-        }
-        let Some(rows) = cached.get("models").and_then(Value::as_array) else {
-            continue;
-        };
-        let rows = rows.clone();
-        let index = AaDatasetIndex::build(&rows);
-        return Some((index, rows, fetched_at));
-    }
-    None
+    let snap = load_cached_aa_snapshot(config_dir, now_secs)?;
+    let rows = snap.rows().to_vec();
+    let index = AaDatasetIndex::build(&rows);
+    Some((index, rows, snap.fetched_at()))
 }
 
 /// Supported outbound provider wire dialects.
@@ -813,6 +792,15 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
         self
     }
 
+    /// Load the cached fresh AA intelligence snapshot from this resolver's
+    /// configured data/config root (O(1) mtime-validated cache).
+    pub fn aa_snapshot(&self, now_secs: f64) -> Option<Arc<AaCapabilitySnapshot>> {
+        self.aa_cache_root
+            .clone()
+            .or_else(|| self.key_source.config_dir())
+            .and_then(|dir| load_cached_aa_snapshot(&dir, now_secs))
+    }
+
     /// Resolve a Turn's model selection against the owner's `model_routing`
     /// authority snapshot and decrypt the highest-ranked authorized credential.
     pub fn resolve(
@@ -968,51 +956,31 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                         .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some("cheap")))
             })
         };
-        let aa_snapshot = self
-            .aa_cache_root
-            .clone()
-            .or_else(|| self.key_source.config_dir())
-            .and_then(|dir| load_fresh_aa_snapshot(&dir, now_seconds_f64()));
-        let fresh_aa_score_x100 =
-            |offering: &serde_json::Map<String, Value>, creator_id: &str, model_id: &str| -> u64 {
-                let extract = |obj: &serde_json::Map<String, Value>| -> Option<f64> {
-                    obj.get("aa_score")
-                        .or_else(|| obj.get("aa_intelligence"))
-                        .or_else(|| {
-                            obj.get("capability_profile")
-                                .and_then(Value::as_object)
-                                .and_then(|p| {
-                                    p.get("aa_score")
-                                        .or_else(|| p.get("intelligence"))
-                                        .or_else(|| p.get("quality_rank"))
-                                })
-                        })
-                        .and_then(Value::as_f64)
-                        .filter(|v| v.is_finite() && *v > 0.0)
-                };
-                let model_row = models.iter().find(|model| {
-                    model.get("creator_id").and_then(Value::as_str) == Some(creator_id)
-                        && model.get("model_id").and_then(Value::as_str) == Some(model_id)
-                });
-                let display_name = model_row
-                    .and_then(|model| model.get("display_name"))
-                    .and_then(Value::as_str);
-                let score = extract(offering)
-                    .or_else(|| model_row.and_then(|model| extract(model)))
-                    .or_else(|| {
-                        aa_snapshot.as_ref().and_then(|(index, rows, fetched_at)| {
-                            index.exact_intelligence(
-                                rows,
-                                *fetched_at,
-                                now_seconds_f64(),
-                                creator_id,
-                                model_id,
-                                display_name,
-                            )
-                        })
-                    });
-                score.map_or(0, |v| (v * 100.0).round() as u64)
-            };
+        let access_provider_by_id: HashMap<&str, &str> =
+            collect_objects(document.get("provider_accesses"))
+                .into_iter()
+                .filter_map(|acc| {
+                    let aid = acc.get("provider_access_id").and_then(Value::as_str)?;
+                    let pid = acc.get("provider_id").and_then(Value::as_str)?;
+                    Some((aid, pid))
+                })
+                .collect();
+        let mut plan_subscription_ids =
+            tofu_model_routing::subscriptions::known_plan_subscription_ids();
+        for acct in collect_objects(document.get("subscription_accounts")) {
+            if acct.get("method").and_then(Value::as_str) == Some("api_key") {
+                if let Some(pid) = acct
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    plan_subscription_ids.insert(pid.to_owned());
+                }
+            }
+        }
+        let now_s = now_seconds_f64();
+        let aa_snapshot = self.aa_snapshot(now_s);
         let is_unverified_map = |offering: &serde_json::Map<String, Value>,
                                  model_row: Option<&serde_json::Map<String, Value>>|
          -> bool {
@@ -1028,18 +996,16 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 .and_then(Value::as_str)
                 == Some("unverified")
         };
-        // Sort tuple: (cheap_tier_rank: 0=explicitly tagged "cheap" / 1=strictly cheaper than main, auto_admitted_rank: 0=owner/catalog / 1=auto_admitted, speed_premium_rank: 0=standard / 1=speed-premium, unpriced_rank: 0=priced / 1=unpriced, weighted_price, reverse_aa_score, priority, offering_id, model_id)
-        let mut candidates: Vec<(
-            u8,
-            u8,
-            u8,
-            u8,
-            u64,
-            std::cmp::Reverse<u64>,
-            u64,
-            String,
-            String,
-        )> = Vec::new();
+
+        struct CheapCompactionCandidate {
+            entry: CapabilityEntry,
+            cheap_tier_rank: u8,
+            priority: u64,
+            offering_id: String,
+            model_id: String,
+        }
+
+        let mut candidates: Vec<CheapCompactionCandidate> = Vec::new();
         for offering in offerings {
             if offering.get("enabled").and_then(Value::as_bool) == Some(false)
                 || offering.get("stale").and_then(Value::as_bool) == Some(true)
@@ -1097,8 +1063,8 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             // Without a main-model floor, keep the legacy contract requiring an
             // explicit `"cheap"` capability tag. When a priced main model is
             // supplied, also admit verified text offerings strictly cheaper than
-            // the main model as tier-1 fallback so flagship models never compact
-            // with themselves just because no offering was manually tagged `"cheap"`.
+            // the main model as fallback so flagship models never compact with
+            // themselves just because no offering was manually tagged `"cheap"`.
             if !is_cheap_tagged && main_weighted_floor.is_none() {
                 continue;
             }
@@ -1113,47 +1079,88 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     continue;
                 }
             }
-            let cheap_tier_rank = u8::from(!is_cheap_tagged);
-            let auto_admitted_rank = u8::from(
-                offering.get("enablement_source").and_then(Value::as_str) == Some("auto_admitted"),
+            let provider_id = offering
+                .get("provider_access_id")
+                .and_then(Value::as_str)
+                .and_then(|aid| access_provider_by_id.get(aid).copied())
+                .or_else(|| offering.get("provider_id").and_then(Value::as_str))
+                .unwrap_or("");
+            let channel_tier = tofu_model_routing::subscriptions::channel_tier(
+                provider_id,
+                &plan_subscription_ids,
             );
-            let speed_premium_rank = u8::from(
+            let context_window = offering
+                .get("context_window")
+                .and_then(Value::as_i64)
+                .or_else(|| {
+                    model_row
+                        .and_then(|m| m.get("context_window"))
+                        .and_then(Value::as_i64)
+                })
+                .unwrap_or(0);
+            let display_name = model_row
+                .and_then(|m| m.get("display_name"))
+                .and_then(Value::as_str);
+            let is_auto_admitted =
+                offering.get("enablement_source").and_then(Value::as_str) == Some("auto_admitted");
+            let is_speed_premium =
                 tofu_model_routing::creator_identity::is_speed_premium_model_id(model_id)
                     && offering.get("free_tier").and_then(Value::as_bool) != Some(true)
-                    && offering.get("service_tier").and_then(Value::as_str) != Some("free"),
+                    && offering.get("service_tier").and_then(Value::as_str) != Some("free");
+            let lc_mid = model_id.to_ascii_lowercase();
+            let is_local_small = (!provider_id.is_empty()
+                && (provider_id.starts_with("auto_")
+                    || provider_id.contains("vllm")
+                    || provider_id.contains("ollama")))
+                || lc_mid.contains("7b")
+                || lc_mid.contains("3b")
+                || lc_mid.contains("1.5b");
+            let weighted_usd = known_price.map(|micros| (micros as f64) / 1_000_000.0);
+            let entry = build_capability_entry(
+                creator_id,
+                model_id,
+                display_name,
+                Some(offering),
+                model_row.copied(),
+                false,
+                is_auto_admitted,
+                is_speed_premium,
+                is_local_small,
+                channel_tier,
+                context_window,
+                weighted_usd,
+                aa_snapshot.as_deref(),
+                now_s,
             );
-            let aa_score = fresh_aa_score_x100(offering, creator_id, model_id);
+            let cheap_tier_rank = u8::from(!is_cheap_tagged);
             let priority = offering
                 .get("priority")
                 .and_then(Value::as_u64)
                 .unwrap_or(u64::MAX);
-            candidates.push((
+            candidates.push(CheapCompactionCandidate {
+                entry,
                 cheap_tier_rank,
-                auto_admitted_rank,
-                speed_premium_rank,
-                unpriced_rank,
-                price_score,
-                std::cmp::Reverse(aa_score),
                 priority,
-                offering_id.to_owned(),
-                model_id.to_owned(),
-            ));
+                offering_id: offering_id.to_owned(),
+                model_id: model_id.to_owned(),
+            });
         }
-        candidates.sort_by_key(
-            |(cheap_rank, auto_rank, speed_rank, unpriced, price, aa, priority, offering_id, _)| {
-                (
-                    *cheap_rank,
-                    *auto_rank,
-                    *speed_rank,
-                    *unpriced,
-                    *price,
-                    *aa,
-                    *priority,
-                    offering_id.clone(),
-                )
-            },
-        );
-        for (_, _, _, _, _, _, _, offering_id, model_id) in candidates {
+        let mut cap_entries: Vec<CapabilityEntry> =
+            candidates.iter().map(|c| c.entry.clone()).collect();
+        annotate_pool_dominance(&mut cap_entries, CapabilityGoal::ValueFirst);
+        let any_aa = cap_entries.iter().any(|e| e.aa_intelligence.is_some());
+        for (cand, entry) in candidates.iter_mut().zip(cap_entries) {
+            cand.entry = entry;
+        }
+        candidates.sort_by(|a, b| {
+            compare_capability(&a.entry, &b.entry, CapabilityGoal::ValueFirst, any_aa)
+                .then_with(|| a.cheap_tier_rank.cmp(&b.cheap_tier_rank))
+                .then_with(|| a.priority.cmp(&b.priority))
+                .then_with(|| a.offering_id.cmp(&b.offering_id))
+        });
+        for cand in candidates {
+            let offering_id = cand.offering_id;
+            let model_id = cand.model_id;
             let lookup = RouteLookup {
                 tenant_id: tenant_id.to_owned(),
                 offering_id: Some(offering_id),
@@ -1332,22 +1339,16 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     * 1_000_000.0) as u64,
             )
         };
-        let aa_snapshot = self
-            .aa_cache_root
-            .clone()
-            .or_else(|| self.key_source.config_dir())
-            .and_then(|dir| load_fresh_aa_snapshot(&dir, now_seconds_f64()));
+        let now_s = now_seconds_f64();
+        let aa_snapshot = self.aa_snapshot(now_s);
         let exclude_lc = exclude_model_id
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
         struct PanelCandidate {
-            is_auto_admitted: bool,
-            is_speed_premium: u8,
-            is_local_small: u8,
+            entry: CapabilityEntry,
             is_excluded: u8,
             aa_score_rev: std::cmp::Reverse<u64>,
-            channel_tier: u8,
             unpriced_rank: u8,
             price_micros: u64,
             priority: u64,
@@ -1472,22 +1473,20 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 .and_then(|aid| access_provider_by_id.get(aid).copied())
                 .or_else(|| offering.get("provider_id").and_then(Value::as_str))
                 .unwrap_or("");
-            let is_speed_premium = u8::from(
-                tofu_model_routing::traversal::is_speed_premium_offering_map(
-                    model_id,
-                    Some(offering),
-                    model_row.copied(),
-                ),
+            let is_speed_premium = tofu_model_routing::traversal::is_speed_premium_offering_map(
+                model_id,
+                Some(offering),
+                model_row.copied(),
             );
             let channel_tier = tofu_model_routing::subscriptions::channel_tier(
                 provider_id,
                 &plan_subscription_ids,
             );
-            let (unpriced_rank, price_micros) =
-                match weighted_panel_price(offering, model_row.copied(), model_id) {
-                    Some(price) => (0u8, price),
-                    None => (1u8, u64::MAX),
-                };
+            let known_price = weighted_panel_price(offering, model_row.copied(), model_id);
+            let (unpriced_rank, price_micros) = match known_price {
+                Some(price) => (0u8, price),
+                None => (1u8, u64::MAX),
+            };
             let is_local_small = (!provider_id.is_empty()
                 && (provider_id.starts_with("auto_")
                     || provider_id.contains("vllm")
@@ -1500,20 +1499,37 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     || ex.ends_with(&format!("/{lc_mid}"))
                     || lc_mid.ends_with(&format!("/{ex}"))
             });
-            let aa_score = model_row
-                .and_then(|m| {
-                    let display_name = m.get("display_name").and_then(Value::as_str);
-                    aa_snapshot.as_ref().and_then(|(index, rows, fetched_at)| {
-                        index.exact_intelligence(
-                            rows,
-                            *fetched_at,
-                            now_seconds_f64(),
-                            creator_id,
-                            model_id,
-                            display_name,
-                        )
-                    })
+            let display_name = model_row
+                .and_then(|m| m.get("display_name"))
+                .and_then(Value::as_str);
+            let context_window = offering
+                .get("context_window")
+                .and_then(Value::as_i64)
+                .or_else(|| {
+                    model_row
+                        .and_then(|m| m.get("context_window"))
+                        .and_then(Value::as_i64)
                 })
+                .unwrap_or(0);
+            let weighted_usd = known_price.map(|micros| (micros as f64) / 1_000_000.0);
+            let entry = build_capability_entry(
+                creator_id,
+                model_id,
+                display_name,
+                Some(offering),
+                model_row.copied(),
+                false,
+                is_auto_admitted,
+                is_speed_premium,
+                is_local_small,
+                channel_tier,
+                context_window,
+                weighted_usd,
+                aa_snapshot.as_deref(),
+                now_s,
+            );
+            let aa_score = entry
+                .aa_intelligence
                 .map(|s| (s * 100.0).round() as u64)
                 .unwrap_or(0);
             let priority = offering
@@ -1525,12 +1541,9 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 Some(creator_id),
             );
             scored.push(PanelCandidate {
-                is_auto_admitted,
-                is_speed_premium,
-                is_local_small: u8::from(is_local_small),
+                entry,
                 is_excluded: u8::from(is_excluded),
                 aa_score_rev: std::cmp::Reverse(aa_score),
-                channel_tier,
                 unpriced_rank,
                 price_micros,
                 priority,
@@ -1544,24 +1557,44 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
         // offerings whenever the owner has at least one explicitly enabled
         // offering, falling back only for brand-new accounts with exclusively
         // auto-admitted supply.
-        if scored.iter().any(|c| !c.is_auto_admitted) {
-            scored.retain(|c| !c.is_auto_admitted);
+        if scored.iter().any(|c| !c.entry.is_auto_admitted) {
+            scored.retain(|c| !c.entry.is_auto_admitted);
         }
-        scored.sort_by_key(|c| {
-            (
-                c.is_speed_premium,
-                c.is_local_small,
-                c.is_excluded,
-                c.aa_score_rev,
-                c.channel_tier,
-                c.unpriced_rank,
-                c.price_micros,
-                c.priority,
-                c.family.clone(),
-                c.creator_id.clone(),
-                c.offering_id.clone(),
-                c.model_id.clone(),
-            )
+        let mut cap_entries: Vec<CapabilityEntry> =
+            scored.iter().map(|c| c.entry.clone()).collect();
+        annotate_pool_dominance(&mut cap_entries, CapabilityGoal::QualityFirst);
+        let any_aa = cap_entries.iter().any(|e| e.aa_intelligence.is_some());
+        for (cand, entry) in scored.iter_mut().zip(cap_entries) {
+            cand.entry = entry;
+        }
+        scored.sort_by(|a, b| {
+            a.entry
+                .is_speed_premium
+                .cmp(&b.entry.is_speed_premium)
+                .then_with(|| a.entry.is_local_small.cmp(&b.entry.is_local_small))
+                .then_with(|| a.is_excluded.cmp(&b.is_excluded))
+                .then_with(|| a.entry.lineage_superseded.cmp(&b.entry.lineage_superseded))
+                .then_with(|| {
+                    if any_aa {
+                        b.entry
+                            .aa_intelligence
+                            .is_some()
+                            .cmp(&a.entry.aa_intelligence.is_some())
+                            .then_with(|| a.aa_score_rev.cmp(&b.aa_score_rev))
+                            .then_with(|| a.entry.pareto_dominated.cmp(&b.entry.pareto_dominated))
+                    } else {
+                        a.entry.pareto_dominated.cmp(&b.entry.pareto_dominated)
+                    }
+                })
+                .then_with(|| a.entry.channel_tier.cmp(&b.entry.channel_tier))
+                .then_with(|| a.unpriced_rank.cmp(&b.unpriced_rank))
+                .then_with(|| a.price_micros.cmp(&b.price_micros))
+                .then_with(|| b.entry.release_date.cmp(&a.entry.release_date))
+                .then_with(|| a.priority.cmp(&b.priority))
+                .then_with(|| a.family.cmp(&b.family))
+                .then_with(|| a.creator_id.cmp(&b.creator_id))
+                .then_with(|| a.offering_id.cmp(&b.offering_id))
+                .then_with(|| a.model_id.cmp(&b.model_id))
         });
 
         let filter_healthy = |routes: Vec<ResolvedProviderRoute>| -> Vec<ResolvedProviderRoute> {
@@ -1608,10 +1641,22 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 .filter(|r| !r.is_empty())
         };
 
-        // Pass 1: maximize creator family diversity across standard (non-speed-premium)
-        // models first so unsolicited panels never pull in expensive `-fast`/`-highspeed`
-        // variants while healthy standard models exist.
-        for cand in scored.iter().filter(|c| c.is_speed_premium == 0) {
+        // Pass 1a: maximize creator family diversity across frontier standard
+        // (non-speed-premium, non-local-small, non-superseded, non-dominated,
+        // and AA-benchmarked whenever AA evidence exists) models first so
+        // review panels & Senior Area Chair never reach unscored/superseded
+        // legacy models or local 7B stubs while frontier models remain.
+        let is_frontier_tier = |c: &PanelCandidate| {
+            !c.entry.is_speed_premium
+                && !c.entry.is_local_small
+                && !c.entry.lineage_superseded
+                && if any_aa {
+                    c.entry.aa_intelligence.is_some()
+                } else {
+                    !c.entry.pareto_dominated
+                }
+        };
+        for cand in scored.iter().filter(|c| is_frontier_tier(c)) {
             if selected.len() >= max_panel_size {
                 break;
             }
@@ -1629,9 +1674,44 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             }
         }
 
-        // Pass 2: if fewer than `max_panel_size` distinct standard families exist,
-        // add remaining healthy standard models.
-        for cand in scored.iter().filter(|c| c.is_speed_premium == 0) {
+        // Pass 1b: remaining healthy frontier models (e.g. `gpt-6.2-sol`,
+        // `gemini-4-hydrogen`) strictly ahead of unscored/superseded/local tail.
+        for cand in scored.iter().filter(|c| is_frontier_tier(c)) {
+            if selected.len() >= max_panel_size {
+                break;
+            }
+            if seen_models.contains(&cand.model_id.to_ascii_lowercase()) {
+                continue;
+            }
+            if let Some(routes) =
+                resolve_model_routes(&cand.creator_id, &cand.offering_id, &cand.model_id)
+            {
+                seen_models.insert(cand.model_id.to_ascii_lowercase());
+                seen_families.insert(cand.family.clone());
+                selected.push((cand.model_id.clone(), cand.family.clone(), routes));
+            }
+        }
+
+        // Pass 2: remaining standard models (unscored modern, then dominated/
+        // superseded, then local_small) — diverse families first, then rest.
+        for cand in scored.iter().filter(|c| !c.entry.is_speed_premium) {
+            if selected.len() >= max_panel_size {
+                break;
+            }
+            if seen_families.contains(&cand.family)
+                || seen_models.contains(&cand.model_id.to_ascii_lowercase())
+            {
+                continue;
+            }
+            if let Some(routes) =
+                resolve_model_routes(&cand.creator_id, &cand.offering_id, &cand.model_id)
+            {
+                seen_models.insert(cand.model_id.to_ascii_lowercase());
+                seen_families.insert(cand.family.clone());
+                selected.push((cand.model_id.clone(), cand.family.clone(), routes));
+            }
+        }
+        for cand in scored.iter().filter(|c| !c.entry.is_speed_premium) {
             if selected.len() >= max_panel_size {
                 break;
             }
@@ -1651,7 +1731,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
         // enabled exclusively `-fast` / `-highspeed` models or has all standard
         // routes circuit-broken).
         if selected.is_empty() {
-            for cand in scored.iter().filter(|c| c.is_speed_premium != 0) {
+            for cand in scored.iter().filter(|c| c.entry.is_speed_premium) {
                 if selected.len() >= max_panel_size {
                     break;
                 }
@@ -5243,5 +5323,308 @@ mod tests {
             .resolve_cheap_compaction_routes_vs_main_with_health(7, "", None, None)
             .expect("resolve without main model")
             .is_none());
+    }
+
+    #[test]
+    fn cheap_compaction_prefers_pareto_frontier_over_legacy_cheap_tagged_gemini_35_flash() {
+        let key = test_fernet_key();
+        let api_secret =
+            seal_secret("sk-compaction-cap", 7, "sec-1", &key, [29u8; 16], 100).unwrap();
+        let aa_dir = tempfile::tempdir().expect("temp aa dir");
+        std::fs::create_dir_all(aa_dir.path().join("aa_index")).unwrap();
+        std::fs::write(
+            aa_dir.path().join("aa_index/models.json"),
+            serde_json::to_vec(&json!({
+                "schema": AA_CACHE_SCHEMA,
+                "fetched_at": now_seconds_f64(),
+                "models": [
+                    {
+                        "aa_slug": "muse-ember-1-1",
+                        "aa_name": "Muse Ember 1.1",
+                        "aa_creator": "Meta",
+                        "intelligence": 37.0,
+                        "release_date": "2026-12-08"
+                    },
+                    {
+                        "aa_slug": "deepseek-v4-1-flash-1214",
+                        "aa_name": "DeepSeek V4.1 Flash 1214",
+                        "aa_creator": "DeepSeek",
+                        "intelligence": 38.0,
+                        "release_date": "2026-12-14"
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let authority = json!({
+            "revision": 4,
+            "document": {
+                "contract_version": MODEL_ROUTING_CONTRACT_VERSION,
+                "revision": 4,
+                "creators": [
+                    {"creator_id": "openai", "name": "OpenAI"},
+                    {"creator_id": "google", "name": "Google"},
+                    {"creator_id": "deepseek", "name": "DeepSeek"},
+                    {"creator_id": "meta", "name": "Meta"}
+                ],
+                "models": [
+                    {"creator_id": "openai", "model_id": "gpt-6.3-astra", "capabilities": ["text", "thinking"], "context_window": 400_000, "list_pricing": {"input": 8.0, "output": 40.0, "currency": "USD"}},
+                    {"creator_id": "google", "model_id": "gemini-3.5-flash", "capabilities": ["text", "cheap"], "context_window": 1_048_576, "list_pricing": {"input": 1.49, "output": 8.95, "currency": "USD"}, "registration_metadata": {"release_date": "2026-05-19"}},
+                    {"creator_id": "google", "model_id": "gemini-3.5-flash-lite", "capabilities": ["text", "cheap"], "context_window": 1_048_576, "list_pricing": {"input": 0.30, "output": 2.49, "currency": "USD"}, "registration_metadata": {"release_date": "2026-07-21"}},
+                    {"creator_id": "google", "model_id": "gemini-3.8-flash", "capabilities": ["text", "cheap"], "context_window": 1_000_000, "list_pricing": {"input": 1.50, "output": 7.50, "currency": "USD"}, "registration_metadata": {"release_date": "2026-09-02"}},
+                    {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214", "capabilities": ["text", "thinking"], "context_window": 131_072, "list_pricing": {"input": 0.15, "output": 0.60, "currency": "USD"}, "registration_metadata": {"release_date": "2026-12-14"}},
+                    {"creator_id": "meta", "model_id": "muse-ember-1.1", "capabilities": ["text", "thinking"], "context_window": 131_072, "list_pricing": {"input": 0.07, "output": 0.35, "currency": "USD"}, "registration_metadata": {"release_date": "2026-12-08"}}
+                ],
+                "providers": [
+                    {"provider_id": "relay", "name": "Relay", "scope": "owner"}
+                ],
+                "provider_accesses": [
+                    {"provider_access_id": "pa-1", "provider_id": "relay", "enabled": true, "quota_policy": {}}
+                ],
+                "connections": [
+                    {"connection_id": "c-1", "provider_access_id": "pa-1", "base_url": "https://relay.example/v1", "protocol": "openai_chat", "enabled": true, "priority": 10, "extra_headers": {}}
+                ],
+                "credentials": [
+                    {
+                        "credential_id": "cred-1",
+                        "provider_access_id": "pa-1",
+                        "kind": "api_key",
+                        "enabled": true,
+                        "secret_reference": "sec-1",
+                        "authorization": {
+                            "connection_ids": ["c-1"],
+                            "models": [
+                                {"creator_id": "openai", "model_id": "gpt-6.3-astra"},
+                                {"creator_id": "google", "model_id": "gemini-3.5-flash"},
+                                {"creator_id": "google", "model_id": "gemini-3.5-flash-lite"},
+                                {"creator_id": "google", "model_id": "gemini-3.8-flash"},
+                                {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"},
+                                {"creator_id": "meta", "model_id": "muse-ember-1.1"}
+                            ]
+                        }
+                    }
+                ],
+                "offerings": [
+                    {"offering_id": "o-astra", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-6.3-astra"}, "capabilities": ["text", "thinking"], "enabled": true, "enablement_source": "owner_explicit", "priority": 1},
+                    {"offering_id": "o-35", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-3.5-flash"}, "capabilities": ["text", "cheap"], "enabled": true, "enablement_source": "owner_explicit", "priority": 2},
+                    {"offering_id": "o-35l", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-3.5-flash-lite"}, "capabilities": ["text", "cheap"], "enabled": true, "enablement_source": "owner_explicit", "priority": 3},
+                    {"offering_id": "o-38", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-3.8-flash"}, "capabilities": ["text", "cheap"], "enabled": true, "enablement_source": "owner_explicit", "priority": 20},
+                    {"offering_id": "o-ds", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"}, "capabilities": ["text", "thinking"], "enabled": true, "enablement_source": "owner_explicit", "priority": 50},
+                    {"offering_id": "o-muse", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "meta", "model_id": "muse-ember-1.1"}, "capabilities": ["text", "thinking"], "enabled": true, "enablement_source": "owner_explicit", "priority": 60}
+                ],
+                "deployments": [
+                    {"deployment_id": "d-astra", "offering_id": "o-astra", "connection_id": "c-1", "wire_model_id": "gpt-6.3-astra", "identity_confidence": "high", "probe_status": "passed"},
+                    {"deployment_id": "d-35", "offering_id": "o-35", "connection_id": "c-1", "wire_model_id": "gemini-3.5-flash", "identity_confidence": "high", "probe_status": "passed"},
+                    {"deployment_id": "d-35l", "offering_id": "o-35l", "connection_id": "c-1", "wire_model_id": "gemini-3.5-flash-lite", "identity_confidence": "high", "probe_status": "passed"},
+                    {"deployment_id": "d-38", "offering_id": "o-38", "connection_id": "c-1", "wire_model_id": "gemini-3.8-flash", "identity_confidence": "high", "probe_status": "passed"},
+                    {"deployment_id": "d-ds", "offering_id": "o-ds", "connection_id": "c-1", "wire_model_id": "deepseek-v4.1-flash-1214", "identity_confidence": "high", "probe_status": "passed"},
+                    {"deployment_id": "d-muse", "offering_id": "o-muse", "connection_id": "c-1", "wire_model_id": "muse-ember-1.1", "identity_confidence": "high", "probe_status": "passed"}
+                ],
+                "revocation_history": []
+            }
+        });
+        let store = MockModelRoutingStore::new(7, Some(authority), vec![("sec-1", api_secret)]);
+        let resolver = StorageProviderResolver::new(store, SecretKeySource::Explicit(key))
+            .with_aa_cache_root(aa_dir.path().to_path_buf());
+
+        let cb = ProviderCircuitBreaker::new(1, std::time::Duration::from_secs(60));
+        let (first, muse_routes) = resolver
+            .resolve_cheap_compaction_routes_vs_main_with_health(
+                7,
+                "",
+                Some("gpt-6.3-astra"),
+                Some(&cb),
+            )
+            .unwrap()
+            .expect("muse-ember-1.1 must beat legacy cheap-tagged gemini-3.5-flash");
+        assert_eq!(first, "muse-ember-1.1");
+
+        // Trip `muse-ember-1.1` -> next must be `deepseek-v4.1-flash-1214`, still not 3.5-flash.
+        for r in &muse_routes {
+            cb.record_transient_failure_for_owner(
+                7,
+                &WireEndpointTarget::from_resolved(r.clone(), 1).endpoint_key(),
+            );
+        }
+        let (second, ds_routes) = resolver
+            .resolve_cheap_compaction_routes_vs_main_with_health(
+                7,
+                "",
+                Some("gpt-6.3-astra"),
+                Some(&cb),
+            )
+            .unwrap()
+            .expect("deepseek must be second");
+        assert_eq!(second, "deepseek-v4.1-flash-1214");
+
+        // Trip `deepseek` & `gemini-3.5-flash-lite` -> between `gemini-3.5-flash`
+        // and `gemini-3.8-flash`, `gemini-3.8-flash` must win via lineage supersession.
+        for r in &ds_routes {
+            cb.record_transient_failure_for_owner(
+                7,
+                &WireEndpointTarget::from_resolved(r.clone(), 1).endpoint_key(),
+            );
+        }
+        for r in resolver
+            .resolve_all(&RouteLookup::for_model(7, "gemini-3.5-flash-lite"))
+            .unwrap()
+        {
+            cb.record_transient_failure_for_owner(
+                7,
+                &WireEndpointTarget::from_resolved(r, 1).endpoint_key(),
+            );
+        }
+        let (third, _) = resolver
+            .resolve_cheap_compaction_routes_vs_main_with_health(
+                7,
+                "",
+                Some("gpt-6.3-astra"),
+                Some(&cb),
+            )
+            .unwrap()
+            .expect("gemini-3.8-flash must supersede gemini-3.5-flash");
+        assert_eq!(third, "gemini-3.8-flash");
+    }
+
+    #[test]
+    fn review_panel_ranks_aa_frontier_models_ahead_of_unscored_legacy_and_local_tail() {
+        let key = test_fernet_key();
+        let api_secret = seal_secret("sk-panel-aa-cap", 7, "sec-1", &key, [31u8; 16], 100).unwrap();
+        let aa_dir = tempfile::tempdir().expect("temp aa dir");
+        std::fs::create_dir_all(aa_dir.path().join("aa_index")).unwrap();
+        std::fs::write(
+            aa_dir.path().join("aa_index/models.json"),
+            serde_json::to_vec(&json!({
+                "schema": AA_CACHE_SCHEMA,
+                "fetched_at": now_seconds_f64(),
+                "models": [
+                    {"aa_slug": "gemini-4-neon", "aa_name": "Gemini 4 Neon", "aa_creator": "Google", "intelligence": 59.0, "release_date": "2026-11-12"},
+                    {"aa_slug": "gpt-6-2-sol", "aa_name": "GPT-6.2 Sol", "aa_creator": "OpenAI", "intelligence": 54.0, "release_date": "2026-11-15"},
+                    {"aa_slug": "gemini-4-hydrogen", "aa_name": "Gemini 4 Hydrogen", "aa_creator": "Google", "intelligence": 50.0, "release_date": "2026-11-12"},
+                    {"aa_slug": "deepseek-v4-1-flash-1214", "aa_name": "DeepSeek V4.1 Flash 1214", "aa_creator": "DeepSeek", "intelligence": 38.0, "release_date": "2026-12-14"},
+                    {"aa_slug": "step-5", "aa_name": "Step 5", "aa_creator": "StepFun", "intelligence": 36.0, "release_date": "2026-12-01"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let authority = json!({
+            "revision": 5,
+            "document": {
+                "contract_version": MODEL_ROUTING_CONTRACT_VERSION,
+                "revision": 5,
+                "creators": [
+                    {"creator_id": "openai", "name": "OpenAI"},
+                    {"creator_id": "google", "name": "Google"},
+                    {"creator_id": "deepseek", "name": "DeepSeek"},
+                    {"creator_id": "stepfun", "name": "StepFun"},
+                    {"creator_id": "custom", "name": "Custom"},
+                    {"creator_id": "qwen", "name": "Qwen"}
+                ],
+                "models": [
+                    {"creator_id": "openai", "model_id": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol", "capabilities": ["text", "thinking"], "context_window": 400_000, "list_pricing": {"input": 2.0, "output": 10.0, "currency": "USD"}},
+                    {"creator_id": "google", "model_id": "gemini-4-neon", "display_name": "Gemini 4 Neon", "capabilities": ["text", "thinking"], "context_window": 1_048_576, "list_pricing": {"input": 3.0, "output": 15.0, "currency": "USD"}},
+                    {"creator_id": "google", "model_id": "gemini-4-hydrogen", "display_name": "Gemini 4 Hydrogen", "capabilities": ["text", "thinking"], "context_window": 1_048_576, "list_pricing": {"input": 1.50, "output": 7.50, "currency": "USD"}},
+                    {"creator_id": "google", "model_id": "gemini-3.5-flash", "capabilities": ["text"], "context_window": 1_048_576, "list_pricing": {"input": 1.49, "output": 8.95, "currency": "USD"}, "registration_metadata": {"release_date": "2026-05-19"}},
+                    {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214", "display_name": "DeepSeek V4.1 Flash 1214", "capabilities": ["text"], "context_window": 131_072, "list_pricing": {"input": 0.15, "output": 0.60, "currency": "USD"}},
+                    {"creator_id": "stepfun", "model_id": "step-5", "display_name": "Step 5", "capabilities": ["text"], "context_window": 262_144, "list_pricing": {"input": 1.0, "output": 2.70, "currency": "USD"}},
+                    {"creator_id": "stepfun", "model_id": "step-5-preview", "capabilities": ["text"], "context_window": 262_144, "list_pricing": {"input": 1.0, "output": 2.70, "currency": "USD"}},
+                    {"creator_id": "custom", "model_id": "iceman", "capabilities": ["text"], "context_window": 131_072},
+                    {"creator_id": "qwen", "model_id": "qwen2.5-7b-instruct", "capabilities": ["text"], "context_window": 131_072, "list_pricing": {"input": 0.0, "output": 0.0, "currency": "USD"}}
+                ],
+                "providers": [
+                    {"provider_id": "relay", "name": "Relay", "scope": "owner"},
+                    {"provider_id": "local_vllm", "name": "Local vLLM", "scope": "owner"}
+                ],
+                "provider_accesses": [
+                    {"provider_access_id": "pa-1", "provider_id": "relay", "enabled": true, "quota_policy": {}},
+                    {"provider_access_id": "pa-loc", "provider_id": "local_vllm", "enabled": true, "quota_policy": {}}
+                ],
+                "connections": [
+                    {"connection_id": "c-1", "provider_access_id": "pa-1", "base_url": "https://relay.example/v1", "protocol": "openai_chat", "enabled": true, "priority": 10, "extra_headers": {}},
+                    {"connection_id": "c-loc", "provider_access_id": "pa-loc", "base_url": "http://127.0.0.1:8000/v1", "protocol": "local", "enabled": true, "priority": 1, "extra_headers": {}}
+                ],
+                "credentials": [
+                    {
+                        "credential_id": "cred-1",
+                        "provider_access_id": "pa-1",
+                        "kind": "api_key",
+                        "enabled": true,
+                        "secret_reference": "sec-1",
+                        "authorization": {
+                            "connection_ids": ["c-1"],
+                            "models": [
+                                {"creator_id": "openai", "model_id": "gpt-6.2-sol"},
+                                {"creator_id": "google", "model_id": "gemini-4-neon"},
+                                {"creator_id": "google", "model_id": "gemini-4-hydrogen"},
+                                {"creator_id": "google", "model_id": "gemini-3.5-flash"},
+                                {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"},
+                                {"creator_id": "stepfun", "model_id": "step-5"},
+                                {"creator_id": "stepfun", "model_id": "step-5-preview"},
+                                {"creator_id": "custom", "model_id": "iceman"}
+                            ]
+                        }
+                    },
+                    {
+                        "credential_id": "cred-loc",
+                        "provider_access_id": "pa-loc",
+                        "kind": "none",
+                        "enabled": true,
+                        "secret_reference": "",
+                        "authorization": {
+                            "connection_ids": ["c-loc"],
+                            "models": [{"creator_id": "qwen", "model_id": "qwen2.5-7b-instruct"}]
+                        }
+                    }
+                ],
+                "offerings": [
+                    {"offering_id": "o-iceman", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "custom", "model_id": "iceman"}, "capabilities": ["text"], "enabled": true, "enablement_source": "owner_explicit", "priority": 1},
+                    {"offering_id": "o-step-pre", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "stepfun", "model_id": "step-5-preview"}, "capabilities": ["text"], "enabled": true, "enablement_source": "owner_explicit", "priority": 2},
+                    {"offering_id": "o-35", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-3.5-flash"}, "capabilities": ["text"], "enabled": true, "enablement_source": "owner_explicit", "priority": 3},
+                    {"offering_id": "o-qwen7b", "provider_access_id": "pa-loc", "identity_state": "confirmed", "model": {"creator_id": "qwen", "model_id": "qwen2.5-7b-instruct"}, "capabilities": ["text"], "enabled": true, "enablement_source": "owner_explicit", "priority": 1},
+                    {"offering_id": "o-sol", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-6.2-sol"}, "capabilities": ["text", "thinking"], "enabled": true, "enablement_source": "owner_explicit", "priority": 50},
+                    {"offering_id": "o-neon", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-4-neon"}, "capabilities": ["text", "thinking"], "enabled": true, "enablement_source": "owner_explicit", "priority": 50},
+                    {"offering_id": "o-hydro", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-4-hydrogen"}, "capabilities": ["text", "thinking"], "enabled": true, "enablement_source": "owner_explicit", "priority": 50},
+                    {"offering_id": "o-ds", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"}, "capabilities": ["text"], "enabled": true, "enablement_source": "owner_explicit", "priority": 50},
+                    {"offering_id": "o-step", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "stepfun", "model_id": "step-5"}, "capabilities": ["text"], "enabled": true, "enablement_source": "owner_explicit", "priority": 50}
+                ],
+                "deployments": [
+                    {"deployment_id": "d-iceman", "offering_id": "o-iceman", "connection_id": "c-1", "wire_model_id": "iceman", "identity_confidence": "high", "probe_status": "passed"},
+                    {"deployment_id": "d-step-pre", "offering_id": "o-step-pre", "connection_id": "c-1", "wire_model_id": "step-5-preview", "identity_confidence": "high", "probe_status": "passed"},
+                    {"deployment_id": "d-35", "offering_id": "o-35", "connection_id": "c-1", "wire_model_id": "gemini-3.5-flash", "identity_confidence": "high", "probe_status": "passed"},
+                    {"deployment_id": "d-qwen7b", "offering_id": "o-qwen7b", "connection_id": "c-loc", "wire_model_id": "qwen2.5-7b-instruct", "identity_confidence": "high", "probe_status": "passed"},
+                    {"deployment_id": "d-sol", "offering_id": "o-sol", "connection_id": "c-1", "wire_model_id": "gpt-6.2-sol", "identity_confidence": "high", "probe_status": "passed"},
+                    {"deployment_id": "d-neon", "offering_id": "o-neon", "connection_id": "c-1", "wire_model_id": "gemini-4-neon", "identity_confidence": "high", "probe_status": "passed"},
+                    {"deployment_id": "d-hydro", "offering_id": "o-hydro", "connection_id": "c-1", "wire_model_id": "gemini-4-hydrogen", "identity_confidence": "high", "probe_status": "passed"},
+                    {"deployment_id": "d-ds", "offering_id": "o-ds", "connection_id": "c-1", "wire_model_id": "deepseek-v4.1-flash-1214", "identity_confidence": "high", "probe_status": "passed"},
+                    {"deployment_id": "d-step", "offering_id": "o-step", "connection_id": "c-1", "wire_model_id": "step-5", "identity_confidence": "high", "probe_status": "passed"}
+                ],
+                "revocation_history": []
+            }
+        });
+        let store = MockModelRoutingStore::new(7, Some(authority), vec![("sec-1", api_secret)]);
+        let resolver = StorageProviderResolver::new(store, SecretKeySource::Explicit(key))
+            .with_aa_cache_root(aa_dir.path().to_path_buf());
+
+        let panel = resolver
+            .resolve_diverse_review_panel_routes_with_health(7, "", None, &[], 5, None)
+            .expect("resolve review panel");
+        let panel_ids: Vec<&str> = panel.iter().map(|(id, _, _)| id.as_str()).collect();
+        // Pass 1a picks the top AA-scored model per creator family (Google, OpenAI,
+        // DeepSeek, StepFun), then Pass 1b fills `gemini-4-hydrogen` (AA=50)
+        // strictly BEFORE `iceman`, `step-5-preview`, `gemini-3.5-flash`, or `qwen2.5-7b-instruct`.
+        assert_eq!(
+            panel_ids,
+            vec![
+                "gemini-4-neon",
+                "gpt-6.2-sol",
+                "deepseek-v4.1-flash-1214",
+                "step-5",
+                "gemini-4-hydrogen",
+            ]
+        );
     }
 }

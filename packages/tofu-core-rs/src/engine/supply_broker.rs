@@ -304,14 +304,18 @@ pub fn resolve_healthy_fallback_models<S: super::provider_routing::ModelRoutingS
         now: now_s,
         ..Default::default()
     };
-    let Ok(ranked) = tofu_model_routing::traversal::compile_cost_optimal_fallbacks(
-        &compiled,
-        &failed_sel,
-        &opts,
-        Some(&mut routing_health),
-        &[],
-        prefer_cheap,
-    ) else {
+    let aa_snapshot = resolver.aa_snapshot(now_s);
+    let Ok(ranked) =
+        tofu_model_routing::traversal::compile_cost_optimal_fallbacks_with_intelligence(
+            &compiled,
+            &failed_sel,
+            &opts,
+            Some(&mut routing_health),
+            &[],
+            prefer_cheap,
+            aa_snapshot.as_deref(),
+        )
+    else {
         return out;
     };
 

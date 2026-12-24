@@ -215,6 +215,7 @@ impl LazyCompactionSummarizer {
                     Arc::clone(&self.client),
                     config_dir,
                 )
+                .with_aa_cache_root(self.data_root.clone())
                 .with_oauth_manager(Arc::clone(&self.oauth_manager));
                 let resolved_cheap = if let Some(explicit) = self.explicit_model.as_deref() {
                     let lookup = RouteLookup {
@@ -2579,14 +2580,19 @@ pub(super) fn build_provider_with_routing_store_and_health(
                         now: now_s,
                         ..Default::default()
                     };
+                    let aa_snapshot = tofu_model_routing::capability_rank::load_cached_aa_snapshot(
+                        &ctx.data_root,
+                        now_s,
+                    );
                     if let Ok(ranked) =
-                        tofu_model_routing::traversal::compile_cost_optimal_fallbacks(
+                        tofu_model_routing::traversal::compile_cost_optimal_fallbacks_with_intelligence(
                             compiled_auth,
                             &failed_sel,
                             &opts,
                             Some(&mut routing_health),
                             &[],
                             prefer_cheap_fast,
+                            aa_snapshot.as_deref(),
                         )
                     {
                         const CHAT_EXCLUDED_CAPS: &[&str] = &[

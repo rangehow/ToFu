@@ -8,6 +8,13 @@ use percent_encoding::percent_decode_str;
 use serde_json::{json, Map, Value};
 use url::{Host, Url};
 
+use crate::auto_discovery::{
+    is_auto_admitted_offering, is_chat_picker_excluded, is_unverified_offering,
+};
+use crate::capability_rank::{
+    annotate_pool_dominance, build_capability_entry, compare_capability, AaCapabilitySnapshot,
+    CapabilityEntry, CapabilityGoal,
+};
 use crate::domain::{ModelRef, NativeModelSelection, ProviderOfferingRef};
 use crate::envelope::decode_credential_secret;
 use crate::error::RoutingError;
@@ -678,6 +685,28 @@ pub fn capability_routes_for_authority(
     required_protocols: &[String],
     now: f64,
 ) -> Result<Vec<Value>, RoutingError> {
+    capability_routes_for_authority_with_intelligence(
+        authority,
+        capability,
+        required_protocols,
+        now,
+        None,
+    )
+}
+
+/// Intelligence-aware variant of [`capability_routes_for_authority`] powered by
+/// [`crate::capability_rank`]: excludes non-chat/auxiliary models (`-decision`,
+/// `computer-use`, `deep-research`, media/embedding) on chat capabilities,
+/// applies live AA intelligence, same-lineage version supersession, and
+/// objective Pareto dominance so obsolete legacy models never outrank stronger
+/// and cheaper modern peers.
+pub fn capability_routes_for_authority_with_intelligence(
+    authority: &CompiledAuthority,
+    capability: &str,
+    required_protocols: &[String],
+    now: f64,
+    aa: Option<&AaCapabilitySnapshot>,
+) -> Result<Vec<Value>, RoutingError> {
     let req_cap = capability.trim();
     if req_cap.is_empty() {
         return Err(RoutingError::routing("capability is required").with_field("capability"));
@@ -696,6 +725,7 @@ pub fn capability_routes_for_authority(
     if executable.is_empty() {
         return Ok(Vec::new());
     }
+    let require_chat = matches!(req_cap, "text" | "cheap" | "thinking" | "vision");
     let opts = CompileOptions {
         required_capabilities: vec![req_cap.to_owned()],
         required_context: 1,
@@ -715,15 +745,15 @@ pub fn capability_routes_for_authority(
         track_credential_checks: false,
     };
 
-    let mut rows: Vec<(
-        bool,
-        bool,
-        bool,
-        crate::traversal::CandidateScore,
-        String,
-        String,
-        Value,
-    )> = Vec::new();
+    struct CapabilityRouteRow {
+        entry: CapabilityEntry,
+        score: crate::traversal::CandidateScore,
+        model_id_lower: String,
+        provider_id: String,
+        row: Value,
+    }
+
+    let mut rows: Vec<CapabilityRouteRow> = Vec::new();
     let offerings = authority
         .document
         .get("offerings")
@@ -788,6 +818,35 @@ pub fn capability_routes_for_authority(
                 display_name = model_id.clone();
             }
         }
+        if require_chat {
+            let model_kind = off
+                .get("model_kind")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    model_row_val
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("");
+            if !model_kind.is_empty() && model_kind != "chat" && model_kind != "llm" {
+                continue;
+            }
+            let cap_strings: Vec<String> = off
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .or_else(|| model_row_val.get("capabilities").and_then(Value::as_array))
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if is_chat_picker_excluded(&model_id, &cap_strings) {
+                continue;
+            }
+        }
         let provider_name = {
             let adn = py_text_or_empty(access.get("display_name"));
             if !adn.is_empty() {
@@ -818,36 +877,65 @@ pub fn capability_routes_for_authority(
             "creator_id": creator_id,
             "model_row": model_row_val,
         });
-        let is_unverified =
-            crate::auto_discovery::is_unverified_offering(&cand.offering, cand.model.as_ref());
-        let is_auto_admitted = crate::auto_discovery::is_auto_admitted_offering(&cand.offering);
+        let is_unverified = is_unverified_offering(&cand.offering, cand.model.as_ref());
+        let is_auto_admitted = is_auto_admitted_offering(&cand.offering);
         let is_speed_premium = crate::traversal::is_speed_premium_candidate(
             &model_id,
             &cand.offering,
             cand.model.as_ref(),
         );
-        rows.push((
+        let model_obj = cand.model.as_ref().and_then(as_plain_object);
+        let offering_obj = as_plain_object(&cand.offering);
+        let context_window = offering_obj
+            .and_then(|o| o.get("context_window"))
+            .and_then(as_exact_i64)
+            .or_else(|| {
+                model_obj
+                    .and_then(|m| m.get("context_window"))
+                    .and_then(as_exact_i64)
+            })
+            .unwrap_or(0);
+        let weighted_price = (cand.score.price_score.is_finite() && cand.score.price_score >= 0.0)
+            .then_some(cand.score.price_score);
+        let entry = build_capability_entry(
+            &creator_id,
+            &model_id,
+            Some(&display_name),
+            offering_obj,
+            model_obj,
             is_unverified,
             is_auto_admitted,
             is_speed_premium,
-            cand.score,
-            model_id.to_lowercase(),
-            pid,
+            false,
+            cand.score.channel_tier,
+            context_window,
+            weighted_price,
+            aa,
+            now,
+        );
+        rows.push(CapabilityRouteRow {
+            entry,
+            score: cand.score,
+            model_id_lower: model_id.to_lowercase(),
+            provider_id: pid,
             row,
-        ));
+        });
+    }
+
+    let mut entries: Vec<CapabilityEntry> = rows.iter().map(|r| r.entry.clone()).collect();
+    annotate_pool_dominance(&mut entries, CapabilityGoal::ValueFirst);
+    let any_aa = entries.iter().any(|e| e.aa_intelligence.is_some());
+    for (row, entry) in rows.iter_mut().zip(entries) {
+        row.entry = entry;
     }
 
     rows.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| a.3.channel_tier.cmp(&b.3.channel_tier))
-            .then_with(|| a.3.price_score.total_cmp(&b.3.price_score))
-            .then_with(|| a.3.cmp_score(&b.3))
-            .then_with(|| a.4.cmp(&b.4))
-            .then_with(|| a.5.cmp(&b.5))
+        compare_capability(&a.entry, &b.entry, CapabilityGoal::ValueFirst, any_aa)
+            .then_with(|| a.score.cmp_score(&b.score))
+            .then_with(|| a.model_id_lower.cmp(&b.model_id_lower))
+            .then_with(|| a.provider_id.cmp(&b.provider_id))
     });
-    Ok(rows.into_iter().map(|(_, _, _, _, _, _, r)| r).collect())
+    Ok(rows.into_iter().map(|r| r.row).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -1238,5 +1326,111 @@ mod tests {
                 "deepseek-v4.1-flash-fast",
             ]
         );
+    }
+
+    #[test]
+    fn capability_routes_with_intelligence_exclude_auxiliary_and_demote_superseded_legacy() {
+        let now = 1_800_000_000.0;
+        let aa = AaCapabilitySnapshot::from_rows(
+            vec![
+                json!({
+                    "aa_slug": "muse-ember-1-1",
+                    "aa_name": "Muse Ember 1.1",
+                    "aa_creator": "Meta",
+                    "intelligence": 37.0,
+                    "release_date": "2026-12-08"
+                }),
+                json!({
+                    "aa_slug": "deepseek-v4-1-flash-1214",
+                    "aa_name": "DeepSeek V4.1 Flash 1214",
+                    "aa_creator": "DeepSeek",
+                    "intelligence": 38.0,
+                    "release_date": "2026-12-14"
+                }),
+            ],
+            now,
+        );
+        let authority = CompiledAuthority::from_normalized(json!({
+            "revision": 1,
+            "contract_version": "tofu.model-routing/v2",
+            "creators": [
+                {"creator_id": "openai", "name": "OpenAI"},
+                {"creator_id": "google", "name": "Google"},
+                {"creator_id": "deepseek", "name": "DeepSeek"},
+                {"creator_id": "meta", "name": "Meta"}
+            ],
+            "models": [
+                {"creator_id": "openai", "model_id": "gpt-6-luna-decision", "capabilities": ["text"], "context_window": 128_000, "list_pricing": {"input": 0.01, "output": 0.01, "currency": "USD"}},
+                {"creator_id": "google", "model_id": "gemini-decision-1", "capabilities": ["text"], "context_window": 128_000, "list_pricing": {"input": 0.01, "output": 0.01, "currency": "USD"}},
+                {"creator_id": "google", "model_id": "gemini-3.5-flash", "capabilities": ["text"], "context_window": 1_048_576, "list_pricing": {"input": 1.49, "output": 8.95, "currency": "USD"}, "registration_metadata": {"release_date": "2026-05-19"}},
+                {"creator_id": "google", "model_id": "gemini-3.6-flash", "capabilities": ["text"], "context_window": 1_048_576, "list_pricing": {"input": 1.49, "output": 8.95, "currency": "USD"}, "registration_metadata": {"release_date": "2026-06-15"}},
+                {"creator_id": "google", "model_id": "gemini-3.8-flash", "capabilities": ["text"], "context_window": 1_000_000, "list_pricing": {"input": 1.50, "output": 7.50, "currency": "USD"}, "registration_metadata": {"release_date": "2026-09-02"}},
+                {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214", "capabilities": ["text"], "context_window": 131_072, "list_pricing": {"input": 0.15, "output": 0.60, "currency": "USD"}, "registration_metadata": {"release_date": "2026-12-14"}},
+                {"creator_id": "meta", "model_id": "muse-ember-1.1", "capabilities": ["text"], "context_window": 131_072, "list_pricing": {"input": 0.07, "output": 0.35, "currency": "USD"}, "registration_metadata": {"release_date": "2026-12-08"}}
+            ],
+            "providers": [{"provider_id": "relay", "name": "Relay", "scope": "public"}],
+            "provider_accesses": [{"provider_access_id": "pa-1", "provider_id": "relay", "enabled": true}],
+            "connections": [{"connection_id": "c-1", "provider_access_id": "pa-1", "base_url": "https://relay.example/v1", "protocol": "openai", "priority": 10, "enabled": true}],
+            "credentials": [{
+                "credential_id": "k-1",
+                "provider_access_id": "pa-1",
+                "kind": "api_key",
+                "enabled": true,
+                "secret_reference": "sec-1",
+                "authorization": {
+                    "connection_ids": ["c-1"],
+                    "models": [
+                        {"creator_id": "openai", "model_id": "gpt-6-luna-decision"},
+                        {"creator_id": "google", "model_id": "gemini-decision-1"},
+                        {"creator_id": "google", "model_id": "gemini-3.5-flash"},
+                        {"creator_id": "google", "model_id": "gemini-3.6-flash"},
+                        {"creator_id": "google", "model_id": "gemini-3.8-flash"},
+                        {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"},
+                        {"creator_id": "meta", "model_id": "muse-ember-1.1"}
+                    ]
+                },
+                "quota_policy": {}
+            }],
+            "offerings": [
+                {"offering_id": "o-ld", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-6-luna-decision"}, "capabilities": ["text"], "context_window": 128_000, "enabled": true, "stale": false, "priority": 1},
+                {"offering_id": "o-gd", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-decision-1"}, "capabilities": ["text"], "context_window": 128_000, "enabled": true, "stale": false, "priority": 1},
+                {"offering_id": "o-35", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-3.5-flash"}, "capabilities": ["text"], "context_window": 1_048_576, "enabled": true, "stale": false, "priority": 2},
+                {"offering_id": "o-36", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-3.6-flash"}, "capabilities": ["text"], "context_window": 1_048_576, "enabled": true, "stale": false, "priority": 3},
+                {"offering_id": "o-38", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-3.8-flash"}, "capabilities": ["text"], "context_window": 1_000_000, "enabled": true, "stale": false, "priority": 10},
+                {"offering_id": "o-ds", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"}, "capabilities": ["text"], "context_window": 131_072, "enabled": true, "stale": false, "priority": 20},
+                {"offering_id": "o-muse", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "meta", "model_id": "muse-ember-1.1"}, "capabilities": ["text"], "context_window": 131_072, "enabled": true, "stale": false, "priority": 20}
+            ],
+            "deployments": [
+                {"deployment_id": "d-ld", "offering_id": "o-ld", "connection_id": "c-1", "wire_model_id": "gpt-6-luna-decision", "priority": 1},
+                {"deployment_id": "d-gd", "offering_id": "o-gd", "connection_id": "c-1", "wire_model_id": "gemini-decision-1", "priority": 1},
+                {"deployment_id": "d-35", "offering_id": "o-35", "connection_id": "c-1", "wire_model_id": "gemini-3.5-flash", "priority": 2},
+                {"deployment_id": "d-36", "offering_id": "o-36", "connection_id": "c-1", "wire_model_id": "gemini-3.6-flash", "priority": 3},
+                {"deployment_id": "d-38", "offering_id": "o-38", "connection_id": "c-1", "wire_model_id": "gemini-3.8-flash", "priority": 10},
+                {"deployment_id": "d-ds", "offering_id": "o-ds", "connection_id": "c-1", "wire_model_id": "deepseek-v4.1-flash-1214", "priority": 20},
+                {"deployment_id": "d-muse", "offering_id": "o-muse", "connection_id": "c-1", "wire_model_id": "muse-ember-1.1", "priority": 20}
+            ],
+            "revocation_history": []
+        }))
+        .unwrap();
+
+        let routes = capability_routes_for_authority_with_intelligence(
+            &authority,
+            "text",
+            &["openai".to_owned()],
+            now,
+            Some(&aa),
+        )
+        .unwrap();
+        let ids: Vec<&str> = routes
+            .iter()
+            .filter_map(|r| r["model_id"].as_str())
+            .collect();
+        assert!(!ids.contains(&"gpt-6-luna-decision"));
+        assert!(!ids.contains(&"gemini-decision-1"));
+        assert_eq!(ids[0], "muse-ember-1.1");
+        assert_eq!(ids[1], "deepseek-v4.1-flash-1214");
+        assert_eq!(ids[2], "gemini-3.8-flash");
+        assert!(ids[3..].contains(&"gemini-3.6-flash"));
+        assert!(ids[3..].contains(&"gemini-3.5-flash"));
     }
 }

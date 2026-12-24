@@ -4,6 +4,7 @@
 pub mod aa_index;
 pub mod auto_discovery;
 pub mod candidate;
+pub mod capability_rank;
 pub mod catalog;
 pub mod catalog_overlay;
 pub mod cli_catalog;

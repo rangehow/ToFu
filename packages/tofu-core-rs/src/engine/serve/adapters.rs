@@ -4480,6 +4480,7 @@ pub struct StorageArtifactOffloader {
     pub(super) attempt_id: String,
     pub(super) seq: AtomicU64,
     pub(super) scratch_dir: Option<PathBuf>,
+    pub(super) scratch_dir_resolver: Option<Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>>,
 }
 
 impl StorageArtifactOffloader {
@@ -4498,11 +4499,20 @@ impl StorageArtifactOffloader {
             attempt_id: attempt_id.into(),
             seq: AtomicU64::new(1),
             scratch_dir: None,
+            scratch_dir_resolver: None,
         }
     }
 
     pub fn with_scratch_dir(mut self, scratch_dir: PathBuf) -> Self {
         self.scratch_dir = Some(scratch_dir);
+        self
+    }
+
+    pub fn with_lazy_scratch_dir(
+        mut self,
+        resolver: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    ) -> Self {
+        self.scratch_dir_resolver = Some(resolver);
         self
     }
 }
@@ -4598,7 +4608,13 @@ impl ArtifactOffloadPort for StorageArtifactOffloader {
         tool_name: &str,
         content: &str,
     ) -> Option<PathBuf> {
-        let dir = self.scratch_dir.as_deref()?;
+        let resolved;
+        let dir = if let Some(d) = self.scratch_dir.as_deref() {
+            d
+        } else {
+            resolved = self.scratch_dir_resolver.as_ref().and_then(|f| f())?;
+            resolved.as_path()
+        };
         super::super::context::ScratchArtifactOffloader::write_scratch_file(
             dir,
             tool_call_id,

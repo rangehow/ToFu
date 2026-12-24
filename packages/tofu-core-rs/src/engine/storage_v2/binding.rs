@@ -1129,6 +1129,18 @@ impl StorageV2DurableStore {
         self
     }
 
+    /// Seed the Turn-start empty-steer witness from a preloaded Turn document
+    /// at `rev` so Round 1 `take_steers()` can verify via metadata-only
+    /// `turn.get(include_projection=false)` instead of reading the full
+    /// projection payload when no steer has landed since attempt start.
+    pub fn with_initial_steers_empty_at_rev(self, rev: u64) -> Self {
+        *self
+            .steers_known_empty_at_rev
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(rev);
+        self
+    }
+
     fn background_queue_eligible(&self) -> bool {
         self.worker_claim.is_some()
             && self.flow_root_attempt_id.is_none()

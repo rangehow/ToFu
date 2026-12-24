@@ -283,7 +283,7 @@ pub struct ProductionToolPort {
     pub read_only_roots: Vec<PathBuf>,
     tool_output_scratch_dir: Option<PathBuf>,
     scratch: Option<ScratchBinding>,
-    scratch_lease: OnceLock<Result<ScratchLease, String>>,
+    scratch_lease: Arc<OnceLock<Result<ScratchLease, String>>>,
     #[cfg(unix)]
     working_files: Option<working_fact_files::TaskSources>,
     gateway_child_round_seq: AtomicU64,
@@ -406,7 +406,7 @@ impl ProductionToolPort {
             read_only_roots: Vec::new(),
             tool_output_scratch_dir: None,
             scratch: None,
-            scratch_lease: OnceLock::new(),
+            scratch_lease: Arc::new(OnceLock::new()),
             #[cfg(unix)]
             working_files: None,
             gateway_child_round_seq: AtomicU64::new(8_700_000),
@@ -738,6 +738,36 @@ impl ProductionToolPort {
             return env.first().map(|(_, p)| PathBuf::from(p));
         }
         None
+    }
+
+    /// Return a lazy scratch directory resolver sharing this port's single
+    /// `ScratchLease` slot so callers like `StorageArtifactOffloader` do not
+    /// touch FUSE disk or acquire a scratch directory before Round 1 unless
+    /// an artifact is actually offloaded.
+    pub fn lazy_scratch_dir_resolver(
+        &self,
+    ) -> Option<Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>> {
+        if let Some(dir) = &self.tool_output_scratch_dir {
+            let dir = dir.clone();
+            return Some(Arc::new(move || Some(dir.clone())));
+        }
+        match &self.scratch {
+            Some(ScratchBinding::Ready(root)) => {
+                let lease_slot = Arc::clone(&self.scratch_lease);
+                let root = Arc::clone(root);
+                let owner_user_id = self.owner_user_id;
+                let task_id = self.task_id.clone();
+                let workspace = self.workspace.clone();
+                Some(Arc::new(move || {
+                    let lease = lease_slot.get_or_init(|| {
+                        root.acquire(owner_user_id, &task_id, &workspace)
+                            .map_err(|error| format!("managed scratch unavailable: {error}"))
+                    });
+                    lease.as_ref().ok().map(|l| l.path().to_path_buf())
+                }))
+            }
+            _ => None,
+        }
     }
 
     /// Seed session-scoped `read_before_edit` state from prior conversation
@@ -1466,10 +1496,7 @@ impl ProductionToolPort {
 
 impl Drop for ProductionToolPort {
     fn drop(&mut self) {
-        let Some(binding) = self.scratch_lease.get_mut() else {
-            return;
-        };
-        let Ok(lease) = binding else {
+        let Some(Ok(lease)) = self.scratch_lease.get() else {
             return;
         };
         let live = self

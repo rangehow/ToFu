@@ -2488,12 +2488,26 @@ pub(super) fn run_autonomous_figure_workshop(
 
 fn is_affirmative_no_mismatch(entry: &str) -> bool {
     let low = entry.trim().to_ascii_lowercase();
-    low.is_empty()
+    if low.is_empty()
         || matches!(
             low.as_str(),
             "none" | "n/a" | "na" | "nil" | "no mismatches" | "no mismatch"
         )
-        || low.starts_with("no contradicting")
+    {
+        return true;
+    }
+    // Never filter entries that introduce an actual contradiction clause.
+    let has_adversative_defect = low.contains(" but ")
+        || low.contains(" however")
+        || low.contains(" contradicts ")
+        || low.contains(" invents ")
+        || low.contains(" absent from ");
+    if has_adversative_defect {
+        return false;
+    }
+    low.starts_with("no contradicting")
+        || low.starts_with("no directly contradictory")
+        || low.starts_with("no direct factual")
         || low.starts_with("no factual mismatch")
         || low.starts_with("no numerical mismatch")
         || low.starts_with("no mismatch")
@@ -2501,6 +2515,9 @@ fn is_affirmative_no_mismatch(entry: &str) -> bool {
         || low.starts_with("no inconsistencies")
         || low.starts_with("all values match")
         || low.starts_with("all numbers match")
+        || low.contains("consistently with the manuscript")
+        || low.contains("omissions rather than numerical contradictions")
+        || low.contains("omission rather than a numerical contradiction")
 }
 
 #[cfg(test)]
@@ -2512,7 +2529,19 @@ mod workshop_mismatch_filter_tests {
         assert!(is_affirmative_no_mismatch(
             "No contradicting EM numbers: all ToolHop values match the manuscript tables."
         ));
+        assert!(is_affirmative_no_mismatch(
+            "No directly contradictory numerical values are evident. Panel (b) agrees with the table."
+        ));
+        assert!(is_affirmative_no_mismatch(
+            "The figure reports all 19 pooled EM values consistently with the manuscript tables."
+        ));
+        assert!(is_affirmative_no_mismatch(
+            "The caption reports SubgoalR 37.4-38.0%, which is not plotted. These are omissions rather than numerical contradictions."
+        ));
         assert!(is_affirmative_no_mismatch("None"));
+        assert!(!is_affirmative_no_mismatch(
+            "All EM values match the tables, but scheduler-family coloring is not grounded."
+        ));
         assert!(!is_affirmative_no_mismatch(
             "Panel (b) labels fixed beta = 0.95 as 19.5% EM while the table shows 19.4%."
         ));

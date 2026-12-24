@@ -6665,6 +6665,7 @@
   "settings.editionQuoteSummaryLine": "{seats}석 · {years}년 · 좌석당 월 약 {perSeat}",
   "settings.editionQuoteTermLabel": "기간",
   "settings.editionQuoteTitle": "연구실 요금 예상",
+  "settings.editionOpenIssuerConsole": "라이선스 발급 콘솔 ↗",
   "settings.editionRefresh": "새로고침",
   "settings.editionReplaceLicense": "라이선스 코드 관리",
   "settings.editionRevokeDevice": "해제",

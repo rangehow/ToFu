@@ -6665,6 +6665,7 @@
   "settings.editionQuoteSummaryLine": "{seats} seats · {years} yr · about {perSeat}/seat/month",
   "settings.editionQuoteTermLabel": "Term",
   "settings.editionQuoteTitle": "Research Lab cost estimate",
+  "settings.editionOpenIssuerConsole": "Issuer Console ↗",
   "settings.editionRefresh": "Refresh",
   "settings.editionReplaceLicense": "Manage license code",
   "settings.editionRevokeDevice": "Revoke",

@@ -301,6 +301,16 @@ describe('settings/edition controller', () => {
     expect(document.getElementById('edStatsStrip')?.textContent).toContain(t('settings.editionUnlimited'));
     expect(document.querySelector('[data-feature="paper_studio_clean_export"] .ed-verdict')?.getAttribute('data-verdict')).toBe('allowed');
     expect(document.querySelector('[data-feature="cloud_channel_relay"] .ed-verdict')?.getAttribute('data-verdict')).toBe('allowed');
+    const adminLink = document.querySelector<HTMLAnchorElement>('[data-edition-admin-console]');
+    expect(adminLink?.getAttribute('href')).toBe('/admin');
+    ctrl.destroy();
+  });
+
+  it('hides the issuer console shortcut on commercial distribution builds', async () => {
+    const status = vi.fn(async () => sampleStatus('community', false));
+    const ctrl = createEditionPanelController({ status, activate: vi.fn(), deactivate: vi.fn() }, document);
+    await ctrl.refresh();
+    expect(document.querySelector('[data-edition-admin-console]')).toBeNull();
     ctrl.destroy();
   });
 });

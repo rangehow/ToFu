@@ -6665,6 +6665,7 @@
   "settings.editionQuoteSummaryLine": "Места: {seats} · Срок: {years} г. · около {perSeat}/место/мес.",
   "settings.editionQuoteTermLabel": "Срок",
   "settings.editionQuoteTitle": "Оценка стоимости для лаборатории",
+  "settings.editionOpenIssuerConsole": "Консоль лицензий ↗",
   "settings.editionRefresh": "Обновить",
   "settings.editionReplaceLicense": "Управление кодом лицензии",
   "settings.editionRevokeDevice": "Отозвать",

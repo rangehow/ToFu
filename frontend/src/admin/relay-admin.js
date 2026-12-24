@@ -473,9 +473,19 @@ import { _applyI18n, ready as i18nReady, t } from '../i18n';
     _applyI18n();
     const gate = document.getElementById('adminGate');
     const shell = document.getElementById('adminShell');
-    const ok = await _shouldShowAdminTabs();
+    let isMultiUser = false;
+    try {
+      const modeResp = await _api('/api/v4/auth/mode');
+      const mode = (modeResp && modeResp.data && modeResp.data.mode) || (modeResp && modeResp.mode);
+      isMultiUser = mode === 'multi-user';
+    } catch (_) {
+      isMultiUser = false;
+    }
+    const ok = isMultiUser && await _shouldShowAdminTabs();
     if (!ok) {
-      if (gate) gate.style.display = '';
+      // Only show the multi-user relay gate when running in multi-user mode;
+      // solo/private instances use the ToFu Studio Owner Commercial Console below.
+      if (gate) gate.style.display = isMultiUser ? '' : 'none';
       if (shell) shell.style.display = 'none';
       return;
     }

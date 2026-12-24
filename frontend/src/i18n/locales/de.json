@@ -6665,6 +6665,7 @@
   "settings.editionQuoteSummaryLine": "{seats} Plätze · {years} J. · ca. {perSeat}/Platz/Monat",
   "settings.editionQuoteTermLabel": "Laufzeit",
   "settings.editionQuoteTitle": "Kostenschätzung für Forschungslabore",
+  "settings.editionOpenIssuerConsole": "Lizenzkonsole ↗",
   "settings.editionRefresh": "Aktualisieren",
   "settings.editionReplaceLicense": "Lizenzcode verwalten",
   "settings.editionRevokeDevice": "Widerrufen",

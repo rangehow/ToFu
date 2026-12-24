@@ -1,0 +1,3409 @@
+  /api/v4/devices/permissions:
+    get:
+      operationId: api_v1_devices_v4_device_permissions_0_get
+      tags:
+      - capabilities
+      summary: The Home ceiling, device switch and effective permissions of the caller's devices
+      description: 'Shape: PermissionsListing in contracts/device_routing_v1.schema.json. Covers bridge
+        devices, confirmed registry nodes (even before their first poll), and stored ceilings; a device
+        without a ceiling is read-only.'
+      parameters: []
+      responses:
+        '200':
+          description: Permissions of every known device
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    description: Includes bridge devices, active registry nodes including before their
+                      first poll, and devices with stored ceilings. All rows carry the same authoritative
+                      owner revision.
+                    type: object
+                    required:
+                    - permissions
+                    - rev
+                    - liveness_window_s
+                    properties:
+                      permissions:
+                        type: object
+                        additionalProperties:
+                          type: object
+                          required:
+                          - node_id
+                          - home
+                          - device
+                          - effective
+                          - rev
+                          properties:
+                            node_id:
+                              type: string
+                              minLength: 1
+                              maxLength: 256
+                            home:
+                              description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers
+                                (packages/tofu-api-contracts/tests/api_contract.rs pins the equality).
+                              type: object
+                              required:
+                              - read
+                              - write
+                              - exec
+                              - gui
+                              - egress
+                              - codex_login
+                              properties:
+                                read:
+                                  type: boolean
+                                write:
+                                  type: boolean
+                                exec:
+                                  type: boolean
+                                gui:
+                                  type: boolean
+                                egress:
+                                  type: boolean
+                                codex_login:
+                                  type: boolean
+                              additionalProperties: false
+                            device:
+                              oneOf:
+                              - description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers
+                                  (packages/tofu-api-contracts/tests/api_contract.rs pins the equality).
+                                type: object
+                                required:
+                                - read
+                                - write
+                                - exec
+                                - gui
+                                - egress
+                                - codex_login
+                                properties:
+                                  read:
+                                    type: boolean
+                                  write:
+                                    type: boolean
+                                  exec:
+                                    type: boolean
+                                  gui:
+                                    type: boolean
+                                  egress:
+                                    type: boolean
+                                  codex_login:
+                                    type: boolean
+                                additionalProperties: false
+                              - type: 'null'
+                              description: null while this Home process has never received a poll from
+                                the node.
+                            effective:
+                              description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers
+                                (packages/tofu-api-contracts/tests/api_contract.rs pins the equality).
+                              type: object
+                              required:
+                              - read
+                              - write
+                              - exec
+                              - gui
+                              - egress
+                              - codex_login
+                              properties:
+                                read:
+                                  type: boolean
+                                write:
+                                  type: boolean
+                                exec:
+                                  type: boolean
+                                gui:
+                                  type: boolean
+                                egress:
+                                  type: boolean
+                                codex_login:
+                                  type: boolean
+                              additionalProperties: false
+                            rev:
+                              type: integer
+                              minimum: 0
+                          additionalProperties: false
+                      rev:
+                        type: integer
+                        minimum: 0
+                      liveness_window_s:
+                        const: 15
+                    additionalProperties: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '503':
+          description: Device policy storage unavailable; retry the read.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/devices/{node_id}/ceiling:
+    put:
+      operationId: api_v1_devices_v4_device_ceiling_1_put
+      tags:
+      - capabilities
+      summary: Set the Home permission ceiling of one of the caller's devices
+      description: 'Body: CeilingRequest; response: DevicePermissions plus execution (contracts/device_routing_v1.schema.json).
+        Effective permissions are this ceiling AND the device''s own switch; raising the ceiling never
+        raises the device. Requires expected_revision from a fresh permissions snapshot. Applies to running
+        Turns on their next device call.'
+      parameters:
+      - name: node_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Committed device permissions
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    required:
+                    - node_id
+                    - home
+                    - device
+                    - effective
+                    - rev
+                    - execution
+                    properties:
+                      node_id:
+                        type: string
+                        minLength: 1
+                        maxLength: 256
+                      home:
+                        description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers (packages/tofu-api-contracts/tests/api_contract.rs
+                          pins the equality).
+                        type: object
+                        required:
+                        - read
+                        - write
+                        - exec
+                        - gui
+                        - egress
+                        - codex_login
+                        properties:
+                          read:
+                            type: boolean
+                          write:
+                            type: boolean
+                          exec:
+                            type: boolean
+                          gui:
+                            type: boolean
+                          egress:
+                            type: boolean
+                          codex_login:
+                            type: boolean
+                        additionalProperties: false
+                      device:
+                        oneOf:
+                        - description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers
+                            (packages/tofu-api-contracts/tests/api_contract.rs pins the equality).
+                          type: object
+                          required:
+                          - read
+                          - write
+                          - exec
+                          - gui
+                          - egress
+                          - codex_login
+                          properties:
+                            read:
+                              type: boolean
+                            write:
+                              type: boolean
+                            exec:
+                              type: boolean
+                            gui:
+                              type: boolean
+                            egress:
+                              type: boolean
+                            codex_login:
+                              type: boolean
+                          additionalProperties: false
+                        - type: 'null'
+                      effective:
+                        description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers (packages/tofu-api-contracts/tests/api_contract.rs
+                          pins the equality).
+                        type: object
+                        required:
+                        - read
+                        - write
+                        - exec
+                        - gui
+                        - egress
+                        - codex_login
+                        properties:
+                          read:
+                            type: boolean
+                          write:
+                            type: boolean
+                          exec:
+                            type: boolean
+                          gui:
+                            type: boolean
+                          egress:
+                            type: boolean
+                          codex_login:
+                            type: boolean
+                        additionalProperties: false
+                      rev:
+                        type: integer
+                        minimum: 0
+                      execution:
+                        enum:
+                        - applied
+                        - refused
+                        - unavailable
+                        - not_split
+                    additionalProperties: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: 'stale_device_policy: reread device permissions'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Write outcome may be unknown; reread current policy, do not assume rollback.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - tiers
+              - expected_revision
+              properties:
+                expected_revision:
+                  type: integer
+                  minimum: 0
+                  description: Owner policy rev from a permissions read or successful write. Unversioned
+                    writes are rejected.
+                tiers:
+                  type: object
+                  properties:
+                    read:
+                      const: true
+                    write:
+                      type: boolean
+                    exec:
+                      type: boolean
+                    gui:
+                      type: boolean
+                    egress:
+                      type: boolean
+                    codex_login:
+                      type: boolean
+                  additionalProperties: false
+              additionalProperties: false
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/devices/defaults:
+    get:
+      operationId: api_v1_devices_v4_device_defaults_2_get
+      tags:
+      - capabilities
+      summary: The caller's default device per kind
+      description: 'Shape: DefaultsResponse in contracts/device_routing_v1.schema.json. A call that names
+        no device runs on the default of its kind.'
+      parameters: []
+      responses:
+        '200':
+          description: Default devices
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    required:
+                    - defaults
+                    - rev
+                    properties:
+                      defaults:
+                        type: object
+                        required:
+                        - computer
+                        - server
+                        - browser
+                        properties:
+                          computer:
+                            type:
+                            - string
+                            - 'null'
+                            minLength: 1
+                            maxLength: 256
+                          server:
+                            type:
+                            - string
+                            - 'null'
+                            minLength: 1
+                            maxLength: 256
+                          browser:
+                            type:
+                            - string
+                            - 'null'
+                            minLength: 1
+                            maxLength: 256
+                        additionalProperties: false
+                      rev:
+                        type: integer
+                        minimum: 0
+                    additionalProperties: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '503':
+          description: Device policy storage unavailable; retry the read.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+    put:
+      operationId: api_v1_devices_v4_update_device_defaults_3_put
+      tags:
+      - capabilities
+      summary: Mark or clear the caller's default device per kind
+      description: 'Body: DefaultsRequest (null clears, omitted kinds are unchanged); response: DefaultsWriteResponse.
+        computer and server name one of the caller''s nodes, browser one of the caller''s connected browser
+        clients.'
+      parameters: []
+      responses:
+        '200':
+          description: Committed device defaults
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    required:
+                    - defaults
+                    - rev
+                    - execution
+                    properties:
+                      defaults:
+                        type: object
+                        required:
+                        - computer
+                        - server
+                        - browser
+                        properties:
+                          computer:
+                            type:
+                            - string
+                            - 'null'
+                            minLength: 1
+                            maxLength: 256
+                          server:
+                            type:
+                            - string
+                            - 'null'
+                            minLength: 1
+                            maxLength: 256
+                          browser:
+                            type:
+                            - string
+                            - 'null'
+                            minLength: 1
+                            maxLength: 256
+                        additionalProperties: false
+                      rev:
+                        type: integer
+                        minimum: 0
+                      execution:
+                        enum:
+                        - applied
+                        - refused
+                        - unavailable
+                        - not_split
+                    additionalProperties: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Write outcome may be unknown; reread current policy, do not assume rollback.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                computer:
+                  type:
+                  - string
+                  - 'null'
+                  minLength: 1
+                  maxLength: 256
+                server:
+                  type:
+                  - string
+                  - 'null'
+                  minLength: 1
+                  maxLength: 256
+                browser:
+                  type:
+                  - string
+                  - 'null'
+                  minLength: 1
+                  maxLength: 256
+              additionalProperties: false
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources:
+    get:
+      operationId: resources_list
+      tags:
+      - capabilities
+      summary: The caller's Resource Fabric 2.0 projection (nodes, manifests, reachability, workspaces,
+        services, graph)
+      description: Projects the owner’s node registry, manifests, workspace bindings, and registered resources through the native Rust Resource Fabric. The projection omits edit configuration.
+      parameters: []
+      responses:
+        '200':
+          description: Resource Center 2.0 projection
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '503':
+          description: Resource inventory storage unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/observations:
+    get:
+      operationId: resource_observations_get
+      tags:
+      - capabilities
+      summary: Read compute, storage, runtime and network observations for one resource binding
+      description: Supply exactly one of node and workspace. The read samples Linux Home when selected and uses the latest stored report for other nodes. It does not probe remote nodes or open a route.
+      parameters:
+      - name: node
+        in: query
+        description: Registered node ID or unambiguous name
+        schema:
+          type: string
+          minLength: 1
+      - name: workspace
+        in: query
+        description: Registered workspace ID, unambiguous name or exact binding URI
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Scoped resource observations with report timestamps and freshness
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [evidence, nodes]
+                    properties:
+                      evidence:
+                        type: string
+                        enum: [resource_observations]
+                      workspace:
+                        type: string
+                      nodes:
+                        type: array
+                        items:
+                          type: object
+                          required: [node_id, name, online]
+                          properties:
+                            node_id:
+                              type: string
+                            name:
+                              type: string
+                            online:
+                              type: boolean
+                            report:
+                              type: object
+                              required: [source, observed_at, stale]
+                              properties:
+                                source:
+                                  type: string
+                                  enum: [local, native, ssh, service]
+                                observed_at:
+                                  type: number
+                                  description: Unix time in seconds
+                                stale:
+                                  type: boolean
+                                discovery_state:
+                                  type: string
+                                memory_source:
+                                  type: string
+                            compute:
+                              type: object
+                            storage:
+                              type: object
+                            runtimes:
+                              type: object
+                            network:
+                              type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid or ambiguous selector
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Scoped resource was not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Resource inventory unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/network-route:
+    get:
+      operationId: resource_network_route_get
+      tags: [capabilities]
+      summary: Check access to a shared network address from Home or a workspace
+      description: Uses current grants and recorded route evidence. It starts no probes or transfers. Access review selectors require the admin scope.
+      parameters:
+      - name: network
+        in: query
+        required: true
+        description: Exact public HTTP(S) URL or tofu service address
+        schema:
+          type: string
+          minLength: 1
+      - name: workspace
+        in: query
+        description: Optional workspace name, ID, or exact binding URI
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Route placement or required access review
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [evidence, network]
+                    properties:
+                      evidence:
+                        type: string
+                        enum: [authorized_resource_placement]
+                      network:
+                        type: object
+                        required: [consumer, target]
+                        properties:
+                          consumer: {type: string}
+                          target: {type: string}
+                          provider: {type: string}
+                          mode: {type: string, enum: [service_relay]}
+                          protocol: {type: string}
+                          state: {type: string, enum: [approval_required]}
+                          reason: {type: string}
+                          review_request: {type: object}
+                          offer_choices:
+                            type: array
+                            items: {type: object}
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid network address or workspace selector
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '401':
+          description: The caller lacks capabilities access
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '403':
+          description: Policy or authorization denies the shared route
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '404':
+          description: The requested workspace or service does not exist
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '409':
+          description: No authorized route is currently available to the consumer
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '501':
+          description: Shared network placement requires a Linux Home
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '503':
+          description: Resource inventory unavailable
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/workspace-move:
+    get:
+      operationId: resource_workspace_move_get
+      tags: [capabilities]
+      summary: Check a workspace move against its saved dependencies
+      description: Uses the saved requirements and the same read-only planner as chat. The returned review selectors require admin access.
+      parameters:
+      - name: workspace
+        in: query
+        required: true
+        description: Exact logical workspace binding root URI
+        schema: {type: string, minLength: 1}
+      - name: destination_node
+        in: query
+        description: Node ID or name. Omit to find an eligible destination.
+        schema: {type: string, minLength: 1}
+      - name: workspace_exec
+        in: query
+        description: Include explicit destination execution approval when available.
+        schema: {type: boolean}
+      responses:
+        '200':
+          description: Proposed binding, execution access, runtime and network readiness
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [evidence, workspace_move]
+                    properties:
+                      evidence: {type: string, enum: [proposed_workspace_move]}
+                      workspace_move:
+                        type: object
+                        required: [address, workspace_name, source, destination, execution]
+                        properties:
+                          address: {type: string}
+                          workspace_name: {type: string}
+                          source:
+                            type: object
+                            required: [node, name, path]
+                            properties:
+                              node: {type: string}
+                              name: {type: string}
+                              path: {type: string}
+                          destination:
+                            type: object
+                            required: [node, name, path]
+                            properties:
+                              node: {type: string}
+                              name: {type: string}
+                              path: {type: string}
+                          state: {type: string, enum: [network_approval_required]}
+                          register_destination: {type: boolean}
+                          execution: {type: object}
+                          runtimes: {type: object}
+                          network: {type: object}
+                          review_request: {type: object}
+                          recheck:
+                            $ref: '#/paths/~1api~1v4~1resources~1workspace-move/post/requestBody/content/application~1json/schema'
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+        '400':
+          description: Invalid workspace binding or destination selector
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '401':
+          description: The caller lacks capabilities access
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '403':
+          description: The caller or move is denied by policy
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '404':
+          description: The requested binding or destination does not exist
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '409':
+          description: No eligible destination is currently available
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '501':
+          description: Workspace move placement requires a Linux Home
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '503':
+          description: The workspace placement decision is unavailable
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+    post:
+      operationId: resource_workspace_move_recheck
+      tags: [capabilities]
+      summary: Recheck a pinned workspace move
+      description: Uses the same read-only planner with the checked source and destination and the original one-off requirements. It creates no review, grants no access, and copies no files.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [workspace_move]
+              additionalProperties: false
+              properties:
+                workspace_move:
+                  type: object
+                  required: [workspace, destination_node, destination_directory, placement_digest]
+                  additionalProperties: false
+                  properties:
+                    workspace: {type: string, description: Logical workspace binding root URI}
+                    destination_node: {type: string, description: Checked destination node ID}
+                    destination_directory: {type: string, description: Checked destination directory resource ID}
+                    placement_digest: {type: string, pattern: '^[a-f0-9]{64}$'}
+                    workspace_exec: {type: boolean}
+                runtimes:
+                  type: array
+                  items: {type: string}
+                  description: Override toolchains for this check. Omit to use the workspace defaults.
+                services:
+                  type: object
+                  additionalProperties: {type: string}
+                  description: Override service bindings for this check. Omit to use the workspace defaults.
+      responses:
+        '200': {$ref: '#/paths/~1api~1v4~1resources~1workspace-move/get/responses/200'}
+        '400': {$ref: '#/paths/~1api~1v4~1resources~1workspace-move/get/responses/400'}
+        '401': {$ref: '#/paths/~1api~1v4~1resources~1workspace-move/get/responses/401'}
+        '403': {$ref: '#/paths/~1api~1v4~1resources~1workspace-move/get/responses/403'}
+        '404': {$ref: '#/paths/~1api~1v4~1resources~1workspace-move/get/responses/404'}
+        '409': {$ref: '#/paths/~1api~1v4~1resources~1workspace-move/get/responses/409'}
+        '501': {$ref: '#/paths/~1api~1v4~1resources~1workspace-move/get/responses/501'}
+        '503': {$ref: '#/paths/~1api~1v4~1resources~1workspace-move/get/responses/503'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/colab:
+    get:
+      operationId: resources_colab_list
+      tags: [capabilities]
+      summary: List the owner’s Colab runtimes and available specifications
+      description: Uses the owner’s Google authorization. Runtime connection URLs and credentials stay on the server.
+      parameters: []
+      responses:
+        '200':
+          description: List the owner’s Colab runtimes and available specifications
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [configured, connected, builtin_available, mode]
+                    properties:
+                      configured: {type: boolean}
+                      connected: {type: boolean}
+                      builtin_available: {type: boolean}
+                      mode: {enum: [builtin, custom_byo]}
+                      byo_configured: {type: boolean}
+                      project_id: {type: [string, 'null']}
+                      client_type: {enum: [web, installed, null]}
+                      byo_client_id_preview: {type: [string, 'null']}
+                      reconnect: {type: boolean}
+                      suggested_redirect_uri: {type: string}
+                      redirect_uri: {type: [string, 'null']}
+                      client_id_preview: {type: [string, 'null']}
+                      flow_id: {type: [string, 'null']}
+                      pending: {type: boolean}
+                      oauth_error: {type: [object, 'null']}
+                      active_allocations:
+                        type: array
+                        items:
+                          type: object
+                          required: [id, runtime, outcome]
+                          properties:
+                            id: {type: string}
+                            outcome: {type: string}
+                            runtime:
+                              type: object
+                              required: [name, runtimeSpec, version]
+                              properties:
+                                name: {type: string}
+                                version: {type: string}
+                                runtimeSpec:
+                                  type: object
+                                  required: [variant, accelerator, shape]
+                                  properties:
+                                    variant: {type: string}
+                                    accelerator: {type: string}
+                                    shape: {type: string}
+                      runtimes:
+                        type: array
+                        items:
+                          type: object
+                          required: [name, runtimeSpec, version]
+                          properties:
+                            name: {type: string}
+                            version: {type: string}
+                            runtimeSpec:
+                              type: object
+                              required: [variant, accelerator, shape]
+                              properties:
+                                variant: {type: string}
+                                accelerator: {type: string}
+                                shape: {type: string}
+                      runtime_specs:
+                        type: array
+                        items:
+                          type: object
+                          required: [key, eligible]
+                          properties:
+                            eligible: {type: boolean}
+                            key:
+                              type: object
+                              required: [variant, accelerator, shape]
+                              properties:
+                                variant: {type: string}
+                                accelerator: {type: string}
+                                shape: {type: string}
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '409':
+          description: Colab needs recovery. COLAB_API_DISABLED provides a Google Cloud link.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Administrator access required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+    delete:
+      operationId: resources_colab_disconnect
+      tags: [capabilities]
+      summary: Remove the owner’s Colab authorization from Tofu
+      description: Clears the saved credential and any open authorization attempt for this Tofu owner.
+      parameters: []
+      responses:
+        '200':
+          description: Remove the owner’s Colab authorization from Tofu
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [connected]
+                    properties:
+                      connected: {type: boolean}
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '403':
+          description: Administrator access required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/colab/config:
+    get:
+      operationId: resources_colab_config
+      tags: [capabilities]
+      summary: Read Colab OAuth configuration and authorization status
+      description: Owner-local status only. The flow ID is a digest. Credentials, state and provider responses never leave the server.
+      parameters: []
+      responses:
+        '200':
+          description: Available clients and latest owner authorization
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [configured, connected, builtin_available, mode]
+                    properties:
+                      builtin_available: {type: boolean}
+                      mode: {enum: [builtin, custom_byo]}
+                      byo_configured: {type: boolean}
+                      project_id: {type: [string, 'null']}
+                      client_type: {enum: [web, installed, null]}
+                      byo_client_id_preview: {type: [string, 'null']}
+                      configured: {type: boolean}
+                      connected: {type: boolean}
+                      suggested_redirect_uri: {type: string}
+                      redirect_uri: {type: [string, 'null']}
+                      client_id_preview: {type: [string, 'null']}
+                      flow_id: {type: [string, 'null']}
+                      pending: {type: boolean}
+                      oauth_error:
+                        type: [object, 'null']
+                        properties:
+                          code: {type: string}
+                          reason: {type: string}
+                          expected_redirect_uri: {type: string}
+                          action_url: {type: string}
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '403':
+          description: Administrator access required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+    put:
+      operationId: resources_colab_configure
+      tags: [capabilities]
+      summary: Configure Google Colab OAuth client directly from the UI
+      description: Imports web or installed Google JSON or manual BYO credentials. Invalid input returns INVALID_CLIENT_CONFIG with reason or REDIRECT_URI_MISMATCH with expected_redirect_uri.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                project_id: {type: string}
+                web: {type: object}
+                installed: {type: object}
+                google_json:
+                  oneOf:
+                    - type: string
+                    - type: object
+                client_id: {type: string}
+                client_secret: {type: string}
+                redirect_uri: {type: string}
+      responses:
+        '200':
+          description: Colab OAuth client saved
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [configured, redirect_uri, client_id_preview]
+                    properties:
+                      configured: {type: boolean}
+                      project_id: {type: [string, 'null']}
+                      client_type: {enum: [web, installed]}
+                      redirect_uri: {type: string}
+                      client_id_preview: {type: string}
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid OAuth client payload
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Administrator access required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/colab/allocate:
+    post:
+      operationId: resources_colab_allocate
+      tags: [capabilities]
+      summary: Directly allocate or reuse a Google Colab runtime in one step
+      description: Reuses an existing compatible Colab runtime or starts a new eligible GPU/TPU/CPU runtime immediately without a separate approval draft round-trip.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                requirements:
+                  type: object
+                  properties:
+                    variant: {type: string}
+                    accelerator: {type: string}
+                    shape: {type: string}
+      responses:
+        '200':
+          description: Colab runtime allocated or reused
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [allocation_id, state]
+                    properties:
+                      allocation_id: {type: string}
+                      state: {type: string}
+                      outcome: {type: string}
+                      operation: {type: string}
+                      provider_code: {type: integer}
+                      runtime:
+                        type: object
+                      spec:
+                        type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '403':
+          description: Administrator access required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/colab/oauth/authorize:
+    post:
+      operationId: resources_colab_authorize
+      tags: [capabilities]
+      summary: Begin Google authorization for Colab
+      description: Returns an authorization URL bound to the authenticated owner and a one-time PKCE verifier.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mode: {enum: [builtin, custom_byo]}
+                popup: {type: boolean}
+      responses:
+        '200':
+          description: Begin Google authorization for Colab
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [authorization_url, flow_id]
+                    properties:
+                      flow_id: {type: string}
+                      authorization_url: {type: string, format: uri}
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '403':
+          description: Administrator access required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/colab/oauth/callback:
+    get:
+      operationId: resources_colab_authorize_callback
+      tags: [capabilities]
+      summary: Return from Google authorization for Colab
+      description: Requires the same authenticated owner who began authorization. The redirect carries no code or token. GET config reports the correlated result including ACCESS_DENIED_TEST_USER, REDIRECT_URI_MISMATCH and INVALID_CLIENT_CONFIG.
+      parameters:
+      - name: state
+        in: query
+        required: true
+        schema: {type: string, pattern: '^[a-f0-9]{64}$'}
+      - name: code
+        in: query
+        description: One-time Google authorization code on a successful callback
+        schema: {type: string}
+      - name: error
+        in: query
+        description: Provider result when the user denies or interrupts consent
+        schema: {type: string}
+      responses:
+        '303':
+          description: Return from Google authorization for Colab
+          headers:
+            Location:
+              schema: {type: string}
+        '403':
+          description: Administrator access required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/changes:
+    post:
+      operationId: resources_create_change
+      tags: [capabilities]
+      summary: Prepare an owner-scoped resource registration
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+              - type: object
+                required: [operation, host, user, host_key_sha256]
+                additionalProperties: false
+                properties:
+                  operation: {const: register_ssh}
+                  host: {type: string}
+                  user: {type: string}
+                  host_key_sha256: {type: string}
+                  port: {type: integer, minimum: 1, maximum: 65535}
+                  name: {type: string}
+                  known_hosts: {type: string}
+                  workspace_root: {type: string}
+              - type: object
+                required: [operation, name, endpoint]
+                additionalProperties: false
+                properties:
+                  operation: {const: register_service}
+                  name: {type: string}
+                  endpoint: {type: string}
+              - type: object
+                required: [operation, endpoint]
+                additionalProperties: false
+                properties:
+                  operation: {enum: [share_public_page, revoke_public_page, share_public_site, revoke_public_site]}
+                  endpoint: {type: string, format: uri}
+                  paired_nodes: {type: boolean}
+                  follow_delegated_providers:
+                    type: boolean
+                    description: Review current and future providers that delegate public web access to this Home.
+              - type: object
+                required: [operation, endpoint]
+                additionalProperties: false
+                properties:
+                  operation: {const: share_public_page_from_site}
+                  endpoint: {type: string, format: uri}
+                  follow_delegated_providers:
+                    type: boolean
+                    description: Inherit delegation from the existing Home-only site share when the placement review reports it.
+              - type: object
+                required: [operation, endpoint, scope, paired_nodes]
+                additionalProperties: false
+                properties:
+                  operation: {const: set_public_web_audience}
+                  endpoint: {type: string, format: uri}
+                  scope: {enum: [page, site]}
+                  paired_nodes:
+                    type: boolean
+                    description: Include paired nodes alongside Home. Retains the existing provider and delegation scope of this exact share.
+              - type: object
+                required: [operation, service_id, endpoint]
+                additionalProperties: false
+                properties:
+                  operation: {const: share_http_service}
+                  service_id: {type: string}
+                  endpoint: {type: string, format: uri}
+                  paired_nodes: {type: boolean}
+              - type: object
+                required: [operation, service_id]
+                additionalProperties: false
+                properties:
+                  operation: {const: share_named_service}
+                  service_id:
+                    type: string
+                    description: Advertised service ID or its tofu://service address.
+                  endpoint:
+                    type: string
+                    format: uri
+                    description: Exact advertised endpoint if several destinations use the same ID.
+                  offer_digest:
+                    type: string
+                    pattern: '^[a-f0-9]{64}$'
+                    description: Exact endpoint selection from a verified command placement. Copy the value from its review request when present.
+                  paired_nodes:
+                    type: boolean
+                    default: false
+                    description: Include paired nodes in addition to Home.
+              - type: object
+                required: [operation, service_id]
+                additionalProperties: false
+                properties:
+                  operation: {const: revoke_http_service}
+                  service_id: {type: string}
+              - type: object
+                required: [operation, service_id, endpoint]
+                additionalProperties: false
+                properties:
+                  operation: {const: share_tcp_service}
+                  service_id: {type: string}
+                  endpoint: {type: string, format: uri}
+                  audience: {enum: [paired_nodes, home_commands, home_and_paired_nodes], default: paired_nodes}
+              - type: object
+                required: [operation, service_id]
+                additionalProperties: false
+                properties:
+                  operation: {const: revoke_tcp_service}
+                  service_id: {type: string}
+              - type: object
+                required: [operation, service_id, destination_node]
+                additionalProperties: false
+                properties:
+                  operation: {const: move_service}
+                  service_id: {type: string, description: Approved service ID or its tofu://service address.}
+                  destination_node: {type: string, description: Paired node name or ID.}
+                  endpoint: {type: string, format: uri, description: Exact advertised endpoint when several offers or transports match.}
+              - type: object
+                required: [operation]
+                additionalProperties: false
+                properties:
+                  operation: {const: prepare_colab}
+                  requirements:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      variant: {type: string}
+                      accelerator: {type: string}
+                      shape: {type: string}
+              - type: object
+                required: [operation, name, workspace_root]
+                additionalProperties: false
+                properties:
+                  operation: {const: register_workspace}
+                  name: {type: string}
+                  workspace_root: {type: string}
+                  workspace_write: {type: boolean, default: false}
+                  workspace_exec: {type: boolean, default: false}
+                  native:
+                    type: object
+                    required: [node_id, root_id, filesystem_id]
+                    additionalProperties: false
+                    properties:
+                      node_id: {type: string}
+                      root_id: {type: string}
+                      filesystem_id: {type: string}
+              - type: object
+                required: [operation, paired_workspace]
+                additionalProperties: false
+                properties:
+                  operation: {const: register_workspace}
+                  paired_workspace:
+                    type: object
+                    required: [node]
+                    not: {required: [directory, directory_id]}
+                    additionalProperties: false
+                    properties:
+                      node: {type: string, description: Active paired node name or ID.}
+                      directory: {type: string, description: Advertised directory name or exact absolute path.}
+                      directory_id: {type: string, description: Advertised directory identity from the resource center.}
+                      name: {type: string, description: Optional workspace display name.}
+                      workspace_write: {type: boolean, default: false}
+                      workspace_exec: {type: boolean, default: false}
+              - type: object
+                required: [operation, workspace]
+                additionalProperties: false
+                properties:
+                  operation: {const: enable_workspace_execution}
+                  workspace: {type: string, description: "Registered writable workspace name, ID, or binding address."}
+                  alias: {type: string, description: Required when the workspace has no unambiguous default binding.}
+              - type: object
+                required: [operation, workspace_id, target_resource_id]
+                additionalProperties: false
+                properties:
+                  operation: {const: move_workspace}
+                  workspace_id: {type: string}
+                  alias: {type: string}
+                  target_resource_id: {type: string}
+              - type: object
+                required: [operation, selection]
+                additionalProperties: false
+                properties:
+                  operation: {const: move_workspace}
+                  selection:
+                    type: object
+                    required: [workspace, destination_node]
+                    not: {required: [destination_path, destination_directory]}
+                    additionalProperties: false
+                    properties:
+                      workspace: {type: string, description: "Registered workspace name, ID, or logical binding address."}
+                      destination_node: {type: string, description: Registered destination node name or ID.}
+                      destination_path: {type: string, description: Exact path to a registered or currently advertised destination directory.}
+                      destination_directory: {type: string, description: Registered or advertised directory name or ID.}
+                      alias: {type: string, description: Workspace binding alias when the workspace has several bindings.}
+      responses:
+        '201':
+          description: Resource change with its approval and settlement state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/ResourceChangeData'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid resource change
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Permission denied
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Resource change unavailable to this owner
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/changes/{change_id}:
+    get:
+      operationId: resources_read_change
+      tags: [capabilities]
+      summary: Review a resource change and its settlement status
+      parameters:
+      - name: change_id
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^rch-[a-f0-9]{32}$
+      responses:
+        '200':
+          description: Resource change with its approval and settlement state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/ResourceChangeData'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid resource change
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Permission denied
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Resource change unavailable to this owner
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/changes/{change_id}/prepare:
+    post:
+      operationId: resources_prepare_change
+      tags: [capabilities]
+      summary: Find reusable Colab compute or prepare a creation offer
+      parameters:
+      - name: change_id
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^rch-[a-f0-9]{32}$
+      responses:
+        '200':
+          description: Resource change with its approval and settlement state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/ResourceChangeData'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid resource change
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Permission denied
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Resource change unavailable to this owner
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: The Google grant or resource review does not allow this operation
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Google Colab could not confirm the result
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/changes/{change_id}/confirm:
+    post:
+      operationId: resources_confirm_change
+      tags: [capabilities]
+      summary: Confirm or reconcile a resource change
+      parameters:
+      - name: change_id
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^rch-[a-f0-9]{32}$
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                follow_delegated_providers:
+                  type: boolean
+                  description: Set to true to acknowledge a review covering current and future delegated public web providers.
+      responses:
+        '200':
+          description: Resource change with its approval and settlement state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/ResourceChangeData'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid resource change
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Permission denied
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Resource change unavailable to this owner
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: The Google grant or resource review does not allow this operation
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Google Colab could not confirm the result
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/hub:
+    get:
+      operationId: resources_hub_snapshot
+      tags:
+      - capabilities
+      summary: Unified Resource Hub snapshot aggregating nodes, compute/Colab, network, cloud drives, workspaces, subscriptions and connectors
+      description: Projects all owner-scoped ToFu resources into one normalized, filterable inventory without leaking credentials.
+      parameters:
+      - name: category
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [all, nodes, compute, storage, knowledge, network, subscriptions]
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Unified Resource Hub snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/hub/items:
+    get:
+      operationId: resources_hub_items_list
+      tags:
+      - capabilities
+      summary: List owner-registered custom resources (cloud drives, cloud compute, custom network endpoints)
+      parameters: []
+      responses:
+        '200':
+          description: Registered custom resource items
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+    post:
+      operationId: resources_hub_items_create
+      tags:
+      - capabilities
+      summary: Register a custom cloud drive, compute endpoint, or network resource
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '201':
+          description: Created resource item
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/hub/items/{item_id}:
+    get:
+      operationId: resources_hub_items_get
+      tags:
+      - capabilities
+      summary: Read one custom resource item
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Resource item
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+    patch:
+      operationId: resources_hub_items_patch
+      tags:
+      - capabilities
+      summary: Update a custom resource item
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Updated resource item
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+    delete:
+      operationId: resources_hub_items_delete
+      tags:
+      - capabilities
+      summary: Delete a custom resource item
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Deleted resource item
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/hub/discover:
+    get:
+      operationId: resources_hub_discover
+      tags:
+      - capabilities
+      summary: Discover locally available runtimes, inference servers, AList/rclone remotes, and cloud-drive sync folders
+      description: Read-only environment probe that surfaces opt-in resource candidates without auto-granting access or reading credentials.
+      parameters: []
+      responses:
+        '200':
+          description: Discovered local resource candidates
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/hub/probe-all:
+    post:
+      operationId: resources_hub_probe_all
+      tags:
+      - capabilities
+      summary: Concurrently probe connectivity, account health, and storage quotas across all enabled custom resources
+      parameters: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Batch probe summary and refreshed items
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/hub/items/{item_id}/probe:
+    post:
+      operationId: resources_hub_items_probe
+      tags:
+      - capabilities
+      summary: Probe connectivity or local mount reachability for a custom resource item
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Updated resource item with probe snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/hub/items/{item_id}/files:
+    get:
+      operationId: resources_hub_items_files_list
+      tags:
+      - capabilities
+      summary: List or search files inside a connected native cloud drive (Baidu, Quark, Aliyun, 123Pan, AList, WebDAV, S3/OSS, OneDrive, Dropbox) or mounted directory
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: path
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: Cloud drive directory listing or search results
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/hub/items/{item_id}/files/read:
+    post:
+      operationId: resources_hub_items_files_read
+      tags:
+      - capabilities
+      summary: Read or preview a file inside a connected cloud drive or mounted storage resource
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: File metadata and bounded UTF-8 text preview
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/hub/items/{item_id}/files/write:
+    post:
+      operationId: resources_hub_items_files_write
+      tags:
+      - capabilities
+      summary: Write a file or create a folder inside a writable cloud drive or mounted storage resource
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Write or mkdir confirmation receipt
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/hub/items/{item_id}/files/import-knowledge:
+    post:
+      operationId: resources_hub_items_files_import_knowledge
+      tags:
+      - capabilities
+      summary: Download a file or sync a folder from a connected cloud drive or mounted storage into the owner's Knowledge Base
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Knowledge Base import receipt
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/public-pages:
+    get:
+      operationId: resources_public_pages_list
+      tags:
+      - capabilities
+      summary: List active revocable public deliverable share links (network/public_page) for the authenticated owner
+      responses:
+        '200':
+          description: Owner public share links
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+    post:
+      operationId: resources_public_pages_create
+      tags:
+      - capabilities
+      summary: Publish a report, slide deck, video, or artifact deliverable as a revocable public share link (network/public_page)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '201':
+          description: Published public share link receipt
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/public-pages/{token}:
+    delete:
+      operationId: resources_public_pages_delete
+      tags:
+      - capabilities
+      summary: Revoke a published public deliverable share link
+      parameters:
+      - name: token
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Revocation confirmation
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/charter:
+    get:
+      operationId: resources_charter_get
+      tags:
+      - capabilities
+      summary: Read the effective global or project-scoped Resource Charter governing Lead and Worker resource utilization and free-supply failover
+      parameters:
+      - name: path
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Effective Resource Charter
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+    put:
+      operationId: resources_charter_put
+      tags:
+      - capabilities
+      summary: Update the global or project-scoped Resource Charter for Lead and Worker resource grants and free-supply routing strategy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Saved Resource Charter
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/supply/reset-health:
+    post:
+      operationId: resources_supply_reset_health
+      tags:
+      - capabilities
+      summary: Clear tripped circuit-breaker cooldowns on free or external intelligence supply entries
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Cleared supply circuit-breaker entries
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/gdrive:
+    get:
+      operationId: resources_gdrive_status
+      tags: [capabilities]
+      summary: Inspect Google Drive OAuth status and storage quota
+      responses:
+        '200':
+          description: Google Drive OAuth status and storage quota
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+    delete:
+      operationId: resources_gdrive_disconnect
+      tags: [capabilities]
+      summary: Remove the owner's Google Drive authorization from Tofu
+      responses:
+        '200':
+          description: Google Drive disconnected
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/gdrive/config:
+    put:
+      operationId: resources_gdrive_configure
+      tags: [capabilities]
+      summary: Configure Google Drive OAuth client directly from the UI
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Google Drive OAuth client saved
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/gdrive/oauth/authorize:
+    post:
+      operationId: resources_gdrive_authorize
+      tags: [capabilities]
+      summary: Begin Google authorization for Google Drive
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Authorization URL returned
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/gdrive/oauth/callback:
+    get:
+      operationId: resources_gdrive_authorize_callback
+      tags: [capabilities]
+      summary: Return from Google authorization for Google Drive
+      parameters:
+      - name: state
+        in: query
+        required: true
+        schema: {type: string}
+      - name: code
+        in: query
+        schema: {type: string}
+      - name: error
+        in: query
+        schema: {type: string}
+      responses:
+        '303':
+          description: Redirect back to Resources Google Drive panel
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/gdrive/files:
+    get:
+      operationId: resources_gdrive_files_list
+      tags: [capabilities]
+      summary: List or search files in connected Google Drive
+      parameters:
+      - name: folder_id
+        in: query
+        schema: {type: string}
+      - name: q
+        in: query
+        schema: {type: string}
+      - name: page_size
+        in: query
+        schema: {type: integer}
+      responses:
+        '200':
+          description: Drive file listing
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/gdrive/files/read:
+    post:
+      operationId: resources_gdrive_file_read
+      tags: [capabilities]
+      summary: Preview or export a file from connected Google Drive
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: File preview or exported text content
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/remote-access:
+    get:
+      operationId: resources_remote_access_status
+      tags: [capabilities]
+      summary: Inspect public tunnel status, Tailscale state, and mobile QR info
+      responses:
+        '200':
+          description: Remote access configuration, live tunnel state, and mobile QR payload
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/remote-access/config:
+    put:
+      operationId: resources_remote_access_configure
+      tags: [capabilities]
+      summary: Save public tunnel provider and credentials configuration
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Saved remote access configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/remote-access/install:
+    post:
+      operationId: resources_remote_access_install
+      tags: [capabilities]
+      summary: Download and install official cloudflared binary for public tunnels
+      responses:
+        '200':
+          description: Binary installation outcome
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/remote-access/start:
+    post:
+      operationId: resources_remote_access_start
+      tags: [capabilities]
+      summary: Start the configured outbound public tunnel
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Live tunnel runtime snapshot and connect payload
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/remote-access/stop:
+    post:
+      operationId: resources_remote_access_stop
+      tags: [capabilities]
+      summary: Stop the active outbound public tunnel
+      responses:
+        '200':
+          description: Stopped tunnel runtime snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/remote-access/mobile-link:
+    post:
+      operationId: resources_remote_access_mobile_link
+      tags: [capabilities]
+      summary: Mint a revocable mobile login link and QR code for the public URL
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '201':
+          description: One-time mobile browser login link + QR PNG and Android app deep link
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/devices/fabric:
+    get:
+      operationId: api_v1_devices_v4_device_fabric_4_get
+      tags:
+      - capabilities
+      summary: The caller's Resource Fabric 2.0 projection (nodes, manifests, reachability, workspaces,
+        services, graph)
+      description: Projects the owner’s node registry, manifests, workspace bindings, and registered resources through the native Rust Resource Fabric.
+      parameters: []
+      responses:
+        '200':
+          description: Resource Center 2.0 projection
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '503':
+          description: Resource inventory storage unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/devices/fabric/config:
+    put:
+      operationId: api_v1_devices_v4_update_device_fabric_config_5_put
+      tags:
+      - capabilities
+      summary: Update the caller's Resource Fabric registrations (SSH hosts, distributed workspaces, grants,
+        services, network exports)
+      description: Validates the full resulting inventory through the Rust tofu-fabric authority before
+        committing via storage CAS and publishing devices.changed.
+      parameters: []
+      responses:
+        '200':
+          description: Committed Resource Fabric configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Invalid fabric configuration or contract refusal
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Write outcome may be unknown; reread current policy, do not assume rollback.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/devices/fabric/ssh-hosts/{node_id}/discover:
+    post:
+      operationId: api_v1_devices_v4_discover_ssh_host_6_post
+      tags:
+      - capabilities
+      summary: Run basic read-only discovery on an owner-registered SSH host without installing ToFu
+      description: Executes the Rust tofu-fabric SSH discovery probe against the registered host, persists
+        the resulting NodeManifest snapshot and returns it.
+      parameters:
+      - name: node_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Discovered SSH host manifest
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '404':
+          description: SSH host not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: SSH host unreachable or tofu-fabric unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/private-hosts:
+    get:
+      operationId: api_v1_private_hosts_v4_list_private_hosts_0_get
+      tags:
+      - capabilities
+      summary: List internal-host allowlist entries
+      description: 'Returns ``{hosts: [...]}`` with ``host`` / ``label`` / ``enabled`` / ``updated_at``.
+        Nothing is redacted — a hostname is not a secret. Only ENABLED entries are exempted from the SSRF
+        guard.'
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+    post:
+      operationId: api_v1_private_hosts_v4_upsert_private_host_1_post
+      tags:
+      - capabilities
+      summary: Create or update an internal-host allowlist entry
+      description: 'Body: ``{host, label?, enabled?}``. ``host`` is normalized — a pasted URL, port, uppercase
+        or trailing dot are all accepted and reduced to the bare hostname. A BARE IP ADDRESS is rejected
+        with 400: internal load balancers rotate their address between lookups, so an IP entry silently
+        stops matching. New entries default to enabled. Takes effect immediately — no restart.'
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/private-hosts/{host}/toggle:
+    post:
+      operationId: api_v1_private_hosts_v4_toggle_private_host_2_post
+      tags:
+      - capabilities
+      summary: Enable/disable an internal-host allowlist entry
+      description: ''
+      parameters:
+      - name: host
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/private-hosts/{host}:
+    delete:
+      operationId: api_v1_private_hosts_v4_delete_private_host_3_delete
+      tags:
+      - capabilities
+      summary: Remove an internal-host allowlist entry
+      description: The host becomes unreachable again immediately (SSRF guard re-applies).
+      parameters:
+      - name: host
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/local-serve/hardware:
+    get:
+      operationId: api_v1_local_serve_v4_get_local_serve_hardware_0_get
+      tags:
+      - models
+      summary: Probe local hardware for model deployment
+      description: Live GPU/VRAM/RAM/disk snapshot of the machine hosting Tofu. Individual facets degrade
+        to null independently.
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - providers
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/local-serve/recommendations:
+    get:
+      operationId: api_v1_local_serve_v4_get_local_serve_recommendations_1_get
+      tags:
+      - models
+      summary: Rank the open-model catalog against local hardware
+      description: 'Returns catalog candidates (best variant/engine/fit tier/download command) plus a
+        cheap cloud API alternative when local hardware cannot comfortably run a capable model. Optional
+        ?purpose= filter: chat|coding|reasoning|vision|multilingual.'
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - providers
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/local-serve/deployments:
+    get:
+      operationId: api_v1_local_serve_v4_get_local_serve_deployments_2_get
+      tags:
+      - models
+      summary: List managed local deployments with live status
+      description: Owner-scoped ledger rows reconciled against reality (dead pids, orphaned installing/starting
+        rows); failed rows carry a structured diagnosis. Personal mode only.
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - providers
+      x-tofu-http-response-contract: tofu.api/v4

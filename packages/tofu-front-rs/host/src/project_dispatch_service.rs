@@ -76,8 +76,8 @@ pub const DISPATCH_SWEEP_TICK: Duration = Duration::from_secs(15);
 
 const HEAD_COLLECTION: &str = "head";
 const HEADS_ROOT_ID: &str = "root";
-const DAG_STATE_KEY: &str = "dagPump";
-const PROJECT_LIFECYCLE: &str = "projectLifecycle";
+use tofu_contracts::project_dispatch::HEAD_KEY_DAG_PUMP as DAG_STATE_KEY;
+use tofu_contracts::project_dispatch::HEAD_KEY_PROJECT_LIFECYCLE as PROJECT_LIFECYCLE;
 /// Head-state key of the last delivered coordinator wake (durable at-most-once).
 const WAKE_MARKER_KEY: &str = "dispatchLastWake";
 /// Bounded per-revision set of delivered wake markers so multiple distinct wakes

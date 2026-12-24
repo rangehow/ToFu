@@ -1,0 +1,1590 @@
+  /api/v4/research/lookup:
+    get:
+      operationId: api_v1_research_v4_research_lookup_0_get
+      tags:
+      - research
+      summary: Look up persisted auto-research artifacts by direction
+      description: Returns the survey markdown, the open-gap map, the accepted ideas and the full rejection
+        audit (with four-axis rubric scores) persisted for a research direction. Served from durable storage,
+        so it keeps working after the in-memory task has been TTL-swept or the server restarted — unlike
+        GET /api/v1/tasks/{id}, which is task-id addressed and in-memory only. An unresearched direction
+        is a 200 with found=false.
+      parameters:
+      - name: direction
+        in: query
+        required: true
+        schema:
+          type: string
+        description: The research direction (case/whitespace-insensitive).
+      - name: lang
+        in: query
+        schema:
+          type: string
+          default: en
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/research/list:
+    get:
+      operationId: api_v1_research_v4_research_list_1_get
+      tags:
+      - research
+      summary: List every research direction that has artifacts on disk
+      description: 'Newest first, with accepted/rejected counts. This exists because the persisted rows
+        are keyed by a ONE-WAY hash of the direction: without this index a user who forgot their exact
+        original wording could never reach their own artifacts again, which is indistinguishable from
+        the data having been deleted. The original text is recovered from the stored metadata.'
+      parameters:
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          default: 50
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/research/workspace:
+    get:
+      operationId: api_v1_research_v4_research_workspace_get_2_get
+      tags:
+      - research
+      summary: Load a versioned Research Foundry production workspace
+      description: Returns the direction-scoped experiment protocol, run ledger, claim/evidence map and
+        manuscript plan. A new direction returns the canonical empty workspace with revision zero.
+      parameters:
+      - name: direction
+        in: query
+        required: true
+        schema:
+          type: string
+      - name: lang
+        in: query
+        schema:
+          type: string
+          default: en
+      - name: history_cursor
+        in: query
+        description: 0 starts committed history; next_cursor selects an older bounded page.
+        schema:
+          type: integer
+          minimum: 0
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+    put:
+      operationId: api_v1_research_v4_research_workspace_put_3_put
+      tags:
+      - research
+      summary: Commit one Research Foundry workspace revision
+      description: Optimistic compare-and-swap. expected_revision must match the currently stored revision;
+        stale writers receive HTTP 409 and must reload rather than overwriting newer experiment evidence.
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/research/workspace/draft-protocol:
+    post:
+      operationId: api_v1_research_v4_research_workspace_draft_protocol_4_post
+      tags:
+      - research
+      summary: Draft a frozen experiment protocol from one accepted idea
+      description: One bounded, tool-less model call grounded in the persisted survey, open-gap map and
+        the selected accepted idea. The draft is a proposal for the owner to review; nothing is persisted
+        — authority stays with the versioned workspace PUT. Sync handler so the blocking model call runs
+        off the event loop.
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - direction
+              - idea_id
+              properties:
+                direction:
+                  type: string
+                lang:
+                  type: string
+                  enum:
+                  - en
+                  - zh
+                idea_id:
+                  type: string
+                model:
+                  type: string
+                source_task_id:
+                  type: string
+                  minLength: 1
+                  maxLength: 160
+                  description: Owned completed research task supplying the exact original evidence.
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/research/capabilities:
+    get:
+      operationId: api_v1_research_v4_research_capabilities_get_5_get
+      tags:
+      - research
+      summary: Discover live provider-neutral research capabilities
+      description: Projects every enabled MCP tool into a common research capability catalog. Suggestions
+        are descriptive only; execution requires an exact capability binding saved in the owner-scoped
+        workspace.
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/research/manuscript/scaffold:
+    post:
+      operationId: api_v1_research_v4_research_manuscript_scaffold_6_post
+      tags:
+      - research
+      summary: Create a bounded conference-paper LaTeX source tree
+      description: Adds missing source files without overwriting edited files, then commits with the same
+        optimistic revision guard as workspace PUT.
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/research/manuscript/source.zip:
+    get:
+      operationId: api_v1_research_v4_research_manuscript_export_7_get
+      tags:
+      - research
+      summary: Export the current normalized LaTeX source tree as ZIP
+      description: Streams only safe relative source paths from the owner workspace.
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/zip:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-raw-success-response: true
+  /api/v4/research/records:
+    get:
+      operationId: api_v1_research_v4_research_records_list_8_get
+      tags:
+      - research
+      summary: List durable Research run records
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/research/records/{task_id}:
+    get:
+      operationId: api_v1_research_v4_research_record_get_9_get
+      tags:
+      - research
+      summary: Reopen a durable Research run snapshot
+      description: An owned native run with a settled Survey synthesis includes survey_evidence in its detail.
+        Its semantic_assessment_pending status accompanies matching gap digests and original source span references.
+        Earlier pending candidates can have an empty references list.
+        Native Survey detail reports resumable when a scoped resident can queue an unwritten phase with no existing job.
+      parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/research/actions/{task_id}/observations:
+    get:
+      operationId: api_v1_research_v4_research_action_observations_10_get
+      tags:
+      - research
+      summary: Recover persisted experiment observation manifests
+      description: Owner-scoped read-only recovery after task loss; original parts and scientific verdicts
+        are not loaded.
+      parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 16
+          default: 8
+      - name: cursor
+        in: query
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/research/actions/{task_id}/effects:
+    get:
+      operationId: api_v1_research_v4_research_action_effects_11_get
+      tags:
+      - research
+      summary: Inspect durable Research tool intents and unresolved effects
+      description: Read-only owner-scoped recovery. Missing observations remain unknown; neither state
+        grants replay rights.
+      parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 16
+          default: 8
+      - name: cursor
+        in: query
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/research/actions/{task_id}/model-calls:
+    get:
+      operationId: api_v1_research_v4_research_model_calls_12_get
+      tags:
+      - research
+      summary: Inspect durable Research model call and usage checkpoints
+      description: Read-only logical dispatch accounting. Unknown usage stays unknown and replay is not
+        authorized.
+      parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 16
+          default: 8
+      - name: cursor
+        in: query
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/research/actions/{task_id}/terminal:
+    get:
+      operationId: api_v1_research_v4_research_action_terminal_13_get
+      tags:
+      - research
+      summary: Read a durable Research action settlement receipt
+      description: Owner-scoped terminal fact and committed workspace revision after task eviction; never
+        authorizes replay.
+      parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/research/actions/{task_id}/observations/{ordinal}/original:
+    get:
+      operationId: api_v1_research_v4_research_action_observation_original_14_get
+      tags:
+      - research
+      summary: Download a verified original experiment observation
+      description: Verifies all immutable parts before streaming UTF-8 text; no execution or scientific
+        verdict.
+      parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: ordinal
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            text/plain:
+              schema:
+                type: string
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-raw-success-response: true
+  /api/v4/research/records/{task_id}/resume:
+    post:
+      operationId: api_v1_research_v4_research_record_resume_15_post
+      tags:
+      - research
+      summary: Explicitly resume interrupted Research checkpoints
+      description: ''
+      parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/research/actions/{task_id}/resume:
+    post:
+      operationId: api_v1_research_v4_research_action_resume_16_post
+      tags:
+      - research
+      summary: Continue an owned interrupted Research action with its original budget
+      description: Selects the latest complete unpaid frontier. Proven process death, original workspace/tool
+        policy and complete retained usage are required. No historical tool is replayed.
+      parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties: {}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/research/actions/unfinished:
+    get:
+      operationId: api_v1_research_v4_research_unfinished_actions_17_get
+      tags:
+      - research
+      summary: Discover owned unfinished actions for a Research workspace
+      description: Read-only scoped metadata after registry loss. Unknown execution evidence remains unknown;
+        two candidates indicate ambiguity. Never authorizes replay.
+      parameters:
+      - name: direction
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 2000
+      - name: lang
+        in: query
+        schema:
+          type: string
+          enum:
+          - en
+          - zh
+          default: en
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4

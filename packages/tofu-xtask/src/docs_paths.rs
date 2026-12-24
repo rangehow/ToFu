@@ -472,7 +472,8 @@ fn catalog_errors_from_str(text: &str, tracked: &BTreeSet<String>) -> Result<Vec
             && path != "docs/AGENTS.md")
             || (path.starts_with("contracts/")
                 && (path.ends_with(".json") || path.ends_with(".yaml") || path.ends_with(".yml"))
-                && !path.starts_with("contracts/fixtures/"));
+                && !path.starts_with("contracts/fixtures/")
+                && !(path.starts_with("contracts/api_v1_paths/") && path.ends_with(".yaml")));
         if needs_catalog && !seen_entries.contains_key(path) {
             errors.push(format!(
                 "{CATALOG}: missing catalog entry for tracked authority/contract {path}"

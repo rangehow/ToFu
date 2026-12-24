@@ -1,0 +1,26 @@
+{
+  "contract": "tofu.api-v1-paths-manifest/v1",
+  "header": "header.yaml",
+  "shards": [
+    "core_and_pages.yaml",
+    "system_and_meta.yaml",
+    "conversations.yaml",
+    "project.yaml",
+    "project_dispatch.yaml",
+    "paper.yaml",
+    "research.yaml",
+    "channels.yaml",
+    "router_and_memory.yaml",
+    "orchestrations.yaml",
+    "tasks_and_agents.yaml",
+    "automations_and_scheduler.yaml",
+    "providers_and_auth.yaml",
+    "billing_and_users.yaml",
+    "media_and_motion.yaml",
+    "knowledge_and_tools.yaml",
+    "resources.yaml",
+    "desktop_and_browser.yaml",
+    "trading.yaml",
+    "v1_adapters.yaml"
+  ]
+}

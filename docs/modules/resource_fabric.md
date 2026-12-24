@@ -2260,7 +2260,7 @@ probes, concurrent health sweeps, or zero-config local discovery.
   with inline setup guides and console links; aggregated Tofu Knowledge Base
   (`knowledge.catalog`) and Messaging Channels (`channels.v1`) into live hub
   snapshots.
-- **Five new contracted HTTP APIs (`contracts/api_v1.paths.yaml`)**:
+- **Five new contracted HTTP APIs (`contracts/api_v1_paths/`)**:
   `GET /api/v4/resources/hub/discover` (read-only local port/Docker/rclone/sync
   folder auto-discovery, never auto-registering without owner opt-in),
   `POST /api/v4/resources/hub/probe-all` (concurrent batch health & quota probe),

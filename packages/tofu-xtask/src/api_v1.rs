@@ -39,7 +39,9 @@ use crate::names::{doc_text, rust_field_name, rust_string, rust_type_name};
 use tofu_api_contracts::route_registry::RouteRegistration;
 
 pub const CONTRACT: &str = "contracts/api_v1.yaml";
-pub const PATHS_CONTRACT: &str = "contracts/api_v1.paths.yaml";
+pub const PATHS_DIR: &str = "contracts/api_v1_paths";
+pub const PATHS_MANIFEST: &str = "contracts/api_v1_paths/manifest.json";
+pub const PATHS_CONTRACT: &str = PATHS_MANIFEST;
 pub const CONTRACT_ID: &str = "tofu.api-contract/v1";
 pub const RUST_OUTPUT: &str = "packages/tofu-api-contracts/src/generated_api_v1.rs";
 pub const INDEX_OUTPUT: &str = "contracts/api_endpoint_index_v1.json";
@@ -97,6 +99,101 @@ pub fn components_value() -> Result<Value, String> {
         category.insert(component.name.to_owned(), value);
     }
     Ok(Value::Object(components))
+}
+
+/// Assemble the sharded OpenAPI 3.1 paths source (`contracts/api_v1_paths/manifest.json`
+/// -> `header.yaml` + ordered domain shards + `# TOFU_OPENAPI_COMPONENTS`),
+/// rejecting orphaned shard files, duplicate shard names, or duplicate OpenAPI path keys.
+pub fn load_paths_source(root: &std::path::Path) -> Result<String, String> {
+    let manifest_path = root.join(PATHS_MANIFEST);
+    let manifest_text = std::fs::read_to_string(&manifest_path)
+        .map_err(|error| format!("{PATHS_MANIFEST}: {error}"))?;
+    let manifest: Value = serde_json::from_str(&manifest_text)
+        .map_err(|error| format!("{PATHS_MANIFEST}: {error}"))?;
+    let obj = object(&manifest, PATHS_MANIFEST)?;
+    if string(field(obj, "contract", PATHS_MANIFEST)?, "contract")?
+        != "tofu.api-v1-paths-manifest/v1"
+    {
+        return Err(format!(
+            "{PATHS_MANIFEST}: contract must be tofu.api-v1-paths-manifest/v1"
+        ));
+    }
+    let header_name = string(field(obj, "header", PATHS_MANIFEST)?, "header")?;
+    let shards_arr = array(field(obj, "shards", PATHS_MANIFEST)?, "shards")?;
+    if shards_arr.is_empty() {
+        return Err(format!("{PATHS_MANIFEST}: shards must be non-empty"));
+    }
+
+    let paths_dir = root.join(PATHS_DIR);
+    let mut listed = HashSet::new();
+    let validate_rel_yaml = |name: &str| -> Result<(), String> {
+        if !name.ends_with(".yaml")
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains("..")
+        {
+            return Err(format!("{PATHS_MANIFEST}: invalid shard filename {name:?}"));
+        }
+        Ok(())
+    };
+    validate_rel_yaml(header_name)?;
+    listed.insert(header_name.to_owned());
+
+    let mut shard_names = Vec::with_capacity(shards_arr.len());
+    for entry in shards_arr {
+        let name = string(entry, "shards[]")?;
+        validate_rel_yaml(name)?;
+        if !listed.insert(name.to_owned()) {
+            return Err(format!("{PATHS_MANIFEST}: duplicate shard entry {name:?}"));
+        }
+        shard_names.push(name);
+    }
+
+    // Reject orphaned *.yaml shards under contracts/api_v1_paths/ not listed in manifest.json.
+    for entry in std::fs::read_dir(&paths_dir).map_err(|error| format!("{PATHS_DIR}: {error}"))? {
+        let entry = entry.map_err(|error| format!("{PATHS_DIR}: {error}"))?;
+        let fname = entry.file_name();
+        let Some(fname_str) = fname.to_str() else {
+            continue;
+        };
+        if fname_str.ends_with(".yaml") && !listed.contains(fname_str) {
+            return Err(format!(
+                "{PATHS_DIR}/{fname_str}: unlisted shard file; add it to {PATHS_MANIFEST} or remove it"
+            ));
+        }
+    }
+
+    let mut combined = String::new();
+    let header_text = std::fs::read_to_string(paths_dir.join(header_name))
+        .map_err(|error| format!("{PATHS_DIR}/{header_name}: {error}"))?;
+    combined.push_str(&header_text);
+    if !combined.ends_with('\n') {
+        combined.push('\n');
+    }
+
+    let mut seen_paths = HashSet::new();
+    for shard in shard_names {
+        let shard_text = std::fs::read_to_string(paths_dir.join(shard))
+            .map_err(|error| format!("{PATHS_DIR}/{shard}: {error}"))?;
+        for line in shard_text.lines() {
+            if let Some(rest) = line.strip_prefix("  /") {
+                if let Some(path_key) = rest.strip_suffix(':') {
+                    let full = format!("/{path_key}");
+                    if !seen_paths.insert(full.clone()) {
+                        return Err(format!(
+                            "{PATHS_DIR}/{shard}: duplicate OpenAPI path {full:?} across shards"
+                        ));
+                    }
+                }
+            }
+        }
+        combined.push_str(&shard_text);
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+    }
+    combined.push_str("# TOFU_OPENAPI_COMPONENTS\n");
+    Ok(combined)
 }
 
 /// Load the hand-authored paths document with components injected from the
@@ -1131,10 +1228,47 @@ mod tests {
     #[test]
     fn committed_api_yaml_is_rendered_from_paths_and_components() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let paths = std::fs::read_to_string(root.join(PATHS_CONTRACT)).expect("api paths source");
+        let paths = load_paths_source(&root).expect("api paths shards");
         let generated = render_yaml(&paths).expect("render api yaml");
         let committed = std::fs::read_to_string(root.join(CONTRACT)).expect("generated api yaml");
         assert_eq!(committed, generated);
+    }
+
+    #[test]
+    fn sharded_paths_loader_rejects_orphan_shards_and_duplicate_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths_dir = dir.path().join(PATHS_DIR);
+        std::fs::create_dir_all(&paths_dir).unwrap();
+        std::fs::write(
+            paths_dir.join("header.yaml"),
+            "openapi: 3.1.0\nx-tofu-contract: tofu.api-contract/v1\npaths:\n",
+        )
+        .unwrap();
+        std::fs::write(
+            paths_dir.join("a.yaml"),
+            "  /api/v4/demo:\n    get:\n      responses: {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            paths_dir.join("b.yaml"),
+            "  /api/v4/demo:\n    post:\n      responses: {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            paths_dir.join("manifest.json"),
+            r#"{"contract":"tofu.api-v1-paths-manifest/v1","header":"header.yaml","shards":["a.yaml"]}"#,
+        )
+        .unwrap();
+        let orphan_err = load_paths_source(dir.path()).unwrap_err();
+        assert!(orphan_err.contains("unlisted shard file"), "{orphan_err}");
+
+        std::fs::write(
+            paths_dir.join("manifest.json"),
+            r#"{"contract":"tofu.api-v1-paths-manifest/v1","header":"header.yaml","shards":["a.yaml","b.yaml"]}"#,
+        )
+        .unwrap();
+        let dup_err = load_paths_source(dir.path()).unwrap_err();
+        assert!(dup_err.contains("duplicate OpenAPI path"), "{dup_err}");
     }
 
     #[test]

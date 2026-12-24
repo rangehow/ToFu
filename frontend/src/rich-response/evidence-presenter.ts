@@ -357,7 +357,17 @@ function buildMediaStripElement(
     const status = doc.createElement('span');
     status.className = 'rich-media-status';
     status.setAttribute('role', 'status');
-    status.textContent = text('rich.loading', 'Loading image…');
+    const message = doc.createElement('span');
+    message.textContent = text('rich.loading', 'Loading image…');
+    status.append(message);
+    if (item.assetId && /^[A-Za-z0-9_-]+$/.test(item.assetId)) {
+      const download = doc.createElement('a');
+      const path = `/api/response-assets/${item.assetId}`;
+      download.href = ports.resolveMediaUrl?.(path) ?? path;
+      download.download = '';
+      download.textContent = text('rich.download', 'Download');
+      status.append(' ', download);
+    }
     frame.append(status);
 
     const abort = new AbortController();
@@ -385,7 +395,8 @@ function buildMediaStripElement(
       img.className = 'rich-media-img';
       img.alt = item.alt;
       img.decoding = 'async';
-      img.loading = 'lazy';
+      // Hidden until load: lazy images may never get a layout box to intersect.
+      img.loading = 'eager';
       img.hidden = true;
       imgEl = img;
       if (isObjectUrl) objectUrl = src;
@@ -400,7 +411,7 @@ function buildMediaStripElement(
         if (abort.signal.aborted || imgEl !== img) return;
         img.hidden = true;
         status.hidden = false;
-        status.textContent = text('rich.imageError', 'Image unavailable.');
+        message.textContent = text('rich.imageError', 'Image unavailable.');
       };
       const openPreview = () => {
         if (img.hidden) return;
@@ -449,14 +460,14 @@ function buildMediaStripElement(
         } catch {
           if (!abort.signal.aborted) {
             status.hidden = false;
-            status.textContent = text('rich.imageError', 'Image unavailable.');
+            message.textContent = text('rich.imageError', 'Image unavailable.');
           }
         }
       } else if (item.url) {
         const resolved = ports.resolveMediaUrl?.(item.url) ?? item.url;
         mountImg(resolved, false);
       } else {
-        status.textContent = text('rich.imageError', 'Image unavailable.');
+        message.textContent = text('rich.imageError', 'Image unavailable.');
       }
     };
 

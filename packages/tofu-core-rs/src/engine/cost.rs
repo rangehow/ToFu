@@ -263,6 +263,308 @@ impl TurnUsageTotals {
         self.rounds > 0 || self.compaction.rounds > 0
     }
 
+    /// Highest recorded `round` number across `api_rounds`, falling back to
+    /// `self.rounds`. Keeps Turn-level round labels and timing spans monotonic
+    /// when a successor Attempt adopts prior rounds across restart/resume hops.
+    pub fn max_recorded_round(&self) -> u32 {
+        self.api_rounds
+            .iter()
+            .filter_map(|row| row.get("round").and_then(Value::as_u64))
+            .max()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(self.rounds)
+    }
+
+    /// Rehydrate cumulative Turn usage, `api_rounds`, `last_round_usage`, and
+    /// serving attribution from a durable Turn projection across resume hops.
+    ///
+    /// Prefers `projection.apiRounds` so every prior round's original timestamp,
+    /// provider attribution, and frozen cost quote survives verbatim (including
+    /// rows compacted by `slim_terminal_projection`), and falls back cleanly to
+    /// aggregate `projection.usage` when `apiRounds` is absent or empty.
+    pub fn from_projection(projection: &Map<String, Value>) -> Self {
+        let mut totals = Self::default();
+        let proj_usage = projection.get("usage").and_then(Value::as_object);
+        let proj_cost = projection.get("cost").and_then(Value::as_object);
+
+        let api_rows: Vec<&Value> = projection
+            .get("apiRounds")
+            .and_then(Value::as_array)
+            .map(|rows| rows.iter().filter(|row| row.is_object()).collect())
+            .unwrap_or_default();
+
+        if !api_rows.is_empty() {
+            for row in api_rows {
+                let Some(row_obj) = row.as_object() else {
+                    continue;
+                };
+                let raw_usage = row_obj.get("usage").unwrap_or(&Value::Null);
+                let mut counts = extract_usage_counts(raw_usage);
+                if counts == RoundTokenCounts::default() {
+                    if let Some(cost_obj) = row_obj.get("cost").and_then(Value::as_object) {
+                        counts.input_tokens = cost_obj
+                            .get("totalInputTokens")
+                            .or_else(|| cost_obj.get("inputTokens"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        counts.output_tokens = cost_obj
+                            .get("outputTokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        counts.cache_read_tokens = cost_obj
+                            .get("cacheReadTokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        counts.cache_write_tokens = cost_obj
+                            .get("cacheWriteTokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        counts.thinking_tokens = cost_obj
+                            .get("thinkingTokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                    }
+                }
+                let round_cost_usd = row_obj
+                    .get("cost")
+                    .and_then(|c| c.get("costUsd"))
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .or_else(|| {
+                        raw_usage
+                            .get("cost_usd")
+                            .or_else(|| raw_usage.get("costUsd"))
+                            .or_else(|| raw_usage.get("total_cost_usd"))
+                            .or_else(|| raw_usage.get("estimated_cost_usd"))
+                            .and_then(Value::as_f64)
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                    })
+                    .unwrap_or(0.0);
+
+                totals.rounds = totals.rounds.saturating_add(1);
+                totals.input_tokens = totals.input_tokens.saturating_add(counts.input_tokens);
+                totals.output_tokens = totals.output_tokens.saturating_add(counts.output_tokens);
+                totals.cache_read_tokens = totals
+                    .cache_read_tokens
+                    .saturating_add(counts.cache_read_tokens);
+                totals.cache_write_tokens = totals
+                    .cache_write_tokens
+                    .saturating_add(counts.cache_write_tokens);
+                totals.thinking_tokens = totals
+                    .thinking_tokens
+                    .saturating_add(counts.thinking_tokens);
+                totals.estimated_cost_usd = py_round(totals.estimated_cost_usd + round_cost_usd, 6);
+
+                if let Some(elapsed) = raw_usage.get("stream_elapsed_ms").and_then(Value::as_u64) {
+                    totals.llm_elapsed_ms = totals.llm_elapsed_ms.saturating_add(elapsed);
+                }
+                if totals.first_ttft_ms.is_none() {
+                    if let Some(ttft) = raw_usage
+                        .get("ttft_ms")
+                        .or_else(|| raw_usage.get("ttftMs"))
+                        .and_then(Value::as_u64)
+                    {
+                        totals.first_ttft_ms = Some(ttft);
+                    }
+                }
+                if raw_usage.get("estimated") == Some(&Value::Bool(true)) {
+                    totals.estimated = true;
+                }
+
+                let tag = row_obj.get("tag").and_then(Value::as_str).unwrap_or("");
+                let kind = row_obj.get("kind").and_then(Value::as_str).unwrap_or("");
+                if tag.eq_ignore_ascii_case("SUMMARY") {
+                    totals.compaction.record(counts, round_cost_usd);
+                }
+                let compaction = kind.eq_ignore_ascii_case("compaction") || is_compaction_tag(tag);
+                let discarded = is_discarded_tag(tag);
+                if !compaction && !discarded {
+                    if let Some(model) = non_empty_str(row_obj, "model") {
+                        totals.last_model = Some(model.to_owned());
+                    }
+                    if let Some(pid) = non_empty_str(row_obj, "providerId")
+                        .or_else(|| non_empty_str(row_obj, "provider_id"))
+                    {
+                        totals.last_provider_id = Some(pid.to_owned());
+                    }
+                }
+                totals.api_rounds.push(row.clone());
+            }
+
+            if let Some(u) = proj_usage {
+                if u.get("estimated") == Some(&Value::Bool(true)) {
+                    totals.estimated = true;
+                }
+                if let Some(elapsed) = u.get("stream_elapsed_ms").and_then(Value::as_u64) {
+                    totals.llm_elapsed_ms = totals.llm_elapsed_ms.max(elapsed);
+                }
+            }
+        } else if let Some(u) = proj_usage.filter(|u| !u.is_empty()) {
+            let u_val = Value::Object(u.clone());
+            let mut counts = extract_usage_counts(&u_val);
+            if counts.input_tokens == 0 {
+                counts.input_tokens = u.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
+            }
+            if counts.output_tokens == 0 {
+                counts.output_tokens = u.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
+            }
+            if counts.cache_read_tokens == 0 {
+                counts.cache_read_tokens = u
+                    .get("cacheReadTokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+            }
+            if counts.cache_write_tokens == 0 {
+                counts.cache_write_tokens = u
+                    .get("cacheWriteTokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+            }
+            if counts.thinking_tokens == 0 {
+                counts.thinking_tokens =
+                    u.get("thinkingTokens").and_then(Value::as_u64).unwrap_or(0);
+            }
+            let cost_usd = u
+                .get("estimatedCostUsd")
+                .or_else(|| u.get("cost_usd"))
+                .or_else(|| u.get("costUsd"))
+                .or_else(|| proj_cost.and_then(|c| c.get("costUsd")))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0);
+            let explicit_rounds = u
+                .get("rounds")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            let has_measured = counts.input_tokens > 0
+                || counts.output_tokens > 0
+                || counts.cache_read_tokens > 0
+                || counts.cache_write_tokens > 0
+                || counts.thinking_tokens > 0
+                || cost_usd > 0.0;
+            totals.rounds = if explicit_rounds > 0 {
+                explicit_rounds
+            } else if has_measured {
+                1
+            } else {
+                0
+            };
+            totals.input_tokens = counts.input_tokens;
+            totals.output_tokens = counts.output_tokens;
+            totals.cache_read_tokens = counts.cache_read_tokens;
+            totals.cache_write_tokens = counts.cache_write_tokens;
+            totals.thinking_tokens = counts.thinking_tokens;
+            totals.estimated_cost_usd = py_round(cost_usd, 6);
+            totals.llm_elapsed_ms = u
+                .get("stream_elapsed_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            totals.estimated = u.get("estimated") == Some(&Value::Bool(true));
+            if let Some(comp) = u.get("compactionUsage").and_then(Value::as_object) {
+                totals.compaction = CompactionUsageTotals {
+                    rounds: comp
+                        .get("rounds")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(0),
+                    input_tokens: comp.get("inputTokens").and_then(Value::as_u64).unwrap_or(0),
+                    output_tokens: comp
+                        .get("outputTokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    cache_read_tokens: comp
+                        .get("cacheReadTokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    cache_write_tokens: comp
+                        .get("cacheWriteTokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    thinking_tokens: comp
+                        .get("thinkingTokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    estimated_cost_usd: comp
+                        .get("estimatedCostUsd")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .unwrap_or(0.0),
+                };
+            }
+        }
+
+        if let Some(lru) = projection
+            .get("lastRoundUsage")
+            .filter(|v| v.is_object())
+            .cloned()
+        {
+            if totals.last_model.is_none() {
+                totals.last_model = lru
+                    .as_object()
+                    .and_then(|m| non_empty_str(m, "model"))
+                    .map(str::to_owned);
+            }
+            if totals.last_provider_id.is_none() {
+                totals.last_provider_id = lru
+                    .as_object()
+                    .and_then(|m| non_empty_str(m, "providerId"))
+                    .map(str::to_owned);
+            }
+            totals.last_round_usage = Some(lru);
+        }
+        if totals.last_model.is_none() {
+            totals.last_model = non_empty_str(projection, "model").map(str::to_owned);
+        }
+        if totals.last_provider_id.is_none() {
+            totals.last_provider_id = non_empty_str(projection, "providerId")
+                .or_else(|| non_empty_str(projection, "provider_id"))
+                .map(str::to_owned);
+        }
+
+        totals
+    }
+
+    /// Fold all `round_usage` events from a source Attempt's durable task event
+    /// log. Serves as a fallback when a projection lacks rounds committed in
+    /// the immediate source Attempt's log.
+    pub fn from_round_usage_events(events: &[Value]) -> Self {
+        let mut usage = Self::default();
+        for row in events {
+            let event = row.get("event").unwrap_or(row);
+            if event.get("type").and_then(Value::as_str) != Some("round_usage") {
+                continue;
+            }
+            let Some(raw_usage) = event.get("usage").filter(|v| v.is_object()) else {
+                continue;
+            };
+            let round_num = event
+                .get("roundNum")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or_else(|| usage.rounds.saturating_add(1));
+            let model = event.get("model").and_then(Value::as_str).unwrap_or("");
+            let default_tag = format!("R{round_num}");
+            let tag = event
+                .get("tag")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&default_tag);
+            let prev_cost = usage.estimated_cost_usd;
+            let _ = usage.record_round(round_num, model, tag, raw_usage);
+            if let Some(paid) = raw_usage
+                .get("estimated_cost_usd")
+                .and_then(Value::as_f64)
+                .filter(|amount| amount.is_finite() && *amount >= 0.0)
+            {
+                if (usage.estimated_cost_usd - prev_cost).abs() < 1e-12 && paid > 0.0 {
+                    usage.estimated_cost_usd = py_round(prev_cost + paid, 6);
+                }
+            }
+        }
+        usage
+    }
+
     /// Record one accepted model round and return the contracted `round_usage`
     /// event payload (`tofu_contracts::generated_events_v1::RoundUsageEvent`).
     pub fn record_round(
@@ -810,5 +1112,141 @@ mod tests {
         assert_eq!(proj["compactionUsage"]["rounds"], 1);
         assert_eq!(proj["compactionUsage"]["inputTokens"], 8000);
         assert_eq!(proj["compactionUsage"]["cacheReadTokens"], 2000);
+    }
+
+    #[test]
+    fn rehydrates_full_usage_api_rounds_and_cost_from_persisted_projection_including_slimmed_rows()
+    {
+        let mut attempt1 = TurnUsageTotals::default();
+        attempt1.record_round(
+            1,
+            "deepseek-v4.1-flash-1214",
+            "R1",
+            &json!({
+                "prompt_tokens": 50_000,
+                "completion_tokens": 1_200,
+                "prompt_tokens_details": {"cached_tokens": 40_000},
+                "reasoning_tokens": 400,
+                "stream_elapsed_ms": 8_500,
+                "ttft_ms": 1_800,
+                "_dispatch": {
+                    "model": "deepseek-v4.1-flash",
+                    "provider_id": "opencode_go",
+                    "key_tail": "5dok",
+                    "subscription_provider": "opencode_go",
+                    "account_id": "oa_test"
+                }
+            }),
+        );
+        attempt1.record_round(
+            1,
+            "deepseek-v4.1-flash-1214",
+            "SUMMARY",
+            &json!({
+                "prompt_tokens": 6_000,
+                "completion_tokens": 500,
+                "stream_elapsed_ms": 2_100,
+            }),
+        );
+        // Simulate terminal projection slimming stripping `cost.pricingSnapshot`
+        // and `usage._dispatch` on Attempt 1's settled `apiRounds`.
+        let mut slimmed_rounds = attempt1.api_rounds.clone();
+        for row in &mut slimmed_rounds {
+            if let Some(cost_obj) = row.get_mut("cost").and_then(Value::as_object_mut) {
+                cost_obj.remove("pricingSnapshot");
+            }
+            if let Some(usage_obj) = row.get_mut("usage").and_then(Value::as_object_mut) {
+                usage_obj.retain(|k, _| !k.starts_with('_'));
+            }
+        }
+        let proj = json!({
+            "usage": attempt1.to_projection_json(),
+            "apiRounds": slimmed_rounds,
+            "cost": attempt1.settled_cost(Some("deepseek-v4.1-flash-1214"), Some("opencode_go")).unwrap(),
+            "lastRoundUsage": attempt1.last_round_usage.clone().unwrap(),
+            "model": "deepseek-v4.1-flash-1214",
+            "providerId": "opencode_go",
+        });
+
+        let mut resumed = TurnUsageTotals::from_projection(proj.as_object().unwrap());
+        assert_eq!(resumed.rounds, 2);
+        assert_eq!(resumed.max_recorded_round(), 1);
+        assert_eq!(resumed.input_tokens, 56_000);
+        assert_eq!(resumed.output_tokens, 1_700);
+        assert_eq!(resumed.cache_read_tokens, 40_000);
+        assert_eq!(resumed.thinking_tokens, 400);
+        assert_eq!(resumed.llm_elapsed_ms, 10_600);
+        assert_eq!(resumed.first_ttft_ms, Some(1_800));
+        assert_eq!(resumed.compaction.rounds, 1);
+        assert_eq!(resumed.compaction.input_tokens, 6_000);
+        assert_eq!(resumed.api_rounds.len(), 2);
+        assert_eq!(
+            resumed.last_model.as_deref(),
+            Some("deepseek-v4.1-flash-1214")
+        );
+        assert_eq!(resumed.last_provider_id.as_deref(), Some("opencode_go"));
+
+        // Attempt 2 appends its round on top of rehydrated Attempt 1 totals.
+        resumed.record_round(
+            2,
+            "deepseek-v4.1-flash-1214",
+            "R2",
+            &json!({
+                "prompt_tokens": 52_000,
+                "completion_tokens": 900,
+                "prompt_tokens_details": {"cached_tokens": 48_000},
+                "reasoning_tokens": 300,
+                "stream_elapsed_ms": 6_400,
+                "ttft_ms": 1_500,
+                "_dispatch": {
+                    "model": "deepseek-v4.1-flash",
+                    "provider_id": "opencode_go",
+                    "key_tail": "5dok"
+                }
+            }),
+        );
+        assert_eq!(resumed.rounds, 3);
+        assert_eq!(resumed.max_recorded_round(), 2);
+        assert_eq!(resumed.input_tokens, 108_000);
+        assert_eq!(resumed.output_tokens, 2_600);
+        assert_eq!(resumed.cache_read_tokens, 88_000);
+        assert_eq!(resumed.thinking_tokens, 700);
+        assert_eq!(resumed.llm_elapsed_ms, 17_000);
+        assert_eq!(resumed.first_ttft_ms, Some(1_800));
+        assert_eq!(resumed.api_rounds.len(), 3);
+        let folded = resumed
+            .settled_cost(Some("deepseek-v4.1-flash-1214"), Some("opencode_go"))
+            .expect("folded cost across resumed attempts");
+        assert_eq!(folded["pricingSnapshot"]["rounds"], json!(3));
+        assert_eq!(folded["totalInputTokens"], json!(108_000));
+        assert_eq!(folded["cacheReadTokens"], json!(88_000));
+        assert_eq!(folded["outputTokens"], json!(2_600));
+        assert!(folded["costCny"].as_f64().unwrap_or(0.0) > 0.0);
+
+        // Fallback when `apiRounds` is absent (legacy usage-only projection).
+        let legacy_proj = json!({
+            "usage": {
+                "rounds": 4,
+                "inputTokens": 12_000,
+                "outputTokens": 800,
+                "cacheReadTokens": 9_000,
+                "thinkingTokens": 250,
+                "estimatedCostUsd": 0.0123,
+                "stream_elapsed_ms": 4_200,
+            },
+            "model": "gpt-4.1",
+            "providerId": "openai",
+        });
+        let legacy = TurnUsageTotals::from_projection(legacy_proj.as_object().unwrap());
+        assert_eq!(legacy.rounds, 4);
+        assert_eq!(legacy.max_recorded_round(), 4);
+        assert_eq!(legacy.input_tokens, 12_000);
+        assert_eq!(legacy.output_tokens, 800);
+        assert_eq!(legacy.cache_read_tokens, 9_000);
+        assert_eq!(legacy.thinking_tokens, 250);
+        assert_eq!(legacy.estimated_cost_usd, 0.0123);
+        assert_eq!(legacy.llm_elapsed_ms, 4_200);
+        assert_eq!(legacy.last_model.as_deref(), Some("gpt-4.1"));
+        assert_eq!(legacy.last_provider_id.as_deref(), Some("openai"));
     }
 }

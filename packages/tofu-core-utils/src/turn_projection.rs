@@ -888,6 +888,7 @@ const BROWSER_TIMING_TRACE_FIELDS: &[&str] = &[
     "tEnd",
     "clockSource",
     "coverage",
+    "coverageReason",
     "totalMs",
 ];
 const BROWSER_API_ROUND_USAGE_FIELDS: &[&str] = &[
@@ -3683,6 +3684,33 @@ mod tests {
             "compaction"
         );
         assert!(comp_browser["timingTrace"].get("extra").is_none());
+
+        // Cross-attempt resumed timing trace keeps coverageReason for browser timing presentation
+        let resumed_trace = json!({
+            "timingTrace": {
+                "version": 1,
+                "taskId": "conversation-attempt:att-5",
+                "running": false,
+                "tEnd": 1_798_084_183_947_i64,
+                "totalMs": 4_040_429,
+                "clockSource": "mixed",
+                "coverage": "partial",
+                "coverageReason": "clock-domain-change",
+                "internalDebug": true,
+            }
+        });
+        let (resumed_browser, resumed_changed) =
+            projection_with_reference_tool_segments(&resumed_trace, "completed");
+        assert!(resumed_changed);
+        assert_eq!(
+            resumed_browser["timingTrace"]["coverageReason"],
+            "clock-domain-change"
+        );
+        assert_eq!(resumed_browser["timingTrace"]["clockSource"], "mixed");
+        assert_eq!(resumed_browser["timingTrace"]["totalMs"], 4_040_429);
+        assert!(resumed_browser["timingTrace"]
+            .get("internalDebug")
+            .is_none());
     }
 
     #[test]

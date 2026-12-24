@@ -1925,3 +1925,539 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
         thread::sleep(Duration::from_millis(25));
     }
 }
+
+#[test]
+fn unattended_multi_hop_checkpoint_resume_preserves_cumulative_usage_cost_api_rounds_and_turn_timing(
+) {
+    use tofu_core_rs::engine::storage_v2::{create_successor_attempt, dispatch_attempt_worker};
+
+    let root = scratch("unattended-multi-hop-accounting");
+    let native = authority_with_database(Some(Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ))));
+    let connection = json!({
+        "host": "127.0.0.1",
+        "port": native.port,
+        "token": TOKEN,
+        "tenantId": 1,
+        "ownerId": 1,
+    });
+    let client = Arc::new(connect_authority(&root, &connection));
+    let server = launch_server(&root, &connection, true);
+    let conversation = "multi-hop-restart-accounting";
+    let create = json!({"user_id": 1, "conv_id": conversation, "settings": {"model": "gpt-4.1"}});
+    client
+        .command(
+            "conversation.create",
+            create.as_object(),
+            Some(conversation),
+            None,
+        )
+        .unwrap();
+    let born = post(
+        &server,
+        &format!("/api/v4/conversations/{conversation}/turns"),
+        &json!({"commandId": "start-multi-hop", "message": "Fix favicon across restarts", "config": {"model": "gpt-4.1"}}),
+        200,
+    );
+    let turn_id = born["data"]["turn"]["turnId"].as_str().unwrap().to_owned();
+    let att1 = born["data"]["attempt"]["attemptId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let task1 = born["data"]["attempt"]["taskId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let turn_created_at = born["data"]["turn"]["createdAt"].as_u64().unwrap();
+
+    // ── Attempt 1: runs 1 tool round (5000 in / 300 out / 4000 cached), saves checkpoint, hard-killed.
+    let claimed1 = claim_next_worker_job(
+        &client,
+        "hop-worker-1",
+        &["conversation-attempt"],
+        now(),
+        60_000,
+        "claim-hop-1",
+    )
+    .unwrap();
+    let claim1 = WorkerClaim::from_job_document(&claimed1, "hop-worker-1").unwrap();
+    start_attempt(&client, 1, &att1, &task1, &claim1, None, "start-hop-1").unwrap();
+    let initial1 = read_turn_record(&client, 1, conversation, &turn_id).unwrap();
+    let id1 = StorageIdentity {
+        owner_user_id: 1,
+        conversation_id: conversation.into(),
+        task_id: task1.clone(),
+        turn_id: turn_id.clone(),
+        attempt_id: att1.clone(),
+    };
+    let durable1 = StorageV2DurableStore::new(
+        Arc::clone(&client),
+        id1.clone(),
+        CheckpointArchive {
+            archive_id: format!("ckpt-{att1}"),
+            created_at_ms: now(),
+        },
+        Arc::new(LiveProjection::new(
+            initial1["projectionRevision"].as_u64().unwrap(),
+            1,
+            String::new(),
+            String::new(),
+            Vec::new(),
+        )),
+        Arc::new(Requeue),
+    )
+    .unwrap()
+    .with_publication_fence(claim1.to_json(), None);
+    let mut ev1 = Emitter::new(&task1, &att1);
+    let paid1 = TurnUsageTotals::default().record_round(
+        1,
+        "gpt-4.1",
+        "R1",
+        &json!({
+            "prompt_tokens": 5_000,
+            "completion_tokens": 300,
+            "prompt_tokens_details": {"cached_tokens": 4_000},
+            "stream_elapsed_ms": 4_200,
+            "ttft_ms": 950,
+        }),
+    );
+    durable1
+        .record_events(&[
+            ev1.emit("round_start", json!({"roundNum": 1})).unwrap(),
+            ev1.emit("round_usage", paid1).unwrap(),
+            ev1.emit(
+                "delta_reset",
+                json!({"roundNum": 1, "discard": false, "contentEpoch": 1}),
+            )
+            .unwrap(),
+            ev1.emit(
+                "tool_start",
+                json!({
+                    "roundNum": 1,
+                    "llmRound": 0,
+                    "toolCallId": "hop1-call",
+                    "toolName": "read_file",
+                    "toolArgs": "{}",
+                    "query": "Read hop1 file",
+                    "tStart": turn_created_at + 10,
+                    "status": "searching",
+                }),
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+    let mut eff1 = json!({
+        "type": "tool_effect",
+        "roundNum": 1,
+        "toolCallId": "hop1-call",
+        "toolName": "read_file",
+        "executionEffect": {"operationId": "op-hop1", "state": "entered", "recovery": "reconcile", "scope": "attempt"}
+    });
+    durable1.commit_tool_intent(&eff1).unwrap();
+    eff1["executionEffect"]["state"] = json!("returned");
+    eff1["toolContent"] = json!("hop1-result");
+    durable1.commit_tool_settlement(&eff1).unwrap();
+    durable1
+        .record_events(&[ev1
+            .emit("round_end", json!({"roundNum": 1, "reason": "tool_calls"}))
+            .unwrap()])
+        .unwrap();
+    let mut a1 = ModelMessage::text(Role::Assistant, "");
+    a1.tool_calls.push(ToolCall {
+        id: "hop1-call".into(),
+        name: "read_file".into(),
+        arguments: "{}".into(),
+    });
+    let msgs1 = vec![
+        ModelMessage::text(Role::User, "Fix favicon across restarts"),
+        a1,
+        ModelMessage::tool_result("hop1-call", "hop1-result"),
+    ];
+    let ckpt1 = build_checkpoint(
+        &CheckpointInput {
+            turn_id: &turn_id,
+            attempt_id: &att1,
+            messages: &msgs1,
+            includes_current_run: true,
+            unverified_inbox_delivery: false,
+            repeatable_cut_call_ids: &[],
+            content: "",
+            thinking: "",
+        },
+        None,
+    )
+    .unwrap();
+    durable1.save_checkpoint(&ckpt1).unwrap();
+    let next_seq1 = durable1
+        .read_task_events(0, 50)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["sequence"]
+        .as_u64()
+        .unwrap()
+        + 1;
+    let head1 = durable1.read_turn().unwrap();
+    retire_attempt_interrupted(
+        &client,
+        &id1,
+        head1["projectionRevision"].as_u64().unwrap(),
+        head1["projection"].as_object().unwrap().clone(),
+        next_seq1,
+        "server_restart",
+        now(),
+        Some(&claim1),
+        "retire-hop-1",
+    )
+    .unwrap();
+    complete_worker_job(
+        &client,
+        &task1,
+        &claim1,
+        "cancelled",
+        &task1,
+        json!({}),
+        now(),
+        "close-hop-1",
+    )
+    .unwrap();
+
+    // ── Attempt 2 (unattended restart continue): adopts Attempt 1, runs 1 more tool round
+    // (6000 in / 400 out / 5000 cached), saves checkpoint, hard-killed again.
+    let after_retire1 = read_turn_record(&client, 1, conversation, &turn_id).unwrap();
+    let created2 = create_successor_attempt(
+        &client,
+        1,
+        conversation,
+        &turn_id,
+        "continue",
+        after_retire1["projectionRevision"].as_u64().unwrap(),
+        json!({"model": "gpt-4.1"}),
+        "create-hop-2",
+    )
+    .unwrap();
+    let att2 = created2["attempt"]["attemptId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let task2 = format!("conversation-attempt:{att2}");
+    dispatch_attempt_worker(&client, 1, &att2, now(), "dispatch-hop-2").unwrap();
+    let claimed2 = claim_next_worker_job(
+        &client,
+        "hop-worker-2",
+        &["conversation-attempt"],
+        now(),
+        60_000,
+        "claim-hop-2",
+    )
+    .unwrap();
+    let claim2 = WorkerClaim::from_job_document(&claimed2, "hop-worker-2").unwrap();
+    start_attempt(&client, 1, &att2, &task2, &claim2, None, "start-hop-2").unwrap();
+
+    let adopted1 = tofu_core_rs::engine::recovery::verify_and_adopt_checkpoint(
+        &client,
+        &tofu_core_rs::engine::recovery::AdoptRecoveryRequest {
+            owner_user_id: 1,
+            conversation_id: conversation.into(),
+            turn_id: turn_id.clone(),
+            successor_attempt_id: att2.clone(),
+            successor_task_id: task2.clone(),
+            claim: claim2.clone(),
+            archive_id: format!("ckpt-{att1}"),
+            expectations: tofu_core_rs::engine::recovery::CheckpointPolicyExpectations {
+                forbid_uncertain_effects: true,
+                ..Default::default()
+            },
+            now_ms: now(),
+        },
+    )
+    .unwrap();
+    assert_eq!(adopted1.prior_usage.rounds, 1);
+    assert_eq!(adopted1.prior_usage.input_tokens, 5_000);
+    assert_eq!(adopted1.prior_usage.output_tokens, 300);
+
+    let id2 = StorageIdentity {
+        owner_user_id: 1,
+        conversation_id: conversation.into(),
+        task_id: task2.clone(),
+        turn_id: turn_id.clone(),
+        attempt_id: att2.clone(),
+    };
+    let proj2 = Arc::new(
+        LiveProjection::new(
+            adopted1.projection_revision,
+            1,
+            adopted1.committed_content.clone(),
+            adopted1.committed_thinking.clone(),
+            adopted1.adopted_tool_rounds.clone(),
+        )
+        .with_recovery_history(adopted1.prior_usage.clone(), adopted1.rolled_back.clone())
+        .with_recovered_timing_history(adopted1.prior_timing.clone()),
+    );
+    let durable2 = StorageV2DurableStore::new(
+        Arc::clone(&client),
+        id2.clone(),
+        CheckpointArchive {
+            archive_id: format!("ckpt-{att2}"),
+            created_at_ms: now(),
+        },
+        proj2,
+        Arc::new(Requeue),
+    )
+    .unwrap()
+    .with_publication_fence(claim2.to_json(), None);
+    let mut ev2 = Emitter::new(&task2, &att2);
+    let paid2 = TurnUsageTotals::default().record_round(
+        1,
+        "gpt-4.1",
+        "R1",
+        &json!({
+            "prompt_tokens": 6_000,
+            "completion_tokens": 400,
+            "prompt_tokens_details": {"cached_tokens": 5_000},
+            "stream_elapsed_ms": 5_100,
+            "ttft_ms": 800,
+        }),
+    );
+    durable2
+        .record_events(&[
+            ev2.emit("round_start", json!({"roundNum": 1})).unwrap(),
+            ev2.emit("round_usage", paid2).unwrap(),
+            ev2.emit(
+                "delta_reset",
+                json!({"roundNum": 1, "discard": false, "contentEpoch": 1}),
+            )
+            .unwrap(),
+            ev2.emit(
+                "tool_start",
+                json!({
+                    "roundNum": 1,
+                    "llmRound": 0,
+                    "toolCallId": "hop2-call",
+                    "toolName": "read_file",
+                    "toolArgs": "{}",
+                    "query": "Read hop2 file",
+                    "status": "searching",
+                }),
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+    let mut eff2 = json!({
+        "type": "tool_effect",
+        "roundNum": 1,
+        "toolCallId": "hop2-call",
+        "toolName": "read_file",
+        "executionEffect": {"operationId": "op-hop2", "state": "entered", "recovery": "reconcile", "scope": "attempt"}
+    });
+    durable2.commit_tool_intent(&eff2).unwrap();
+    eff2["executionEffect"]["state"] = json!("returned");
+    eff2["toolContent"] = json!("hop2-result");
+    durable2.commit_tool_settlement(&eff2).unwrap();
+    durable2
+        .record_events(&[ev2
+            .emit("round_end", json!({"roundNum": 1, "reason": "tool_calls"}))
+            .unwrap()])
+        .unwrap();
+    let mut a2 = ModelMessage::text(Role::Assistant, "");
+    a2.tool_calls.push(ToolCall {
+        id: "hop2-call".into(),
+        name: "read_file".into(),
+        arguments: "{}".into(),
+    });
+    let mut msgs2 = adopted1.messages.clone();
+    msgs2.push(a2);
+    msgs2.push(ModelMessage::tool_result("hop2-call", "hop2-result"));
+    let ckpt2 = build_checkpoint(
+        &CheckpointInput {
+            turn_id: &turn_id,
+            attempt_id: &att2,
+            messages: &msgs2,
+            includes_current_run: true,
+            unverified_inbox_delivery: false,
+            repeatable_cut_call_ids: &[],
+            content: "",
+            thinking: "",
+        },
+        None,
+    )
+    .unwrap();
+    durable2.save_checkpoint(&ckpt2).unwrap();
+    let next_seq2 = durable2
+        .read_task_events(0, 50)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["sequence"]
+        .as_u64()
+        .unwrap()
+        + 1;
+    let head2 = durable2.read_turn().unwrap();
+    retire_attempt_interrupted(
+        &client,
+        &id2,
+        head2["projectionRevision"].as_u64().unwrap(),
+        head2["projection"].as_object().unwrap().clone(),
+        next_seq2,
+        "server_restart",
+        now(),
+        Some(&claim2),
+        "retire-hop-2",
+    )
+    .unwrap();
+    complete_worker_job(
+        &client,
+        &task2,
+        &claim2,
+        "cancelled",
+        &task2,
+        json!({}),
+        now(),
+        "close-hop-2",
+    )
+    .unwrap();
+
+    // ── Attempt 3 (unattended restart continue): runs in real resident engine child!
+    // Sleep briefly so Attempt 3 starts strictly after Turn creation (crossing attempt boundary).
+    thread::sleep(Duration::from_millis(25));
+    let after_retire2 = read_turn_record(&client, 1, conversation, &turn_id).unwrap();
+    let created3 = create_successor_attempt(
+        &client,
+        1,
+        conversation,
+        &turn_id,
+        "continue",
+        after_retire2["projectionRevision"].as_u64().unwrap(),
+        json!({"model": "gpt-4.1"}),
+        "create-hop-3",
+    )
+    .unwrap();
+    let att3 = created3["attempt"]["attemptId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    dispatch_attempt_worker(&client, 1, &att3, now(), "dispatch-hop-3").unwrap();
+
+    let mock = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = mock.local_addr().unwrap();
+    let serving = thread::spawn(move || {
+        let (stream, _) = mock.accept().unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut wire = BufReader::new(stream);
+        let mut size = 0usize;
+        loop {
+            let mut line = String::new();
+            wire.read_line(&mut line).unwrap();
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                size = value.trim().parse().unwrap();
+            }
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+        }
+        let mut bytes = vec![0; size];
+        wire.read_exact(&mut bytes).unwrap();
+        let chunk = json!({
+            "choices": [{"index": 0, "delta": {"content": "Fixed after 3 attempts."}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 7_000,
+                "completion_tokens": 500,
+                "prompt_tokens_details": {"cached_tokens": 6_000}
+            }
+        });
+        let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        write!(
+            wire.get_mut(),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+            sse.len()
+        )
+        .unwrap();
+    });
+
+    let state = root.join("data/execution-service.json");
+    let log_path = root.join("resident-multi-hop.stderr");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let mut resident = RunningServer {
+        child: Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "checkpoint_continue::resident_child",
+                "--nocapture",
+            ])
+            .env("TOFU_CHECKPOINT_FIXTURE", &root)
+            .env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"))
+            .env("TOFU_TEST_GUIDANCE_STATE", &state)
+            .stdout(Stdio::piped())
+            .stderr(log)
+            .spawn()
+            .unwrap(),
+        address,
+        data_dir: root.clone(),
+        stderr: Arc::new(Mutex::new(String::new())),
+    };
+    wait_for_resident_ready(&mut resident, &state, &log_path);
+
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        let state3 = read_attempt(&client, 1, &att3, false).unwrap();
+        assert_ne!(
+            state3["status"],
+            "failed",
+            "Attempt 3 failed: {}",
+            read_turn_record(&client, 1, conversation, &turn_id).unwrap()["settlement"]
+        );
+        if state3["status"] == "completed" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline && resident.child.try_wait().unwrap().is_none(),
+            "att3={state3}\n{}",
+            std::fs::read_to_string(&log_path).unwrap()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    serving.join().unwrap();
+
+    let final_turn = read_turn_record(&client, 1, conversation, &turn_id).unwrap();
+    let proj = &final_turn["projection"];
+    assert_eq!(proj["content"], "Fixed after 3 attempts.");
+    // Cumulative usage across ALL 3 attempts (5k + 6k + 7k = 18k in, 300 + 400 + 500 = 1200 out, 4k + 5k + 6k = 15k cached).
+    assert_eq!(proj["usage"]["rounds"], 3);
+    assert_eq!(proj["usage"]["inputTokens"], 18_000);
+    assert_eq!(proj["usage"]["outputTokens"], 1_200);
+    assert_eq!(proj["usage"]["cacheReadTokens"], 15_000);
+    assert!(proj["usage"]["stream_elapsed_ms"].as_u64().unwrap() >= 9_300);
+    assert_eq!(final_turn["settlement"]["usage"]["inputTokens"], 18_000);
+    assert_eq!(final_turn["settlement"]["usage"]["outputTokens"], 1_200);
+    // All 3 apiRounds survive in monotonic Turn order R1..R3, and cost folds all 3 rounds.
+    let api_rounds = proj["apiRounds"].as_array().expect("apiRounds");
+    assert_eq!(api_rounds.len(), 3, "{proj}");
+    assert_eq!(api_rounds[0]["round"], 1);
+    assert_eq!(api_rounds[1]["round"], 2);
+    assert_eq!(api_rounds[2]["round"], 3);
+    assert_eq!(api_rounds[2]["tag"], "R3");
+    assert_eq!(proj["lastRoundUsage"]["round"], 3);
+    assert_eq!(proj["lastRoundUsage"]["tag"], "R3");
+    assert_eq!(proj["cost"]["pricingSnapshot"]["rounds"], 3);
+    assert_eq!(proj["cost"]["totalInputTokens"], 18_000);
+    assert_eq!(proj["cost"]["cacheReadTokens"], 15_000);
+    assert_eq!(proj["cost"]["outputTokens"], 1_200);
+    assert!(proj["cost"]["costUsd"].as_f64().unwrap_or(0.0) > 0.0);
+    // Cross-attempt timingTrace spans from original Turn creation (not Attempt 3 start).
+    let trace = &proj["timingTrace"];
+    assert_eq!(trace["taskId"], format!("conversation-attempt:{att3}"));
+    assert_eq!(trace["clockSource"], "mixed");
+    assert_eq!(trace["coverage"], "partial");
+    assert_eq!(trace["coverageReason"], "clock-domain-change");
+    let t_start = trace["tStart"].as_u64().unwrap();
+    let t_end = trace["tEnd"].as_u64().unwrap();
+    let total_ms = trace["totalMs"].as_u64().unwrap();
+    assert!(t_start >= turn_created_at && t_start <= turn_created_at + 1000);
+    assert_eq!(t_end - t_start, total_ms);
+    assert!(total_ms >= 25, "totalMs={total_ms} must span across hops");
+    assert!(trace["summary"]["llmMs"].as_u64().unwrap() > 0);
+}

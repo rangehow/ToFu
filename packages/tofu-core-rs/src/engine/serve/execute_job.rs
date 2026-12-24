@@ -4036,6 +4036,11 @@ fn execute_conversation_attempt(
                             .or_else(|| v.as_i64().map(|n| n.to_string()))
                     })
                     .filter(|s| !s.trim().is_empty());
+                let effective_resumed_usage = if attended_checkpoint {
+                    resumed_usage
+                } else {
+                    adopted.prior_usage
+                };
                 let projection = Arc::new(
                     LiveProjection::new(
                         adopted.projection_revision,
@@ -4053,8 +4058,9 @@ fn execute_conversation_attempt(
                         attempt_started_at_ms,
                         attempt_started_instant,
                     )
+                    .with_recovered_timing_history(adopted.prior_timing)
                     .with_turn_metadata(Some(model.clone()), proj_provider_id, proj_thinking_depth)
-                    .with_recovery_history(resumed_usage, adopted.rolled_back)
+                    .with_recovery_history(effective_resumed_usage, adopted.rolled_back)
                     .with_initial_background_command_injects(adopted.bg_command_injects)
                     .with_recovered_fallback_and_activity(
                         adopted.prior_fallback_from,

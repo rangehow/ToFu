@@ -41,8 +41,16 @@ export function presentTurnExecutionTiming(
   const serverEnd = matchesTask && trace?.running === false
     && typeof trace.tEnd === 'number' && Number.isFinite(trace.tEnd) && trace.tEnd > 0
     ? trace.tEnd : null;
-  const durationMs = serverEnd !== null && trace?.clockSource === 'server-monotonic'
-    && trace.coverage === 'full' && typeof trace.totalMs === 'number'
+  // Accept single-attempt server-monotonic traces (`full`) and multi-attempt
+  // resumed Turn traces (`mixed` + `partial` + `clock-domain-change`), which
+  // measure the full Turn wall-clock span from original Turn start to terminal
+  // settlement without disguising restart intervals as continuous monotonic time.
+  const trustedDuration = (trace?.clockSource === 'server-monotonic' && trace.coverage === 'full')
+    || (trace?.clockSource === 'mixed'
+      && trace.coverage === 'partial'
+      && trace.coverageReason === 'clock-domain-change');
+  const durationMs = serverEnd !== null && trustedDuration
+    && typeof trace?.totalMs === 'number'
     && Number.isFinite(trace.totalMs) && trace.totalMs >= 0
     ? trace.totalMs : null;
   return {

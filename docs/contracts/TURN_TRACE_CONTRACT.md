@@ -507,8 +507,39 @@ list_dir）有保守上限，超限只挂 `overBudget:true`——**它是日后�
   `deadlineRemainingMs`，`execTimingAtMs` 保留采样点。无新进度时数值不推进，tooltip
   明示后端采样；旧记录没有这组证据时不补客户端计时。浏览器不调用 `Date.now()`
   推算命令耗时，也不通过任务轮询补造定时事件。现有 watcher 触发倒计时不属于执行证据。
-- 完成栏只格式化同一 task、终态、完整 `server-monotonic` trace 的 `totalMs`；
-  缺失/部分/旧时钟证据不通过 Turn 生命周期时间相减补出耗时。
+- 完成栏格式化同一 task、终态的 `server-monotonic` + `coverage:full` trace，以及跨
+  Attempt 续跑后显式标注 `clockSource:mixed` + `coverage:partial` +
+  `coverageReason:clock-domain-change` 的全 Turn `totalMs`；其他缺失/部分/旧时钟
+  证据（如 `legacy-wall`、`clock-regression`、`clock-unavailable`）仍不补出耗时。
+
+### 跨 Attempt 断点续跑的用量与耗时连续性（2026-12-24）
+
+- **Problem**：当同一 Turn 因服务重启、计划排空或崩溃接管经历多次 unattended
+  checkpoint resume（或多个 attended 续跑跳）时，`execute_job` 在非 attended 路径把
+  `resumed_usage` 初始化为 `TurnUsageTotals::default()`，且在所有续跑路径都把
+  `LiveProjection` 的时钟起点重置为最后一个 Attempt 的 `startedAt`。结果后继 Attempt
+  首次全量投影写入即覆盖并清空先前所有 Attempt 的 `usage`、`apiRounds`、`cost` 与
+  `lastRoundUsage`，终态 `timingTrace` 也只覆盖最后一次 Attempt（例如跨 5 次 Attempt、
+  耗时 1h07m、156 轮、22.2M 输入 token 的 Turn 被显示成 `1m21s`、`347.5k`、`¥0.136`）。
+- **Decision**：
+  1. `verify_and_adopt_checkpoint` 在接纳检查点时，从持久 `Turn.projection` 与来源
+     Attempt 事件日志重构累计 `prior_usage`（保留全部历史 `apiRounds`、原始时间戳、
+     冻结成本报价与 `lastRoundUsage`，不重复计数）以及 `prior_timing`（从先前
+     `timingTrace.tStart` → 首 Attempt `startedAt` → `Turn.createdAt` 解析原始 Turn
+     起点，并继承 compaction span、summary 分桶与重启 gap）。
+  2. `attended_recovery_usage` 保持对直接来源 Attempt 事件日志的 fail-closed 审计，
+     通过后在多跳场景复用 `prior_usage`；unattended 续跑直接继承 `prior_usage`。
+  3. `LiveProjection` 以 `prior_round_offset` 对 Turn 级 `apiRounds` / `lastRoundUsage` /
+     round span 编号单调续接（不改写 Attempt 局部 `storage_events` 序号）；终态
+     `build_trace` 跨越 Attempt 边界时输出 `tStart = turn_started_at_ms`、
+     `totalMs = tEnd - tStart`，并诚实标记 `clockSource: "mixed"`、`coverage: "partial"`、
+     `coverageReason: "clock-domain-change"`；`BROWSER_TIMING_TRACE_FIELDS` 透传
+     `coverageReason`，前端 `presentTurnExecutionTiming` 仅额外采信该显式跨重启标记。
+- **Alternatives considered**：
+  - 将跨重启 trace 伪装为 `clockSource: "server-monotonic"` + `coverage: "full"`：
+    违反本契约第 1 节「不能将重启期间的墙钟间隔伪装为连续单调时间」，故否决。
+  - 在前端按 `updatedAt - createdAt` 估算耗时或遍历所有历史 Attempt 重拼用量：
+    把单一投影权威分散到客户端且破坏全局 `usage_projection` 与成本对账，故否决。
 - **入口**：Request Inspector 扁平消息流中，每个 Turn 分隔栏的「耗时分析」
   控件打开该 task 的 Trace，返回控件恢复消息流。前端只投影端点折好的 span 树，
   不自行推导（reducer）。读取与当前面板身份归 `inspector-details.ts`；

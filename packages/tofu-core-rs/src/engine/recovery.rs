@@ -41,6 +41,7 @@ use super::checkpoint::{
     is_protocol_valid_boundary, resume_execution_digest, CHECKPOINT_IMPLEMENTATION,
     MAX_CHECKPOINT_MESSAGES, MAX_CHECKPOINT_VIEW_BYTES,
 };
+use super::cost::TurnUsageTotals;
 use super::ports::{DurableStore, StoreError};
 use super::storage_v2::{
     claim_next_worker_job, create_successor_attempt, dispatch_attempt_worker,
@@ -500,6 +501,29 @@ pub struct AdoptedGuidance {
     pub paid_usage: Value,
 }
 
+/// Turn-level execution timing history preserved across checkpoint resumes so a
+/// successor Attempt reports the Turn's true start timestamp, cumulative
+/// duration, prior compaction spans, and inter-attempt restart gaps instead of
+/// resetting the clock to the final Attempt.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RecoveredTimingHistory {
+    /// Original Turn execution start timestamp (unix ms), preserved across hops.
+    pub turn_started_at_ms: Option<u64>,
+    /// Prior settled/recorded `tEnd` (unix ms) from an earlier `timingTrace`, if any.
+    pub prior_t_end_ms: Option<u64>,
+    pub prior_admission_wait_ms: u64,
+    pub prior_retry_wait_ms: u64,
+    pub prior_compaction_ms: u64,
+    pub prior_approval_wait_ms: u64,
+    pub prior_orchestration_ms: u64,
+    pub prior_startup_ms: u64,
+    pub prior_ttft_ms: Option<u64>,
+    /// Non-turn diagnostic spans preserved from earlier settled traces (e.g. `compaction`).
+    pub prior_spans: Vec<Value>,
+    /// Prior recorded inter-attempt gaps (`{"tStart": ..., "tEnd": ...}`).
+    pub prior_gaps: Vec<Value>,
+}
+
 /// Complete, fail-closed recovery state authorized for successor continuation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdoptedRecoveryView {
@@ -529,6 +553,11 @@ pub struct AdoptedRecoveryView {
     pub prior_fallback_kind: Option<String>,
     pub prior_fallback_reason: Option<String>,
     pub prior_activity_timeline: Option<Value>,
+    /// Cumulative Turn usage, `apiRounds`, `lastRoundUsage`, and serving
+    /// attribution reconstructed across all prior attempts of this Turn.
+    pub prior_usage: TurnUsageTotals,
+    /// Original Turn timing origin and prior trace history across all resume hops.
+    pub prior_timing: RecoveredTimingHistory,
     pub projection_revision: u64,
 }
 
@@ -2518,6 +2547,15 @@ pub fn verify_and_adopt_checkpoint(
         &validated.settled_tools,
         turn_projection,
     );
+    let prior_usage = reconstruct_prior_usage(turn_projection, &source_events);
+    let prior_timing = reconstruct_prior_timing(
+        &current_turn,
+        &source_attempt,
+        &lineage,
+        turn_projection,
+        &adopted_tool_rounds,
+        &prior_usage,
+    );
 
     if let Some(messages) = pending_messages {
         validated.messages.extend(messages);
@@ -2557,8 +2595,168 @@ pub fn verify_and_adopt_checkpoint(
         prior_fallback_kind,
         prior_fallback_reason,
         prior_activity_timeline,
+        prior_usage,
+        prior_timing,
         projection_revision,
     })
+}
+
+fn positive_timestamp_ms(value: Option<&Value>) -> Option<u64> {
+    let raw = value?;
+    if let Some(ms) = raw.as_u64() {
+        return (ms > 0).then_some(ms);
+    }
+    if let Some(ms) = raw.as_f64() {
+        if ms.is_finite() && ms >= 1.0 && ms <= (u64::MAX as f64) {
+            return Some(ms.round() as u64);
+        }
+    }
+    None
+}
+
+/// Reconstruct cumulative Turn usage across all prior Attempts without
+/// double-counting. Prefers the durable Turn projection when it already holds
+/// at least as many rounds as the immediate source Attempt's task event log
+/// (preserving multi-hop history, original request timestamps, frozen per-round
+/// cost quotes, and `lastRoundUsage`), and falls back to `source_events` when
+/// the projection lags or was omitted by a synthetic fixture.
+pub(crate) fn reconstruct_prior_usage(
+    turn_projection: Option<&Map<String, Value>>,
+    source_events: &[Value],
+) -> TurnUsageTotals {
+    let proj_usage = turn_projection
+        .map(TurnUsageTotals::from_projection)
+        .unwrap_or_default();
+    let event_usage = TurnUsageTotals::from_round_usage_events(source_events);
+    if proj_usage.has_any_rounds() && proj_usage.rounds >= event_usage.rounds {
+        proj_usage
+    } else if event_usage.has_any_rounds() {
+        event_usage
+    } else {
+        proj_usage
+    }
+}
+
+/// Reconstruct Turn-level timing origin and prior trace history across one or
+/// more resume hops (including hard-killed prior Attempts that never emitted a
+/// terminal `timingTrace`).
+pub(crate) fn reconstruct_prior_timing(
+    current_turn: &Value,
+    source_attempt: &Value,
+    lineage: &AcceptedRecoveryLineage,
+    turn_projection: Option<&Map<String, Value>>,
+    adopted_tool_rounds: &[Value],
+    prior_usage: &TurnUsageTotals,
+) -> RecoveredTimingHistory {
+    let prior_trace = turn_projection
+        .and_then(|proj| proj.get("timingTrace"))
+        .and_then(Value::as_object);
+    let from_prior_trace = prior_trace.and_then(|t| positive_timestamp_ms(t.get("tStart")));
+    let source_started = positive_timestamp_ms(source_attempt.get("startedAt"));
+    let source_created = positive_timestamp_ms(source_attempt.get("createdAt"));
+    let from_first_attempt = (!lineage.source_inherits_working_view)
+        .then_some(source_started)
+        .flatten();
+    let from_turn_created = positive_timestamp_ms(current_turn.get("createdAt"));
+    let from_earliest_evidence = prior_usage
+        .api_rounds
+        .iter()
+        .filter_map(|row| positive_timestamp_ms(row.get("requestTimestampMs")))
+        .chain(
+            adopted_tool_rounds
+                .iter()
+                .filter_map(|row| positive_timestamp_ms(row.get("tStart"))),
+        )
+        .chain(source_started)
+        .chain(source_created)
+        .min();
+
+    let mut turn_started_at_ms = from_prior_trace
+        .or(from_first_attempt)
+        .or(from_turn_created)
+        .or(from_earliest_evidence);
+    if let (Some(current), Some(earliest)) = (turn_started_at_ms, from_earliest_evidence) {
+        // Guard against any missing/later createdAt by never starting after observed prior work.
+        if from_prior_trace.is_none() && from_first_attempt.is_none() {
+            turn_started_at_ms = Some(current.min(earliest));
+        }
+    }
+
+    let mut history = RecoveredTimingHistory {
+        turn_started_at_ms,
+        ..Default::default()
+    };
+
+    if let Some(trace) = prior_trace {
+        history.prior_t_end_ms = positive_timestamp_ms(trace.get("tEnd"));
+        if let Some(summary) = trace.get("summary").and_then(Value::as_object) {
+            history.prior_admission_wait_ms = summary
+                .get("admissionWaitMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            history.prior_retry_wait_ms = summary
+                .get("retryWaitMs")
+                .or_else(|| summary.get("waitMs"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            history.prior_compaction_ms = summary
+                .get("compactionMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            history.prior_approval_wait_ms = summary
+                .get("approvalWaitMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            history.prior_orchestration_ms = summary
+                .get("orchestrationMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            history.prior_startup_ms = summary
+                .get("startupMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            history.prior_ttft_ms = summary
+                .get("ttftMs")
+                .and_then(Value::as_u64)
+                .filter(|&ms| ms > 0);
+        }
+        if let Some(spans) = trace.get("spans").and_then(Value::as_array) {
+            let mut seen_ids = BTreeSet::new();
+            for span in spans {
+                let Some(obj) = span.as_object() else {
+                    continue;
+                };
+                if str_field(obj, "kind") != Some("compaction") {
+                    continue;
+                }
+                let span_id = str_field(obj, "spanId").unwrap_or("").to_owned();
+                if span_id.is_empty() || seen_ids.insert(span_id) {
+                    history.prior_spans.push(span.clone());
+                }
+            }
+        }
+        if let Some(gaps) = trace.get("gaps").and_then(Value::as_array) {
+            for gap in gaps {
+                let Some(obj) = gap.as_object() else {
+                    continue;
+                };
+                if let (Some(s), Some(e)) = (
+                    positive_timestamp_ms(obj.get("tStart")),
+                    positive_timestamp_ms(obj.get("tEnd")),
+                ) {
+                    if e > s {
+                        history.prior_gaps.push(json!({"tStart": s, "tEnd": e}));
+                    }
+                }
+            }
+        }
+    } else if !lineage.source_inherits_working_view {
+        if let (Some(created), Some(started)) = (source_created, source_started) {
+            history.prior_admission_wait_ms = started.saturating_sub(created);
+        }
+    }
+
+    history
 }
 
 /// Reconstruct rich `projection.toolRounds` rows for every verified tool call
@@ -4547,5 +4745,119 @@ mod tests {
         assert_eq!(reconstructed[0]["attemptId"], "att-1");
         assert_eq!(reconstructed[1]["toolCallId"], "c2");
         assert_eq!(reconstructed[1]["results"][0]["badge"], "exit 0");
+    }
+
+    #[test]
+    fn reconstruct_prior_usage_and_timing_preserve_multi_hop_history_across_hard_kills() {
+        let mut cumulative = TurnUsageTotals::default();
+        cumulative.record_round(
+            1,
+            "deepseek-v4.1-flash-1214",
+            "R1",
+            &json!({"prompt_tokens": 100_000, "completion_tokens": 2_000, "stream_elapsed_ms": 12_000}),
+        );
+        cumulative.record_round(
+            2,
+            "deepseek-v4.1-flash-1214",
+            "R2",
+            &json!({"prompt_tokens": 120_000, "completion_tokens": 1_500, "stream_elapsed_ms": 9_000}),
+        );
+        // Immediate source Attempt 2 only has its own round (R2 -> roundNum 1) in source_events.
+        let source_events = vec![json!({
+            "sequence": 1,
+            "event": {
+                "type": "round_usage",
+                "roundNum": 1,
+                "model": "deepseek-v4.1-flash-1214",
+                "tag": "R1",
+                "usage": {"prompt_tokens": 120_000, "completion_tokens": 1_500, "stream_elapsed_ms": 9_000}
+            }
+        })];
+        let turn_projection = json!({
+            "usage": cumulative.to_projection_json(),
+            "apiRounds": cumulative.api_rounds,
+            "lastRoundUsage": cumulative.last_round_usage,
+            "model": "deepseek-v4.1-flash-1214",
+        });
+        let recovered_usage = reconstruct_prior_usage(turn_projection.as_object(), &source_events);
+        assert_eq!(recovered_usage.rounds, 2);
+        assert_eq!(recovered_usage.input_tokens, 220_000);
+        assert_eq!(recovered_usage.output_tokens, 3_500);
+        assert_eq!(recovered_usage.api_rounds.len(), 2);
+
+        // Multi-hop hard kill: prior attempts never wrote timingTrace; Turn createdAt anchors tStart.
+        let lineage = AcceptedRecoveryLineage {
+            owner_user_id: 1,
+            conversation_id: "conv-1".into(),
+            turn_id: "turn-1".into(),
+            successor_attempt_id: "att-5".into(),
+            successor_task_id: "conversation-attempt:att-5".into(),
+            successor_operation: "continue".into(),
+            source_attempt_id: "att-4".into(),
+            source_task_id: "conversation-attempt:att-4".into(),
+            source_status: "interrupted".into(),
+            source_cause: "server_restart".into(),
+            source_inherits_working_view: true,
+        };
+        let current_turn = json!({"turnId": "turn-1", "createdAt": 1_798_080_143_518_u64});
+        let source_attempt = json!({
+            "attemptId": "att-4",
+            "createdAt": 1_798_084_020_000_u64,
+            "startedAt": 1_798_084_022_000_u64,
+        });
+        let timing = reconstruct_prior_timing(
+            &current_turn,
+            &source_attempt,
+            &lineage,
+            turn_projection.as_object(),
+            &[],
+            &recovered_usage,
+        );
+        assert_eq!(timing.turn_started_at_ms, Some(1_798_080_143_518));
+
+        // When a prior settled timingTrace exists, preserve its tStart, tEnd, compaction spans, and gaps.
+        let mut with_trace = turn_projection.as_object().unwrap().clone();
+        with_trace.insert(
+            "timingTrace".into(),
+            json!({
+                "version": 1,
+                "tStart": 1_798_080_143_600_u64,
+                "tEnd": 1_798_081_271_600_u64,
+                "summary": {
+                    "admissionWaitMs": 82,
+                    "retryWaitMs": 300,
+                    "compactionMs": 1_400,
+                    "approvalWaitMs": 500,
+                    "orchestrationMs": 250,
+                    "startupMs": 180,
+                    "ttftMs": 1_900,
+                },
+                "spans": [
+                    {"spanId": "turn", "parent": null, "depth": 0, "kind": "turn", "name": "turn", "tStart": 1_798_080_143_600_u64, "tEnd": 1_798_081_271_600_u64, "status": "aborted", "attrs": {}},
+                    {"spanId": "compact-1", "parent": "turn", "depth": 1, "kind": "compaction", "name": "compaction", "tStart": 1_798_080_500_000_u64, "tEnd": 1_798_080_501_400_u64, "status": "done", "attrs": {}}
+                ],
+                "gaps": [{"tStart": 1_798_080_400_000_u64, "tEnd": 1_798_080_410_000_u64}],
+            }),
+        );
+        let settled_timing = reconstruct_prior_timing(
+            &current_turn,
+            &source_attempt,
+            &lineage,
+            Some(&with_trace),
+            &[],
+            &recovered_usage,
+        );
+        assert_eq!(settled_timing.turn_started_at_ms, Some(1_798_080_143_600));
+        assert_eq!(settled_timing.prior_t_end_ms, Some(1_798_081_271_600));
+        assert_eq!(settled_timing.prior_admission_wait_ms, 82);
+        assert_eq!(settled_timing.prior_retry_wait_ms, 300);
+        assert_eq!(settled_timing.prior_compaction_ms, 1_400);
+        assert_eq!(settled_timing.prior_approval_wait_ms, 500);
+        assert_eq!(settled_timing.prior_orchestration_ms, 250);
+        assert_eq!(settled_timing.prior_startup_ms, 180);
+        assert_eq!(settled_timing.prior_ttft_ms, Some(1_900));
+        assert_eq!(settled_timing.prior_spans.len(), 1);
+        assert_eq!(settled_timing.prior_spans[0]["spanId"], "compact-1");
+        assert_eq!(settled_timing.prior_gaps.len(), 1);
     }
 }

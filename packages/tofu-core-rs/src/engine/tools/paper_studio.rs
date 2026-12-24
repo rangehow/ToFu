@@ -23,7 +23,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
+pub use super::paper_figure_assets::expand_workspace_asset_placeholders;
 use serde_json::{json, Value};
 use tofu_paper::bib_citations;
 use tofu_paper::build_runner::toolchain;
@@ -1752,9 +1752,9 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
         "exemplar_craft_targets": exemplar_brief["craft_targets"],
         "four_figure_categories": exemplar_brief["four_figure_categories"],
         "next_step_hint": if is_acl {
-            "1) Inspect `four_figure_categories` and design pure-vector figures across Problem/Mechanism/Method/Results via `paper_figure(action='compose_figure'|'render_html'|'render_spec')` (supporting real Computer Modern LaTeX math via `{{MATH:...}}`), main table via `paper_table`, and algorithm/takeaway via `paper_algorithm`. 2) NEVER invent bibliography entries — cite ONLY keys in `bib_keys`. 3) Draft sections in scientist order (method -> experiments -> introduction -> related_work -> conclusion -> limitations -> ethics -> abstract); keep Abstract <=215 printed words with <=4 headline numbers and 0 \\textbf/\\texttt/p-values; Limitations & Ethics Statement are emitted unnumbered after body-end so they do not count against the ACL page limit. 4) Run `paper_compile` + `paper_audit` and fix every craft, figure-coverage, overlap, or venue finding. To port an existing paper to another conference later, use `paper_switch_venue`."
+            "1) Inspect `four_figure_categories` and design figures across Problem/Mechanism/Method/Results via `paper_figure(action='workshop'|'render_html'|'render_spec')`; use `find_assets` for sourced visuals and keep labels vector (supporting real Computer Modern LaTeX math via `{{MATH:...}}`), main table via `paper_table`, and algorithm/takeaway via `paper_algorithm`. 2) NEVER invent bibliography entries — cite ONLY keys in `bib_keys`. 3) Draft sections in scientist order (method -> experiments -> introduction -> related_work -> conclusion -> limitations -> ethics -> abstract); keep Abstract <=215 printed words with <=4 headline numbers and 0 \\textbf/\\texttt/p-values; Limitations & Ethics Statement are emitted unnumbered after body-end so they do not count against the ACL page limit. 4) Run `paper_compile` + `paper_audit` and fix every craft, figure-coverage, overlap, or venue finding. To port an existing paper to another conference later, use `paper_switch_venue`."
         } else {
-            "1) Inspect `four_figure_categories` and design pure-vector CCF-A figures across Problem/Mechanism/Method/Results via `paper_figure(action='compose_figure'|'render_html'|'render_spec')` (with `{{MATH:...}}` real LaTeX math), main table via `paper_table`, and algorithm/takeaway via `paper_algorithm`. 2) NEVER overwrite `refs.bib` with invented references — cite ONLY keys listed in `bib_keys`. 3) Draft sections in scientist order (method -> experiments -> introduction -> related_work -> limitations -> conclusion -> abstract); avoid experiment-log prose dumps, slash-crammed microscopic tables, and spacing hacks. 4) Compile & visually inspect via `paper_compile`, then verify CCF-A readiness via `paper_audit`. To port an existing paper to another conference later, use `paper_switch_venue`."
+            "1) Inspect `four_figure_categories` and design CCF-A figures across Problem/Mechanism/Method/Results via `paper_figure(action='workshop'|'render_html'|'render_spec')`; use `find_assets` for sourced visuals and keep labels vector (with `{{MATH:...}}` real LaTeX math), main table via `paper_table`, and algorithm/takeaway via `paper_algorithm`. 2) NEVER overwrite `refs.bib` with invented references — cite ONLY keys listed in `bib_keys`. 3) Draft sections in scientist order (method -> experiments -> introduction -> related_work -> limitations -> conclusion -> abstract); avoid experiment-log prose dumps, slash-crammed microscopic tables, and spacing hacks. 4) Compile & visually inspect via `paper_compile`, then verify CCF-A readiness via `paper_audit`. To port an existing paper to another conference later, use `paper_switch_venue`."
         }
     })
     .to_string())
@@ -2811,6 +2811,101 @@ fn run_paper_figure_with_context(
         return Ok((out.to_string(), None));
     }
 
+    // Mode 0g: Standalone Visual Asset Scout (Iconify/Openverse/workspace + optional T2I plate)
+    if action == "find_assets" || action == "scout_assets" || action == "visual_assets" {
+        let raw_out = args
+            .get("out_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let fig_stem = raw_out
+            .and_then(|p| Path::new(p).file_stem().and_then(|s| s.to_str()))
+            .or_else(|| {
+                args.get("fig_stem")
+                    .or_else(|| args.get("figure_id"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("figure_assets")
+            .to_string();
+        let brief = args
+            .get("brief")
+            .or_else(|| args.get("query"))
+            .or_else(|| args.get("description"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("scientific figure visual assets");
+        let category = figure_exemplars::normalize_figure_category(
+            args.get("category")
+                .or_else(|| args.get("role"))
+                .and_then(Value::as_str),
+        );
+        let manuscript = args
+            .get("manuscript_context")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(brief);
+        let offline = args
+            .get("offline_assets")
+            .or_else(|| args.get("offline"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || args
+                .get("online")
+                .and_then(Value::as_bool)
+                .is_some_and(|v| !v);
+        let enable_t2i = args
+            .get("t2i_assets")
+            .or_else(|| args.get("t2i"))
+            .or_else(|| args.get("include_t2i"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let scout_request = super::paper_figure_assets::FigureAssetScoutRequest {
+            workspace,
+            fig_stem: &fig_stem,
+            brief,
+            category,
+            manuscript_excerpt: manuscript,
+            args,
+            palette,
+            enable_online: !offline,
+            enable_t2i,
+        };
+        let outcome = super::paper_figure_assets::acquire_figure_visual_assets(&scout_request, ctx);
+        let manifest_path_rel = rel_display(workspace, &outcome.manifest_path);
+        let contact_sheet_png = outcome.contact_sheet_png;
+        let contact_sheet_rel = contact_sheet_png
+            .as_ref()
+            .map(|p| rel_display(workspace, p));
+        let staged = contact_sheet_png.as_ref().and_then(|p| {
+            load_sheet_as_verified_image(p).map(|img| {
+                (
+                    format!("visual asset contact sheet ({})", rel_display(workspace, p)),
+                    img,
+                )
+            })
+        });
+        let manifest = outcome.manifest;
+        let out = json!({
+            "ok": true,
+            "action": "find_assets",
+            "manifest_path": manifest_path_rel,
+            "contact_sheet_png": contact_sheet_rel,
+            "attached_contact_sheet_for_vision": staged.is_some(),
+            "asset_count": manifest.assets.len(),
+            "iconify_count": outcome.iconify_count,
+            "openverse_count": outcome.openverse_count,
+            "t2i_count": outcome.t2i_count,
+            "queries": manifest.queries,
+            "notes": manifest.notes,
+            "assets": manifest.assets,
+            "catalog": outcome.catalog,
+            "usage_hint": "Embed an asset with <img src=\"{{ASSET:<path>}}\"> using the exact manifest path, or pass asset_files / asset_queries to paper_figure(action='render_html'|'workshop'); workshop auto-scouts assets by default."
+        });
+        return Ok((out.to_string(), staged));
+    }
+
     // Mode 0f: Full Autonomous 4-Stage Figure Workshop (Zero Human Intervention)
     if action == "workshop" || action == "auto_workshop" || action == "autonomous_workshop" {
         return super::paper_figure_workshop::run_autonomous_figure_workshop(ctx, args, palette);
@@ -2991,30 +3086,23 @@ fn run_paper_figure_with_context(
                 action == "render_html",
             )
         };
-        // Auto-inline workspace illustration plates (`{{ASSET:rel/path.png}}` or explicit `asset_paths` map)
-        // as deterministic `data:image/png;base64,...` URIs so no external URL or path escapes occur.
+        // Route legacy asset_paths aliases through the same confined, MIME-aware
+        // expansion as explicit ASSET macros, retaining origin until after classification.
         if let Some(assets) = args.get("asset_paths").and_then(Value::as_object) {
-            for (placeholder, path_val) in assets {
-                if let Some(rel) = path_val.as_str() {
-                    let abs = resolve_confined_path(workspace, rel)?;
-                    let bytes = std::fs::read(&abs).map_err(|e| {
-                        format!("failed to read asset_paths[{placeholder:?}] ({rel}): {e}")
-                    })?;
-                    let mime = if rel.to_ascii_lowercase().ends_with(".jpg")
-                        || rel.to_ascii_lowercase().ends_with(".jpeg")
-                    {
-                        "image/jpeg"
-                    } else {
-                        "image/png"
-                    };
-                    let uri = format!(
-                        "data:{mime};base64,{}",
-                        base64::engine::general_purpose::STANDARD.encode(&bytes)
-                    );
-                    source = source.replace(placeholder, &uri);
+            for (placeholder, path) in assets {
+                let rel = path.as_str().ok_or("asset_paths values must be strings")?;
+                if placeholder.is_empty() || rel.contains(['{', '}']) {
+                    return Err("invalid asset_paths alias or path".into());
                 }
+                let token = tofu_research::research::figure_assets::asset_placeholder_for_path(rel);
+                source = source.replace(placeholder, &token);
             }
         }
+        let uses_generated_t2i_asset =
+            super::paper_figure_assets::source_references_generated_t2i(&source);
+        let (with_assets, embedded_asset_count) =
+            expand_workspace_asset_placeholders(workspace, &source)?;
+        source = with_assets;
         // Expand BOTH real Computer Modern LaTeX math `{{MATH:<latex>[|<pt>][|<hex>]}}`
         // (via single-pass latex + dvisvgm) AND flat-icon macros `{{ICON:name[:tone][:size_px]}}`.
         source = figure_studio::expand_all_figure_macros(&source);
@@ -3136,10 +3224,12 @@ fn run_paper_figure_with_context(
                 visual_geometry_audit["page_width_pt"].as_f64(),
                 visual_geometry_audit["page_height_pt"].as_f64(),
             );
-        let has_t2i = source.contains("data:image/")
-            || (matches!(role, FigureRole::ConceptHero | FigureRole::MethodDiagram)
-                && embedded_raster_count > 0
-                && raster_area_fraction >= 0.12);
+        let explicit_t2i = args
+            .get("t2i_assisted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        // Picture format and PDF coverage do not establish how an image was made.
+        let has_t2i = explicit_t2i || uses_generated_t2i_asset;
         let audit_entry = record_figure_audit_receipt(
             workspace,
             &out_path,
@@ -3218,6 +3308,7 @@ fn run_paper_figure_with_context(
                 .and_then(Value::as_f64)
                 .unwrap_or(1.0);
             match super::paper_figure_workshop::export_source_to_editable_pptx(
+                workspace,
                 &source,
                 is_html_mode,
                 width_mm,
@@ -3246,6 +3337,7 @@ fn run_paper_figure_with_context(
             "pptx_path": pptx_rel,
             "pptd_path": pptd_rel,
             "pptx_export": pptx_export,
+            "embedded_asset_count": embedded_asset_count,
             "embedded_raster_count": embedded_raster_count,
             "raster_area_fraction": raster_area_fraction,
             "dom_layout_audit": receipt.dom_layout_audit,
@@ -3389,15 +3481,26 @@ fn run_paper_figure_with_context(
                 )
             })
             .unwrap_or((0, 0, 0.0));
-        let detected_raster_clipart =
-            matches!(role, FigureRole::ConceptHero | FigureRole::MethodDiagram)
-                && embedded_raster_count > 0
-                && (raster_area_fraction >= 0.12 || max_raster_px >= 40_000);
-        let effective_t2i = args
-            .get("t2i_assisted")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || detected_raster_clipart;
+        let receipt_root = figure_receipt_root_for(workspace, &asset_path);
+        let rel_asset = rel_display(&receipt_root, &asset_path);
+        let existing_receipt = {
+            let store = figure_audit_receipt::load_receipt_store(&receipt_root);
+            figure_audit_receipt::verified_receipt_for_asset_unbound(
+                &store,
+                &receipt_root,
+                &rel_asset,
+            )
+        };
+        let explicit_t2i = args.get("t2i_assisted").and_then(Value::as_bool);
+        let receipt_marks_curated_asset =
+            existing_receipt.as_ref().is_some_and(|e| !e.t2i_assisted);
+        let detected_raster_clipart = explicit_t2i.is_none()
+            && !receipt_marks_curated_asset
+            && matches!(role, FigureRole::ConceptHero | FigureRole::MethodDiagram)
+            && embedded_raster_count > 0
+            && (raster_area_fraction >= 0.12 || max_raster_px >= 40_000);
+        let effective_t2i = explicit_t2i.unwrap_or(false)
+            || existing_receipt.as_ref().is_some_and(|e| e.t2i_assisted);
         let receipt_entry = record_figure_audit_receipt(
             workspace,
             &asset_path,
@@ -6573,6 +6676,7 @@ mod tests {
         ];
         std::fs::write(&plate_path, ONE_BY_ONE_PNG).unwrap();
 
+        std::fs::write(root.path().join("paper/main.tex"), "").unwrap();
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="420" height="220" viewBox="0 0 420 220">
           <image href="demo_plate.png" x="20" y="30" width="160" height="120"/>
           <text x="210" y="75" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" fill="#1F2937">Causal Rounding Gate</text>
@@ -6586,6 +6690,7 @@ mod tests {
                 "svg": svg,
                 "out_path": "paper/figs/hybrid_svg.pdf",
                 "asset_paths": {"demo_plate.png": "paper/figs/plates/demo_plate.png"},
+                "export_pptx": true,
                 "width_mm": 140.0,
                 "height_mm": 74.0
             }),
@@ -6595,7 +6700,12 @@ mod tests {
             let v: Value = serde_json::from_str(&out_json).unwrap();
             assert_eq!(v["ok"], true, "render_svg returned non-ok: {v:#}");
             assert!(root.path().join("paper/figs/hybrid_svg.pdf").is_file());
-            let receipt_path = root.path().join(".tofu/figure_audits.json");
+            assert_eq!(v["figure_audit_receipt"]["t2i_assisted"], false);
+            assert_eq!(
+                v["pptx_export"]["element_counts"]["raster_images"], 1,
+                "{v:#}"
+            );
+            let receipt_path = root.path().join("paper/.tofu/figure_audits.json");
             assert!(
                 receipt_path.is_file(),
                 "render_svg must emit SHA-256 audit receipt when mutool succeeds"
@@ -6607,6 +6717,7 @@ mod tests {
                 &json!({
                     "action": "inspect",
                     "path": "paper/figs/hybrid_svg.pdf",
+                    "role": "method_diagram",
                     "printed_width_cm": 14.0
                 }),
             )
@@ -6614,7 +6725,8 @@ mod tests {
             let iv: Value = serde_json::from_str(&inspect_json).unwrap();
             assert_eq!(iv["ok"], true, "inspect returned non-ok: {iv:#}");
             assert_eq!(iv["action"], "inspect");
-            assert!(iv["figure_audit_receipt"].is_object());
+            assert_eq!(iv["figure_audit_receipt"]["t2i_assisted"], false);
+            assert_eq!(iv["detected_raster_clipart"], false);
         }
     }
 

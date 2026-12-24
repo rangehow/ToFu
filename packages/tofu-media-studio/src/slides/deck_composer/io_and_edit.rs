@@ -188,16 +188,45 @@ pub fn load_sidecar_deck(path: &Path) -> RpcResult<(PathBuf, PathBuf, Value)> {
     Ok((pptx, sidecar, deck))
 }
 
+// Fractional point sizes are valid in PPTD and OOXML. Only the browser viewport
+// needs integer dimensions; enclose the entire page without padding to 16:9.
+fn deck_viewport(deck: &Value) -> (i64, i64) {
+    use crate::slides::pptd::{DEFAULT_HEIGHT, DEFAULT_WIDTH};
+    let edge = |key: &str, fallback| {
+        deck.get(key)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(fallback, |v| v.ceil() as i64)
+    };
+    (edge("width", DEFAULT_WIDTH), edge("height", DEFAULT_HEIGHT))
+}
+
+fn media_root(deck: &Value, path: &Path) -> String {
+    deck.get("root")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            path.parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .to_string_lossy()
+                .into_owned()
+        })
+}
+
 pub(super) fn reexport_sidecar_deck(
     pptx_path: &Path,
     sidecar_path: &Path,
     deck: &Value,
 ) -> RpcResult<(Value, Value)> {
-    let export_payload = json!({
+    let mut export_payload = json!({
         "out_path": pptx_path.to_string_lossy(),
         "deck": deck,
         "transition": deck.get("transition").and_then(Value::as_str).unwrap_or("fade"),
     });
+    // Resolve local pictures relative to this copy, without persisting a machine path.
+    export_payload["deck"]["root"] = json!(media_root(deck, sidecar_path));
     let export_res = write_pptx_package(&export_payload)?;
     let expected = deck.get("pages").and_then(Value::as_array).map(Vec::len);
     let qa = inspect_pptx_package(&pptx_path.to_string_lossy(), expected);
@@ -317,8 +346,7 @@ fn apply_page_level_ops(
     deck: &mut Value,
     ops: &[Value],
 ) -> Result<(Vec<Value>, Option<usize>), String> {
-    let w_i64 = deck.get("width").and_then(Value::as_i64).unwrap_or(1280);
-    let h_i64 = deck.get("height").and_then(Value::as_i64).unwrap_or(720);
+    let (w_i64, h_i64) = deck_viewport(deck);
     let w = w_i64 as f64;
     let h = h_i64 as f64;
     let theme = deck.get("theme").cloned().unwrap_or_else(|| json!({}));
@@ -554,11 +582,7 @@ pub fn patch_deck_on_disk(
 ) -> RpcResult<Value> {
     let (pptx_path, sidecar_path, before_deck) = load_sidecar_deck(path)?;
     let mut deck = before_deck.clone();
-    let deck_root = deck
-        .get("root")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+    let deck_root = media_root(&deck, &sidecar_path);
     let total = deck
         .get("pages")
         .and_then(Value::as_array)
@@ -1076,12 +1100,13 @@ pub fn inspect_deck_manifest(path: &Path) -> RpcResult<Value> {
             Value::Null
         };
         let history_idx = load_history_index(&sidecar);
+        let (width, height) = deck_viewport(&deck);
         return Ok(json!({
             "ok": true,
             "editable": true,
             "title": deck.get("title").cloned().unwrap_or_else(|| json!("Presentation")),
-            "width": deck.get("width").and_then(Value::as_i64).unwrap_or(1280),
-            "height": deck.get("height").and_then(Value::as_i64).unwrap_or(720),
+            "width": width,
+            "height": height,
             "slide_count": pages.len(),
             "theme_preset": deck.get("theme_preset").cloned().unwrap_or(Value::Null),
             "theme_colors": deck["theme"]["colors"].clone(),
@@ -1127,18 +1152,8 @@ pub fn render_deck_page_html_from_disk(path: &Path, page_num: usize) -> RpcResul
     if page_num == 0 || page_num > pages.len() {
         return Ok(None);
     }
-    let width = deck.get("width").and_then(Value::as_i64).unwrap_or(1280);
-    let height = deck.get("height").and_then(Value::as_i64).unwrap_or(720);
-    let root = deck
-        .get("root")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            path.parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        });
+    let (width, height) = deck_viewport(&deck);
+    let root = media_root(&deck, path);
     let theme = &deck["theme"];
     let page = inline_local_page_images(&pages[page_num - 1], &root);
     let font_map = HashMap::new();
@@ -1170,26 +1185,15 @@ where
     if pages.is_empty() {
         return Err(RpcError::value_error("deck has zero pages"));
     }
-    let deck_w = deck
-        .get("width")
-        .and_then(Value::as_i64)
-        .unwrap_or(1280)
-        .max(320);
-    let deck_h = deck
-        .get("height")
-        .and_then(Value::as_i64)
-        .unwrap_or(720)
-        .max(240);
-    let root = deck
-        .get("root")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            path.parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        });
+    let (deck_w, deck_h) = deck_viewport(&deck);
+    let tw = tile_width.clamp(320, 1280) as usize;
+    let th = ((tw as f64) * (deck_h as f64) / (deck_w as f64))
+        .round()
+        .max(1.0) as usize;
+    if deck_w > u32::MAX as i64 || deck_h > u32::MAX as i64 || th > u32::MAX as usize {
+        return Err(RpcError::value_error("invalid slide viewport dimensions"));
+    }
+    let root = media_root(&deck, path);
     let theme = &deck["theme"];
     let font_map = HashMap::new();
 
@@ -1221,10 +1225,6 @@ where
         std::fs::create_dir_all(dir).map_err(|e| RpcError::runtime_error(e.to_string()))?;
     }
 
-    let tw = tile_width.clamp(320, 1280) as usize;
-    let th = ((tw as f64) * (deck_h as f64) / (deck_w as f64))
-        .round()
-        .max(180.0) as usize;
     let mut tiles = Vec::with_capacity(pngs.len());
     let mut page_png_paths = Vec::new();
 
@@ -1244,9 +1244,11 @@ where
             rgb.data[i * 3 + 2] = px[2] as f32 / 255.0;
         }
         let mut tile = crate::motion::cinema::image_ops::resize_rgb(&rgb, tw, th);
-        let layout = py_str_or_empty(pages[idx].get("pageType"));
-        let badge = format!("P{:02} {}", idx + 1, layout.to_ascii_uppercase());
-        draw_label(&mut tile, 10, 10, &badge, 2, [0.98, 0.86, 0.32]);
+        if pages.len() > 1 {
+            let layout = py_str_or_empty(pages[idx].get("pageType"));
+            let badge = format!("P{:02} {}", idx + 1, layout.to_ascii_uppercase());
+            draw_label(&mut tile, 10, 10, &badge, 2, [0.98, 0.86, 0.32]);
+        }
         tiles.push(tile);
     }
 

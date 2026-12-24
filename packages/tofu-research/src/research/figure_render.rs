@@ -280,13 +280,20 @@ pub enum FigureVectorElement {
         bounds_pt: [f64; 4],
         svg_markup: String,
     },
+    /// Embedded curated visual asset (photo, icon, or illustration plate),
+    /// referenced in the source by `{{ASSET:<path>}}` and inlined as a data URI.
+    Image {
+        id: String,
+        bounds_pt: [f64; 4],
+        data_uri: String,
+    },
 }
 
 fn default_alpha_one() -> f64 {
     1.0
 }
 
-/// Complete laid-out pure-vector scene extracted from a figure in exact print points.
+/// Complete laid-out vector+asset scene extracted from a figure in exact print points.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FigureVectorScene {
     pub width_pt: f64,
@@ -609,16 +616,17 @@ fn strip_tags(raw: &str) -> String {
 fn visible_text_blocks(input: &FigureInput) -> Vec<String> {
     let content = input.content();
     let cleaned = {
-        let Ok(style_re) =
-            regex::Regex::new(r"(?is)<style\b[^>]*>.*?</style>|<script\b[^>]*>.*?</script>")
-        else {
+        // HTML document titles and SVG accessible names/descriptions are not printed labels.
+        let Ok(hidden_re) = regex::Regex::new(
+            r"(?is)<style\b[^>]*>.*?</style>|<script\b[^>]*>.*?</script>|<title\b[^>]*>.*?</title>|<desc\b[^>]*>.*?</desc>",
+        ) else {
             return Vec::new();
         };
         let Ok(comment_re) = regex::Regex::new(r"(?s)<!--.*?-->") else {
             return Vec::new();
         };
         comment_re
-            .replace_all(&style_re.replace_all(content, " "), " ")
+            .replace_all(&hidden_re.replace_all(content, " "), " ")
             .into_owned()
     };
     let mut blocks = Vec::new();
@@ -2030,7 +2038,7 @@ fn run_chromium_vector_scene_extract(
     const hasConnector = !!el.querySelector('line, polyline, [marker-end], [marker-start]');
     const isAtomicSvg = tag === 'svg' && (
       cls.includes('fm-math') || cls.includes('fs-ico') || cls.includes('tofu-math') ||
-      (r.width <= 48 && r.height <= 48 && !hasConnector && !el.querySelector('text'))
+      (r.width <= 48 && r.height <= 48 && !hasConnector && !el.querySelector('text, image'))
     );
     if (isAtomicSvg) {{
       skippedSubtrees.add(el);
@@ -2046,6 +2054,21 @@ fn run_chromium_vector_scene_extract(
         svg_markup: markup
       }});
       continue;
+    }}
+
+    // 1b. Keep both HTML and SVG image placements after asset inlining (SVG 2 and legacy XLink).
+    if (tag === 'img' || tag === 'image') {{
+      const src = tag === 'img' ? (el.currentSrc || el.getAttribute('src') || '')
+        : (el.getAttribute('href') || el.getAttribute('xlink:href') || '');
+      if (src.startsWith('data:image/')) {{
+        elements.push({{
+          kind: 'image',
+          id: 'img_' + (seq++),
+          bounds_pt: [xPt, yPt, Math.max(wPt, 1), Math.max(hPt, 1)],
+          data_uri: src
+        }});
+        continue;
+      }}
     }}
 
     // 2. SVG geometric primitives inside larger diagram SVGs
@@ -2480,6 +2503,16 @@ fn round2(value: f64) -> f64 {
 #[cfg(test)]
 mod aesthetic_restraint_tests {
     use super::*;
+
+    #[test]
+    fn inline_svg_accessibility_metadata_is_not_visible_prose() {
+        let input = FigureInput::Html {
+            content: "<html><head><title>What happens? An example.</title></head><body><svg><title>One ship</title><desc id='details'>A registry entry. A second sentence.</desc><text>Home port</text></svg><p>Visible prose. Still rejected.</p></body></html>".into(),
+        };
+        let blocks = visible_text_blocks(&input);
+        assert_eq!(blocks, ["Home port", "Visible prose. Still rejected."]);
+        assert!(prose_reason(&blocks[1]).is_some());
+    }
 
     #[test]
     fn rejects_tailwind_pastel_card_mosaic_and_rainbow_palette() {

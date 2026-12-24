@@ -11,6 +11,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::figure_assets::FigureVisualAsset;
 use super::figure_exemplars::{
     format_exemplar_style_guide, normalize_figure_category, visual_jury_bars, FigureExemplarPack,
 };
@@ -21,22 +22,37 @@ pub const FIGURE_WORKSHOP_MANIFEST_SCHEMA: &str = "tofu.paper.figure-workshop/v1
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FigureWorkshopTrack {
-    /// Zero-extra-cost autonomous multimodal-LLM + pure-vector HTML/SVG scene loop.
-    #[default]
+    /// Legacy zero-raster autonomous multimodal-LLM + pure-vector HTML/SVG scene loop.
     PureVector,
     /// Pre-authorized T2I concept exploration (e.g., Nano Banana with reference images)
-    /// followed by Vision-to-Vector structural reconstruction into pure-vector PDF + editable PPTX.
+    /// followed by Vision-to-Vector structural reconstruction into vector PDF + editable PPTX.
     HybridT2iToVector,
+    /// Default hybrid track: vector typography/math/connectors combined with curated visual
+    /// assets (open-license icons/photos fetched online, local workspace images, or T2I plates)
+    /// embedded through `{{ASSET:<path>}}` placeholders.
+    #[default]
+    HybridVisualAssets,
 }
 
 impl FigureWorkshopTrack {
     pub fn parse(raw: Option<&str>) -> Self {
-        match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
-            "hybrid" | "hybrid_t2i" | "hybrid_t2i_to_vector" | "t2i" | "t2i_to_vector" => {
+        let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::HybridVisualAssets;
+        };
+        match raw.to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+            "pure_vector" | "pure" | "vector" => Self::PureVector,
+            "hybrid_t2i" | "hybrid_t2i_to_vector" | "t2i" | "t2i_to_vector" => {
                 Self::HybridT2iToVector
             }
-            _ => Self::PureVector,
+            "hybrid" | "hybrid_visual_assets" | "hybrid_assets" | "visual_assets" | "assets" => {
+                Self::HybridVisualAssets
+            }
+            _ => Self::HybridVisualAssets,
         }
+    }
+
+    pub fn allows_visual_assets(self) -> bool {
+        matches!(self, Self::HybridVisualAssets)
     }
 }
 
@@ -82,10 +98,10 @@ pub fn divergent_strategies_for_category(category: &str, count: usize) -> Vec<Ca
         ],
         "mechanism_explainer" => vec![
             CandidateStrategy {
-                id: "s1_operator_plus_matrix_anatomy".to_string(),
-                label: "DeepSeek-NSA-Style Parallel Operator Graph + Visual Matrix/Mask Grid".to_string(),
-                layout_directive: "Two-part coupled canvas (inspired by ACL 2025 Best 2502.11089): left splits a concrete token/data sequence through clean parallel operators with hairline borders; right renders aligned visual grids/masks/bit-fields showing exact active vs pruned/gated cells. ZERO prose-sentence boxes.".to_string(),
-                storytelling_focus: "Make internal algorithmic structure visually self-evident via concrete grid/mask/bit-field geometry.".to_string(),
+                id: "s1_paired_trace".to_string(),
+                label: "One subject, paired traces, directly labelled outcomes".to_string(),
+                layout_directive: "Use a single open canvas. Draw the paper's subject once. Align comparable states on a shared scale and place the changed operation beside its outcome. Use direct labels and shape as well as color. If there is only one path, follow successive states of that path. Keep a schematic distinct from an observed example and from aggregate evidence; invent none of them.".to_string(),
+                storytelling_focus: "At page scale the reader should be able to point to what changed, what stayed fixed, and why it matters.".to_string(),
             },
             CandidateStrategy {
                 id: "s2_dual_panel_math_and_geometry".to_string(),
@@ -100,10 +116,10 @@ pub fn divergent_strategies_for_category(category: &str, count: usize) -> Vec<Ca
                 storytelling_focus: "Clarify exact branching, gating, termination, and feedback transitions at a glance.".to_string(),
             },
             CandidateStrategy {
-                id: "s4_before_after_ablation_anatomy".to_string(),
-                label: "Counterfactual Mechanism Toggle Anatomy".to_string(),
-                layout_directive: "Parallel upper/lower visual tracks showing the exact same concrete intermediate state/trace with the mechanism OFF (drift/collapse) versus ON (stabilized/optimal path), linked by explicit delta markers.".to_string(),
-                storytelling_focus: "Prove causality visually by contrasting failure vs rescue on the identical trace.".to_string(),
+                id: "s4_operator_plus_matrix_anatomy".to_string(),
+                label: "Operator graph and aligned state grids".to_string(),
+                layout_directive: "Split a concrete data sequence through parallel operators; align their resulting grids, masks or bit-fields to show exact active vs pruned or gated cells.".to_string(),
+                storytelling_focus: "Expose internal structure through geometry rather than prose.".to_string(),
             },
         ],
         "result_chart" => vec![
@@ -211,6 +227,29 @@ pub struct ComparativeJuryBallot {
     pub overall_synthesis_guidance: String,
 }
 
+impl ComparativeJuryBallot {
+    /// Compare like with like: a partial or duplicate ballot must not change
+    /// either a candidate's denominator or the regional votes.
+    pub fn covers(&self, ids: &[String]) -> bool {
+        if !self.vision_inspected || ids.is_empty() || self.candidate_scores.len() != ids.len() {
+            return false;
+        }
+        let mut pending: BTreeSet<_> = ids.iter().map(String::as_str).collect();
+        self.candidate_scores.iter().all(|s| {
+            pending.remove(s.candidate_id.as_str())
+                && [
+                    s.scientific_faithfulness_10,
+                    s.blind_comprehension_10,
+                    s.exemplar_aesthetics_10,
+                    s.worked_example_intuition_10,
+                    s.spatial_typography_10,
+                ]
+                .into_iter()
+                .all(|v| (1.0..=10.0).contains(&v))
+        })
+    }
+}
+
 /// Concrete region-level directive telling the Synthesizer which parts from which
 /// candidates to recombine into the unified Master Figure.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -312,6 +351,8 @@ pub struct SynthesisRevisionRecord {
     pub deterministic_ok: bool,
     pub deterministic_issues: Vec<String>,
     pub consensus: Option<DualChannelVisualConsensus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_audit_error: Option<String>,
     pub accepted_as_best: bool,
 }
 
@@ -337,6 +378,13 @@ pub struct FigureWorkshopManifest {
     pub final_pptd_path: Option<String>,
     pub final_preview_png: Option<String>,
     pub final_visual_consensus: Option<DualChannelVisualConsensus>,
+    /// Curated visual assets made available to the designers for this workshop run.
+    #[serde(default)]
+    pub visual_assets: Vec<FigureVisualAsset>,
+    #[serde(default)]
+    pub asset_manifest_path: Option<String>,
+    #[serde(default)]
+    pub asset_contact_sheet: Option<String>,
     pub passed: bool,
     pub generated_at_ms: i64,
 }
@@ -359,7 +407,8 @@ pub fn aggregate_comparative_jury(
         return None;
     }
     let valid_set: BTreeSet<&str> = valid_candidate_ids.iter().map(String::as_str).collect();
-    let mut score_sums: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+    let mut score_sums: BTreeMap<&str, f64> = BTreeMap::new();
+    let mut judge_count = 0;
     let mut families: BTreeSet<String> = BTreeSet::new();
     // region_key -> candidate_id -> (votes, keep, fixes, rationales)
     let mut region_tally: BTreeMap<
@@ -368,10 +417,8 @@ pub fn aggregate_comparative_jury(
     > = BTreeMap::new();
     let mut unifying_directives = Vec::new();
 
-    for b in ballots {
-        if !b.vision_inspected {
-            continue;
-        }
+    for b in ballots.iter().filter(|b| b.covers(valid_candidate_ids)) {
+        judge_count += 1;
         families.insert(b.creator_family.to_ascii_lowercase());
         if !b.overall_synthesis_guidance.trim().is_empty() {
             unifying_directives.push(format!(
@@ -381,14 +428,7 @@ pub fn aggregate_comparative_jury(
             ));
         }
         for sc in &b.candidate_scores {
-            if !valid_set.contains(sc.candidate_id.as_str()) {
-                continue;
-            }
-            let entry = score_sums
-                .entry(sc.candidate_id.clone())
-                .or_insert((0.0, 0));
-            entry.0 += sc.composite_10();
-            entry.1 += 1;
+            *score_sums.entry(&sc.candidate_id).or_default() += sc.composite_10();
         }
         for rv in &b.region_votes {
             let reg = rv.region.trim().to_string();
@@ -420,16 +460,12 @@ pub fn aggregate_comparative_jury(
         }
     }
 
-    let mut rankings: Vec<(String, f64)> = valid_candidate_ids
-        .iter()
-        .map(|cid| {
-            let avg = score_sums
-                .get(cid)
-                .filter(|(_, n)| *n > 0)
-                .map(|(s, n)| round2(s / (*n as f64)))
-                .unwrap_or(0.0);
-            (cid.clone(), avg)
-        })
+    if judge_count == 0 {
+        return None;
+    }
+    let mut rankings: Vec<(String, f64)> = score_sums
+        .into_iter()
+        .map(|(cid, sum)| (cid.to_string(), round2(sum / judge_count as f64)))
         .collect();
     rankings.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
@@ -465,10 +501,6 @@ pub fn aggregate_comparative_jury(
         }
     }
 
-    let judge_count = ballots.iter().filter(|b| b.vision_inspected).count();
-    if judge_count == 0 {
-        return None;
-    }
     Some(PartSelectionPlan {
         base_candidate_id,
         candidate_rankings: rankings,
@@ -629,9 +661,8 @@ pub fn evaluate_dual_channel_visual_consensus(
     }
 }
 
-/// Monotonic acceptance predicate for Stage 3 refinement: never regress deterministic
-/// cleanliness, and require strict improvement in composite visual jury score (or
-/// advancing from failing to passing).
+/// Deterministic clearance and then visual passage take priority. Within the same
+/// tier, polish cannot buy a regression in comprehension or scientific fidelity.
 pub fn is_monotonic_figure_improvement(
     prev_det_ok: bool,
     prev_consensus: Option<&DualChannelVisualConsensus>,
@@ -655,6 +686,11 @@ pub fn is_monotonic_figure_improvement(
             if !n.passed && p.passed {
                 return false;
             }
+            if n.mean_blind_comprehension_10 < p.mean_blind_comprehension_10
+                || n.mean_scientific_faithfulness_10 < p.mean_scientific_faithfulness_10
+            {
+                return false;
+            }
             n.composite_10 > p.composite_10 + 0.05
                 || (n.composite_10 >= p.composite_10 - 0.05
                     && n.blocking_reasons.len() < p.blocking_reasons.len())
@@ -662,7 +698,8 @@ pub fn is_monotonic_figure_improvement(
     }
 }
 
-/// Stage 1 prompt: paper-grounded divergent pure-vector HTML+SVG candidate authoring.
+/// Stage 1 prompt: paper-grounded divergent HTML+SVG candidate authoring
+/// (hybrid vector typography + optional curated visual assets).
 pub fn build_stage1_candidate_prompts(
     category: &str,
     strategy: &CandidateStrategy,
@@ -671,27 +708,33 @@ pub fn build_stage1_candidate_prompts(
     width_mm: f64,
     height_mm: f64,
     pack: &FigureExemplarPack,
+    asset_catalog: &str,
 ) -> (String, String) {
     let sys = format!(
-        "You are a CCF-A Best Paper visual architect designing a publication-grade pure-vector academic figure.\n\
+        "You are a CCF-A Best Paper visual architect designing a publication-grade academic figure (vector typography/math/connectors plus optional curated visual material).\n\
          Output ONLY one raw JSON object: {{\"title\": string, \"design_rationale\": string, \"regions\": [string], \"html\": string}}.\n\
          STRICT TECHNICAL CONTRACT FOR `html`:\n\
          1. Self-contained HTML5 + CSS + inline SVG sized cleanly for exact print page {width_mm:.1}mm x {height_mm:.1}mm (`html,body{{margin:0;padding:0;width:{width_mm:.1}mm;height:{height_mm:.1}mm;overflow:hidden;background:#FFFFFF;}}`).\n\
-         2. ZERO `<script>`, ZERO inline `on*` handlers, ZERO external URLs (`http://`, `https://`), ZERO `<img src=...>` external files.\n\
+         2. ZERO `<script>`, ZERO inline `on*` handlers, ZERO external URLs (`http://`, `https://`), ZERO external `<img src=...>` files. The ONLY allowed image sources are the supplied `{{{{ASSET:<path>}}}}` placeholders from the Visual Assets section below (when present) or self-contained inline SVG.\n\
          3. Render EVERY math expression, subscript, superscript, Greek symbol, and operator with `{{{{MATH:<latex>|<pt>|<hex>}}}}` (example: `{{{{MATH:\\mathcal{{L}}_{{\\text{{align}}}}|8.5|#1D4E6E}}}}`). NEVER write Unicode subscript hacks (`Dₘₐₓ`, `Rₜ`) or ASCII math (`>=`, `->`, `R_tot`, `O(1)`).\n\
-         4. Use curated 24x24 flat duotone scientific icons via `{{{{ICON:<name>:<tone>:<px>}}}}` (e.g. `agent`, `llm`, `brain`, `shield_check`, `router`, `database`, `search`, `dag`, `gradient`, `bar_chart`, `line_chart`, `layers`, `sparkle`, `beaker`, `terminal`; tones: `neutral|cobalt|teal|crimson|amber|violet`) or clean inline geometric `<svg>` illustrations.\n\
+         4. Use curated 24x24 flat duotone scientific icons via `{{{{ICON:<name>:<tone>:<px>}}}}` (e.g. `agent`, `llm`, `brain`, `shield_check`, `router`, `database`, `search`, `dag`, `gradient`, `bar_chart`, `line_chart`, `layers`, `sparkle`, `beaker`, `terminal`; tones: `neutral|cobalt|teal|crimson|amber|violet`), clean inline geometric `<svg>` illustrations, and/or the supplied visual assets. Top-venue figures pair crisp vector structure with real visual material (photos, icons, illustrative plates, concrete examples) rather than building every panel from featureless boxes; use assets where they genuinely sharpen comprehension.\n\
          5. Keep text crisp and scannable: every visible text block <= 20 words (single phrase, NEVER multi-sentence paragraphs), minimum font size >= 7.5pt (NEVER below 6pt), ZERO emoji (`✓`/`✗`/`🔥`/`🚀`), ZERO Tailwind rainbow KPI-card mosaics.\n\
-         6. Use soft ultra-low-saturation macro-stage backdrop zones (at most 2-3 zones, saturation <= 0.20 such as `#F1F5F9`, `#EEF5F2`, `#FAF5EE`) enclosing crisp pure-white (`#FFFFFF`) inner module cards with 1px structural borders and clean orthogonal SVG connectors whose arrowheads stop cleanly at box edges (never stabbing text).\n\
+         6. For a story or mechanism, make the subject itself the visual anchor. Show one example changing state across the diagram and link each intervention to its outcome. If assets are unavailable or generic, draw an original recognizable object in layered inline SVG, not a token icon next to a heading. Keep result charts data-first. Prefer open whitespace, shared alignment and direct labels to repeating bordered cards. Use low-chroma zones only to group related elements; never run arrows through text.\n\
          7. Structure the figure into clean named semantic regions/panels (`data-region=\"panel_a\"`, `data-region=\"panel_b\"`, etc.) so downstream region-level synthesis can inspect and recombine exact modules."
     );
     let style_block = format_exemplar_style_guide(pack, category);
+    let asset_block = if asset_catalog.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{asset_catalog}")
+    };
     let user = format!(
         "Figure Category: {cat}\n\
          Assigned Divergent Strategy: [{sid}] {slabel}\n\
          - Layout Directive: {slayout}\n\
          - Storytelling Focus: {sfocus}\n\n\
          Figure Goal & Requirements:\n{figure_brief}\n\n\
-         {style_block}\n\
+         {style_block}{asset_block}\n\
          Grounded Manuscript Excerpt (use ONLY real concepts, notation, and verified numbers from here):\n\
          {manuscript_excerpt}",
         cat = normalize_figure_category(Some(category)),
@@ -711,21 +754,24 @@ pub fn build_stage2_redraw_prompts(
     figure_brief: &str,
     manuscript_excerpt: &str,
     stage1_html: &str,
+    has_draft_image: bool,
     stage1_issues: &[String],
     width_mm: f64,
     height_mm: f64,
     pack: &FigureExemplarPack,
     attached_exemplar_labels: &[String],
+    asset_catalog: &str,
 ) -> (String, String) {
     let sys = format!(
         "You are a senior NeurIPS/ACL/ICML Best Paper scientific illustrator redrawing a candidate figure by directly studying attached reference exemplar figures from {} ({}).\n\
-         The first attached image is our Stage-1 draft ({candidate_id}); the remaining attached images are real top-tier reference exemplar figures ({}).\n\
-         TASK: Critically inspect the visual gap between our draft and the reference exemplars (visual rhythm, soft macro-stage zoning vs pure-white module hierarchy, concrete worked mini-example clarity, arrow cleanliness, breathing room, typographic contrast, and 15-second standalone readability), then REDRAW an elevated pure-vector HTML+SVG figure for exact print size {width_mm:.1}mm x {height_mm:.1}mm.\n\
-         PRESERVE 100% of our paper's true mechanism, exact LaTeX notation (`{{{{MATH:...}}}}`), and verified numbers — transfer ONLY the visual craft, composition polish, and visual storytelling mastery of the exemplars.\n\
+         Stage-1 draft ({candidate_id}): {}. Reference exemplars in order: {}. A final asset contact sheet, if supplied, is material to draw from, not a draft or an exemplar.\n\
+         TASK: Critically inspect the visual gap between our draft and the reference exemplars (visual rhythm, soft macro-stage zoning vs pure-white module hierarchy, concrete worked mini-example clarity, arrow cleanliness, breathing room, typographic contrast, use of real visual material, and 15-second standalone readability), then REDRAW an elevated HTML+SVG figure for exact print size {width_mm:.1}mm x {height_mm:.1}mm.\n\
+         PRESERVE 100% of our paper's true mechanism, exact LaTeX notation (`{{{{MATH:...}}}}`), and verified numbers — transfer ONLY the visual craft, composition polish, and visual storytelling mastery of the exemplars (including embedding supplied `{{{{ASSET:<path>}}}}` visual assets or inline SVG where they strengthen the figure).\n\
          Output ONLY one raw JSON object: {{\"visual_gap_diagnosis\": [string], \"improvements_applied\": [string], \"regions\": [string], \"html\": string}}.\n\
-         Keep ZERO `<script>`, ZERO external URLs, ZERO emoji/KPI cards, ZERO Unicode/ASCII math hacks, font >= 7.5pt, every text block <= 20 words, and tag every panel/stage with `data-region=\"...\"`.",
+         Keep ZERO `<script>`, ZERO external URLs, ZERO emoji/KPI cards, ZERO Unicode/ASCII math hacks, font >= 7.5pt, every text block <= 20 words, only supplied `{{{{ASSET:<path>}}}}` placeholders for imagery, and tag every panel/stage with `data-region=\"...\"`.",
         pack.author,
         pack.display_name,
+        if has_draft_image { "first attachment" } else { "no draft image; use the source and diagnostics below" },
         if attached_exemplar_labels.is_empty() {
             "style grammar only (offline)".to_string()
         } else {
@@ -738,11 +784,16 @@ pub fn build_stage2_redraw_prompts(
     } else {
         stage1_issues.join("\n- ")
     };
+    let asset_block = if asset_catalog.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{asset_catalog}")
+    };
     let user = format!(
         "Figure Category: {cat}\n\
          Figure Goal:\n{figure_brief}\n\n\
          Stage-1 Deterministic Issues to Eliminate:\n- {issue_block}\n\n\
-         {style_block}\n\
+         {style_block}{asset_block}\n\
          Manuscript Context:\n{manuscript_excerpt}\n\n\
          Stage-1 HTML+SVG Draft to Redraw & Elevate:\n```html\n{stage1_html}\n```",
         cat = normalize_figure_category(Some(category)),
@@ -763,8 +814,8 @@ pub fn build_stage3_comparative_jury_prompts(
     let sys = format!(
         "You are an independent CCF-A Visual Editor & Area Chair serving on a multi-model Figure Jury.\n\
          You are shown {n} candidate figures in exact order ({cids}), followed by reference exemplar figures from {} ({refs}).\n\
-         CRITICAL INSIGHT: Typically NO single candidate is optimal in every region — Candidate A may have the best problem-contrast worked example, Candidate B the clearest core pipeline architecture, and Candidate C the best color hierarchy and spatial balance.\n\
-         Evaluate ALL candidates objectively against the paper's true method and the reference exemplar bar, then specify EXACTLY which parts/regions to recombine from which candidates to build an award-worthy unified Master Figure.\n\
+         Score every listed candidate exactly once. Evaluate the first comparison at the supplied size, before zooming in. PDF candidates are print-width proofs; raster concepts have no fixed print scale. Identify what is visible immediately and what requires hunting between a legend, chart and duplicated table. Prefer the clearest accurate reading path, not the most components.\n\
+         A single candidate can win every region. Borrow a part only if it improves understanding without breaking scale, outcome order or meaning. Name redundant elements to remove before shrinking any labels.\n\
          Return ONLY one raw JSON object:\n\
          {{\n\
            \"candidate_scores\": [{{\n\
@@ -819,13 +870,17 @@ pub fn build_stage3_master_synthesis_prompts(
     width_mm: f64,
     height_mm: f64,
     pack: &FigureExemplarPack,
+    asset_catalog: &str,
 ) -> (String, String) {
     let track_instruction = match track {
         FigureWorkshopTrack::PureVector => {
-            "RECOMBINATION MODE (Pure Vector): Splice and harmonize the exact winning panels, motifs, worked examples, and visual hierarchy from the attached candidate previews and HTML+SVG sources according to the PartSelectionPlan into ONE cohesive, balanced, pure-vector HTML+SVG Master Figure."
+            "RECOMBINATION MODE (Pure Vector): Splice and harmonize the exact winning panels, motifs, worked examples, and visual hierarchy from the attached candidate previews and HTML+SVG sources according to the PartSelectionPlan into ONE cohesive, balanced, pure-vector HTML+SVG Master Figure (ZERO embedded raster assets)."
         }
         FigureWorkshopTrack::HybridT2iToVector => {
-            "VISION-TO-VECTOR RECONSTRUCTION MODE: The attached candidate images are high-imagination visual concepts (T2I drafts). Reconstruct the winning visual layout, macro-stage zoning, spatial composition, visual metaphors, and color hierarchy specified in the PartSelectionPlan into 100% pure-vector HTML+CSS+inline-SVG with authentic Computer Modern `{{MATH:...}}` and `{{ICON:...}}` — ZERO embedded raster images (`<img>`/`data:image/`), ZERO typos, 100% editable vector shapes, arrows, and text suitable for both publication PDF and native PowerPoint PPTX!"
+            "VISION-TO-VECTOR RECONSTRUCTION MODE: The attached candidate images are high-imagination visual concepts (T2I drafts). Reconstruct the winning visual layout, macro-stage zoning, spatial composition, visual metaphors, and color hierarchy specified in the PartSelectionPlan into crisp HTML+CSS+inline-SVG with authentic Computer Modern `{{MATH:...}}` and `{{ICON:...}}`, retaining supplied `{{ASSET:<path>}}` visual assets only where they sharpen the scientific story — ZERO typos, editable vector shapes, arrows, and text suitable for both publication PDF and native PowerPoint PPTX."
+        }
+        FigureWorkshopTrack::HybridVisualAssets => {
+            "HYBRID RECOMBINATION MODE: Splice and harmonize the winning panels, motifs, worked examples, and visual hierarchy from the attached candidate previews and HTML+SVG sources according to the PartSelectionPlan into ONE cohesive Master Figure. Keep the structural typography, math, and connectors as crisp vector HTML+CSS+SVG and retain/upgrade the supplied `{{ASSET:<path>}}` visual assets wherever they anchor concrete concepts, examples, or illustrations."
         }
     };
     let sys = format!(
@@ -833,10 +888,10 @@ pub fn build_stage3_master_synthesis_prompts(
          {track_instruction}\n\
          TARGET CANVAS: exact print size {width_mm:.1}mm x {height_mm:.1}mm (`html,body{{margin:0;padding:0;width:{width_mm:.1}mm;height:{height_mm:.1}mm;overflow:hidden;background:#FFFFFF;}}`).\n\
          HARD REQUIREMENTS:\n\
-         - Unify typography, spacing, border widths, arrow styles, and the {pack_name} semantic palette across all recombined regions so the figure looks authored by ONE master designer — NEVER a jarring patchwork.\n\
+         - Preserve one reading path. Use the {pack_name} palette consistently, keep aligned scales and directly label outcomes. Remove redundant frames and duplicate legends instead of shrinking text. Preserve units, uncertainty and provenance; do not fuse an example with a population estimate.\n\
          - Every mathematical symbol/equation MUST use `{{{{MATH:<latex>|<pt>|<hex>}}}}` (zero Unicode subscript hacks or raw ASCII math).\n\
          - Every connector/arrow MUST use SVG `<line>` / `<polyline>` / `<path>` with `marker-end` stopping cleanly at box boundaries (zero floating tips, zero text stabs).\n\
-         - Keep every text block <= 20 words, font >= 7.5pt, ZERO `<script>`, ZERO external URLs, ZERO emoji/KPI cards, ZERO raster `<img>` embeds.\n\
+         - Keep every text block <= 20 words, font >= 7.5pt, ZERO `<script>`, ZERO external URLs, ZERO emoji/KPI cards; imagery may only use supplied `{{{{ASSET:<path>}}}}` placeholders or inline SVG.\n\
          - Return ONLY one raw JSON object: {{\"synthesis_summary\": string, \"recombined_regions\": [string], \"html\": string}}.",
         pack_name = pack.display_name,
     );
@@ -857,12 +912,17 @@ pub fn build_stage3_master_synthesis_prompts(
             format!("\n=== MANDATORY REVISION FEEDBACK FROM PREVIOUS MASTER ROUND ===\n{fb}\n")
         })
         .unwrap_or_default();
+    let asset_block = if asset_catalog.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n{asset_catalog}\n")
+    };
     let user = format!(
         "Figure Category: {cat}\n\
          Figure Goal:\n{figure_brief}\n\n\
          === MULTI-MODEL JURY PART-SELECTION PLAN ===\n{plan_json}\n\
          {repair_block}\n\
-         {style_block}\n\
+         {style_block}\n{asset_block}\n\
          Manuscript Context:\n{manuscript_excerpt}\n\
          {sources_block}",
         cat = normalize_figure_category(Some(category)),
@@ -875,7 +935,7 @@ pub fn build_stage3_master_synthesis_prompts(
 /// - Channel 2 (Grounded + Exemplar): figure PNG + manuscript excerpt + caption + exemplar PNGs
 pub fn build_dual_channel_blind_prompts() -> (String, String) {
     let sys = "You are a strict CCF-A visual clarity & editorial-craft judge running Channel 1: the 15-Second Caption-Free Blind Test.\n\
-        You see ONLY the standalone academic figure with its caption and surrounding paper text REMOVED.\n\
+        You see ONLY the standalone figure. At the supplied scale, state the visible comparison or mechanism in one sentence (`reconstructed_message`). Identify the marks supporting it. If labels merge or the conclusion needs a caption, say what is unreadable and lower comprehension; do not infer missing content. Suggest a specific deletion or realignment before adding labels.\n\
         Score HONESTLY (top CCF-A Best Papers score 8-9; mediocre/cluttered/boxy AI diagrams score 4-6):\n\
         1. `blind_comprehension_10` (1..=10): Can a domain expert reconstruct the core mechanism, visual comparison, and headline takeaway within 15 seconds without reading the caption?\n\
         2. `aesthetic_craft_10` (1..=10): Does the figure exhibit top-venue Best-Paper editorial restraint, balanced whitespace, bespoke structure-matched layout, crisp LaTeX math/typography, proper arrow anchoring, and zero AI-slop? HARD-PENALIZE (score <= 5.5) any cookie-cutter 3-column Tailwind SaaS card wall (pink/yellow cards | 3 stacked boxes with floating arrows | sparse right bar strip), prose-sentence rectangles (>15 words per flow box), bright rounded stat pill badges, alert emojis, neon primary matplotlib colors (#2563EB/#7C3AED/#E11D48/#7FFFD4), boxed callout arrows crossing curves, legends covering data, or raw ASCII/Unicode math (`R_net`, `(+/- SE)`, `b=0.00`)!\n\
@@ -930,7 +990,7 @@ mod tests {
 
     #[test]
     fn comparative_jury_selects_best_parts_across_different_candidates() {
-        let valid = vec!["c1".to_string(), "c2".to_string(), "c3".to_string()];
+        let valid = vec!["c1".to_string(), "c2".to_string()];
         let ballots = vec![
             ComparativeJuryBallot {
                 judge_model: "model-a".to_string(),
@@ -1022,6 +1082,14 @@ mod tests {
             },
         ];
 
+        let mut more = valid.clone();
+        more.push("c3".into());
+        assert!(aggregate_comparative_jury(&ballots, &more).is_none());
+        let mut mixed = ballots.clone();
+        mixed[0].candidate_scores[0].spatial_typography_10 = f64::NAN;
+        let one = aggregate_comparative_jury(&mixed, &valid).unwrap();
+        assert_eq!(one.judge_count, 1);
+        assert!(one.region_directives.iter().all(|d| d.vote_count == 1));
         let plan = aggregate_comparative_jury(&ballots, &valid).expect("plan");
         assert_eq!(plan.distinct_vision_families, 2);
         assert_eq!(plan.base_candidate_id, "c2");
@@ -1085,6 +1153,13 @@ mod tests {
     }
 
     #[test]
+    fn smallest_mechanism_pool_includes_a_paired_trace_and_formal_alternative() {
+        let pair = divergent_strategies_for_category("mechanism_explainer", 2);
+        assert_eq!(pair[0].id, "s1_paired_trace");
+        assert_eq!(pair[1].id, "s2_dual_panel_math_and_geometry");
+    }
+
+    #[test]
     fn monotonic_improvement_rejects_regression() {
         let good = DualChannelVisualConsensus {
             passed: true,
@@ -1100,6 +1175,30 @@ mod tests {
             prioritized_fixes: Vec::new(),
             judges: Vec::new(),
         };
+        // A prettier revision that loses the main comparison is not an improvement.
+        let less_clear = DualChannelVisualConsensus {
+            mean_blind_comprehension_10: 7.1,
+            mean_aesthetic_craft_10: 9.9,
+            composite_10: 8.40,
+            ..good.clone()
+        };
+        assert!(!is_monotonic_figure_improvement(
+            true,
+            Some(&good),
+            true,
+            Some(&less_clear)
+        ));
+        let less_faithful = DualChannelVisualConsensus {
+            mean_scientific_faithfulness_10: 7.9,
+            composite_10: 8.8,
+            ..good.clone()
+        };
+        assert!(!is_monotonic_figure_improvement(
+            true,
+            Some(&good),
+            true,
+            Some(&less_faithful)
+        ));
         let worse = DualChannelVisualConsensus {
             composite_10: 7.4,
             ..good.clone()

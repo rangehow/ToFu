@@ -1799,6 +1799,7 @@ html, body {{ width:{w}px; height:{h}px; overflow:hidden; }}\n\
 .page {{ position:relative; width:{w}px; height:{h}px;\n\
   overflow:hidden; font-family:\"MiSans\",\"PingFang SC\",\"Noto Sans CJK SC\",\"Microsoft YaHei\",system-ui,-apple-system,sans-serif; {bg} }}\n\
 .el {{ position:absolute; }}\n\
+.el.shape > svg, .el.line > svg {{ display:block; }}\n\
 p {{ margin:0; min-block-size:1lh; }}\n\
 ul, ol {{ margin:0; padding-left:1.2em; }}\n\
 a {{ color:inherit; }}\n\

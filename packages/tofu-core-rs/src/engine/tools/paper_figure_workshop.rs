@@ -5,14 +5,14 @@
 //! - Stage 0: Resolve visual style pack (default: Qiguang Chen first-author pack) and
 //!   lazily fetch/cache flagship arXiv reference figure PNGs via ToFu's shared network authority.
 //! - Stage 1: Paper-grounded multi-candidate divergent generation (K=2..=4 distinct strategies,
-//!   supporting both zero-cost `pure_vector` and pre-authorized `hybrid_t2i_to_vector` tracks).
+//!   defaulting to `hybrid_visual_assets`, with `pure_vector` and pre-authorized T2I alternatives).
 //! - Stage 2: Exemplar-anchored visual redraw showing each candidate side-by-side against
 //!   cached Qiguang Chen (or custom) reference figure PNGs + visual style grammar.
 //! - Stage 3: Independent multi-model Vision Jury region-by-region critique (`PartSelectionPlan`)
 //!   and Master Vector Synthesizer recombining winning regions (or reconstructing T2I concepts
 //!   into 100% pure-vector HTML+SVG + Computer Modern `{{MATH:...}}` + 314 flat icons)
 //!   with monotonic closed-loop refinement.
-//! - Stage 4: Dual deliverable output (`figures/<name>.pdf` 0-raster embedded-font vector PDF
+//! - Stage 4: Dual deliverable output (`figures/<name>.pdf` embedded-font PDF with optional images
 //!   and `figures/<name>.pptx` / `.pptd.json` native editable OOXML PPTX via `tofu-media-studio`)
 //!   plus tamper-proof SHA-256 receipts (`.tofu/figure_audits.json` & `.tofu/figure_visual_audits.json`)
 //!   and durable workshop manifest (`.tofu/figure_workshop/<stem>/manifest.json`).
@@ -259,6 +259,7 @@ pub(super) fn ensure_exemplar_reference_images(
 /// into a native editable vector `.pptx` (plus optional `.pptd.json`) using Chromium DOM
 /// scene extraction + `tofu-media-studio`'s single OOXML writer.
 pub(super) fn export_source_to_editable_pptx(
+    workspace: &Path,
     source: &str,
     is_html: bool,
     width_mm: f64,
@@ -270,7 +271,9 @@ pub(super) fn export_source_to_editable_pptx(
     scale: f64,
     figure_title: Option<&str>,
 ) -> Result<Value, String> {
-    let expanded = figure_studio::expand_all_figure_macros(source);
+    let (with_assets, _) =
+        super::paper_figure_assets::expand_workspace_asset_placeholders(workspace, source)?;
+    let expanded = figure_studio::expand_all_figure_macros(&with_assets);
     let figure_input = if is_html {
         FigureInput::Html { content: expanded }
     } else {
@@ -420,6 +423,7 @@ pub(super) fn run_paper_figure_export_pptx(
         .unwrap_or(default_h_mm);
 
     let receipt = export_source_to_editable_pptx(
+        workspace,
         &source,
         is_html,
         width_mm,
@@ -571,6 +575,112 @@ fn render_asset_to_png_for_vision(asset_path: &Path, out_stem: &Path, dpi: u32) 
     }
 }
 
+// At native PDF page size the blind proof has one pixel per CSS px. Use a
+// second stem: overwriting the first file would silently enlarge local CLI votes.
+const CSS_PIXELS_PER_INCH: u32 = 96;
+const GROUNDED_DETAIL_DPI: u32 = 180;
+
+fn load_jury_view(asset: &Path, stem: &Path, dpi: u32) -> Result<(PathBuf, MessageImage), String> {
+    let path = render_asset_to_png_for_vision(asset, stem, dpi).ok_or_else(|| {
+        format!(
+            "cannot render {} at {dpi} DPI for visual jury",
+            asset.display()
+        )
+    })?;
+    let image = load_sheet_as_verified_image(&path)
+        .ok_or_else(|| format!("cannot load verified image {}", path.display()))?;
+    Ok((path, image))
+}
+
+// A preview is optional and may be from another pass. Only the recorded
+// artifact identifies the drawing whose source can be reused in synthesis.
+fn candidate_proof(
+    workspace: &Path,
+    rec: &FigureCandidateRecord,
+    stem: &Path,
+) -> Result<(PathBuf, MessageImage), String> {
+    load_jury_view(
+        &workspace.join(&rec.artifact_path),
+        stem,
+        CSS_PIXELS_PER_INCH,
+    )
+}
+
+fn attached_exemplars(
+    refs: &[(String, PathBuf)],
+) -> impl Iterator<Item = (&String, &PathBuf, MessageImage)> {
+    refs.iter()
+        .filter_map(|(label, path)| {
+            load_sheet_as_verified_image(path).map(|img| (label, path, img))
+        })
+        .take(2)
+}
+
+fn parse_dual_channel_verdict(
+    model_id: &str,
+    family: &str,
+    blind: &Value,
+    grounded: &Value,
+) -> Result<DualChannelJudgeVerdict, String> {
+    // Invalid evidence is a failed judge, not an estimated score. Let the
+    // existing failover wave try another model from the pool.
+    if is_missing_image_placeholder(blind) || is_missing_image_placeholder(grounded) {
+        return Err(format!("{model_id}: missing-image placeholder"));
+    }
+    let score = |v: &Value, field: &str| {
+        v.as_f64()
+            .filter(|n| (1.0..=10.0).contains(n))
+            .ok_or_else(|| format!("{model_id}: missing or invalid {field}"))
+    };
+    let message = blind["reconstructed_message"]
+        .as_str()
+        .or_else(|| blind["reconstructed_mechanism"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{model_id}: missing blind reconstruction"))?;
+    let mismatches = grounded["factual_mismatches"]
+        .as_array()
+        .filter(|items| items.iter().all(Value::is_string))
+        .ok_or_else(|| format!("{model_id}: missing or invalid factual_mismatches"))?;
+    let combined = |key: &str| {
+        let mut values = parse_string_vec(blind.get(key));
+        values.extend(parse_string_vec(grounded.get(key)));
+        values
+    };
+    Ok(DualChannelJudgeVerdict {
+        judge_model: model_id.to_string(),
+        creator_family: family.to_string(),
+        vision_inspected: true,
+        blind_comprehension_10: score(
+            blind
+                .get("blind_comprehension_10")
+                .unwrap_or(&blind["comprehension_clarity_10"]),
+            "blind_comprehension_10",
+        )?,
+        aesthetic_craft_10: score(
+            blind
+                .get("aesthetic_craft_10")
+                .unwrap_or(&blind["aesthetic_restraint_10"]),
+            "aesthetic_craft_10",
+        )?,
+        scientific_faithfulness_10: score(
+            &grounded["scientific_faithfulness_10"],
+            "scientific_faithfulness_10",
+        )?,
+        exemplar_alignment_10: score(&grounded["exemplar_alignment_10"], "exemplar_alignment_10")?,
+        reconstructed_message: message.to_string(),
+        factual_mismatches: mismatches
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !is_affirmative_no_mismatch(s))
+            .map(str::to_owned)
+            .collect(),
+        visual_defects: combined("visual_defects"),
+        actionable_fixes: combined("actionable_fixes"),
+    })
+}
+
 /// Run the Dual-Channel Independent Multi-Model Visual Audit on ONE figure asset,
 /// returning its verified `DualChannelVisualConsensus` and persisting a tamper-proof
 /// SHA-256 receipt in `<receipt_root>/.tofu/figure_visual_audits.json`.
@@ -596,25 +706,23 @@ pub(super) fn run_dual_channel_visual_audit_for_figure(
         .prefix("tofu-dual-vis-audit-")
         .tempdir()
         .map_err(|e| format!("tempdir failed: {e}"))?;
-    let fig_png = render_asset_to_png_for_vision(asset_path, &tmp_dir.path().join("fig"), 180)
-        .ok_or_else(|| {
-            format!(
-                "failed to render figure {} to PNG for visual jury",
-                asset_path.display()
-            )
-        })?;
-    let fig_img = load_sheet_as_verified_image(&fig_png)
-        .ok_or_else(|| format!("failed to load verified image {}", fig_png.display()))?;
-
-    let mut grounded_imgs = vec![fig_img.clone()];
-    let mut grounded_paths = vec![fig_png.clone()];
+    let (blind_png, blind_img) = load_jury_view(
+        asset_path,
+        &tmp_dir.path().join("proof"),
+        CSS_PIXELS_PER_INCH,
+    )?;
+    let (detail_png, detail_img) = load_jury_view(
+        asset_path,
+        &tmp_dir.path().join("detail"),
+        GROUNDED_DETAIL_DPI,
+    )?;
+    let mut grounded_imgs = vec![detail_img];
+    let mut grounded_paths = vec![detail_png];
     let mut exemplar_labels = Vec::new();
-    for (lbl, ep) in exemplar_images.iter().take(2) {
-        if let Some(img) = load_sheet_as_verified_image(ep) {
-            grounded_imgs.push(img);
-            grounded_paths.push(ep.clone());
-            exemplar_labels.push(lbl.clone());
-        }
+    for (lbl, ep, img) in attached_exemplars(exemplar_images) {
+        grounded_imgs.push(img);
+        grounded_paths.push(ep.clone());
+        exemplar_labels.push(lbl.clone());
     }
 
     let (http_cands, cli_cands) = discover_vision_pool(ctx, requested_models, jury_size.max(3) * 3);
@@ -698,61 +806,6 @@ pub(super) fn run_dual_channel_visual_audit_for_figure(
         &exemplar_labels,
     );
 
-    let parse_verdict = |model_id: String,
-                         family: String,
-                         blind_v: &Value,
-                         grounded_v: Option<&Value>|
-     -> DualChannelJudgeVerdict {
-        let blind_comp = blind_v["blind_comprehension_10"]
-            .as_f64()
-            .or_else(|| blind_v["comprehension_clarity_10"].as_f64())
-            .unwrap_or(5.0)
-            .clamp(1.0, 10.0);
-        let aes = blind_v["aesthetic_craft_10"]
-            .as_f64()
-            .or_else(|| blind_v["aesthetic_restraint_10"].as_f64())
-            .unwrap_or(5.0)
-            .clamp(1.0, 10.0);
-        let faithful = grounded_v
-            .and_then(|g| g["scientific_faithfulness_10"].as_f64())
-            .unwrap_or(blind_comp)
-            .clamp(1.0, 10.0);
-        let exemp = grounded_v
-            .and_then(|g| g["exemplar_alignment_10"].as_f64())
-            .unwrap_or(aes)
-            .clamp(1.0, 10.0);
-        let mut defects = parse_string_vec(blind_v.get("visual_defects"));
-        let mut fixes = parse_string_vec(blind_v.get("actionable_fixes"));
-        let mut mismatches = Vec::new();
-        if let Some(g) = grounded_v {
-            defects.extend(parse_string_vec(g.get("visual_defects")));
-            fixes.extend(parse_string_vec(g.get("actionable_fixes")));
-            mismatches.extend(
-                parse_string_vec(g.get("factual_mismatches"))
-                    .into_iter()
-                    .filter(|s| !is_affirmative_no_mismatch(s)),
-            );
-        }
-        DualChannelJudgeVerdict {
-            judge_model: model_id,
-            creator_family: family,
-            vision_inspected: true,
-            blind_comprehension_10: blind_comp,
-            aesthetic_craft_10: aes,
-            scientific_faithfulness_10: faithful,
-            exemplar_alignment_10: exemp,
-            reconstructed_message: blind_v["reconstructed_message"]
-                .as_str()
-                .or_else(|| blind_v["reconstructed_mechanism"].as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string(),
-            factual_mismatches: mismatches,
-            visual_defects: defects,
-            actionable_fixes: fixes,
-        }
-    };
-
     let run_one_candidate =
         |cand: &VisualJudgeCandidate| -> Result<DualChannelJudgeVerdict, String> {
             match cand {
@@ -769,7 +822,7 @@ pub(super) fn run_dual_channel_visual_audit_for_figure(
                         routes,
                         &blind_sys,
                         &blind_user,
-                        std::slice::from_ref(&fig_img),
+                        std::slice::from_ref(&blind_img),
                         WORKSHOP_JURY_MAX_TOKENS,
                         ctx.cancel,
                     )
@@ -779,7 +832,7 @@ pub(super) fn run_dual_channel_visual_audit_for_figure(
                         "{m_id}: vision dropped (used_vision={used_v1}) or missing-image placeholder"
                     ));
                     }
-                    let grounded_v = call_resolved_model_json(
+                    let (grounded_v, saw_detail) = call_resolved_model_json(
                         ctx.owner_user_id,
                         ctx.data_root,
                         ctx.oauth_manager,
@@ -795,14 +848,11 @@ pub(super) fn run_dual_channel_visual_audit_for_figure(
                         WORKSHOP_JURY_MAX_TOKENS,
                         ctx.cancel,
                     )
-                    .ok()
-                    .and_then(|(v, uv)| (uv && !is_missing_image_placeholder(&v)).then_some(v));
-                    Ok(parse_verdict(
-                        m_id.clone(),
-                        fam.clone(),
-                        &blind_v,
-                        grounded_v.as_ref(),
-                    ))
+                    .map_err(|e| format!("{m_id}: grounded audit: {e}"))?;
+                    if !saw_detail {
+                        return Err(format!("{m_id}: grounded audit dropped vision"));
+                    }
+                    parse_dual_channel_verdict(m_id, fam, &blind_v, &grounded_v)
                 }
                 VisualJudgeCandidate::Cli(c) => {
                     let (blind_v, used_v1) = call_local_cli_model_json(
@@ -811,7 +861,7 @@ pub(super) fn run_dual_channel_visual_audit_for_figure(
                         c,
                         &blind_sys,
                         &blind_user,
-                        std::slice::from_ref(&fig_png),
+                        std::slice::from_ref(&blind_png),
                     )
                     .map_err(|e| format!("{} (local_cli): {e}", c.model_id))?;
                     if !used_v1 || is_missing_image_placeholder(&blind_v) {
@@ -820,7 +870,7 @@ pub(super) fn run_dual_channel_visual_audit_for_figure(
                         c.model_id
                     ));
                     }
-                    let grounded_v = call_local_cli_model_json(
+                    let (grounded_v, saw_detail) = call_local_cli_model_json(
                         ctx.workspace,
                         ctx.conversation_id,
                         c,
@@ -828,14 +878,19 @@ pub(super) fn run_dual_channel_visual_audit_for_figure(
                         &grounded_user,
                         &grounded_paths,
                     )
-                    .ok()
-                    .and_then(|(v, uv)| (uv && !is_missing_image_placeholder(&v)).then_some(v));
-                    Ok(parse_verdict(
-                        c.model_id.clone(),
-                        c.creator_family.clone(),
+                    .map_err(|e| format!("{} (local_cli): grounded audit: {e}", c.model_id))?;
+                    if !saw_detail {
+                        return Err(format!(
+                            "{} (local_cli): grounded audit dropped vision",
+                            c.model_id
+                        ));
+                    }
+                    parse_dual_channel_verdict(
+                        &c.model_id,
+                        &c.creator_family,
                         &blind_v,
-                        grounded_v.as_ref(),
-                    ))
+                        &grounded_v,
+                    )
                 }
             }
         };
@@ -905,13 +960,8 @@ pub(super) fn run_dual_channel_visual_audit_for_figure(
 
     let consensus = evaluate_dual_channel_visual_consensus(verdicts, require_multi_family);
     let receipt_root = figure_receipt_root_for(ctx.workspace, asset_path);
-    let rel_from_receipt = asset_path
-        .strip_prefix(&receipt_root)
-        .unwrap_or(asset_path)
-        .to_string_lossy()
-        .replace('\\', "/");
     let entry = FigureVisualAuditReceiptEntry::from_consensus(
-        rel_from_receipt,
+        rel_display(&receipt_root, asset_path),
         sha,
         figure_label,
         normalize_figure_category(Some(category)).to_string(),
@@ -920,17 +970,29 @@ pub(super) fn run_dual_channel_visual_audit_for_figure(
         pptx_rel_path,
         now_millis_studio(),
     );
-    let _ = upsert_visual_receipt_entry(&receipt_root, entry.clone());
-    if project_dir != receipt_root {
+    persist_reviewed_figure(&receipt_root, asset_path, entry.clone())?;
+    if project_dir != receipt_root && asset_path.starts_with(project_dir) {
         let mut proj_entry = entry.clone();
-        proj_entry.asset_rel_path = asset_path
-            .strip_prefix(project_dir)
-            .unwrap_or(asset_path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let _ = upsert_visual_receipt_entry(project_dir, proj_entry);
+        proj_entry.asset_rel_path = rel_display(project_dir, asset_path);
+        upsert_visual_receipt_entry(project_dir, proj_entry)?;
     }
     Ok((consensus, entry))
+}
+
+// Promotion can change the filename, never the content the judges actually saw.
+fn persist_reviewed_figure(
+    root: &Path,
+    asset: &Path,
+    mut receipt: FigureVisualAuditReceiptEntry,
+) -> Result<(), String> {
+    if sha256_file_hex(asset).as_ref() != Some(&receipt.asset_sha256) {
+        return Err(format!(
+            "{} no longer matches the visually reviewed figure",
+            asset.display()
+        ));
+    }
+    receipt.asset_rel_path = rel_display(root, asset);
+    upsert_visual_receipt_entry(root, receipt)
 }
 
 /// Audit all main-body figures in a manuscript project via the Dual-Channel Multi-Model
@@ -1114,7 +1176,7 @@ fn infer_category_from_name_and_caption(stem: &str, caption: &str) -> &'static s
 
 /// Check optional standing pre-authorized T2I budget for zero-human-intervention Hybrid mode.
 /// Returns `Some((cap_usd, ledger_dir))` ONLY when explicitly pre-authorized by the owner.
-fn resolve_autonomous_t2i_budget(
+pub(super) fn resolve_autonomous_t2i_budget(
     ctx: &PaperStudioContext<'_>,
     args: &Value,
 ) -> Option<(f64, PathBuf)> {
@@ -1153,7 +1215,7 @@ fn resolve_autonomous_t2i_budget(
 
 /// Invoke pre-authorized T2I image generation (e.g. Nano Banana with `reference_images`)
 /// with strict ledger budget enforcement and ZERO human approval clicks.
-fn run_autonomous_t2i_concept(
+pub(super) fn run_autonomous_t2i_concept(
     ctx: &PaperStudioContext<'_>,
     ledger_dir: &Path,
     budget_cap_usd: f64,
@@ -1233,6 +1295,7 @@ fn run_autonomous_t2i_concept(
 
 /// Render an HTML figure candidate to PDF + 200-DPI PNG and collect deterministic QA issues.
 fn render_and_qa_html_candidate(
+    workspace: &Path,
     html_raw: &str,
     pdf_out: &Path,
     png_stem: &Path,
@@ -1240,6 +1303,7 @@ fn render_and_qa_html_candidate(
     height_mm: f64,
     palette: PalettePreset,
     font_family: &str,
+    visual_assets: Option<&[tofu_research::research::figure_assets::FigureVisualAsset]>,
 ) -> Result<
     (
         PathBuf,
@@ -1253,7 +1317,12 @@ fn render_and_qa_html_candidate(
     ),
     String,
 > {
-    let expanded = figure_studio::expand_all_figure_macros(html_raw);
+    let with_assets = super::paper_figure_assets::expand_candidate_assets(
+        workspace,
+        html_raw,
+        visual_assets.unwrap_or_default(),
+    )?;
+    let expanded = figure_studio::expand_all_figure_macros(&with_assets);
     let req = FigureRenderRequest {
         input: FigureInput::Html { content: expanded },
         output_path: pdf_out.to_string_lossy().into_owned(),
@@ -1329,7 +1398,7 @@ fn render_and_qa_html_candidate(
         visual_geom["page_width_pt"].as_f64(),
         visual_geom["page_height_pt"].as_f64(),
     );
-    if raster_cnt > 0 && raster_frac >= 0.05 {
+    if visual_assets.is_none() && raster_cnt > 0 {
         issues.push(format!(
             "pdf.embedded_raster: {raster_cnt} raster image(s) covering {:.1}% of figure",
             raster_frac * 100.0
@@ -1351,53 +1420,10 @@ fn parse_comparative_ballot(
     model_id: String,
     family: String,
     val: &Value,
-) -> ComparativeJuryBallot {
-    let candidate_scores = val["candidate_scores"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    let cid = item["candidate_id"].as_str()?.trim().to_string();
-                    if cid.is_empty() {
-                        return None;
-                    }
-                    Some(CandidateCriticScore {
-                        candidate_id: cid,
-                        scientific_faithfulness_10: item["scientific_faithfulness_10"]
-                            .as_f64()
-                            .unwrap_or(6.0)
-                            .clamp(1.0, 10.0),
-                        blind_comprehension_10: item["blind_comprehension_10"]
-                            .as_f64()
-                            .unwrap_or(6.0)
-                            .clamp(1.0, 10.0),
-                        exemplar_aesthetics_10: item["exemplar_aesthetics_10"]
-                            .as_f64()
-                            .unwrap_or(6.0)
-                            .clamp(1.0, 10.0),
-                        worked_example_intuition_10: item["worked_example_intuition_10"]
-                            .as_f64()
-                            .unwrap_or(6.0)
-                            .clamp(1.0, 10.0),
-                        spatial_typography_10: item["spatial_typography_10"]
-                            .as_f64()
-                            .unwrap_or(6.0)
-                            .clamp(1.0, 10.0),
-                        strongest_part: item["strongest_part"]
-                            .as_str()
-                            .unwrap_or("")
-                            .trim()
-                            .to_string(),
-                        weakest_part: item["weakest_part"]
-                            .as_str()
-                            .unwrap_or("")
-                            .trim()
-                            .to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    visible_ids: &[String],
+) -> Option<ComparativeJuryBallot> {
+    let candidate_scores: Vec<CandidateCriticScore> =
+        serde_json::from_value(val.get("candidate_scores")?.clone()).ok()?;
 
     let region_votes = val["region_votes"]
         .as_array()
@@ -1407,7 +1433,7 @@ fn parse_comparative_ballot(
                     let region = item["region"].as_str()?.trim().to_string();
                     let winning_candidate_id =
                         item["winning_candidate_id"].as_str()?.trim().to_string();
-                    if region.is_empty() || winning_candidate_id.is_empty() {
+                    if region.is_empty() || !visible_ids.contains(&winning_candidate_id) {
                         return None;
                     }
                     Some(RegionVote {
@@ -1422,7 +1448,7 @@ fn parse_comparative_ballot(
         })
         .unwrap_or_default();
 
-    ComparativeJuryBallot {
+    let ballot = ComparativeJuryBallot {
         judge_model: model_id,
         creator_family: family,
         vision_inspected: true,
@@ -1433,7 +1459,8 @@ fn parse_comparative_ballot(
             .unwrap_or("")
             .trim()
             .to_string(),
-    }
+    };
+    ballot.covers(visible_ids).then_some(ballot)
 }
 
 /// Execute the full autonomous 4-stage Paper Figure Workshop (`paper_figure(action='workshop')`).
@@ -1589,30 +1616,36 @@ pub(super) fn run_autonomous_figure_workshop(
         fetch_exemplars,
         3,
     );
-    let exemplar_imgs: Vec<MessageImage> = exemplar_refs
-        .iter()
-        .filter_map(|(_, p)| load_sheet_as_verified_image(p))
-        .collect();
-    let exemplar_paths: Vec<PathBuf> = exemplar_refs.iter().map(|(_, p)| p.clone()).collect();
-    let exemplar_labels: Vec<String> = exemplar_refs.iter().map(|(l, _)| l.clone()).collect();
+    let mut exemplar_imgs = Vec::new();
+    let mut exemplar_paths = Vec::new();
+    let mut exemplar_labels = Vec::new();
+    for (label, path, img) in attached_exemplars(&exemplar_refs) {
+        exemplar_imgs.push(img);
+        exemplar_paths.push(path.clone());
+        exemplar_labels.push(label.clone());
+    }
 
-    // Resolve track: PureVector default; HybridT2iToVector ONLY when requested + provider bound + standing budget pre-authorized
+    // Resolve track: default HybridVisualAssets; PureVector stays zero-raster only if
+    // explicitly requested; HybridT2iToVector requires explicit request + provider + standing budget.
     let requested_track = FigureWorkshopTrack::parse(args.get("track").and_then(Value::as_str));
     let autonomous_budget = if requested_track == FigureWorkshopTrack::HybridT2iToVector {
         resolve_autonomous_t2i_budget(ctx, args)
     } else {
         None
     };
-    let effective_track = if requested_track == FigureWorkshopTrack::HybridT2iToVector
-        && ctx.media_provider.is_some()
-        && autonomous_budget.is_some()
-        && matches!(
-            category,
-            "problem_story" | "mechanism_explainer" | "method_architecture"
-        ) {
+    let effective_track = match requested_track {
+        FigureWorkshopTrack::PureVector => FigureWorkshopTrack::PureVector,
         FigureWorkshopTrack::HybridT2iToVector
-    } else {
-        FigureWorkshopTrack::PureVector
+            if ctx.media_provider.is_some()
+                && autonomous_budget.is_some()
+                && matches!(
+                    category,
+                    "problem_story" | "mechanism_explainer" | "method_architecture"
+                ) =>
+        {
+            FigureWorkshopTrack::HybridT2iToVector
+        }
+        _ => FigureWorkshopTrack::HybridVisualAssets,
     };
 
     let (http_cands, cli_cands) = discover_vision_pool(panel_ctx, &requested_models, 12);
@@ -1622,6 +1655,49 @@ pub(super) fn run_autonomous_figure_workshop(
                 .to_string(),
         );
     }
+
+    // Stage 0b: Scout curated visual assets (online Iconify/Openverse + workspace files +
+    // optional pre-authorized T2I illustration plate) and render a labeled contact sheet.
+    let asset_scout = if effective_track.allows_visual_assets() {
+        let enable_online = !args
+            .get("offline_assets")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let t2i_requested = args
+            .get("t2i_assets")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let enable_t2i = t2i_requested && ctx.media_provider.is_some();
+        let scout_request = super::paper_figure_assets::FigureAssetScoutRequest {
+            workspace,
+            fig_stem: &fig_stem,
+            brief: &figure_brief,
+            category,
+            manuscript_excerpt: &manuscript_excerpt,
+            args,
+            palette,
+            enable_online,
+            enable_t2i,
+        };
+        Some(super::paper_figure_assets::acquire_figure_visual_assets(
+            &scout_request,
+            ctx,
+        ))
+    } else {
+        None
+    };
+    let candidate_assets = asset_scout.as_ref().map(|o| o.manifest.assets.as_slice());
+    let asset_catalog = asset_scout
+        .as_ref()
+        .map(|o| o.catalog.clone())
+        .unwrap_or_default();
+    let asset_contact_img = asset_scout
+        .as_ref()
+        .and_then(|o| o.contact_sheet_png.as_deref())
+        .and_then(load_sheet_as_verified_image);
+    let asset_contact_png = asset_scout
+        .as_ref()
+        .and_then(|o| o.contact_sheet_png.clone());
 
     let strategies = divergent_strategies_for_category(category, candidate_count);
     let aspect_ratio = if width_mm / height_mm >= 1.65 {
@@ -1699,7 +1775,15 @@ pub(super) fn run_autonomous_figure_workshop(
                     width_mm,
                     height_mm,
                     &pack,
+                    &asset_catalog,
                 );
+                let mut s1_imgs: Vec<MessageImage> = Vec::new();
+                let mut s1_paths: Vec<PathBuf> = Vec::new();
+                if let (Some(im), Some(p)) = (asset_contact_img.clone(), asset_contact_png.clone())
+                {
+                    s1_imgs.push(im);
+                    s1_paths.push(p);
+                }
                 let http_ref = &http_cands;
                 let cli_ref = &cli_cands;
                 let workshop_dir = &workshop_dir;
@@ -1712,8 +1796,8 @@ pub(super) fn run_autonomous_figure_workshop(
                         idx,
                         &sys,
                         &user,
-                        &[],
-                        &[],
+                        &s1_imgs,
+                        &s1_paths,
                         WORKSHOP_DESIGNER_MAX_TOKENS,
                         false,
                     );
@@ -1728,6 +1812,7 @@ pub(super) fn run_autonomous_figure_workshop(
                     let pdf_path = workshop_dir.join(format!("stage1_{cid}.pdf"));
                     let png_stem = workshop_dir.join(format!("stage1_{cid}"));
                     let rendered = render_and_qa_html_candidate(
+                        workspace,
                         html,
                         &pdf_path,
                         &png_stem,
@@ -1735,6 +1820,7 @@ pub(super) fn run_autonomous_figure_workshop(
                         height_mm,
                         palette,
                         font_family,
+                        candidate_assets,
                     );
                     (cid, strat.clone(), Some((html.to_string(), rendered)))
                 }));
@@ -1790,7 +1876,6 @@ pub(super) fn run_autonomous_figure_workshop(
     // ── STAGE 2: Exemplar-Anchored Visual Redraw (Referring directly to Qiguang Chen / custom exemplar PNGs) ──
     let mut stage2_records: Vec<FigureCandidateRecord> = Vec::new();
     let mut stage2_html_by_id: HashMap<String, String> = HashMap::new();
-    let mut stage2_png_by_id: HashMap<String, PathBuf> = HashMap::new();
 
     if effective_track == FigureWorkshopTrack::HybridT2iToVector {
         let (cap_usd, ledger_dir) = autonomous_budget
@@ -1807,7 +1892,7 @@ pub(super) fn run_autonomous_figure_workshop(
                 if let Some(ref p) = s1_png {
                     ref_paths.push(p.clone());
                 }
-                ref_paths.extend(exemplar_paths.iter().take(2).cloned());
+                ref_paths.extend(exemplar_paths.iter().cloned());
                 let prompt = format!(
                     "Redraw and significantly elevate the first reference draft figure by adopting the visual design grammar, clean Morandi macro-stage zoning, pure-white inner modules, crisp flow arrows, visual balance, and publication-grade clarity of the subsequent {} ({}) academic reference figures. Keep our paper's exact structure and goal: {}.",
                     pack.author, pack.display_name, figure_brief
@@ -1824,15 +1909,13 @@ pub(super) fn run_autonomous_figure_workshop(
                         &ref_paths,
                         aspect_ratio,
                     );
-                    (rec, s1_png, res)
+                    (rec, res)
                 }));
             }
             handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
-        for (rec, s1_png, res) in results {
-            let final_png = res.ok().or(s1_png);
-            if let Some(png) = final_png {
-                stage2_png_by_id.insert(rec.candidate_id.clone(), png.clone());
+        for (mut rec, res) in results {
+            if let Ok(png) = res {
                 stage2_records.push(FigureCandidateRecord {
                     candidate_id: rec.candidate_id,
                     stage: "stage2_exemplar_redraw".to_string(),
@@ -1846,6 +1929,9 @@ pub(super) fn run_autonomous_figure_workshop(
                     deterministic_issues: Vec::new(),
                     jury_composite_10: None,
                 });
+            } else {
+                rec.stage = "stage2_fallback_stage1".to_string();
+                stage2_records.push(rec);
             }
         }
     } else {
@@ -1863,19 +1949,27 @@ pub(super) fn run_autonomous_figure_workshop(
                         img_paths.push(p.clone());
                     }
                 }
-                imgs.extend(exemplar_imgs.iter().take(2).cloned());
-                img_paths.extend(exemplar_paths.iter().take(2).cloned());
+                let has_draft_image = !imgs.is_empty();
+                imgs.extend(exemplar_imgs.iter().cloned());
+                img_paths.extend(exemplar_paths.iter().cloned());
+                if let (Some(im), Some(p)) = (asset_contact_img.clone(), asset_contact_png.clone())
+                {
+                    imgs.push(im);
+                    img_paths.push(p);
+                }
                 let (sys, user) = build_stage2_redraw_prompts(
                     category,
                     &cid,
                     &figure_brief,
                     &manuscript_excerpt,
                     &s1_html,
+                    has_draft_image,
                     &rec.deterministic_issues,
                     width_mm,
                     height_mm,
                     &pack,
                     &exemplar_labels,
+                    &asset_catalog,
                 );
                 let http_ref = &http_cands;
                 let cli_ref = &cli_cands;
@@ -1895,16 +1989,22 @@ pub(super) fn run_autonomous_figure_workshop(
                         WORKSHOP_DESIGNER_MAX_TOKENS,
                         false,
                     );
-                    let html = call_res
-                        .ok()
-                        .and_then(|(_, _, v, _)| v["html"].as_str().map(str::to_string))
-                        .filter(|s| s.trim().len() > 40)
-                        .unwrap_or_else(|| s1_html.clone());
+                    let html = match call_res.and_then(|(_, _, v, _)| {
+                        v["html"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                            .ok_or_else(|| "redraw returned no HTML".to_string())
+                    }) {
+                        Ok(html) => html,
+                        Err(e) => return (rec, String::new(), s1_html, Err(e)),
+                    };
                     let html_path = workshop_dir.join(format!("stage2_{cid}.html"));
                     let _ = std::fs::write(&html_path, &html);
                     let pdf_path = workshop_dir.join(format!("stage2_{cid}.pdf"));
                     let png_stem = workshop_dir.join(format!("stage2_{cid}"));
                     let rendered = render_and_qa_html_candidate(
+                        workspace,
                         &html,
                         &pdf_path,
                         &png_stem,
@@ -1912,21 +2012,17 @@ pub(super) fn run_autonomous_figure_workshop(
                         height_mm,
                         palette,
                         font_family,
+                        candidate_assets,
                     );
-                    (rec, html, s1_html, s1_png, rendered)
+                    (rec, html, s1_html, rendered)
                 }));
             }
             handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
-        for (rec, s2_html, s1_html, s1_png, rendered) in stage2_out {
+        for (rec, s2_html, s1_html, rendered) in stage2_out {
             match rendered {
                 Ok((pdf_p, png_p, det_ok, issues, _, _, _, _)) => {
                     stage2_html_by_id.insert(rec.candidate_id.clone(), s2_html);
-                    if let Some(ref png) = png_p {
-                        stage2_png_by_id.insert(rec.candidate_id.clone(), png.clone());
-                    } else if let Some(p1) = s1_png {
-                        stage2_png_by_id.insert(rec.candidate_id.clone(), p1);
-                    }
                     stage2_records.push(FigureCandidateRecord {
                         candidate_id: rec.candidate_id,
                         stage: "stage2_exemplar_redraw".to_string(),
@@ -1944,9 +2040,6 @@ pub(super) fn run_autonomous_figure_workshop(
                 Err(err) => {
                     // Fallback gracefully to Stage 1 candidate if redraw broke compilation
                     stage2_html_by_id.insert(rec.candidate_id.clone(), s1_html);
-                    if let Some(ref p1) = s1_png {
-                        stage2_png_by_id.insert(rec.candidate_id.clone(), p1.clone());
-                    }
                     let mut fallback = rec;
                     fallback.stage = "stage2_fallback_stage1".to_string();
                     fallback
@@ -1959,25 +2052,33 @@ pub(super) fn run_autonomous_figure_workshop(
     }
 
     // ── STAGE 3a: Independent Multi-Model Vision Jury Comparative Critique & Part-Selection Plan ──
-    let mut jury_cids: Vec<String> = Vec::new();
-    let mut jury_imgs: Vec<MessageImage> = Vec::new();
-    let mut jury_paths: Vec<PathBuf> = Vec::new();
-    for rec in &stage2_records {
-        if let Some(p) = stage2_png_by_id.get(&rec.candidate_id) {
-            if let Some(im) = load_sheet_as_verified_image(p) {
+    let proof_dir = tempfile::tempdir_in(&workshop_dir)
+        .map_err(|e| format!("cannot create jury proof directory: {e}"))?;
+    let mut jury_cids = Vec::new();
+    let mut comparative_imgs = Vec::new();
+    let mut comparative_paths = Vec::new();
+    for rec in &mut stage2_records {
+        let stem = proof_dir.path().join(&rec.candidate_id);
+        match candidate_proof(workspace, rec, &stem) {
+            Ok((path, image)) => {
                 jury_cids.push(rec.candidate_id.clone());
-                jury_imgs.push(im);
-                jury_paths.push(p.clone());
+                comparative_imgs.push(image);
+                comparative_paths.push(path);
+            }
+            Err(err) => {
+                rec.deterministic_ok = false;
+                rec.deterministic_issues
+                    .push(format!("jury_proof_failed: {err}"));
             }
         }
     }
     if jury_cids.is_empty() {
-        return Err("figure workshop failed: zero renderable candidate PNG previews available for visual jury".to_string());
+        return Err(
+            "figure workshop failed: no renderable candidate artifacts for visual jury".to_string(),
+        );
     }
-    let mut comparative_imgs = jury_imgs.clone();
-    let mut comparative_paths = jury_paths.clone();
-    comparative_imgs.extend(exemplar_imgs.iter().take(2).cloned());
-    comparative_paths.extend(exemplar_paths.iter().take(2).cloned());
+    comparative_imgs.extend(exemplar_imgs);
+    comparative_paths.extend(exemplar_paths);
 
     let (jury_sys, jury_user) = build_stage3_comparative_jury_prompts(
         category,
@@ -2010,6 +2111,7 @@ pub(super) fn run_autonomous_figure_workshop(
     }
 
     let jury_ballots: Vec<ComparativeJuryBallot> = std::thread::scope(|scope| {
+        let visible_ids = jury_cids.as_slice();
         let mut handles = Vec::new();
         for (m_id, fam, routes) in &jury_http_slots {
             let m_id = m_id.clone();
@@ -2037,8 +2139,8 @@ pub(super) fn run_autonomous_figure_workshop(
                 )
                 .ok()
                 .and_then(|(v, uv)| {
-                    (uv && !is_missing_image_placeholder(&v))
-                        .then(|| parse_comparative_ballot(m_id, fam, &v))
+                    (uv && !is_missing_image_placeholder(&v)).then_some(())?;
+                    parse_comparative_ballot(m_id, fam, &v, visible_ids)
                 })
             }));
         }
@@ -2058,8 +2160,8 @@ pub(super) fn run_autonomous_figure_workshop(
                 )
                 .ok()
                 .and_then(|(v, uv)| {
-                    (uv && !is_missing_image_placeholder(&v))
-                        .then(|| parse_comparative_ballot(cand.model_id, cand.creator_family, &v))
+                    (uv && !is_missing_image_placeholder(&v)).then_some(())?;
+                    parse_comparative_ballot(cand.model_id, cand.creator_family, &v, visible_ids)
                 })
             }));
         }
@@ -2072,10 +2174,10 @@ pub(super) fn run_autonomous_figure_workshop(
     let part_plan: PartSelectionPlan = aggregate_comparative_jury(&jury_ballots, &jury_cids)
         .unwrap_or_else(|| PartSelectionPlan {
             base_candidate_id: jury_cids[0].clone(),
-            candidate_rankings: jury_cids.iter().map(|c| (c.clone(), 7.0)).collect(),
+            candidate_rankings: Vec::new(),
             region_directives: Vec::new(),
             unifying_directives: vec![
-                "Synthesize the cleanest, highest-contrast pure-vector composition across the candidates."
+                "No complete comparative ballots. The base is an unranked starting point, not a jury winner. Select the clearest faithful comparison."
                     .to_string(),
             ],
             judge_count: 0,
@@ -2110,11 +2212,11 @@ pub(super) fn run_autonomous_figure_workshop(
     let mut best_graphic: Option<Value> = None;
     let mut best_pixel = Value::Null;
     let mut best_bbox: Option<String> = None;
-    let mut best_consensus: Option<DualChannelVisualConsensus> = None;
+    let mut best_audit: Option<(DualChannelVisualConsensus, FigureVisualAuditReceiptEntry)> = None;
     let mut prior_feedback: Option<String> = None;
 
     for round in 1..=max_refinement_rounds {
-        let (synth_sys, synth_user) = build_stage3_master_synthesis_prompts(
+        let (synth_sys, mut synth_user) = build_stage3_master_synthesis_prompts(
             category,
             effective_track,
             &figure_brief,
@@ -2125,15 +2227,28 @@ pub(super) fn run_autonomous_figure_workshop(
             width_mm,
             height_mm,
             &pack,
+            &asset_catalog,
         );
         let mut synth_imgs = comparative_imgs.clone();
         let mut synth_paths = comparative_paths.clone();
+        let mut attachment_labels = jury_cids.clone();
+        attachment_labels.extend(exemplar_labels.iter().map(|s| format!("reference {s}")));
+        if let (Some(im), Some(p)) = (asset_contact_img.clone(), asset_contact_png.clone()) {
+            synth_imgs.push(im);
+            synth_paths.push(p);
+            attachment_labels.push("asset contact sheet".into());
+        }
         if let Some(ref prev_png) = best_png {
             if let Some(im) = load_sheet_as_verified_image(prev_png) {
                 synth_imgs.insert(0, im);
                 synth_paths.insert(0, prev_png.clone());
+                attachment_labels.insert(0, "previous best master".into());
             }
         }
+        synth_user.push_str(&format!(
+            "\nAttachments in order: {}.\n",
+            attachment_labels.join(", ")
+        ));
         let call_res = call_one_vision_model_json(
             panel_ctx,
             "figure_workshop:stage3_master_synthesis",
@@ -2167,6 +2282,7 @@ pub(super) fn run_autonomous_figure_workshop(
         let round_png_stem = workshop_dir.join(format!("master_r{round}"));
 
         match render_and_qa_html_candidate(
+            workspace,
             &html,
             &round_pdf,
             &round_png_stem,
@@ -2174,9 +2290,10 @@ pub(super) fn run_autonomous_figure_workshop(
             height_mm,
             palette,
             font_family,
+            candidate_assets,
         ) {
             Ok((pdf_p, png_p, det_ok, issues, geom, graphic, pixel, bbox)) => {
-                let consensus_opt = run_dual_channel_visual_audit_for_figure(
+                let (audit, visual_audit_error) = match run_dual_channel_visual_audit_for_figure(
                     panel_ctx,
                     &receipt_root,
                     &pdf_p,
@@ -2190,14 +2307,16 @@ pub(super) fn run_autonomous_figure_workshop(
                     2,
                     require_multi_family,
                     None,
-                )
-                .ok()
-                .map(|(c, _)| c);
+                ) {
+                    Ok(pair) => (Some(pair), None),
+                    Err(err) => (None, Some(err)),
+                };
+                let consensus_opt = audit.as_ref().map(|(c, _)| c.clone());
 
                 let accept = best_pdf.is_none()
                     || is_monotonic_figure_improvement(
                         best_det_ok,
-                        best_consensus.as_ref(),
+                        best_audit.as_ref().map(|(c, _)| c),
                         det_ok,
                         consensus_opt.as_ref(),
                     );
@@ -2208,6 +2327,7 @@ pub(super) fn run_autonomous_figure_workshop(
                     deterministic_ok: det_ok,
                     deterministic_issues: issues.clone(),
                     consensus: consensus_opt.clone(),
+                    visual_audit_error,
                     accepted_as_best: accept,
                 });
                 if accept {
@@ -2219,11 +2339,11 @@ pub(super) fn run_autonomous_figure_workshop(
                     best_graphic = graphic;
                     best_pixel = pixel;
                     best_bbox = bbox;
-                    best_consensus = consensus_opt.clone();
+                    best_audit = audit;
                 }
 
                 // Stop early once deterministic QA AND multi-model dual-channel visual audit both pass!
-                if best_det_ok && best_consensus.as_ref().is_some_and(|c| c.passed) {
+                if best_det_ok && best_audit.as_ref().is_some_and(|(c, _)| c.passed) {
                     break;
                 }
 
@@ -2250,6 +2370,7 @@ pub(super) fn run_autonomous_figure_workshop(
                     deterministic_ok: false,
                     deterministic_issues: vec![err.clone()],
                     consensus: None,
+                    visual_audit_error: None,
                     accepted_as_best: false,
                 });
                 prior_feedback = Some(format!(
@@ -2269,6 +2390,7 @@ pub(super) fn run_autonomous_figure_workshop(
             let fb_png_stem = workshop_dir.join("master_fallback");
             let (pdf_p, png_p, det_ok, _, geom, graphic, pixel, bbox) =
                 render_and_qa_html_candidate(
+                    workspace,
                     &fallback_html,
                     &fb_pdf,
                     &fb_png_stem,
@@ -2276,6 +2398,7 @@ pub(super) fn run_autonomous_figure_workshop(
                     height_mm,
                     palette,
                     font_family,
+                    candidate_assets,
                 )?;
             best_html = Some(fallback_html);
             best_pdf = Some(pdf_p);
@@ -2296,7 +2419,8 @@ pub(super) fn run_autonomous_figure_workshop(
     std::fs::copy(&winning_pdf, &final_pdf_path)
         .map_err(|e| format!("failed to publish final vector PDF: {e}"))?;
     let final_html_sidecar = workshop_dir.join("master_final.html");
-    let _ = std::fs::write(&final_html_sidecar, &winning_html);
+    std::fs::write(&final_html_sidecar, &winning_html)
+        .map_err(|e| format!("failed to save winning figure source: {e}"))?;
 
     let final_preview_stem = final_pdf_path.with_file_name(format!("{fig_stem}_preview"));
     let final_preview_png =
@@ -2310,6 +2434,7 @@ pub(super) fn run_autonomous_figure_workshop(
         let pptx_path = final_pdf_path.with_extension("pptx");
         let pptd_path = final_pdf_path.with_extension("pptd.json");
         match export_source_to_editable_pptx(
+            workspace,
             &winning_html,
             true,
             width_mm,
@@ -2338,6 +2463,10 @@ pub(super) fn run_autonomous_figure_workshop(
         "result_chart" => FigureRole::ResultChart,
         _ => FigureRole::MethodDiagram,
     };
+    // Curated raster assets are legitimate hybrid-figure material; only a generated
+    // T2I illustration plate marks the figure as `t2i_assisted`.
+    let winning_uses_t2i =
+        super::paper_figure_assets::source_references_generated_t2i(&winning_html);
     let final_audit_entry = record_figure_audit_receipt(
         workspace,
         &final_pdf_path,
@@ -2352,7 +2481,7 @@ pub(super) fn run_autonomous_figure_workshop(
         1.0,
         0.32,
         PanelAlignment::Center,
-        false,
+        winning_uses_t2i,
         if role == FigureRole::ConceptHero {
             Some(4)
         } else if role == FigureRole::MethodDiagram {
@@ -2379,36 +2508,17 @@ pub(super) fn run_autonomous_figure_workshop(
         figure_depth_audit::audit_figures_with_style(&[(name, e.to_audit_input())])
     });
 
-    // Bind final SHA-256 visual jury receipt directly to the published `final_pdf_path`!
-    let final_sha = sha256_file_hex(&final_pdf_path);
-    if let (Some(ref sha), Some(ref cons)) = (&final_sha, &best_consensus) {
-        let rel_from_receipt = final_pdf_path
-            .strip_prefix(&receipt_root)
-            .unwrap_or(&final_pdf_path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let pptx_rel_receipt = final_pptx_rel.as_deref().map(|_| {
-            final_pdf_path
-                .with_extension("pptx")
-                .strip_prefix(&receipt_root)
-                .unwrap_or(&final_pdf_path.with_extension("pptx"))
-                .to_string_lossy()
-                .replace('\\', "/")
-        });
-        let v_entry = FigureVisualAuditReceiptEntry::from_consensus(
-            rel_from_receipt,
-            sha.clone(),
-            figure_label.clone(),
-            category.to_string(),
-            pack.id.clone(),
-            cons,
-            pptx_rel_receipt,
-            now_millis_studio(),
-        );
-        let _ = upsert_visual_receipt_entry(&receipt_root, v_entry);
-    }
-
-    let style_ok = style_audit.as_ref().is_none_or(|s| s.passed);
+    let final_sha = final_audit_entry.as_ref().map(|e| e.asset_sha256.clone());
+    let best_consensus = if let Some((consensus, mut entry)) = best_audit {
+        entry.pptx_rel_path = final_pptx_rel
+            .as_ref()
+            .map(|_| rel_display(&receipt_root, &final_pdf_path.with_extension("pptx")));
+        persist_reviewed_figure(&receipt_root, &final_pdf_path, entry)?;
+        Some(consensus)
+    } else {
+        None
+    };
+    let style_ok = style_audit.as_ref().is_some_and(|s| s.passed);
     let visual_ok = best_consensus.as_ref().is_some_and(|c| c.passed);
     let overall_passed = best_det_ok && style_ok && visual_ok;
 
@@ -2437,14 +2547,26 @@ pub(super) fn run_autonomous_figure_workshop(
             .as_ref()
             .map(|p| rel_display(workspace, p)),
         final_visual_consensus: best_consensus.clone(),
+        visual_assets: asset_scout
+            .as_ref()
+            .map(|o| o.manifest.assets.clone())
+            .unwrap_or_default(),
+        asset_manifest_path: asset_scout
+            .as_ref()
+            .map(|o| rel_display(workspace, &o.manifest_path)),
+        asset_contact_sheet: asset_scout
+            .as_ref()
+            .and_then(|o| o.contact_sheet_png.as_ref())
+            .map(|p| rel_display(workspace, p)),
         passed: overall_passed,
         generated_at_ms: now_millis_studio(),
     };
     let manifest_path = workshop_dir.join("manifest.json");
-    let _ = write_json_atomic(
+    write_json_atomic(
         &manifest_path,
-        &serde_json::to_value(&manifest).unwrap_or(Value::Null),
-    );
+        &serde_json::to_value(&manifest)
+            .map_err(|e| format!("failed to encode workshop manifest: {e}"))?,
+    )?;
 
     let attach_preview = args
         .get("attach_preview")
@@ -2476,6 +2598,15 @@ pub(super) fn run_autonomous_figure_workshop(
         "manifest_path": rel_display(workspace, &manifest_path),
         "attached_preview_for_vision": staged.is_some(),
         "track_used": effective_track,
+        "visual_assets": asset_scout.as_ref().map(|o| json!({
+            "count": o.manifest.assets.len(),
+            "iconify_count": o.iconify_count,
+            "openverse_count": o.openverse_count,
+            "t2i_count": o.t2i_count,
+            "manifest_path": rel_display(workspace, &o.manifest_path),
+            "contact_sheet": o.contact_sheet_png.as_ref().map(|p| rel_display(workspace, p)),
+            "notes": o.manifest.notes.clone(),
+        })),
         "exemplar_pack": pack.id,
         "pptx_export": pptx_export_receipt,
         "figure_style_audit": style_audit,
@@ -2522,7 +2653,130 @@ fn is_affirmative_no_mismatch(entry: &str) -> bool {
 
 #[cfg(test)]
 mod workshop_mismatch_filter_tests {
-    use super::is_affirmative_no_mismatch;
+    use super::{
+        candidate_proof, is_affirmative_no_mismatch, load_jury_view, parse_comparative_ballot,
+        parse_dual_channel_verdict, FigureCandidateRecord, FigureWorkshopTrack,
+        GROUNDED_DETAIL_DPI,
+    };
+    use serde_json::{json, Value};
+
+    #[test]
+    fn comparative_vote_needs_one_complete_score_per_visible_candidate() {
+        let ids = ["c1".to_string(), "c3".to_string()];
+        let score = |cid: &str| {
+            json!({"candidate_id":cid,"scientific_faithfulness_10":8,
+            "blind_comprehension_10":9,"exemplar_aesthetics_10":7,
+            "worked_example_intuition_10":8,"spatial_typography_10":7})
+        };
+        let parse = |scores: Value| {
+            parse_comparative_ballot(
+                "m".into(),
+                "f".into(),
+                &json!({"candidate_scores":scores}),
+                &ids,
+            )
+        };
+        assert!(parse(json!([score("c3"), score("c1")])).is_some());
+        assert!(parse(json!([score("c1")])).is_none());
+        assert!(parse(json!([score("c1"), score("c1")])).is_none());
+        assert!(parse(json!([score("c1"), score("c2")])).is_none());
+        for value in [json!(null), json!(11), json!(0)] {
+            let mut bad = score("c3");
+            bad["spatial_typography_10"] = value;
+            assert!(parse(json!([score("c1"), bad])).is_none());
+        }
+    }
+
+    #[test]
+    fn redraw_comparison_uses_the_current_pdf_even_without_a_preview() {
+        if std::process::Command::new("pdftoppm")
+            .arg("-v")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let pdf = root.join("redraw.pdf");
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+                "../../tests/fixtures/golden_documents/inputs/synthetic/pdf_bounded_pages.pdf",
+            ),
+            &pdf,
+        )
+        .unwrap();
+        let mut rec = FigureCandidateRecord {
+            candidate_id: "c1".into(),
+            stage: "stage2_exemplar_redraw".into(),
+            strategy_id: "s1".into(),
+            strategy_label: "trace".into(),
+            track: FigureWorkshopTrack::PureVector,
+            source_kind: "html_vector_redrawn".into(),
+            artifact_path: "redraw.pdf".into(),
+            preview_png: None,
+            deterministic_ok: true,
+            deterministic_issues: Vec::new(),
+            jury_composite_10: None,
+        };
+        let (proof, _) = candidate_proof(root, &rec, &root.join("proof")).unwrap();
+        let bytes = std::fs::read(&proof).unwrap();
+        // First page of the fixture is 595 pt wide, rasterized at CSS scale.
+        assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), 794);
+        let (detail, _) = load_jury_view(&pdf, &root.join("detail"), GROUNDED_DETAIL_DPI).unwrap();
+        assert_ne!(detail, proof);
+        assert_eq!(bytes, std::fs::read(proof).unwrap());
+        let detail_bytes = std::fs::read(&detail).unwrap();
+        assert_eq!(
+            u32::from_be_bytes(detail_bytes[16..20].try_into().unwrap()),
+            1488
+        );
+        // A valid older PNG must never stand in for a missing redraw.
+        rec.preview_png = Some("detail.png".into());
+        std::fs::remove_file(pdf).unwrap();
+        assert!(candidate_proof(root, &rec, &root.join("missing")).is_err());
+        rec.artifact_path = "detail.png".into();
+        assert_eq!(
+            candidate_proof(root, &rec, &root.join("native")).unwrap().0,
+            detail
+        );
+    }
+
+    #[test]
+    fn blind_scores_never_substitute_for_missing_grounded_evidence() {
+        let blind = json!({"reconstructed_message":"A recovers the answer, B does not.",
+            "blind_comprehension_10":9, "aesthetic_craft_10":8});
+        let grounded = json!({"scientific_faithfulness_10":3, "exemplar_alignment_10":6,
+            "factual_mismatches":["A and B are swapped."]});
+        let parse = |b: &Value, g: &Value| parse_dual_channel_verdict("model", "family", b, g);
+        let verdict = parse(&blind, &grounded).unwrap();
+        assert_eq!(verdict.blind_comprehension_10, 9.0);
+        assert_eq!(verdict.scientific_faithfulness_10, 3.0);
+        assert_eq!(verdict.factual_mismatches, ["A and B are swapped."]);
+        assert!(parse(&blind, &json!(null)).is_err());
+        for key in [
+            "scientific_faithfulness_10",
+            "exemplar_alignment_10",
+            "factual_mismatches",
+        ] {
+            let mut missing = grounded.clone();
+            missing[key] = json!(null);
+            assert!(parse(&blind, &missing).is_err());
+        }
+        let mut empty = blind.clone();
+        empty["reconstructed_message"] = json!(" ");
+        assert!(parse(&empty, &grounded).is_err());
+        assert!(parse(&grounded, &blind).is_err());
+        let mut invalid = grounded.clone();
+        invalid["visual_defects"] = json!(["No image was provided"]);
+        assert!(parse(&blind, &invalid).is_err());
+        invalid = grounded.clone();
+        invalid["exemplar_alignment_10"] = json!(11);
+        assert!(parse(&blind, &invalid).is_err());
+        invalid = grounded.clone();
+        invalid["factual_mismatches"] = json!([{}]);
+        assert!(parse(&blind, &invalid).is_err());
+    }
 
     #[test]
     fn filters_affirmative_no_mismatch_notes_but_preserves_real_defects() {

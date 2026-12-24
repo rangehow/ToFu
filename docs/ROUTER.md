@@ -425,7 +425,10 @@ is `contracts/hope_queue_policy_v1.schema.json`.
     models); enabled read-only OpenCode workers (`approval_mode: deny`); and wired intra-pool
     free-model rotation plus lossless `ExternalRunOutcome::FallbackToNative` continuation into
     ToFu's native Rust loop backed by the durable `SupplyHealthLedger` circuit breaker
-    (`docs/modules/resource_fabric.md`). Mounted a compact per-Lead Resource Strategy selector
+    (`docs/modules/resource_fabric.md`). Only OpenCode models explicitly marked `free: true`
+    by its authoritative vendor catalog count as free CLI supply; Antigravity (including Neon)
+    and other installed/quota-bearing CLIs remain explicit authorized non-free paths and never
+    enter free-pool rotation. Mounted a compact per-Lead Resource Strategy selector
     (`frontend/src/features/router-resource-charter.ts`) alongside `workerModel`.
   - *Alternatives considered*: Letting Leads specify raw free model names directly (rejected:
     bypasses R5 and breaks when free catalogs rotate); failing the Worker Turn on free-tier

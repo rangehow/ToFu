@@ -73,9 +73,11 @@ pub struct ExternalRuntimeSpec {
     pub extra_home_bins: &'static [&'static str],
     /// Typed `missing_cli` issue identifier returned by `probe()`.
     pub missing_cli_issue: &'static str,
-    /// True when the vendor CLI includes a zero-cost personal/free tier or
-    /// CLI-only allowance (e.g. OpenCode Free, Antigravity personal weekly quota,
-    /// Command Code $1 Go CLI allowance, Kiro Free, Copilot Free, Gemini CLI).
+    /// Descriptive metadata: the vendor CLI exposes some CLI-only allowance or
+    /// personal quota (e.g. Antigravity personal weekly quota, Command Code $1
+    /// Go CLI allowance, Kiro Free, Copilot Free, Gemini CLI). This NEVER makes
+    /// any model free: only an explicit per-model `free` marker from the
+    /// authoritative vendor catalog (OpenCode) counts as free supply.
     pub has_free_or_cli_quota: bool,
     /// True when execution requires a ToFu-side verified local CLI account row
     /// in `model_routing` (currently Antigravity personal CLI).
@@ -94,6 +96,21 @@ pub struct ExternalRuntimeSpec {
 }
 
 pub const CUSTOM_ACP_DRIVER: &str = "acp_custom";
+
+/// True only when the vendor CLI provides an authoritative per-model `free`
+/// marker (OpenCode). Installation, health, or an existing vendor CLI quota
+/// never classifies another CLI's models as free.
+pub fn driver_has_authoritative_free_models(driver: &str) -> bool {
+    driver.trim().eq_ignore_ascii_case("opencode_acp")
+}
+
+impl ExternalRuntimeSpec {
+    /// True only for OpenCode, whose vendor catalog carries per-model `free`
+    /// evidence. All other CLIs are independent non-free authorized paths.
+    pub fn has_authoritative_free_models(&self) -> bool {
+        driver_has_authoritative_free_models(self.driver)
+    }
+}
 
 const BUILTIN_SPECS: &[ExternalRuntimeSpec] = &[
     ExternalRuntimeSpec {
@@ -492,6 +509,22 @@ mod tests {
             assert!(!spec.display_name.is_empty());
             assert!(!spec.missing_cli_issue.is_empty());
         }
+    }
+
+    #[test]
+    fn only_opencode_has_authoritative_free_models() {
+        for spec in all_specs() {
+            assert_eq!(
+                spec.has_authoritative_free_models(),
+                spec.driver == "opencode_acp",
+                "unexpected free authority for {}",
+                spec.driver
+            );
+        }
+        assert!(driver_has_authoritative_free_models("opencode_acp"));
+        assert!(!driver_has_authoritative_free_models("acp"));
+        assert!(!driver_has_authoritative_free_models("command_code_acp"));
+        assert!(!driver_has_authoritative_free_models("gemini_acp"));
     }
 
     #[cfg(unix)]

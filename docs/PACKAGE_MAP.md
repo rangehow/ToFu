@@ -70,11 +70,11 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-api-contracts` | `generated_api_v1`, `openapi_components`, `route_registry`, `wire` |
 | `tofu-browser` | `access`, `bridge`, `cdp_backend`, `cdp_commands`, `cdp_pipe`, `content`, `content_contract`, `dispatch`, … |
 | `tofu-business-domains` | `automations`, `billing`, `conv_ref`, `error`, `myday`, `schema` |
-| `tofu-bytes-util` | `civil`, `command_id`, `fs_safe`, `http1`, `redact`, `zip` |
+| `tofu-bytes-util` | `civil`, `command_id`, `fs_safe`, `http1`, `path_norm`, `redact`, `zip` |
 | `tofu-channels-router` | `channels`, `error`, `router`, `util` |
 | `tofu-cli` | `acp_serve`, `approval`, `bootstrap`, `bootstrap_install`, `bootstrap_providers`, `bootstrap_status`, `bounded_exec`, `browser_cmd`, … |
 | `tofu-compaction` | `anchor`, `common`, `context_ledger`, `continuity`, `evidence`, `handoff`, `history`, `layer2_helpers`, … |
-| `tofu-contracts` | `acceptance_records`, `account_patch`, `account_read`, `assignment_publication`, `automation_agent`, `automation_flow`, `cancel_cause`, `compaction_archive`, … |
+| `tofu-contracts` | `acceptance_records`, `account_patch`, `account_read`, `assignment_publication`, `automation_action`, `automation_agent`, `automation_flow`, `cancel_cause`, … |
 | `tofu-conversation-sync` | `broker_state`, `command_policy`, `dispatch_contract`, `execution_identity`, `schema_validation`, `settings_policy`, `tool_results`, `turn_image`, … |
 | `tofu-core-rs` | `call_ids`, `canonical`, `engine`, `engine_cli`, `family`, `reasoning`, `round`, `route`, … |
 | `tofu-core-utils` | `artifacts`, `catalog_bundle`, `cost_engine`, `cost_experiments`, `design_sys`, `error`, `experiments`, `fernet`, … |
@@ -93,7 +93,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-orchestration` | `chat_projection`, `contracts`, `engine_runtime`, `events`, `graph`, `io_plane`, `journal`, `lifecycle`, … |
 | `tofu-overleaf-mcp` | `error`, `overleaf_mcp` |
 | `tofu-paper` | `bib_citations`, `build_ops`, `build_runner`, `document_engine`, `error`, `figure_audit_receipt`, `figure_measurements`, `figure_visual_audit_receipt`, … |
-| `tofu-process-identity` | `checkpoint_writer`, `exec`, `path_reference` |
+| `tofu-process-identity` | `checkpoint_writer`, `exec`, `lead_audit`, `path_reference` |
 | `tofu-project` | `ansi_normalize`, `command_heredoc`, `command_setup`, `command_structure`, `command_targets`, `context_core`, `copy_plan`, `dag_pump`, … |
 | `tofu-research` | `error`, `json_util`, `research`, `zip_util` |
 | `tofu-resource-fabric` | `access`, `adapters`, `capability`, `changes`, `cloud_drive`, `colab`, `colab_execution`, `command_services`, … |

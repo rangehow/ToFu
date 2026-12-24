@@ -10,8 +10,8 @@ by hand.
 
 `make contracts` (backed by `packages/tofu-xtask`) regenerates every retained
 Rust, TypeScript, Kotlin, Swift, C header, JSON mirror, and golden wire fixture
-artifact in one command; `make contracts-check` verifies all 159 generated
-files are byte-for-byte fresh against their canonical contracts.
+artifact in one command; `make contracts-check` verifies every generated
+artifact is byte-for-byte fresh against its canonical contracts.
 
 Authority by surface:
 

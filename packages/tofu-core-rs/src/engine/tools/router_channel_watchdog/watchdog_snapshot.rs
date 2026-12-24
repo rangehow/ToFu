@@ -4,7 +4,7 @@ use serde_json::{json, Map, Value};
 
 use crate::engine::tools::coordination_runtime::{
     job_conversation_id, list_active_conversation_jobs, list_owned_assignments, now_iso,
-    project_dispatch_get, project_dispatch_list, project_dispatch_projects, read_conversation_doc,
+    project_dispatch_load_collection_values, project_dispatch_projects_all, read_conversation_doc,
     record_get, record_list_all, sha256_hex, CoordinationContext, COORDINATION_BINDING_NAMESPACE,
     QUESTIONS_NAMESPACE,
 };
@@ -203,10 +203,10 @@ pub(in crate::engine::tools) fn tool_watchdog_snapshot(cc: &CoordinationContext<
         }
     };
 
-    // Query real `project.dispatch` heads + active `task_nodes` (NOT dead `project.dispatch.v1`).
+    // Query real `project.dispatch` heads + active `task_nodes` (paginated; no 64-row cap).
     let mut dag_heads = Vec::new();
     let mut dag_nodes = Vec::new();
-    if let Ok(project_heads) = project_dispatch_projects(cc.storage.client, owner, 64) {
+    if let Ok(project_heads) = project_dispatch_projects_all(cc.storage.client, owner) {
         for head_row in project_heads {
             let val = &head_row["value"];
             let proj = val["projectPath"].as_str().unwrap_or("").to_owned();
@@ -218,27 +218,19 @@ pub(in crate::engine::tools) fn tool_watchdog_snapshot(cc: &CoordinationContext<
                 "version": head_row.get("version"),
                 "state": val.get("state").cloned().unwrap_or(Value::Null),
             }));
-            if let Ok(node_rows) =
-                project_dispatch_list(cc.storage.client, owner, &proj, "task_nodes", None, 64)
-            {
-                for nr in node_rows {
-                    let raw_key = nr["key"].as_str().unwrap_or("");
-                    let Some(node_id) = raw_key.rsplit(':').next().filter(|s| !s.is_empty()) else {
-                        continue;
-                    };
-                    if let Ok(doc) =
-                        project_dispatch_get(cc.storage.client, owner, &proj, "task_nodes", node_id)
-                    {
-                        if let Some(mut node_val) =
-                            doc.get("value").filter(|v| v.is_object()).cloned()
-                        {
-                            if let Some(obj) = node_val.as_object_mut() {
-                                obj.entry("project_path".to_owned())
-                                    .or_insert_with(|| json!(proj));
-                            }
-                            dag_nodes.push(node_val);
-                        }
+            if let Ok(node_docs) = project_dispatch_load_collection_values(
+                cc.storage.client,
+                owner,
+                &proj,
+                "task_nodes",
+                None,
+            ) {
+                for mut node_val in node_docs {
+                    if let Some(obj) = node_val.as_object_mut() {
+                        obj.entry("project_path".to_owned())
+                            .or_insert_with(|| json!(proj));
                     }
+                    dag_nodes.push(node_val);
                 }
             }
         }

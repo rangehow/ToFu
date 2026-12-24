@@ -3,7 +3,7 @@
 //! Responsibility: name the `kind` constants and append scheduler,
 //! watchdog-review, and coordinator-wake records documented in
 //! `docs/LOGGING.md` ("Durable lead-audit stream") through the single
-//! lead-audit owner (`tofu_manager::lead_audit::record`).
+//! lead-audit owner (`tofu_process_identity::lead_audit::record`).
 //!
 //! Invariants:
 //! - Best effort: a failed append never alters the observed operation.
@@ -21,7 +21,7 @@ pub(crate) const WATCHDOG_REVIEW_KIND: &str = "watchdog.review";
 pub(crate) const COORDINATOR_WAKE_KIND: &str = "coordinator.wake";
 
 pub(crate) fn record(logs_dir: &Path, kind: &str, fields: &Map<String, Value>) {
-    let _ = tofu_manager::lead_audit::record(kind, fields, logs_dir);
+    let _ = tofu_process_identity::lead_audit::record(kind, fields, logs_dir);
 }
 
 pub(crate) fn record_coordinator_wake(

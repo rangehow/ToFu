@@ -28,7 +28,7 @@ registry and hide execution order; a replacement message store would duplicate
 transcript authority; moving every helper into its own file would worsen local
 investigation. Provider serialization and cache verdicts keep their own owners.
 
-Every engine-authored conversational context addition uses the public `lib.tasks_pkg.context_composer` interface. Register its `InjectionSpec` first: stable ID, source, necessity, actual trigger, required/optional status, authority, lifecycle, lane, priority and content-token ceiling. Unknown production IDs fail closed. Providers acquire owner-authorized evidence; they cannot invent placement, priority or budget policy. Registration never grants tool/filesystem permissions.
+Every engine-authored conversational context addition uses the Rust context composer in `packages/tofu-core-rs/src/engine/` (and `contracts/context_registry_v1.json`). Register its `InjectionSpec` first: stable ID, source, necessity, actual trigger, required/optional status, authority, lifecycle, lane, priority and content-token ceiling. Unknown production IDs fail closed. Providers acquire owner-authorized evidence; they cannot invent placement, priority or budget policy. Registration never grants tool/filesystem permissions.
 
 | Lane | Interface and invariant |
 |---|---|
@@ -105,7 +105,7 @@ Memory relevance uses separately preserved human-authored text, never quoted rep
 
 Only platform-added envelopes provide platform attribution; matching tags inside user or tool data do not establish provenance. Full-profile instructions distinguish exact delays from completion-driven waits, describe count-and-token-bounded result retention, and name only current authorized tools. The navigation directory derives labels from DOM ownership, with an independent semantic inventory and fail-closed missing/ambiguous associations (see `docs/RENDER_CONTRACT.md`).
 
-Background controls and receipts follow the live executable catalog, not stale role or wire snapshots; denied controls are never restored. Swarm recovery preserves failed/interrupted/unknown evidence as partial output, requires owner/conversation/tenant scope, and does not make recovered handles cancellable. See `docs/modules/tools_execution.md` and `docs/RETAINED_AGENTS.md`.
+Background controls and receipts follow the live executable catalog, not stale role or wire snapshots; denied controls are never restored. Swarm recovery preserves failed/interrupted/unknown evidence as partial output, requires owner/conversation/tenant scope, and does not make recovered handles cancellable. See `docs/modules/tools_execution.md` and `docs/RETAINED_TEAM_AGENTS.md`.
 
 **Alternatives rejected:** Deleting archived dialogue destroys evidence; treating every empty provider result as a withdrawal confuses failure with policy; relevance from full projected prompts launders references; unconditional control reinsertion widens authority; recovered prose is not a terminal success receipt.
 

@@ -2,7 +2,7 @@
 
 This is the cross-entry lifecycle map, not another runtime or persistence format.
 Execution policy lives in [TASK_EXECUTION_MODES.md](TASK_EXECUTION_MODES.md),
-team identity/delivery in [RETAINED_AGENTS.md](RETAINED_AGENTS.md), project messaging
+team identity/delivery in [RETAINED_TEAM_AGENTS.md](RETAINED_TEAM_AGENTS.md), project messaging
 in [PROJECT_COORDINATION.md](PROJECT_COORDINATION.md), and graph/Goal recovery in
 [RUN_CONTINUITY.md](RUN_CONTINUITY.md). Those owners retain their domain contracts.
 

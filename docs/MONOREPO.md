@@ -11,7 +11,7 @@ optional capabilities into unrelated binaries or processes.
 Every first-party Rust crate lives in **one unified root Cargo workspace**
 (`Cargo.toml` + single root `Cargo.lock`, MSRV `1.85`, edition `2021`):
 
-- **39 workspace members**: 38 crates under `packages/` (indexed in
+- **42 workspace members**: 41 crates under `packages/` (indexed in
   [`PACKAGE_MAP.md`](PACKAGE_MAP.md)) plus the optional `plugins/tofu-trading`
   crate.
 - **Zero per-crate standalone lockfiles**: `make check-rust-locks` fails if any
@@ -80,10 +80,10 @@ names exist solely so existing installations keep upgrading cleanly.
 make check-rust-locks   # single root Cargo.lock, offline metadata check
 make build-native       # compile all production release binaries
 make test               # fast core workspace tests
-make test-full          # all 39 crates in unified Cargo workspace
+make test-full          # all workspace crates in unified Cargo workspace
 make test-frontend      # frontend generated assets, i18n, and Vitest
 make test-sdk           # build and test clients/typescript (@rangehow/tofu-sdk)
-make ci                 # fmt, locks, package-map, docs-paths, contracts (153 files), full workspace
+make ci                 # fmt, locks, package-map, docs-paths, architecture, guardrails, contracts, full workspace
 ```
 
 See [`RUST_BUILDS.md`](RUST_BUILDS.md) for local offline build rules and

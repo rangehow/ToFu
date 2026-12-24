@@ -949,3 +949,88 @@ fn postgres_backend_wires_native_execution_availability_without_returning_unsupp
     let _ = std::net::TcpStream::connect(("127.0.0.1", pg_port));
     let _ = sidecar.join();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resident_control_accepts_additive_diagnostic_fields_on_resolved_and_aborted() {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let format = "tofu.execution-command-control/v1";
+    let server = std::thread::spawn(move || {
+        for response in [
+            json!({"resolved": true, "diagnosticSource": "resident", "elapsedMs": 3}),
+            json!({"aborted": true, "diagnosticSource": "resident"}),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = [0; 4];
+            stream.read_exact(&mut header).unwrap();
+            let mut body = vec![0; u32::from_be_bytes(header) as usize];
+            stream.read_exact(&mut body).unwrap();
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            let reply = json!({
+                "format": format,
+                "requestId": req["requestId"],
+                "result": response,
+                "error": null,
+            })
+            .to_string();
+            stream
+                .write_all(&(reply.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("execution-service.json");
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    let (_, tail) = stat.rsplit_once(')').unwrap();
+    let ticks: u64 = tail.split_whitespace().nth(19).unwrap().parse().unwrap();
+    std::fs::write(
+        &state,
+        json!({
+            "format": "tofu.execution-service/v1",
+            "state": "ready",
+            "serviceId": "svc-additive",
+            "pid": std::process::id(),
+            "processStartTime": ticks,
+            "commandControl": {
+                "format": format,
+                "host": "127.0.0.1",
+                "port": port,
+                "token": "tok-additive",
+                "serviceId": "svc-additive",
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let shared_cb = tofu_core_rs::engine::provider_wire::ProviderCircuitBreaker::new(
+        3,
+        std::time::Duration::from_secs(30),
+    );
+    let exec = execution()
+        .with_circuit_breaker(Arc::clone(&shared_cb))
+        .with_resident_control(state);
+    assert!(Arc::ptr_eq(&exec.circuit_breaker(), &shared_cb));
+
+    let resolved = exec
+        .remote_control(
+            "client_tool_result",
+            7,
+            "task-1",
+            json!({"call_id": "c1", "content": "ok", "is_error": false}),
+            "resolved",
+        )
+        .expect("additive fields on resolved must not 503");
+    assert_eq!(resolved.unwrap()["resolved"], json!(true));
+
+    let aborted = exec
+        .remote_control("swarm_abort", 7, "task-1", json!({}), "aborted")
+        .expect("additive fields on aborted must not 503");
+    assert_eq!(aborted.unwrap()["aborted"], json!(true));
+
+    server.join().unwrap();
+}

@@ -67,6 +67,14 @@ impl KnowledgeEnrichment {
         }
     }
 
+    pub(crate) fn with_circuit_breaker(
+        mut self,
+        circuit_breaker: Arc<ProviderCircuitBreaker>,
+    ) -> Self {
+        self.circuit_breaker = circuit_breaker;
+        self
+    }
+
     pub(crate) async fn run(
         self: Arc<Self>,
         stop: Arc<Stop>,

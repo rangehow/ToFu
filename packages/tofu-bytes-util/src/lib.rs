@@ -12,6 +12,7 @@ pub mod command_id;
 pub mod fs_safe;
 pub mod http1;
 mod legacy_md5;
+pub mod path_norm;
 pub mod redact;
 pub use fs_safe::{
     create_unique_temp_file, is_nofollow_non_regular_error, is_nofollow_symlink_error,

@@ -41,7 +41,7 @@ keeps an invalid percent escape literal and continues decoding query text.
    `tofu-db` dependency in client crates. Application code never branches on SQL
    dialect or physical file paths. A selected unavailable authority fails closed.
 5. **Machine-readable contracts are truth.** Wire schemas live under
-   `contracts/`. `tofu-xtask` generates all 172 Rust, TypeScript, Kotlin, Swift,
+   `contracts/`. `tofu-xtask` generates all Rust, TypeScript, Kotlin, Swift,
    C, and JSON artifacts (`make contracts-check`). Generated outputs are never
    hand-edited.
 6. **Explicit resource lifecycles.** Every worker, lease, stream, subprocess,
@@ -372,5 +372,5 @@ make test                                  # fast core workspace suites
 make test-api                              # front-host + composed tofu-server
 make test-storage                          # tofu-db + tofu-sql-authority
 make test-frontend                         # frontend contract checks + Vitest
-make ci                                    # fmt, locks, maps, docs, contracts (153 files), full workspace
+make ci                                    # fmt, locks, maps, docs, contracts, guardrails, full workspace
 ```

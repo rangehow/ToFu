@@ -24,7 +24,6 @@ tofu-browser = { path = "../../tofu-browser" }
 tofu-resource-fabric = { path = "../../tofu-resource-fabric" }
 tofu-runtime-ops = { path = "../../tofu-runtime-ops" }
 tofu-storage-client = { path = "../../tofu-storage-client", features = ["async"] }
-tofu-trading = { path = "../../../plugins/tofu-trading" }
 tofu-turn-lifecycle = { path = "../../tofu-turn-lifecycle" }
 tofu-tasks = { path = "../../tofu-tasks" }
 tofu-scheduler = { path = "../../tofu-scheduler" }
@@ -53,8 +52,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
 tofu-memory = { path = "../../tofu-memory" }
-# Single owner of the durable lead-audit JSONL stream (`logs/lead-audit/`).
-tofu-manager = { path = "../../tofu-manager" }
+# Single leaf owner of the durable lead-audit JSONL stream (`logs/lead-audit/`).
+tofu-process-identity = { path = "../../tofu-process-identity" }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros", "time", "sync", "io-util", "fs", "signal", "process"] }
 socket2 = "0.6"
 hyper = { version = "1.12", features = ["server", "http1", "client"] }

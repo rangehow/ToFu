@@ -2,9 +2,9 @@ use serde_json::{json, Map, Value};
 
 use crate::engine::tools::coordination_runtime::{
     append_owner_delegation_audit, binding_key, check_owner_standing_delegation, enqueue_live_turn,
-    enqueue_or_steer_live_turn, list_active_conversation_jobs, normalize_project_path,
-    read_conversation_doc, record_get, resolve_conversation_model, router_home_path,
-    watchdog_home_path, CoordinationContext, COORDINATION_BINDING_NAMESPACE,
+    list_active_conversation_jobs, normalize_project_path, read_conversation_doc, record_get,
+    resolve_conversation_model, router_home_path, watchdog_home_path, CoordinationContext,
+    COORDINATION_BINDING_NAMESPACE,
 };
 use crate::engine::tools::tool_role_policy::SessionRole;
 use crate::engine::types::ToolRun;
@@ -68,18 +68,37 @@ pub(in crate::engine::tools) fn tool_watchdog_notify_router(
         cfg.insert("coordinatorBindingRevision".into(), json!(rev));
     }
     let text = format!("[Watchdog Notice · severity={severity}]\nSubject: {subject}\n\n{summary}");
-    match enqueue_or_steer_live_turn(
+    let now_ms = crate::engine::tools::coordination_runtime::now_unix_ms() as i64;
+    let inbox_item = tofu_contracts::lead_inbox::LeadInboxItem {
+        owner_user_id: owner as i64,
+        target_conv_id: router_conv.to_owned(),
+        semantic_key: format!("watchdog_notice:{severity}:{subject}"),
+        kind: tofu_contracts::lead_inbox::LeadInboxKind::LeadBlocked,
+        priority: tofu_contracts::lead_inbox::LeadInboxKind::LeadBlocked.default_priority(),
+        source_conv_id: Some(cc.storage.conversation_id.to_owned()),
+        subject_id: subject.to_owned(),
+        title: format!("Watchdog ({severity}): {subject}"),
+        summary: text.clone(),
+        payload: json!({
+            "severity": severity,
+            "subject": subject,
+            "summary": summary,
+        }),
+        coalesced_count: 1,
+        first_seen_ms: now_ms,
+        last_seen_ms: now_ms,
+        state: tofu_contracts::lead_inbox::LEAD_INBOX_STATE_UNREAD.to_owned(),
+        consumed_by_turn_id: None,
+        consumed_at_ms: None,
+    };
+    match crate::engine::tools::lead_inbox::deliver_or_coalesce_lead_wake(
         cc.storage.client,
         owner,
         router_conv,
+        inbox_item,
+        &format!("Watchdog ({severity}): {subject}"),
         &text,
-        "virtual_user",
         cfg,
-        None,
-        None,
-        false,
-        true,
-        "peer_msg",
         &cc.storage.cmd_id("wd-notify-router"),
     ) {
         Ok(res) => ToolRun::Finished {

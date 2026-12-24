@@ -447,6 +447,11 @@ fn catalog_errors_from_str(text: &str, tracked: &BTreeSet<String>) -> Result<Vec
                     if let Some(path) = object.get("path").and_then(Value::as_str) {
                         record_entry(&mut seen_entries, &mut errors, section, path);
                     }
+                    if let Some(doc) = object.get("doc").and_then(Value::as_str) {
+                        seen_entries
+                            .entry(doc.to_string())
+                            .or_insert_with(|| format!("{section}.doc"));
+                    }
                     for key in ["path", "guard", "generator", "doc"] {
                         if let Some(path) = object.get(key).and_then(Value::as_str) {
                             check_path(tracked, &mut errors, section, key, path);
@@ -454,6 +459,24 @@ fn catalog_errors_from_str(text: &str, tracked: &BTreeSet<String>) -> Result<Vec
                     }
                 }
             }
+        }
+    }
+
+    // Bidirectional completeness: every tracked active doc (`docs/**/*.md` outside
+    // `docs/evidence/`) and every non-fixture contract under `contracts/` must be
+    // registered in `docs/catalog.json` so LLM discovery never misses new authorities.
+    for path in tracked {
+        let needs_catalog = (path.starts_with("docs/")
+            && path.ends_with(".md")
+            && !path.starts_with("docs/evidence/")
+            && path != "docs/AGENTS.md")
+            || (path.starts_with("contracts/")
+                && (path.ends_with(".json") || path.ends_with(".yaml") || path.ends_with(".yml"))
+                && !path.starts_with("contracts/fixtures/"));
+        if needs_catalog && !seen_entries.contains_key(path) {
+            errors.push(format!(
+                "{CATALOG}: missing catalog entry for tracked authority/contract {path}"
+            ));
         }
     }
     Ok(errors)
@@ -517,8 +540,19 @@ const RETIRED_PYTHON_PATH_PREFIXES: &[&str] = &[
     "packages/tofu-search/tofu_search/",
 ];
 
+const RETIRED_PYTHON_DOTTED_SYMBOLS: &[&str] = &[
+    "from lib.",
+    "lib.agent_core.",
+    "lib.agent_loop.",
+    "lib.tasks_pkg.",
+    "lib.project_mod.",
+];
+
 fn is_retired_python_scan_target(path: &str) -> bool {
-    if path.starts_with("docs/evidence/") || path.starts_with("contracts/fixtures/") {
+    if path.starts_with("docs/evidence/")
+        || path == "docs/RUST_REWRITE_EVIDENCE.md"
+        || path.starts_with("contracts/fixtures/")
+    {
         return false;
     }
     is_scanned_markdown(path)
@@ -535,6 +569,13 @@ fn find_retired_python_in_text(path: &str, text: &str) -> Vec<String> {
         for cmd in RETIRED_PYTHON_COMMANDS {
             if line.contains(cmd) {
                 errors.push(format!("{path}:{lineno}: retired Python command `{cmd}`"));
+            }
+        }
+        for sym in RETIRED_PYTHON_DOTTED_SYMBOLS {
+            if line.contains(sym) {
+                errors.push(format!(
+                    "{path}:{lineno}: retired Python module reference `{sym}`"
+                ));
             }
         }
         for token in line.split(|ch: char| {
@@ -726,9 +767,17 @@ mod tests {
 
     #[test]
     fn catalog_rejects_duplicate_and_missing_entries() {
-        let tracked: BTreeSet<String> = ["contracts/a.json".to_string(), "docs/A.md".to_string()]
-            .into_iter()
-            .collect();
+        let tracked: BTreeSet<String> = [
+            "contracts/a.json".to_string(),
+            "contracts/unlisted.json".to_string(),
+            "contracts/fixtures/ignored.json".to_string(),
+            "docs/A.md".to_string(),
+            "docs/UNLISTED.md".to_string(),
+            "docs/AGENTS.md".to_string(),
+            "docs/evidence/ignored.md".to_string(),
+        ]
+        .into_iter()
+        .collect();
         let catalog = r#"{
             "contracts": [
                 {"path": "contracts/a.json"},
@@ -747,6 +796,18 @@ mod tests {
         assert!(errors
             .iter()
             .any(|err| err.contains("names missing docs/MISSING.md")));
+        assert!(errors.iter().any(|err| err
+            .contains("missing catalog entry for tracked authority/contract docs/UNLISTED.md")));
+        assert!(errors.iter().any(|err| err.contains(
+            "missing catalog entry for tracked authority/contract contracts/unlisted.json"
+        )));
+        assert!(!errors
+            .iter()
+            .any(|err| err.contains("docs/evidence/ignored.md")));
+        assert!(!errors.iter().any(|err| err.contains("docs/AGENTS.md")));
+        assert!(!errors
+            .iter()
+            .any(|err| err.contains("contracts/fixtures/ignored.json")));
     }
 
     #[test]
@@ -768,11 +829,15 @@ mod tests {
         let errs = find_retired_python_in_text(
             "docs/GUIDE.md",
             "Run python3 serverctl.py restart and inspect `lib/pricing.py`.\n\
+             Also check `from lib.agent_core.events import X` and `lib.tasks_pkg.worker`.\n\
              Clean reference: `packages/tofu-core-utils/src/pricing/`.\n",
         );
-        assert_eq!(errs.len(), 2, "{errs:?}");
+        assert_eq!(errs.len(), 5, "{errs:?}");
         assert!(errs[0].contains("python3 serverctl.py"));
         assert!(errs[1].contains("lib/pricing.py"));
+        assert!(errs[2].contains("from lib."));
+        assert!(errs[3].contains("lib.agent_core."));
+        assert!(errs[4].contains("lib.tasks_pkg."));
         assert!(find_retired_python_in_text(
             "docs/GUIDE.md",
             "Run `tofu ctl restart` and see `packages/tofu-server/src/lib.rs`.\n"

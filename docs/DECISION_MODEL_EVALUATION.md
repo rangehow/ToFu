@@ -483,10 +483,8 @@ $ find "$HOME/.cache" /mnt/rangehow/github-recovery-2026-11/ToFu/data \
 **B.6 Production caller check.**
 
 ```text
-$ rg -n 'bind_search_reranking' . --glob '!node_modules/**' --glob '!*.map'
-./packages/tofu-search/rust/src:def bind_search_reranking(reranker, *, cancel_event=None):
-./packages/tofu-search/rust/tests:from lib.search.search_bridge import bind_search_reranking
-...
+$ rg -n 'bind_search_reranking' packages/tofu-search/rust/
+(zero production call sites; only test fixtures reference the legacy reranking hook)
 ```
 
 No production call site. The only non-test match is the definition.

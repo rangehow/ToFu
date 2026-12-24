@@ -129,7 +129,7 @@ pub fn data_dir() -> PathBuf {
     if let Ok(explicit) = std::env::var("TOFU_DATA_DIR") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
-            let path = tofu_manager::win32::normalize_path(PathBuf::from(trimmed));
+            let path = tofu_bytes_util::path_norm::normalize_path(PathBuf::from(trimmed));
             return if path.file_name().is_some_and(|name| name == "data") {
                 path
             } else {
@@ -163,7 +163,7 @@ fn per_user_data_dir_for(is_windows: bool) -> PathBuf {
                     .map(|home| PathBuf::from(home).join("AppData").join("Local"))
             })
             .unwrap_or_else(|| std::env::temp_dir().join("TofuLocalAppData"));
-        return tofu_manager::win32::normalize_path(base)
+        return tofu_bytes_util::path_norm::normalize_path(base)
             .join("Tofu")
             .join("data");
     }

@@ -19,7 +19,7 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tofu_contracts::lead_inbox::{
     lead_inbox_owner_prefix, lead_inbox_record_key, lead_inbox_target_prefix,
     lead_inbox_wake_queue_id, LeadInboxItem, LEAD_INBOX_NAMESPACE, LEAD_INBOX_STATE_CONSUMED,
@@ -28,7 +28,8 @@ use tofu_contracts::lead_inbox::{
 use tofu_storage_client::StorageV2Client;
 
 use super::coordination_runtime::{
-    list_active_conversation_jobs, now_unix_ms, record_get, record_list_all, record_put,
+    enqueue_or_steer_live_turn, list_active_conversation_jobs, now_unix_ms, record_get,
+    record_list_all, record_put,
 };
 
 /// Monotonic per-process sequence counter ensuring each fresh `queue.enqueue`
@@ -516,4 +517,69 @@ pub fn ensure_coalesced_inbox_wake(
         }
         Err(err) => Err(err.diagnostic()),
     }
+}
+
+/// Unified nonhuman Lead wake delivery choke-point:
+/// - When `target_conv_id` already has an active job or pending queue items,
+///   folds the event into durable `lead.inbox.v1` via [`upsert_lead_inbox_item`]
+///   and ensures at most ONE coalesced dirty-bit wake token via
+///   [`ensure_coalesced_inbox_wake`], eliminating N-event queue storms.
+/// - When `target_conv_id` is completely idle and unqueued, falls back to
+///   immediate `enqueue_or_steer_live_turn` for zero-hop responsiveness.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn deliver_or_coalesce_lead_wake(
+    storage: &StorageV2Client,
+    owner: u64,
+    target_conv_id: &str,
+    inbox_item: LeadInboxItem,
+    wake_reason: &str,
+    direct_text: &str,
+    direct_cfg: Map<String, Value>,
+    direct_cmd_id: &str,
+) -> Result<Value, String> {
+    let has_active_job = list_active_conversation_jobs(storage, owner, Some(target_conv_id))
+        .map(|jobs| !jobs.is_empty())
+        .unwrap_or(false);
+    let has_queued = queue_items_for_conversation(storage, owner, target_conv_id)
+        .map(|items| !items.is_empty())
+        .unwrap_or(false);
+
+    if has_active_job || has_queued {
+        let receipt = upsert_lead_inbox_item(storage, inbox_item)?;
+        let outcome =
+            ensure_coalesced_inbox_wake(storage, owner as i64, target_conv_id, wake_reason)?;
+        let delivery = match &outcome {
+            WakeOutcome::SkippedActiveJob { .. } => "coalesced_inbox_active",
+            WakeOutcome::SkippedPendingWake { .. } => "coalesced_inbox_queued",
+            WakeOutcome::Enqueued { .. } => "coalesced_inbox_enqueued",
+        };
+        let queue_id = match &outcome {
+            WakeOutcome::SkippedPendingWake { queue_id } | WakeOutcome::Enqueued { queue_id } => {
+                Value::String(queue_id.clone())
+            }
+            WakeOutcome::SkippedActiveJob { .. } => Value::Null,
+        };
+        return Ok(json!({
+            "delivery": delivery,
+            "coalesced": true,
+            "coalesced_count": receipt.coalesced_count,
+            "record_key": receipt.record_key,
+            "queue_id": queue_id,
+        }));
+    }
+
+    enqueue_or_steer_live_turn(
+        storage,
+        owner,
+        target_conv_id,
+        direct_text,
+        "virtual_user",
+        direct_cfg,
+        None,
+        None,
+        false,
+        true,
+        "peer_msg",
+        direct_cmd_id,
+    )
 }

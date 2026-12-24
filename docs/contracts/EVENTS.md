@@ -66,7 +66,7 @@ The following recovery phase restores `stream.phase.waitingForModel`.
 `swarm_message_receipt` is an owner-scoped projection of a committed exact-run
 mailbox transition, not a consumption acknowledgement by itself. Its schema is
 registered in `packages/tofu-core-rs/src/engine/`; semantics and bounds are owned by
-`contracts/swarm_messages_v1.json` and [retained agents](../RETAINED_AGENTS.md).
+`contracts/swarm_messages_v1.json` and [retained agents](../RETAINED_TEAM_AGENTS.md).
 Exact run/agent/message identity reaches task replay and conversation Swarm push.
 Existing per-agent spawn snapshots carry receipt rows plus mailbox revision for
 reload and monotonic merge; missing push is not missing submission.
@@ -91,17 +91,10 @@ reused tool-call IDs to collide. Validation still rejects a non-string stamp.
 > **Never write a raw `{'type': '...'}` dict for a streaming event. Always
 > construct it with `build_event(EventType.X, ...)`.**
 
-```python
-from lib.agent_core.events import EventType, build_event
-from lib.tasks_pkg.manager import append_event
-
-# ✅ CORRECT
-append_event(task, build_event(EventType.PHASE,
-                               phase='llm_thinking', detail='Working…', round=1))
-
-# ❌ FORBIDDEN — a raw literal reintroduces the implicit contract we removed
-append_event(task, {'type': 'phase', 'phase': 'llm_thinking',
-                    'detail': 'Working…', 'round': 1})
+```rust
+// Canonical typed event constructors live in `packages/tofu-contracts/src/generated_events_v1.rs`
+// (generated from `contracts/events_v1.json`) and are recorded through `packages/tofu-core-rs/src/engine/`.
+// Never construct ad-hoc untyped `{"type": "..."}` JSON payloads for streaming events.
 ```
 
 `build_event(type_, **fields)` returns `{'type': type_, **fields}` and is
@@ -689,15 +682,9 @@ reads while a turn runs. Its `phase` field is a declared sub-vocabulary with
 its own registry (the `Phase` constants + `PhaseSpec` catalogue in
 `packages/tofu-core-rs/src/engine/`) and its own constructors:
 
-```python
-from lib.agent_core.events import Phase, emit_phase
-
-# ✅ CORRECT — one interface, registered value
-emit_phase(task, Phase.RETRYING, detail='…', detailKey='stream.phase.retryGeneric',
-           detailArgs={'model': label, 'attempt': n}, attempt=n)
-
-# ❌ FORBIDDEN — a raw literal bypasses the registry (the drift test fails)
-append_event(task, {'type': 'phase', 'phase': 'retrying', 'detail': '…'})
+```rust
+// Canonical `Phase` constants are generated in `packages/tofu-contracts/src/generated_events_v1.rs`
+// and emitted via `packages/tofu-core-rs/src/engine/session.rs` (never raw phase strings).
 ```
 
 Host-local root-task queueing uses `Phase.EXECUTOR_QUEUED`. Its payload carries

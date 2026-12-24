@@ -147,6 +147,7 @@ export interface StudioConsolePorts {
   authMode?(): Promise<AuthModeStatus>;
   setAuthMode?(mode: 'open' | 'private'): Promise<AuthModeStatus>;
   setOwnerCredentials?(payload: { email?: string; password: string }): Promise<AuthModeStatus>;
+  login?(payload: { email: string; password: string }): Promise<unknown>;
   navigate?(url: string): void;
 }
 
@@ -366,6 +367,11 @@ function defaultPorts(): StudioConsolePorts {
       json: payload,
       onError: 'throw',
     }),
+    login: payload => apiTransport.request('/api/v4/users/login', {
+      method: 'POST',
+      json: payload,
+      onError: 'throw',
+    }),
     navigate: url => {
       window.location.assign(url);
     },
@@ -576,7 +582,6 @@ export function mountStudioAdminConsole(
 
   function expireSession(): void {
     blockConsole(expiredMessage, 'unauthorized');
-    probeAuthModeForBlocked(session);
   }
 
   function blockConsole(message: string, code = ''): void {
@@ -647,29 +652,49 @@ export function mountStudioAdminConsole(
     try { await refresh(); } finally { finishAction(started); }
   }
 
-  async function handleEnablePrivateMode(): Promise<void> {
-    if (setupBusy || !ports.setAuthMode) return;
+  async function handleInlineLogin(form: HTMLFormElement): Promise<void> {
+    if (setupBusy || !ports.login) return;
+    const fd = new FormData(form);
+    const email = String(fd.get('login_email') || '').trim();
+    const password = String(fd.get('login_password') || '');
+    if (!email || !password) {
+      setupNotice = { tone: 'error', text: '请填写管理员邮箱和密码。' };
+      render();
+      return;
+    }
     const started = session;
+    const shouldSwitchPrivate = authState?.mode === 'open' && !authState.env_locked && Boolean(ports.setAuthMode);
     setupBusy = true;
     setupNotice = null;
     render();
     try {
-      await ports.setAuthMode('private');
+      // Authenticate FIRST so the browser holds a real HttpOnly session cookie
+      // (via_open_mode = false) before switching open -> private, preventing lockouts
+      // and eliminating any /admin <-> /login redirect bounce.
+      await ports.login({ email, password });
       if (started !== session) return;
-      setupNotice = { tone: 'ok', text: '已开启私有保护，正在跳转到登录页…' };
-      render();
-      goToLogin();
-    } catch (error) {
-      if (started !== session) return;
-      setupNotice = {
-        tone: 'error',
-        text: error instanceof Error && error.message ? error.message : '开启私有模式失败，请重试。',
-      };
-    } finally {
-      if (started === session) {
-        setupBusy = false;
+      if (shouldSwitchPrivate && ports.setAuthMode) {
+        await ports.setAuthMode('private');
+        if (started !== session) return;
+      }
+      setupBusy = false;
+      const unlocked = await refresh();
+      if (unlocked) return;
+      if (started === session && !overview) {
+        setupNotice = {
+          tone: 'error',
+          text: '账号已登录，但签发台仍受环境模式限制。请确认未设置 TOFU_AUTH_MODE=open 环境变量后重试。',
+        };
         render();
       }
+    } catch (error) {
+      if (started !== session) return;
+      setupBusy = false;
+      setupNotice = {
+        tone: 'error',
+        text: error instanceof Error && error.message ? error.message : '登录失败，请检查管理员邮箱和密码。',
+      };
+      render();
     }
   }
 
@@ -701,16 +726,25 @@ export function mountStudioAdminConsole(
     try {
       const updated = await ports.setOwnerCredentials({ email, password });
       if (started !== session) return;
-      authState = { ...(authState ?? {}), ...updated, owner_email: updated.owner_email ?? email, owner_password_configured: true };
-      if (thenEnablePrivate && ports.setAuthMode) {
-        await ports.setAuthMode('private');
-        if (started !== session) return;
-        setupNotice = { tone: 'ok', text: '管理员密码已保存并开启私有保护，正在跳转登录页…' };
-        render();
-        goToLogin();
+      authState = { ...(authState ?? {}), ...updated, owner_email: updated.owner_email ?? email, owner_password_configured: true, owner_password_invalid: false };
+      if (thenEnablePrivate) {
+        if (ports.login) {
+          await ports.login({ email, password });
+          if (started !== session) return;
+        }
+        if (ports.setAuthMode) {
+          await ports.setAuthMode('private');
+          if (started !== session) return;
+        }
+        setupBusy = false;
+        if (ports.login) {
+          await refresh();
+        } else {
+          goToLogin();
+        }
         return;
       }
-      setupNotice = { tone: 'ok', text: `已保存管理员密码（${email}）。现在可以点上方按钮开启私有保护并登录。` };
+      setupNotice = { tone: 'ok', text: `已保存管理员密码（${email}）。现在可以在上方直接输入该密码登录进入签发台。` };
     } catch (error) {
       if (started !== session) return;
       setupNotice = {
@@ -882,13 +916,14 @@ export function mountStudioAdminConsole(
     const panel = el('section', 'sc-card sc-card--brass');
     const isPrivateNeeded = blockedCode === 'license_private_issuer_required';
     const isUnauthorized = blockedCode === 'unauthorized';
-    const openUnlockable = isPrivateNeeded && authState?.mode === 'open' && !authState.env_locked && Boolean(ports.setAuthMode);
-    const privateLoginable = (isPrivateNeeded || isUnauthorized)
-      && (authState?.mode === 'private' || isUnauthorized);
+    const authCanSignIn = (isPrivateNeeded || isUnauthorized) && Boolean(ports.login);
+    const isOpenUnlockable = isPrivateNeeded && authState?.mode === 'open' && !authState.env_locked;
+    const needsSetup = isOpenUnlockable && (!authState?.owner_password_configured || authState.owner_password_invalid);
+    const canInlineLogin = authCanSignIn && !needsSetup && !(isPrivateNeeded && authState?.env_locked && authState.mode === 'open');
 
     panel.append(
       el('span', 'sc-eyebrow', 'TOFU STUDIO · 商业发码与收款控制台'),
-      el('h2', 'sc-title', openUnlockable ? '开启私有签发保护（点击即可，无需命令行）' : 'ToFu Studio · 暂停签发'),
+      el('h2', 'sc-title', canInlineLogin || needsSetup ? '管理员登录 · 进入签发台' : 'ToFu Studio · 暂停签发'),
       el('p', 'sc-card-desc', blocked),
     );
 
@@ -931,42 +966,71 @@ export function mountStudioAdminConsole(
       return form;
     };
 
-    const actionRow = el('div', 'sc-btn-row');
-    if (openUnlockable && authState?.owner_password_configured && !authState.owner_password_invalid) {
-      const emailNote = authState.owner_email
-        ? `当前已配置管理员账号 ${authState.owner_email}。点下方按钮开启私有保护后，使用该邮箱和密码登录即可进入签发台（登录状态会在当前浏览器保持，日常使用不受影响）。`
-        : '当前已配置管理员密码。点下方按钮开启私有保护并登录即可进入签发台。';
-      panel.append(el('p', 'sc-card-desc', emailNote));
-      const enableBtn = el('button', 'btn btn-primary', setupBusy ? '开启中…' : '一键开启私有保护并前往登录');
-      enableBtn.type = 'button';
-      enableBtn.disabled = setupBusy;
-      enableBtn.dataset.studioEnablePrivate = 'true';
-      enableBtn.addEventListener('click', () => { void handleEnablePrivateMode(); });
-      actionRow.append(enableBtn);
-    } else if (privateLoginable) {
-      const loginBtn = el('button', 'btn btn-primary', '前往登录管理员账号');
-      loginBtn.type = 'button';
-      loginBtn.disabled = busy;
-      loginBtn.dataset.studioGoLogin = 'true';
-      loginBtn.addEventListener('click', goToLogin);
-      actionRow.append(loginBtn);
+    if (canInlineLogin) {
+      const loginForm = el('form', 'sc-setup-form');
+      const emailWrap = el('label', 'sc-field');
+      emailWrap.append(el('span', 'sc-field-label', '管理员邮箱'));
+      const emailInput = el('input', 'settings-input');
+      emailInput.name = 'login_email';
+      emailInput.type = 'email';
+      emailInput.autocomplete = 'username';
+      emailInput.value = authState?.owner_email || '';
+      emailInput.placeholder = 'you@example.com';
+      emailInput.required = true;
+      emailWrap.append(emailInput);
+
+      const pwWrap = el('label', 'sc-field');
+      pwWrap.append(el('span', 'sc-field-label', '管理员密码'));
+      const pwInput = el('input', 'settings-input');
+      pwInput.name = 'login_password';
+      pwInput.type = 'password';
+      pwInput.autocomplete = 'current-password';
+      pwInput.placeholder = '输入管理员密码';
+      pwInput.required = true;
+      pwWrap.append(pwInput);
+
+      const submitLabel = isOpenUnlockable ? '登录并开启私有签发台' : '登录进入签发台';
+      const btnRow = el('div', 'sc-btn-row');
+      const submitBtn = el('button', 'btn btn-primary', setupBusy ? '登录中…' : submitLabel);
+      submitBtn.type = 'submit';
+      submitBtn.disabled = setupBusy;
+      submitBtn.dataset.studioInlineLogin = 'true';
+      const retry = createButton({ label: '重新检查', disabled: busy || setupBusy, onClick: () => { void recheck(); } }, doc);
+      retry.classList.add('btn', 'btn-secondary', 'btn-sm');
+      btnRow.append(submitBtn, retry);
+
+      loginForm.append(emailWrap, pwWrap, btnRow);
+      loginForm.addEventListener('submit', event => {
+        event.preventDefault();
+        void handleInlineLogin(loginForm);
+      });
+      panel.append(loginForm);
+    } else {
+      const actionRow = el('div', 'sc-btn-row');
+      if (isUnauthorized) {
+        const loginBtn = el('button', 'btn btn-primary', '前往登录管理员账号');
+        loginBtn.type = 'button';
+        loginBtn.disabled = busy;
+        loginBtn.dataset.studioGoLogin = 'true';
+        loginBtn.addEventListener('click', goToLogin);
+        actionRow.append(loginBtn);
+      }
+      const retry = createButton({ label: '重新检查', disabled: busy || setupBusy, onClick: () => { void recheck(); } }, doc);
+      retry.classList.add('btn', 'btn-secondary', 'btn-sm');
+      actionRow.append(retry);
+      panel.append(actionRow);
     }
 
-    const retry = createButton({ label: '重新检查', disabled: busy || setupBusy, onClick: () => { void recheck(); } }, doc);
-    retry.classList.add('btn', 'btn-secondary', 'btn-sm');
-    actionRow.append(retry);
-    panel.append(actionRow);
-
-    if (openUnlockable && ports.setOwnerCredentials) {
-      if (!authState?.owner_password_configured || authState.owner_password_invalid) {
+    if (isOpenUnlockable && ports.setOwnerCredentials) {
+      if (needsSetup) {
         panel.append(
-          el('p', 'sc-card-desc', '请先设置一个本机管理员邮箱与密码（防止锁在外面），保存后将自动开启私有保护并跳转登录：'),
-          buildCredForm('保存密码并开启签发台', true),
+          el('p', 'sc-card-desc', '请先设置一个本机管理员邮箱与密码，保存后会自动登录并开启签发台：'),
+          buildCredForm('保存密码并进入签发台', true),
         );
       } else {
         const resetFold = el('details', 'sc-fold');
         resetFold.append(
-          createDisclosureSummary(doc, '忘记管理员密码？点这里先重设密码再开启'),
+          createDisclosureSummary(doc, '忘记管理员密码？点这里直接重设密码'),
           buildCredForm('重设管理员密码', false),
         );
         panel.append(resetFold);
@@ -1558,6 +1622,23 @@ export function mountStudioAdminConsole(
     const pre = el('pre', 'sc-code-block', envContent);
     envFold.append(envHead, pre);
     parent.append(envFold);
+
+    if (ports.setAuthMode) {
+      const modeFold = el('details', 'sc-fold');
+      modeFold.append(createDisclosureSummary(doc, '高级：切换回本机免密开放模式'));
+      modeFold.append(el('p', 'sc-card-desc', '切回开放模式后，本机打开 ToFu 不再需要密码，但发码台会自动锁定保护。随时可在签发台重新登录开启。'));
+      const backBtn = el('button', 'btn btn-secondary btn-sm', '切回本机免密开放模式');
+      backBtn.type = 'button';
+      backBtn.disabled = busy;
+      backBtn.dataset.studioSwitchOpen = 'true';
+      backBtn.addEventListener('click', () => {
+        void ports.setAuthMode?.('open').then(() => refresh()).catch(err => {
+          setNotice('error', err instanceof Error ? err.message : '切换失败');
+        });
+      });
+      modeFold.append(backBtn);
+      parent.append(modeFold);
+    }
   }
 
   function render(): void {

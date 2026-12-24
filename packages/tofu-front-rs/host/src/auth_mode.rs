@@ -10,7 +10,9 @@ use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use http::HeaderMap;
 use serde_json::Value;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AuthMode {
@@ -81,8 +83,75 @@ impl AuthMode {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum AuthFileStamp {
+    Missing,
+    Regular { modified_nanos: u128, len: u64 },
+    Invalid,
+}
+
+impl AuthFileStamp {
+    fn read(path: &Path) -> Self {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                let ft = meta.file_type();
+                if ft.is_symlink() || !ft.is_file() {
+                    return Self::Invalid;
+                }
+                let modified_nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                Self::Regular {
+                    modified_nanos,
+                    len: meta.len(),
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::Missing,
+            Err(_) => Self::Invalid,
+        }
+    }
+}
+
+struct CachedAuthFileState {
+    path: PathBuf,
+    stamp: AuthFileStamp,
+    state: Option<AuthModeState>,
+}
+
 fn read_file_state() -> Option<AuthModeState> {
-    read_file_state_from_path(&auth_config_path())
+    let path = auth_config_path();
+    read_file_state_cached(&path)
+}
+
+/// Exact-invalidation cached read of `auth.json` keyed by `(path, mtime, len)`.
+/// Returns immediately on hot requests via a single `lstat`, and reflects
+/// runtime `PUT /api/v4/auth/mode` writes on the very next request without restart.
+pub(crate) fn read_file_state_cached(path: &Path) -> Option<AuthModeState> {
+    static CACHE: OnceLock<Mutex<Option<CachedAuthFileState>>> = OnceLock::new();
+    let stamp = AuthFileStamp::read(path);
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some(entry) = guard.as_ref() {
+            if entry.path == path && entry.stamp == stamp {
+                return entry.state.clone();
+            }
+        }
+    }
+    let state = match stamp {
+        AuthFileStamp::Regular { .. } => read_file_state_from_path(path),
+        AuthFileStamp::Missing | AuthFileStamp::Invalid => None,
+    };
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(CachedAuthFileState {
+            path: path.to_path_buf(),
+            stamp,
+            state: state.clone(),
+        });
+    }
+    state
 }
 
 fn read_file_state_from_path(path: &std::path::Path) -> Option<AuthModeState> {

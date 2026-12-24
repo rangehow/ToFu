@@ -23,4 +23,5 @@ pub mod research_pipeline;
 pub mod review;
 pub mod security_qa;
 pub mod submission_bundle;
+mod table_readability;
 pub mod tex_diagnostics;

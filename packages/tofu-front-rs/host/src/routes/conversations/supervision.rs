@@ -2116,6 +2116,147 @@ fn build_http_turn_config(
     cfg
 }
 
+/// Select the highest-fidelity in-place resume operation offered by a failed
+/// or interrupted Turn (`checkpoint_resume` with a tool checkpoint first, then
+/// `continue`), refusing turns awaiting explicit human guidance.
+fn select_in_place_resume_operation_http(turn: &Value) -> Option<&'static str> {
+    let status = turn.get("status").and_then(Value::as_str)?;
+    if !matches!(status, "failed" | "interrupted") {
+        return None;
+    }
+    let options = turn
+        .pointer("/settlement/resumeOptions")
+        .and_then(Value::as_array)?;
+    if options
+        .iter()
+        .any(|o| o.get("operation").and_then(Value::as_str) == Some("answer_guidance"))
+    {
+        return None;
+    }
+    let has_tool_checkpoint = options.iter().any(|o| {
+        o.get("operation").and_then(Value::as_str) == Some("checkpoint_resume")
+            && (o.pointer("/anchor/type").and_then(Value::as_str) == Some("tool_checkpoint")
+                || o.pointer("/anchor/keptToolRounds")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > 0)
+                || o.pointer("/anchor/replayableToolRounds")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > 0))
+    });
+    if has_tool_checkpoint {
+        return Some("checkpoint_resume");
+    }
+    if options
+        .iter()
+        .any(|o| o.get("operation").and_then(Value::as_str) == Some("continue"))
+    {
+        return Some("continue");
+    }
+    if options
+        .iter()
+        .any(|o| o.get("operation").and_then(Value::as_str) == Some("checkpoint_resume"))
+    {
+        return Some("checkpoint_resume");
+    }
+    None
+}
+
+async fn try_resume_failed_turn_in_place_http(
+    store: &Arc<dyn ApiStoragePort>,
+    owner_id: i64,
+    conv_id: &str,
+    target_doc: &Value,
+    cfg: &Map<String, Value>,
+    cmd_id: &str,
+) -> Option<Value> {
+    let last_msg = target_doc
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|msgs| msgs.last())?;
+    let actor = last_msg
+        .get("_turnActor")
+        .or_else(|| last_msg.get("role"))
+        .and_then(Value::as_str)?;
+    let status = last_msg.get("_turnStatus").and_then(Value::as_str)?;
+    if actor != "assistant" || !matches!(status, "failed" | "interrupted") {
+        return None;
+    }
+    let turn_id = last_msg
+        .get("_turnId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let mut turn_q = Map::new();
+    turn_q.insert("conversation_id".into(), json!(conv_id));
+    turn_q.insert("turn_id".into(), json!(turn_id));
+    turn_q.insert("user_id".into(), json!(owner_id));
+    let turn_resp = port_query_async(store, "turn.get", turn_q).await.ok()?;
+    let turn = turn_resp.get("turn").unwrap_or(&turn_resp);
+    let operation = select_in_place_resume_operation_http(turn)?;
+    let expected_revision = turn.get("projectionRevision").and_then(Value::as_u64)?;
+
+    let create_cmd = sup_derived_command_id("sup-ckpt-resume", owner_id, cmd_id, "create");
+    let mut create_p = Map::new();
+    create_p.insert("conversation_id".into(), json!(conv_id));
+    create_p.insert("turn_id".into(), json!(turn_id));
+    create_p.insert("user_id".into(), json!(owner_id));
+    create_p.insert("command_id".into(), json!(create_cmd));
+    create_p.insert("operation".into(), json!(operation));
+    create_p.insert("dispatch_mode".into(), json!("conversation_executor"));
+    create_p.insert(
+        "expected_projection_revision".into(),
+        json!(expected_revision),
+    );
+    create_p.insert("config".into(), Value::Object(cfg.clone()));
+    let created = port_command_async(
+        store,
+        "turn.attempt.create",
+        create_p,
+        Some(create_cmd.clone()),
+    )
+    .await
+    .ok()?;
+    let new_attempt_id = created
+        .pointer("/attempt/attemptId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let dispatch_cmd = sup_derived_command_id("sup-ckpt-resume", owner_id, cmd_id, "dispatch");
+    let mut dispatch_p = Map::new();
+    dispatch_p.insert("attempt_id".into(), json!(new_attempt_id));
+    dispatch_p.insert("user_id".into(), json!(owner_id));
+    dispatch_p.insert(
+        "principal".into(),
+        json!({
+            "kind": "user",
+            "subject_id": format!("user:{owner_id}"),
+            "owner_user_id": owner_id,
+            "tenant_id": Value::Null,
+            "scopes": [],
+        }),
+    );
+    dispatch_p.insert("priority".into(), json!(100));
+    dispatch_p.insert("now_ms".into(), json!(now_u64()));
+    let _ = port_command_async(
+        store,
+        "turn.attempt.dispatch_worker",
+        dispatch_p,
+        Some(dispatch_cmd),
+    )
+    .await
+    .ok()?;
+    Some(json!({
+        "action": "resume",
+        "conv_id": conv_id,
+        "status": "resumed",
+        "delivery": operation,
+        "turn_id": turn_id,
+        "attempt_id": new_attempt_id,
+        "queue_id": Value::Null,
+        "idempotent_replay": false,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_intervene_conversation(
     routes: &NativeRoutes,
@@ -2382,28 +2523,48 @@ pub(super) async fn handle_intervene_conversation(
                 )
                 .await;
                 let cfg = build_http_turn_config(&target_doc, explicit_model, Some(&parsed));
-                let prompt = text_arg.unwrap_or_else(|| {
-                    format!(
-                        "[Supervisor Resume]\nReason: {reason}\nContinue from where this conversation left off and complete the remaining work."
+                if let Some(resumed) = if text_arg.is_none() {
+                    try_resume_failed_turn_in_place_http(
+                        &store,
+                        owner_id,
+                        conv_id,
+                        &target_doc,
+                        &cfg,
+                        &cmd_id,
                     )
-                });
-                match enqueue_or_steer_http(&store, owner_id, conv_id, &prompt, cfg, false, &cmd_id)
                     .await
-                {
-                    Ok(res) => (
-                        json!({
-                            "action": "resume",
-                            "conv_id": conv_id,
-                            "status": "resumed",
-                            "delivery": res["delivery"],
-                            "turn_id": res["turn_id"],
-                            "attempt_id": res["attempt_id"],
-                            "queue_id": res["queue_id"],
-                            "idempotent_replay": false,
-                        }),
-                        None,
-                    ),
-                    Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+                } else {
+                    None
+                } {
+                    (resumed, None)
+                } else {
+                    let prompt = text_arg.unwrap_or_else(|| {
+                        format!(
+                            "[Supervisor Resume]\nReason: {reason}\nContinue from where this conversation left off and complete the remaining work."
+                        )
+                    });
+                    match enqueue_or_steer_http(
+                        &store, owner_id, conv_id, &prompt, cfg, false, &cmd_id,
+                    )
+                    .await
+                    {
+                        Ok(res) => (
+                            json!({
+                                "action": "resume",
+                                "conv_id": conv_id,
+                                "status": "resumed",
+                                "delivery": res["delivery"],
+                                "turn_id": res["turn_id"],
+                                "attempt_id": res["attempt_id"],
+                                "queue_id": res["queue_id"],
+                                "idempotent_replay": false,
+                            }),
+                            None,
+                        ),
+                        Err(err) => {
+                            return v4_storage_problem(method, &err, path, request_id, false)
+                        }
+                    }
                 }
             }
         }

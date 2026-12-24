@@ -1443,6 +1443,37 @@ impl ProviderPort for LazyScheduledCompactionProvider {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// RAII guard cancelling Swarm sub-agents spawned by a parent Attempt whenever
+/// that Attempt exits without succeeding (failed, cancelled, early refusal, or
+/// panic), preventing orphaned sub-agents from continuing to burn model calls
+/// after the parent Attempt has died. Disarmed when the Attempt settles cleanly
+/// as `succeeded` so intentional background Swarms remain pollable across turns.
+struct SwarmAttemptCleanupGuard {
+    swarm_cancel: CancelToken,
+    keep_alive_on_success: bool,
+}
+
+impl SwarmAttemptCleanupGuard {
+    fn new(swarm_cancel: CancelToken) -> Self {
+        Self {
+            swarm_cancel,
+            keep_alive_on_success: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.keep_alive_on_success = true;
+    }
+}
+
+impl Drop for SwarmAttemptCleanupGuard {
+    fn drop(&mut self) {
+        if !self.keep_alive_on_success {
+            self.swarm_cancel.cancel("parent_attempt_failed");
+        }
+    }
+}
+
 fn execute_conversation_attempt(
     ctx: &ServeContext,
     job: Value,
@@ -1962,6 +1993,12 @@ fn execute_conversation_attempt(
         .unwrap_or(AUTO_TURN_RETRY_MAX);
 
     let cancel = CancelToken::new();
+    let swarm_cancel = CancelToken::new();
+    let swarm_cancel_on_parent = swarm_cancel.clone();
+    let _swarm_parent_link = cancel.on_cancel(move || {
+        swarm_cancel_on_parent.cancel("parent_cancelled");
+    });
+    let mut swarm_cleanup = SwarmAttemptCleanupGuard::new(swarm_cancel.clone());
     let _turn_guard = match ctx.registry.register(ActiveTurnRegistration {
         owner_user_id: ctx.owner_user_id,
         task_id: task_id.to_owned(),
@@ -3734,7 +3771,7 @@ fn execute_conversation_attempt(
     let force_swarm_read_only =
         session_role == super::super::tools::SessionRole::TaskWorkerL2 && worker_read_only;
     tools.native_swarm = swarm.map(|port| {
-        port.with_execution_context(tools.workspace.clone(), frame_id, cancel.clone())
+        port.with_execution_context(tools.workspace.clone(), frame_id, swarm_cancel.clone())
             .with_force_read_only(force_swarm_read_only)
             .with_parent_fallback_routes(
                 route_context.fallback_models.clone(),
@@ -5467,6 +5504,7 @@ fn execute_conversation_attempt(
                     fault_project,
                 );
             } else if terminal_status == "succeeded" {
+                swarm_cleanup.disarm();
                 if session_role == super::super::tools::SessionRole::Watchdog {
                     super::super::tools::router_channel_watchdog::record_watchdog_review_watermark(
                         &ctx.client,
@@ -12418,5 +12456,26 @@ mod external_runtime_admission_failover_tests {
             refusal_resume_options("budget_exceeded", "budget_exceeded"),
             json!([])
         );
+    }
+
+    #[test]
+    fn swarm_attempt_cleanup_guard_cancels_on_failure_and_preserves_on_disarm() {
+        let failed_cancel = CancelToken::new();
+        {
+            let _guard = SwarmAttemptCleanupGuard::new(failed_cancel.clone());
+            assert!(!failed_cancel.is_cancelled());
+        }
+        assert!(failed_cancel.is_cancelled());
+        assert_eq!(
+            failed_cancel.reason().as_deref(),
+            Some("parent_attempt_failed")
+        );
+
+        let ok_cancel = CancelToken::new();
+        {
+            let mut guard = SwarmAttemptCleanupGuard::new(ok_cancel.clone());
+            guard.disarm();
+        }
+        assert!(!ok_cancel.is_cancelled());
     }
 }

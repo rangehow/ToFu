@@ -82,6 +82,17 @@ lost the connection before any response head is
 `TransportFailure::DeliveryUnknown`, which the delivery policy below settles
 terminally. Only a provably `TransportFailure::NotDelivered` failure is
 eligible for replay under that policy.
+Outbound HTTPS/ALPN HTTP/2 connections in
+`packages/tofu-core-rs/src/engine/provider_wire/h2_and_transport.rs` enable OS
+TCP keepalive (`SO_KEEPALIVE`) and drive RFC 9113 `PING`/`PONG` keepalive on
+the shared `tofu-front-rs` liveness contract (30s interval / 20s PONG timeout)
+so long-reasoning streams (120s+ TTFT) do not suffer silent proxy/edge idle
+disconnects while half-open connections are evicted promptly. When a pooled
+HTTP/2 connection drops after request-body upload across N multiplexed streams,
+the pool deduplicates reporting per `conn_id` (`drop_reported: AtomicBool`) and
+reports `failure: "midstream"` (`RouteFailure::Midstream`) so a single upstream
+idle EOF triggers background re-probing without tripping global `AllUnhealthy`
+backoff for sibling streams or unrelated origins.
 `tofu_core_lib::network_auth::route_service`
 composes these owners for authenticated host callbacks `network.route_candidates` and
 `network.report`. It races probes through an injected transport and binds a

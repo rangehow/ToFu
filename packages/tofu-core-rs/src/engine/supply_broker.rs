@@ -50,7 +50,16 @@ impl<P: ProviderPort> FailoverProviderPort<P> {
 
     fn is_failover_eligible(outcome: &ProviderOutcome) -> bool {
         match outcome {
-            ProviderOutcome::Dropped { .. } | ProviderOutcome::RouteUnavailable { .. } => true,
+            ProviderOutcome::Dropped {
+                partial_text,
+                detail,
+            } => {
+                // Never replay or fail over to another model when upstream
+                // delivery is unknown (body already sent, no response head) or
+                // partial output already streamed — mirrors main-Turn safety.
+                partial_text.is_empty() && !super::provider_wire::is_delivery_unknown_detail(detail)
+            }
+            ProviderOutcome::RouteUnavailable { .. } => true,
             ProviderOutcome::Internal { detail }
                 if super::provider_wire::is_route_contract_incompatibility(detail) =>
             {
@@ -93,7 +102,11 @@ impl<P: ProviderPort> FailoverProviderPort<P> {
             let outcome = self.inner.stream(
                 &current_req,
                 &mut |item| {
-                    if matches!(&item, StreamItem::Text(t) if !t.is_empty()) {
+                    if matches!(
+                        &item,
+                        StreamItem::Text(t) if !t.is_empty()
+                    ) || matches!(&item, StreamItem::ToolCall(_))
+                    {
                         emitted_visible = true;
                     }
                     on_item(item);
@@ -571,5 +584,138 @@ mod tests {
             port.stream_with_model(&bug_req, &mut |_| {}, &CancelToken::new());
         assert!(matches!(bug_out, ProviderOutcome::Internal { .. }));
         assert_eq!(bug_served, "bug-model");
+    }
+
+    #[test]
+    fn failover_provider_port_never_replays_delivery_unknown_or_partial_output_drops() {
+        struct DropProvider {
+            calls: Mutex<Vec<String>>,
+            outcome: fn(&mut dyn FnMut(StreamItem)) -> ProviderOutcome,
+        }
+        impl ProviderPort for DropProvider {
+            fn stream(
+                &self,
+                request: &ProviderRequest,
+                on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                self.calls
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(request.model.clone());
+                if request.model == "primary-model" {
+                    (self.outcome)(on_item)
+                } else {
+                    ProviderOutcome::Completed {
+                        text: "fallback-ran".into(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".into(),
+                        usage: Value::Null,
+                        reasoning_blocks: Vec::new(),
+                    }
+                }
+            }
+        }
+
+        let req = ProviderRequest::new(
+            "primary-model".into(),
+            vec![Message::text(Role::User, "hi")],
+            1,
+            false,
+        );
+
+        // 1. `delivery_unknown` MUST NOT fail over to fallback models.
+        let du_port = FailoverProviderPort::new(
+            DropProvider {
+                calls: Mutex::new(Vec::new()),
+                outcome: |_| ProviderOutcome::Dropped {
+                    partial_text: String::new(),
+                    detail: super::super::provider_wire::delivery_unknown_outcome_detail(
+                        "h2 response head failed: unexpected EOF",
+                    ),
+                },
+            },
+            vec!["fallback-model".into()],
+            None,
+            7,
+        );
+        let (out, served) = du_port.stream_with_model(&req, &mut |_| {}, &CancelToken::new());
+        assert!(matches!(out, ProviderOutcome::Dropped { .. }));
+        assert_eq!(served, "primary-model");
+        assert_eq!(
+            du_port.inner.calls.lock().unwrap().as_slice(),
+            &["primary-model".to_string()]
+        );
+
+        // 2. Partial-text midstream drop MUST NOT fail over.
+        let partial_port = FailoverProviderPort::new(
+            DropProvider {
+                calls: Mutex::new(Vec::new()),
+                outcome: |_| ProviderOutcome::Dropped {
+                    partial_text: "half answer".into(),
+                    detail: "midstream reset".into(),
+                },
+            },
+            vec!["fallback-model".into()],
+            None,
+            7,
+        );
+        let (out, served) = partial_port.stream_with_model(&req, &mut |_| {}, &CancelToken::new());
+        assert!(matches!(out, ProviderOutcome::Dropped { .. }));
+        assert_eq!(served, "primary-model");
+        assert_eq!(
+            partial_port.inner.calls.lock().unwrap().as_slice(),
+            &["primary-model".to_string()]
+        );
+
+        // 3. Tool-call delta already emitted MUST NOT fail over.
+        let tool_port = FailoverProviderPort::new(
+            DropProvider {
+                calls: Mutex::new(Vec::new()),
+                outcome: |on_item| {
+                    on_item(StreamItem::ToolCall(crate::engine::types::ToolCall {
+                        id: "call_1".into(),
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    }));
+                    ProviderOutcome::Dropped {
+                        partial_text: String::new(),
+                        detail: "stream truncated".into(),
+                    }
+                },
+            },
+            vec!["fallback-model".into()],
+            None,
+            7,
+        );
+        let (out, served) = tool_port.stream_with_model(&req, &mut |_| {}, &CancelToken::new());
+        assert!(matches!(out, ProviderOutcome::Dropped { .. }));
+        assert_eq!(served, "primary-model");
+        assert_eq!(
+            tool_port.inner.calls.lock().unwrap().as_slice(),
+            &["primary-model".to_string()]
+        );
+
+        // 4. Provably not-delivered drop (empty partial text, no delivery_unknown)
+        //    STILL fails over cleanly to fallback-model.
+        let nd_port = FailoverProviderPort::new(
+            DropProvider {
+                calls: Mutex::new(Vec::new()),
+                outcome: |_| ProviderOutcome::Dropped {
+                    partial_text: String::new(),
+                    detail: "connect failed: connection refused".into(),
+                },
+            },
+            vec!["fallback-model".into()],
+            None,
+            7,
+        );
+        let (out, served) = nd_port.stream_with_model(&req, &mut |_| {}, &CancelToken::new());
+        assert!(matches!(out, ProviderOutcome::Completed { .. }));
+        assert_eq!(served, "fallback-model");
+        assert_eq!(
+            nd_port.inner.calls.lock().unwrap().as_slice(),
+            &["primary-model".to_string(), "fallback-model".to_string()]
+        );
     }
 }

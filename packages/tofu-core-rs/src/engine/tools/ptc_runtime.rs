@@ -816,7 +816,7 @@ enum Token {
 
 #[derive(Debug, Clone, PartialEq)]
 enum TemplatePart {
-    Literal(String),
+    Literal { cooked: String, raw: String },
     Expr(String),
 }
 
@@ -1039,33 +1039,58 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             tokens.push(Token::Str(out));
             continue;
         }
-        // Template literals
+        // Template literals (preserving both cooked and ES6 raw quasis for tagged templates / String.raw)
         if b == b'`' {
             i += 1;
             let mut parts = Vec::new();
-            let mut lit = String::new();
+            let mut cooked = String::new();
+            let mut raw = String::new();
             let mut closed = false;
             while let Some(c) = src[i..].chars().next() {
+                if c == '\r' {
+                    cooked.push('\n');
+                    raw.push('\n');
+                    if i + 1 < n && bytes[i + 1] == b'\n' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
                 if c == '\\' {
+                    if i + 1 < n && bytes[i + 1] == b'\r' {
+                        raw.push('\\');
+                        raw.push('\n');
+                        if i + 2 < n && bytes[i + 2] == b'\n' {
+                            i += 3;
+                        } else {
+                            i += 2;
+                        }
+                        continue;
+                    }
                     if let Some(esc) = src[i + 1..].chars().next() {
                         i += 1;
+                        raw.push('\\');
+                        raw.push(esc);
                         match esc {
-                            'n' => lit.push('\n'),
-                            'r' => lit.push('\r'),
-                            't' => lit.push('\t'),
-                            '`' => lit.push('`'),
-                            '$' => lit.push('$'),
-                            '\\' => lit.push('\\'),
-                            other => lit.push(other),
+                            'n' => cooked.push('\n'),
+                            'r' => cooked.push('\r'),
+                            't' => cooked.push('\t'),
+                            '`' => cooked.push('`'),
+                            '$' => cooked.push('$'),
+                            '\\' => cooked.push('\\'),
+                            '\n' => {}
+                            other => cooked.push(other),
                         }
                         i += esc.len_utf8();
                         continue;
                     }
                 }
                 if c == '$' && i + 1 < n && bytes[i + 1] == b'{' {
-                    if !lit.is_empty() {
-                        parts.push(TemplatePart::Literal(std::mem::take(&mut lit)));
-                    }
+                    parts.push(TemplatePart::Literal {
+                        cooked: std::mem::take(&mut cooked),
+                        raw: std::mem::take(&mut raw),
+                    });
                     i += 2;
                     let expr_start = i;
                     let Some(expr_end) = scan_template_expr_end(bytes, expr_start) else {
@@ -1080,15 +1105,14 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     closed = true;
                     break;
                 }
-                lit.push(c);
+                cooked.push(c);
+                raw.push(c);
                 i += c.len_utf8();
             }
             if !closed {
                 return Err("SyntaxError: unterminated template literal".into());
             }
-            if !lit.is_empty() {
-                parts.push(TemplatePart::Literal(lit));
-            }
+            parts.push(TemplatePart::Literal { cooked, raw });
             tokens.push(Token::Template(parts));
             continue;
         }
@@ -1403,7 +1427,7 @@ enum Stmt {
 
 #[derive(Debug, Clone)]
 enum ParsedTemplatePart {
-    Literal(String),
+    Literal { cooked: String, raw: String },
     Expr(Expr),
 }
 
@@ -1416,6 +1440,12 @@ enum Expr {
     BigInt(i128),
     Str(String),
     Template(Vec<ParsedTemplatePart>),
+    TaggedTemplate {
+        tag: Box<Expr>,
+        cooked: Vec<String>,
+        raw: Vec<String>,
+        exprs: Vec<Expr>,
+    },
     Regex(String, String),
     Ident(String),
     Array(Vec<ArrayItem>),
@@ -2245,6 +2275,30 @@ impl Parser {
                         args,
                     };
                 }
+                Token::Template(_) => {
+                    let Token::Template(parts) = self.next() else {
+                        unreachable!();
+                    };
+                    let parsed = self.parse_template_parts(parts)?;
+                    let mut cooked = Vec::new();
+                    let mut raw = Vec::new();
+                    let mut exprs = Vec::new();
+                    for part in parsed {
+                        match part {
+                            ParsedTemplatePart::Literal { cooked: c, raw: r } => {
+                                cooked.push(c);
+                                raw.push(r);
+                            }
+                            ParsedTemplatePart::Expr(e) => exprs.push(e),
+                        }
+                    }
+                    expr = Expr::TaggedTemplate {
+                        tag: Box::new(expr),
+                        cooked,
+                        raw,
+                        exprs,
+                    };
+                }
                 Token::PlusPlus => {
                     self.pos += 1;
                     expr = Expr::PostfixUpdate {
@@ -2265,25 +2319,32 @@ impl Parser {
         Ok(expr)
     }
 
+    fn parse_template_parts(
+        &mut self,
+        parts: Vec<TemplatePart>,
+    ) -> Result<Vec<ParsedTemplatePart>, String> {
+        let mut parsed = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                TemplatePart::Literal { cooked, raw } => {
+                    parsed.push(ParsedTemplatePart::Literal { cooked, raw });
+                }
+                TemplatePart::Expr(src) => {
+                    let toks = tokenize(&src)?;
+                    let mut sub = Parser::with_depth(toks, self.depth);
+                    parsed.push(ParsedTemplatePart::Expr(sub.parse_expr()?));
+                }
+            }
+        }
+        Ok(parsed)
+    }
+
     fn parse_primary(&mut self) -> Result<Expr, String> {
         match self.next() {
             Token::Number(n) => Ok(Expr::Number(n)),
             Token::BigInt(b) => Ok(Expr::BigInt(b)),
             Token::Str(s) => Ok(Expr::Str(s)),
-            Token::Template(parts) => {
-                let mut parsed = Vec::with_capacity(parts.len());
-                for part in parts {
-                    match part {
-                        TemplatePart::Literal(s) => parsed.push(ParsedTemplatePart::Literal(s)),
-                        TemplatePart::Expr(src) => {
-                            let toks = tokenize(&src)?;
-                            let mut sub = Parser::with_depth(toks, self.depth);
-                            parsed.push(ParsedTemplatePart::Expr(sub.parse_expr()?));
-                        }
-                    }
-                }
-                Ok(Expr::Template(parsed))
-            }
+            Token::Template(parts) => Ok(Expr::Template(self.parse_template_parts(parts)?)),
             Token::Regex(p, f) => Ok(Expr::Regex(p, f)),
             Token::Ident(s) => match s.as_str() {
                 "true" => Ok(Expr::Bool(true)),
@@ -2930,8 +2991,8 @@ impl<'a> Vm<'a> {
                 let mut out = String::new();
                 for part in parts {
                     match part {
-                        ParsedTemplatePart::Literal(s) => {
-                            self.push_bounded_str(&mut out, s, "Template literal")?;
+                        ParsedTemplatePart::Literal { cooked, .. } => {
+                            self.push_bounded_str(&mut out, cooked, "Template literal")?;
                         }
                         ParsedTemplatePart::Expr(sub) => {
                             let val = self.eval_expr(sub)?;
@@ -2940,6 +3001,34 @@ impl<'a> Vm<'a> {
                     }
                 }
                 Ok(JsValue::String(out))
+            }
+            Expr::TaggedTemplate {
+                tag,
+                cooked,
+                raw,
+                exprs,
+            } => {
+                let tag_val = self.eval_expr(tag)?;
+                let mut subs = Vec::with_capacity(exprs.len());
+                for sub in exprs {
+                    subs.push(self.eval_expr(sub)?);
+                }
+                if matches!(tag_val, JsValue::HostObject("String.raw")) {
+                    let mut out = String::new();
+                    for (idx, chunk) in raw.iter().enumerate() {
+                        self.tick()?;
+                        self.push_bounded_str(&mut out, chunk, "String.raw")?;
+                        if let Some(val) = subs.get(idx) {
+                            self.append_js_string(val, &mut out, "String.raw")?;
+                        }
+                    }
+                    return Ok(JsValue::String(out));
+                }
+                let strings = JsValue::Array(cooked.iter().cloned().map(JsValue::String).collect());
+                let mut call_args = Vec::with_capacity(subs.len() + 1);
+                call_args.push(strings);
+                call_args.extend(subs);
+                self.call_callable(&tag_val, call_args)
             }
             Expr::Ident(name) => {
                 Self::check_global(name)?;
@@ -3316,6 +3405,7 @@ impl<'a> Vm<'a> {
 
     fn get_prop(&self, obj: &JsValue, prop: &str) -> JsValue {
         match obj {
+            JsValue::HostObject("String") if prop == "raw" => JsValue::HostObject("String.raw"),
             JsValue::Object(m) => m.get(prop).cloned().unwrap_or(JsValue::Undefined),
             JsValue::Set(set) if prop == "size" => JsValue::Number(set.len() as f64),
             JsValue::Array(a) if prop == "length" => JsValue::Number(a.len() as f64),
@@ -3666,9 +3756,54 @@ impl<'a> Vm<'a> {
         Ok(JsValue::Array(out))
     }
 
+    fn eval_string_raw(&mut self, args: Vec<JsValue>) -> EvalResult<JsValue> {
+        let Some(template) = args.first() else {
+            return Err(EvalSignal::Throw(JsValue::String(
+                "TypeError: Cannot convert undefined or null to object".into(),
+            )));
+        };
+        let raw_val = match template {
+            JsValue::Object(m) => m.get("raw").cloned().unwrap_or(JsValue::Undefined),
+            JsValue::Array(_) => template.clone(),
+            _ => {
+                return Err(EvalSignal::Throw(JsValue::String(
+                    "TypeError: String.raw requires an object with a raw property".into(),
+                )));
+            }
+        };
+        let raw_chunks: Vec<String> = match raw_val {
+            JsValue::Array(items) => {
+                let mut chunks = Vec::with_capacity(items.len());
+                for item in &items {
+                    self.tick()?;
+                    chunks.push(self.value_to_js_string(item, "String.raw")?);
+                }
+                chunks
+            }
+            JsValue::String(s) => s.chars().map(|c| c.to_string()).collect(),
+            _ => {
+                return Err(EvalSignal::Throw(JsValue::String(
+                    "TypeError: String.raw template.raw must be an array or string".into(),
+                )));
+            }
+        };
+        let mut out = String::new();
+        for (idx, chunk) in raw_chunks.iter().enumerate() {
+            self.tick()?;
+            self.push_bounded_str(&mut out, chunk, "String.raw")?;
+            if idx + 1 < raw_chunks.len() {
+                if let Some(sub) = args.get(idx + 1) {
+                    self.append_js_string(sub, &mut out, "String.raw")?;
+                }
+            }
+        }
+        Ok(JsValue::String(out))
+    }
+
     fn call_callable(&mut self, callee: &JsValue, args: Vec<JsValue>) -> EvalResult<JsValue> {
         match callee {
             JsValue::Function(f) => self.call_user_fn(f, args),
+            JsValue::HostObject("String.raw") => self.eval_string_raw(args),
             JsValue::PromiseSettler { state, kind } => {
                 let mut slot = state.borrow_mut();
                 if slot.is_none() {
@@ -3886,7 +4021,12 @@ impl<'a> Vm<'a> {
                 _ => {}
             }
             let val = self.lookup(name);
-            if matches!(val, JsValue::Function(_) | JsValue::PromiseSettler { .. }) {
+            if matches!(
+                val,
+                JsValue::Function(_)
+                    | JsValue::PromiseSettler { .. }
+                    | JsValue::HostObject("String.raw")
+            ) {
                 return self.call_callable(&val, args);
             }
             return Err(EvalSignal::Fatal(format!(
@@ -4175,6 +4315,12 @@ impl<'a> Vm<'a> {
                     }
                 }
                 _ => Err(EvalSignal::Fatal(format!("JSON.{method} is not supported"))),
+            },
+            JsValue::HostObject("String") => match method {
+                "raw" => self.eval_string_raw(args),
+                _ => Err(EvalSignal::Fatal(format!(
+                    "String.{method} is not supported"
+                ))),
             },
             JsValue::HostObject("Object") => match method {
                 "keys" => {
@@ -7271,5 +7417,44 @@ mod tests {
         assert_eq!(res.value["settledReason1"], "bad");
         assert_eq!(res.value["raced"], "first");
         assert_eq!(res.value["anyOk"], "winner");
+    }
+
+    #[test]
+    fn ptc_supports_tagged_template_literals_and_string_raw() {
+        let code = r#"
+            const s = String.raw;
+            const w = "packages/tofu-research/src/research/writing_craft.rs";
+            const edits = [[
+                w,
+                'old',
+                s`    if !is_appendix_section_id(&sid) {\n        lint_reader_load(latex, &mut findings);\n    }`,
+            ]];
+            const directRaw = String.raw`line1\n\u{2014} ${2 + 3} \d+`;
+            const callRaw = String.raw({ raw: ['a\\nb', 'c'] }, 42);
+            const aliasCallRaw = s({ raw: ['x\\ty', 'z'] }, '!');
+            const tag = (parts, ...vals) =>
+                parts.map((p, i) => p.toUpperCase() + (i < vals.length ? `[${vals[i]}]` : '')).join('');
+            const tagged = tag`hello ${'world'}!`;
+            const plain = `cooked\n${1 + 2}`;
+            return {
+                editTarget: edits[0][2],
+                directRaw,
+                callRaw,
+                aliasCallRaw,
+                tagged,
+                plain,
+            };
+        "#;
+        let res = execute_ptc_program(code, &MockBridge);
+        assert_eq!(res.status, "ok", "{:?}", res.error);
+        assert_eq!(
+            res.value["editTarget"],
+            "    if !is_appendix_section_id(&sid) {\\n        lint_reader_load(latex, &mut findings);\\n    }"
+        );
+        assert_eq!(res.value["directRaw"], "line1\\n\\u{2014} 5 \\d+");
+        assert_eq!(res.value["callRaw"], "a\\nb42c");
+        assert_eq!(res.value["aliasCallRaw"], "x\\ty!z");
+        assert_eq!(res.value["tagged"], "HELLO [world]!");
+        assert_eq!(res.value["plain"], "cooked\n3");
     }
 }

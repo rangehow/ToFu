@@ -26,6 +26,8 @@ pub mod desktop_pairing;
 pub mod desktop_step;
 pub mod direct_model_pricing;
 pub mod document_attachments;
+#[cfg(feature = "events-v1")]
+pub mod events_v1_codec;
 pub mod generated_delivery_manifest;
 #[cfg(feature = "events-v1")]
 pub mod generated_events_v1;

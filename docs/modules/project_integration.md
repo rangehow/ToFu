@@ -318,6 +318,14 @@ The publisher plans the committed merge and local carry-forward outside the
 index lock. Under `index.lock` it rechecks `HEAD`, the affected index entries
 and the observed file identities. It writes affected working files, publishes
 the prepared index, then advances the target branch by compare-and-swap. The
+
+### Delivery harness fast dispatch (`tofu.delivery.json`)
+
+Problem. `tofu.delivery.json` previously ran `cargo run --locked --offline -p tofu-xtask -- ...` five separate times serially across `generators`, `verifyCmd` (`contracts --check`, `package-map --check`, `docs-paths --check`), and `shipCmd`, adding repeated Cargo lock/metadata checks and sequential gate latency to every worktree landing.
+
+Decision. `tofu.delivery.json` mirrors `Makefile`'s `XTASK_RUN` fresh-binary closure check (`Cargo.toml`, `Cargo.lock`, `packages/tofu-xtask`, `packages/tofu-api-contracts`, `packages/tofu-bytes-util`) to invoke `$CARGO_TARGET_DIR/debug/tofu-xtask` directly when up to date (rebuilding at most once fail-closed when missing or stale) and executes the three independent read-only `verifyCmd` checks concurrently, waiting on all three before returning a combined exit status.
+
+Alternatives considered. Merging the three checks into a single new subcommand (unnecessary surface area when parallel shell dispatch over the cached binary runs in milliseconds with identical exit semantics).
 receipt names the previous `HEAD` and carried paths. Unrelated staged changes
 and the source branch are retained.
 

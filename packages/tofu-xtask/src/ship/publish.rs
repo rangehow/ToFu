@@ -10,9 +10,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use super::inspect::{
-    build_frontend_stage, git_head, hash_files_dedup, measure_frontend_at, project_status,
-    read_regular_nofollow_to_string_bounded, running_storage_sha, sha256_bytes, short_hash,
-    target_dir, LIVE_DIGEST_TIMEOUT,
+    build_frontend_stage, git_changed_files_since, git_head, hash_files_dedup, measure_frontend_at,
+    project_status, read_regular_nofollow_to_string_bounded, running_storage_sha, sha256_bytes,
+    short_hash, target_dir, LIVE_DIGEST_TIMEOUT,
 };
 use super::planner::ShipPlan;
 use super::probe::{http_get_json, http_request, tail_lines};
@@ -343,6 +343,9 @@ pub(super) fn build_provenance_json(
     ))
 }
 
+/// Matches `tofu-manager/src/resident.rs` readiness poll cadence.
+const LIVE_READINESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 pub(super) fn poll_live_digest(
     server_url: &str,
     expected_sha: &str,
@@ -373,7 +376,7 @@ pub(super) fn poll_live_digest(
                 }
             }
         }
-        thread::sleep(Duration::from_secs(1));
+        thread::sleep(LIVE_READINESS_POLL_INTERVAL);
     }
     Err(format!(
         "server at {server_url} did not report digest {} within {}s (last seen: {})",
@@ -388,15 +391,17 @@ pub(super) fn poll_live_digest(
 }
 
 pub(super) fn measure_live_manifest_sha(server_url: &str) -> Result<String, String> {
-    for attempt in 0..6 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
         if let Ok(resp) = http_request(server_url, "GET", "/static/vite/manifest.json") {
             if resp.status == 200 && !resp.body.is_empty() {
                 return Ok(sha256_bytes(&resp.body));
             }
         }
-        if attempt < 5 {
-            thread::sleep(Duration::from_secs(1));
+        if Instant::now() >= deadline {
+            break;
         }
+        thread::sleep(LIVE_READINESS_POLL_INTERVAL);
     }
     Err(format!(
         "could not read non-empty 200 /static/vite/manifest.json from {server_url}"
@@ -1003,6 +1008,111 @@ fn frontend_build_lock(root: &Path) -> Result<fs::File, String> {
     Ok(lock)
 }
 
+fn collect_regular_copy_pairs(
+    src: &Path,
+    dst: &Path,
+    pairs: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), String> {
+    let src_meta = fs::symlink_metadata(src).map_err(|e| format!("stat {}: {e}", src.display()))?;
+    if src_meta.file_type().is_symlink() {
+        return Err(format!("refusing to copy symlink {}", src.display()));
+    }
+    if !src_meta.is_dir() {
+        return Err(format!("expected directory at {}", src.display()));
+    }
+    fs::create_dir_all(dst).map_err(|e| format!("create dir {}: {e}", dst.display()))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("read dir {}: {e}", src.display()))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("read entry in {}: {e}", src.display()))?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src_path)
+            .map_err(|e| format!("stat {}: {e}", src_path.display()))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return Err(format!("refusing to copy symlink {}", src_path.display()));
+        }
+        if ft.is_dir() {
+            collect_regular_copy_pairs(&src_path, &dst_path, pairs)?;
+        } else if ft.is_file() {
+            pairs.push((src_path, dst_path));
+        } else {
+            return Err(format!(
+                "refusing to copy non-regular file {}",
+                src_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Copy a regular directory tree in parallel while preserving mtimes so a
+/// private frontend candidate never aliases live inodes.
+fn copy_tree_parallel_preserving_mtime(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut pairs = Vec::new();
+    collect_regular_copy_pairs(src, dst, &mut pairs)?;
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let next_index = std::sync::atomic::AtomicUsize::new(0);
+    let worker_count = thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(pairs.len());
+    if worker_count <= 1 {
+        for (from, to) in &pairs {
+            fs::copy(from, to)
+                .map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))?;
+            let modified = fs::metadata(from)
+                .and_then(|m| m.modified())
+                .map_err(|e| format!("stat {}: {e}", from.display()))?;
+            fs::File::open(to)
+                .and_then(|f| f.set_modified(modified))
+                .map_err(|e| format!("set mtime {}: {e}", to.display()))?;
+        }
+        return Ok(());
+    }
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let pairs = &pairs;
+            let next_index = &next_index;
+            handles.push(scope.spawn(move || -> Result<(), String> {
+                loop {
+                    let idx = next_index.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((from, to)) = pairs.get(idx) else {
+                        return Ok(());
+                    };
+                    fs::copy(from, to)
+                        .map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))?;
+                    let modified = fs::metadata(from)
+                        .and_then(|m| m.modified())
+                        .map_err(|e| format!("stat {}: {e}", from.display()))?;
+                    fs::File::open(to)
+                        .and_then(|f| f.set_modified(modified))
+                        .map_err(|e| format!("set mtime {}: {e}", to.display()))?;
+                }
+            }));
+        }
+        let mut first_err: Option<String> = None;
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) if first_err.is_none() => first_err = Some(err),
+                Ok(Err(_)) => {}
+                Err(_) if first_err.is_none() => {
+                    first_err = Some("frontend staging copy worker panicked".to_owned())
+                }
+                Err(_) => {}
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    })
+}
+
 impl FrontendCandidate {
     pub(super) fn prepare(root: &Path, scratch: &Path) -> Result<Self, String> {
         let revision = root
@@ -1018,14 +1128,9 @@ impl FrontendCandidate {
         let _lock = frontend_build_lock(root)?;
         let live = root.join(FRONTEND_REL_PATH);
         match fs::symlink_metadata(&live) {
-            Ok(_) => copy_tree_hardlink_or_copy_with(
-                &live,
-                &stage.path().join(FRONTEND_REL_PATH),
-                |src, dst| {
-                    fs::copy(src, dst)?;
-                    fs::File::open(dst)?.set_modified(fs::metadata(src)?.modified()?)
-                },
-            )?,
+            Ok(_) => {
+                copy_tree_parallel_preserving_mtime(&live, &stage.path().join(FRONTEND_REL_PATH))?
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(format!("stat {}: {e}", live.display())),
         }
@@ -1252,6 +1357,131 @@ pub(super) fn build_and_activate_release(
     )
 }
 
+fn stage_binary_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+    }
+    let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("binary");
+    let tmp = dst.with_file_name(format!(".{name}.prewarm-tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    fs::hard_link(src, &tmp)
+        .or_else(|_| fs::copy(src, &tmp).map(|_| ()))
+        .map_err(|e| {
+            format!(
+                "stage prewarmed {} -> {}: {e}",
+                src.display(),
+                dst.display()
+            )
+        })?;
+    if let Err(err) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("publish prewarmed {}: {err}", dst.display()));
+    }
+    Ok(())
+}
+
+/// Reuse `tofu-manager`'s already-completed background prewarm generation when
+/// the checkout is clean at `head_at_start`, the plan only needs runtime
+/// binaries prewarm produces (`server` / `engine` / `sql-authority`), and every
+/// required binary inside `target/tofu-managed-server/` verifies against its
+/// declared SHA-256. Downstream `verify_release_bytes` still independently
+/// binds the reused bytes to `head_at_start` before publication.
+pub(super) fn try_reuse_prewarmed_generation(
+    root: &Path,
+    plan: &ShipPlan,
+    head_at_start: &str,
+) -> bool {
+    if !plan.build.any_rust() || plan.build.tofu_db || plan.build.manager {
+        return false;
+    }
+    if head_at_start.len() != 40 || !head_at_start.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    // Prewarm always compiles committed HEAD, so never reuse it when tracked
+    // working-tree edits exist.
+    match git_changed_files_since(root, Some(head_at_start)) {
+        Ok(dirty) if dirty.is_empty() => {}
+        _ => return false,
+    }
+    let managed_root = root.join("target/tofu-managed-server");
+    let manifest_path = managed_root.join("generation.json");
+    let Ok(manifest_text) = read_regular_nofollow_to_string_bounded(
+        &manifest_path,
+        crate::api_v4::MAX_STREAMING_BUDGET_BYTES as u64,
+    ) else {
+        return false;
+    };
+    let Ok(manifest) = serde_json::from_str::<Value>(&manifest_text) else {
+        return false;
+    };
+    if manifest.get("format").and_then(Value::as_str) != Some("tofu.runtime-generation/v1")
+        || manifest.get("sourceRevision").and_then(Value::as_str) != Some(head_at_start)
+    {
+        return false;
+    }
+    let Some(binaries) = manifest.get("binaries").and_then(Value::as_object) else {
+        return false;
+    };
+    let Ok(managed_root_canon) = fs::canonicalize(&managed_root) else {
+        return false;
+    };
+
+    let mut needed: Vec<(&str, PathBuf, String)> = Vec::new();
+    let roles: [(&str, bool); 3] = [
+        ("tofu-server", plan.build.server),
+        (
+            "tofu-engine",
+            plan.build.engine || plan.build.uses_multicall_engine(),
+        ),
+        ("tofu-sql-authority", plan.build.sql_authority),
+    ];
+    for (name, required) in roles {
+        if !required {
+            continue;
+        }
+        let Some(entry) = binaries.get(name).and_then(Value::as_object) else {
+            return false;
+        };
+        let Some(raw_path) = entry.get("path").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(expected_sha) = entry
+            .get("sha256")
+            .and_then(Value::as_str)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            return false;
+        };
+        let candidate_path = PathBuf::from(raw_path);
+        let Ok(canon) = fs::canonicalize(&candidate_path) else {
+            return false;
+        };
+        if !canon.starts_with(&managed_root_canon) || !tofu_bytes_util::is_executable_file(&canon) {
+            return false;
+        }
+        needed.push((name, canon, expected_sha.to_owned()));
+    }
+    if needed.is_empty() {
+        return false;
+    }
+    let paths: Vec<&Path> = needed.iter().map(|(_, p, _)| p.as_path()).collect();
+    let Ok(digests) = hash_files_dedup(&paths) else {
+        return false;
+    };
+    for ((_, _, expected_sha), (actual_sha, _)) in needed.iter().zip(digests.iter()) {
+        if actual_sha != expected_sha {
+            return false;
+        }
+    }
+    let release_dir = target_dir(root).join("release");
+    for (name, src, _) in &needed {
+        if stage_binary_atomic(src, &release_dir.join(name)).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_and_activate_release_with(
     root: &Path,
@@ -1286,8 +1516,20 @@ pub(super) fn build_and_activate_release_with(
     let output = candidate.as_ref().map_or(root, FrontendCandidate::path);
 
     // ── Incremental or Full Rust (+ optional Frontend) Ship ─────────────────
-    let cargo_args = plan.build.cargo_build_args();
-    if plan.build.frontend && plan.build.any_rust() {
+    let reused_prewarm = try_reuse_prewarmed_generation(root, plan, head_at_start);
+    let need_rust_build = plan.build.any_rust() && !reused_prewarm;
+    if reused_prewarm && !json_output {
+        eprintln!(
+            "[ship] reusing verified prewarmed runtime generation for {} (0s Rust build)",
+            short_hash(head_at_start)
+        );
+    }
+    let cargo_args = if reused_prewarm {
+        Vec::new()
+    } else {
+        plan.build.cargo_build_args()
+    };
+    if plan.build.frontend && need_rust_build {
         if !json_output {
             eprintln!(
                 "[ship] building [{}] concurrently...",
@@ -1310,7 +1552,7 @@ pub(super) fn build_and_activate_release_with(
         if plan.build.frontend {
             fe_build_ms = build_frontend(root, output, json_output)?;
         }
-        if plan.build.any_rust() {
+        if need_rust_build {
             if !json_output {
                 eprintln!("[ship] cargo {}", cargo_args.join(" "));
             }

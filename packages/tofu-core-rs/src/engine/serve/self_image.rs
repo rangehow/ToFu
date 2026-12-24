@@ -46,7 +46,7 @@ pub fn executable_sha256() -> Option<&'static str> {
 }
 
 fn compute() -> Option<String> {
-    hash_reader(BufReader::new(open_self_image()?)).ok()
+    hash_reader(BufReader::with_capacity(64 * 1024, open_self_image()?)).ok()
 }
 
 fn open_self_image() -> Option<File> {

@@ -3841,38 +3841,35 @@ fn run_ship_refuses_stale_ancestor_revision_and_non_allowlisted_supervisor_root(
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    let sup_thread = thread::spawn(move || loop {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                if stop_loop.load(Ordering::Acquire) {
-                    break;
-                }
-                let mut buf = [0u8; 1024];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let body = if req.starts_with("GET /health ") {
-                    serde_json::json!({
-                        "ok": true,
-                        "projects": [&canonical_other_s],
-                        "sourceProjectPath": &canonical_other_s,
-                    })
-                    .to_string()
-                } else {
-                    serde_json::json!({"ok": false, "error": "projectPath not in allow-list"})
-                        .to_string()
-                };
-                let status = if req.starts_with("GET /health ") {
-                    "200 OK"
-                } else {
-                    "403 Forbidden"
-                };
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
+    let sup_thread = thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            if stop_loop.load(Ordering::Acquire) {
+                break;
             }
-            Err(_) => break,
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if req.starts_with("GET /health ") {
+                serde_json::json!({
+                    "ok": true,
+                    "projects": [&canonical_other_s],
+                    "sourceProjectPath": &canonical_other_s,
+                })
+                .to_string()
+            } else {
+                serde_json::json!({"ok": false, "error": "projectPath not in allow-list"})
+                    .to_string()
+            };
+            let status = if req.starts_with("GET /health ") {
+                "200 OK"
+            } else {
+                "403 Forbidden"
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
         }
     });
 
@@ -3962,4 +3959,101 @@ fn release_server_canonicalizes_symlinked_data_root_so_slots_survive_worktree_re
         "manager-current symlink broke after worktree removal: {:?}",
         fs::read_link(&mgr_current)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn prewarmed_generation_is_reused_only_for_clean_matching_runtime_roles() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    fs::write(root.join("README.md"), "clean\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+    let head = git_head(root).unwrap();
+
+    let gen_dir = root.join("target/tofu-managed-server/generations/gen1");
+    fs::create_dir_all(&gen_dir).unwrap();
+    let srv = gen_dir.join("tofu-server");
+    let eng = gen_dir.join("tofu-engine");
+    let sql = gen_dir.join("tofu-sql-authority");
+    fs::write(&srv, b"#!/bin/sh\necho server\n").unwrap();
+    fs::hard_link(&srv, &eng).unwrap();
+    fs::write(&sql, b"#!/bin/sh\necho sql\n").unwrap();
+    for p in [&srv, &sql] {
+        fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let srv_sha = sha256_file(&srv).unwrap();
+    let sql_sha = sha256_file(&sql).unwrap();
+
+    let manifest = json!({
+        "format": "tofu.runtime-generation/v1",
+        "sourceRevision": head,
+        "binaries": {
+            "tofu-server": { "path": srv.to_string_lossy(), "sha256": srv_sha },
+            "tofu-engine": { "path": eng.to_string_lossy(), "sha256": srv_sha },
+            "tofu-sql-authority": { "path": sql.to_string_lossy(), "sha256": sql_sha }
+        }
+    });
+    fs::write(
+        root.join("target/tofu-managed-server/generation.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let mut plan = compute_ship_plan(
+        &sample_graph(),
+        &["packages/tofu-server/src/lib.rs".to_owned()],
+        &healthy_live(),
+        false,
+        false,
+        true,
+    );
+    plan.build.server = true;
+    plan.build.engine = true;
+    plan.build.sql_authority = true;
+    plan.build.tofu_db = false;
+    plan.build.manager = false;
+
+    // 1. Clean checkout with matching manifest & hashes stages binaries directly.
+    assert!(try_reuse_prewarmed_generation(root, &plan, &head));
+    assert_eq!(
+        sha256_file(&root.join("target/release/tofu-server")).unwrap(),
+        srv_sha
+    );
+    assert_eq!(
+        sha256_file(&root.join("target/release/tofu-sql-authority")).unwrap(),
+        sql_sha
+    );
+
+    // 2. Plans needing `tofu-db` or `manager` must NOT skip cargo build.
+    let mut with_mgr = plan.clone();
+    with_mgr.build.manager = true;
+    assert!(!try_reuse_prewarmed_generation(root, &with_mgr, &head));
+
+    // 3. Uncommitted tracked edits must refuse prewarm reuse fail-closed.
+    fs::write(root.join("README.md"), "dirty\n").unwrap();
+    assert!(!try_reuse_prewarmed_generation(root, &plan, &head));
+    fs::write(root.join("README.md"), "clean\n").unwrap();
+
+    // 4. Tampered binary digest must refuse prewarm reuse fail-closed.
+    fs::write(&sql, b"#!/bin/sh\necho tampered\n").unwrap();
+    assert!(!try_reuse_prewarmed_generation(root, &plan, &head));
 }

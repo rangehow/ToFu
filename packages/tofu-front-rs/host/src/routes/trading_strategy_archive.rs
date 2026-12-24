@@ -18,7 +18,21 @@ const PATH: &str = "/api/v4/trading/sim/strategies";
 // Retained per-strategy journal window.
 const RECENT_OBSERVATIONS: usize = 5;
 
-pub(super) async fn handle(
+#[inline(never)]
+pub(super) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, query, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,

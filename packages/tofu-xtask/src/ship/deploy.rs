@@ -311,12 +311,26 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
             eprintln!("[ship] warning: failed to update {SHIP_LOCK_REL_PATH} metadata: {err}");
         }
     }
-    let live = inspect_live(root, &server_url, &supervisor_url);
-    let revision_guard =
-        check_revision_guard(root, &head_at_start, live.running_revision.as_deref());
+    let (live, graph) = std::thread::scope(|scope| {
+        let live_handle = scope.spawn(|| inspect_live(root, &server_url, &supervisor_url));
+        let graph_res = load_workspace_graph(root);
+        let live_snap = live_handle
+            .join()
+            .expect("inspect_live thread must not panic");
+        (live_snap, graph_res)
+    });
+    let graph = graph?;
+    let (revision_guard, changed_files) = std::thread::scope(|scope| {
+        let rev_handle = scope
+            .spawn(|| check_revision_guard(root, &head_at_start, live.running_revision.as_deref()));
+        let changed_res = git_changed_files_since(root, live.running_revision.as_deref());
+        let rev_guard = rev_handle
+            .join()
+            .expect("check_revision_guard thread must not panic");
+        (rev_guard, changed_res)
+    });
     let supervisor_root_check = check_supervisor_project_allowlist(root, &live);
-    let graph = load_workspace_graph(root)?;
-    let changed_files = git_changed_files_since(root, live.running_revision.as_deref())?;
+    let changed_files = changed_files?;
     let plan = compute_ship_plan(
         &graph,
         &changed_files,

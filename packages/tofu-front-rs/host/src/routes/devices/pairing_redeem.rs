@@ -46,7 +46,21 @@ fn attempt_policy(operation: &str, current: &Value, now: f64) -> Value {
     .expect("static desktop pairing policy operation")
 }
 
-pub(crate) async fn handle(
+#[inline(never)]
+pub(crate) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    peer: Option<IpAddr>,
+    request_id: &'a str,
+) -> crate::routes::DirectResponseFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, headers, body, peer, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     headers: &HeaderMap,

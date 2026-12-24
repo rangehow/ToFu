@@ -189,7 +189,30 @@ fn preloaded_model_routing_for_server_config(
     }
 }
 
-pub(crate) async fn handle(
+#[inline(never)]
+pub(crate) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    headers: &'a HeaderMap,
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+    request_started_at_ms: i64,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes,
+        method,
+        path,
+        query,
+        headers,
+        principal,
+        request_id,
+        request_started_at_ms,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,

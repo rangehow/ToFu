@@ -195,7 +195,32 @@ async fn load_conversation_meta(
     }
 }
 
-pub(crate) async fn handle(
+#[inline(never)]
+pub(crate) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+    request_started_at_ms: i64,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes,
+        method,
+        path,
+        query,
+        headers,
+        body,
+        principal,
+        request_id,
+        request_started_at_ms,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,

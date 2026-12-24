@@ -240,7 +240,23 @@ fn proxy_pool_view(saved: &Map<String, Value>) -> Value {
     Value::Array(view)
 }
 
-pub(crate) async fn handle(
+#[inline(never)]
+pub(crate) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, query, headers, body, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -397,23 +413,23 @@ fn search_gateway_view(routes: &NativeRoutes, saved: &Map<String, Value>) -> Val
     Value::Object(view)
 }
 
-pub(super) async fn handle_get_with_model_routing(
-    routes: &NativeRoutes,
-    method: &Method,
-    path: &str,
-    principal: Option<&AuthContext>,
-    request_id: &str,
-    preloaded_model_routing: Option<&Value>,
-) -> Option<Response<BoxBody>> {
-    handle_get_server_config(
+#[inline(never)]
+pub(super) fn handle_get_with_model_routing<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+    preloaded_model_routing: Option<&'a Value>,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_get_server_config(
         routes,
         method,
         path,
         principal,
         request_id,
         preloaded_model_routing,
-    )
-    .await
+    ))
 }
 
 async fn handle_get_server_config(

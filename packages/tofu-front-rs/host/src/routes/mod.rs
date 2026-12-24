@@ -161,7 +161,7 @@ pub mod workspace_workbench;
 pub use storage_port::{ApiStoragePort, RouteStorageError};
 use storage_port::{RouteStore, StorageV2ApiPort};
 
-pub(crate) use dispatcher::RouteRequest;
+pub(crate) use dispatcher::{DirectResponseFuture, DispatchFuture, RouteRequest};
 #[cfg(test)]
 pub(crate) use envelopes::attach_error_cause;
 pub(crate) use envelopes::{
@@ -449,6 +449,10 @@ pub struct NativeRoutes {
     /// webhook hydration, server bootstrap) await `true`; transition-only sends
     /// keep waiters off the polling path.
     storage_ready_tx: tokio::sync::watch::Sender<bool>,
+    /// Graceful-shutdown broadcast signaled when `FrontHost::serve` begins
+    /// draining so long-lived task-event and supervision SSE streams close
+    /// immediately instead of holding the HTTP drain open until timeout.
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     pub(crate) mcp_server: mcp_server::McpServerState,
     pub(crate) route_health: SharedOwnerRouteHealth,
     pub(crate) supply_health: Arc<tofu_model_routing::resilience::SupplyHealthAuthority>,
@@ -491,6 +495,16 @@ impl NativeRoutes {
     /// Whether storage is currently known ready (lock-free fast path).
     pub fn storage_ready(&self) -> bool {
         self.storage_ready.load(Ordering::Acquire)
+    }
+
+    /// Signal graceful HTTP shutdown to all route-owned SSE streams.
+    pub(crate) fn begin_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Subscribe to the host's graceful HTTP shutdown signal.
+    pub(crate) fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     /// Wait until a successful storage observation opens the readiness gate.
@@ -589,6 +603,7 @@ impl NativeRoutes {
             storage_ever_ready: AtomicBool::new(true),
             storage_ready: AtomicBool::new(true),
             storage_ready_tx: tokio::sync::watch::channel(true).0,
+            shutdown_tx: tokio::sync::watch::channel(false).0,
             mcp_server: mcp_server::McpServerState::default(),
             route_health: Arc::new(Mutex::new(OwnerRouteHealth::default())),
             supply_health: Arc::new(tofu_model_routing::resilience::SupplyHealthAuthority::new()),

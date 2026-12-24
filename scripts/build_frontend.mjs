@@ -8,8 +8,6 @@ import {
 } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { composeRuntime } from './compose_frontend_runtime.mjs';
-import { checkLazyRuntimeBindings } from './check_lazy_runtime_bindings.mjs';
-import { checkFiles as checkFrontendTdz, defaultRuntimePaths } from './check_frontend_tdz.mjs';
 import { composeStyles } from './compose_frontend_styles.mjs';
 import { createViteArtifactValidator, portableViteManifest, safeViteAsset } from './vite_asset_manifest.mjs';
 import { publishViteGeneration } from './vite_asset_publication.mjs';
@@ -278,10 +276,34 @@ async function runBundleCanary(artifactDir) {
   });
 }
 
+function runNodeAuditScript(scriptPath, label) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(
+      process.execPath, [scriptPath],
+      { cwd: root, env: { ...process.env }, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.once('error', rejectPromise);
+    child.once('exit', (code, signal) => {
+      if (code === 0) resolvePromise();
+      else {
+        const detail = `${stderr}\n${stdout}`.trim();
+        rejectPromise(new Error(
+          detail || `${label} failed (exit=${String(code)}, signal=${String(signal)})`,
+        ));
+      }
+    });
+  });
+}
+
 async function main() {
   // Run independent pre-Vite composition branches concurrently while honoring
   // the strict dependency order: settings panels + system-note presentation
-  // feed `composeRuntime`, which feeds lazy-binding and TDZ audits.
+  // feed `composeRuntime`, which writes the retained runtime files that both
+  // Vite and the read-only lazy-binding / TDZ audits consume.
   const [, , i18nCatalog] = await Promise.all([
     syncFrontendVendorAssets(),
     composeStyles({ check: Boolean(stage) }),
@@ -292,10 +314,19 @@ async function main() {
         generateSystemNotePresentation().then(() => syncSystemNotePresentationEmbed({ check: false })),
       ]);
       await composeRuntime();
-      checkLazyRuntimeBindings();
-      checkFrontendTdz(defaultRuntimePaths());
     })(),
   ]);
+  // Overlap CPU-bound read-only TypeScript binding & TDZ audits on separate
+  // processes concurrently with `vite build`. Both MUST succeed before
+  // `publishViteGeneration` is entered, preserving strict fail-closed gating.
+  const runtimeAuditPromise = Promise.all([
+    runNodeAuditScript(join(root, 'scripts', 'check_lazy_runtime_bindings.mjs'), 'lazy runtime binding audit'),
+    runNodeAuditScript(join(root, 'scripts', 'check_frontend_tdz.mjs'), 'frontend TDZ audit'),
+  ]);
+  // Prevent unhandled rejection if `readViteAuthoringDigest` or `vite build`
+  // throws before `runtimeAuditPromise` is awaited.
+  runtimeAuditPromise.catch(() => {});
+
   const [authoringDigest, , { manifest: previousManifest, assets: previousAssets }] = await Promise.all([
     readViteAuthoringDigest(),
     mkdir(dirname(liveDir), { recursive: true }),
@@ -307,7 +338,10 @@ async function main() {
   const temporaryDir = await mkdtemp(join(dirname(liveDir), '.vite-build-'));
   try {
     process.env.TOFU_VITE_OUT_DIR = temporaryDir;
-    await build({ configFile: join(root, 'vite.config.mjs') });
+    await Promise.all([
+      build({ configFile: join(root, 'vite.config.mjs') }),
+      runtimeAuditPromise,
+    ]);
     const [catalogAfterBuild, authoringDigestAfterBuild, rawNextManifest] = await Promise.all([
       readI18nCatalog(),
       readViteAuthoringDigest(),

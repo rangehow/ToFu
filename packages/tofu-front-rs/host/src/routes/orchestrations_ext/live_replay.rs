@@ -134,7 +134,21 @@ pub(super) fn publish(
     }
 }
 
-pub(crate) async fn poll_completed(
+#[inline(never)]
+pub(crate) fn poll_completed<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(poll_completed_inner(
+        routes, method, path, query, principal, request_id,
+    ))
+}
+
+async fn poll_completed_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,

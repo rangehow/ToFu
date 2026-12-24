@@ -652,9 +652,27 @@ fn round2(v: f64) -> f64 {
 }
 
 /// Infer creator family cleanly from a model ID or explicit creator hint.
+///
+/// Generic placeholder creator labels (`"custom"`, `"unknown"`, `"other"`,
+/// `"default"`, `"local"`, `"auto"`) are ignored whenever `model_id` itself
+/// identifies a concrete creator family so legacy offerings (e.g.
+/// `custom/deepseek-v4.1-flash-fast`) never masquerade as an independent
+/// creator family in multi-model diversity panels.
 pub fn infer_creator_family(model_id: &str, explicit_creator: Option<&str>) -> String {
-    if let Some(c) = explicit_creator.map(str::trim).filter(|s| !s.is_empty()) {
-        return c.to_ascii_lowercase();
+    let explicit_clean = explicit_creator
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let explicit_is_generic = explicit_clean.as_deref().is_some_and(|c| {
+        matches!(
+            c,
+            "custom" | "unknown" | "other" | "default" | "local" | "auto"
+        )
+    });
+    if let Some(ref c) = explicit_clean {
+        if !explicit_is_generic {
+            return c.clone();
+        }
     }
     let lc = model_id.trim().to_ascii_lowercase();
     let tail = lc.rsplit('/').next().unwrap_or(&lc);
@@ -687,6 +705,18 @@ pub fn infer_creator_family(model_id: &str, explicit_creator: Option<&str>) -> S
         "meta".to_string()
     } else if tail.starts_with("grok") || lc.contains("xai") {
         "xai".to_string()
+    } else if tail.starts_with("step-") || tail.starts_with("stepfun") {
+        "stepfun".to_string()
+    } else if tail.starts_with("longcat") {
+        "meituan".to_string()
+    } else if tail.starts_with("hy3") || tail.starts_with("hy4") || tail.starts_with("hunyuan") {
+        "tencent".to_string()
+    } else if tail.starts_with("doubao") || tail.starts_with("seed-") {
+        "bytedance".to_string()
+    } else if tail.starts_with("mimo") {
+        "xiaomi".to_string()
+    } else if let Some(c) = explicit_clean {
+        c
     } else {
         tail.split(['-', '_', ':'])
             .next()
@@ -1611,5 +1641,29 @@ mod tests {
         });
         assert_eq!(ledger.current_generation, 2);
         assert!(!ledger.current_generation_stalled());
+    }
+
+    #[test]
+    fn infer_creator_family_ignores_generic_placeholders_for_known_models() {
+        assert_eq!(
+            infer_creator_family("deepseek-v4.1-flash-fast", Some("custom")),
+            "deepseek"
+        );
+        assert_eq!(
+            infer_creator_family("kimi-k3.1-pro-fast", Some("unknown")),
+            "moonshot"
+        );
+        assert_eq!(
+            infer_creator_family("step-5-preview", Some("custom")),
+            "stepfun"
+        );
+        assert_eq!(
+            infer_creator_family("deepseek-v4.1-flash-1214", Some("deepseek")),
+            "deepseek"
+        );
+        assert_eq!(
+            infer_creator_family("private-corp-v1", Some("custom")),
+            "custom"
+        );
     }
 }

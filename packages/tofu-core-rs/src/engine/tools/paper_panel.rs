@@ -512,6 +512,17 @@ pub(super) fn discover_local_cli_panel_candidates(
         .flatten()
         .filter_map(|v| v.get("offering_id").and_then(Value::as_str).map(|k| (k, v)))
         .collect();
+    let model_by_key: HashMap<(&str, &str), &Value> = doc
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            let cid = v.get("creator_id").and_then(Value::as_str)?;
+            let mid = v.get("model_id").and_then(Value::as_str)?;
+            Some(((cid, mid), v))
+        })
+        .collect();
 
     let excl = exclude_model_id.map(|s| s.trim().to_ascii_lowercase());
     let req_set: HashSet<String> = requested_models
@@ -520,7 +531,17 @@ pub(super) fn discover_local_cli_panel_candidates(
         .filter(|s| !s.is_empty())
         .collect();
 
-    let mut raw: Vec<LocalCliCandidate> = Vec::new();
+    struct ScoredCliCandidate {
+        cand: LocalCliCandidate,
+        is_auto_admitted: bool,
+        is_speed_premium: u8,
+        is_free_rank: u8,
+        unpriced_rank: u8,
+        price_micros: u64,
+        priority: u64,
+    }
+
+    let mut raw: Vec<ScoredCliCandidate> = Vec::new();
     let mut seen_models: HashSet<String> = HashSet::new();
     for dep in doc
         .get("deployments")
@@ -542,6 +563,7 @@ pub(super) fn discover_local_cli_panel_candidates(
         };
         if conn.get("enabled").and_then(Value::as_bool) == Some(false)
             || off.get("enabled").and_then(Value::as_bool) == Some(false)
+            || off.get("stale").and_then(Value::as_bool) == Some(true)
         {
             continue;
         }
@@ -583,9 +605,31 @@ pub(super) fn discover_local_cli_panel_candidates(
         if model_id.is_empty() || wire_model_id.is_empty() {
             continue;
         }
+        let explicit_creator = off
+            .get("model")
+            .and_then(|m| m.get("creator_id"))
+            .and_then(Value::as_str);
+        let model_val =
+            explicit_creator.and_then(|cid| model_by_key.get(&(cid, model_id)).copied());
+        if req_set.is_empty()
+            && tofu_model_routing::auto_discovery::is_unverified_offering(off, model_val)
+        {
+            continue;
+        }
         // Skip image/audio/embedding-only models
         let ml = model_id.to_ascii_lowercase();
-        if ml.contains("embedding")
+        let off_caps: Vec<String> = off
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if (req_set.is_empty()
+            && tofu_model_routing::auto_discovery::is_chat_picker_excluded(model_id, &off_caps))
+            || ml.contains("embedding")
             || ml.contains("image")
             || ml.contains("audio")
             || ml.contains("tts")
@@ -602,35 +646,94 @@ pub(super) fn discover_local_cli_panel_candidates(
         if !seen_models.insert(ml) {
             continue;
         }
-        let explicit_creator = off
-            .get("model")
-            .and_then(|m| m.get("creator_id"))
-            .and_then(Value::as_str);
         let family = iteration::infer_creator_family(model_id, explicit_creator);
-        raw.push(LocalCliCandidate {
-            model_id: model_id.to_string(),
-            wire_model_id: wire_model_id.to_string(),
-            creator_family: family,
-            provider_id: provider_id.to_string(),
-            driver: driver.to_string(),
-            subscription: subscription.to_string(),
+        let is_auto_admitted = tofu_model_routing::auto_discovery::is_auto_admitted_offering(off);
+        let is_speed_premium = u8::from(tofu_model_routing::traversal::is_speed_premium_candidate(
+            model_id, off, model_val,
+        ));
+        let is_free = off.get("free_tier").and_then(Value::as_bool) == Some(true)
+            || off.get("service_tier").and_then(Value::as_str) == Some("free");
+        let known_price = if is_free {
+            Some(0u64)
+        } else {
+            let extract = |val: Option<&Value>| -> Option<u64> {
+                let pricing = val.and_then(Value::as_object)?;
+                let inp = pricing.get("input").and_then(Value::as_f64)?;
+                let out = pricing.get("output").and_then(Value::as_f64)?;
+                if inp.is_finite() && out.is_finite() && inp >= 0.0 && out >= 0.0 {
+                    Some(((0.85 * inp + 0.15 * out) * 1_000_000.0) as u64)
+                } else {
+                    None
+                }
+            };
+            extract(off.get("actual_pricing"))
+                .or_else(|| model_val.and_then(|m| extract(m.get("list_pricing"))))
+                .or_else(|| {
+                    crate::engine::cost::lookup_model_pricing(model_id, None).map(|p| {
+                        ((0.85 * p.input_per_million + 0.15 * p.output_per_million) * 1_000_000.0)
+                            as u64
+                    })
+                })
+        };
+        let (unpriced_rank, price_micros) = match known_price {
+            Some(p) => (0u8, p),
+            None => (1u8, u64::MAX),
+        };
+        let priority = off
+            .get("priority")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::MAX);
+        raw.push(ScoredCliCandidate {
+            cand: LocalCliCandidate {
+                model_id: model_id.to_string(),
+                wire_model_id: wire_model_id.to_string(),
+                creator_family: family,
+                provider_id: provider_id.to_string(),
+                driver: driver.to_string(),
+                subscription: subscription.to_string(),
+            },
+            is_auto_admitted,
+            is_speed_premium,
+            is_free_rank: u8::from(!is_free),
+            unpriced_rank,
+            price_micros,
+            priority,
+        });
+    }
+
+    if req_set.is_empty() {
+        if raw.iter().any(|c| !c.is_auto_admitted) {
+            raw.retain(|c| !c.is_auto_admitted);
+        }
+        if raw.iter().any(|c| c.is_speed_premium == 0) {
+            raw.retain(|c| c.is_speed_premium == 0);
+        }
+        raw.sort_by_key(|c| {
+            (
+                c.is_speed_premium,
+                c.is_free_rank,
+                c.unpriced_rank,
+                c.price_micros,
+                c.priority,
+                c.cand.model_id.clone(),
+            )
         });
     }
 
     // Prioritize diverse creator families first (Anthropic, Google, DeepSeek, OpenAI, Zhipu, xAI, ...)
     let mut selected = Vec::new();
     let mut seen_fams = HashSet::new();
-    for c in &raw {
-        if seen_fams.insert(c.creator_family.clone()) {
-            selected.push(c.clone());
+    for entry in &raw {
+        if seen_fams.insert(entry.cand.creator_family.clone()) {
+            selected.push(entry.cand.clone());
             if selected.len() >= limit {
                 return selected;
             }
         }
     }
-    for c in raw {
-        if !selected.iter().any(|s| s.model_id == c.model_id) {
-            selected.push(c);
+    for entry in raw {
+        if !selected.iter().any(|s| s.model_id == entry.cand.model_id) {
+            selected.push(entry.cand);
             if selected.len() >= limit {
                 break;
             }
@@ -2360,18 +2463,28 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         .map(|r| r.model_id.to_ascii_lowercase())
         .collect();
     let mut sac_order: Vec<&(String, String, Vec<ResolvedProviderRoute>)> = Vec::new();
+    let is_unrequested_speed_premium = |model_id: &str| {
+        !requested_set.contains(&model_id.to_ascii_lowercase())
+            && tofu_model_routing::creator_identity::is_speed_premium_model_id(model_id)
+    };
     for cand in &candidates {
-        if !tried_models.contains(&cand.0.to_ascii_lowercase()) {
+        if !tried_models.contains(&cand.0.to_ascii_lowercase())
+            && !is_unrequested_speed_premium(&cand.0)
+        {
             sac_order.push(cand);
         }
     }
     for cand in &candidates {
-        if healthy_reviewer_models.contains(&cand.0.to_ascii_lowercase()) {
+        if healthy_reviewer_models.contains(&cand.0.to_ascii_lowercase())
+            && !is_unrequested_speed_premium(&cand.0)
+        {
             sac_order.push(cand);
         }
     }
-    if sac_order.is_empty() {
-        sac_order.extend(candidates.iter());
+    for cand in &candidates {
+        if !sac_order.iter().any(|existing| existing.0 == cand.0) {
+            sac_order.push(cand);
+        }
     }
     let mut sac_result: Option<(String, String, Value)> = None;
     let mut sac_errors: Vec<String> = Vec::new();

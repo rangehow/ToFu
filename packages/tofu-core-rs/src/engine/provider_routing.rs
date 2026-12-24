@@ -847,18 +847,31 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
         let Some(document) = row.get("document").and_then(Value::as_object) else {
             return Ok(None);
         };
+        let models = collect_objects(document.get("models"));
         let weighted_price = |offering: &serde_json::Map<String, Value>,
+                              model_row: Option<&serde_json::Map<String, Value>>,
                               model_id_hint: Option<&str>|
          -> Option<u64> {
-            if let Some(pricing) = offering.get("actual_pricing").and_then(Value::as_object) {
-                if let (Some(input), Some(output)) = (
-                    pricing.get("input").and_then(Value::as_f64),
-                    pricing.get("output").and_then(Value::as_f64),
-                ) {
-                    if input.is_finite() && output.is_finite() && input >= 0.0 && output >= 0.0 {
-                        return Some(((0.85 * input + 0.15 * output) * 1_000_000.0) as u64);
-                    }
+            let extract = |val: Option<&Value>| -> Option<u64> {
+                let pricing = val.and_then(Value::as_object)?;
+                let input = pricing.get("input").and_then(Value::as_f64)?;
+                let output = pricing.get("output").and_then(Value::as_f64)?;
+                if input.is_finite() && output.is_finite() && input >= 0.0 && output >= 0.0 {
+                    Some(((0.85 * input + 0.15 * output) * 1_000_000.0) as u64)
+                } else {
+                    None
                 }
+            };
+            if let Some(price) = extract(offering.get("actual_pricing")) {
+                return Some(price);
+            }
+            if let Some(price) = model_row.and_then(|m| extract(m.get("list_pricing"))) {
+                return Some(price);
+            }
+            if offering.get("free_tier").and_then(Value::as_bool) == Some(true)
+                || offering.get("service_tier").and_then(Value::as_str) == Some("free")
+            {
+                return Some(0);
             }
             let model_id = model_id_hint.or_else(|| {
                 offering
@@ -886,7 +899,20 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                                 mid == target_model || target_model.ends_with(&format!("/{mid}"))
                             })
                 })
-                .filter_map(|off| weighted_price(off, Some(target_model)))
+                .filter_map(|off| {
+                    let m_obj = off.get("model").and_then(Value::as_object);
+                    let cid = m_obj
+                        .and_then(|m| m.get("creator_id"))
+                        .and_then(Value::as_str);
+                    let mid = m_obj
+                        .and_then(|m| m.get("model_id"))
+                        .and_then(Value::as_str);
+                    let mrow = models.iter().find(|m| {
+                        m.get("creator_id").and_then(Value::as_str) == cid
+                            && m.get("model_id").and_then(Value::as_str) == mid
+                    });
+                    weighted_price(off, mrow.copied(), Some(target_model))
+                })
                 .min()
                 .or_else(|| {
                     let pricing = super::cost::lookup_model_pricing(target_model, None)?;
@@ -896,7 +922,6 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     )
                 })
         });
-        let models = collect_objects(document.get("models"));
         let model_has_cheap = |creator_id: &str, model_id: &str| -> bool {
             models.iter().any(|model| {
                 model.get("creator_id").and_then(Value::as_str) == Some(creator_id)
@@ -967,8 +992,8 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 .and_then(Value::as_str)
                 == Some("unverified")
         };
-        // Sort tuple: (auto_admitted_rank: 0=owner/catalog / 1=auto_admitted, unpriced_rank: 0=priced / 1=unpriced, weighted_price, reverse_aa_score, priority, offering_id, model_id)
-        let mut candidates: Vec<(u8, u8, u64, std::cmp::Reverse<u64>, u64, String, String)> =
+        // Sort tuple: (auto_admitted_rank: 0=owner/catalog / 1=auto_admitted, speed_premium_rank: 0=standard / 1=speed-premium, unpriced_rank: 0=priced / 1=unpriced, weighted_price, reverse_aa_score, priority, offering_id, model_id)
+        let mut candidates: Vec<(u8, u8, u8, u64, std::cmp::Reverse<u64>, u64, String, String)> =
             Vec::new();
         for offering in offerings {
             if offering.get("enabled").and_then(Value::as_bool) == Some(false)
@@ -1015,7 +1040,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             if !offering_cheap && !model_has_cheap(creator_id, model_id) {
                 continue;
             }
-            let known_price = weighted_price(offering, Some(model_id));
+            let known_price = weighted_price(offering, model_row.copied(), Some(model_id));
             let (unpriced_rank, price_score) = match known_price {
                 Some(price) => (0u8, price),
                 None => (1u8, u64::MAX),
@@ -1029,6 +1054,11 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             let auto_admitted_rank = u8::from(
                 offering.get("enablement_source").and_then(Value::as_str) == Some("auto_admitted"),
             );
+            let speed_premium_rank = u8::from(
+                tofu_model_routing::creator_identity::is_speed_premium_model_id(model_id)
+                    && offering.get("free_tier").and_then(Value::as_bool) != Some(true)
+                    && offering.get("service_tier").and_then(Value::as_str) != Some("free"),
+            );
             let aa_score = fresh_aa_score_x100(offering, creator_id, model_id);
             let priority = offering
                 .get("priority")
@@ -1036,6 +1066,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 .unwrap_or(u64::MAX);
             candidates.push((
                 auto_admitted_rank,
+                speed_premium_rank,
                 unpriced_rank,
                 price_score,
                 std::cmp::Reverse(aa_score),
@@ -1045,9 +1076,10 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             ));
         }
         candidates.sort_by_key(
-            |(auto_rank, unpriced, price, aa, priority, offering_id, _)| {
+            |(auto_rank, speed_rank, unpriced, price, aa, priority, offering_id, _)| {
                 (
                     *auto_rank,
+                    *speed_rank,
                     *unpriced,
                     *price,
                     *aa,
@@ -1056,7 +1088,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 )
             },
         );
-        for (_, _, _, _, _, offering_id, model_id) in candidates {
+        for (_, _, _, _, _, _, offering_id, model_id) in candidates {
             let lookup = RouteLookup {
                 tenant_id: tenant_id.to_owned(),
                 offering_id: Some(offering_id),
@@ -1169,6 +1201,60 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
         };
         let offerings = collect_objects(document.get("offerings"));
         let models = collect_objects(document.get("models"));
+        let access_provider_by_id: HashMap<&str, &str> =
+            collect_objects(document.get("provider_accesses"))
+                .into_iter()
+                .filter_map(|acc| {
+                    let aid = acc.get("provider_access_id").and_then(Value::as_str)?;
+                    let pid = acc.get("provider_id").and_then(Value::as_str)?;
+                    Some((aid, pid))
+                })
+                .collect();
+        let mut plan_subscription_ids =
+            tofu_model_routing::subscriptions::known_plan_subscription_ids();
+        for acct in collect_objects(document.get("subscription_accounts")) {
+            if acct.get("method").and_then(Value::as_str) == Some("api_key") {
+                if let Some(pid) = acct
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    plan_subscription_ids.insert(pid.to_owned());
+                }
+            }
+        }
+        let weighted_panel_price = |offering: &serde_json::Map<String, Value>,
+                                    model_row: Option<&serde_json::Map<String, Value>>,
+                                    model_id: &str|
+         -> Option<u64> {
+            let extract = |val: Option<&Value>| -> Option<u64> {
+                let pricing = val.and_then(Value::as_object)?;
+                let input = pricing.get("input").and_then(Value::as_f64)?;
+                let output = pricing.get("output").and_then(Value::as_f64)?;
+                if input.is_finite() && output.is_finite() && input >= 0.0 && output >= 0.0 {
+                    Some(((0.85 * input + 0.15 * output) * 1_000_000.0) as u64)
+                } else {
+                    None
+                }
+            };
+            if let Some(price) = extract(offering.get("actual_pricing")) {
+                return Some(price);
+            }
+            if let Some(price) = model_row.and_then(|m| extract(m.get("list_pricing"))) {
+                return Some(price);
+            }
+            if offering.get("free_tier").and_then(Value::as_bool) == Some(true)
+                || offering.get("service_tier").and_then(Value::as_str) == Some("free")
+            {
+                return Some(0);
+            }
+            let pricing = super::cost::lookup_model_pricing(model_id, None)?;
+            Some(
+                ((0.85 * pricing.input_per_million + 0.15 * pricing.output_per_million)
+                    * 1_000_000.0) as u64,
+            )
+        };
         let aa_snapshot = self
             .aa_cache_root
             .clone()
@@ -1180,9 +1266,13 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
 
         struct PanelCandidate {
             is_auto_admitted: bool,
+            is_speed_premium: u8,
             is_local_small: u8,
             is_excluded: u8,
             aa_score_rev: std::cmp::Reverse<u64>,
+            channel_tier: u8,
+            unpriced_rank: u8,
+            price_micros: u64,
             priority: u64,
             family: String,
             creator_id: String,
@@ -1299,12 +1389,32 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             }
             let is_auto_admitted =
                 offering.get("enablement_source").and_then(Value::as_str) == Some("auto_admitted");
-            let is_local_small = offering
-                .get("provider_id")
+            let provider_id = offering
+                .get("provider_access_id")
                 .and_then(Value::as_str)
-                .is_some_and(|p| {
-                    p.starts_with("auto_") || p.contains("vllm") || p.contains("ollama")
-                })
+                .and_then(|aid| access_provider_by_id.get(aid).copied())
+                .or_else(|| offering.get("provider_id").and_then(Value::as_str))
+                .unwrap_or("");
+            let is_speed_premium = u8::from(
+                tofu_model_routing::traversal::is_speed_premium_offering_map(
+                    model_id,
+                    Some(offering),
+                    model_row.copied(),
+                ),
+            );
+            let channel_tier = tofu_model_routing::subscriptions::channel_tier(
+                provider_id,
+                &plan_subscription_ids,
+            );
+            let (unpriced_rank, price_micros) =
+                match weighted_panel_price(offering, model_row.copied(), model_id) {
+                    Some(price) => (0u8, price),
+                    None => (1u8, u64::MAX),
+                };
+            let is_local_small = (!provider_id.is_empty()
+                && (provider_id.starts_with("auto_")
+                    || provider_id.contains("vllm")
+                    || provider_id.contains("ollama")))
                 || lc_mid.contains("7b")
                 || lc_mid.contains("3b")
                 || lc_mid.contains("1.5b");
@@ -1339,9 +1449,13 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             );
             scored.push(PanelCandidate {
                 is_auto_admitted,
+                is_speed_premium,
                 is_local_small: u8::from(is_local_small),
                 is_excluded: u8::from(is_excluded),
                 aa_score_rev: std::cmp::Reverse(aa_score),
+                channel_tier,
+                unpriced_rank,
+                price_micros,
                 priority,
                 family,
                 creator_id: creator_id.to_owned(),
@@ -1358,9 +1472,13 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
         }
         scored.sort_by_key(|c| {
             (
+                c.is_speed_premium,
                 c.is_local_small,
                 c.is_excluded,
                 c.aa_score_rev,
+                c.channel_tier,
+                c.unpriced_rank,
+                c.price_micros,
                 c.priority,
                 c.family.clone(),
                 c.creator_id.clone(),
@@ -1413,8 +1531,10 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 .filter(|r| !r.is_empty())
         };
 
-        // Pass 1: maximize creator family diversity (one strongest model per distinct creator family).
-        for cand in &scored {
+        // Pass 1: maximize creator family diversity across standard (non-speed-premium)
+        // models first so unsolicited panels never pull in expensive `-fast`/`-highspeed`
+        // variants while healthy standard models exist.
+        for cand in scored.iter().filter(|c| c.is_speed_premium == 0) {
             if selected.len() >= max_panel_size {
                 break;
             }
@@ -1432,8 +1552,9 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             }
         }
 
-        // Pass 2: if fewer than `max_panel_size` distinct creator families exist, add distinct models.
-        for cand in &scored {
+        // Pass 2: if fewer than `max_panel_size` distinct standard families exist,
+        // add remaining healthy standard models.
+        for cand in scored.iter().filter(|c| c.is_speed_premium == 0) {
             if selected.len() >= max_panel_size {
                 break;
             }
@@ -1445,6 +1566,27 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             {
                 seen_models.insert(cand.model_id.to_ascii_lowercase());
                 selected.push((cand.model_id.clone(), cand.family.clone(), routes));
+            }
+        }
+
+        // Pass 3: last-resort fallback to speed-premium variants ONLY when zero
+        // healthy standard models resolved (prevents dead-ending an account that
+        // enabled exclusively `-fast` / `-highspeed` models or has all standard
+        // routes circuit-broken).
+        if selected.is_empty() {
+            for cand in scored.iter().filter(|c| c.is_speed_premium != 0) {
+                if selected.len() >= max_panel_size {
+                    break;
+                }
+                if seen_models.contains(&cand.model_id.to_ascii_lowercase()) {
+                    continue;
+                }
+                if let Some(routes) =
+                    resolve_model_routes(&cand.creator_id, &cand.offering_id, &cand.model_id)
+                {
+                    seen_models.insert(cand.model_id.to_ascii_lowercase());
+                    selected.push((cand.model_id.clone(), cand.family.clone(), routes));
+                }
             }
         }
         Ok(selected)
@@ -4770,5 +4912,125 @@ mod tests {
             .expect("some cheap route");
         assert_eq!(chosen, "gpt-5-mini");
         assert!(!routes.is_empty());
+    }
+
+    #[test]
+    fn resolve_diverse_review_panel_excludes_legacy_speed_premium_variants_and_prefers_cheaper_equal_peers(
+    ) {
+        let key = test_fernet_key();
+        let api_secret =
+            seal_secret("sk-panel-price-fast", 7, "sec-1", &key, [19u8; 16], 100).unwrap();
+        let authority = json!({
+            "revision": 5,
+            "document": {
+                "contract_version": MODEL_ROUTING_CONTRACT_VERSION,
+                "revision": 5,
+                "creators": [
+                    {"creator_id": "deepseek", "name": "DeepSeek"},
+                    {"creator_id": "moonshot", "name": "Moonshot"},
+                    {"creator_id": "custom", "name": "Custom"}
+                ],
+                "models": [
+                    {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214", "capabilities": ["text"], "context_window": 1048576, "list_pricing": {"input": 0.15, "output": 0.60, "currency": "USD"}},
+                    {"creator_id": "custom", "model_id": "deepseek-v4.1-flash-fast", "capabilities": ["text"], "context_window": 1000000},
+                    {"creator_id": "moonshot", "model_id": "kimi-k2.7-code", "capabilities": ["text"], "context_window": 262144, "list_pricing": {"input": 0.95, "output": 4.0, "currency": "USD"}},
+                    {"creator_id": "moonshot", "model_id": "kimi-k3.1-pro", "capabilities": ["text"], "context_window": 1048576, "list_pricing": {"input": 2.0, "output": 10.0, "currency": "USD"}},
+                    {"creator_id": "moonshot", "model_id": "kimi-k3.1-pro-fast", "capabilities": ["text"], "context_window": 1048576}
+                ],
+                "providers": [
+                    {"provider_id": "opencode_go", "name": "OpenCode Go", "scope": "owner"}
+                ],
+                "provider_accesses": [
+                    {"provider_access_id": "pa-1", "provider_id": "opencode_go", "enabled": true, "quota_policy": {}}
+                ],
+                "connections": [
+                    {"connection_id": "conn-1", "provider_access_id": "pa-1", "base_url": "https://api.example.com/v1", "protocol": "openai_chat", "enabled": true, "priority": 10, "extra_headers": {}}
+                ],
+                "credentials": [
+                    {
+                        "credential_id": "cred-1",
+                        "provider_access_id": "pa-1",
+                        "kind": "api_key",
+                        "enabled": true,
+                        "secret_reference": "sec-1",
+                        "authorization": {
+                            "connection_ids": ["conn-1"],
+                            "models": [
+                                {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"},
+                                {"creator_id": "custom", "model_id": "deepseek-v4.1-flash-fast"},
+                                {"creator_id": "moonshot", "model_id": "kimi-k2.7-code"},
+                                {"creator_id": "moonshot", "model_id": "kimi-k3.1-pro"},
+                                {"creator_id": "moonshot", "model_id": "kimi-k3.1-pro-fast"}
+                            ]
+                        }
+                    }
+                ],
+                "offerings": [
+                    {"offering_id": "off-ds-fast", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "custom", "model_id": "deepseek-v4.1-flash-fast"}, "capabilities": ["text"], "enabled": true, "priority": 1},
+                    {"offering_id": "off-kimi-fast", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "moonshot", "model_id": "kimi-k3.1-pro-fast"}, "capabilities": ["text"], "enabled": true, "priority": 2},
+                    {"offering_id": "off-kimi-pro", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "moonshot", "model_id": "kimi-k3.1-pro"}, "capabilities": ["text"], "enabled": true, "priority": 10},
+                    {"offering_id": "off-kimi-27", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "moonshot", "model_id": "kimi-k2.7-code"}, "capabilities": ["text"], "enabled": true, "priority": 20},
+                    {"offering_id": "off-ds-std", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"}, "capabilities": ["text"], "enabled": true, "priority": 100}
+                ],
+                "deployments": [
+                    {"deployment_id": "dep-ds-fast", "offering_id": "off-ds-fast", "connection_id": "conn-1", "wire_model_id": "deepseek-v4.1-flash-fast", "identity_confidence": "high", "probe_status": "unprobed"},
+                    {"deployment_id": "dep-kimi-fast", "offering_id": "off-kimi-fast", "connection_id": "conn-1", "wire_model_id": "kimi-k3.1-pro-fast", "identity_confidence": "high", "probe_status": "unprobed"},
+                    {"deployment_id": "dep-kimi-pro", "offering_id": "off-kimi-pro", "connection_id": "conn-1", "wire_model_id": "kimi-k3.1-pro", "identity_confidence": "high", "probe_status": "unprobed"},
+                    {"deployment_id": "dep-kimi-27", "offering_id": "off-kimi-27", "connection_id": "conn-1", "wire_model_id": "kimi-k2.7-code", "identity_confidence": "high", "probe_status": "unprobed"},
+                    {"deployment_id": "dep-ds-std", "offering_id": "off-ds-std", "connection_id": "conn-1", "wire_model_id": "deepseek-v4.1-flash", "identity_confidence": "high", "probe_status": "unprobed"}
+                ],
+                "revocation_history": []
+            }
+        });
+        let store = MockModelRoutingStore::new(7, Some(authority), vec![("sec-1", api_secret)]);
+        let resolver = StorageProviderResolver::new(store, SecretKeySource::Explicit(key));
+
+        // 1. Auto-panel omits legacy `enablement_source: null` `-fast` offerings even when
+        //    max_panel_size > standard count, and ranks cheaper priced peers ahead of costlier
+        //    equal-AA peers (`deepseek-v4.1-flash-1214` < `kimi-k2.7-code` < `kimi-k3.1-pro`).
+        let panel = resolver
+            .resolve_diverse_review_panel_routes(7, "default", None, &[], 16)
+            .expect("auto panel resolves");
+        let ids: Vec<&str> = panel.iter().map(|(m, _, _)| m.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "deepseek-v4.1-flash-1214",
+                "kimi-k2.7-code",
+                "kimi-k3.1-pro"
+            ]
+        );
+
+        // 2. Explicit request for a `-fast` model is still strictly honored.
+        let explicit = resolver
+            .resolve_diverse_review_panel_routes(
+                7,
+                "default",
+                None,
+                &["kimi-k3.1-pro-fast".to_owned()],
+                4,
+            )
+            .expect("explicit -fast panel resolves");
+        let explicit_ids: Vec<&str> = explicit.iter().map(|(m, _, _)| m.as_str()).collect();
+        assert_eq!(explicit_ids, vec!["kimi-k3.1-pro-fast"]);
+
+        // 3. When every standard model is circuit-broken, Pass 3 gracefully falls back to `-fast`.
+        let cb = ProviderCircuitBreaker::new(1, std::time::Duration::from_secs(60));
+        for (_, _, routes) in &panel {
+            for r in routes {
+                let target = WireEndpointTarget::from_resolved(r.clone(), 1);
+                cb.record_transient_failure_for_owner(7, &target.endpoint_key());
+            }
+        }
+        let degraded = resolver
+            .resolve_diverse_review_panel_routes_with_health(7, "default", None, &[], 4, Some(&cb))
+            .expect("degraded panel resolves");
+        assert!(
+            !degraded.is_empty()
+                && degraded
+                    .iter()
+                    .all(|(m, _, _)| tofu_model_routing::creator_identity::is_speed_premium_model_id(m)),
+            "expected speed-premium last-resort fallback when all standard routes are open, got {degraded:?}"
+        );
     }
 }

@@ -783,6 +783,106 @@ pub(crate) fn share_roots_from(cfg: &Config) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// Stat fingerprint `(mtime, byte_len)` of `desktop_agent.json` for external hot-reload checks.
+pub fn config_file_stamp() -> Option<(std::time::SystemTime, u64)> {
+    std::fs::metadata(config_path())
+        .ok()
+        .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())))
+}
+
+/// Validate a user-supplied share-root alias name (rejects empty, traversal, separators, control chars).
+pub fn validate_share_root_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("share root name must not be empty".into());
+    }
+    if name.chars().count() > 128 {
+        return Err("share root name exceeds 128 characters".into());
+    }
+    if name == "."
+        || name == ".."
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.chars().any(char::is_control)
+    {
+        return Err(format!("invalid share root name: {name:?}"));
+    }
+    Ok(name.to_owned())
+}
+
+/// Atomically add one validated directory to `share_roots`, refusing missing/non-dir
+/// paths, unsafe names, and duplicate names or canonical paths.
+pub fn add_share_root(raw_name: &str, raw_path: &str) -> Result<Vec<Value>, String> {
+    let name = validate_share_root_name(raw_name)?;
+    let trimmed_path = raw_path.trim();
+    if trimmed_path.is_empty() || trimmed_path.chars().any(char::is_control) {
+        return Err("share root path must be a non-empty valid directory path".into());
+    }
+    let expanded = expand_user(trimmed_path);
+    let meta = fs::metadata(&expanded).map_err(|err| {
+        format!(
+            "share root directory unavailable ({}): {err}",
+            expanded.display()
+        )
+    })?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "share root path is not a directory: {}",
+            expanded.display()
+        ));
+    }
+    let canonical = fs::canonicalize(&expanded).unwrap_or(expanded);
+    let canonical_str = canonical.to_string_lossy().into_owned();
+
+    update(
+        |cfg| -> Result<Vec<Value>, String> {
+            let mut roots = share_roots_from(cfg);
+            for existing in &roots {
+                let Some(existing_name) = existing.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if existing_name == name {
+                    return Err(format!("share root {name:?} already exists"));
+                }
+                if let Some(existing_path) = existing.get("path").and_then(Value::as_str) {
+                    let existing_canon = fs::canonicalize(expand_user(existing_path))
+                        .unwrap_or_else(|_| expand_user(existing_path));
+                    if existing_canon == canonical {
+                        return Err(format!(
+                            "directory {} is already shared as {existing_name:?}",
+                            canonical.display()
+                        ));
+                    }
+                }
+            }
+            roots.push(json!({"name": name, "path": canonical_str}));
+            cfg.insert("share_roots".into(), Value::Array(roots.clone()));
+            Ok(roots)
+        },
+        Result::is_ok,
+    )?
+}
+
+/// Atomically remove a share root by `name`; returns `(removed, remaining_roots)`.
+pub fn remove_share_root(raw_name: &str) -> Result<(bool, Vec<Value>), String> {
+    let name = validate_share_root_name(raw_name)?;
+    update(
+        |cfg| {
+            let mut roots = share_roots_from(cfg);
+            let before = roots.len();
+            roots.retain(|entry| entry.get("name").and_then(Value::as_str) != Some(name.as_str()));
+            let removed = roots.len() != before;
+            if removed {
+                cfg.insert("share_roots".into(), Value::Array(roots.clone()));
+            }
+            (removed, roots)
+        },
+        |(removed, _)| *removed,
+    )
+}
+
 /// Change one public web export without changing the node's egress ceiling.
 pub(crate) fn set_public_web_shared(
     share: &tofu_resource_fabric::network::public_page::PublicWebShare,
@@ -851,6 +951,9 @@ pub(crate) fn set_network_export(
     )?
     .map_err(str::to_owned)
 }
+
+#[cfg(test)]
+pub(crate) static TEST_CONFIG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -1071,5 +1174,73 @@ mod tests {
         drop(f);
         assert_eq!(load_at(&huge)["agent_id"], json!(""));
         assert!(update_at(huge, |_| (), |_| false).is_err());
+    }
+
+    #[test]
+    fn share_root_validation_add_and_remove_enforce_safety_and_dedup() {
+        let _guard = TEST_CONFIG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(validate_share_root_name("  work-1 ").unwrap(), "work-1");
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "c:d",
+            "a\nb",
+        ] {
+            assert!(
+                validate_share_root_name(bad).is_err(),
+                "expected invalid name: {bad:?}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_file = dir.path().join("desktop_agent.json");
+        let root_a = dir.path().join("projects");
+        let root_b = dir.path().join("papers");
+        let regular_file = dir.path().join("notes.txt");
+        fs::create_dir(&root_a).unwrap();
+        fs::create_dir(&root_b).unwrap();
+        fs::write(&regular_file, "hello").unwrap();
+
+        let prev = std::env::var_os("TOFU_DESKTOP_CONFIG");
+        std::env::set_var("TOFU_DESKTOP_CONFIG", &cfg_file);
+
+        // Missing directory and regular file are rejected.
+        assert!(add_share_root("missing", &dir.path().join("nope").to_string_lossy()).is_err());
+        assert!(add_share_root("file", &regular_file.to_string_lossy()).is_err());
+
+        // Valid directory persists atomically.
+        let roots = add_share_root("proj", &root_a.to_string_lossy()).unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0]["name"], json!("proj"));
+
+        // Duplicate name or duplicate canonical path rejected.
+        assert!(add_share_root("proj", &root_b.to_string_lossy()).is_err());
+        assert!(add_share_root("proj2", &root_a.to_string_lossy()).is_err());
+
+        // Second distinct root succeeds.
+        let roots2 = add_share_root("papers", &root_b.to_string_lossy()).unwrap();
+        assert_eq!(roots2.len(), 2);
+
+        // Removing existing vs nonexistent root.
+        let (removed, remaining) = remove_share_root("proj").unwrap();
+        assert!(removed);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["name"], json!("papers"));
+
+        let (removed_again, remaining_again) = remove_share_root("proj").unwrap();
+        assert!(!removed_again);
+        assert_eq!(remaining_again.len(), 1);
+
+        match prev {
+            Some(v) => std::env::set_var("TOFU_DESKTOP_CONFIG", v),
+            None => std::env::remove_var("TOFU_DESKTOP_CONFIG"),
+        }
     }
 }

@@ -333,12 +333,19 @@ class MainActivity : ComponentActivity() {
         // payload as the Activity's recreation initializer.
         intent.data = null
         if (!::vm.isInitialized) { diag.record("W", "DeepLink", "ignored while startup failed"); return }
-        val connect = DeepLink.parse(payload) ?: run {
-            diag.record("W", "DeepLink", "invalid or credential-bearing connect link")
-            vm.rejectConnectLink()
-            return
+        when (val outcome = DeepLink.inspect(payload)) {
+            is DeepLink.Outcome.Valid -> {
+                diag.record("I", "DeepLink", "connect ${com.tofu.client.session.ClientReport.safeUrl(outcome.connect.url)}")
+                vm.startAdd(outcome.connect.url, outcome.connect.alias)
+            }
+            DeepLink.Outcome.DesktopPairLink -> {
+                diag.record("W", "DeepLink", "desktop pair link opened on mobile")
+                vm.rejectConnectLink(getString(R.string.toast_desktop_pair_link))
+            }
+            DeepLink.Outcome.Invalid -> {
+                diag.record("W", "DeepLink", "invalid or credential-bearing connect link")
+                vm.rejectConnectLink()
+            }
         }
-        diag.record("I", "DeepLink", "connect ${com.tofu.client.session.ClientReport.safeUrl(connect.url)}")
-        vm.startAdd(connect.url, connect.alias)
     }
 }

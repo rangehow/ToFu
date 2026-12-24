@@ -229,6 +229,76 @@ setRuntimeService('_setModelCatalogSearchOwner', setModelCatalogSearch);
 setRuntimeService('_destroyModelCatalogPanel', destroyModelCatalogPanel);
 setRuntimeService('_invalidateModelCatalogAaScores', invalidateModelCatalogAaScores);
 
+// Capability & Authorization Center and Multi-Client Center stay lazily loaded
+// behind dynamic imports so startup bundle cost remains unaffected.
+let accessCenterModule: Promise<typeof import('./settings/access-center')> | null = null;
+let accessCenterGeneration = 0;
+
+function ensureAccessCenter() {
+  if (!accessCenterModule) {
+    accessCenterModule = import('./settings/access-center').catch((err) => {
+      accessCenterModule = null;
+      throw err;
+    });
+  }
+  return accessCenterModule;
+}
+
+const populateAccessTabLazy = (): void => {
+  const gen = ++accessCenterGeneration;
+  void ensureAccessCenter().then((owner) => {
+    if (gen !== accessCenterGeneration) return;
+    return owner.populateAccessTab();
+  }).catch((err) => {
+    console.warn('[Settings] failed to load access center', err);
+  });
+};
+
+const destroyAccessTabLazy = (): void => {
+  accessCenterGeneration += 1;
+  if (!accessCenterModule) return;
+  void accessCenterModule.then((owner) => owner.destroyAccessTab()).catch(() => {});
+};
+
+featureRegistry._populateAccessTab = populateAccessTabLazy;
+featureRegistry._destroyAccessTab = destroyAccessTabLazy;
+setRuntimeService('_populateAccessTab', populateAccessTabLazy);
+setRuntimeService('_destroyAccessTab', destroyAccessTabLazy);
+
+let clientsCenterModule: Promise<typeof import('./settings/clients-center')> | null = null;
+let clientsCenterGeneration = 0;
+
+function ensureClientsCenter() {
+  if (!clientsCenterModule) {
+    clientsCenterModule = import('./settings/clients-center').catch((err) => {
+      clientsCenterModule = null;
+      throw err;
+    });
+  }
+  return clientsCenterModule;
+}
+
+const populateClientsTabLazy = (): void => {
+  const gen = ++clientsCenterGeneration;
+  void ensureClientsCenter().then((owner) => {
+    if (gen !== clientsCenterGeneration) return;
+    return owner.populateClientsTab();
+  }).catch((err) => {
+    console.warn('[Settings] failed to load clients center', err);
+  });
+};
+
+const destroyClientsTabLazy = (): void => {
+  clientsCenterGeneration += 1;
+  if (!clientsCenterModule) return;
+  void clientsCenterModule.then((owner) => owner.destroyClientsTab()).catch(() => {});
+};
+
+featureRegistry._populateClientsTab = populateClientsTabLazy;
+featureRegistry._destroyClientsTab = destroyClientsTabLazy;
+setRuntimeService('_populateClientsTab', populateClientsTabLazy);
+setRuntimeService('_destroyClientsTab', destroyClientsTabLazy);
+
 for (const name of [
   '_destroyPrivateHosts', '_destroyBrowserAccess',
   '_destroySpeechTab',

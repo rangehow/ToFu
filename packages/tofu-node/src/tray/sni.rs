@@ -124,8 +124,17 @@ pub fn run(tray: Arc<Tray>) -> Result<(), String> {
     tray.set_refresh(Box::new(move || {
         refresh.update(|_| {});
     }));
+    let shutdown_handle = handle.clone();
+    let main_thread = std::thread::current();
+    let quit_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let quit_signal = Arc::clone(&quit_flag);
+    tray.set_quit(Box::new(move || {
+        quit_signal.store(true, std::sync::atomic::Ordering::SeqCst);
+        shutdown_handle.shutdown();
+        main_thread.unpark();
+    }));
     log::info("Tray running (StatusNotifierItem)");
-    while !handle.is_closed() {
+    while !quit_flag.load(std::sync::atomic::Ordering::SeqCst) && !handle.is_closed() {
         std::thread::park();
     }
     Ok(())

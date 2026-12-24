@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { featureRegistry } from '../../feature-registry';
 import { beginSettingsReadSession, retireSettingsReads } from './panel-read-session';
 import { renderClientAccess } from './client-access';
 
@@ -70,6 +71,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  delete featureRegistry.closeSettings;
   Object.defineProperty(URL, 'createObjectURL', {
     configurable: true,
     writable: true,
@@ -81,6 +83,7 @@ afterEach(() => {
     value: originalRevokeObjectURL,
   });
   document.body.innerHTML = '';
+  history.replaceState(null, '', '/');
 });
 
 describe('renderClientAccess', () => {
@@ -89,7 +92,7 @@ describe('renderClientAccess', () => {
     expect(remoteAccessStatus).not.toHaveBeenCalled();
   });
 
-  describe('webBase validation', () => {
+  describe('webBase validation and localhost empty state', () => {
     it.each([
       // Loopback IPv4 (127.0.0.0/8) and alternate forms normalized by WHATWG URL
       ['IPv4 loopback', 'http://127.0.0.1:15000'],
@@ -140,28 +143,46 @@ describe('renderClientAccess', () => {
       ['ftp scheme', 'ftp://example.com/'],
       ['ws scheme', 'wss://example.com/'],
       ['malformed URL', 'not a url'],
-    ])('rejects %s (%s)', async (_label, url) => {
+    ])('rejects %s (%s) and renders actionable local-only guidance', async (_label, url) => {
       const panel = await renderWithStatus({ lan: { url } });
-      expect(panel.hidden).toBe(true);
-      expect(panel.textContent).toBe('');
+      expect(panel.hidden).toBe(false);
+      expect(panel.dataset.clientAccessState).toBe('local-only');
+      expect(panel.querySelector('code')).toBeNull();
+      expect(panel.querySelector('img')).toBeNull();
+      expect(panel.textContent).toContain('settings.clientLocalOnlyHint');
+      expect(panel.querySelector('[data-client-open-remote="true"]')).not.toBeNull();
+    });
+
+    it('opens Remote Access overlay when clicking the local-only action button', async () => {
+      const closeSettings = vi.fn();
+      featureRegistry.closeSettings = closeSettings;
+      const panel = await renderWithStatus({});
+      const btn = panel.querySelector<HTMLButtonElement>('[data-client-open-remote="true"]')!;
+      btn.click();
+      expect(closeSettings).toHaveBeenCalledOnce();
+      expect(location.hash).toBe('#/resources/remote');
     });
 
     it.each([
-      ['public hostname', 'https://example.com', 'https://example.com/#/resources'],
-      ['hostname containing localhost', 'https://localhost.example.com/', 'https://localhost.example.com/#/resources'],
-      ['hostname starting with 127.', 'https://127.example.com/', 'https://127.example.com/#/resources'],
-      ['LAN IPv4', 'http://192.168.1.42:15000', 'http://192.168.1.42:15000/#/resources'],
-      ['public IPv6', 'https://[2001:4860:4860::8888]', 'https://[2001:4860:4860::8888]/#/resources'],
-      ['mapped IPv6 public 1.1.1.1', 'https://[::ffff:1.1.1.1]', 'https://[::ffff:101:101]/#/resources'],
-      ['mapped IPv6 just below 127/8', 'https://[::ffff:7eff:ffff]', 'https://[::ffff:7eff:ffff]/#/resources'],
-      ['mapped IPv6 just above 127/8', 'https://[::ffff:8000:0]', 'https://[::ffff:8000:0]/#/resources'],
-      ['mapped IPv6 LAN', 'http://[::ffff:10.0.0.1]:15000', 'http://[::ffff:a00:1]:15000/#/resources'],
-      ['SIIT prefix (not IPv4-mapped)', 'https://[::ffff:0:0:0]', 'https://[::ffff:0:0:0]/#/resources'],
-      ['IPv6 ::2', 'https://[::2]', 'https://[::2]/#/resources'],
-    ])('accepts %s (%s)', async (_label, url, expected) => {
+      ['public hostname', 'https://example.com', 'https://example.com/'],
+      ['hostname containing localhost', 'https://localhost.example.com/', 'https://localhost.example.com/'],
+      ['hostname starting with 127.', 'https://127.example.com/', 'https://127.example.com/'],
+      ['LAN IPv4', 'http://192.168.1.42:15000', 'http://192.168.1.42:15000/'],
+      ['public IPv6', 'https://[2001:4860:4860::8888]', 'https://[2001:4860:4860::8888]/'],
+      ['mapped IPv6 public 1.1.1.1', 'https://[::ffff:1.1.1.1]', 'https://[::ffff:101:101]/'],
+      ['mapped IPv6 just below 127/8', 'https://[::ffff:7eff:ffff]', 'https://[::ffff:7eff:ffff]/'],
+      ['mapped IPv6 just above 127/8', 'https://[::ffff:8000:0]', 'https://[::ffff:8000:0]/'],
+      ['mapped IPv6 LAN', 'http://[::ffff:10.0.0.1]:15000', 'http://[::ffff:a00:1]:15000/'],
+      ['SIIT prefix (not IPv4-mapped)', 'https://[::ffff:0:0:0]', 'https://[::ffff:0:0:0]/'],
+      ['IPv6 ::2', 'https://[::2]', 'https://[::2]/'],
+    ])('accepts %s (%s) defaulting to Chat (/) and toggling to Resources', async (_label, url, expected) => {
       const panel = await renderWithStatus({ lan: { url } });
       expect(panel.hidden).toBe(false);
+      expect(panel.dataset.clientAccessState).toBe('ready');
       expect(panel.querySelector('code')?.textContent).toBe(expected);
+      const resBtn = panel.querySelector<HTMLButtonElement>('[data-client-dest="resources"]')!;
+      resBtn.click();
+      expect(panel.querySelector('code')?.textContent).toBe(`${expected}#/resources`);
     });
 
     it('rejects unnormalized, unbracketed, uppercase, and dotted-quad IPv6 hostnames directly', async () => {
@@ -198,7 +219,8 @@ describe('renderClientAccess', () => {
       ]) {
         overrides.set(probe, blocked);
         const panel = await renderWithStatus({ lan: { url: probe } });
-        expect(panel.hidden, `expected hostname ${blocked} to be rejected`).toBe(true);
+        expect(panel.dataset.clientAccessState, `expected hostname ${blocked} to be rejected`).toBe('local-only');
+        expect(panel.querySelector('code')).toBeNull();
       }
 
       for (const allowed of [
@@ -210,16 +232,18 @@ describe('renderClientAccess', () => {
       ]) {
         overrides.set(probe, allowed);
         const panel = await renderWithStatus({ lan: { url: probe } });
-        expect(panel.hidden, `expected hostname ${allowed} to be accepted`).toBe(false);
+        expect(panel.dataset.clientAccessState, `expected hostname ${allowed} to be accepted`).toBe('ready');
       }
     });
   });
 
   describe('shortcuts and deferred revokeObjectURL', () => {
-    it('escapes .webloc XML, writes CRLF .url without injected lines, and defers revokeObjectURL', async () => {
+    it('escapes .webloc XML, writes CRLF .url without injected lines, reflects selected destination, and defers revokeObjectURL', async () => {
       const panel = await renderWithStatus({
         lan: { url: "https://example.com/a&b'c<d>\"e/\r\nIconFile=evil" },
       });
+      const resBtn = panel.querySelector<HTMLButtonElement>('[data-client-dest="resources"]')!;
+      resBtn.click();
       const expectedUrl = "https://example.com/a&b'c%3Cd%3E%22e/IconFile=evil#/resources";
       expect(panel.querySelector('code')?.textContent).toBe(expectedUrl);
 
@@ -287,7 +311,6 @@ describe('renderClientAccess', () => {
       vi.useFakeTimers();
       const winButton = [...panel.querySelectorAll('button')]
         .find(b => b.textContent === 'settings.clientShortcut:Windows')!;
-      // Native DOM dispatch catches listener errors and reports them via window error event.
       const errors: unknown[] = [];
       const onError = (event: ErrorEvent) => {
         event.preventDefault();
@@ -316,7 +339,7 @@ describe('renderClientAccess', () => {
         connect: { url: 'https://tunnel.example.com/', web_qr: pngA },
         lan: { url: 'http://192.168.1.5:15000/', web_qr: pngB },
       });
-      expect(panel.querySelector('code')?.textContent).toBe('https://proxy.example.com/#/resources');
+      expect(panel.querySelector('code')?.textContent).toBe('https://proxy.example.com/');
       expect(panel.querySelector('img')).toBeNull();
       expect(panel.querySelector('strong')).toBeNull();
     });
@@ -327,7 +350,7 @@ describe('renderClientAccess', () => {
         runtime: { state: 'running' },
         connect: { url: 'https://proxy.example.com/', web_qr: pngA },
       });
-      expect(panel.querySelector('code')?.textContent).toBe('https://proxy.example.com/tofu/#/resources');
+      expect(panel.querySelector('code')?.textContent).toBe('https://proxy.example.com/tofu/');
       expect(panel.querySelector('img')).toBeNull();
     });
 
@@ -338,7 +361,7 @@ describe('renderClientAccess', () => {
         connect: { url: 'https://tunnel.example.com/', web_qr: pngA },
         lan: { url: 'http://192.168.1.5:15000', web_qr: pngB },
       });
-      expect(panel.querySelector('code')?.textContent).toBe('http://192.168.1.5:15000/#/resources');
+      expect(panel.querySelector('code')?.textContent).toBe('http://192.168.1.5:15000/');
       expect(panel.querySelector('img')?.getAttribute('src')).toBe(pngB);
       expect(panel.querySelector('strong')?.textContent).toBe('settings.clientScanLan');
     });
@@ -349,7 +372,7 @@ describe('renderClientAccess', () => {
         connect: { url: 'https://tunnel.example.com/', web_qr: pngA },
         lan: { url: 'http://192.168.1.5:15000', web_qr: pngB },
       });
-      expect(panel.querySelector('code')?.textContent).toBe('https://tunnel.example.com/#/resources');
+      expect(panel.querySelector('code')?.textContent).toBe('https://tunnel.example.com/');
       expect(panel.querySelector('img')?.getAttribute('src')).toBe(pngA);
       expect(panel.querySelector('strong')?.textContent).toBe('settings.clientScan');
     });
@@ -360,7 +383,7 @@ describe('renderClientAccess', () => {
         connect: { url: 'https://tunnel.example.com/', web_qr: pngA },
         lan: { url: 'http://192.168.1.5:15000', web_qr: 'data:image/svg+xml;base64,PHN2Zz4=' },
       });
-      expect(panel.querySelector('code')?.textContent).toBe('http://192.168.1.5:15000/#/resources');
+      expect(panel.querySelector('code')?.textContent).toBe('http://192.168.1.5:15000/');
       expect(panel.querySelector('img')).toBeNull();
     });
 
@@ -370,7 +393,7 @@ describe('renderClientAccess', () => {
         connect: { url: 'http://[::ffff:127.0.0.1]:15000', web_qr: pngA },
         lan: { url: 'http://192.168.1.5:15000', web_qr: pngB },
       });
-      expect(panel.querySelector('code')?.textContent).toBe('http://192.168.1.5:15000/#/resources');
+      expect(panel.querySelector('code')?.textContent).toBe('http://192.168.1.5:15000/');
       expect(panel.querySelector('img')?.getAttribute('src')).toBe(pngB);
     });
   });
@@ -390,13 +413,13 @@ describe('renderClientAccess', () => {
 
       second.resolve({ lan: { url: 'https://fresh.example.com/' } });
       await flushMicrotasks();
-      expect(panel.querySelector('code')?.textContent).toBe('https://fresh.example.com/#/resources');
+      expect(panel.querySelector('code')?.textContent).toBe('https://fresh.example.com/');
 
       first.resolve({
         lan: { url: 'https://stale.example.com/', web_qr: 'data:image/png;base64,STALE' },
       });
       await flushMicrotasks();
-      expect(panel.querySelector('code')?.textContent).toBe('https://fresh.example.com/#/resources');
+      expect(panel.querySelector('code')?.textContent).toBe('https://fresh.example.com/');
       expect(panel.querySelector('img')).toBeNull();
     });
 
@@ -417,7 +440,7 @@ describe('renderClientAccess', () => {
       first.reject(new Error('network abort'));
       await flushMicrotasks();
       expect(panel.hidden).toBe(false);
-      expect(panel.querySelector('code')?.textContent).toBe('https://fresh.example.com/#/resources');
+      expect(panel.querySelector('code')?.textContent).toBe('https://fresh.example.com/');
     });
 
     it('skips fetching when retired before the devices client module resolves', async () => {

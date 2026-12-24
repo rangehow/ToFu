@@ -132,16 +132,28 @@ pub(super) async fn handle_desktop_node_remove(
     let Some(owner) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
+    let tenant = tenant_id_str(principal);
     let (node, version) = match read_node_row(routes, owner, node_id).await {
         Ok(Some(row)) => row,
-        Ok(None) => return Some(v4_not_found(method, "node not found", path, request_id)),
+        Ok(None) => {
+            if live_process_agent(routes, owner, &tenant, node_id, now_seconds()).is_some() {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::CONFLICT,
+                    "in_process_node_cannot_be_removed",
+                    "The in-process node of the packaged desktop app cannot be removed.",
+                    path,
+                    request_id,
+                ));
+            }
+            return Some(v4_not_found(method, "node not found", path, request_id));
+        }
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
     use tofu_contracts::desktop_pairing::NodeCredentialSlot;
     let slot = NodeCredentialSlot::Primary;
     let credential = slot.credential(&node).expect("validated node credential");
-    let detach =
-        desktop_node_detachment(node_id, credential, version, tenant_id_str(principal), slot);
+    let detach = desktop_node_detachment(node_id, credential, version, tenant, slot);
     let credential = detach.credential_id.clone();
     Some(
         match detach_desktop_tokens(routes, owner, detach, method, path, request_id).await {

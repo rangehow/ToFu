@@ -660,12 +660,13 @@ impl LicenseStore {
         {
             let _lock = self.admin_mutation_lock();
             let _file_lock = self.lock_registry()?;
-            if !revoked
-                && self
-                    .read_issued_records()?
-                    .iter()
-                    .any(|r| r.license_id == clean_id && r.refunded_at.is_some())
-            {
+            let issued = self.read_issued_records()?;
+            let Some(record) = issued.iter().find(|r| r.license_id == clean_id) else {
+                return Err(AdminError::InvalidInput(format!(
+                    "unknown license_id: {clean_id}"
+                )));
+            };
+            if !revoked && record.refunded_at.is_some() {
                 return Err(AdminError::InvalidInput(
                     "Refunded licenses cannot be restored".into(),
                 ));
@@ -1535,6 +1536,26 @@ mod tests {
                 .read_registry_list("revoked.json")
                 .expect_err("oversized revoked"),
             "revoked",
+        );
+    }
+
+    #[test]
+    fn admin_set_revoked_rejects_unknown_license_id_without_mutating_revoked_list() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = LicenseStore::new(dir.path(), vec![]);
+        store.init_issuer_key(false, 100).expect("init issuer");
+
+        assert!(matches!(
+            store.admin_set_revoked("lic_nonexistent", true, 101),
+            Err(AdminError::InvalidInput(ref msg)) if msg.contains("unknown license_id")
+        ));
+        assert!(matches!(
+            store.admin_set_revoked("lic_nonexistent", false, 101),
+            Err(AdminError::InvalidInput(ref msg)) if msg.contains("unknown license_id")
+        ));
+        assert!(
+            !store.root_dir().join("revoked.json").exists(),
+            "revoked.json must not be created or mutated for unknown license_id"
         );
     }
 }

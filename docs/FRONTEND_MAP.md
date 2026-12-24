@@ -127,16 +127,16 @@ New or rewritten interactive UI goes here (`defineSurface` + `frontend/src/ui/li
 
 ## Settings Panel Fragments (`frontend/src/settings-panels/`)
 
-All 27 panel fragments are authored here and published verbatim to `static/settings_panels/` by `npm run generate:settings-panels`:
+All 29 panel fragments are authored here and published verbatim to `static/settings_panels/` by `npm run generate:settings-panels`:
 
-`advanced`, `api`, `database`, `devices`, `edition`, `feishu`, `general`, `github`, `integrations`, `knowledge`, `mcp`, `messaging`, `models`, `network`, `oauth`, `preferences`, `preset`, `qq`, `search`, `skills`, `speech`, `telegram`, `tools`, `translate`, `webhook`, `wechat`, `wecom`
+`access`, `advanced`, `api`, `clients`, `database`, `devices`, `edition`, `feishu`, `general`, `github`, `integrations`, `knowledge`, `mcp`, `messaging`, `models`, `network`, `oauth`, `preferences`, `preset`, `qq`, `search`, `skills`, `speech`, `telegram`, `tools`, `translate`, `webhook`, `wechat`, `wecom`
 
 ## Stylesheet Architecture & Budgets
 
 | Sheet | Source Manifest | Critical Sections | Deferred Feature Sections | Frozen Legacy SHA Copies |
 | --- | --- | --- | --- | --- |
 | `static/styles.css` | `frontend/src/styles/application/manifest.json` | 95 | 100 | 0 |
-| `frontend/src/styles/settings/settings.generated.css` (Vite lazy chunk) | `frontend/src/styles/settings/manifest.json` | 18 | 0 | 0 |
+| `frontend/src/styles/settings/settings.generated.css` (Vite lazy chunk) | `frontend/src/styles/settings/manifest.json` | 19 | 0 | 0 |
 
 See `frontend/src/styles/application/AGENTS.md` for the domain-to-file cascade map and `docs/DESIGN_SYSTEM.md` for tokens and `30-ui-kit.css` (`frontend/src/ui/index.ts` imperative / `frontend/src/ui/lit.ts` declarative).
 

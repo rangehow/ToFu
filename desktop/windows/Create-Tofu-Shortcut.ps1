@@ -168,7 +168,7 @@ if ($Autostart) {
     if (-not (Test-Path -LiteralPath $NodeExe)) {
         throw "tofu-node.exe not found at $NodeExe"
     }
-    & $NodeExe autostart --enable
+    & $NodeExe autostart --enable --app-path "$LauncherExe" --arg "--no-browser" --cwd "$BundleRoot"
     if ($LASTEXITCODE -ne 0) {
         throw "tofu-node.exe autostart --enable failed with exit code $LASTEXITCODE"
     }

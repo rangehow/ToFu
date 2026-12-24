@@ -5,6 +5,8 @@
 # Subcommands:
 #   scripts/package_release.sh bundle --platform <KEY> --version <VER> --out <DIR>
 #       [--profile dist|release] [--bin-dir DIR] [--min-glibc VER]
+#       [--skip-frontend-archive --frontend-sha256 <SHA256>]
+#   scripts/package_release.sh bundle --frontend-only --version <VER> --out <DIR>
 #   scripts/package_release.sh manifest --version <VER> --tag <TAG> --in-dir <DIR>
 #       --out <MANIFEST_JSON> [--channel stable|beta|nightly] [--mirror URL]...
 #       [--rollout 0-100] [--min-supported VER] [--sign-secret PATH] [--tofu-bin PATH]
@@ -29,8 +31,117 @@ file_size_of() {
   fi
 }
 
+stage_pruned_frontend() {
+  local fe_stage="$1"
+  command -v node >/dev/null 2>&1 || {
+    echo "missing required tool 'node': cannot assert frontend bundle digest" >&2
+    exit 1
+  }
+  local digest_tool="$ROOT/scripts/frontend_bundle_digest.mjs"
+  [[ -f "$digest_tool" ]] || {
+    echo "missing required frontend digest tool: $digest_tool" >&2
+    exit 1
+  }
+  local src_digest
+  src_digest="$(node "$digest_tool" --project "$ROOT")"
+
+  rm -rf "$fe_stage"
+  mkdir -p "$fe_stage/static/vite"
+  [[ -f "$ROOT/index.html" ]] && cp -a "$ROOT/index.html" "$fe_stage/"
+
+  [[ -d "$ROOT/static" && -f "$ROOT/static/vite/manifest.json" ]] || {
+    echo "missing built frontend under static/vite/manifest.json" >&2
+    exit 1
+  }
+  for entry in "$ROOT"/static/*; do
+    local base
+    base="$(basename "$entry")"
+    case "$base" in
+      vite|.vite-build-*|.vite-restore-*|.vite-old-*|styles-*.css) continue ;;
+      *) cp -a "$entry" "$fe_stage/static/" ;;
+    esac
+  done
+  cp -a "$ROOT/static/vite/manifest.json" "$fe_stage/static/vite/manifest.json"
+
+  node - "$ROOT/static/vite" "$fe_stage/static/vite" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const [srcRoot, dstRoot] = process.argv.slice(2);
+const manifest = JSON.parse(fs.readFileSync(path.join(srcRoot, "manifest.json"), "utf8"));
+const files = new Set();
+for (const entry of Object.values(manifest)) {
+  if (!entry || typeof entry !== "object") continue;
+  if (typeof entry.file === "string") files.add(entry.file);
+  for (const field of ["css", "assets"]) {
+    if (Array.isArray(entry[field])) {
+      for (const item of entry[field]) {
+        if (typeof item === "string") files.add(item);
+      }
+    }
+  }
+}
+for (const rel of files) {
+  if (!rel.startsWith("assets/") || rel.includes("..") || rel.includes("\\")) {
+    throw new Error(`unsafe vite asset path: ${rel}`);
+  }
+  const src = path.join(srcRoot, rel);
+  const dst = path.join(dstRoot, rel);
+  if (!fs.existsSync(src)) {
+    throw new Error(`missing vite asset: ${rel}`);
+  }
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  fs.copyFileSync(src, dst);
+}
+NODE
+
+  local staged_digest
+  staged_digest="$(node "$digest_tool" --project "$fe_stage")"
+  node - "$src_digest" "$staged_digest" <<'NODE'
+const src = JSON.parse(process.argv[2]);
+const staged = JSON.parse(process.argv[3]);
+const shaRe = /^[0-9a-f]{64}$/;
+if (!shaRe.test(src.manifestSha256) || !shaRe.test(src.treeSha256) ||
+    src.manifestSha256 !== staged.manifestSha256 || src.treeSha256 !== staged.treeSha256) {
+  console.error(
+    `staged frontend bundle digest mismatch: checkout=(${src.manifestSha256}, ${src.treeSha256}) staged=(${staged.manifestSha256}, ${staged.treeSha256})`
+  );
+  process.exit(30);
+}
+NODE
+}
+
+write_component_frontend_json() {
+  local fe_out="$1"
+  local fe_file="$2" fe_sha="$3" fe_size="$4" fe_comp="$5"
+  local fe_fb_file="$6" fe_fb_sha="$7" fe_fb_size="$8" fe_fb_comp="$9"
+  node - "$fe_out" \
+    "$fe_file" "$fe_sha" "$fe_size" "$fe_comp" \
+    "$fe_fb_file" "$fe_fb_sha" "$fe_fb_size" "$fe_fb_comp" <<'NODE'
+const fs = require("node:fs");
+const [
+  feOut,
+  feFile, feSha, feSize, feComp,
+  feFbFile, feFbSha, feFbSize, feFbComp,
+] = process.argv.slice(2);
+const feObj = {
+  file: feFile,
+  sha256: feSha,
+  size: Number(feSize),
+  compression: feComp,
+};
+if (feFbFile) {
+  feObj.fallback_file = feFbFile;
+  feObj.fallback_sha256 = feFbSha;
+  feObj.fallback_size = Number(feFbSize);
+  feObj.fallback_compression = feFbComp;
+}
+fs.writeFileSync(feOut, JSON.stringify({ component: "frontend", artifact: feObj }, null, 2) + "\n");
+NODE
+}
+
 cmd_bundle() {
   local platform="" version="" out="" profile="dist" bin_dir="" min_glibc=""
+  local frontend_only=0 skip_frontend_archive=0 frontend_sha256=""
   while [[ "$#" -gt 0 ]]; do
     case "$1" in
       --platform) platform="${2:?}"; shift 2 ;;
@@ -39,13 +150,75 @@ cmd_bundle() {
       --profile) profile="${2:?}"; shift 2 ;;
       --bin-dir) bin_dir="${2:?}"; shift 2 ;;
       --min-glibc) min_glibc="${2:?}"; shift 2 ;;
+      --frontend-only) frontend_only=1; shift ;;
+      --skip-frontend-archive) skip_frontend_archive=1; shift ;;
+      --frontend-sha256) frontend_sha256="${2:?}"; shift 2 ;;
       *) echo "unknown bundle option: $1" >&2; exit 2 ;;
     esac
   done
+  if [[ "$frontend_only" -eq 1 && "$skip_frontend_archive" -eq 1 ]]; then
+    echo "--frontend-only and --skip-frontend-archive are mutually exclusive" >&2
+    exit 2
+  fi
+  if [[ "$frontend_only" -eq 1 ]]; then
+    [[ -n "$version" && -n "$out" ]] || {
+      echo "bundle --frontend-only requires --version and --out" >&2
+      exit 2
+    }
+    [[ -z "$frontend_sha256" ]] || {
+      echo "--frontend-sha256 cannot be combined with --frontend-only" >&2
+      exit 2
+    }
+    mkdir -p "$out"
+    out="$(cd "$out" && pwd)"
+
+    local fe_stage="$out/stage-frontend"
+    stage_pruned_frontend "$fe_stage"
+
+    local fe_gz="tofu-frontend-${version}.tar.gz"
+    tar -C "$fe_stage" -czf "$out/$fe_gz" .
+    local fe_gz_sha fe_gz_size
+    fe_gz_sha="$(sha256_of "$out/$fe_gz")"
+    fe_gz_size="$(file_size_of "$out/$fe_gz")"
+    printf '%s  %s\n' "$fe_gz_sha" "$fe_gz" > "$out/${fe_gz}.sha256"
+
+    local fe_primary="$fe_gz" fe_primary_sha="$fe_gz_sha" fe_primary_size="$fe_gz_size" fe_primary_comp="gzip"
+    local fe_fb="" fe_fb_sha="" fe_fb_size="" fe_fb_comp=""
+    if command -v zstd >/dev/null 2>&1; then
+      local fe_zst="tofu-frontend-${version}.tar.zst"
+      tar -C "$fe_stage" -cf - . | zstd -T0 -19 -q -o "$out/$fe_zst"
+      fe_primary="$fe_zst"
+      fe_primary_sha="$(sha256_of "$out/$fe_zst")"
+      fe_primary_size="$(file_size_of "$out/$fe_zst")"
+      fe_primary_comp="zstd"
+      printf '%s  %s\n' "$fe_primary_sha" "$fe_zst" > "$out/${fe_zst}.sha256"
+      fe_fb="$fe_gz"
+      fe_fb_sha="$fe_gz_sha"
+      fe_fb_size="$fe_gz_size"
+      fe_fb_comp="gzip"
+    fi
+
+    write_component_frontend_json "$out/component-frontend.json" \
+      "$fe_primary" "$fe_primary_sha" "$fe_primary_size" "$fe_primary_comp" \
+      "$fe_fb" "$fe_fb_sha" "$fe_fb_size" "$fe_fb_comp"
+    rm -rf "$fe_stage"
+    echo "packaged frontend -> $out/$fe_primary ($fe_primary_size bytes, sha256=$fe_primary_sha)"
+    return 0
+  fi
+
   [[ -n "$platform" && -n "$version" && -n "$out" ]] || {
     echo "bundle requires --platform, --version, and --out" >&2
     exit 2
   }
+  if [[ "$skip_frontend_archive" -eq 1 ]]; then
+    if [[ ! "$frontend_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+      echo "--skip-frontend-archive requires a 64-character lowercase hex --frontend-sha256" >&2
+      exit 2
+    fi
+  elif [[ -n "$frontend_sha256" ]]; then
+    echo "--frontend-sha256 requires --skip-frontend-archive" >&2
+    exit 2
+  fi
   mkdir -p "$out"
   out="$(cd "$out" && pwd)"
 
@@ -57,35 +230,43 @@ cmd_bundle() {
   local exe_suffix=""
   [[ "$platform" == windows-* ]] && exe_suffix=".exe"
 
-  # Produce the lightweight standalone frontend delta archive FIRST so its sha256
-  # can be embedded into `$stage/release-slot.json` inside the platform bundle.
   local fe_stage="$out/stage-frontend"
-  rm -rf "$fe_stage"
-  mkdir -p "$fe_stage"
-  cp -a "$stage/static" "$fe_stage/"
-  [[ -f "$stage/index.html" ]] && cp -a "$stage/index.html" "$fe_stage/"
-
-  local fe_gz="tofu-frontend-${version}.tar.gz"
-  tar -C "$fe_stage" -czf "$out/$fe_gz" .
-  local fe_gz_sha fe_gz_size
-  fe_gz_sha="$(sha256_of "$out/$fe_gz")"
-  fe_gz_size="$(file_size_of "$out/$fe_gz")"
-  printf '%s  %s\n' "$fe_gz_sha" "$fe_gz" > "$out/${fe_gz}.sha256"
-
-  local fe_primary="$fe_gz" fe_primary_sha="$fe_gz_sha" fe_primary_size="$fe_gz_size" fe_primary_comp="gzip"
+  local fe_primary="" fe_primary_sha="" fe_primary_size="" fe_primary_comp=""
   local fe_fb="" fe_fb_sha="" fe_fb_size="" fe_fb_comp=""
-  if command -v zstd >/dev/null 2>&1; then
-    local fe_zst="tofu-frontend-${version}.tar.zst"
-    tar -C "$fe_stage" -cf - . | zstd -T0 -19 -q -o "$out/$fe_zst"
-    fe_primary="$fe_zst"
-    fe_primary_sha="$(sha256_of "$out/$fe_zst")"
-    fe_primary_size="$(file_size_of "$out/$fe_zst")"
-    fe_primary_comp="zstd"
-    printf '%s  %s\n' "$fe_primary_sha" "$fe_zst" > "$out/${fe_zst}.sha256"
-    fe_fb="$fe_gz"
-    fe_fb_sha="$fe_gz_sha"
-    fe_fb_size="$fe_gz_size"
-    fe_fb_comp="gzip"
+  if [[ "$skip_frontend_archive" -eq 1 ]]; then
+    fe_primary_sha="$frontend_sha256"
+  else
+    # Produce the lightweight standalone frontend delta archive FIRST so its sha256
+    # can be embedded into `$stage/release-slot.json` inside the platform bundle.
+    rm -rf "$fe_stage"
+    mkdir -p "$fe_stage"
+    cp -a "$stage/static" "$fe_stage/"
+    [[ -f "$stage/index.html" ]] && cp -a "$stage/index.html" "$fe_stage/"
+
+    local fe_gz="tofu-frontend-${version}.tar.gz"
+    tar -C "$fe_stage" -czf "$out/$fe_gz" .
+    local fe_gz_sha fe_gz_size
+    fe_gz_sha="$(sha256_of "$out/$fe_gz")"
+    fe_gz_size="$(file_size_of "$out/$fe_gz")"
+    printf '%s  %s\n' "$fe_gz_sha" "$fe_gz" > "$out/${fe_gz}.sha256"
+
+    fe_primary="$fe_gz"
+    fe_primary_sha="$fe_gz_sha"
+    fe_primary_size="$fe_gz_size"
+    fe_primary_comp="gzip"
+    if command -v zstd >/dev/null 2>&1; then
+      local fe_zst="tofu-frontend-${version}.tar.zst"
+      tar -C "$fe_stage" -cf - . | zstd -T0 -19 -q -o "$out/$fe_zst"
+      fe_primary="$fe_zst"
+      fe_primary_sha="$(sha256_of "$out/$fe_zst")"
+      fe_primary_size="$(file_size_of "$out/$fe_zst")"
+      fe_primary_comp="zstd"
+      printf '%s  %s\n' "$fe_primary_sha" "$fe_zst" > "$out/${fe_zst}.sha256"
+      fe_fb="$fe_gz"
+      fe_fb_sha="$fe_gz_sha"
+      fe_fb_size="$fe_gz_size"
+      fe_fb_comp="gzip"
+    fi
   fi
 
   # Embed slot metadata (`release-slot.json`) inside the staged bundle so fresh
@@ -102,6 +283,14 @@ for (const name of ["tofu", "tofu-server", "tofu-db", "tofu-sql-authority", "tof
   const full = path.join(stage, "bin", name + exeSuffix);
   const data = fs.readFileSync(full);
   binaries[name] = {
+    sha256: crypto.createHash("sha256").update(data).digest("hex"),
+    size: data.length,
+  };
+}
+const managerFull = path.join(stage, "bin", "tofu-manager" + exeSuffix);
+if (fs.existsSync(managerFull)) {
+  const data = fs.readFileSync(managerFull);
+  binaries["tofu-manager"] = {
     sha256: crypto.createHash("sha256").update(data).digest("hex"),
     size: data.length,
   };
@@ -133,7 +322,40 @@ NODE
       local stage_win out_win
       stage_win="$(cygpath -w "$stage")"
       out_win="$(cygpath -w "$out/$primary_file")"
-      "$ps" -NoProfile -NonInteractive -Command "Compress-Archive -Path '${stage_win}\\*' -DestinationPath '${out_win}' -Force"
+      [[ "$stage_win" != *"'"* && "$out_win" != *"'"* ]] || {
+        echo "Windows zip path contains single quote: stage=$stage_win out=$out_win" >&2
+        exit 1
+      }
+      "$ps" -NoProfile -NonInteractive -Command "
+\$ErrorActionPreference = 'Stop'
+\$ProgressPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+\$stage = '${stage_win}'
+\$zip = '${out_win}'
+\$stagePrefix = \$stage.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+\$files = Get-ChildItem -LiteralPath \$stage -Recurse -File -Force | Sort-Object FullName
+\$outZip = [System.IO.Compression.ZipFile]::Open(\$zip, [System.IO.Compression.ZipArchiveMode]::Create)
+try {
+  foreach (\$f in \$files) {
+    \$rel = \$f.FullName.Substring(\$stagePrefix.Length).Replace('\', '/')
+    [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(\$outZip, \$f.FullName, \$rel, [System.IO.Compression.CompressionLevel]::Optimal)
+  }
+} finally {
+  \$outZip.Dispose()
+}
+\$archive = [System.IO.Compression.ZipFile]::OpenRead(\$zip)
+try {
+  \$entries = @(\$archive.Entries | ForEach-Object { \$_.FullName.Replace('\', '/') })
+  foreach (\$req in @('.tofu-prebuilt', 'release-slot.json', 'bin/tofu.exe')) {
+    if (-not (\$entries -contains \$req)) {
+      throw ('Release ZIP missing required entry: ' + \$req)
+    }
+  }
+} finally {
+  \$archive.Dispose()
+}
+"
     else
       (cd "$stage" && zip -qr "$out/$primary_file" .)
     fi
@@ -171,25 +393,21 @@ NODE
     fi
   fi
 
-  # Emit platform and frontend JSON metadata fragments for manifest assembly.
-  node - "$stage" "$out/platform-${platform}.json" "$out/component-frontend.json" \
+  # Emit platform metadata fragment (and frontend fragment unless skipped).
+  node - "$stage" "$out/platform-${platform}.json" \
     "$platform" \
     "$primary_file" "$primary_sha" "$primary_size" "$primary_comp" \
     "$fallback_file" "$fallback_sha" "$fallback_size" "$fallback_comp" \
-    "$min_glibc" \
-    "$fe_primary" "$fe_primary_sha" "$fe_primary_size" "$fe_primary_comp" \
-    "$fe_fb" "$fe_fb_sha" "$fe_fb_size" "$fe_fb_comp" <<'NODE'
+    "$min_glibc" <<'NODE'
 const fs = require("node:fs");
 const path = require("node:path");
 
 const [
-  stage, platformOut, feOut,
+  stage, platformOut,
   platform,
   pFile, pSha, pSize, pComp,
   fFile, fSha, fSize, fComp,
   minGlibc,
-  feFile, feSha, feSize, feComp,
-  feFbFile, feFbSha, feFbSize, feFbComp,
 ] = process.argv.slice(2);
 
 const { binaries } = JSON.parse(fs.readFileSync(path.join(stage, "release-slot.json"), "utf8"));
@@ -211,21 +429,13 @@ if (minGlibc) {
 platObj.binaries = binaries;
 
 fs.writeFileSync(platformOut, JSON.stringify({ platform, artifact: platObj }, null, 2) + "\n");
-
-const feObj = {
-  file: feFile,
-  sha256: feSha,
-  size: Number(feSize),
-  compression: feComp,
-};
-if (feFbFile) {
-  feObj.fallback_file = feFbFile;
-  feObj.fallback_sha256 = feFbSha;
-  feObj.fallback_size = Number(feFbSize);
-  feObj.fallback_compression = feFbComp;
-}
-fs.writeFileSync(feOut, JSON.stringify({ component: "frontend", artifact: feObj }, null, 2) + "\n");
 NODE
+
+  if [[ "$skip_frontend_archive" -eq 0 ]]; then
+    write_component_frontend_json "$out/component-frontend.json" \
+      "$fe_primary" "$fe_primary_sha" "$fe_primary_size" "$fe_primary_comp" \
+      "$fe_fb" "$fe_fb_sha" "$fe_fb_size" "$fe_fb_comp"
+  fi
 
   rm -rf "$stage" "$fe_stage"
   echo "packaged $platform -> $out/$primary_file ($primary_size bytes, sha256=$primary_sha)"

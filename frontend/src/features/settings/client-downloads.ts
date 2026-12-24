@@ -14,6 +14,11 @@ import {escapeHtml} from '../../html-safety';
 import {t} from '../../i18n';
 import {currentSettingsReadSession, type SettingsReadSession} from './panel-read-session';
 
+export const DESKTOP_INSTALL_CMD_UNIX =
+  'curl -fsSL https://raw.githubusercontent.com/rangehow/ToFu/main/install.sh | bash';
+export const DESKTOP_INSTALL_CMD_WIN =
+  'irm https://raw.githubusercontent.com/rangehow/ToFu/main/install.ps1 | iex';
+
 export interface DesktopDownloadPick {
   url?: string;
   arch?: string;
@@ -55,7 +60,7 @@ export interface DesktopStatus {
   installers_refreshing?: boolean;
 }
 
-interface ClientHealth {
+export interface ClientHealth {
   version?: string;
   mobile_client_url?: string;
   mobile_client_version?: string;
@@ -67,6 +72,7 @@ interface ClientRuntime {
     health?: {info(options?: {signal?: AbortSignal}): Promise<ClientHealth | null>};
   };
   closeSettings?: () => void;
+  switchSettingsTab?: (tabId: string) => void;
   _renderSettingsUpdatePill?: () => void;
 }
 const globals = () => featureRegistry as unknown as ClientRuntime;
@@ -76,7 +82,7 @@ const globals = () => featureRegistry as unknown as ClientRuntime;
  * recommendation). One page-lifetime promise also coalesces pending probes. */
 let stgArch: Promise<string> | null = null;
 
-function stgResolveArch(): Promise<string> {
+export function stgResolveArch(): Promise<string> {
   if (stgArch) return stgArch;
   const browser = (typeof navigator !== 'undefined' ? navigator : null) as
     (Navigator & {userAgentData?: {getHighEntropyValues?(hints: string[]): Promise<{architecture?: string}>}}) | null;
@@ -114,7 +120,7 @@ function stgDesktopOsIcon(osKey: string | undefined): string {
 }
 
 const platforms = {
-  windows: {name: 'Windows', formats: ['exe']},
+  windows: {name: 'Windows', formats: ['exe', 'zip']},
   macos: {name: 'macOS', formats: ['dmg']},
   linux: {name: 'Linux', formats: ['tar.gz', 'deb']},
 };
@@ -123,15 +129,50 @@ function platform(os?: string): Platform | undefined {
   return os && Object.hasOwn(platforms, os) ? os as Platform : undefined;
 }
 
+/** Validate a GitHub Releases URL so arbitrary or unsafe download_url values
+ * can never be rendered as clickable links. */
+export function validatedReleaseUrl(raw?: string): string {
+  if (typeof raw !== 'string') return '';
+  const value = raw.trim();
+  if (!value) return '';
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'github.com' ||
+        parsed.username || parsed.password || parsed.search || parsed.hash) return '';
+    if (!/^\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/releases(?:\/latest|\/tag\/[A-Za-z0-9._-]+)?\/?$/.test(parsed.pathname)) {
+      return '';
+    }
+    return parsed.href;
+  } catch {
+    return '';
+  }
+}
+
+export function cliInstallCommand(os?: string): string {
+  return os === 'windows' ? DESKTOP_INSTALL_CMD_WIN : DESKTOP_INSTALL_CMD_UNIX;
+}
+
+export function distributionStatusLabel(status?: DesktopStatus['distribution_status']): string {
+  switch (status) {
+    case 'ready': return t('settings.desktopDistStatus.ready');
+    case 'outdated': return t('settings.desktopDistStatus.outdated');
+    case 'legacy_quarantined': return t('settings.desktopDistStatus.legacyQuarantined');
+    case 'invalid_artifacts': return t('settings.desktopDistStatus.invalidArtifacts');
+    case 'unavailable': return t('settings.desktopDistStatus.unavailable');
+    default: return '';
+  }
+}
+
 /** Only link the native distribution route. Never turn a rejected filename,
  * release index, stale legacy response or arbitrary host URL into a download. */
 function downloadLink(p: DesktopDownloadPick, target: Platform): string {
   const {format, filename, url} = p;
   if (!url || p.os !== target || p.runtime_kind !== 'rust-native' || p.older_than_server ||
       (p.arch !== 'arm64' && p.arch !== 'x86_64') ||
-      (target === 'windows' && filename !== `Tofu-${p.version}-windows-${p.arch}.exe` &&
-        !(p.arch === 'arm64' && filename === `Tofu-${p.version}-windows-aarch64.exe`)) ||
       !format || !platforms[target].formats.includes(format) ||
+      (target === 'windows' &&
+        filename !== `Tofu-${p.version}-windows-${p.arch}.${format}` &&
+        !(p.arch === 'arm64' && filename === `Tofu-${p.version}-windows-aarch64.${format}`)) ||
       !filename?.toLowerCase().endsWith('.' + format) || /[/\\]/.test(filename) ||
       !/^[a-f\d]{64}$/i.test(p.sha256 || '')) return '';
   try {
@@ -147,9 +188,12 @@ function downloadLink(p: DesktopDownloadPick, target: Platform): string {
 function downloadRow(target: Platform, p: DesktopDownloadPick, link: string, recommend: boolean): string {
   const arm = p.arch === 'arm64';
   const cpu = target === 'macos' ? (arm ? 'Apple Silicon' : 'Intel') : (arm ? 'ARM64' : 'x64');
+  const portableTag = target === 'windows' && p.format === 'zip'
+    ? ` <span class="stg-desktop-portable-tag">${escapeHtml(t('settings.desktopPortableZip'))}</span>`
+    : '';
   return `<a class="stg-mobile-row stg-desktop-row" href="${escapeHtml(link)}" download>
     <span class="stg-mobile-platform" aria-hidden="true">${stgDesktopOsIcon(target)}</span>
-    <span class="stg-mobile-name">${platforms[target].name} · ${cpu}
+    <span class="stg-mobile-name">${platforms[target].name} · ${cpu}${portableTag}
       ${recommend ? '<span class="stg-desktop-rec">' + escapeHtml(t('settings.desktopRecommend')) + '</span>' : ''}
     </span>
     <span class="stg-mobile-get">${escapeHtml(t('settings.mobileDownload'))} ↓</span>
@@ -162,7 +206,7 @@ export function stgDownloadLinks(d: DesktopStatus | null, arch: string): string 
   const want = stgArchMatch(arch);
   const rejected = new Set(d.rejected_downloads?.map(r => r?.filename));
   // The host already selects the newest valid build per format. Offer one
-  // download per CPU even if Linux also has a distribution-specific package.
+  // download per CPU, prioritizing Windows `.exe` over `.zip` and Linux `.tar.gz` over `.deb`.
   const picks = new Map<string, {target: Platform; p: DesktopDownloadPick; link: string; priority: number}>();
   for (const p of d.downloads ?? []) {
     const target = platform(p?.os);
@@ -173,16 +217,48 @@ export function stgDownloadLinks(d: DesktopStatus | null, arch: string): string 
     const previous = picks.get(key)?.p;
     if (previous) {
       const order = p.version.localeCompare(previous.version ?? '', 'en', {numeric: true});
-      if (order < 0 || (order === 0 && previous.format === 'tar.gz')) continue;
+      if (order < 0) continue;
+      if (order === 0 && (
+        (target === 'windows' && previous.format === 'exe') ||
+        (target === 'linux' && previous.format === 'tar.gz')
+      )) continue;
     }
     const priority = target !== visitor ? 0 : p.arch === want ? 2 : 1;
     picks.set(key, {target, p, link, priority});
   }
   const sorted = [...picks.values()].sort((a, b) => b.priority - a.priority);
   const rows = sorted.map(({target, p, link, priority}) => downloadRow(target, p, link, priority === 2));
-  if (!rows.length || (visitor && !sorted.some(item => item.target === visitor))) {
+  const missingVisitor = Boolean(visitor && !sorted.some(item => item.target === visitor));
+  const statusLabel = distributionStatusLabel(d.distribution_status);
+  if (!rows.length || missingVisitor) {
     const name = visitor ? platforms[visitor].name + ' · ' : '';
-    rows.unshift(`<span class="stg-desktop-empty">${name}${escapeHtml(t('settings.desktopUnavailable'))}</span>`);
+    const detail = statusLabel && d.distribution_status !== 'ready'
+      ? statusLabel
+      : t('settings.desktopUnavailable');
+    const releaseHref = validatedReleaseUrl(d.download_url);
+    const cliCmd = cliInstallCommand(visitor);
+    const releaseRow = releaseHref
+      ? `<a class="stg-mobile-row stg-desktop-release-link" href="${escapeHtml(releaseHref)}" target="_blank" rel="noopener noreferrer">
+          <span class="stg-mobile-platform" aria-hidden="true">${stgDesktopOsIcon(visitor)}</span>
+          <span class="stg-mobile-name">${escapeHtml(t('settings.desktopReleaseFallback'))}</span>
+          <span class="stg-mobile-get">GitHub ↗</span>
+        </a>`
+      : '';
+    const cliRow = `<div class="stg-desktop-cli-line">
+      <span class="stg-desktop-cli-label">${escapeHtml(t('settings.desktopCliInstallLabel'))}</span>
+      <code class="stg-desktop-cli-code" dir="ltr">${escapeHtml(cliCmd)}</code>
+    </div>`;
+    rows.unshift(
+      `<div class="stg-desktop-fallback" data-distribution-status="${escapeHtml(d.distribution_status || 'unavailable')}">` +
+      `<span class="stg-desktop-empty">${escapeHtml(name + detail)}</span>` +
+      releaseRow +
+      cliRow +
+      `</div>`,
+    );
+  } else if (statusLabel && d.distribution_status && d.distribution_status !== 'ready') {
+    rows.unshift(
+      `<div class="stg-desktop-status-line" data-distribution-status="${escapeHtml(d.distribution_status)}">${escapeHtml(statusLabel)}</div>`,
+    );
   }
   return '<div class="stg-desktop-downloads">' + rows.join('') + '</div>';
 }
@@ -220,7 +296,18 @@ export function renderSettingsDesktopCard(session = currentSettingsReadSession()
   };
   const refresh = createButton({label: t('settings.clientRefresh'), size: 'sm', onClick: () => void load()});
   refresh.id = 'settingsDesktopRefresh';
-  actions.replaceChildren(refresh, resourceButton('settingsDesktopPair', t('settings.desktopPair'), 'resources/add', session));
+  const openClients = createButton({
+    label: t('settings.clientsOpenCenter'),
+    variant: 'ghost',
+    size: 'sm',
+    wrap: true,
+    onClick: () => {
+      if (session && !session.isCurrent()) return;
+      globals().switchSettingsTab?.('clients');
+    },
+  });
+  openClients.id = 'settingsDesktopClientsCenter';
+  actions.replaceChildren(refresh, openClients, resourceButton('settingsDesktopPair', t('settings.desktopPair'), 'resources/add', session));
   rows.textContent = t('settings.loading');
   session?.scope.listen(document, 'visibilitychange', () => {
     if (!document.hidden && rows.getClientRects().length) void load();

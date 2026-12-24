@@ -6,6 +6,8 @@ import {featureRegistry} from '../../feature-registry';
 import {currentSettingsReadSession, type SettingsReadSession} from './panel-read-session';
 
 const panels: Readonly<Record<string, {populate: string; destroy?: string; refreshOnVisit?: boolean}>> = {
+  access: {populate: '_populateAccessTab', destroy: '_destroyAccessTab', refreshOnVisit: true},
+  clients: {populate: '_populateClientsTab', destroy: '_destroyClientsTab', refreshOnVisit: true},
   mcp: {populate: '_populateMcpTab'},
   skills: {populate: '_populateSkillsTab', destroy: '_destroySkills'},
   tools: {populate: 'populateToolsInventory', destroy: '_destroyToolsInventory'},

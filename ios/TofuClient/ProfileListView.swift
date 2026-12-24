@@ -33,6 +33,7 @@ struct ProfileListView: View {
             }
             versionFooter
         }
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button(action: model.startAdd) {

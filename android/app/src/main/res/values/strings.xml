@@ -117,6 +117,7 @@
     <string name="toast_bad_qr">That QR code isn\'t a Tofu server link</string>
     <string name="toast_no_link">No server link on the clipboard</string>
     <string name="toast_invalid_connection">Use a server URL or tofu://connect link without credentials. Remove tokens; use the password field or interactive sign-in.</string>
+    <string name="toast_desktop_pair_link">This is a desktop node pairing link (tofu://pair) for Tofu Desktop. On mobile, scan a Mobile Connect QR (tofu://connect) or paste the server\'s web address.</string>
     <string name="prefill_confirm_title">Use this connection link?</string>
     <string name="prefill_confirm_message">Replace the connection details, or keep your current form. Review changes before choosing Save &amp; connect.</string>
     <string name="prefill_use_link">Replace form</string>

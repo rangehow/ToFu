@@ -190,6 +190,7 @@ test("Create-Tofu-Shortcut.ps1 is PS 5.1 compatible pure ASCII and covers icon +
   assert.match(ps1, /static\\icons\\tofu\.ico/);
   assert.match(ps1, /bin\\hardlinks\.tsv/);
   assert.match(ps1, /New-Item -ItemType HardLink/);
+  assert.match(ps1, /autostart --enable --app-path "\$LauncherExe" --arg "--no-browser" --cwd "\$BundleRoot"/);
   assert.match(ps1, /\$LASTEXITCODE -ne 0/);
   assert.equal((ps1.match(/\{/g) || []).length, (ps1.match(/\}/g) || []).length);
   assert.equal((ps1.match(/\(/g) || []).length, (ps1.match(/\)/g) || []).length);
@@ -434,6 +435,35 @@ fs.copyFileSync(path.join(stage, "Tofu.exe"), path.join(opt("/O"), opt("/F") + "
     const crossSetup = path.join(crossOut, meta.filename);
     assert.equal(sha256File(crossSetup), meta.sha256);
     assert.equal(JSON.parse(fs.readFileSync(crossSetup + ".attestation.json", "utf8")).os, "windows");
+    // A Linux cross build of ARM64 PE binaries must detect aarch64 from tofu.exe
+    // rather than host uname -m and pass /DTargetArch=arm64 to Inno Setup.
+    const armWinBins = path.join(work, "arm-win-bins");
+    fs.mkdirSync(armWinBins);
+    for (const [name, sz] of Object.entries(sizes)) {
+      writeFakeBin(armWinBins, `${name}.exe`, Math.min(sz, 4096), `arm-${name}`, false, 0xaa64);
+    }
+    const armShims = path.join(work, "arm shims");
+    fs.mkdirSync(armShims);
+    fs.writeFileSync(path.join(armShims, "uname"), '#!/bin/sh\nif [ "$1" = -m ]; then echo x86_64; else echo Linux; fi\n', { mode: 0o755 });
+    fs.copyFileSync(path.join(shimDir, "cygpath"), path.join(armShims, "winepath"));
+    fs.writeFileSync(path.join(armShims, "wine"), '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(armShims, "ISCC.exe"), `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const opt = prefix => args.find(arg => arg.startsWith(prefix)).slice(prefix.length);
+const stage = opt("/DStageDir=");
+if (opt("/DTargetArch=") !== "arm64") process.exit(4);
+fs.copyFileSync(path.join(stage, "Tofu.exe"), path.join(opt("/O"), opt("/F") + ".exe"));
+`, { mode: 0o755 });
+    const armOut = path.join(work, "arm-win-out");
+    execFileSync("bash", [buildScript, "--skip-build", "--bin-dir", armWinBins, "--out", armOut], {
+      env: { ...options.env, PATH: armShims + ":" + options.env.PATH },
+    });
+    const armSetup = path.join(armOut, "Tofu-0.20.0-windows-aarch64.exe");
+    assert.ok(fs.existsSync(armSetup), "ARM64 Windows installer must be named windows-aarch64");
+    assert.equal(JSON.parse(fs.readFileSync(armSetup + ".attestation.json", "utf8")).arch, "aarch64");
+
     fs.writeFileSync(path.join(shimDir, "ISCC.exe"), "#!/usr/bin/env bash\nexit 1\n");
     assert.notEqual(spawnSync("bash", setupArgs, options).status, 0);
     assert.ok(!fs.existsSync(setup + ".attestation.json"));
@@ -565,7 +595,49 @@ fs.copyFileSync(path.join(stage, "Tofu.exe"), path.join(opt("/O"), opt("/F") + "
     assert.deepEqual(slot.binaries["tofu-fabric"], {
       size: sizes["tofu-fabric"], sha256: sha256File(path.join(winBins, "tofu-fabric.exe")),
     });
+    assert.deepEqual(slot.binaries["tofu-manager"], {
+      size: sizes["tofu-manager"], sha256: sha256File(path.join(winBins, "tofu-manager.exe")),
+    });
     assert.deepEqual(artifact.binaries, slot.binaries);
+    const releaseZipList = execFileSync("unzip", ["-Z1", path.join(release,
+      "tofu-0.20.0-windows-x86_64.zip")], { encoding: "utf8" }).split("\n").filter(Boolean);
+    assert.ok(releaseZipList.includes(".tofu-prebuilt"), "release ZIP must include .tofu-prebuilt");
+
+    // Split single-frontend-job release flow (--frontend-only + --skip-frontend-archive).
+    const splitFeOut = path.join(work, "split-fe");
+    execFileSync("bash", [path.join(repo, "scripts/package_release.sh"), "bundle",
+      "--frontend-only", "--version", "0.20.0", "--out", splitFeOut]);
+    const feMeta = JSON.parse(fs.readFileSync(path.join(splitFeOut, "component-frontend.json"), "utf8"));
+    assert.equal(feMeta.component, "frontend");
+    assert.match(feMeta.artifact.sha256, /^[0-9a-f]{64}$/);
+    const splitPlatOut = path.join(work, "split-plat");
+    execFileSync("bash", [path.join(repo, "scripts/package_release.sh"), "bundle",
+      "--platform", "windows-x86_64", "--version", "0.20.0", "--bin-dir", winBins,
+      "--skip-frontend-archive", "--frontend-sha256", feMeta.artifact.sha256,
+      "--out", splitPlatOut]);
+    assert.ok(!fs.existsSync(path.join(splitPlatOut, "component-frontend.json")),
+      "--skip-frontend-archive must not emit component-frontend.json");
+    assert.deepEqual(
+      fs.readdirSync(splitPlatOut).filter((f) => f.startsWith("tofu-frontend-")),
+      [],
+      "--skip-frontend-archive must not emit tofu-frontend-* archives",
+    );
+    const splitSlot = JSON.parse(execFileSync("unzip", ["-p", path.join(splitPlatOut,
+      "tofu-0.20.0-windows-x86_64.zip"), "release-slot.json"], { encoding: "utf8" }));
+    assert.equal(splitSlot.frontend_sha256, feMeta.artifact.sha256);
+    const mergedDir = path.join(work, "split-merged");
+    fs.mkdirSync(mergedDir);
+    for (const dir of [splitFeOut, splitPlatOut]) {
+      for (const file of fs.readdirSync(dir)) {
+        fs.copyFileSync(path.join(dir, file), path.join(mergedDir, file));
+      }
+    }
+    const manifestPath = path.join(mergedDir, "release-manifest.json");
+    execFileSync("bash", [path.join(repo, "scripts/package_release.sh"), "manifest",
+      "--version", "0.20.0", "--tag", "v0.20.0", "--in-dir", mergedDir, "--out", manifestPath]);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    assert.equal(manifest.components.frontend.sha256, feMeta.artifact.sha256);
+    assert.equal(manifest.platforms["windows-x86_64"].binaries["tofu-manager"].size, sizes["tofu-manager"]);
 
     // Linux desktop tarball still preserves hardlinks and includes .tofu-prebuilt + tofu.ico.
     const linBins = path.join(work, "lin-bins");
@@ -677,13 +749,21 @@ test("macOS cross-build uses launcher architecture and checks the mounted payloa
     fs.mkdirSync(bins);
     fs.mkdirSync(shims);
     for (const name of ["tofu", "tofu-server", "tofu-db", "tofu-sql-authority", "tofu-overleaf-mcp", "tofu-node", "tofu-fabric"]) {
-      fs.writeFileSync(path.join(bins, name), "x86_64\n", { mode: 0o755 });
+      writeReleaseFixture(bins, name, false, false);
     }
     // Shell-only stand-ins for Apple's tools. Never use a real signing identity.
     const shim = (name, body) => fs.writeFileSync(path.join(shims, name),
       "#!/usr/bin/env bash\nset -eu\n" + body + "\n", { mode: 0o755 });
     shim("uname", 'if [[ "$1" == -m ]]; then echo arm64; else echo Darwin; fi');
-    shim("lipo", '[[ "$1" == -archs ]] && cat "$2"');
+    shim("lipo", `[[ "$1" == -archs ]] && node -e '
+      const fs = require("node:fs");
+      const h = fs.readFileSync(process.argv[1]);
+      if (h.length < 16 || h.readUInt32LE(0) !== 0xfeedfacf) process.exit(1);
+      const cpu = h.readUInt32LE(4);
+      if (cpu === 0x0100000c) console.log("arm64");
+      else if (cpu === 0x01000007) console.log("x86_64");
+      else process.exit(1);
+    ' "$2"`);
     shim("codesign", '[[ "$1" == --verify || "$*" == *"--sign - "* ]]');
     shim("plutil", `case "$2" in
       CFBundleIdentifier) echo com.tofu.desktop ;;
@@ -697,7 +777,15 @@ test("macOS cross-build uses launcher architecture and checks the mounted payloa
       attach)
         tar -xf "\${!#}" -C "$6"
         if [[ -n "\${CORRUPT_MOUNT:-}" ]]; then
-          echo arm64 >"$6/Tofu.app/Contents/Resources/bin/tofu-fabric"
+          node -e '
+            const fs = require("node:fs");
+            const h = Buffer.alloc(32);
+            h.writeUInt32LE(0xfeedfacf, 0);
+            h.writeUInt32LE(0x0100000c, 4);
+            h.writeUInt32LE(2, 12);
+            fs.writeFileSync(process.argv[1], h);
+          ' "$6/Tofu.app/Contents/Resources/bin/tofu-fabric"
+          chmod +x "$6/Tofu.app/Contents/Resources/bin/tofu-fabric"
         fi ;;
       detach) rm -r "$2/Tofu.app" "$2/Applications"; touch "$TMPDIR/detached" ;;
       *) exit 1 ;;
@@ -714,6 +802,11 @@ test("macOS cross-build uses launcher architecture and checks the mounted payloa
     assert.equal(att.arch, "x86_64");
     assert.equal(att.filename, path.basename(dmg));
     assert.equal(att.sha256, sha256File(dmg));
+    const resourcesDir = path.join(out, "desktop", "Tofu.app", "Contents", "Resources");
+    assert.ok(!fs.existsSync(path.join(resourcesDir, "tofu.desktop")),
+      "macOS Tofu.app must not bundle Linux tofu.desktop");
+    assert.ok(!fs.existsSync(path.join(resourcesDir, "install.sh")),
+      "macOS Tofu.app must not bundle Linux install.sh");
     assert.ok(fs.existsSync(path.join(work, "detached")));
     fs.unlinkSync(path.join(work, "detached"));
     const failed = build("yes");
@@ -722,6 +815,11 @@ test("macOS cross-build uses launcher architecture and checks the mounted payloa
     assert.ok(fs.existsSync(path.join(work, "detached")));
     assert.ok(!fs.existsSync(dmg + ".attestation.json"));
     assert.ok(!fs.existsSync(dmg + ".sha256"));
+    // Staging itself must reject a mismatched Mach-O binary before building Tofu.app/DMG.
+    writeReleaseFixture(bins, "tofu-fabric", false, true);
+    const badStage = build("");
+    assert.notEqual(badStage.status, 0);
+    assert.match(badStage.stderr, /invalid Mach-O executable for darwin-x86_64: bin\/tofu-fabric/);
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }

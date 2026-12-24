@@ -84,14 +84,71 @@ let _automationTabRestore = null;
 //  State
 // ══════════════════════════════════════════
 
+const SAVED_SERVERS_MAX = 8;
+
 let SERVER_URL = '';
 let identityHydrated = false;
 let pollingAfterIdentity = false;
 let CLIENT_ID = '';               // Stable per-device client identifier
 let PROFILE_NAME = '';
-let BRIDGE_SECRET = '';           // Owner-scoped agents:bridge credential
+let BRIDGE_SECRET = '';           // Owner-scoped agents:bridge credential for current SERVER_URL origin
+let BRIDGE_SECRETS_BY_ORIGIN = {}; // origin -> agents:bridge credential (isolated per server origin)
+let SAVED_SERVERS = [];           // Bounded recent normalized server URLs (up to SAVED_SERVERS_MAX)
 let _repairInFlight = false;      // one repair ladder at a time
 let _lastRepairTabAt = 0;         // last repair that had to OPEN a tab
+
+function _serverOriginKey(url) {
+  if (typeof url !== 'string' || !url.trim()) return '';
+  try {
+    const parsed = new URL(url);
+    if (!['http:', 'https:'].includes(parsed.protocol)) return '';
+    return parsed.origin;
+  } catch (_) {
+    return '';
+  }
+}
+
+function _normalizeBridgeSecretsByOrigin(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [key, value] of Object.entries(raw)) {
+    const origin = _serverOriginKey(key);
+    if (origin && typeof value === 'string' && value.trim()) {
+      out[origin] = value.trim();
+    }
+  }
+  return out;
+}
+
+function _normalizeSavedServers(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (typeof item !== 'string') continue;
+    const normalized = normalizeTofuServerUrl(item, { baseUrl: item });
+    if (!normalized.ok || seen.has(normalized.url)) continue;
+    seen.add(normalized.url);
+    out.push(normalized.url);
+    if (out.length >= SAVED_SERVERS_MAX) break;
+  }
+  return out;
+}
+
+function _rememberSavedServer(url, persist = true) {
+  const normalized = normalizeTofuServerUrl(url, { baseUrl: url });
+  if (!normalized.ok) return;
+  const next = [normalized.url, ...SAVED_SERVERS.filter(u => u !== normalized.url)]
+    .slice(0, SAVED_SERVERS_MAX);
+  const unchanged = next.length === SAVED_SERVERS.length
+    && next.every((value, idx) => value === SAVED_SERVERS[idx]);
+  SAVED_SERVERS = next;
+  if (persist && !unchanged) {
+    try {
+      chrome.storage.local.set({ savedServers: [...SAVED_SERVERS] });
+    } catch (_) {}
+  }
+}
 
 // Chromium major version (parsed once at load). Reported to the server on every
 // poll so the Tofu UI can surface Chrome 142+ "Local Network Access" prompt
@@ -310,23 +367,45 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 // user-configured value always wins, so re-downloading never clobbers a
 // working setup. An absent file (dev-loaded from the repo) is normal: skip.
 function adoptBridgePreseed(storageData, generation) {
-  if (storageData.bridgeSecret && storageData.serverUrl) {
+  const storedServerNorm = typeof storageData.serverUrl === 'string' && storageData.serverUrl
+    ? normalizeTofuServerUrl(storageData.serverUrl, { baseUrl: storageData.serverUrl })
+    : { ok: false };
+  const storedOrigin = storedServerNorm.ok ? _serverOriginKey(storedServerNorm.url) : '';
+  const hasStoredSecret = !!(storageData.bridgeSecret || (storedOrigin && BRIDGE_SECRETS_BY_ORIGIN[storedOrigin]));
+  if (hasStoredSecret && storageData.serverUrl) {
     return Promise.resolve();
   }
   return fetch(chrome.runtime.getURL('bridge_preseed.json'))
     .then((r) => (r && r.ok ? r.json() : null))
-    .then((pre) => {
+    .then(async (pre) => {
       if (generation !== serverConfigurationGeneration || !pre || typeof pre !== 'object') return;
-      if (!storageData.bridgeSecret &&
-          typeof pre.bridgeSecret === 'string' && pre.bridgeSecret) {
-        console.log('[Bridge] Adopting pre-paired bridge secret from the downloaded package');
-        setBridgeSecret(pre.bridgeSecret);
-      }
-      if (!storageData.serverUrl &&
-          typeof pre.serverUrl === 'string' && pre.serverUrl) {
+      const preSecret = typeof pre.bridgeSecret === 'string' ? pre.bridgeSecret.trim() : '';
+      const preServerRaw = typeof pre.serverUrl === 'string' ? pre.serverUrl : '';
+      if (!storageData.serverUrl && preServerRaw) {
         // Resolve the raw address before storing or logging anything about it.
         // Passing it intact also preserves the missing-scheme probe fallback.
-        return configureServer(pre.serverUrl, pre.serverUrl, generation).then(result => result.ok);
+        const result = await configureServer(preServerRaw, preServerRaw, generation);
+        if (result && result.ok && generation === serverConfigurationGeneration) {
+          const resolvedOrigin = _serverOriginKey(result.url);
+          if (!hasStoredSecret && preSecret && resolvedOrigin && !BRIDGE_SECRETS_BY_ORIGIN[resolvedOrigin]) {
+            console.log('[Bridge] Adopting pre-paired bridge secret from the downloaded package');
+            setBridgeSecret(preSecret, resolvedOrigin);
+          }
+          return true;
+        }
+        return false;
+      }
+      if (!hasStoredSecret && preSecret && storedOrigin) {
+        const preNorm = preServerRaw
+          ? normalizeTofuServerUrl(preServerRaw, { baseUrl: preServerRaw })
+          : { ok: false };
+        const preOrigin = preNorm.ok ? _serverOriginKey(preNorm.url) : '';
+        // Only apply a preseed secret to an already-configured server if its
+        // origin matches — never send Server A's preseed key to Server B.
+        if (!preOrigin || preOrigin === storedOrigin) {
+          console.log('[Bridge] Adopting pre-paired bridge secret from the downloaded package');
+          setBridgeSecret(preSecret, storedOrigin);
+        }
       }
     })
     .catch(() => { /* no preseed in this package — manual pairing still works */ });
@@ -351,30 +430,77 @@ function init() {
       CLIENT_ID = CLIENT_ID || crypto.randomUUID();
       chrome.storage.local.set({ clientId: CLIENT_ID });
     }
-    BRIDGE_SECRET = data.bridgeSecret || '';
     PROFILE_NAME = data.profileName || '';
-    identityHydrated = true;
-    if (pollingAfterIdentity) startPolling();
-    console.log('[Bridge] Client ID:', CLIENT_ID,
-                BRIDGE_SECRET ? '(bridge secret configured)' : '');
-    if (generation !== serverConfigurationGeneration) return;
-    if (data.serverUrl !== undefined && typeof data.serverUrl !== 'string') {
-      console.warn('[Bridge] Stored server address rejected: expected a string.');
-      return;
-    }
-    adoptBridgePreseed(data, generation).then(adopted => {
-      if (!adopted && generation === serverConfigurationGeneration) autoDetectServer(generation);
-    });
+    const finishInit = (extra) => {
+      const ext = extra && typeof extra === 'object' ? extra : {};
+      BRIDGE_SECRETS_BY_ORIGIN = _normalizeBridgeSecretsByOrigin(ext.bridgeSecretsByOrigin);
+      SAVED_SERVERS = _normalizeSavedServers(ext.savedServers);
+      const legacySecret = typeof data.bridgeSecret === 'string' ? data.bridgeSecret.trim() : '';
+      const storedServerNorm = typeof data.serverUrl === 'string'
+        ? normalizeTofuServerUrl(data.serverUrl, { baseUrl: data.serverUrl })
+        : { ok: false };
+      const storedOrigin = storedServerNorm.ok ? _serverOriginKey(storedServerNorm.url) : '';
+      const activeOrigin = _serverOriginKey(SERVER_URL) || storedOrigin;
+      if (legacySecret && activeOrigin && !BRIDGE_SECRETS_BY_ORIGIN[activeOrigin]) {
+        // Migrate legacy flat bridgeSecret onto the active serverUrl origin.
+        BRIDGE_SECRETS_BY_ORIGIN[activeOrigin] = legacySecret;
+        try {
+          chrome.storage.local.set({ bridgeSecretsByOrigin: { ...BRIDGE_SECRETS_BY_ORIGIN } });
+        } catch (_) {}
+      }
+      if (activeOrigin) {
+        BRIDGE_SECRET = BRIDGE_SECRETS_BY_ORIGIN[activeOrigin] || '';
+      } else {
+        BRIDGE_SECRET = legacySecret;
+      }
+      if (storedServerNorm.ok && !SAVED_SERVERS.includes(storedServerNorm.url)) {
+        _rememberSavedServer(storedServerNorm.url, false);
+      }
+      identityHydrated = true;
+      if (pollingAfterIdentity) startPolling();
+      console.log('[Bridge] Client ID:', CLIENT_ID,
+                  BRIDGE_SECRET ? '(bridge secret configured)' : '');
+      if (generation !== serverConfigurationGeneration) return;
+      if (data.serverUrl !== undefined && typeof data.serverUrl !== 'string') {
+        console.warn('[Bridge] Stored server address rejected: expected a string.');
+        return;
+      }
+      adoptBridgePreseed(data, generation).then(adopted => {
+        if (!adopted && generation === serverConfigurationGeneration) autoDetectServer(generation);
+      });
+    };
+    chrome.storage.local.get(['bridgeSecretsByOrigin', 'savedServers'], finishInit);
   });
 }
 
-function setBridgeSecret(secret) {
-  BRIDGE_SECRET = (secret || '').trim();
-  chrome.storage.local.set({ bridgeSecret: BRIDGE_SECRET });
+function setBridgeSecret(secret, originOverride) {
+  const trimmed = typeof secret === 'string' ? secret.trim() : '';
+  const targetOrigin = originOverride !== undefined
+    ? _serverOriginKey(originOverride)
+    : _serverOriginKey(SERVER_URL);
+  if (targetOrigin) {
+    if (trimmed) {
+      BRIDGE_SECRETS_BY_ORIGIN[targetOrigin] = trimmed;
+    } else {
+      delete BRIDGE_SECRETS_BY_ORIGIN[targetOrigin];
+    }
+  }
+  const currentOrigin = _serverOriginKey(SERVER_URL);
+  if (!targetOrigin || targetOrigin === currentOrigin) {
+    BRIDGE_SECRET = trimmed;
+  }
+  try {
+    chrome.storage.local.set({
+      bridgeSecret: BRIDGE_SECRET,
+      bridgeSecretsByOrigin: { ...BRIDGE_SECRETS_BY_ORIGIN },
+    });
+  } catch (_) {}
   console.log('[Bridge] Bridge secret', BRIDGE_SECRET ? 'set' : 'cleared');
   // The user may have just fixed a wrong secret: drop the backoff and cancel
   // a parked 5-minute probe so the new credentials are tried NOW.
-  void bridgeTransport.reconnect();
+  if (!targetOrigin || targetOrigin === currentOrigin) {
+    void bridgeTransport.reconnect();
+  }
 }
 
 function buildHeaders() {
@@ -474,7 +600,22 @@ function setServer(input) {
   if (!normalized.ok) return;
   const url = normalized.url;
   if (url === SERVER_URL) return;
+  const prevOrigin = _serverOriginKey(SERVER_URL);
+  const nextOrigin = _serverOriginKey(url);
   SERVER_URL = url;
+  if (prevOrigin !== nextOrigin) {
+    // Isolate bridge secrets by server origin: never carry Server A's
+    // X-Bridge-Secret over to Server B.
+    const scopedSecret = (nextOrigin && BRIDGE_SECRETS_BY_ORIGIN[nextOrigin]) || '';
+    const changed = BRIDGE_SECRET !== scopedSecret;
+    BRIDGE_SECRET = scopedSecret;
+    if (changed || prevOrigin) {
+      try {
+        chrome.storage.local.set({ bridgeSecret: BRIDGE_SECRET });
+      } catch (_) {}
+    }
+  }
+  _rememberSavedServer(url, true);
   console.log('[Bridge] Server:', SERVER_URL);
   registerOriginMarker(url);
   bridgeTransport.resetAuthentication();
@@ -554,7 +695,7 @@ async function _mintKeyViaTab(tabId, serverUrl = SERVER_URL) {
   const r = results && results[0] && results[0].result;
   if (r && r.token) {
     console.log('[Bridge] Auto re-pair: fresh bridge key minted via a Tofu tab');
-    setBridgeSecret(r.token);   // resets the auth backoff + polls immediately
+    setBridgeSecret(r.token, serverUrl);   // resets the auth backoff + polls immediately
     return true;
   }
   console.warn('[Bridge] Auto re-pair: mint via tab failed:', r && r.error);
@@ -8313,6 +8454,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       ...bridgeTransport.status(),
       ...bridgeCommands.status(),
       serverUrl: SERVER_URL,
+      savedServers: [...SAVED_SERVERS],
       clientId: CLIENT_ID,
       hasBridgeSecret: !!BRIDGE_SECRET,
       resultQueue: bridgeOutbox.size,
@@ -8321,10 +8463,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
   if (msg.type === 'setServer') {
-    configureServer(msg.url).then(sendResponse);
+    configureServer(msg.url).then((result) => {
+      if (result && result.ok) {
+        sendResponse({
+          ...result,
+          hasBridgeSecret: !!BRIDGE_SECRET,
+          savedServers: [...SAVED_SERVERS],
+        });
+      } else {
+        sendResponse(result);
+      }
+    });
     return true;   // async sendResponse
   }
   if (msg.type === 'setBridgeSecret') {
+    const trimmed = typeof msg.secret === 'string' ? msg.secret.trim() : '';
+    if (trimmed && !SERVER_URL) {
+      sendResponse({ ok: false, error: 'Save a server address before setting a bridge key.', hasBridgeSecret: false });
+      return true;
+    }
     setBridgeSecret(msg.secret);
     // Trigger a poll attempt soon so the user sees the new auth state.
     sendResponse({ ok: true, hasBridgeSecret: !!BRIDGE_SECRET });

@@ -21,8 +21,8 @@ data class KernelCommand(val argv: List<String>, val environment: Map<String, St
  *   `app_neverallows.te` forbids hard links for apps), `--root-id` (dpkg/apt;
  *   matches the `/root` home mount), `--rootfs`, and `/dev`, `/proc`, `/sys`.
  * - Recommended by the proot lane, pending the S1 device spike: `--sysvipc`,
- *   `--ashmem-memfd`, and an app directory on `/dev/shm` (Python
- *   multiprocessing's `sem_open`).
+ *   `--ashmem-memfd`, and an app directory on `/dev/shm` (POSIX shared memory
+ *   and glibc `sem_open`).
  * - The environment is complete and explicit: proot hands it to the guest
  *   unchanged, so `LD_PRELOAD`/`LD_LIBRARY_PATH` must never be present.
  */

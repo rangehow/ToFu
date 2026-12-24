@@ -105,10 +105,14 @@ impl LicenseStore {
                 Err(BoundedReadError::NotFound) => return Ok(Vec::new()),
                 Err(err) => return Err(map_bounded_read_error(err, "device seat registry")),
             };
-        let parsed: StoredDeviceRegistry = match serde_json::from_str(&raw) {
-            Ok(reg) => reg,
-            Err(_) => return Ok(Vec::new()),
-        };
+        let parsed: StoredDeviceRegistry = serde_json::from_str(&raw)?;
+        if parsed.schema != DEVICE_REGISTRY_SCHEMA || parsed.owner_user_id != owner_user_id {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "corrupt device seat registry schema or owner",
+            )
+            .into());
+        }
         Ok(parsed.devices)
     }
 
@@ -599,5 +603,28 @@ mod tests {
             ),
             "expected TooLarge error, got {err:?}"
         );
+    }
+
+    #[test]
+    fn devices_read_and_write_fail_closed_on_corrupt_json_without_overwriting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = LicenseStore::new(dir.path(), vec![]);
+        let devices_path = store.devices_file("1", None).expect("devices path");
+        fs::create_dir_all(devices_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&devices_path, b"{not valid json").expect("write corrupt");
+
+        assert!(matches!(
+            store.list_devices("1", None, 100),
+            Err(StoreError::Serde(_))
+        ));
+        assert!(matches!(
+            store.register_device("1", None, "dev-1", "Desk", "Linux", 101),
+            Err(DeviceError::Store(StoreError::Serde(_)))
+        ));
+        assert!(matches!(
+            store.revoke_device("1", None, "dev-1", 102),
+            Err(DeviceError::Store(StoreError::Serde(_)))
+        ));
+        assert_eq!(fs::read(&devices_path).expect("read"), b"{not valid json");
     }
 }

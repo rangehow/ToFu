@@ -4,7 +4,15 @@ import { featureRegistry } from '../../feature-registry';
 import { captureWebInstallPrompt } from '../../web-install';
 import general from '../../settings-panels/general.html?raw';
 import { beginSettingsReadSession, retireSettingsReads } from './panel-read-session';
-import { renderSettingsClientInfo, renderSettingsDesktopCard, stgDownloadLinks, type DesktopStatus } from './client-downloads';
+import {
+  DESKTOP_INSTALL_CMD_UNIX,
+  DESKTOP_INSTALL_CMD_WIN,
+  renderSettingsClientInfo,
+  renderSettingsDesktopCard,
+  stgDownloadLinks,
+  validatedReleaseUrl,
+  type DesktopStatus,
+} from './client-downloads';
 
 vi.mock('../../i18n', async () => {
   const zh = (await import('../../i18n/locales/zh.json')).default as Record<string, string>;
@@ -33,18 +41,23 @@ const quarantined: DesktopStatus = {
 const status = vi.fn();
 const info = vi.fn();
 const closeSettings = vi.fn();
+const switchSettingsTab = vi.fn();
 const get = (id: string) => document.getElementById(id)!;
 beforeEach(() => {
   document.documentElement.lang = 'zh-CN';
   document.body.innerHTML = general;
-  Object.assign(featureRegistry, { Api: { desktop: {status}, health: {info} }, closeSettings });
+  Object.assign(featureRegistry, {
+    Api: { desktop: {status}, health: {info} },
+    closeSettings,
+    switchSettingsTab,
+  });
   vi.stubGlobal('apiUrl', (path: string) => '/proxy' + path);
 });
 afterEach(() => {
   retireSettingsReads();
   vi.unstubAllGlobals();
   vi.resetAllMocks();
-  for (const key of ['Api', 'closeSettings']) delete featureRegistry[key];
+  for (const key of ['Api', 'closeSettings', 'switchSettingsTab']) delete featureRegistry[key];
   document.body.innerHTML = '';
   document.documentElement.lang = '';
   history.replaceState(null, '', '/');
@@ -65,58 +78,84 @@ describe('Settings client downloads', () => {
     expect(get('settingsWebInstall')).toBeNull();
   });
 
-  it('offers the Windows installer directly and hides ZIPs, metadata, withheld files and history', () => {
+  it('prioritizes Windows .exe over .zip for the same arch and hides withheld files and metadata', () => {
     const card = get('settingsDesktopRows');
     card.innerHTML = stgDownloadLinks({...quarantined, distribution_status: 'ready', downloads: [zip, exe]}, 'x86');
     expect([...card.querySelectorAll('a')].map(a => a.getAttribute('href')))
       .toEqual(['/proxy/api/v4/desktop/download/' + exe.filename]);
     expect(card.textContent).toContain('Windows');
     expect(card.textContent).toContain('下载');
-    expect(card.textContent).not.toMatch(/Rust|SHA-256|abcdef12|MB|发布记录|安装包详情|ZIP|解压|0\.19\.4/);
+    expect(card.textContent).not.toMatch(/Rust|SHA-256|abcdef12|MB|ZIP|0\.19\.4/);
     expect(card.innerHTML).not.toContain(blocked.filename);
     expect(card.querySelector('details, [title]')).toBeNull();
   });
 
-  it('does not turn the release page or a portable archive into a Windows installer', () => {
+  it('offers Windows portable .zip with a clear label when no .exe exists for that arch', () => {
     const card = get('settingsDesktopRows');
-    card.innerHTML = stgDownloadLinks({...quarantined, downloads: [zip]}, 'x86');
-    expect(card.querySelector('a,details')).toBeNull();
-    expect(card.textContent).toContain('Windows');
-    expect(card.textContent).toContain('暂无');
+    card.innerHTML = stgDownloadLinks({...quarantined, distribution_status: 'ready', downloads: [zip]}, 'x86');
+    const links = [...card.querySelectorAll<HTMLAnchorElement>('a.stg-desktop-row')];
+    expect(links.map(a => a.getAttribute('href')))
+      .toEqual(['/proxy/api/v4/desktop/download/' + zip.filename]);
+    expect(links[0].textContent).toContain('便携版 ZIP');
     expect(card.innerHTML).not.toContain(blocked.filename);
+  });
+
+  it('surfaces distribution_status, validated GitHub Releases fallback, and CLI install command when empty', () => {
+    const card = get('settingsDesktopRows');
+    card.innerHTML = stgDownloadLinks(quarantined, 'x86');
+    const fallback = card.querySelector<HTMLElement>('.stg-desktop-fallback');
+    expect(fallback?.dataset.distributionStatus).toBe('legacy_quarantined');
+    expect(card.textContent).toContain('旧版桌面安装包已隔离');
+    const releaseLink = card.querySelector<HTMLAnchorElement>('a.stg-desktop-release-link');
+    expect(releaseLink?.getAttribute('href')).toBe(release);
+    expect(card.textContent).toContain(DESKTOP_INSTALL_CMD_WIN);
+    expect(card.innerHTML).not.toContain(blocked.filename);
+
     document.documentElement.lang = 'en';
-    expect(stgDownloadLinks(quarantined, 'x86')).toContain('Windows');
+    const macHtml = stgDownloadLinks({
+      visitor_os: 'macos',
+      distribution_status: 'outdated',
+      downloads: [],
+      download_url: release,
+    }, 'arm');
+    expect(macHtml).toContain('Staged installers are older than this server');
+    expect(macHtml).toContain(DESKTOP_INSTALL_CMD_UNIX);
   });
 
   it('recognizes the native Windows ARM filename after the host normalizes the CPU', () => {
-    const filename = 'Tofu-0.19.4-windows-aarch64.exe';
-    const arm = {...exe, arch: 'arm64', filename, url: '/api/v4/desktop/download/' + filename};
+    const armFilename = 'Tofu-0.19.4-windows-aarch64.exe';
+    const arm = {...exe, arch: 'arm64', filename: armFilename, url: '/api/v4/desktop/download/' + armFilename};
     const card = get('settingsDesktopRows');
     card.innerHTML = stgDownloadLinks({visitor_os: 'windows', downloads: [exe, arm]}, 'arm');
     expect(card.querySelector('a')?.pathname).toBe('/proxy' + arm.url);
     expect(card.querySelector('a')?.textContent).toContain('推荐');
   });
 
-  it('excludes unsafe, rejected, legacy, stale and unverified files', () => {
+  it('excludes unsafe, rejected, legacy, stale, unverified files and unsafe release URLs', () => {
+    expect(validatedReleaseUrl('https://github.com/rangehow/ToFu/releases/latest')).toBe(release);
+    expect(validatedReleaseUrl('https://evil.example/rangehow/ToFu/releases/latest')).toBe('');
+    expect(validatedReleaseUrl('javascript:alert(1)')).toBe('');
+    expect(validatedReleaseUrl('https://user:pass@github.com/rangehow/ToFu/releases/latest')).toBe('');
+
     const html = stgDownloadLinks({...quarantined, download_url: 'javascript:alert(1)',
       downloads: [{...exe, filename: blocked.filename, url: '/api/v4/desktop/download/' + blocked.filename},
         {...exe, url: 'javascript:alert(2)'}, {...exe, runtime_kind: 'legacy'}, {...exe, sha256: ''},
         {...exe, older_than_server: true}, {...exe, url: release}],
       rejected_downloads: [{filename: '<img src=x>', legacy: false}]}, 'x86');
-    expect(html).not.toMatch(/<a |<img|javascript:|发布记录/);
+    expect(html).not.toMatch(/<a |<img|javascript:/);
     expect(stgDownloadLinks({downloads: [exe], rejected_downloads: [{filename: exe.filename}]}, 'x86'))
       .not.toContain('<a ');
   });
 
-  it('lists each available platform and CPU once, prioritizing the visitor and showing a missing local installer', async () => {
+  it('lists each available platform and CPU once, prioritizing the visitor and showing fallback when visitor OS is missing', async () => {
     const tar = 'Tofu-0.19.4-linux-x86_64.tar.gz';
     const linux = {...zip, os: 'linux', filename: tar, format: 'tar.gz', url: '/api/v4/desktop/download/' + tar};
     const mac = (arch: string) => {
-      const filename = 'Tofu-0.19.4-macos-' + arch + '.dmg';
-      return {...zip, os: 'macos', arch, format: 'dmg', filename, url: '/api/v4/desktop/download/' + filename};
+      const macFilename = 'Tofu-0.19.4-macos-' + arch + '.dmg';
+      return {...zip, os: 'macos', arch, format: 'dmg', filename: macFilename, url: '/api/v4/desktop/download/' + macFilename};
     };
-    status.mockResolvedValueOnce({...quarantined, downloads: [linux, mac('arm64'), mac('x86_64'), exe, zip]})
-      .mockResolvedValueOnce({...quarantined, downloads: [linux]});
+    status.mockResolvedValueOnce({...quarantined, distribution_status: 'ready', downloads: [linux, mac('arm64'), mac('x86_64'), exe, zip]})
+      .mockResolvedValueOnce({...quarantined, distribution_status: 'unavailable', downloads: [linux]});
     renderSettingsDesktopCard(beginSettingsReadSession());
     const rows = () => [...document.querySelectorAll<HTMLAnchorElement>('.stg-desktop-row[href]')];
     await vi.waitFor(() => expect(rows()).toHaveLength(4));
@@ -125,19 +164,20 @@ describe('Settings client downloads', () => {
     expect(rows()[0].href).toContain(exe.filename);
     expect(rows().filter(row => row.textContent?.includes('macOS')).map(row => row.textContent))
       .toEqual(expect.arrayContaining([expect.stringContaining('Apple Silicon'), expect.stringContaining('Intel')]));
+
     get('settingsDesktopRefresh').click();
     await vi.waitFor(() => expect(rows()).toHaveLength(1));
     expect(rows()[0].textContent).toContain('Linux');
     expect(rows()[0].textContent).not.toContain('推荐');
-    expect(get('settingsDesktopRows').textContent).toMatch(/Windows.*暂无/);
+    expect(document.querySelector('.stg-desktop-release-link')?.getAttribute('href')).toBe(release);
     expect(get('settingsDesktopRows').textContent!.indexOf('Windows'))
       .toBeLessThan(get('settingsDesktopRows').textContent!.indexOf('Linux'));
   });
 
   it('chooses the newest Linux download across formats and preserves both CPUs', () => {
     const linux = (version: string, arch: string, format: string) => {
-      const filename = 'Tofu-' + version + '-linux-' + arch + '.' + format;
-      return {...zip, os: 'linux', arch, version, format, filename, url: '/api/v4/desktop/download/' + filename};
+      const linuxFilename = 'Tofu-' + version + '-linux-' + arch + '.' + format;
+      return {...zip, os: 'linux', arch, version, format, filename: linuxFilename, url: '/api/v4/desktop/download/' + linuxFilename};
     };
     const latest = linux('0.19.10', 'x86_64', 'tar.gz');
     const arm = linux('0.19.10', 'arm64', 'deb');
@@ -145,10 +185,10 @@ describe('Settings client downloads', () => {
     card.innerHTML = stgDownloadLinks({visitor_os: 'linux', downloads: [
       linux('0.19.9', 'x86_64', 'tar.gz'), latest, linux('0.19.10', 'x86_64', 'deb'), arm,
     ]}, 'arm');
-    expect([...card.querySelectorAll('a')].map(a => a.pathname)).toEqual(['/proxy' + arm.url, '/proxy' + latest.url]);
+    expect([...card.querySelectorAll<HTMLAnchorElement>('a.stg-desktop-row')].map(a => a.pathname)).toEqual(['/proxy' + arm.url, '/proxy' + latest.url]);
   });
 
-  it('keeps pairing available on error and discards late replies after reopening', async () => {
+  it('keeps pairing and Multi-Client Center navigation available on error and discards late replies', async () => {
     let finish!: (value: DesktopStatus) => void;
     status.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
       .mockResolvedValueOnce(null);
@@ -158,12 +198,14 @@ describe('Settings client downloads', () => {
     finish({...quarantined, downloads: [exe]});
     await Promise.resolve();
     expect(get('settingsDesktopRows').textContent).toContain('读取失败');
+    get('settingsDesktopClientsCenter').click();
+    expect(switchSettingsTab).toHaveBeenCalledWith('clients');
     get('settingsDesktopPair').click();
     expect(closeSettings).toHaveBeenCalledOnce();
     expect(location.hash).toBe('#/resources/add');
   });
 
-  it('provides a credential-free web QR and copyable resource address without an APK', async () => {
+  it('provides a credential-free web QR with destination toggle between Chat and Resources without an APK', async () => {
     info.mockResolvedValue({});
     remoteAccessStatus.mockResolvedValue({lan: {url: 'http://192.168.2.11:15000',
       web_qr: 'data:image/png;base64,AAAA', app_qr: 'data:image/png;base64,BBBB'}});
@@ -171,20 +213,25 @@ describe('Settings client downloads', () => {
     renderSettingsClientInfo(beginSettingsReadSession());
     await vi.waitFor(() => expect(document.querySelector('#settingsClientAccess img')?.getAttribute('src'))
       .toBe('data:image/png;base64,AAAA'));
-    expect(get('settingsClientAccess').textContent).toContain('http://192.168.2.11:15000/#/resources');
+    expect(get('settingsClientAccess').textContent).toContain('http://192.168.2.11:15000/');
     expect(get('settingsClientAccess').textContent).not.toContain('secret');
     expect(get('settingsMobileRows').hidden).toBe(true);
-    expect(get('settingsClientAccess').querySelectorAll('button')).toHaveLength(3);
+    // Switch destination to Resource Center
+    const resBtn = document.querySelector<HTMLButtonElement>('#settingsClientAccess [data-client-dest="resources"]')!;
+    resBtn.click();
+    expect(document.querySelector('#settingsClientAccess code')?.textContent).toBe('http://192.168.2.11:15000/#/resources');
     expect(remoteAccessStatus).toHaveBeenCalledOnce();
   });
 
-  it('never exports a loopback address, an app login QR or embedded credentials', async () => {
+  it('never exports a loopback address or embedded credentials and shows actionable local-only guidance', async () => {
     info.mockResolvedValue({});
     remoteAccessStatus.mockResolvedValue({lan: {url: 'http://alice:secret@host/', app_qr: 'data:image/png;base64,BBBB'}});
     renderSettingsClientInfo(beginSettingsReadSession());
-    await vi.waitFor(() => expect(remoteAccessStatus).toHaveBeenCalled());
-    expect(get('settingsClientAccess').textContent).not.toMatch(/secret|localhost/);
+    await vi.waitFor(() => expect(get('settingsClientAccess').dataset.clientAccessState).toBe('local-only'));
+    expect(get('settingsClientAccess').textContent).not.toMatch(/secret|alice/);
     expect(get('settingsClientAccess').querySelector('img')).toBeNull();
+    expect(get('settingsClientAccess').querySelector('code')).toBeNull();
+    expect(get('settingsClientAccess').querySelector('[data-client-open-remote="true"]')).toBeTruthy();
     expect(get('settingsMobileConnect')).toBeTruthy();
   });
 

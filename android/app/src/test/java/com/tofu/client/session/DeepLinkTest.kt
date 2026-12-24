@@ -51,4 +51,18 @@ class DeepLinkTest {
         org.junit.Assert.assertFalse(DeepLink.isHttpUrl("mailto:a@b.test"))
         org.junit.Assert.assertFalse(DeepLink.isHttpUrl("https://"))
     }
+
+    @Test
+    fun desktop_pair_link_is_detected_distinctly_without_being_accepted_as_connect() {
+        val pairLink = "tofu://pair?code=secret-pair-code&server=https%3A%2F%2Fhost.test"
+        assertNull(DeepLink.parse(pairLink))
+        assertEquals(DeepLink.Outcome.DesktopPairLink, DeepLink.inspect(pairLink))
+        assertEquals(DeepLink.Outcome.DesktopPairLink, DeepLink.inspect("  TOFU://PAIR/node  "))
+        org.junit.Assert.assertFalse(DeepLink.isDesktopPairLink("tofu://connect?url=https%3A%2F%2Fhost.test"))
+        assertEquals(DeepLink.Outcome.Invalid, DeepLink.inspect("tofu://other?url=https%3A%2F%2Fhost.test"))
+        assertEquals(DeepLink.Outcome.Invalid, DeepLink.inspect("https://host.test/?token=secret"))
+        org.junit.Assert.assertTrue(DeepLink.DESKTOP_PAIR_LINK_MESSAGE.contains("tofu://pair"))
+        org.junit.Assert.assertTrue(DeepLink.DESKTOP_PAIR_LINK_MESSAGE.contains("tofu://connect"))
+        org.junit.Assert.assertTrue(DeepLink.DESKTOP_PAIR_LINK_MESSAGE.contains("Tofu Desktop"))
+    }
 }

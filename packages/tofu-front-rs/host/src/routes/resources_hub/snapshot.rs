@@ -104,7 +104,12 @@ pub(super) async fn handle_snapshot(
         mcp::load_config_async(routes, owner),
         crate::spawn_blocking(move || stat_home_disk(&data_dir)),
     );
-    let (global_charter, _) = charter_pair;
+    let (global_charter, _) = charter_pair.unwrap_or_else(|_| {
+        (
+            tofu_resource_fabric::supply::ResourceCharter::global_default(now_millis()),
+            false,
+        )
+    });
     let now_ms = now_millis();
     let routing_rev = routing_res
         .as_ref()

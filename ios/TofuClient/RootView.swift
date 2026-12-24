@@ -49,9 +49,13 @@ struct RootView: View {
             // Use link, Add or Edit replaces its local state.
             switch model.screen {
             case .list:
-                ProfileListView(model: model)
+                NavigationContainer {
+                    ProfileListView(model: model)
+                }
             case .addEdit:
-                AddEditProfileView(model: model).id(model.formRevision)
+                NavigationContainer {
+                    AddEditProfileView(model: model).id(model.formRevision)
+                }
             case .web(let profile):
                 WebScreenView(
                     profile: profile,
@@ -59,6 +63,25 @@ struct RootView: View {
                     onBack: model.backToList
                 )
             }
+        }
+    }
+}
+
+/// iOS 15-compatible navigation container so `.navigationTitle` and `.toolbar`
+/// controls render on iOS 15 (`NavigationView`) and iOS 16+ (`NavigationStack`).
+private struct NavigationContainer<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if #available(iOS 16.0, *) {
+            NavigationStack {
+                content()
+            }
+        } else {
+            NavigationView {
+                content()
+            }
+            .navigationViewStyle(.stack)
         }
     }
 }

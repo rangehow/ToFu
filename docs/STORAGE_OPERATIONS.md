@@ -240,8 +240,8 @@ write became a restart loop that frees no space:
   `database_unavailable`;
 - every exit counted toward the restart breaker, which fences storage after
   more than 5 in 600 s until a process restart;
-- the startup headroom check reads `statfs`, which on the cluster-wide
-  DolphinFS volume reports the pool's free space, and nothing handled EDQUOT.
+- the startup headroom check reads `statfs`, which on a cluster-wide
+  distributed FUSE volume reports the pool's free space, and nothing handled EDQUOT.
 
 Decision:
 
@@ -316,7 +316,7 @@ Verification:
 
 ## Loose shards past a per-directory entry cap
 
-Problem (2026-11-12): DolphinFS (BeeGFS through `bgfuse`) refuses a new name
+Problem (2026-11-12): distributed FUSE volumes (such as BeeGFS through `bgfuse`) refuse a new name
 in a directory that holds 1,000,000 entries, the count `stat` reports as a
 directory's size, and the client returns `Remote I/O error (os error 121)`.
 The backup closed store's `closed/blocks/c6` sat at exactly 1,000,000 while
@@ -445,7 +445,7 @@ Verification:
 
 ## A slow WAL sync during a background publication
 
-Problem (2026-11-13 02:06): a DolphinFS fsync of the active WAL stalled past
+Problem (2026-11-13 02:06): a network-FUSE fsync of the active WAL stalled past
 the 30 s barrier deadline (`wal::MAX_BARRIER_WAIT`). On Linux 4.18
 `fuse_fsync` holds the inode lock for its whole round trip and every FUSE
 write takes it, so one slow fdatasync blocks every WAL write behind it. A
@@ -784,8 +784,8 @@ TofuDB.
   sends don't renew it (Tencent/openclaw-weixin issues 225 and 309).
 - A second 大象 bridge session would contend with Tofu's own session (C6).
 
-Decision: the 大象 notification robot posts into the bound command group
-through the open platform. The watcher uses `tofu_meituan.dx.robot.DxRobot`
+Decision: the configured overlay notification robot posts into the bound command group
+through the open platform. The watcher uses the registered overlay robot adapter
 with a standard-library transport (client-credentials token, then
 `sendGroupMsgByRobot`). The robot `clientId` and the group `gid` are
 non-secret IDs pinned in the watcher's `config.json`. The robot secret is read
@@ -1120,7 +1120,7 @@ durable user state, R = reconstructible derived data, G = garbage or expired.
 
 | store / family | before | rate | class | lifecycle now |
 |---|---:|---:|---|---|
-| source authority payload segments (DolphinFS) | 4,089 segments, 58.2 GB files, 57.7 GB payload | +1.8 GiB in 19 min net; 2.4-3.3 GiB/h of new segment files | at most 9.2 GB D, at least 48.5 GB G | whole-catalog segment reclamation |
+| source authority payload segments (network FUSE volume) | 4,089 segments, 58.2 GB files, 57.7 GB payload | +1.8 GiB in 19 min net; 2.4-3.3 GiB/h of new segment files | at most 9.2 GB D, at least 48.5 GB G | whole-catalog segment reclamation |
 | source authority loose blocks | about 625 files, 209 garbage (268 MB) | - | D/G | unchanged loose collector |
 | source authority WAL, retained history | 15-24 MB active, 64 segments | bounded | D | unchanged rotation and retirement |
 | search projection, serving namespace (local disk) | 151.7 GiB (migration inventory) -> 181 GiB (01:47) -> 205.6 GiB (04:53) -> 230.2 GiB (`scripts/ --record`, 08:00), 4,293 segment files, 12,751 loose | +7.7-7.9 GiB/h net (about 185-190 GiB/day); 15 GiB/h of new segments, 30-55 GiB/h while rebuilding | R; 99.99% kept live only by 22,234 retained history segments | history retirement + whole-catalog reclamation |
@@ -2328,7 +2328,7 @@ restore, prune) and `backup_copy.rs` (graph copy).
   ENOMEM stay bare (retried or classified by errno), and so do errors the
   engine builds itself, which already say what failed.
 
-Measurements (2026-11-09, DolphinFS to DolphinFS on a shared host at load
+Measurements (2026-11-09, network FUSE to network FUSE on a shared host at load
 15-37, the production-shaped authority of `scripts/`:
 1,177 conversations; engine 78e16dec75). The deployed engine's online epoch
 copied 72,681 blocks in 600 s (121 blocks/s) and published nothing. The
@@ -2354,7 +2354,7 @@ full copy's time follows that history; an epoch after it copies one day's
 new blocks, and prune's mark re-reads every retained interior node.
 
 With online GC deleting confirmed victims (combined engine b5e9decc,
-2026-11-09, same harness and seed on DolphinFS, load 10-40): over 90 minutes
+2026-11-09, same harness and seed on the network FUSE volume, load 10-40): over 90 minutes
 of load (1x, 1x, 3x) the collector completed 39 epochs without a failure and
 reclaimed 4,505 blocks (9.3 GB), 108 blocks/min while an epoch copied and 43
 blocks/min otherwise. The daemon's own fallback epoch copied the full
@@ -2407,7 +2407,7 @@ engine-package changes because it is part of the engine's source identity)
 reproduces it (`TOFU_DB_BACKUP_COPY_BENCH_DIR` names the destination): on a 492,577-block
 production-shaped graph (32-way pages over three internal levels, leaf pages
 of 8 values and 2 blob manifests of 2 chunks, 6 ms per source read, the
-production `online_backup` `block_get` mean) copied into DolphinFS, this
+production `online_backup` `block_get` mean) copied into the network FUSE volume, this
 schedule ran at 19-50 blocks/s for 90 s and 565/s on average, unfinished
 after 610 s. On tmpfs, where a publication costs almost nothing, the wave is
 short and depends on timing (2026-11-11, the current schedule: 202 and 3,851
@@ -3384,23 +3384,23 @@ and report foreground latency separately from copy/restore work.
 ## Native authority placement
 
 The native authority (CONTROL, WAL, blocks and segments), its search
-projection and the native backup stay on the data volume. On this host that is
-DolphinFS: the local volumes are slower for every durable write and cold read
-and do not survive CodeLab pause/restart
+projection and the native backup stay on the data volume. On a shared-volume
+host that is the persistent network FUSE mount: the local volumes are slower for every durable write and cold read
+and do not survive pod pause/restart
 ([measurements](TOFUDB_FASTPATH.md#automatic-selection-and-capacity-governance-2026-10-27)).
 Re-evaluate only when a new local volume appears, in this order, stopping at
 the first failure:
 
 1. Persistence. The volume must keep its contents across application and
-   container restarts, CodeLab pause/restart (which moves the pod to another
+   container restarts, pod pause/restart (which moves the pod to another
    node) and image re-pulls. The system temporary directory is emptied at
-   boot, and node-local mounts such as `/opt/meituan/appdatas` do not follow a
+   boot, and node-local ephemeral mounts do not follow a
    rescheduled pod even though the mount table reports a local block
    filesystem.
 2. Medium. From a shell that carries the production `LD_PRELOAD` and
    `LIBBGFS_*` environment, run `python3 benchmarks/storage_medium_probe
-   <scratch-dir>` on the candidate and on DolphinFS in alternating rounds.
-   Then restore a backup into a disposable authority on DolphinFS and run
+   <scratch-dir>` on the candidate and on the persistent network mount in alternating rounds.
+   Then restore a backup into a disposable authority on the persistent network mount and run
    `tofu-db serve --data-dir <copy> --owner-id <id> --fastpath-dir <base>
    --fastpath-admission required`; a `speedup-insufficient` refusal ends the
    evaluation.
@@ -3410,7 +3410,7 @@ the first failure:
    `tofu-db restore` onto the candidate, `tofu-db verify` (same verdict,
    durable sequence and page/semantic/history counters), identical client
    read digests of every conversation and record, latency before and after,
-   then `tofu-db backup` of the copy and `tofu-db restore` back onto DolphinFS,
+   then `tofu-db backup` of the copy and `tofu-db restore` back onto the persistent network mount,
    verifying and comparing again including the writes made while relocated.
    Restore publishes one file per block with a file and a directory fsync;
    time it on the candidate before planning a window.

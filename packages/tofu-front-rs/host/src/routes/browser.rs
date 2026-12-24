@@ -7,7 +7,7 @@ pub(super) use extension_package::download_extension;
 
 use crate::auth::AuthContext;
 use crate::auth_mode::is_loopback_ip;
-use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
+use crate::routes::database_panel::{read_regular_nofollow_to_string_bounded, BoundedReadError};
 use crate::routes::{
     now_seconds, parse_json_body, query_param, raw_json_response_with_headers, require_owner_id,
     site_packs, update_json_file_atomic, v4_bad_request, v4_conditional_read_response,
@@ -415,16 +415,36 @@ fn read_policy_from_doc(doc: &Value, owner_id: i64, tenant_id: Option<&str>) -> 
     })
 }
 
-async fn load_doc_async(path: &Path) -> Value {
+async fn load_doc_async(path: &Path) -> Result<Value, String> {
     let path = path.to_path_buf();
-    crate::spawn_blocking(move || {
+    let read_res = crate::spawn_blocking(move || {
         read_regular_nofollow_to_string_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES)
     })
     .await
-    .ok()
-    .and_then(Result::ok)
-    .and_then(|text| serde_json::from_str(&text).ok())
-    .unwrap_or_else(|| json!({}))
+    .map_err(|_| "Failed to read browser access policy".to_owned())?;
+    match read_res {
+        Ok(text) => {
+            let parsed: Value = serde_json::from_str(&text)
+                .map_err(|_| "Browser access policy file is corrupt".to_owned())?;
+            if !parsed.is_object() {
+                return Err("Browser access policy file is not a JSON object".to_owned());
+            }
+            Ok(parsed)
+        }
+        Err(BoundedReadError::NotFound) => Ok(json!({})),
+        Err(BoundedReadError::TooLarge { .. }) => {
+            Err("Browser access policy file exceeds maximum size".to_owned())
+        }
+        Err(BoundedReadError::Symlink) => {
+            Err("Browser access policy file must not be a symlink".to_owned())
+        }
+        Err(BoundedReadError::NotRegularFile) => {
+            Err("Browser access policy file must be a regular file".to_owned())
+        }
+        Err(BoundedReadError::Io(err)) => {
+            Err(format!("Failed to read browser access policy: {err}"))
+        }
+    }
 }
 
 pub(crate) async fn bridge_status(routes: &NativeRoutes, owner: i64) -> Result<Value, PollError> {
@@ -1008,7 +1028,10 @@ async fn handle_inner(
         };
         let tenant_id = principal.and_then(|ctx| ctx.tenant_id.as_deref());
         let file_path = store_path(routes);
-        let doc = load_doc_async(&file_path).await;
+        let doc = match load_doc_async(&file_path).await {
+            Ok(doc) => doc,
+            Err(detail) => return Some(v4_internal_error(method, &detail, path, request_id)),
+        };
         let policy = read_policy_from_doc(&doc, owner_id, tenant_id);
         return Some(v4_conditional_read_response(
             method, headers, &policy, request_id,
@@ -1085,7 +1108,18 @@ async fn handle_inner(
         }
     };
 
-    let revoke_obj = parsed.get("revoke").and_then(Value::as_object).cloned();
+    let revoke_obj = match parsed.get("revoke") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(obj)) => Some(obj.clone()),
+        Some(_) => {
+            return Some(v4_bad_request(
+                method,
+                "revoke must be an object",
+                path,
+                request_id,
+            ));
+        }
+    };
 
     let file_path = store_path(routes);
 
@@ -1246,6 +1280,9 @@ async fn handle_inner(
                 }
                 if let Some(revoke) = revoke_obj {
                     let host = normalize_domain(&value_to_string(revoke.get("domain")));
+                    if host.is_empty() {
+                        return Err("revoke requires a non-empty valid domain".to_owned());
+                    }
                     let cid =
                         value_to_string(revoke.get("client_id").or_else(|| revoke.get("clientId")));
                     let profile = value_to_string(revoke.get("profile"));
@@ -1253,6 +1290,7 @@ async fn handle_inner(
                         .entry("write_grants".to_owned())
                         .or_insert_with(|| Value::Array(Vec::new()));
                     if let Some(arr) = grants_val.as_array_mut() {
+                        let before = arr.len();
                         arr.retain(|g| {
                             let Some(obj) = g.as_object() else {
                                 return true;
@@ -1264,8 +1302,10 @@ async fn handle_inner(
                                 || value_to_string(obj.get("profile")) == profile;
                             !(same_domain && same_cid && same_prof)
                         });
+                        if arr.len() != before {
+                            mutated = true;
+                        }
                     }
-                    mutated = true;
                 }
 
                 let next_doc = Value::Object(root);
@@ -1448,10 +1488,18 @@ mod tests {
         .unwrap();
         assert_eq!(served_ext_version_cached(&big_root), "");
 
-        // 2. load_doc_async
+        // 2. load_doc_async: NotFound -> Ok({}), valid JSON -> Ok(doc), corrupt/oversize/symlink/FIFO -> Err (fail closed).
+        let missing_doc = tmp.path().join("missing.json");
+        assert_eq!(load_doc_async(&missing_doc).await.unwrap(), json!({}));
+
         let ok_doc = tmp.path().join("doc.json");
         std::fs::write(&ok_doc, r#"{"k":"v"}"#).unwrap();
-        assert_eq!(load_doc_async(&ok_doc).await, json!({"k": "v"}));
+        assert_eq!(load_doc_async(&ok_doc).await.unwrap(), json!({"k": "v"}));
+
+        let corrupt_doc = tmp.path().join("corrupt.json");
+        std::fs::write(&corrupt_doc, b"{not valid json").unwrap();
+        assert!(load_doc_async(&corrupt_doc).await.is_err());
+
         let big_doc = tmp.path().join("big_doc.json");
         std::fs::write(
             &big_doc,
@@ -1461,7 +1509,7 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(load_doc_async(&big_doc).await, json!({}));
+        assert!(load_doc_async(&big_doc).await.is_err());
 
         #[cfg(unix)]
         {
@@ -1489,7 +1537,7 @@ mod tests {
 
             let link_doc = tmp.path().join("link_doc.json");
             std::os::unix::fs::symlink(&ok_doc, &link_doc).unwrap();
-            assert_eq!(load_doc_async(&link_doc).await, json!({}));
+            assert!(load_doc_async(&link_doc).await.is_err());
 
             let fifo_doc = tmp.path().join("fifo_doc.json");
             crate::test_fs_helpers::make_fifo(&fifo_doc);
@@ -1500,7 +1548,94 @@ mod tests {
                 load_doc_async(&fifo_doc),
             )
             .await;
-            assert_eq!(val, json!({}));
+            assert!(val.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn browser_access_fails_closed_on_corrupt_file_and_rejects_empty_revoke_domain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(StubStore)).with_data_dir(tmp.path());
+        let admin = principal(&["admin"]);
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+
+        // Missing file -> 200 empty policy.
+        let empty_resp = handle(
+            &routes,
+            &Method::GET,
+            ACCESS_PATH,
+            None,
+            &HeaderMap::new(),
+            b"",
+            None,
+            Some(&admin),
+            "r1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty_resp.status(), StatusCode::OK);
+
+        // Corrupt existing file -> 500 fail closed (not empty {}).
+        std::fs::create_dir_all(routes.config_dir()).unwrap();
+        let path = store_path(&routes);
+        std::fs::write(&path, b"{corrupt").unwrap();
+        let corrupt_resp = handle(
+            &routes,
+            &Method::GET,
+            ACCESS_PATH,
+            None,
+            &HeaderMap::new(),
+            b"",
+            None,
+            Some(&admin),
+            "r2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(corrupt_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        // Valid policy with one grant; empty revoke.domain -> 400 and does NOT mutate file.
+        let initial = json!({
+            "users": {
+                "1": {
+                    "read_denied_domains": [],
+                    "write_grants": [{
+                        "domain": "example.com",
+                        "client_id": "c1",
+                        "profile": "p1",
+                        "granted_by": "1",
+                        "granted_at": 100.0,
+                        "last_used_at": 0.0
+                    }]
+                }
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec(&initial).unwrap()).unwrap();
+        let bad_revoke = handle(
+            &routes,
+            &Method::PUT,
+            ACCESS_PATH,
+            None,
+            &hdrs,
+            br#"{"revoke":{"domain":""}}"#,
+            None,
+            Some(&admin),
+            "r3",
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_revoke.status(), StatusCode::BAD_REQUEST);
+        let after = load_doc_async(&path).await.unwrap();
+        assert_eq!(
+            after["users"]["1"]["write_grants"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

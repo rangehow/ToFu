@@ -280,6 +280,18 @@ pub fn run(full_args: &[String], sub_args: &[String]) -> i32 {
         }
     };
 
+    // Initialize direct O_APPEND file logging once source_root is known so
+    // systemd/journald units still populate `logs/server-manager.log`, matching
+    // `packages/tofu-manager/src/main.rs`.
+    let manager_log_path = resolve_manager_log_path(&config.source_root);
+    if let Err(error) = tofu_manager::log::init_file_sink(&manager_log_path) {
+        slog!(
+            Warning,
+            "could not open direct manager log sink {}: {error}; continuing with stderr only",
+            manager_log_path.display()
+        );
+    }
+
     // Bind before constructing managers: a second manager fails without
     // touching desired state or racing the active owner.
     let listener = match tofu_manager::http::bind_supervisor_listener_classified(
@@ -322,7 +334,7 @@ pub fn run(full_args: &[String], sub_args: &[String]) -> i32 {
     }
     slog!(Info, "Supervisor stopped.");
 
-    if let Some(request) = server.reload_request() {
+    if let Some((request, image)) = server.pending_exec() {
         // The exec's own line names the requester: a line that only says which
         // generation is about to run cannot answer "who asked for this?" after
         // the re-exec, which is exactly the 2026-12-13 defect.
@@ -338,7 +350,7 @@ pub fn run(full_args: &[String], sub_args: &[String]) -> i32 {
             record
                 .as_ref()
                 .map(|record| record.requested_by.as_str())
-                .unwrap_or("unknown"),
+                .unwrap_or(tofu_manager::reload_request::ReloadRequester::Unknown.as_str()),
             record
                 .as_ref()
                 .map(|record| record.request_id.as_str())
@@ -352,34 +364,17 @@ pub fn run(full_args: &[String], sub_args: &[String]) -> i32 {
                 .map(|record| record.candidate_sha256.as_str())
                 .unwrap_or(""),
         );
-        let executable = server
-            .pending_exec()
-            .map(|(_, path)| path)
-            .unwrap_or_else(|| {
-                std::env::current_exe().unwrap_or_else(|_| {
-                    full_args
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| "tofu".into())
-                        .into()
-                })
-            });
         server.prepare_exec();
+        let mut cmd = build_reload_command(&image, &server.executable, full_args);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            let mut cmd = std::process::Command::new(&executable);
-            cmd.args(full_args.get(1..).unwrap_or(&[]));
-            resident::apply_console_relay_env(&mut cmd);
             let error = cmd.exec();
             slog!(Error, "re-exec failed: {error}");
             return 1;
         }
         #[cfg(not(unix))]
         {
-            let mut cmd = std::process::Command::new(&executable);
-            cmd.args(full_args.get(1..).unwrap_or(&[]));
-            resident::apply_console_relay_env(&mut cmd);
             tofu_manager::win32::configure_background_command(&mut cmd);
             if let Err(error) = cmd.spawn() {
                 slog!(Error, "re-exec spawn failed: {error}");
@@ -390,6 +385,43 @@ pub fn run(full_args: &[String], sub_args: &[String]) -> i32 {
     }
 
     0
+}
+
+fn resolve_manager_log_path(source_root: &std::path::Path) -> PathBuf {
+    let startup_env = tofu_manager::envpolicy::process_environment();
+    let log_runtime_base = if startup_env
+        .get("TOFU_DATA_DIR")
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        tofu_manager::datapaths::runtime_base(source_root, &startup_env)
+    } else {
+        source_root.to_path_buf()
+    };
+    log_runtime_base.join("logs").join("server-manager.log")
+}
+
+fn build_reload_command(
+    image: &std::path::Path,
+    arg0_executable: &std::path::Path,
+    full_args: &[String],
+) -> std::process::Command {
+    let sanitized_path = tofu_manager::envpolicy::process_environment().remove("PATH");
+    let mut cmd = std::process::Command::new(image);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.arg0(arg0_executable);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = arg0_executable;
+    }
+    cmd.args(full_args.get(1..).unwrap_or(&[]));
+    if let Some(ref path) = sanitized_path {
+        cmd.env("PATH", path);
+    }
+    resident::apply_console_relay_env(&mut cmd);
+    cmd
 }
 
 #[cfg(test)]
@@ -515,13 +547,32 @@ mod tests {
             "startup composition must remove inherited console relay env"
         );
 
-        let mut cmd = std::process::Command::new("true");
+        let mut cmd = build_reload_command(
+            std::path::Path::new("/opt/tofu-new"),
+            std::path::Path::new("/opt/tofu-orig"),
+            &s(&["tofu", "manager", "--source-root", "/srv/tofu"]),
+        );
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["manager", "--source-root", "/srv/tofu"]);
+        let has_sanitized_path = cmd
+            .get_envs()
+            .any(|(k, v)| k == std::ffi::OsStr::new("PATH") && v.is_some());
+        assert!(has_sanitized_path, "reload command must set sanitized PATH");
         cmd.env(key, "stale");
         tofu_manager::resident::apply_console_relay_env(&mut cmd);
         let has_stale = cmd.get_envs().any(|(k, v)| {
             k == std::ffi::OsStr::new(key) && v == Some(std::ffi::OsStr::new("stale"))
         });
         assert!(!has_stale, "reload must not forward stale relay env");
+
+        let tmp_root = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve_manager_log_path(tmp_root.path()),
+            tmp_root.path().join("logs").join("server-manager.log")
+        );
     }
 
     #[test]

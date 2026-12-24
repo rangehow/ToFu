@@ -155,7 +155,7 @@ jobs:
             --clobber
 
       - name: Mirror signed bundle to Cloudflare R2 / S3 CDN
-        if: ${{ steps.bundle.outputs.signed == 'true' && inputs.dry_run != true && env.R2_BUCKET != '' }}
+        if: ${{ steps.bundle.outputs.signed == 'true' && inputs.dry_run != true && vars.TOFU_R2_BUCKET != '' }}
         env:
           R2_BUCKET: ${{ vars.TOFU_R2_BUCKET }}
           R2_ENDPOINT: ${{ vars.TOFU_R2_ENDPOINT }}

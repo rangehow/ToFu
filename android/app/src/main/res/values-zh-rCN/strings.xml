@@ -115,6 +115,7 @@
     <string name="toast_bad_qr">该二维码不是 Tofu 服务器链接</string>
     <string name="toast_no_link">剪贴板里没有服务器链接</string>
     <string name="toast_invalid_connection">请使用不含登录凭据的服务器地址或 tofu://connect 链接。移除令牌，通过密码框或交互登录完成认证。</string>
+    <string name="toast_desktop_pair_link">这是用于 Tofu 桌面端的节点配对链接（tofu://pair）。手机端请扫描移动连接二维码（tofu://connect）或粘贴服务器网址。</string>
     <string name="prefill_confirm_title">使用新的连接链接？</string>
     <string name="prefill_confirm_message">替换连接信息，或保留当前表单。请检查修改后再选择“保存并连接”。</string>
     <string name="prefill_use_link">替换表单</string>

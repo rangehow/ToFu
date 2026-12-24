@@ -8,7 +8,7 @@
 #   scripts/build_portable_musl.sh                           # build + ELF-verify `tofu` (release)
 #   scripts/build_portable_musl.sh --dist                    # thin-LTO dist build + ELF-verify `tofu`
 #   scripts/build_portable_musl.sh --docker-verify           # build + ELF-verify + Docker smoke
-#   scripts/build_portable_musl.sh --all --json              # build + verify all 6 release binaries
+#   scripts/build_portable_musl.sh --all --json              # build + verify all 7 release binaries
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

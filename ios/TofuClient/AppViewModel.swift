@@ -72,14 +72,15 @@ final class AppViewModel: ObservableObject {
         // Even a rejected new intent supersedes an old sign-in. Never echo a
         // rejected URL, which may contain the very credentials being refused.
         invalidateOperation()
-        guard let draft = ConnectionOnboarding.parse(input) else {
-            status = .error(message: "Use a credential-free server URL or tofu://connect link. No password or token can be imported.")
-            return
+        switch ConnectionOnboarding.parseDetailed(input) {
+        case .draft(let draft):
+            guard connectionReview.receive(draft, formIsOpen: screen == .addEdit) else { return }
+            editing = nil
+            formRevision &+= 1
+            screen = .addEdit
+        case .desktopPairLink(let message), .invalid(let message):
+            status = .error(message: message)
         }
-        guard connectionReview.receive(draft, formIsOpen: screen == .addEdit) else { return }
-        editing = nil
-        formRevision &+= 1
-        screen = .addEdit
     }
 
     func usePendingConnection() {

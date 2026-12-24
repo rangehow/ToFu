@@ -63,11 +63,12 @@ fun OnboardingScreen(
 ) {
     val context = LocalContext.current
     val scan = rememberQrScanner { payload ->
-        val connect = DeepLink.parse(payload)
-        if (connect != null) {
-            onConnect(connect.url, connect.alias)
-        } else {
-            Toast.makeText(
+        when (val outcome = DeepLink.inspect(payload)) {
+            is DeepLink.Outcome.Valid -> onConnect(outcome.connect.url, outcome.connect.alias)
+            DeepLink.Outcome.DesktopPairLink -> Toast.makeText(
+                context, context.getString(R.string.toast_desktop_pair_link), Toast.LENGTH_LONG,
+            ).show()
+            DeepLink.Outcome.Invalid -> Toast.makeText(
                 context, context.getString(R.string.toast_invalid_connection), Toast.LENGTH_LONG,
             ).show()
         }
@@ -153,11 +154,14 @@ fun OnboardingScreen(
 }
 
 private fun pasteInto(context: Context, onConnect: (String, String?) -> Unit) {
-    val connect = DeepLink.parse(clipboardText(context))
-    if (connect != null) {
-        onConnect(connect.url, connect.alias)
-    } else {
-        Toast.makeText(context, context.getString(R.string.toast_invalid_connection), Toast.LENGTH_LONG).show()
+    when (val outcome = DeepLink.inspect(clipboardText(context))) {
+        is DeepLink.Outcome.Valid -> onConnect(outcome.connect.url, outcome.connect.alias)
+        DeepLink.Outcome.DesktopPairLink -> Toast.makeText(
+            context, context.getString(R.string.toast_desktop_pair_link), Toast.LENGTH_LONG,
+        ).show()
+        DeepLink.Outcome.Invalid -> Toast.makeText(
+            context, context.getString(R.string.toast_invalid_connection), Toast.LENGTH_LONG,
+        ).show()
     }
 }
 

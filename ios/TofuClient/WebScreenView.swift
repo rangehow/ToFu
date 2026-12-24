@@ -225,9 +225,10 @@ final class WebViewStore: NSObject, ObservableObject {
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
         webView.uiDelegate = self
-        // Remote-debuggable via Safari on a connected Mac — same posture as
-        // Android's setWebContentsDebuggingEnabled(true) for a self-hosted tool.
+        #if DEBUG
+        // Remote-debuggable via Safari on a connected Mac — debug builds only.
         if #available(iOS 16.4, *) { webView.isInspectable = true }
+        #endif
         webView.allowsBackForwardNavigationGestures = true
 
         progressObservation = webView.observe(\.estimatedProgress) { [weak self] wv, _ in
@@ -250,7 +251,7 @@ final class WebViewStore: NSObject, ObservableObject {
         disposed = true
         reauthTask?.cancel(); completionTask?.cancel()
         reauthTask = nil; completionTask = nil
-        if let (_, handler) = parkedTls { handler(.cancelAuthenticationChallenge) }
+        if let (_, handler) = parkedTls { handler(.cancelAuthenticationChallenge, nil) }
         parkedTls = nil
         progressObservation?.invalidate(); progressObservation = nil
         webView?.stopLoading()
@@ -334,6 +335,9 @@ final class WebViewStore: NSObject, ObservableObject {
                 case .success:
                     self.reauth.settle(succeeded: true)
                     self.webView?.reload()
+                case .incompatible(let message):
+                    self.loadError = message
+                    self.reauth.settle(succeeded: false)
                 case .needsInteractiveSso:
                     self.browserProfile = InteractiveSso.profileForWebView(self.profile, result: result)
                     self.reauth.handoffToBrowser()
@@ -418,6 +422,7 @@ extension WebViewStore: WKNavigationDelegate {
                 let result = await self.session.resumePasswordSignIn(self.profile, finishedUrl: finished)
                 guard !Task.isCancelled, !self.disposed else { return }
                 if case .success? = result { self.loadBaseUrl(into: webView); return }
+                if case .incompatible(let message)? = result { self.loadError = message; return }
             }
             _ = await self.session.noteInteractiveSignIn(self.browserProfile, finishedUrl: finished)
         }

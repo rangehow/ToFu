@@ -20,7 +20,7 @@ transport, repository, or error taxonomy.
    while that inventory shrinks.
 2. **Keep Rust workspace composition thin.** Keep `tofu-server` and
    `tofu-front-rs/host` focused on composition, HTTP/SSE/WebSocket dispatch,
-   and lifecycle wiring across the unified 39-crate Cargo workspace; keep large
+   and lifecycle wiring across the unified 42-crate Cargo workspace; keep large
    domain owners (`tofu-turn-lifecycle`, `tofu-core-rs`, `tofu-db`,
    `tofu-tasks`, and studio crates) modular by state owner, with explicit
    inputs and failure semantics.

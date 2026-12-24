@@ -1,9 +1,10 @@
 # Site packs: site internalization and release tiering
 
-**Status:** P1–P4 landed. The declarative engine, three-layer loading, the
-meituan release bundle, user-tier management (HTTP API + Settings UI), and
-mutation pipelines all run today; the xiaohongshu core pack and the
-bundles/meituan packs are L1 references. Remaining roadmap items say "will".
+**Status:** P1–P4 landed. The declarative engine, three-layer loading, private
+overlay release bundles, user-tier management (HTTP API + Settings UI), and
+mutation pipelines all run today; the xiaohongshu core pack and private
+overlay packs under `bundles/<overlay>/` are L1 references. Remaining roadmap
+items say "will".
 
 **Owners:** `lib/site_packs/` (loader + pipeline interpreter),
 [`contracts/site_pack_v1.schema.json`](../contracts/site_pack_v1.schema.json)
@@ -25,7 +26,7 @@ Site- and company-specific logic historically lived in four unrelated shapes:
 - packages/tofu-front-rs/host/src/routes/auth_sources.rs hardcoded `DEFAULT_SOURCES` in Python.
 - `packages/tofu-browser/` hardcoded built-in adapters (URLs, login flows,
   extraction JS) behind `_register_builtins()`.
-- static/provider_templates/meituan.json shipped company models to everyone.
+- private provider templates previously lived alongside public templates and shipped company models to everyone.
 
 The opensource export scrubbed these file-by-file (`export_pkg/_sanitize`),
 which treated symptoms: any new hardcoded reference silently became a scrub
@@ -99,7 +100,7 @@ The accepted `{status, data, coverage}` output format and byte budget are unchan
 
 Extract implementations must populate URLs from the actual document, request
 and `Response.url`, and refuse a foreign response before reading its body.
-ModelPlaza pack version 2 implements this with streamed-body cleanup; same-origin
+Enterprise catalog packs (version 2) implement this with streamed-body cleanup; same-origin
 redirects remain supported. Custom `json_payload` producers must emit the receipt
 above; the server does not synthesize missing provenance from the requested URL.
 
@@ -107,7 +108,7 @@ Alternatives considered: trusting only `ok` or a guessed URL recreates the gap;
 refusing every redirect loses valid same-origin flows; projecting attributes as
 generic search cards would discard dedicated fields. Keep one specialized data
 admission port at the shared read owner, with the existing cleaner and policies.
-Verify the JSON source, byte-budget and domain-scope contracts plus ModelPlaza's
+Verify the JSON source, byte-budget and domain-scope contracts plus the
 shipped-expression and real-browser redirect tests.
 
 The step set is **closed on purpose**: it is auditable, schema-validatable,
@@ -268,18 +269,18 @@ contribute through the `tofu.bundles` entry-point group
 (declared gateway quirks, packages/tofu-model-routing/src):
 
 ```
-bundles/meituan/
-  site_packs/{modelplaza,friday}.json
-  provider_templates/meituan.json
-  gateway_profiles/{friday,friday_keyword_filter}.json
+bundles/<overlay>/
+  site_packs/{catalog,gateway}.json
+  provider_templates/<overlay>.json
+  gateway_profiles/{gateway,gateway_keyword_filter}.json
   tests/                        # intranet acceptance tests moved out of tests/
 ```
 
-`bundles/meituan/` is included by the `internal`/`personal` export modes and
-excluded as one whole-directory rule by the `opensource` mode
-(`export_pkg/_lists`). The core tree — code, tests, fixtures, tool
-descriptions, docs examples — keeps zero references to company hosts, so the
-opensource sanitizer no longer has company references to scrub.
+`bundles/<overlay>/` is included by private/internal overlay distributions and
+excluded as one whole-directory rule from the public open-core tree. The core
+tree — code, tests, fixtures, tool descriptions, docs examples — keeps zero
+references to company hosts, so open-core releases require no text-scrubbing
+pass.
 
 Adjacent loaders adopt the same three-layer shape:
 
@@ -292,7 +293,7 @@ Adjacent loaders adopt the same three-layer shape:
   `auth_sources.json` row — `source_spec()` remains the single accessor.
 - **Provider templates.** `lib/model_info/data/` ← `static/provider_templates/`
   ← `bundles/*/provider_templates/` ← `<config_path>/provider_templates/`
-  (new user tier). `meituan.json` moves into the bundle.
+  (new user tier). Private overlay templates move into their release bundle.
 - **Search gateways.** `bundles/*/search_gateways/*.json` ←
   `<config_path>/search_gateways/*.json`, merged by gateway `id` in
   `packages/tofu-search/rust/`. The core tier ships none, so the Settings →
@@ -317,12 +318,11 @@ Adjacent loaders adopt the same three-layer shape:
   reads messaging/IM regions or exposes signed media URLs. Scrolling did not
   load further cards in an unfocused tab during live validation, so the search
   operation declares no pagination.
-- **Meituan bundle (landed).** ModelPlaza and Friday packs, the sankuai SSO
-  auth source (projected by the ModelPlaza pack's `auth.domain`), the
-  `meituan` provider template, the meituan template test suites, and the
-  intranet acceptance scripts live under `bundles/meituan/`
-  (`make test-bundles`). The SSO cookie evidence notes ride along in the
-  bundle README.
+- **Enterprise overlay bundles (landed).** Private intranet packs, enterprise SSO
+  auth sources (projected via a pack's `auth.domain`), private provider
+  templates, template test suites, and intranet acceptance scripts live under
+  `bundles/<overlay>/` (`make test-bundles`). Any SSO cookie evidence notes
+  ride along in the overlay bundle README.
 
 ## 6. Security invariants
 
@@ -349,9 +349,9 @@ Adjacent loaders adopt the same three-layer shape:
   health, and `site_tool` keep working unchanged; registry-generated tool
   descriptions; the auth-source catalog projection.
 - **P2 — migration (landed).** Xiaohongshu runs as the core L1 pack;
-  ModelPlaza/Friday, the sankuai SSO auth source, the meituan provider
-  template and the intranet acceptance tests live under `bundles/meituan/`;
-  the opensource export excludes `bundles/` whole and the core tree carries
+  private intranet packs, enterprise SSO auth sources, private provider
+  templates, and intranet acceptance tests live under `bundles/<overlay>/`;
+  public open-core excludes private `bundles/` whole and the core tree carries
   no company-host references in the site-pack domain. `DEFAULT_SOURCES` is
   empty; the auth catalog is fully pack-projected.
 - **P3 — user tier (landed).** `<config_path>/site_packs/` and

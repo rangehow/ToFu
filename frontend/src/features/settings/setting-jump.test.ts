@@ -104,6 +104,12 @@ describe('resolveSettingJumpTarget', () => {
     expect(resolveSettingJumpTarget('oauth')).toEqual({ tab: 'models-hub', subTab: 'oauth' });
   });
 
+  it('maps access and clients sub-tabs into capabilities and connections hubs', () => {
+    expect(resolveSettingJumpTarget('access')).toEqual({ tab: 'capabilities', subTab: 'access' });
+    expect(resolveSettingJumpTarget('authorization')).toEqual({ tab: 'capabilities', subTab: 'access' });
+    expect(resolveSettingJumpTarget('clients')).toEqual({ tab: 'connections', subTab: 'clients' });
+  });
+
   it('routes the local knowledge base via the top-level page registry', () => {
     expect(resolvePageJumpTarget('knowledge-base')).toEqual({
       entry: 'openKnowledgeBase',

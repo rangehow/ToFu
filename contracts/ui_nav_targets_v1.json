@@ -186,6 +186,28 @@
       }
     },
     {
+      "key": "access",
+      "scheme": "setting",
+      "tab": "capabilities",
+      "tabLevel": true,
+      "subTab": "access",
+      "name": {
+        "zh": "权限与授权",
+        "en": "Access & Permissions"
+      }
+    },
+    {
+      "key": "authorization",
+      "scheme": "setting",
+      "tab": "capabilities",
+      "tabLevel": true,
+      "subTab": "access",
+      "name": {
+        "zh": "权限与授权",
+        "en": "Access & Permissions"
+      }
+    },
+    {
       "key": "search",
       "scheme": "setting",
       "tab": "capabilities",
@@ -216,6 +238,17 @@
       "name": {
         "zh": "语音识别",
         "en": "Speech"
+      }
+    },
+    {
+      "key": "clients",
+      "scheme": "setting",
+      "tab": "connections",
+      "tabLevel": true,
+      "subTab": "clients",
+      "name": {
+        "zh": "多端客户端",
+        "en": "Multi-Client"
       }
     },
     {

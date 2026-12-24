@@ -366,7 +366,11 @@ impl DesktopEngine {
             .collect()
     }
 
-    pub fn list_agents(&self, now: f64, user_id: Option<&str>) -> Vec<Value> {
+    pub fn list_agents_with_wire_id(
+        &self,
+        now: f64,
+        user_id: Option<&str>,
+    ) -> Vec<(Option<String>, Value)> {
         let window = config::connected_window_s();
         let inner = self.lock();
         inner
@@ -377,16 +381,38 @@ impl DesktopEngine {
                 Some(user) => agent.get("user_id").and_then(Value::as_str).unwrap_or("") == user,
             })
             .map(|agent| {
+                let wire_id = agent
+                    .get("wire_agent_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 let mut public = Self::agent_public(agent);
                 if let Some(obj) = public.as_object_mut() {
                     let last_seen = agent
                         .get("last_seen")
                         .and_then(Value::as_f64)
                         .unwrap_or(0.0);
-                    obj.insert("online".into(), Value::Bool(now - last_seen < window));
+                    let online = now - last_seen < window;
+                    obj.insert("online".into(), Value::Bool(online));
+                    let running = if online {
+                        agent
+                            .get("active_command_ids")
+                            .and_then(Value::as_array)
+                            .map_or(0, Vec::len)
+                    } else {
+                        0
+                    };
+                    obj.insert("running".into(), json!(running));
                 }
-                public
+                (wire_id, public)
             })
+            .collect()
+    }
+
+    pub fn list_agents(&self, now: f64, user_id: Option<&str>) -> Vec<Value> {
+        self.list_agents_with_wire_id(now, user_id)
+            .into_iter()
+            .map(|(_, public)| public)
             .collect()
     }
 
@@ -1388,5 +1414,50 @@ fn truthy(value: Option<&Value>) -> bool {
         Some(Value::String(text)) => !text.is_empty(),
         Some(Value::Array(items)) => !items.is_empty(),
         Some(Value::Object(map)) => !map.is_empty(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_agents_projects_running_count_without_leaking_active_command_ids() {
+        let engine = DesktopEngine::new();
+        let meta = json!({
+            "agent_id": "local-pc",
+            "protocol_version": 3,
+            "execution_slots": 4,
+            "active_command_ids": ["cmd-1", "cmd-2"],
+            "rtt_ms": 23,
+        });
+        engine
+            .register_agent(AgentRegistration {
+                agent_id: "bound-key",
+                meta: meta.as_object().unwrap(),
+                user_id: "[1,\"\"]",
+                key_id: "process:desktop-agent",
+                now: 100.0,
+                merged_manifest: Value::Null,
+                resync_required: false,
+            })
+            .unwrap();
+
+        let online = engine.list_agents(105.0, Some("[1,\"\"]"));
+        assert_eq!(online.len(), 1);
+        assert_eq!(online[0]["online"], json!(true));
+        assert_eq!(online[0]["running"], json!(2));
+        assert_eq!(online[0]["rtt_ms"], json!(23));
+        assert!(online[0].get("active_command_ids").is_none());
+        assert!(online[0].get("wire_agent_id").is_none());
+
+        let with_wire = engine.list_agents_with_wire_id(105.0, Some("[1,\"\"]"));
+        assert_eq!(with_wire[0].0.as_deref(), Some("local-pc"));
+
+        let offline = engine.list_agents(200.0, Some("[1,\"\"]"));
+        assert_eq!(offline.len(), 1);
+        assert_eq!(offline[0]["online"], json!(false));
+        assert_eq!(offline[0]["running"], json!(0));
+        assert!(offline[0].get("active_command_ids").is_none());
     }
 }

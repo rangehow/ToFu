@@ -477,18 +477,26 @@ pub(crate) fn emit_watchdog_fault_signal_with_context(
     {
         return;
     }
-    let key = format!(
-        "sig:{kind}:{}",
-        &sha256_hex(format!("{owner}:{conversation_id}:{code}").as_bytes())[..16]
-    );
-    let existing = record_get(client, owner, WATCHDOG_SIGNALS_NAMESPACE, &key).ok();
+    let digest = &sha256_hex(format!("{owner}:{conversation_id}:{code}").as_bytes())[..16];
+    let key = format!("sig:{owner}:{kind}:{digest}");
+    let legacy_key = format!("sig:{kind}:{digest}");
+    let current = record_get(client, owner, WATCHDOG_SIGNALS_NAMESPACE, &key)
+        .ok()
+        .filter(|r| r.get("value").is_some_and(Value::is_object));
+    let existing = current.as_ref().cloned().or_else(|| {
+        record_get(client, owner, WATCHDOG_SIGNALS_NAMESPACE, &legacy_key)
+            .ok()
+            .filter(|r| r.get("value").is_some_and(Value::is_object))
+    });
     let prev_count = existing
         .as_ref()
         .and_then(|r| r["value"]["occurrences"].as_u64())
         .unwrap_or(0);
-    let expected_ver = existing.as_ref().and_then(|r| r["version"].as_u64());
+    let expected_ver = current.as_ref().and_then(|r| r["version"].as_u64());
     let mut doc = json!({
         "id": key,
+        "owner": owner,
+        "user_id": owner,
         "kind": kind,
         "conversation_id": conversation_id,
         "code": code,

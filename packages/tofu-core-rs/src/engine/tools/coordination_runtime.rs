@@ -540,10 +540,22 @@ pub(super) fn project_dispatch_projects(
     owner: u64,
     limit: usize,
 ) -> Result<Vec<Value>, String> {
-    let payload = json!({
+    project_dispatch_projects_page(client, owner, None, limit)
+}
+
+pub(super) fn project_dispatch_projects_page(
+    client: &StorageV2Client,
+    owner: u64,
+    after_key: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Value>, String> {
+    let mut payload = json!({
         "user_id": owner,
         "limit": limit.clamp(1, 64),
     });
+    if let Some(cursor) = after_key.filter(|s| !s.is_empty()) {
+        payload["after_key"] = json!(cursor);
+    }
     let raw = client
         .query("project.dispatch.projects", payload.as_object(), None, None)
         .map_err(|e| e.diagnostic())?;
@@ -557,6 +569,33 @@ pub(super) fn project_dispatch_projects(
             .unwrap_or_default(),
         _ => Vec::new(),
     })
+}
+
+/// Paginated full scan of all `project.dispatch` project heads owned by `owner`.
+pub(super) fn project_dispatch_projects_all(
+    client: &StorageV2Client,
+    owner: u64,
+) -> Result<Vec<Value>, String> {
+    let mut all = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = project_dispatch_projects_page(client, owner, cursor.as_deref(), 64)?;
+        let count = page.len();
+        let last_key = page
+            .last()
+            .and_then(|row| row.get("key").or_else(|| row.get("id")))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        all.extend(page);
+        if count < 64 {
+            break;
+        }
+        match last_key {
+            Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+            _ => break,
+        }
+    }
+    Ok(all)
 }
 
 pub(super) fn project_dispatch_commit(
@@ -6627,18 +6666,50 @@ fn send_and_record_parent_wake(
     }
 
     let wake_cmd = worker_wake_command_id(ctx.assignment_id, ctx.attempt_token, ctx.mapped_status);
-    let wake_res = enqueue_or_steer_live_turn(
+    let now_ms = now_unix_ms() as i64;
+    let inbox_item = tofu_contracts::lead_inbox::LeadInboxItem {
+        owner_user_id: owner as i64,
+        target_conv_id: ctx.parent_conv_id.to_owned(),
+        semantic_key: format!("worker_settled:{}", ctx.assignment_id),
+        kind: tofu_contracts::lead_inbox::LeadInboxKind::WorkerSettled,
+        priority: tofu_contracts::lead_inbox::LeadInboxKind::WorkerSettled.default_priority(),
+        source_conv_id: Some(ctx.worker_conv_id.to_owned()),
+        subject_id: ctx.assignment_id.to_owned(),
+        title: format!(
+            "Worker {} ({}): {}",
+            ctx.assignment_id, ctx.mapped_status, ctx.title
+        ),
+        summary: notice.clone(),
+        payload: json!({
+            "assignmentId": ctx.assignment_id,
+            "workerConversationId": ctx.worker_conv_id,
+            "attemptId": ctx.attempt_token,
+            "status": ctx.mapped_status,
+            "title": ctx.title,
+            "workspace": ctx.workspace,
+            "branch": ctx.branch,
+            "headSha": ctx.head_sha,
+            "settledEmpty": ctx.settled_empty,
+            "errorDetail": ctx.error_detail,
+        }),
+        coalesced_count: 1,
+        first_seen_ms: now_ms,
+        last_seen_ms: now_ms,
+        state: tofu_contracts::lead_inbox::LEAD_INBOX_STATE_UNREAD.to_owned(),
+        consumed_by_turn_id: None,
+        consumed_at_ms: None,
+    };
+    let wake_res = super::lead_inbox::deliver_or_coalesce_lead_wake(
         client,
         owner,
         ctx.parent_conv_id,
+        inbox_item,
+        &format!(
+            "Worker {} settled ({}): {}",
+            ctx.assignment_id, ctx.mapped_status, ctx.title
+        ),
         &notice,
-        "virtual_user",
         wake_cfg,
-        None,
-        None,
-        false,
-        true,
-        "peer_msg",
         &wake_cmd,
     );
     let delivered = match wake_res {
@@ -11611,24 +11682,52 @@ pub(super) fn tool_request_user_decision(cc: &CoordinationContext<'_>, args: &Va
                 cc.data_root,
             );
             let cmd = cc.storage.cmd_id(&format!("relay-question:{guidance_id}"));
-            if enqueue_or_steer_live_turn(
+            let now_ms = now_unix_ms() as i64;
+            let inbox_item = tofu_contracts::lead_inbox::LeadInboxItem {
+                owner_user_id: cc.storage.owner_user_id as i64,
+                target_conv_id: router_conv_id.clone(),
+                semantic_key: format!("question_relay:{guidance_id}"),
+                kind: tofu_contracts::lead_inbox::LeadInboxKind::QuestionRelay,
+                priority: tofu_contracts::lead_inbox::LeadInboxKind::QuestionRelay
+                    .default_priority(),
+                source_conv_id: Some(cc.storage.conversation_id.to_owned()),
+                subject_id: guidance_id.clone(),
+                title: format!("Decision needed ({guidance_id})"),
+                summary: notice.clone(),
+                payload: json!({
+                    "guidanceId": guidance_id,
+                    "topicKey": topic_key,
+                    "coordinatorId": cc.storage.conversation_id,
+                    "projectPath": project_path,
+                    "question": question,
+                    "blocking": blocking,
+                }),
+                coalesced_count: 1,
+                first_seen_ms: now_ms,
+                last_seen_ms: now_ms,
+                state: tofu_contracts::lead_inbox::LEAD_INBOX_STATE_UNREAD.to_owned(),
+                consumed_by_turn_id: None,
+                consumed_at_ms: None,
+            };
+            if let Ok(res) = super::lead_inbox::deliver_or_coalesce_lead_wake(
                 cc.storage.client,
                 cc.storage.owner_user_id,
                 &router_conv_id,
+                inbox_item,
+                &format!(
+                    "Decision needed from {}: {question}",
+                    cc.storage.conversation_id
+                ),
                 &notice,
-                "virtual_user",
                 cfg,
-                None,
-                None,
-                false,
-                true,
-                "peer_msg",
                 &cmd,
-            )
-            .is_ok()
-            {
+            ) {
                 relayed = true;
-                relay_channel = "direct_relay";
+                relay_channel = if res.get("coalesced").and_then(Value::as_bool) == Some(true) {
+                    "lead_inbox"
+                } else {
+                    "direct_relay"
+                };
             }
         }
     }
@@ -13687,93 +13786,50 @@ pub(super) fn tool_send_project_message(cc: &CoordinationContext<'_>, args: &Val
             notice.push_str(&hygiene);
         }
         let msg_id = prepared["message_id"].as_str().unwrap_or("");
-        let recipient_busy_or_queued = list_active_conversation_jobs(
+        let now_ms = now_unix_ms() as i64;
+        let inbox_item = tofu_contracts::lead_inbox::LeadInboxItem {
+            owner_user_id: cc.storage.owner_user_id as i64,
+            target_conv_id: recipient_conv_id.clone(),
+            semantic_key: format!(
+                "project_msg:{}:{recipient_conv_id}",
+                cc.storage.conversation_id
+            ),
+            kind: tofu_contracts::lead_inbox::LeadInboxKind::ProjectMessage,
+            priority: tofu_contracts::lead_inbox::LeadInboxKind::ProjectMessage.default_priority(),
+            source_conv_id: Some(cc.storage.conversation_id.to_owned()),
+            subject_id: msg_id.to_owned(),
+            title: format!("Project message from {sender_project}"),
+            summary: notice.clone(),
+            payload: json!({
+                "messageId": msg_id,
+                "senderConversationId": cc.storage.conversation_id,
+                "senderProjectPath": sender_project,
+                "recipientProjectPath": recipient_project,
+            }),
+            coalesced_count: 1,
+            first_seen_ms: now_ms,
+            last_seen_ms: now_ms,
+            state: tofu_contracts::lead_inbox::LEAD_INBOX_STATE_UNREAD.to_owned(),
+            consumed_by_turn_id: None,
+            consumed_at_ms: None,
+        };
+        let wake_cmd = format!(
+            "project-message-wake:{}",
+            sha256_hex(
+                format!("{}:{recipient_conv_id}:{msg_id}", cc.storage.owner_user_id).as_bytes()
+            )
+        );
+        if let Ok(res) = super::lead_inbox::deliver_or_coalesce_lead_wake(
             cc.storage.client,
             cc.storage.owner_user_id,
-            Some(&recipient_conv_id),
-        )
-        .map(|jobs| !jobs.is_empty())
-        .unwrap_or(false)
-            || has_queued_turn_or_skip(
-                cc.storage.client,
-                cc.storage.owner_user_id,
-                &recipient_conv_id,
-            )
-            .unwrap_or(false);
-        if recipient_busy_or_queued {
-            // Coalesce bursty cross-project message wakes into one durable Lead
-            // Inbox entry so N messages never fan out into N empty wake turns.
-            let now_ms = now_unix_ms() as i64;
-            let inbox_item = tofu_contracts::lead_inbox::LeadInboxItem {
-                owner_user_id: cc.storage.owner_user_id as i64,
-                target_conv_id: recipient_conv_id.clone(),
-                semantic_key: format!(
-                    "project_msg:{}:{recipient_conv_id}",
-                    cc.storage.conversation_id
-                ),
-                kind: tofu_contracts::lead_inbox::LeadInboxKind::ProjectMessage,
-                priority: tofu_contracts::lead_inbox::LeadInboxKind::ProjectMessage
-                    .default_priority(),
-                source_conv_id: Some(cc.storage.conversation_id.to_owned()),
-                subject_id: msg_id.to_owned(),
-                title: format!("Project message from {sender_project}"),
-                summary: notice.clone(),
-                payload: json!({
-                    "messageId": msg_id,
-                    "senderConversationId": cc.storage.conversation_id,
-                    "senderProjectPath": sender_project,
-                    "recipientProjectPath": recipient_project,
-                }),
-                coalesced_count: 1,
-                first_seen_ms: now_ms,
-                last_seen_ms: now_ms,
-                state: tofu_contracts::lead_inbox::LEAD_INBOX_STATE_UNREAD.to_owned(),
-                consumed_by_turn_id: None,
-                consumed_at_ms: None,
-            };
-            if super::lead_inbox::upsert_lead_inbox_item(cc.storage.client, inbox_item).is_ok() {
-                if let Ok(outcome) = super::lead_inbox::ensure_coalesced_inbox_wake(
-                    cc.storage.client,
-                    cc.storage.owner_user_id as i64,
-                    &recipient_conv_id,
-                    &format!("Project message from {sender_project}"),
-                ) {
-                    wake_delivery = json!(match outcome {
-                        super::lead_inbox::WakeOutcome::SkippedActiveJob { .. } => {
-                            "coalesced_inbox_active"
-                        }
-                        super::lead_inbox::WakeOutcome::SkippedPendingWake { .. } => {
-                            "coalesced_inbox_queued"
-                        }
-                        super::lead_inbox::WakeOutcome::Enqueued { .. } => {
-                            "coalesced_inbox_enqueued"
-                        }
-                    });
-                }
-            }
-        } else {
-            let wake_cmd = format!(
-                "project-message-wake:{}",
-                sha256_hex(
-                    format!("{}:{recipient_conv_id}:{msg_id}", cc.storage.owner_user_id).as_bytes()
-                )
-            );
-            if let Ok(res) = enqueue_or_steer_live_turn(
-                cc.storage.client,
-                cc.storage.owner_user_id,
-                &recipient_conv_id,
-                &notice,
-                "virtual_user",
-                wake_cfg,
-                None,
-                None,
-                false,
-                false,
-                "peer_msg",
-                &wake_cmd,
-            ) {
-                wake_delivery = res["delivery"].clone();
-            }
+            &recipient_conv_id,
+            inbox_item,
+            &format!("Project message from {sender_project}"),
+            &notice,
+            wake_cfg,
+            &wake_cmd,
+        ) {
+            wake_delivery = res["delivery"].clone();
         }
     }
 
@@ -15330,18 +15386,33 @@ pub(super) fn emit_board_terminal_owner_attention(
         Some(root),
     );
     let notice = tofu_contracts::router_report_notice::render_board_terminal_notice(&record);
-    let _ = enqueue_or_steer_live_turn(
+    let now_ms = now_unix_ms() as i64;
+    let inbox_item = tofu_contracts::lead_inbox::LeadInboxItem {
+        owner_user_id: owner as i64,
+        target_conv_id: router_conv_id.clone(),
+        semantic_key: format!("board_terminal:{}:{revision}", scope.coordinator_id),
+        kind: tofu_contracts::lead_inbox::LeadInboxKind::BoardAttention,
+        priority: tofu_contracts::lead_inbox::LeadInboxKind::BoardAttention.default_priority(),
+        source_conv_id: Some(scope.coordinator_id.clone()),
+        subject_id: id.clone(),
+        title: format!("Board terminal without delivery ({})", scope.project_path),
+        summary: notice.clone(),
+        payload: record.clone(),
+        coalesced_count: 1,
+        first_seen_ms: now_ms,
+        last_seen_ms: now_ms,
+        state: tofu_contracts::lead_inbox::LEAD_INBOX_STATE_UNREAD.to_owned(),
+        consumed_by_turn_id: None,
+        consumed_at_ms: None,
+    };
+    let _ = super::lead_inbox::deliver_or_coalesce_lead_wake(
         client,
         owner,
         &router_conv_id,
+        inbox_item,
+        &format!("Board terminal without delivery ({})", scope.project_path),
         &notice,
-        "virtual_user",
         cfg,
-        None,
-        None,
-        false,
-        true,
-        "peer_msg",
         &format!("board-terminal-attention:{id}"),
     );
     Some(record)

@@ -766,39 +766,59 @@ async fn list_pending_coordinator_wakes(
     routes: &NativeRoutes,
     user_id: i64,
 ) -> Result<Vec<PendingCoordinatorWake>, DispatchError> {
-    let raw = routes
-        .query(
-            "record.list",
-            Map::from_iter([
-                (
-                    "namespace".to_owned(),
-                    json!(PENDING_COORDINATOR_WAKE_NAMESPACE),
-                ),
-                ("user_id".to_owned(), json!(user_id)),
-                ("prefix".to_owned(), json!("")),
-            ]),
-        )
-        .await?;
-    let items = match raw {
-        Value::Array(items) => items,
-        Value::Object(mut obj) => match obj.remove("items").or_else(|| obj.remove("rows")) {
-            Some(Value::Array(items)) => items,
-            Some(other) => {
+    const PAGE_LIMIT: usize = 200;
+    let mut all_wakes = Vec::new();
+    let mut after_key: Option<String> = None;
+    loop {
+        let mut params = Map::from_iter([
+            (
+                "namespace".to_owned(),
+                json!(PENDING_COORDINATOR_WAKE_NAMESPACE),
+            ),
+            ("user_id".to_owned(), json!(user_id)),
+            ("prefix".to_owned(), json!("")),
+            ("limit".to_owned(), json!(PAGE_LIMIT)),
+        ]);
+        if let Some(cursor) = after_key.as_deref() {
+            params.insert("after_key".to_owned(), json!(cursor));
+        }
+        let raw = routes.query("record.list", params).await?;
+        let items = match raw {
+            Value::Array(items) => items,
+            Value::Object(mut obj) => match obj.remove("items").or_else(|| obj.remove("rows")) {
+                Some(Value::Array(items)) => items,
+                Some(other) => {
+                    return Err(unreadable_pending_wake(format!(
+                        "record.list items is {} instead of an array",
+                        json_kind(&other)
+                    )))
+                }
+                None => return Err(unreadable_pending_wake("record.list response has no items")),
+            },
+            other => {
                 return Err(unreadable_pending_wake(format!(
-                    "record.list items is {} instead of an array",
+                    "record.list response is {} instead of an array or object",
                     json_kind(&other)
                 )))
             }
-            None => return Err(unreadable_pending_wake("record.list response has no items")),
-        },
-        other => {
-            return Err(unreadable_pending_wake(format!(
-                "record.list response is {} instead of an array or object",
-                json_kind(&other)
-            )))
+        };
+        let page_len = items.len();
+        let last_key = items
+            .last()
+            .and_then(|row| row.get("key").and_then(Value::as_str))
+            .map(str::to_owned);
+        for row in &items {
+            all_wakes.push(pending_wake_from_row(row)?);
         }
-    };
-    items.iter().map(pending_wake_from_row).collect()
+        if page_len < PAGE_LIMIT {
+            break;
+        }
+        match last_key {
+            Some(next) if after_key.as_deref() != Some(next.as_str()) => after_key = Some(next),
+            _ => break,
+        }
+    }
+    Ok(all_wakes)
 }
 
 /// Persist one pending coordinator wake before any `wake_coordinator` call and

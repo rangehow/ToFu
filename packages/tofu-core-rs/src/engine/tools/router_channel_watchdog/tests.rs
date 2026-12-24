@@ -1605,3 +1605,205 @@ fn wave1_enforces_r4_r9_r12_authority_and_lifecycle_gates() {
     };
     assert!(output.contains("owner_required_to_unarchive"), "{output}");
 }
+
+#[test]
+fn wave2_coalesces_busy_lead_wakes_into_lead_inbox_and_owner_scopes_watchdog_signals() {
+    use crate::engine::tools::lead_inbox::{deliver_or_coalesce_lead_wake, list_unread_lead_inbox};
+    use tofu_contracts::lead_inbox::{LeadInboxItem, LeadInboxKind, LEAD_INBOX_STATE_UNREAD};
+
+    let owner = 19u64;
+    let db = RcwDb::start("wave2-inbox", owner);
+    let client = db.client();
+    let router_conv = "router-wave2";
+    let router_home = router_home_path(&db.root, owner);
+    std::fs::create_dir_all(&router_home).unwrap();
+    client
+        .command(
+            "conversation.create",
+            json!({
+                "conv_id": router_conv,
+                "user_id": owner,
+                "title": "Global Router Wave2",
+                "created_at": 1_750_000_000_000u64,
+                "settings": {"model": "test-model", "projectPath": router_home, "sessionRole": "global_router_l0"},
+            })
+            .as_object(),
+            Some("create-router-wave2"),
+            None,
+        )
+        .unwrap();
+    record_put(
+        &client,
+        owner,
+        COORDINATION_BINDING_NAMESPACE,
+        &binding_key(owner, &router_home),
+        json!({
+            "owner": owner,
+            "projectPath": router_home,
+            "conversationId": router_conv,
+            "availability": "available",
+        }),
+        Some(0),
+        "bind-router-wave2",
+    )
+    .unwrap();
+
+    // Seed one active turn on router_conv so the Lead is busy.
+    client
+        .command(
+            "turn.create_pair",
+            json!({
+                "conversation_id": router_conv,
+                "user_id": owner,
+                "command_id": "busy-turn-wave2",
+                "input_projection": {"content": "working", "origin": {"initiator": "human"}},
+                "config": {"model": "test-model", "sessionRole": "global_router_l0"},
+                "now": 1_750_000_000_500u64
+            })
+            .as_object(),
+            Some("busy-turn-wave2"),
+            None,
+        )
+        .unwrap();
+
+    // Enqueue one pending queue item so has_queued is true even without a worker_job row.
+    client
+        .command(
+            "queue.enqueue",
+            json!({
+                "conv_id": router_conv,
+                "user_id": owner,
+                "queue_id": "existing-q-1",
+                "kind": "peer_msg",
+                "priority": 60,
+                "message": {"text": "seed", "input_actor": "virtual_user"},
+                "config": {},
+                "created_at_ms": 1_750_000_000_600u64,
+            })
+            .as_object(),
+            Some("seed-q-wave2"),
+            None,
+        )
+        .unwrap();
+
+    // Burst 3 worker settlements + 2 repeated watchdog notices onto the busy Lead.
+    let storage = StorageToolContext {
+        client: &client,
+        owner_user_id: owner,
+        conversation_id: "watchdog-wave2",
+        task_id: "task-wd-w2",
+        turn_id: "turn-wd-w2",
+        call_id: "call-wd-w2",
+        frame_id: 0,
+        pending_subframe_folds: None,
+    };
+    let cc_wd = CoordinationContext {
+        storage: &storage,
+        workspace: &db.root,
+        data_root: Some(&db.root),
+        role: SessionRole::Watchdog,
+        registry: None,
+        human_gates: None,
+        bound_project_path: None,
+        channel_outbox_wake: None,
+    };
+    for i in 1..=3 {
+        let item = LeadInboxItem {
+            owner_user_id: owner as i64,
+            target_conv_id: router_conv.to_owned(),
+            semantic_key: format!("worker_settled:asgn-{i}"),
+            kind: LeadInboxKind::WorkerSettled,
+            priority: LeadInboxKind::WorkerSettled.default_priority(),
+            source_conv_id: Some(format!("worker-{i}")),
+            subject_id: format!("asgn-{i}"),
+            title: format!("Worker asgn-{i} completed"),
+            summary: format!("Summary {i}"),
+            payload: json!({"assignmentId": format!("asgn-{i}")}),
+            coalesced_count: 1,
+            first_seen_ms: 1_750_000_001_000 + i,
+            last_seen_ms: 1_750_000_001_000 + i,
+            state: LEAD_INBOX_STATE_UNREAD.to_owned(),
+            consumed_by_turn_id: None,
+            consumed_at_ms: None,
+        };
+        let res = deliver_or_coalesce_lead_wake(
+            &client,
+            owner,
+            router_conv,
+            item,
+            "worker settled",
+            "direct fallback",
+            serde_json::Map::new(),
+            &format!("w-cmd-{i}"),
+        )
+        .unwrap();
+        assert_eq!(res["coalesced"], json!(true), "{res}");
+    }
+    for _ in 0..2 {
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = tool_watchdog_notify_router(
+            &cc_wd,
+            &json!({"subject": "Provider degraded", "summary": "429 burst", "severity": "warning"}),
+        )
+        else {
+            panic!("watchdog_notify_router must succeed");
+        };
+        assert!(output.contains("coalesced_inbox"), "{output}");
+    }
+
+    // Verify all 4 semantic items are durable in lead.inbox.v1 (watchdog notice coalesced_count == 2)
+    // and queue.list grew by at most 1 coalesced lead-inbox-wake token (NOT 5 separate turns!).
+    let unread = list_unread_lead_inbox(&client, owner as i64, router_conv).unwrap();
+    assert_eq!(unread.len(), 4, "{unread:?}");
+    let wd_item = unread
+        .iter()
+        .find(|i| i.kind == LeadInboxKind::LeadBlocked)
+        .expect("watchdog notice item");
+    assert_eq!(wd_item.coalesced_count, 2);
+
+    let q_rows = client
+        .query(
+            "queue.list",
+            json!({"user_id": owner, "conv_id": router_conv, "mode": "preview"}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let q_len = q_rows
+        .as_array()
+        .or_else(|| q_rows.get("items").and_then(Value::as_array))
+        .map(Vec::len)
+        .unwrap_or(0);
+    assert!(
+        q_len <= 2,
+        "5 busy-lead events must coalesce to at most 1 extra wake queue item (seed + 1 wake), got {q_len}: {q_rows}"
+    );
+
+    // Owner-scoped watchdog.signals.v1 key + owner payload + auto-resolve!
+    emit_watchdog_fault_signal(
+        &client,
+        owner,
+        "turn_failure",
+        "conv-sig-w2",
+        "timeout",
+        "timed out",
+    );
+    let rows = crate::engine::tools::coordination_runtime::record_list_all(
+        &client,
+        owner,
+        "watchdog.signals.v1",
+        Some("sig:"),
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let sig_key = rows[0]["key"].as_str().unwrap();
+    assert!(
+        sig_key.starts_with(&format!("sig:{owner}:turn_failure:")),
+        "signal key must embed owner while keeping sig: prefix: {sig_key}"
+    );
+    assert_eq!(rows[0]["value"]["owner"], json!(owner));
+    let resolved = auto_resolve_conversation_fault_signals(&client, owner, "conv-sig-w2", "ok");
+    assert_eq!(resolved, 1);
+}

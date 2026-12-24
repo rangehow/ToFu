@@ -21,11 +21,11 @@ use tofu_project::dag_rpc;
 use tofu_project::topology_tracker::{mark_worker_running, DagTaskNode, TaskNodeState};
 
 use super::coordination_runtime::{
-    binding_key, build_wake_execution_config, effective_project_path, enqueue_or_steer_live_turn,
-    normalize_project_path, now_unix_ms, project_dispatch_commit, project_dispatch_get,
-    project_dispatch_list_page, project_dispatch_projects, read_conversation_doc, record_get,
-    record_list, resolve_conversation_model, resolve_worker_model, router_home_path,
-    watchdog_home_path, CoordinationContext, COORDINATION_BINDING_NAMESPACE,
+    binding_key, build_wake_execution_config, effective_project_path, normalize_project_path,
+    now_unix_ms, project_dispatch_commit, project_dispatch_get, project_dispatch_list_page,
+    project_dispatch_projects, read_conversation_doc, record_get, record_list,
+    resolve_conversation_model, resolve_worker_model, router_home_path, watchdog_home_path,
+    CoordinationContext, COORDINATION_BINDING_NAMESPACE,
 };
 use super::tool_role_policy::SessionRole;
 use crate::engine::types::ToolRun;
@@ -410,18 +410,38 @@ pub(super) fn tool_emit_scoped_directive(cc: &CoordinationContext<'_>, args: &Va
                             cc.data_root,
                         );
                         let wake_cmd = format!("scoped-directive:{directive_id}");
-                        if enqueue_or_steer_live_turn(
+                        let now_ms = now_unix_ms() as i64;
+                        let inbox_item = tofu_contracts::lead_inbox::LeadInboxItem {
+                            owner_user_id: owner as i64,
+                            target_conv_id: cid.to_owned(),
+                            semantic_key: format!("scoped_directive:{directive_id}"),
+                            kind: tofu_contracts::lead_inbox::LeadInboxKind::ScopedDirective,
+                            priority: tofu_contracts::lead_inbox::LeadInboxKind::ScopedDirective
+                                .default_priority(),
+                            source_conv_id: Some(cc.storage.conversation_id.to_owned()),
+                            subject_id: directive_id.to_owned(),
+                            title: format!("Scoped directive for {target_project}"),
+                            summary: wake_text.clone(),
+                            payload: json!({
+                                "directiveId": directive_id,
+                                "projectPath": target_project,
+                                "objective": clean_objective,
+                            }),
+                            coalesced_count: 1,
+                            first_seen_ms: now_ms,
+                            last_seen_ms: now_ms,
+                            state: tofu_contracts::lead_inbox::LEAD_INBOX_STATE_UNREAD.to_owned(),
+                            consumed_by_turn_id: None,
+                            consumed_at_ms: None,
+                        };
+                        if super::lead_inbox::deliver_or_coalesce_lead_wake(
                             cc.storage.client,
                             owner,
                             cid,
+                            inbox_item,
+                            &format!("Scoped directive {directive_id} for {target_project}"),
                             &wake_text,
-                            "virtual_user",
                             cfg,
-                            None,
-                            None,
-                            false,
-                            true,
-                            "peer_msg",
                             &wake_cmd,
                         )
                         .is_ok()

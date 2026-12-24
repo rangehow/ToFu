@@ -10126,7 +10126,7 @@ pub(super) mod settlement_and_queue_tests {
             .command(
                 "record.put",
                 json!({
-                    "namespace": "project.worker.assignment.v1",
+                    "namespace": tofu_contracts::worker_assignment::NAMESPACE,
                     "key": format!("{owner}:{assignment_id}"),
                     "user_id": owner,
                     "value": {

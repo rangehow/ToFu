@@ -204,7 +204,7 @@ pub(in crate::engine::tools) fn tool_resume_stalled_continuation(
             is_error: true,
         };
     };
-    if let Err(detail) = check_owner_standing_delegation(cc.data_root, owner) {
+    if let Err(detail) = check_owner_standing_delegation(cc, "conversation_control") {
         append_owner_delegation_audit(
             cc,
             "resume_stalled_continuation",

@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 use super::{DispatchEffectPort, DispatchError};
 use crate::routes::NativeRoutes;
 
-const WORKER_ASSIGNMENT_NAMESPACE: &str = "project.worker.assignment.v1";
+const WORKER_ASSIGNMENT_NAMESPACE: &str = tofu_contracts::worker_assignment::NAMESPACE;
 const LEGACY_ASSIGNMENT_KEY_PREFIX: &str = "asgn-";
 const DELEGATED_WORKER_SCOPE_KEY: &str = "_delegatedWorkerScope";
 const EMPTY_SETTLEMENT_CODE: &str = "worker_empty_settlement";

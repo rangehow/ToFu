@@ -51,9 +51,11 @@ const WATCH_FAILURE_BACKOFF_MS: u64 = 250;
 const EVENT_FORMAT_VERSION: i64 = 1;
 const ATTEMPT_EVIDENCE_REFERENCE_KEY: &str = "eventRef";
 
-const BROWSER_PRIVATE_TOOL_ROUND_FIELDS: [&str; 3] = [
+const BROWSER_PRIVATE_TOOL_ROUND_FIELDS: [&str; 5] = [
     "_responsesItems",
+    "_responses_items",
     "_anthropicContentBlocks",
+    "_anthropic_content_blocks",
     "thinkingSignature",
 ];
 const BROWSER_PRIVATE_THINKING_SEGMENT_FIELDS: [&str; 1] = ["signature"];
@@ -4125,7 +4127,7 @@ mod tests {
                     "payload": {
                         "projection": {
                             "toolRounds": [
-                                {"id": "r1", "_responsesItems": [1], "_anthropicContentBlocks": [2], "thinkingSignature": "sig"}
+                                {"id": "r1", "_responsesItems": [1], "_responses_items": [3], "_anthropicContentBlocks": [2], "_anthropic_content_blocks": [4], "thinkingSignature": "sig"}
                             ],
                             "segments": [
                                 {"type": "thinking", "text": "hi", "signature": "secret"}
@@ -4134,6 +4136,8 @@ mod tests {
                         "projectionPatch": {
                             "operations": [
                                 {"op": "set", "path": ["toolRounds", 0, "_responsesItems"], "value": [1]},
+                                {"op": "set", "path": ["toolRounds", 0, "_responses_items"], "value": [3]},
+                                {"op": "set", "path": ["toolRounds", 0, "_anthropic_content_blocks"], "value": [4]},
                                 {"op": "set", "path": ["segments", 0, "signature"], "value": "x"},
                                 {"op": "set", "path": ["segments", 0], "value": {"type": "thinking", "text": "ok", "signature": "drop"}},
                                 {"op": "set", "path": ["text"], "value": "keep"}

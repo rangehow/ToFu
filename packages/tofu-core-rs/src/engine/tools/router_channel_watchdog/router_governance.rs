@@ -1,5 +1,6 @@
 use serde_json::{json, Map, Value};
 
+use crate::engine::storage_v2::active_human_steers;
 use crate::engine::tools::coordination_runtime::{
     append_owner_delegation_audit, binding_key, check_owner_standing_delegation,
     normalize_project_path, now_iso, now_unix_ms, read_conversation_doc, record_get,
@@ -120,6 +121,11 @@ pub(in crate::engine::tools) fn tool_router_instruction_create(
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
     }
+    if cc.role != SessionRole::GlobalRouterL0 {
+        return ToolRun::RefusedBeforeEntry {
+            reason: "router_instruction_create requires GlobalRouterL0".into(),
+        };
+    }
     let owner = cc.storage.owner_user_id;
     let trigger = args
         .get("trigger")
@@ -137,18 +143,192 @@ pub(in crate::engine::tools) fn tool_router_instruction_create(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let text = match (raw_text, trigger, action_text) {
-        (Some(t), _, _) => t.to_owned(),
-        (None, Some(tr), Some(ac)) => format!("When {tr}: {ac}"),
-        _ => {
+    if raw_text.is_none() && (trigger.is_none() || action_text.is_none()) {
+        return ToolRun::Finished {
+            output: "Error: router_instruction_create requires `trigger` and `action` (or `text`)"
+                .into(),
+            is_error: true,
+        };
+    }
+
+    // Per `docs/ROUTER.md` R4, a standing instruction can only be created from
+    // a genuine owner human Turn (or verified live human steer) and freezes the
+    // verbatim owner text.
+    let source_turn_id = args
+        .get("source_turn_id")
+        .or_else(|| args.get("sourceTurnId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let source_steer_id = args
+        .get("source_steer_id")
+        .or_else(|| args.get("sourceSteerId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if source_turn_id.is_none() && source_steer_id.is_none() {
+        return ToolRun::Finished {
+            output: json!({
+                "error": "owner_source_required",
+                "detail": "router_instruction_create requires `source_turn_id` or `source_steer_id` referencing a genuine human owner turn (docs/ROUTER.md R4).",
+            })
+            .to_string(),
+            is_error: true,
+        };
+    }
+
+    let (verified_turn_id, verified_source_text) = if let Some(sid) = source_steer_id {
+        let lookup_turn_id = source_turn_id.unwrap_or(cc.storage.turn_id);
+        let turn_doc = match cc.storage.client.query(
+            "turn.get",
+            json!({
+                "conversation_id": cc.storage.conversation_id,
+                "user_id": owner,
+                "turn_id": lookup_turn_id,
+                "include_projection": true,
+            })
+            .as_object(),
+            None,
+            None,
+        ) {
+            Ok(doc) if doc.is_object() => doc,
+            Ok(_) => {
+                return ToolRun::Finished {
+                    output: json!({
+                        "error": "source_turn_not_found",
+                        "source_turn_id": lookup_turn_id,
+                        "source_steer_id": sid,
+                    })
+                    .to_string(),
+                    is_error: true,
+                };
+            }
+            Err(err) => {
+                return ToolRun::Finished {
+                    output: format!(
+                        "Error reading source steer turn {lookup_turn_id}: {}",
+                        err.diagnostic()
+                    ),
+                    is_error: true,
+                };
+            }
+        };
+        let active = active_human_steers(&turn_doc, owner);
+        let Some((_, steer_text)) = active.iter().find(|(id, _)| id == sid) else {
+            let active_ids: Vec<String> = active.into_iter().map(|(id, _)| id).collect();
             return ToolRun::Finished {
-                output:
-                    "Error: router_instruction_create requires `trigger` and `action` (or `text`)"
-                        .into(),
+                output: json!({
+                    "error": "source_steer_not_human",
+                    "source_steer_id": sid,
+                    "active_steer_ids": active_ids,
+                    "detail": "source_steer_id must reference a verified human steer on this router conversation.",
+                })
+                .to_string(),
+                is_error: true,
+            };
+        };
+        (lookup_turn_id.to_owned(), steer_text.clone())
+    } else {
+        let tid = source_turn_id.unwrap_or("");
+        let turn_doc = match cc.storage.client.query(
+            "turn.get",
+            json!({
+                "conversation_id": cc.storage.conversation_id,
+                "user_id": owner,
+                "turn_id": tid,
+                "include_projection": true,
+            })
+            .as_object(),
+            None,
+            None,
+        ) {
+            Ok(doc) if doc.is_object() => doc,
+            Ok(_) => {
+                return ToolRun::Finished {
+                    output: json!({
+                        "error": "source_turn_not_found",
+                        "source_turn_id": tid,
+                        "detail": "The named source_turn_id does not exist in this router conversation.",
+                    })
+                    .to_string(),
+                    is_error: true,
+                };
+            }
+            Err(err) => {
+                return ToolRun::Finished {
+                    output: format!("Error reading source_turn_id {tid}: {}", err.diagnostic()),
+                    is_error: true,
+                };
+            }
+        };
+        let actor = turn_doc.get("actor").and_then(Value::as_str).unwrap_or("");
+        if actor != "human" {
+            return ToolRun::Finished {
+                output: json!({
+                    "error": "source_turn_not_human",
+                    "source_turn_id": tid,
+                    "actor": actor,
+                    "detail": "Only a genuine owner human Turn may create a standing instruction (docs/ROUTER.md R4).",
+                })
+                .to_string(),
                 is_error: true,
             };
         }
+        let proj = turn_doc.get("projection").unwrap_or(&Value::Null);
+        if proj
+            .pointer("/origin/forwardedFrom")
+            .is_some_and(|v| !v.is_null())
+        {
+            return ToolRun::Finished {
+                output: json!({
+                    "error": "cannot_reforward",
+                    "source_turn_id": tid,
+                    "detail": "A forwarded turn cannot create a standing instruction.",
+                })
+                .to_string(),
+                is_error: true,
+            };
+        }
+        let content = proj
+            .get("originalContent")
+            .or_else(|| proj.get("content"))
+            .and_then(Value::as_str)
+            .map(tofu_channels_router::router::relay_forwarding::strip_router_evidence)
+            .unwrap_or_default();
+        let trimmed = content.trim().to_owned();
+        if trimmed.is_empty() {
+            return ToolRun::Finished {
+                output: json!({
+                    "error": "source_turn_empty",
+                    "source_turn_id": tid,
+                    "detail": "The verified human source turn has empty text.",
+                })
+                .to_string(),
+                is_error: true,
+            };
+        }
+        (tid.to_owned(), trimmed)
     };
+
+    let text = if let Some(requested) = raw_text {
+        let Some(verbatim) = find_normalized_verbatim_span(&verified_source_text, requested) else {
+            return ToolRun::Finished {
+                output: json!({
+                    "error": "owner_excerpt_mismatch",
+                    "source_turn_id": verified_turn_id,
+                    "detail": "Standing instruction `text` must match a verbatim span of the verified owner human turn (docs/ROUTER.md R4).",
+                })
+                .to_string(),
+                is_error: true,
+            };
+        };
+        verbatim
+    } else {
+        // Freeze the verified verbatim owner turn text so later forwarding
+        // carries genuine owner words rather than model-fabricated prose.
+        verified_source_text.clone()
+    };
+
     let id = short_id(
         "instr",
         &format!("{}:{}:{}", owner, cc.storage.call_id, now_unix_ms()),
@@ -160,25 +340,22 @@ pub(in crate::engine::tools) fn tool_router_instruction_create(
         .and_then(Value::as_str)
         .map(normalize_project_path)
         .filter(|s| !s.is_empty());
-    let source_turn_id = args
-        .get("source_turn_id")
-        .or_else(|| args.get("sourceTurnId"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
     let now = now_iso();
     let rec = json!({
         "id": id,
         "owner": owner,
         "user_id": owner,
         "routerConversationId": cc.storage.conversation_id,
-        "sourceTurnId": source_turn_id,
+        "sourceTurnId": verified_turn_id,
+        "sourceSteerId": source_steer_id,
         "title": args.get("title").and_then(Value::as_str).or(trigger).unwrap_or(&text),
         "trigger": trigger.unwrap_or(""),
         "action": action_text.unwrap_or(&text),
         "text": text,
+        "ownerVerbatimText": text,
         "projectPath": project_path,
         "project_path": project_path,
-        "source_turn_id": if source_turn_id.is_empty() { Value::Null } else { json!(source_turn_id) },
+        "source_turn_id": verified_turn_id,
         "state": "active",
         "status": "active",
         "createdAt": now,
@@ -358,7 +535,7 @@ pub(in crate::engine::tools) fn tool_owner_settings(
         .unwrap_or_else(|| cc.storage.conversation_id.to_owned());
 
     if matches!(action, "update" | "set") {
-        if let Err(detail) = check_owner_standing_delegation(cc.data_root, owner) {
+        if let Err(detail) = check_owner_standing_delegation(cc, "owner_settings") {
             append_owner_delegation_audit(
                 cc,
                 "owner_settings.update",

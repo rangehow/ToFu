@@ -4070,7 +4070,12 @@ async fn inspect_board_revival_attention(
             crate::routes::router::QUESTIONS_NAMESPACE,
             &prefix
         ),
-        record_list_all(routes, user_id, "project.worker.assignments.v1", &prefix),
+        record_list_all(
+            routes,
+            user_id,
+            tofu_contracts::worker_assignment::NAMESPACE,
+            &prefix
+        ),
     );
     if binding_rows.is_empty() {
         return BoardRevivalAttention::default();
@@ -12397,7 +12402,7 @@ Figure~\ref{fig:overview} summarizes the deterministic readiness pipeline.
             );
             recs.insert(
                 (
-                    "project.worker.assignments.v1".into(),
+                    tofu_contracts::worker_assignment::NAMESPACE.into(),
                     format!("{owner}:asgn-up-complete"),
                 ),
                 (
@@ -12425,7 +12430,7 @@ Figure~\ref{fig:overview} summarizes the deterministic readiness pipeline.
             );
             recs.insert(
                 (
-                    "project.worker.assignments.v1".into(),
+                    tofu_contracts::worker_assignment::NAMESPACE.into(),
                     format!("{owner}:asgn-code-1"),
                 ),
                 (

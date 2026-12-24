@@ -7,9 +7,9 @@ use tofu_paper::build_runner::toolchain::{subprocess_output_max_bytes, BoundedOu
 use crate::engine::tools::coordination_runtime::{
     append_owner_delegation_audit, binding_key, check_owner_standing_delegation,
     list_owned_assignments, normalize_project_path, now_iso, now_unix_ms, project_dispatch_commit,
-    project_dispatch_get, read_conversation_doc, record_get, record_list_all, record_put,
-    resolve_conversation_model, router_home_path, sha256_hex, watchdog_home_path,
-    CoordinationContext, COORDINATION_BINDING_NAMESPACE,
+    project_dispatch_get, project_dispatch_load_collection_values, read_conversation_doc,
+    record_get, record_list_all, record_put, resolve_conversation_model, router_home_path,
+    sha256_hex, watchdog_home_path, CoordinationContext, COORDINATION_BINDING_NAMESPACE,
 };
 use crate::engine::tools::domain_cli::DEFAULT_DOMAIN_CLI_TIMEOUT;
 use crate::engine::tools::paper_studio::run_bounded_subprocess;
@@ -54,9 +54,13 @@ pub(super) fn commit_project_dispatch_lifecycle(
     project_path: &str,
     action: &str,
     reason: &str,
+    evidence_turn_id: Option<&str>,
+    evidence_dag_revision: Option<u64>,
     cmd_id: &str,
 ) -> Result<Value, String> {
-    use tofu_project::project_lifecycle::{FollowUpAction, ProjectLifecycle};
+    use tofu_channels_router::router::decision_gate::DecisionLifecycleState;
+    use tofu_project::project_lifecycle::{FollowUpAction, ProjectFollowUp, ProjectLifecycle};
+    use tofu_project::topology_tracker::TaskNodeState;
     let follow_action = match action {
         "pause" => FollowUpAction::Pause,
         "resume" => FollowUpAction::Resume,
@@ -76,12 +80,101 @@ pub(super) fn commit_project_dispatch_lifecycle(
             .get("projectLifecycle")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
+        if current.state == ProjectFollowUp::Archived && follow_action != FollowUpAction::Archive {
+            return Err("owner_required_to_unarchive: Restoring archived follow-up requires the owner (docs/PROJECT_DISPATCH_DAG.md)".to_owned());
+        }
+        if follow_action == FollowUpAction::Archive {
+            let dag_rev = head_state
+                .get("dagPump")
+                .and_then(|p| p.get("dagRevision"))
+                .or_else(|| head_state.get("dagRevision"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if let Some(ev_rev) = evidence_dag_revision {
+                if ev_rev != dag_rev {
+                    return Err(format!(
+                        "archive_gate_refused: evidence_dag_revision ({ev_rev}) does not match current dagRevision ({dag_rev})"
+                    ));
+                }
+            }
+            let task_nodes = project_dispatch_load_collection_values(
+                client,
+                owner,
+                project_path,
+                "task_nodes",
+                None,
+            )?;
+            let active_nodes: Vec<&Value> = task_nodes
+                .iter()
+                .filter(|node| {
+                    let rev = node
+                        .get("dagRevision")
+                        .or_else(|| node.get("dag_revision"))
+                        .and_then(Value::as_u64);
+                    dag_rev == 0 || rev.is_none() || rev == Some(dag_rev)
+                })
+                .collect();
+            if active_nodes.is_empty() {
+                return Err("archive_gate_refused: Autonomous archival requires a current, fully verified DAG with all active nodes succeeded and no open assignments or decisions (docs/PROJECT_DISPATCH_DAG.md)".to_owned());
+            }
+            let all_succeeded = active_nodes.iter().all(|node| {
+                serde_json::from_value::<TaskNodeState>(
+                    node.get("state").cloned().unwrap_or(Value::Null),
+                )
+                .is_ok_and(|st| matches!(st, TaskNodeState::Succeeded { .. }))
+            });
+            if !all_succeeded {
+                return Err("archive_gate_refused: Autonomous archival requires every active DAG node to have succeeded".to_owned());
+            }
+            let decisions = project_dispatch_load_collection_values(
+                client,
+                owner,
+                project_path,
+                "decisions",
+                None,
+            )?;
+            let has_pending_decision = decisions.iter().any(|val| {
+                val.get("state")
+                    .and_then(|s| serde_json::from_value::<DecisionLifecycleState>(s.clone()).ok())
+                    .is_some_and(|st| matches!(st, DecisionLifecycleState::PendingOwner { .. }))
+            });
+            if has_pending_decision {
+                return Err(
+                    "archive_gate_refused: Autonomous archival cannot proceed while owner decisions are pending"
+                        .to_owned(),
+                );
+            }
+            let open_assignments = list_owned_assignments(client, owner)?
+                .into_iter()
+                .filter(|(_, val, _)| {
+                    let p = val["project_path"]
+                        .as_str()
+                        .or_else(|| val["projectPath"].as_str())
+                        .map(normalize_project_path)
+                        .unwrap_or_default();
+                    let status = val["status"].as_str().unwrap_or("");
+                    p == project_path
+                        && matches!(
+                            status,
+                            "pending" | "running" | "launching" | "waiting_dependencies"
+                        )
+                })
+                .count();
+            if open_assignments > 0 {
+                return Err(format!(
+                    "archive_gate_refused: Autonomous archival cannot proceed with {open_assignments} open worker assignment(s)"
+                ));
+            }
+        }
         let next_lifecycle = ProjectLifecycle {
             state: follow_action.target(),
             revision: current.revision.saturating_add(1),
             reason: reason.to_owned(),
             updated_at_ms: now_ms,
-            evidence_turn_id: None,
+            evidence_turn_id: evidence_turn_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         };
         let lifecycle_json = serde_json::to_value(&next_lifecycle)
             .map_err(|e| format!("serialize lifecycle: {e}"))?;
@@ -249,7 +342,12 @@ pub(in crate::engine::tools) fn tool_router_project(
         .trim();
     let is_write_action = action != "get";
     if is_write_action {
-        if let Err(detail) = check_owner_standing_delegation(cc.data_root, owner) {
+        let required_scope = match action {
+            "pause" | "resume" | "archive" => "project_lifecycle",
+            "repair_project" => "project_repair",
+            _ => "lead_authority",
+        };
+        if let Err(detail) = check_owner_standing_delegation(cc, required_scope) {
             append_owner_delegation_audit(
                 cc,
                 &format!("router_project.{action}"),
@@ -638,6 +736,27 @@ pub(in crate::engine::tools) fn tool_router_project(
                     }
                 }
             };
+            let binding_lc = row["value"]["lifecycleState"].as_str().unwrap_or("active");
+            if action == "resume" && binding_lc == "archived" {
+                append_owner_delegation_audit(
+                    cc,
+                    "router_project.resume",
+                    &norm,
+                    reason,
+                    "refused_owner_required_to_unarchive",
+                    json!({"bindingLifecycleState": binding_lc}),
+                );
+                return ToolRun::Finished {
+                    output: json!({
+                        "ok": false,
+                        "error": "owner_required_to_unarchive",
+                        "project_path": norm,
+                        "detail": "Restoring an archived project requires the owner's explicit action (docs/PROJECT_DISPATCH_DAG.md).",
+                    })
+                    .to_string(),
+                    is_error: true,
+                };
+            }
             let next_state = match action {
                 "pause" => "paused",
                 "resume" => "active",
@@ -648,6 +767,10 @@ pub(in crate::engine::tools) fn tool_router_project(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
+            let evidence_dag_revision = args
+                .get("evidence_dag_revision")
+                .or_else(|| args.get("evidenceDagRevision"))
+                .and_then(Value::as_u64);
 
             // 1. Update canonical `project.dispatch` head `projectLifecycle` + `lifecycle_events`.
             let dispatch_lifecycle = match commit_project_dispatch_lifecycle(
@@ -656,13 +779,36 @@ pub(in crate::engine::tools) fn tool_router_project(
                 &norm,
                 action,
                 reason,
+                Some(cc.storage.turn_id),
+                evidence_dag_revision,
                 &cc.storage
                     .cmd_id(&format!("router-proj-dispatch-lc:{action}")),
             ) {
                 Ok(lc) => lc,
                 Err(err) => {
+                    append_owner_delegation_audit(
+                        cc,
+                        &format!("router_project.{action}"),
+                        &norm,
+                        reason,
+                        "refused_lifecycle_gate",
+                        json!({"error": err}),
+                    );
+                    let code = if err.starts_with("owner_required_to_unarchive:") {
+                        "owner_required_to_unarchive"
+                    } else if err.starts_with("archive_gate_refused:") {
+                        "archive_gate_refused"
+                    } else {
+                        "project_dispatch_lifecycle_error"
+                    };
                     return ToolRun::Finished {
-                        output: format!("Error committing project.dispatch lifecycle: {err}"),
+                        output: json!({
+                            "ok": false,
+                            "error": code,
+                            "project_path": norm,
+                            "detail": err,
+                        })
+                        .to_string(),
                         is_error: true,
                     };
                 }

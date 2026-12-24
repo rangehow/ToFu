@@ -454,6 +454,87 @@ pub(super) fn project_dispatch_list_page(
     })
 }
 
+/// Paginated full scan of one `project.dispatch` collection (respecting the
+/// storage authority's 64-row page bound without silently truncating).
+pub(super) fn project_dispatch_list_all(
+    client: &StorageV2Client,
+    owner: u64,
+    project_path: &str,
+    collection: &str,
+    prefix: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    let mut all = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = project_dispatch_list_page(
+            client,
+            owner,
+            project_path,
+            collection,
+            prefix,
+            cursor.as_deref(),
+            64,
+        )?;
+        let count = page.len();
+        let last_key = page
+            .last()
+            .and_then(|row| row.get("key").or_else(|| row.get("id")))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        all.extend(page);
+        if count < 64 {
+            break;
+        }
+        match last_key {
+            Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+            _ => break,
+        }
+    }
+    Ok(all)
+}
+
+/// Paginated load of all document `value` objects in a `project.dispatch`
+/// collection. Uses inline `value` when the storage backend returns it and
+/// hydrates via `project.dispatch.get` when `project.dispatch.list` returns
+/// index rows (`key` only).
+pub(super) fn project_dispatch_load_collection_values(
+    client: &StorageV2Client,
+    owner: u64,
+    project_path: &str,
+    collection: &str,
+    prefix: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    let key_prefix = format!(
+        "project_dispatch:{owner}:{}:{collection}:",
+        sha256_hex(project_path.as_bytes())
+    );
+    let rows = project_dispatch_list_all(client, owner, project_path, collection, prefix)?;
+    let mut docs = Vec::with_capacity(rows.len());
+    for row in rows {
+        if let Some(val) = row.get("value").filter(|v| v.is_object()) {
+            docs.push(val.clone());
+            continue;
+        }
+        let raw_key = row
+            .get("key")
+            .or_else(|| row.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let doc_id = raw_key
+            .strip_prefix(&key_prefix)
+            .or_else(|| raw_key.rsplit(':').next())
+            .filter(|s| !s.is_empty());
+        let Some(doc_id) = doc_id else {
+            continue;
+        };
+        let doc = project_dispatch_get(client, owner, project_path, collection, doc_id)?;
+        if let Some(val) = doc.get("value").filter(|v| v.is_object()) {
+            docs.push(val.clone());
+        }
+    }
+    Ok(docs)
+}
+
 pub(super) fn project_dispatch_projects(
     client: &StorageV2Client,
     owner: u64,
@@ -11819,14 +11900,21 @@ pub(super) fn tool_repair_project(cc: &CoordinationContext<'_>, args: &Value) ->
 }
 
 /// Verify that the owner's standing delegation to leads (`docs/ROUTER.md` R9,
-/// R11, R12) has not been revoked in `lifecycle_approvals.json`.
+/// R11, R12) authorizes `required_scope` for the current caller in
+/// `lifecycle_approvals.json`. Fails closed when `data_root` is missing, when
+/// the file is malformed, when `state != "granted"`, when `required_scope` is
+/// absent from `scopes`, or when a bound Global Router `grantee` mismatches.
 pub(super) fn check_owner_standing_delegation(
-    data_root: Option<&Path>,
-    owner: u64,
+    cc: &CoordinationContext<'_>,
+    required_scope: &str,
 ) -> Result<(), String> {
-    let Some(root) = data_root else {
-        return Ok(());
+    let Some(root) = cc.data_root else {
+        return Err(
+            "Owner delegation store (data_root) is unavailable; refusing delegated action"
+                .to_owned(),
+        );
     };
+    let owner = cc.storage.owner_user_id;
     let path = root.join("lifecycle_approvals.json");
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
@@ -11841,19 +11929,142 @@ pub(super) fn check_owner_standing_delegation(
     let doc: Value = serde_json::from_str(&text)
         .map_err(|err| format!("Malformed lifecycle_approvals.json: {err}"))?;
     let owner_key = owner.to_string();
-    if let Some(rec) = doc
-        .get("delegations")
-        .and_then(Value::as_object)
-        .and_then(|m| m.get(&owner_key))
-        .and_then(Value::as_object)
-    {
-        if rec.get("state").and_then(Value::as_str) == Some("revoked") {
-            return Err(
-                "Owner has revoked standing lead delegation in lifecycle_approvals.json".to_owned(),
-            );
+    let Some(delegations) = doc.get("delegations") else {
+        return Ok(());
+    };
+    let Some(delegations_obj) = delegations.as_object() else {
+        return Err("Malformed lifecycle_approvals.json: delegations must be an object".to_owned());
+    };
+    let Some(raw_rec) = delegations_obj.get(&owner_key) else {
+        return Ok(());
+    };
+    let Some(rec) = raw_rec.as_object() else {
+        return Err(format!(
+            "Malformed lifecycle_approvals.json: delegation for owner {owner} must be an object"
+        ));
+    };
+    let state = rec.get("state").and_then(Value::as_str).unwrap_or("");
+    if state != "granted" {
+        return Err(format!(
+            "Owner standing lead delegation is not active (state={state:?}) in lifecycle_approvals.json"
+        ));
+    }
+    if let Some(scopes) = rec.get("scopes").and_then(Value::as_array) {
+        if !scopes.iter().any(|s| s.as_str() == Some(required_scope)) {
+            return Err(format!(
+                "Owner standing delegation does not grant required scope `{required_scope}`"
+            ));
+        }
+    }
+    if cc.role == SessionRole::GlobalRouterL0 {
+        if let Some(grantee) = rec.get("grantee").and_then(Value::as_object) {
+            if let Some(grantee_conv) = grantee
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if grantee_conv != cc.storage.conversation_id {
+                    return Err(format!(
+                        "Owner standing delegation grantee `{grantee_conv}` does not match caller conversation `{}`",
+                        cc.storage.conversation_id
+                    ));
+                }
+            }
+            if let Some(expected_rev) = grantee.get("bindingRevision").and_then(Value::as_u64) {
+                let home = router_home_path(root, owner);
+                let live_rev = record_get(
+                    cc.storage.client,
+                    owner,
+                    COORDINATION_BINDING_NAMESPACE,
+                    &binding_key(owner, &home),
+                )
+                .ok()
+                .and_then(|row| row.get("version").and_then(Value::as_u64));
+                if live_rev != Some(expected_rev) {
+                    return Err(format!(
+                        "Owner standing delegation bindingRevision {expected_rev} does not match current router binding revision {live_rev:?}"
+                    ));
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// Verify that an explicit, unexpired owner lifecycle approval record exists in
+/// `lifecycle_approvals.json` before a live server restart (`docs/ROUTER.md` R9).
+fn verify_restart_lifecycle_approval(
+    data_root: &Path,
+    approval_id: Option<&str>,
+) -> Result<String, String> {
+    let path = data_root.join("lifecycle_approvals.json");
+    let text = std::fs::read_to_string(&path).map_err(|err| {
+        format!(
+            "Live server restart requires an owner lifecycle approval in {}: {err}",
+            path.display()
+        )
+    })?;
+    let doc: Value = serde_json::from_str(&text)
+        .map_err(|err| format!("Malformed lifecycle_approvals.json: {err}"))?;
+    let records = doc
+        .get("records")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            "Live server restart requires an owner lifecycle approval record".to_owned()
+        })?;
+    let now_sec = (now_unix_ms() as f64) / 1000.0;
+    for rec in records {
+        let Some(obj) = rec.as_object() else {
+            continue;
+        };
+        if obj.get("status").and_then(Value::as_str) != Some("approved") {
+            continue;
+        }
+        let action = obj.get("action").and_then(Value::as_str).unwrap_or("");
+        if !matches!(action, "restart" | "server_restart" | "reload") {
+            continue;
+        }
+        let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+        if let Some(wanted) = approval_id.filter(|s| !s.trim().is_empty()) {
+            if id != wanted.trim() {
+                continue;
+            }
+        }
+        if let Some(expires_at) = obj.get("expires_at").and_then(Value::as_f64) {
+            if expires_at.is_finite() && expires_at <= now_sec {
+                continue;
+            }
+        }
+        return Ok(id.to_owned());
+    }
+    Err(
+        "Live server restart requires an unexpired owner-approved lifecycle approval record (docs/ROUTER.md R9)"
+            .to_owned(),
+    )
+}
+
+fn resolve_restart_project_path(cc: &CoordinationContext<'_>) -> String {
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    if let Ok(raw) = std::env::var("TOFU_SUPERVISOR_PROJECTS") {
+        if let Some(first) = raw.split(sep).map(str::trim).find(|part| !part.is_empty()) {
+            return std::fs::canonicalize(first)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| first.to_owned());
+        }
+    }
+    if let Some(parent) = cc
+        .data_root
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        return std::fs::canonicalize(parent)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| parent.to_string_lossy().into_owned());
+    }
+    std::fs::canonicalize(cc.workspace)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| cc.workspace.to_string_lossy().into_owned())
 }
 
 /// Record an audited owner-delegated lead action in `router.audit.v1` and
@@ -11956,8 +12167,8 @@ pub(super) fn tool_restart_server(cc: &CoordinationContext<'_>, args: &Value) ->
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    // Enforce owner delegation grant (revoked delegation refuses restart).
-    if let Err(detail) = check_owner_standing_delegation(cc.data_root, cc.storage.owner_user_id) {
+    // Enforce owner delegation grant (revoked/missing-scope/mismatched delegation refuses restart).
+    if let Err(detail) = check_owner_standing_delegation(cc, "restart") {
         append_restart_audit_record(cc, reason, interrupt, &[], "refused_delegation_revoked");
         return ToolRun::Finished {
             output: json!({
@@ -11969,6 +12180,40 @@ pub(super) fn tool_restart_server(cc: &CoordinationContext<'_>, args: &Value) ->
             is_error: true,
         };
     }
+
+    // Enforce R9 lifecycle approval gate: a live server restart still requires
+    // an explicit, unexpired owner lifecycle approval record.
+    let approval_id = args
+        .get("approval_id")
+        .or_else(|| args.get("approvalId"))
+        .and_then(Value::as_str);
+    let Some(data_root) = cc.data_root else {
+        append_restart_audit_record(cc, reason, interrupt, &[], "refused_approval_required");
+        return ToolRun::Finished {
+            output: json!({
+                "ok": false,
+                "error": "restart_approval_required",
+                "detail": "Owner delegation store (data_root) is unavailable for restart approval check.",
+            })
+            .to_string(),
+            is_error: true,
+        };
+    };
+    let verified_approval_id = match verify_restart_lifecycle_approval(data_root, approval_id) {
+        Ok(id) => id,
+        Err(detail) => {
+            append_restart_audit_record(cc, reason, interrupt, &[], "refused_approval_required");
+            return ToolRun::Finished {
+                output: json!({
+                    "ok": false,
+                    "error": "restart_approval_required",
+                    "detail": detail,
+                })
+                .to_string(),
+                is_error: true,
+            };
+        }
+    };
 
     // Enforce active-other-conversations check unless `interrupt: true`.
     let active_jobs =
@@ -12037,11 +12282,14 @@ pub(super) fn tool_restart_server(cc: &CoordinationContext<'_>, args: &Value) ->
     };
     use std::io::Write;
     use std::net::{SocketAddr, TcpStream};
+    let project_path = resolve_restart_project_path(cc);
     let body = json!({
+        "projectPath": project_path,
         "source": "global_router_tool",
         "reason": reason,
         "interrupt": interrupt,
         "conversationId": cc.storage.conversation_id,
+        "approvalId": verified_approval_id,
     })
     .to_string();
     let addr = SocketAddr::from(([127, 0, 0, 1], port));

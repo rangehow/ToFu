@@ -5,6 +5,7 @@
 //! Architecture doc:   `docs/COMMERCIALIZATION.md`
 
 pub mod admin;
+pub mod cli;
 pub mod crypto;
 pub mod devices;
 mod distribution;
@@ -13,6 +14,14 @@ pub mod model;
 pub mod policy;
 pub mod store;
 pub(crate) mod workflows;
+
+pub fn is_commercial_distribution_build() -> bool {
+    distribution::is_embedded_commercial()
+}
+
+pub fn distribution_verification() -> String {
+    distribution::verification(&distribution::public_keys())
+}
 
 pub use admin::{
     AdminError, AdminMintRequest, AdminMintResult, AdminOverview, AdminStats, IssuedLicenseRecord,

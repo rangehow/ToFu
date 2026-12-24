@@ -63,14 +63,18 @@ for static hosting alongside `contracts/commercial_offers_v1.json`
 ### 3. Commercial separation boundary
 
 - **In public MIT repo (`github.com/rangehow/ToFu`):** core Rust runtime,
-  Studio UI, pure-Rust offline verifier
+  Studio UI, pure-Rust offline verifier and `tofu license` operator CLI
   (`packages/tofu-front-rs/host/src/licensing/`), `/admin` local issuer UI, and
   static site (`site/`). Only the **public** Ed25519 key
-  (`TOFU_DISTRIBUTION_PUBLIC_KEYS` at compile time) ships in commercial builds.
-  Keep payment credentials, the issuance ledger, account bindings, and
-  subscriber content off the public site and out of the distribution.
+  (`TOFU_DISTRIBUTION_PUBLIC_KEYS` at compile time, wired via GitHub Repository
+  Variable `vars.TOFU_DISTRIBUTION_PUBLIC_KEYS` in `release.yml` and
+  `desktop.yml`) ships in commercial builds; source builds without that variable
+  remain unrestricted `self_hosted`. Keep payment credentials, the issuance
+  ledger, account bindings, and subscriber content off the public site and out
+  of the distribution.
 - **Strictly local / never committed:** the operator's Ed25519 signing private
-  key (`data/licensing/issuer_key.json`, `0o600`, gitignored).
+  key (`~/.tofu-issuer/licensing/issuer_key.json` or `data/licensing/issuer_key.json`,
+  `0o600`, gitignored).
 - **Optional private overlay repo:** holds bespoke enterprise SSO / private IM
   overlays packaged via `tofu.bundles` ([`PUBLIC_CORE.md`](PUBLIC_CORE.md))
   without forking Open Core.

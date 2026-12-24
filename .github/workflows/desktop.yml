@@ -82,12 +82,20 @@ jobs:
 
       - name: Build LTO multicall binaries and desktop bundle
         env:
+          DIST_PUB_KEYS: ${{ vars.TOFU_DISTRIBUTION_PUBLIC_KEYS }}
           APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_SIGNING_IDENTITY || '' }}
           APPLE_NOTARY_APPLE_ID: ${{ runner.os == 'macOS' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_NOTARY_APPLE_ID || '' }}
           APPLE_NOTARY_TEAM_ID: ${{ runner.os == 'macOS' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_NOTARY_TEAM_ID || '' }}
           APPLE_NOTARY_APP_PASSWORD: ${{ runner.os == 'macOS' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_NOTARY_APP_PASSWORD || '' }}
         run: |
           set -euo pipefail
+          if [[ -n "${DIST_PUB_KEYS:-}" ]]; then
+            export TOFU_DISTRIBUTION_PUBLIC_KEYS="${DIST_PUB_KEYS}"
+            echo "Commercial desktop distribution build enabled (embedded Ed25519 verification keys configured)."
+          else
+            unset TOFU_DISTRIBUTION_PUBLIC_KEYS || true
+            echo "Open-core desktop build (vars.TOFU_DISTRIBUTION_PUBLIC_KEYS not configured)."
+          fi
           version="$(tr -d '[:space:]' < VERSION)"
           if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "v${version}" ]]; then
             echo "tag ${GITHUB_REF_NAME} does not match VERSION ${version}" >&2
@@ -126,6 +134,8 @@ jobs:
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
 
       - name: Smoke-verify packaged bundle
+        env:
+          DIST_PUB_KEYS: ${{ vars.TOFU_DISTRIBUTION_PUBLIC_KEYS }}
         run: |
           set -euo pipefail
           asset="dist/${{ steps.collect.outputs.asset }}"
@@ -210,6 +220,22 @@ jobs:
           fi
           "$cli" version --json >"$smoke_dir/inventory.json"
           "$cli" fabric self-check </dev/null >"$smoke_dir/fabric.json"
+          if [[ "${{ matrix.asset_os }}" == "windows" ]]; then
+            server_bin="$smoke_dir/bin/tofu-server.exe"
+          elif [[ "${{ matrix.asset_os }}" == "linux" ]]; then
+            server_bin="$smoke_dir/bin/tofu-server"
+          else
+            server_bin="dist/desktop/Tofu.app/Contents/Resources/bin/tofu-server"
+          fi
+          "$server_bin" license build-info --json >"$smoke_dir/license-build-info.json"
+          cat "$smoke_dir/license-build-info.json"
+          if [[ -n "${DIST_PUB_KEYS:-}" ]]; then
+            node -e 'const fs=require("node:fs"); const info=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); if (info.mode!=="commercial" || !/^embedded\/[0-9a-f]{64}$/.test(String(info.verification||""))) throw new Error("expected embedded commercial verification build, got: "+JSON.stringify(info));' "$smoke_dir/license-build-info.json"
+            if "$server_bin" license init --vault "$smoke_dir/issuer-probe" >/dev/null 2>&1; then
+              echo "commercial verification binary must refuse issuer key initialization" >&2
+              exit 1
+            fi
+          fi
           node - "$smoke_dir" <<'NODE'
           const fs = require("node:fs");
           const path = require("node:path");

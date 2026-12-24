@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { JSDOM } = require('jsdom');
 
-function page(t, file = 'index.html', search = '', checkout = {}) {
+function page(t, file = 'index.html', search = '', checkout = {}, contacts = { wechat: '' }) {
   const read = name => fs.readFileSync(path.join(__dirname, '../site', name), 'utf8');
   const { window } = new JSDOM(read(file), { url: 'https://shop.example/site/' + file + search, runScripts: 'outside-only' });
   t.after(() => window.close());
@@ -15,7 +15,7 @@ function page(t, file = 'index.html', search = '', checkout = {}) {
     if (!script.src) return script.textContent;
     const name = path.basename(script.src);
     return name === 'checkout.js' && checkout !== null
-      ? 'const checkoutLinks = ' + JSON.stringify(checkout) + '; const afdianProfile = "https://ifdian.net/a/rangehow_tofu";'
+      ? 'const checkoutLinks = ' + JSON.stringify(checkout) + '; const directContacts = ' + JSON.stringify(contacts) + ';'
       : read(name);
   }).join('\n');
   window.eval(js);
@@ -32,6 +32,7 @@ test('Pro opens a reviewable request, no payment or invented success without a m
   assert.equal(draft.pathname, 'rangehow@foxmail.com');
   assert.equal(draft.searchParams.get('body'), doc.querySelector('#requestText').value);
   assert.equal(doc.querySelector('#pay').hasAttribute('href'), false);
+  assert.equal(doc.querySelector('#wechatBox').hidden, true);
   doc.querySelector('#copyRequest').click();
   await Promise.resolve();
   assert.match(doc.querySelector('#copyStatus').textContent, /手动/);
@@ -44,6 +45,7 @@ test('hosted links are restricted to the exact product and currency, never suppl
   doc.querySelector('#langZh').click();
   doc.querySelector('[data-offer="early"]').click();
   assert.equal(doc.querySelector('#pay').href, 'https://store.example/annual');
+  assert.match(doc.querySelector('#pay').textContent, /store\.example/);
   const product = doc.querySelector('#product');
   product.value = 'monthly';
   product.dispatchEvent(new doc.defaultView.Event('change'));
@@ -53,6 +55,50 @@ test('hosted links are restricted to the exact product and currency, never suppl
   doc.querySelector('[data-offer="early"]').click();
   assert.equal(doc.querySelector('#pay').hasAttribute('href'), false);
   assert.match(doc.querySelector('#requestText').value, /\$99/);
+});
+
+test('MoR providers (Creem, Lemon Squeezy, Paddle, Stripe) render branded checkout links', t => {
+  for (const [url, label] of [
+    ['https://www.creem.io/payment/prod_tofu_early', 'Creem'],
+    ['https://tofu.lemonsqueezy.com/checkout/buy/early', 'Lemon Squeezy'],
+    ['https://checkout.paddle.com/tofu/early', 'Paddle'],
+    ['https://buy.stripe.com/test_early', 'Stripe'],
+  ]) {
+    const doc = page(t, 'index.html', '?lang=en&currency=USD', { early: { USD: url } });
+    doc.querySelector('.hero-cta [data-offer="early"]').click();
+    const pay = doc.querySelector('#pay');
+    assert.equal(pay.hidden, false);
+    assert.equal(pay.href, url);
+    assert.equal(pay.target, '_blank');
+    assert.equal(pay.rel, 'noopener noreferrer');
+    assert.match(pay.textContent, new RegExp(label));
+    assert.match(doc.querySelector('#fulfillment').textContent, new RegExp(label));
+  }
+});
+
+test('default published checkout.js routes cleanly to direct purchase without forcing Afdian', t => {
+  for (const [lang, cur] of [['zh', 'CNY'], ['en', 'USD']]) {
+    const doc = page(t, 'index.html', `?lang=${lang}&currency=${cur}&pay=https://evil.example`, null);
+    doc.querySelector('.hero-cta [data-offer="early"]').click();
+    const pay = doc.querySelector('#pay');
+    assert.equal(pay.hasAttribute('href'), false);
+    assert.equal(pay.hidden, true);
+    assert.equal(doc.querySelector('#orderPrice').textContent, cur === 'CNY' ? '¥199' : '$99');
+    assert.match(doc.querySelector('#orderTerm').textContent, /365/);
+    assert.match(doc.querySelector('#fulfillment').textContent, /Ed25519/);
+    assert.doesNotMatch(doc.querySelector('#fulfillment').textContent, /爱发电|Afdian/);
+  }
+});
+
+test('optional direct WeChat contact appears only for CNY when configured safely', t => {
+  const doc = page(t, 'index.html', '?lang=zh&currency=CNY', {}, { wechat: 'tofu_studio_biz' });
+  doc.querySelector('[data-offer="early"]').click();
+  assert.equal(doc.querySelector('#wechatBox').hidden, false);
+  assert.equal(doc.querySelector('#wechatId').textContent, 'tofu_studio_biz');
+  doc.querySelector('dialog').close();
+  doc.querySelector('#curUsd').click();
+  doc.querySelector('[data-offer="early"]').click();
+  assert.equal(doc.querySelector('#wechatBox').hidden, true);
 });
 
 test('department pricing survives currency, discounts, printable brief and pilot handoff', t => {
@@ -106,57 +152,8 @@ test('calculation demo flags unsupported numbers and updates on edits and langua
   assert.equal(new URL(link.href).searchParams.get('lang'), 'en');
 });
 
-test('the published early bird offer links only to the supplied CNY item and requires order verification', t => {
-  for (const lang of ['zh', 'en']) {
-    const doc = page(t, 'index.html', '?lang=' + lang + '&currency=CNY&pay=https://evil.example&paid=1', null);
-    doc.querySelector('.hero-cta [data-offer="early"]').click();
-    const pay = doc.querySelector('#pay');
-    assert.equal(pay.href, 'https://ifdian.net/item/95719e2cf9e611f1b31a525400c8052f');
-    assert.equal(pay.hidden, false);
-    assert.equal(pay.target, '_blank');
-    assert.equal(pay.rel, 'noopener noreferrer');
-    assert.match(pay.textContent, lang === 'zh' ? /爱发电/ : /Afdian/);
-    assert.equal(doc.querySelector('#orderPrice').textContent, '¥199');
-    assert.match(doc.querySelector('#orderTerm').textContent, /365/);
-    assert.match(doc.querySelector('#fulfillment').textContent, lang === 'zh' ? /核款/ : /payment verification/);
-    assert.equal(doc.querySelector('#creatorProfile').hasAttribute('href'), false);
-    const product = doc.querySelector('#product');
-    for (const id of ['monthly', 'annual', 'student', 'pilot', 'lab', 'team']) {
-      product.value = id;
-      product.dispatchEvent(new doc.defaultView.Event('change'));
-      assert.equal(pay.hasAttribute('href'), false);
-      assert.equal(pay.hidden, true);
-    }
-    doc.querySelector('dialog').close();
-    doc.querySelector('#curUsd').click();
-    doc.querySelector('[data-offer="early"]').click();
-    assert.equal(pay.hasAttribute('href'), false);
-    assert.equal(doc.querySelector('#creatorProfile').hasAttribute('href'), false);
-  }
-});
-
-test('without an item, the creator profile is a contact option only for CNY early bird', t => {
-  const doc = page(t, 'index.html', '?lang=zh&currency=CNY&profile=https://evil.example', {});
-  doc.querySelector('.hero-cta [data-offer="early"]').click();
-  const profile = doc.querySelector('#creatorProfile');
-  assert.equal(profile.href, 'https://ifdian.net/a/rangehow_tofu');
-  assert.equal(profile.hidden, false);
-  assert.equal(profile.rel, 'noopener noreferrer');
-  assert.match(doc.querySelector('#fulfillment').textContent, /普通赞助.*不.*开通/);
-  assert.equal(doc.querySelector('#pay').hasAttribute('href'), false);
-  const product = doc.querySelector('#product');
-  product.value = 'monthly';
-  product.dispatchEvent(new doc.defaultView.Event('change'));
-  assert.equal(profile.hasAttribute('href'), false);
-  doc.querySelector('dialog').close();
-  doc.querySelector('#curUsd').click();
-  doc.querySelector('[data-offer="early"]').click();
-  assert.equal(profile.hidden, true);
-  assert.equal(profile.hasAttribute('href'), false);
-});
-
-test('the creator homepage cannot be configured as a product checkout', t => {
-  const doc = page(t, 'index.html', '?lang=zh', {early: {CNY:'https://ifdian.net/a/rangehow_tofu?tab=shop'}});
+test('an Afdian creator homepage can never be configured as a product checkout', t => {
+  const doc = page(t, 'index.html', '?lang=zh', { early: { CNY: 'https://ifdian.net/a/rangehow_tofu?tab=shop' } });
   doc.querySelector('[data-offer="early"]').click();
   assert.equal(doc.querySelector('#pay').hasAttribute('href'), false);
 });
@@ -169,50 +166,50 @@ test('the report brief uses current inputs, drops invalid data and contains no c
   assert.match(body(), /3\.5 个百分点/);
   const result = doc.querySelector('#result');
   result.value = '80.1';
-  result.dispatchEvent(new doc.defaultView.Event('input', {bubbles:true}));
+  result.dispatchEvent(new doc.defaultView.Event('input', { bubbles: true }));
   assert.match(body(), /-1\.1 个百分点/);
   result.value = '';
-  result.dispatchEvent(new doc.defaultView.Event('input', {bubbles:true}));
+  result.dispatchEvent(new doc.defaultView.Event('input', { bubbles: true }));
   assert.equal(brief.hasAttribute('href'), false);
 });
 
 test('member page only renders authenticated server replies as text and forgets them on navigation', async t => {
   const read = name => fs.readFileSync(path.join(__dirname, '../site', name), 'utf8');
-  const {window} = new JSDOM(read('members.html'), {url:'https://member.example/members.html?license=evil', runScripts:'outside-only'});
+  const { window } = new JSDOM(read('members.html'), { url: 'https://member.example/members.html?license=evil', runScripts: 'outside-only' });
   t.after(() => window.close());
   let resolve;
-  window.fetch = (path, options) => {
-    assert.equal(path, '/api/v4/licensing/workflows');
+  window.fetch = (p, options) => {
+    assert.equal(p, '/api/v4/licensing/workflows');
     assert.equal(options.cache, 'no-store');
     assert.equal(options.credentials, 'same-origin');
-    return new Promise(done => {resolve = done;});
+    return new Promise(done => { resolve = done; });
   };
   window.eval(read('members.js'));
   const doc = window.document;
   const flush = () => new Promise(done => setImmediate(done));
-  resolve({ok:false, status:403});
+  resolve({ ok: false, status: 403 });
   await flush();
-  assert.match(doc.querySelector('#notice').textContent,/订阅/);
-  assert.equal(doc.querySelector('#workflows').children.length,0);
+  assert.match(doc.querySelector('#notice').textContent, /订阅/);
+  assert.equal(doc.querySelector('#workflows').children.length, 0);
   doc.querySelector('#reload').click();
-  const data = {revision:'r1', workflows:[{title:'<img src=bad>',prompt:'Check figures'}]};
-  resolve({ok:true, json: async () => ({data})});
+  const data = { revision: 'r1', workflows: [{ title: '<img src=bad>', prompt: 'Check figures' }] };
+  resolve({ ok: true, json: async () => ({ data }) });
   await flush();
   assert.equal(doc.querySelector('img'), null);
-  assert.match(doc.querySelector('#workflows').textContent,/Check figures/);
+  assert.match(doc.querySelector('#workflows').textContent, /Check figures/);
   window.dispatchEvent(new window.Event('pagehide'));
-  assert.equal(doc.querySelector('#workflows').children.length,0);
+  assert.equal(doc.querySelector('#workflows').children.length, 0);
   doc.querySelector('#reload').click();
   window.dispatchEvent(new window.Event('pagehide'));
-  resolve({ok:true, json:async () => ({data})});
+  resolve({ ok: true, json: async () => ({ data }) });
   await flush();
-  assert.equal(doc.querySelector('#workflows').children.length,0);
+  assert.equal(doc.querySelector('#workflows').children.length, 0);
 });
 
 test('published sample contains the editable deck, original data and preview independent of the calculator', t => {
   const doc = page(t);
   const files = Array.from(doc.querySelectorAll('.sample-files [download], .sample-files img'),
     node => node.getAttribute('href') || node.getAttribute('src'));
-  assert.deepEqual(files, ['./example/client-review.png','./example/client-review.pptx','./example/results.csv']);
-  for (const file of files) assert.ok(fs.statSync(path.join(__dirname,'../site',file)).size);
+  assert.deepEqual(files, ['./example/client-review.png', './example/client-review.pptx', './example/results.csv']);
+  for (const file of files) assert.ok(fs.statSync(path.join(__dirname, '../site', file)).size);
 });

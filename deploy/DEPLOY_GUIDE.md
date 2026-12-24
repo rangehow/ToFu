@@ -1,80 +1,154 @@
-# ToFu Studio 收款、交付与核对手册
+# ToFu Studio 收款、签发与发布手册
 
 [产品方案与成本测算](../docs/COMMERCIALIZATION.md) · [官网](../site/index.html) · [课题组预算说明](../site/lab-brief.html)
 
-## 首单建议
+## 收款渠道与首单建议
 
-先上架一款 **Pro 早鸟年卡，¥199，365 天，个人 1 席，最多 5 台设备**。用官方商业发行版提供安装、模型连接和首次导出协助。模型与算力由用户提供。确认能交付兼容版本、售后响应方式和退款条件，再开放商品链接。源码自建用户已具备完整本地功能。
+首批主推 **Pro 早鸟年卡（¥199 / $99，365 天，个人 1 席，最多 5 台设备）**，卖点是开箱即用的商业发行版、模型接入与首次导出协助。模型与算力由用户自备。源码自建用户免费享有全部本地功能。
 
-| 订单 | 收款建议 | 发货依据 |
+按买家客群和收款主体分层，不把爱发电作为主渠道：
+
+| 客群 | 推荐收款方案 | 核款与发货方式 |
 |---|---|---|
-| 国内个人年卡 | [爱发电数字商品](https://guide.afdian.com/creator/creator-level-up)，固定单品单份 | 商家管理台使用订单号向平台查单，成功后签发，回到原订单渠道交付 |
-| 海外个人授权 | 支持地区的商家可配置 [Stripe Payment Links](https://docs.stripe.com/payment-links) 等托管支付链接，选择一次性付费 | 登录商家后台确认订单、币种、商品、金额及实际到账状态，在 ToFu 手动记账签发 |
-| 课题组和企业 | 先试用、核实采购要求和合同主体，再按合同约定对公收款 | 对照合同与银行入账，按约定席位和期限交付。需开票时先确认开票能力及抬头 |
+| 海外个人（USD） | **MoR 代理收款**：[Creem](https://www.creem.io)、[Lemon Squeezy](https://www.lemonsqueezy.com) 或 [Paddle](https://www.paddle.com)（代处理全球 VAT/销售税、自动开收据/发票、支持外卡/Apple Pay/PayPal），或合规主体的 [Stripe Payment Links](https://docs.stripe.com/payment-links) | 在平台后台核实已支付订单，运行 `tofu license mint --preset early-bird --order <ORDER_ID> --currency USD --amount 99 --message en` 签发并回复客户（也可按需把公开结账链接填入 [checkout.js](../site/checkout.js)） |
+| 国内个人（CNY · 冷启动） | 微信 / 企业微信 / 支付宝直接收款（0% 抽成，同步做 1 对 1 安装与首次导出协助）；或使用支持支付宝/微信的 MoR 链接 | 核实到账后运行 `tofu license mint --preset early-bird --order WX-<单号> --currency CNY --amount 199 --message zh` 一键出码并交付 |
+| 国内个人（CNY · 规模化与报销） | 注册个体工商户或一人有限公司，开通微信支付商户 / 支付宝官方收款，具备开具电子增值税普通发票能力 | 核实到账后签发离线授权码并按需开票，可将结账链接填入 [checkout.js](../site/checkout.js) |
+| 高校课题组与企业 | 先发 14 天试用码验收，确认采购后按合同对公转账并开具正式发票 | 先跑 `tofu license mint --preset lab-pilot` 发试用码；对公入账后按合同席位和年限签发正式 `lab` / `enterprise` 授权码 |
 
-**不要用付款截图、买家发来的订单号、网页跳转或未经验证的回调作为付款凭证。** 查单验证交易，交付还需验证收件人。不要将许可发给仅持有订单号的陌生邮箱。管理台不自动发邮件、退款或扣费。
+**不要用付款截图、买家口头订单号、网页跳转或未经验证的回调作为付款凭证。** 核对收款后台的实付金额、币种和状态后再签发，并核实收件人身份。不要将授权码发给仅持有订单号的陌生邮箱。
 
-## 商家服务器
+## 第一步：初始化本机离线签发密钥库（1 条命令）
 
-独立签发机首次启动后，先用该实例的管理员凭据登录。若旧版 SQL Sidecar 在首次创建管理员时返回 `database_unsupported`，请检查服务端与存储组件是否都支持[个人管理员初始化](../docs/STORAGE.md)。保留已有数据和认证设置，切勿为登录改成开放模式。
+推荐直接使用内置离线命令 **`tofu license`**（[cli.rs](../packages/tofu-front-rs/host/src/licensing/cli.rs)），无需专门启动 Web 后台，也与私有管理台 `/admin#subscriptions` 共享完全相同的 `licensing/` 文件格式与跨进程文件锁 `issuer.lock`。
 
-1. 将独立签发实例设为 `TOFU_AUTH_MODE=private`，只监听回环地址，用管理员凭据登录 `/admin#subscriptions`。开放模式、多人模式和验签端均拒绝签发及台账请求。私有登录不能证明网络隔离。确认设备为商家独用，未开启端口转发或共享隧道。不要把开放模式的管理台发布到公网。不要把商家数据目录随客户安装包分发。
-2. 初始化 Ed25519 密钥，将数据目录的 `licensing/` 加密备份，包含签发密钥、历史公钥、台账与吊销记录。签发机不配置发行公钥变量。验签端拒绝所有签发、台账与吊销管理请求。复制管理台的编译时公钥配置，在商业构建环境设置 `TOFU_DISTRIBUTION_PUBLIC_KEYS` 后运行 `cargo build --locked --release --bin tofu-server`。此值优先于运行时变量和本地公钥文件。未固定公钥的受控服务器也可通过 `TOFU_LICENSE_PUBLIC_KEYS` 配置验签。两个变量都未设置的源码自建版默认不限制本地功能。
-3. 在独立的客户测试安装上激活测试码，核对签发人、版本、过期日、导出和设备登记。删除或替换运行时变量后重启，未激活时应仍为 `community`，本机后来生成的授权应被拒绝。未通过此检查就不要分发。升级既有部署前，把仍需信任的历史公钥一起写入该变量，用逗号分隔。
-4. 对于中国个人年卡，在[爱发电开发者后台](https://afdian.com/dashboard/dev)确认商家标识和 API 凭据，核对已上架的售卖商品型号 ID。仅在商家服务器的 `<data_dir>/config/payments.json` 中合并下列字段，保留已有支付配置。限制为服务账户可读。所有示例值均需替换。
+默认签发库位于 Git 仓库之外的 `~/.tofu-issuer`（可通过 `--vault <DIR>` 或 `TOFU_ISSUER_DIR` 指定，权限自动设为 `0700` / `0600`）：
 
-```json
-{
-  "afdian": {
-    "user_id": "<merchant-user-id>",
-    "token": "<merchant-api-token>",
-    "early_bird_sku": "<early-bird-digital-item-sku-id>"
-  }
-}
+```sh
+# 1. 生成 Ed25519 签发密钥对并登记公钥（私钥仅存本机 ~/.tofu-issuer/licensing/issuer_key.json）
+tofu license init
+
+# 2. 随时查看密钥 ID、编译时公钥配置、预期构建指纹及收款汇总
+tofu license status
 ```
 
-`early_bird_sku` 使用平台订单 `sku_detail[0].sku_id` 中经确认的型号。不能根据商品链接的路径推断该值。访问链接或返回官网不会触发签发。不使用爱发电可省略此配置。凭据缺失时查单返回 503。按[查单文档](https://guide.afdian.com/creator/developer)，服务器只向固定的平台 HTTPS 地址请求该笔交易。限定单笔、交易成功、售卖商品、指定 SKU、数量 1、实付与目录早鸟人民币价一致。折扣、混合订单、赠码和其他商品需要另行核对。平台不可用时先恢复查单，避免重复操作。配置切换前先处理旧价格的存量订单。
+**立刻加密备份 `~/.tofu-issuer/licensing/` 目录**（包含 `issuer_key.json`、`public_keys.json`、`issued.json`、`revoked.json`）。私钥绝对不要放进 Git 仓库、公开网站、CI Secrets 或客户安装包。
 
-## 公开网站
+## 第二步：把公钥嵌入公开发布的商业安装包
 
-发布整个 `site/` 目录，包含脚本和样式。无需站点构建步骤。默认提供邮件草稿和手工复制。人民币早鸟年卡指向商家提供的[爱发电商品页](https://ifdian.net/item/95719e2cf9e611f1b31a525400c8052f)。移除该商品链接后回退到[创作者主页](https://ifdian.net/a/rangehow_tofu)。普通赞助不发码。公开发布前在未登录窗口核对店主、商品、单份金额与期限，并走完试单。商务地址为 [rangehow@foxmail.com](mailto:rangehow@foxmail.com)。价格或邮箱变动时编辑 [价格目录](../contracts/commercial_offers_v1.json)，运行 `make contracts`，重新构建服务和前端，并更新静态站点。
+`tofu license init` 会输出一行编译时公钥配置，例如：
 
-在 [checkout.js](../site/checkout.js) 里按已上架商品填写公开的 HTTPS 地址。以下为示意，不可直接用于收款。
+```text
+TOFU_DISTRIBUTION_PUBLIC_KEYS=<base64url-ed25519-public-key>
+```
+
+（注意：这里只包含**公钥**，可以安全公开，任何人都无法用公钥伪造授权码。）
+
+### 方式 A：GitHub Actions 自动发布商业发行版（推荐）
+
+1. 打开 GitHub 仓库的 **Settings → Secrets and variables → Actions → Variables**。
+2. 新增仓库变量 **`TOFU_DISTRIBUTION_PUBLIC_KEYS`**，值填 `tofu license init` 输出的公钥列表（轮换密钥时用英文逗号分隔保留所有仍在用历史公钥，如 `key1,key2`）。
+3. 推送新版本 tag（例如 `v0.20.1`）后，[.github/workflows/release.yml](../.github/workflows/release.yml) 与 [.github/workflows/desktop.yml](../.github/workflows/desktop.yml) 会自动将该公钥编进 `tofu-server`，并在 CI 冒烟步骤打印 `tofu-server license build-info --json` 的 `embedded/<sha256>` 指纹且验证商业包拒绝执行签发命令。
+4. 未设置该变量时（如社区 Fork 或本地 `cargo build` 源码自建），构建自动保持开源自建模式（`self_hosted`，无本地功能限制）。
+
+### 方式 B：本地构建商业发行版与离线验收
+
+```sh
+TOFU_DISTRIBUTION_PUBLIC_KEYS="<你的公钥>" bash scripts/build_desktop_bundle.sh
+
+# 核对编出的二进制确实固化了公钥（应返回 mode: commercial 及 embedded/<sha256>）
+./target/release/tofu-server license build-info --json
+```
+
+在独立测试环境启动该商业包：
+- 未激活前打开 `/api/v4/licensing/status`，`tier` 应为 `community`，`verification` 应为 `embedded/<sha256>` 且与 `tofu license status` 的 `expected_verification` 完全一致；
+- 删除或篡改运行时环境变量 `TOFU_LICENSE_PUBLIC_KEYS` 后重启，仍应保持 `community`；
+- 粘贴 `tofu license mint` 签发的测试码激活，核对版本、到期时间与完整导出正常。
+
+## 第三步：日常发码、续期、退款与对账
+
+### CLI 速查（推荐日常使用）
+
+```sh
+# 签发国内个人早鸟年卡并直接打印中文发货话术
+tofu license mint \
+  --preset early-bird \
+  --order WX-20261224-01 \
+  --currency CNY --amount 199 \
+  --name "张同学" --email "zhang@example.com" \
+  --message zh
+
+# 签发海外 MoR 订单并打印英文发货话术
+tofu license mint \
+  --preset early-bird \
+  --order CREEM-20261224-01 \
+  --currency USD --amount 99 --cost 5.50 \
+  --name "Alice" --email "alice@example.com" \
+  --message en
+
+# 签发课题组 14 天免费试用码（25 席，不记收款）
+tofu license mint --preset lab-pilot --name "清华大学 NLP 组" --message zh
+
+# 离线核验任意授权码（断网可用）
+tofu license verify "tofu.license.v1.<payload>.<sig>"
+
+# 标记已交付 / 按原截止日续期 / 全额退款并永久吊销
+tofu license deliver <LICENSE_ID>
+tofu license renew <LICENSE_ID> --order WX-20271224-01 --currency CNY --amount 199 --days 365 --message zh
+tofu license refund <LICENSE_ID>
+
+# 查看待发货或全部台账 / 导出不含授权码密钥的财务对账 CSV
+tofu license list --filter pending
+tofu license export-csv --out ~/tofu-sales-reconcile.csv
+```
+
+说明：
+- **唯一订单号**：不同渠道建议带固定前缀（如 `WX-`、`ALI-`、`CREEM-`、`LS-`、`PADDLE-`、`LAB-`），重复订单号会直接被台账拒绝，防止重复发码。
+- **有效天数与宽限**：付费订单必须为正整数天数，默认离线宽限 `0` 天；新购自签发日起算，续期从「原到期日与当前时间中较晚者」叠加新购天数。
+- **批量码池**：如外部平台需预先导入卡密，可加 `--count 20 --out pool.csv`（自动 `0600` 权限）；但请注意限期授权从签发日起计时，年卡优先采用「核款后即时签发」。
+- **退款与吊销**：先在收款平台完成真实退款，再执行 `tofu license refund <LICENSE_ID>` 记录退款并写入 `revoked.json`。离线副本需同步吊销清单才会提前失效。
+
+### Web 可视化签发台（可选，与 CLI 共用同一台账）
+
+如果偏好图形界面管理 `/admin#subscriptions`，可用同一套私有目录启动仅监听回环地址的私有实例（切勿用开放模式 `TOFU_AUTH_MODE=open`）：
+
+```sh
+TOFU_DATA_DIR="$HOME/.tofu-issuer" TOFU_AUTH_MODE=private \
+  ./target/release/tofu-server --listen 127.0.0.1:15100
+```
+
+用该实例的管理员凭据登录后打开 `http://127.0.0.1:15100/admin#subscriptions` 即可查看台账、开售检查、手动核款签发与续期退款。请确保签发机仅商家本人访问，且不要把商业发行版二进制用作签发机（验签端会自动禁用全部签发接口）。
+
+> **历史爱发电兼容（可选）**：如仍有存量爱发电订单需要查单，可在私有签发机的 `<vault>/config/payments.json` 配置 `afdian.user_id`、`afdian.token` 与 `afdian.early_bird_sku`（取真实订单 `sku_detail[0].sku_id`），在 `/admin#subscriptions` 中按订单号核验签发；不使用爱发电时可完全省略该文件。
+
+## 公开网站配置
+
+发布整个 `site/` 目录即可，无需前端构建步骤。
+
+在 [checkout.js](../site/checkout.js) 中只填写经核验的公开 HTTPS 结账链接（如 Creem / Lemon Squeezy / Paddle / Stripe / 自建合规收银台）和可选的公开直连微信号：
 
 ```js
 const checkoutLinks = {
-  early: { CNY: "https://shop.example/early-cn", USD: "https://shop.example/early-us" },
-  monthly: { CNY: "https://shop.example/month-cn" },
-  annual: { USD: "https://shop.example/year-us" }
+  early: { USD: 'https://www.creem.io/payment/prod_xxx' },
+  monthly: {},
+  annual: {},
+};
+
+const directContacts = {
+  wechat: 'your_wecom_or_wechat_id',
 };
 ```
 
-只保留核验过的链接。每个链接必须与对应的商品、币种、金额、期限和交付方式一致。不要在站点中写商户密钥、顾客个人信息、授权码或短期登录链接。关闭收款只需移除对应链接并重新发布，同时停用店铺商品。学生认证、试用与机构采购保留人工确认。
+- 未填写结账链接的方案与币种会自动走干净的**直连购买与开票询价弹窗**（含预填订单草稿、邮件直达与可选微信号一键复制），不再强制引导至爱发电。
+- 严禁在 `site/` 中放入私钥、API 凭据、客户信息或授权码。
+- 价格或商务邮箱变动时，统一编辑 [价格目录](../contracts/commercial_offers_v1.json) 并运行 `make contracts`，同步更新服务端、前端与 `site/offers.generated.js`。
 
 ## 开售检查
 
-“重新检查”只重新读取签发机的配置，不查单、不扣费、不生成或轮换密钥。检查失败时按以下步骤恢复。
+每次公开发版或轮换密钥前，确认以下三项：
 
-- **签发密钥**　已有签发密钥但缺少对应公钥时，先核实备份，再点“重新登记当前公钥”。重复操作沿用原密钥。轮换会替换私钥，先加密备份再确认。操作结果不明时，重新检查密钥 ID 和公钥，切勿直接重试轮换。密钥对、密钥 ID 或历史公钥损坏时停止签发，从可信备份恢复 `licensing/issuer_key.json` 和 `licensing/public_keys.json`。不要通过轮换掩盖丢失或损坏。
-- **爱发电**　私有 `config/payments.json` 必须提供商家标识、凭据和型号。示例占位符和商品链接不能用于查单。字段通过本机检查仍须由平台确认支付、商品、数量和实际金额。缺少平台配置时可人工核款。
-- **客户安装包**　在待交付版本中登录后，打开同一安装的 `/api/v4/licensing/status`。仅复制 `data.verification` 的值，粘贴到签发台“部署”的公钥核对框。请勿粘贴完整响应或任何密钥。核对在当前页面完成，刷新后重做。`unrestricted` 表示未启用发行限制，`runtime/` 表示公钥只在运行时配置，`invalid` 表示配置错误。只有 `embedded/` 且与签发台整套公钥匹配时才通过。公钥顺序不影响结果。轮换时先核实仍需保留的历史公钥，排除额外公钥，再重新构建及核对。结果用于配置排错，仍须对可信发行包进行独立激活验收。
-
-## 处理一笔订单
-
-在私有签发机用管理员打开 `/admin#subscriptions`。首次点“发码”初始化签发密钥，先完成公钥固定与独立安装验收。没有爱发电查单配置时，改用平台后台人工核款。不要把签发后台暴露到公网。待发货只统计已录入、有效且未确认交付的核款订单。每天应先对照爱发电后台查看新付款。
-
-- **爱发电**　在管理台“爱发电 · 核款发货”粘贴原订单号，点击“查单并签发 Pro 年卡”。浏览器只提交订单号，服务器查单通过后签发 365 天授权，离线宽限为 0。核对原交易买家，在原平台交付授权码及激活说明。
-- **其他收款**　核实收款后选择方案，填写唯一订单号、实收、币种和已知直接成本。缺失成本留空。实收订单一次签发一份，有效天数必须大于 0。页面默认不附加宽限期。多人授权填写席位数。手动录入不触发支付。多个渠道的编号有重合风险时，为手工订单加固定渠道前缀。爱发电使用原始订单号，避免同笔改号再签。
-- **试用**　选择“课题组 14 天试用”，币种、实收、成本留空。发出 [一页预算说明](../site/lab-brief.html) 和验收清单。初次试用收集系统、模型接入和预期任务即可，不索取论文原件、API 密钥或未公开实验数据。
-- **交付**　新购自签发即起算。在“订阅与交付”选“待发货”，核对订单、收件人及期限，点“发货话术”复制并通过原渠道发送。发出后点“记录交付”并确认。复制不会发送消息或自动记为交付，历史记录需要人工核实。客户在兼容的商业发行版中打开“设置 → 版本与授权”，粘贴激活，确认版本和截止时间。授权码是可转交的凭证，签名内容可读取。订单号使用无敏感信息的标识，客户名和邮箱可留空。交付记录不代表激活状态。
-- **续期**　收到同一买家的新订单后，从上一份有效或已到期的授权点“续期”，再核款签发。新码保留原客户、版本、席位和设备上限。新到期日为原到期日和本次签发时间中较晚者加新购时长。旧码的截止日期不变，客户须粘贴新码。独立新购无法叠加，不自动扣费。
-- **全额退款**　先在原支付平台确认全额退款完成，再点“记录全额退款”并二次确认。系统记录退款时间并永久吊销本期授权，不发起资金操作。若有后续续期，先处理最新一期。仅退续期款时，之前已支付的授权在原期限内仍可使用，需要时重新激活原码。部分退款在平台单独对账，不要记为全额。
-- **重试与对账**　遇到超时、重复订单或签发后刷新失败，先按订单号查原记录，核实后补发原码。同一数据目录内重复订单返回 409，吊销后仍保留。断网客户需要同步吊销清单，未同步的离线副本可能继续使用到授权截止。每日用“导出核款 CSV”对照平台账单，订单号按文本导入，金额单位为分或美分。空成本表示未知。签发日期不等于到账日期。
-
-## 可直接使用的商品说明
-
-> **ToFu Studio Pro 个人早鸟年卡**
-> 适合经常需要提交方案、客户汇报和研究简报的个人。提供安装、连接自有模型和首次导出协助。包含一份个人商业发行版授权，支持最多 5 台设备、完整导出和离线激活。自签发日起 365 天，一次付费，无自动续费。请自备模型或订阅。付款前请确认操作系统、可用版本、交付时间与退款条件。我们会在核款后通过原订单渠道交付授权码。MIT 源码自建可免费使用全部本地功能。
+- **签发密钥**：运行 `tofu license status`，确认 `issuer_status` 为 `ready` 且已对 `<vault>/licensing/` 完成离线加密备份。密钥损坏时从备份恢复 `issuer_key.json` 与 `public_keys.json`，切勿通过盲目轮换掩盖丢失。
+- **客户安装包公钥指纹**：对实际发布给用户的安装包运行 `tofu-server license build-info --json`（或登录后读取 `/api/v4/licensing/status` 的 `data.verification`），确认值为 `embedded/<sha256>` 且与 `tofu license status` 的 `expected_verification` 逐字一致。`unrestricted` 表示未编入公钥，`runtime/` 表示仅运行时配置，均不得作为正式商业发行版分发。
+- **结账与交付演练**：用未登录浏览器核对 `site/index.html` 的价格、币种、结账链接或直连方式，并在独立客户机完成一次「激活测试码 → 验证版本与到期日 → 完整导出」闭环验收。
 
 ## 会员任务库（可选）
 
@@ -82,7 +156,7 @@ const checkoutLinks = {
 
 1. 使用单独的数据目录，固定签发机构的公开验签密钥。为用户配置真实账号。通过受信的 HTTPS 登录网关，在同一域名提供 `members.html`、`members.js`、`members.css`，仅代理 `GET /api/v4/licensing/workflows`。网关需将登录会话映射到该用户的 ToFu 认证凭据，并移除访客自带的身份头。拒绝匿名访问，禁止共享管理员凭据、开放模式和代理缓存。不要把通用工具、文件下载、静态数据目录或管理台开放给会员。
 2. 私下从签发机同步 `licensing/issued.json` 和 `licensing/revoked.json` 到验签服务，仅服务账户可读。签发机从未吊销且确认没有历史吊销时，才可将初始吊销列表设为 `[]`。缺失或损坏会阻止读取。不得复制 `issuer_key.json`、支付凭据或整个数据目录。
-3. 在原订单渠道确认购买者及服务账号。将下列示例的字段替换成真实绑定和任务，原子写入验签服务私有目录 `licensing/member-workflows.json`。同一个授权 ID 只绑定一个账号，租户必须和签发时一致，个人爱发电订单用 `null`。不要把这里的任何私有文件放入 `site/`、日志、安装包或代码库。
+3. 在原订单渠道确认购买者及服务账号。将下列示例的字段替换成真实绑定和任务，原子写入验签服务私有目录 `licensing/member-workflows.json`。同一个授权 ID 只绑定一个账号，租户必须和签发时一致，个人订单用 `null`。不要把这里的任何私有文件放入 `site/`、日志、安装包或代码库。
 
 ```json
 {
@@ -92,8 +166,8 @@ const checkoutLinks = {
 }
 ```
 
-4. 分别用未购买和已购买的独立账号核验 403 与 200。确认响应只返回版本与任务，切换账号后不能复用旧响应。续期后同步最新签发台账及吊销清单。同租户下未单独绑定的续期可沿用原账号，已吊销或退款的记录不传递权益。退款后立即同步两份文件，检查无其他有效授权的账号收到 403。彻底取消账号访问时同时删除该账号的全部绑定。文件不会自动同步，无法确保同步时停用入口。已经下载的内容无法撤回。
+4. 分别用未购买和已购买的独立账号核验 403 与 200。确认响应只返回版本与任务，切换账号后不能复用旧响应。续期或退款后立即同步 `issued.json` 和 `revoked.json`。
 
 ## 部署参考
 
-[商业部署示例](docker-compose.commercial.yml)和 [Caddy 配置](Caddyfile)可用于评估反向代理与静态站点路径。正式使用前核对镜像、域名、访问控制及持久化卷。公开站点可以单独托管。商家签发服务器无需向第三方开放入站回调。
+[商业部署示例](docker-compose.commercial.yml)和 [Caddy 配置](Caddyfile)可用于评估反向代理与静态站点路径。正式使用前核对镜像、域名、访问控制及持久化卷。公开站点可以单独托管。商家签发机无需暴露任何公网端口。

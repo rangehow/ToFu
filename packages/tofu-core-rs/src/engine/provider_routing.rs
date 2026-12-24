@@ -847,6 +847,27 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
         tenant_id: &str,
         main_model_id: Option<&str>,
     ) -> Result<Option<(String, Vec<ResolvedProviderRoute>)>, RouteResolveError> {
+        self.resolve_cheap_compaction_routes_vs_main_with_health(
+            owner_user_id,
+            tenant_id,
+            main_model_id,
+            None,
+        )
+    }
+
+    /// Health-aware variant of [`Self::resolve_cheap_compaction_routes_vs_main`]
+    /// that skips endpoints whose circuit breaker is currently `CircuitState::Open`
+    /// and falls back from explicitly `"cheap"`-tagged offerings to verified,
+    /// non-stale, strictly-cheaper text offerings when `main_model_id` is priced
+    /// (so flagship models such as `gpt-6.3-astra` never compact with themselves
+    /// just because the owner's catalog lacks manual `"cheap"` tags).
+    pub fn resolve_cheap_compaction_routes_vs_main_with_health(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        main_model_id: Option<&str>,
+        circuit_breaker: Option<&ProviderCircuitBreaker>,
+    ) -> Result<Option<(String, Vec<ResolvedProviderRoute>)>, RouteResolveError> {
         if owner_user_id == 0 {
             return Ok(None);
         }
@@ -895,6 +916,10 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             )
         };
         let offerings = collect_objects(document.get("offerings"));
+        // For flagship subscription routes (e.g. `oauth_codex` `gpt-6.3-astra`),
+        // `actual_pricing` may be 0 even though the model consumes expensive
+        // flagship quota; fall back to positive list/table pricing so strictly
+        // cheaper compaction models remain eligible.
         let main_weighted_floor: Option<u64> = main_model_id.and_then(|target_model| {
             offerings
                 .iter()
@@ -922,6 +947,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     });
                     weighted_price(off, mrow.copied(), Some(target_model))
                 })
+                .filter(|&p| p > 0)
                 .min()
                 .or_else(|| {
                     let pricing = super::cost::lookup_model_pricing(target_model, None)?;
@@ -930,6 +956,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                             * 1_000_000.0) as u64,
                     )
                 })
+                .filter(|&p| p > 0)
         });
         let model_has_cheap = |creator_id: &str, model_id: &str| -> bool {
             models.iter().any(|model| {
@@ -1001,9 +1028,18 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 .and_then(Value::as_str)
                 == Some("unverified")
         };
-        // Sort tuple: (auto_admitted_rank: 0=owner/catalog / 1=auto_admitted, speed_premium_rank: 0=standard / 1=speed-premium, unpriced_rank: 0=priced / 1=unpriced, weighted_price, reverse_aa_score, priority, offering_id, model_id)
-        let mut candidates: Vec<(u8, u8, u8, u64, std::cmp::Reverse<u64>, u64, String, String)> =
-            Vec::new();
+        // Sort tuple: (cheap_tier_rank: 0=explicitly tagged "cheap" / 1=strictly cheaper than main, auto_admitted_rank: 0=owner/catalog / 1=auto_admitted, speed_premium_rank: 0=standard / 1=speed-premium, unpriced_rank: 0=priced / 1=unpriced, weighted_price, reverse_aa_score, priority, offering_id, model_id)
+        let mut candidates: Vec<(
+            u8,
+            u8,
+            u8,
+            u8,
+            u64,
+            std::cmp::Reverse<u64>,
+            u64,
+            String,
+            String,
+        )> = Vec::new();
         for offering in offerings {
             if offering.get("enabled").and_then(Value::as_bool) == Some(false)
                 || offering.get("stale").and_then(Value::as_bool) == Some(true)
@@ -1042,11 +1078,28 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             if tofu_model_routing::auto_discovery::is_chat_picker_excluded(model_id, &off_caps) {
                 continue;
             }
-            let offering_cheap = offering
-                .get("capabilities")
-                .and_then(Value::as_array)
-                .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some("cheap")));
-            if !offering_cheap && !model_has_cheap(creator_id, model_id) {
+            let offering_cheap = off_caps.iter().any(|cap| cap == "cheap");
+            let is_cheap_tagged = offering_cheap || model_has_cheap(creator_id, model_id);
+            let is_text_capable = off_caps.is_empty()
+                || off_caps
+                    .iter()
+                    .any(|cap| matches!(cap.as_str(), "text" | "thinking" | "cheap"))
+                || model_row
+                    .and_then(|m| m.get("capabilities"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|caps| {
+                        caps.iter()
+                            .any(|c| matches!(c.as_str(), Some("text" | "thinking" | "cheap")))
+                    });
+            if !is_text_capable {
+                continue;
+            }
+            // Without a main-model floor, keep the legacy contract requiring an
+            // explicit `"cheap"` capability tag. When a priced main model is
+            // supplied, also admit verified text offerings strictly cheaper than
+            // the main model as tier-1 fallback so flagship models never compact
+            // with themselves just because no offering was manually tagged `"cheap"`.
+            if !is_cheap_tagged && main_weighted_floor.is_none() {
                 continue;
             }
             let known_price = weighted_price(offering, model_row.copied(), Some(model_id));
@@ -1060,6 +1113,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     continue;
                 }
             }
+            let cheap_tier_rank = u8::from(!is_cheap_tagged);
             let auto_admitted_rank = u8::from(
                 offering.get("enablement_source").and_then(Value::as_str) == Some("auto_admitted"),
             );
@@ -1074,6 +1128,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 .and_then(Value::as_u64)
                 .unwrap_or(u64::MAX);
             candidates.push((
+                cheap_tier_rank,
                 auto_admitted_rank,
                 speed_premium_rank,
                 unpriced_rank,
@@ -1085,8 +1140,9 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             ));
         }
         candidates.sort_by_key(
-            |(auto_rank, speed_rank, unpriced, price, aa, priority, offering_id, _)| {
+            |(cheap_rank, auto_rank, speed_rank, unpriced, price, aa, priority, offering_id, _)| {
                 (
+                    *cheap_rank,
                     *auto_rank,
                     *speed_rank,
                     *unpriced,
@@ -1097,15 +1153,27 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 )
             },
         );
-        for (_, _, _, _, _, _, offering_id, model_id) in candidates {
+        for (_, _, _, _, _, _, _, offering_id, model_id) in candidates {
             let lookup = RouteLookup {
                 tenant_id: tenant_id.to_owned(),
                 offering_id: Some(offering_id),
                 ..RouteLookup::for_model(owner_user_id, model_id.clone())
             };
             if let Ok(routes) = self.resolve_all(&lookup) {
-                if !routes.is_empty() {
-                    return Ok(Some((model_id, routes)));
+                let healthy: Vec<ResolvedProviderRoute> = if let Some(cb) = circuit_breaker {
+                    routes
+                        .into_iter()
+                        .filter(|route| {
+                            let probe = WireEndpointTarget::from_resolved(route.clone(), 1);
+                            cb.state_for_target_for_owner(owner_user_id, &probe)
+                                != CircuitState::Open
+                        })
+                        .collect()
+                } else {
+                    routes
+                };
+                if !healthy.is_empty() {
+                    return Ok(Some((model_id, healthy)));
                 }
             }
         }
@@ -5076,5 +5144,104 @@ mod tests {
                     .all(|(m, _, _)| tofu_model_routing::creator_identity::is_speed_premium_model_id(m)),
             "expected speed-premium last-resort fallback when all standard routes are open, got {degraded:?}"
         );
+    }
+
+    #[test]
+    fn cheap_compaction_falls_back_to_strictly_cheaper_verified_model_and_skips_open_circuit() {
+        let key = test_fernet_key();
+        let api_secret =
+            seal_secret("sk-cheap-fallback", 7, "sec-1", &key, [23u8; 16], 100).unwrap();
+        let authority = json!({
+            "revision": 3,
+            "document": {
+                "contract_version": MODEL_ROUTING_CONTRACT_VERSION,
+                "revision": 3,
+                "creators": [
+                    {"creator_id": "openai", "name": "OpenAI"},
+                    {"creator_id": "deepseek", "name": "DeepSeek"},
+                    {"creator_id": "google", "name": "Google"}
+                ],
+                "models": [
+                    {"creator_id": "openai", "model_id": "gpt-6.3-astra", "capabilities": ["text", "thinking"], "context_window": 1050000, "list_pricing": {"input": 8.0, "output": 40.0, "currency": "USD"}},
+                    {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214", "capabilities": ["text", "thinking"], "context_window": 1048576, "list_pricing": {"input": 0.15, "output": 0.60, "currency": "USD"}},
+                    {"creator_id": "google", "model_id": "gemini-3.5-flash", "capabilities": ["text", "thinking"], "context_window": 1000000, "list_pricing": {"input": 0.30, "output": 1.20, "currency": "USD"}}
+                ],
+                "providers": [
+                    {"provider_id": "oauth_codex", "name": "Codex", "scope": "owner"},
+                    {"provider_id": "opencode_go", "name": "OpenCode Go", "scope": "owner"}
+                ],
+                "provider_accesses": [
+                    {"provider_access_id": "pa-codex", "provider_id": "oauth_codex", "enabled": true, "quota_policy": {}},
+                    {"provider_access_id": "pa-oc", "provider_id": "opencode_go", "enabled": true, "quota_policy": {}}
+                ],
+                "connections": [
+                    {"connection_id": "c-codex", "provider_access_id": "pa-codex", "base_url": "https://chatgpt.com/backend-api/codex", "protocol": "openai_responses", "enabled": true, "priority": 10, "extra_headers": {}},
+                    {"connection_id": "c-oc", "provider_access_id": "pa-oc", "base_url": "https://opencode.example/v1", "protocol": "openai_chat", "enabled": true, "priority": 10, "extra_headers": {}}
+                ],
+                "credentials": [
+                    {
+                        "credential_id": "cred-1",
+                        "provider_access_id": "pa-oc",
+                        "kind": "api_key",
+                        "enabled": true,
+                        "secret_reference": "sec-1",
+                        "authorization": {
+                            "connection_ids": ["c-oc"],
+                            "models": [
+                                {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"},
+                                {"creator_id": "google", "model_id": "gemini-3.5-flash"}
+                            ]
+                        }
+                    }
+                ],
+                "offerings": [
+                    {"offering_id": "off-astra", "provider_access_id": "pa-codex", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-6.3-astra"}, "capabilities": ["text", "thinking"], "actual_pricing": {"input": 0.0, "output": 0.0}, "enabled": true, "enablement_source": "owner_explicit", "priority": 10},
+                    {"offering_id": "off-ds", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"}, "capabilities": ["text", "thinking"], "enabled": true, "enablement_source": "owner_explicit", "priority": 20},
+                    {"offering_id": "off-gem", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-3.5-flash"}, "capabilities": ["text", "thinking"], "enabled": true, "enablement_source": "owner_explicit", "priority": 30}
+                ],
+                "deployments": [
+                    {"deployment_id": "d-ds", "offering_id": "off-ds", "connection_id": "c-oc", "wire_model_id": "deepseek-v4.1-flash", "identity_confidence": "high", "probe_status": "passed"},
+                    {"deployment_id": "d-gem", "offering_id": "off-gem", "connection_id": "c-oc", "wire_model_id": "gemini-3.5-flash", "identity_confidence": "high", "probe_status": "passed"}
+                ],
+                "revocation_history": []
+            }
+        });
+        let store = MockModelRoutingStore::new(7, Some(authority), vec![("sec-1", api_secret)]);
+        let resolver = StorageProviderResolver::new(store, SecretKeySource::Explicit(key));
+
+        // 1. Even with zero manual `"cheap"` tags and `actual_pricing: 0` on
+        //    the `oauth_codex` flagship offering, compaction selects the
+        //    cheapest verified text offering (`deepseek-v4.1-flash-1214`).
+        let (chosen, ds_routes) = resolver
+            .resolve_cheap_compaction_routes_vs_main_with_health(7, "", Some("gpt-6.3-astra"), None)
+            .expect("resolve cheap compaction")
+            .expect("must pick strictly cheaper verified offering");
+        assert_eq!(chosen, "deepseek-v4.1-flash-1214");
+        assert!(!ds_routes.is_empty());
+
+        // 2. When `deepseek-v4.1-flash-1214` is circuit-open, health-aware
+        //    resolution skips it and selects the next healthy cheaper model.
+        let cb = ProviderCircuitBreaker::new(1, std::time::Duration::from_secs(60));
+        for r in &ds_routes {
+            let target = WireEndpointTarget::from_resolved(r.clone(), 1);
+            cb.record_transient_failure_for_owner(7, &target.endpoint_key());
+        }
+        let (fallback_chosen, _) = resolver
+            .resolve_cheap_compaction_routes_vs_main_with_health(
+                7,
+                "",
+                Some("gpt-6.3-astra"),
+                Some(&cb),
+            )
+            .expect("resolve healthy cheap compaction")
+            .expect("must fail over to healthy strictly cheaper model");
+        assert_eq!(fallback_chosen, "gemini-3.5-flash");
+
+        // 3. Without a main model floor, legacy `"cheap"`-tag-only behavior
+        //    stays strict (does not arbitrarily pick an untagged model).
+        assert!(resolver
+            .resolve_cheap_compaction_routes_vs_main_with_health(7, "", None, None)
+            .expect("resolve without main model")
+            .is_none());
     }
 }

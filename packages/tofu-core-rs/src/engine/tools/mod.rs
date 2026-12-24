@@ -4194,17 +4194,73 @@ impl ProductionToolPort {
         if let Some(mcp) = &self.mcp_client {
             catalog.extend(mcp.openai_tool_defs(self.owner_user_id));
         }
+        let deny_human = tool_role_policy::human_gate_refusal(self.session_role).is_some();
+        let is_unspecified = self.session_role == SessionRole::Unspecified;
+        let is_coord = self.session_role.is_coordination_role();
+        let is_ro_worker = self.session_role == SessionRole::TaskWorkerL2 && self.dag_read_only;
         catalog.retain(|spec| {
             let name = spec["function"]["name"].as_str().unwrap_or("");
-            !name.is_empty()
-                && !self.disabled_tools.contains(name)
-                && !self.plan_mode_soft_revoked.contains(name)
-                && crate::tools_catalog::tool_lifecycle::matching_disabled_rule(
+            if name.is_empty()
+                || self.disabled_tools.contains(name)
+                || self.plan_mode_soft_revoked.contains(name)
+                || crate::tools_catalog::tool_lifecycle::matching_disabled_rule(
                     name,
                     "",
                     &self.disabled_rules,
                 )
-                .is_none()
+                .is_some()
+            {
+                return false;
+            }
+            if deny_human && tool_role_policy::HUMAN_GATE_TOOLS.contains(&name) {
+                return false;
+            }
+            if is_coord && surface::is_direct_execution_tool(name) {
+                return false;
+            }
+            if is_ro_worker && !tool_role_policy::dag_worker_tool(name, false) {
+                return false;
+            }
+            // Never leak Coordinator/Router/Watchdog/Delegated-Worker-only tools
+            // into ordinary `SessionRole::Unspecified` search results.
+            if is_unspecified
+                && (name.starts_with("watchdog_")
+                    || name.starts_with("pd_dag_")
+                    || name.starts_with("router_")
+                    || matches!(
+                        name,
+                        "report_to_user"
+                            | "update_task_progress"
+                            | "delegate_project_work"
+                            | "get_project_workers"
+                            | "get_project_assignment"
+                            | "dispatch_project_assignment"
+                            | "cancel_project_work"
+                            | "review_project_work"
+                            | "finish_project_request"
+                            | "admit_dag"
+                            | "topology_board"
+                            | "verify_dag_node"
+                            | "evaluate_decision_proposal"
+                            | "resolve_decision_proposal"
+                            | "emit_scoped_directive"
+                            | "revoke_scoped_directive"
+                            | "rework_decision_memo"
+                            | "get_router_projects"
+                            | "get_coordinator_task_boards"
+                            | "route_to_project"
+                            | "list_project_leads"
+                            | "repair_project"
+                            | "send_project_message"
+                            | "get_project_messages"
+                            | "consider_project_message"
+                            | "integration_checkpoint"
+                            | "integration_submit"
+                    ))
+            {
+                return false;
+            }
+            true
         });
         std::borrow::Cow::Owned(catalog)
     }
@@ -5651,5 +5707,37 @@ mod tenant_id_tests {
             "nested write_file inside execute must be refused for dag_read_only worker, got {nested_out:?}"
         );
         assert!(!dir.path().join("nope.txt").exists());
+    }
+
+    #[test]
+    fn effective_search_catalog_fallback_excludes_coordinator_and_worker_tools_for_unspecified_role(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let port =
+            ProductionToolPort::new(dir.path().to_path_buf(), 1, "task-fallback-1", None, None)
+                .with_session_role(SessionRole::Unspecified);
+        assert!(port.executable_catalog.is_empty());
+        let catalog = port.effective_search_catalog();
+        let names: std::collections::HashSet<&str> = catalog
+            .iter()
+            .filter_map(|spec| spec["function"]["name"].as_str())
+            .collect();
+        for forbidden in [
+            "report_to_user",
+            "update_task_progress",
+            "delegate_project_work",
+            "admit_dag",
+            "topology_board",
+            "watchdog_snapshot",
+            "integration_checkpoint",
+            "integration_submit",
+        ] {
+            assert!(
+                !names.contains(forbidden),
+                "Unspecified fallback search catalog must never leak {forbidden}"
+            );
+        }
+        assert!(names.contains("read_file"));
+        assert!(names.contains("inspect_image"));
     }
 }

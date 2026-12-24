@@ -279,17 +279,22 @@ impl LedgerStorageConfig {
                 policy,
             };
         };
-        let effective_window = match pricing_cliff_tokens.filter(|&c| c > 0 && window > c) {
-            Some(cliff) => cliff,
-            None => window,
+        // A tiered pricing cliff (e.g. OpenAI >272K input-token tier) bounds
+        // prompt *input* tokens, never `input + max_output_tokens`. Reserving
+        // output against the physical window first and then intersecting with
+        // any lower input pricing cliff prevents a 128K output reservation on
+        // a 1,050K model from halving a 272K input budget down to ~127K
+        // (~76K L0 high-watermark, thrashing prompt caches every ~7 rounds).
+        let physical_input_window = window.saturating_sub(max_output_tokens.min(window / 2));
+        let input_ceiling = match pricing_cliff_tokens.filter(|&c| c > 0 && window > c) {
+            Some(cliff) => physical_input_window.min(cliff),
+            None => physical_input_window,
         };
-        let safety = (effective_window / 50).max(1024);
-        let reserved = max_output_tokens
-            .min(effective_window / 2)
-            .saturating_add(fixed_overhead_tokens)
+        let safety = (input_ceiling / 50).max(1024);
+        let reserved = fixed_overhead_tokens
             .saturating_add(1_200)
             .saturating_add(safety);
-        let mut hist = effective_window.saturating_sub(reserved).max(4_096);
+        let mut hist = input_ceiling.saturating_sub(reserved).max(4_096);
         if coordinator {
             hist = hist.min(DISPATCH_COORDINATOR_HISTORY_CAP_TOKENS);
         }
@@ -2143,23 +2148,30 @@ mod tests {
             "flat-priced 1M model must not be locked at 272K: {flat_long_ctx:?}"
         );
 
-        // Tiered 1M model (`gpt-6.1-terra`, 272K price jump) stays guarded below 272K cliff.
+        // Tiered 1M model (`gpt-6.1-terra` / `gpt-6.3-astra`, 272K input-tier
+        // cliff) stays guarded below 272K WITHOUT double-subtracting a 128K
+        // output reservation from the 272K input cliff (output fits inside the
+        // remaining 778K of the 1,050K physical window).
         let tiered_long_ctx = LedgerStorageConfig::select_for_model(
-            Some(1_000_000),
-            16_000,
-            4_000,
+            Some(1_050_000),
+            128_000,
+            10_000,
             Some("unknown_preset"),
             None,
             0,
             false,
             true,
-            Some("gpt-6.1-terra"),
+            Some("gpt-6.3-astra"),
             None,
         );
         assert_eq!(tiered_long_ctx.policy, "coding_react");
         assert!(
             u64::from(tiered_long_ctx.b_hist_tokens) < LONG_CONTEXT_PRICE_CLIFF_TOKENS,
             "tiered 1M window must stay below 272K cliff: {tiered_long_ctx:?}"
+        );
+        assert!(
+            u64::from(tiered_long_ctx.b_hist_tokens) >= 250_000,
+            "tiered 1M model with 128K max_output must not subtract output from 272K input cliff: {tiered_long_ctx:?}"
         );
 
         // Dispatch coordinators clamp at 180K and pick `autopilot_workflow`.

@@ -3005,7 +3005,6 @@ fn check_credential_authorization(
         }
     }
 
-    let kind = credential.get("kind").and_then(Value::as_str).unwrap_or("");
     let account_grants_obj = auth
         .get("codex_account_grants")
         .and_then(Value::as_object)
@@ -3025,28 +3024,6 @@ fn check_credential_authorization(
         });
     if flat_excluded {
         return AuthCheck::Revoked;
-    }
-    // Scoped OAuth Codex credentials authorize ONLY models present in their
-    // per-account `codex_account_grants`; a flat `authorization.models` grant
-    // must never widen access to a model the Codex ChatGPT-account catalog
-    // rejects (e.g. `gpt-6.3-astra`).
-    if kind == "oauth" {
-        if let Some(acct_map) = account_grants_obj {
-            let matched = acct_map.values().any(|rows| {
-                rows.as_array().is_some_and(|arr| {
-                    arr.iter().filter_map(Value::as_object).any(|g| {
-                        g.get("creator_id").and_then(Value::as_str) == Some(creator_id)
-                            && g.get("model_id").and_then(Value::as_str) == Some(model_id)
-                            && g.get("wire_model_id").and_then(Value::as_str) == Some(wire_model_id)
-                    })
-                })
-            });
-            return if matched {
-                AuthCheck::Allowed
-            } else {
-                AuthCheck::Denied
-            };
-        }
     }
     let Some(grants) = auth.get("models").and_then(Value::as_array) else {
         return AuthCheck::Denied;
@@ -4533,10 +4510,10 @@ mod tests {
     }
 
     #[test]
-    fn oauth_codex_capability_boundary_never_routes_unsupported_model_and_scoped_grants_govern_oauth(
-    ) {
-        // 1. Scoped oauth credential: flat authorization.models must not widen
-        // beyond codex_account_grants.
+    fn oauth_codex_live_grants_route_gpt_6_3_astra_ahead_of_api_key_fallback() {
+        // 1. Live-reconciled `authorization.models` authorizes newly launched
+        // Codex models alongside historical `codex_account_grants`, while
+        // unlisted models stay denied.
         let cred = json!({
             "credential_id": "cred_codex",
             "kind": "oauth",
@@ -4565,7 +4542,7 @@ mod tests {
                 "gpt-6.3-astra",
                 &revocations
             ),
-            AuthCheck::Denied
+            AuthCheck::Allowed
         ));
         assert!(matches!(
             check_credential_authorization(
@@ -4580,12 +4557,33 @@ mod tests {
             ),
             AuthCheck::Allowed
         ));
+        assert!(matches!(
+            check_credential_authorization(
+                cred.as_object().unwrap(),
+                "conn_codex",
+                "openai",
+                "gpt-9-unlisted",
+                "off-codex-unlisted",
+                false,
+                "gpt-9-unlisted",
+                &revocations
+            ),
+            AuthCheck::Denied
+        ));
 
-        // 2. resolve_all skips oauth_codex for gpt-6.3-astra and returns the
-        // API-key route (sub_credit_codex) even when oauth_codex is enabled.
+        // 2. resolve_all includes native oauth_codex first and sub_credit_codex
+        // second for gpt-6.3-astra so native OAuth serves directly and API-key
+        // stays as sibling failover.
         let key = test_fernet_key();
-        let oauth_secret =
-            seal_secret("oauth-token-fixture", 7, "sec-codex", &key, [3u8; 16], 100).unwrap();
+        let oauth_secret = seal_secret(
+            r#"{"access_token":"codex-access-fixture","account_id":"acct-1","expire":4102444800.0,"type":"codex"}"#,
+            7,
+            "sec-codex",
+            &key,
+            [3u8; 16],
+            100,
+        )
+        .unwrap();
         let api_secret =
             seal_secret("sk-credit-fixture", 7, "sec-credit", &key, [4u8; 16], 100).unwrap();
         let authority = json!({
@@ -4647,19 +4645,46 @@ mod tests {
                 "revocation_history": []
             }
         });
+        struct StaticOAuthStore;
+        impl crate::engine::oauth::OAuthSecretStore for StaticOAuthStore {
+            fn read_ciphertext(
+                &self,
+                _owner_user_id: u64,
+                _tenant_id: &str,
+                _secret_reference: &str,
+            ) -> Result<Option<String>, RouteResolveError> {
+                Ok(None)
+            }
+            fn write_ciphertext(
+                &self,
+                _owner_user_id: u64,
+                _tenant_id: &str,
+                _secret_reference: &str,
+                _ciphertext: &str,
+            ) -> Result<(), RouteResolveError> {
+                Ok(())
+            }
+        }
+        let oauth_mgr = crate::engine::oauth::OAuthTokenManager::new(
+            Arc::new(StaticOAuthStore),
+            Arc::new(crate::engine::oauth::RustlsOAuthRefreshTransport::default()),
+            SecretKeySource::Explicit(key.clone()),
+        );
         let store = MockModelRoutingStore::new(
             7,
             Some(authority),
             vec![("sec-codex", oauth_secret), ("sec-credit", api_secret)],
         );
-        let resolver = StorageProviderResolver::new(store, SecretKeySource::Explicit(key));
+        let resolver = StorageProviderResolver::new(store, SecretKeySource::Explicit(key))
+            .with_oauth_manager(oauth_mgr);
         let routes = resolver
             .resolve_all(&RouteLookup::for_model(7, "gpt-6.3-astra"))
-            .expect("api-key route resolves");
-        assert_eq!(routes.len(), 1, "{routes:?}");
-        assert_eq!(routes[0].provider_id, "sub_credit_codex");
-        assert_eq!(routes[0].credential_id, "cred_credit");
-        assert_eq!(routes[0].base_url, "https://api.openai.com/v1");
+            .expect("oauth_codex and api-key routes resolve");
+        assert_eq!(routes.len(), 2, "{routes:?}");
+        assert_eq!(routes[0].provider_id, "oauth_codex");
+        assert_eq!(routes[0].credential_id, "cred_codex");
+        assert_eq!(routes[1].provider_id, "sub_credit_codex");
+        assert_eq!(routes[1].credential_id, "cred_credit");
     }
 
     #[test]

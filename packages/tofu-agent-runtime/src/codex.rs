@@ -596,9 +596,16 @@ impl CodexRuntime {
         // and sibling multiplexed turns never steal or drop each other's frames.
         let subscription = process.subscribe_thread(&session.external_session_id);
         let mut sequence = 0u64;
+        let mut input = vec![json!({"type": "text", "text": request.text})];
+        for path in &request.local_images {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                input.push(json!({"type": "localImage", "path": trimmed}));
+            }
+        }
         let mut params = json!({
             "threadId": session.external_session_id,
-            "input": [{"type": "text", "text": request.text}],
+            "input": input,
             "approvalPolicy": request.approval_policy,
         });
         if !request.model.is_empty() {
@@ -1407,6 +1414,7 @@ done"#,
             model: "gpt-5.4".into(),
             workspace: dir.path().to_string_lossy().into_owned(),
             approval_policy: "never".into(),
+            local_images: Vec::new(),
             metadata: BTreeMap::new(),
         };
         assert_eq!(
@@ -1553,6 +1561,7 @@ done"#,
             model: String::new(),
             workspace: dir.path().to_string_lossy().into_owned(),
             approval_policy: "on-request".into(),
+            local_images: Vec::new(),
             metadata: BTreeMap::new(),
         };
         let mut approval_methods = Vec::new();
@@ -1693,6 +1702,70 @@ done"#,
         assert_eq!(ok_res.status, TurnStatus::Completed);
         assert_eq!(ok_res.text, "back online");
         rec_rt.close();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_run_turn_sends_local_image_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let captured = dir.path().join("turn_start.jsonl");
+        let img1 = dir.path().join("fig1.png");
+        let img2 = dir.path().join("fig2.jpg");
+        std::fs::write(&img1, b"png").unwrap();
+        std::fs::write(&img2, b"jpg").unwrap();
+        let script = write_mock_codex(
+            dir.path(),
+            "fake-codex-images.sh",
+            &format!(
+                r#"while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{{"id":%s,"result":{{"userAgent":"mock-codex/2.0"}}}}\n' "$id" ;;
+        *'"method":"initialized"'*) ;;
+        *'"method":"thread/start"'*)
+            printf '{{"id":%s,"result":{{"thread":{{"id":"thr-img"}}}}}}\n' "$id" ;;
+        *'"method":"turn/start"'*)
+            printf '%s\n' "$line" >> "{cap}"
+            printf '{{"id":%s,"result":{{"turn":{{"id":"turn-img"}}}}}}\n' "$id"
+            printf '{{"method":"turn/started","params":{{"threadId":"thr-img","turn":{{"id":"turn-img"}}}}}}\n'
+            printf '{{"method":"item/agentMessage/delta","params":{{"threadId":"thr-img","turnId":"turn-img","delta":"saw 2 images"}}}}\n'
+            printf '{{"method":"turn/completed","params":{{"threadId":"thr-img","turn":{{"id":"turn-img","status":"completed"}}}}}}\n' ;;
+    esac
+done"#,
+                cap = captured.display(),
+            ),
+        );
+        let rt = CodexRuntime::new(make_binding(&script, dir.path(), BTreeMap::new())).unwrap();
+        let session = rt
+            .open_session("conv-img", dir.path().to_str().unwrap(), &BTreeMap::new())
+            .unwrap();
+        let req = TurnRequest {
+            text: "Compare these figures".into(),
+            model: "gpt-6.3-astra".into(),
+            workspace: dir.path().to_string_lossy().into_owned(),
+            approval_policy: "never".into(),
+            local_images: vec![
+                img1.to_string_lossy().into_owned(),
+                img2.to_string_lossy().into_owned(),
+            ],
+            metadata: BTreeMap::new(),
+        };
+        let res = rt.run_turn(&session, &req, &mut |_| {}).unwrap();
+        assert_eq!(res.status, TurnStatus::Completed);
+        assert_eq!(res.text, "saw 2 images");
+        let raw = std::fs::read_to_string(&captured).unwrap();
+        let sent: Value = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(
+            sent["params"]["input"],
+            json!([
+                {"type": "text", "text": "Compare these figures"},
+                {"type": "localImage", "path": img1.to_string_lossy()},
+                {"type": "localImage", "path": img2.to_string_lossy()},
+            ])
+        );
+        assert_eq!(sent["params"]["model"], json!("gpt-6.3-astra"));
+        rt.close();
     }
 
     #[cfg(unix)]

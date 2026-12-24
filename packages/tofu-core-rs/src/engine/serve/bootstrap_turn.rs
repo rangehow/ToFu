@@ -1612,6 +1612,66 @@ fn fallback_prefers_cheap_fast(attempt_config: &Map<String, Value>) -> bool {
             .is_some_and(|wc| wc.eq_ignore_ascii_case("bulk_free"))
 }
 
+/// Derive required media capabilities (`text`, plus `vision` / `video` when
+/// the Turn carries image or video inputs) from both explicit admission flags
+/// (`hasImages` / `hasVideos`) and inline `attempt_config.messages`.
+fn required_turn_media_capabilities(attempt_config: &Map<String, Value>) -> Vec<String> {
+    let mut required = vec!["text".to_owned()];
+    let mut has_img = attempt_config
+        .get("hasImages")
+        .or_else(|| attempt_config.get("has_images"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut has_vid = attempt_config
+        .get("hasVideos")
+        .or_else(|| attempt_config.get("has_videos"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if let Some(raw_msgs) = attempt_config.get("messages").and_then(Value::as_array) {
+        if !has_img {
+            has_img = raw_msgs.iter().any(|m| {
+                !m.get("_isMeta").and_then(Value::as_bool).unwrap_or(false)
+                    && (m
+                        .get("images")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+                        || m.get("_ownedImageRefs")
+                            .and_then(Value::as_array)
+                            .is_some_and(|a| !a.is_empty()))
+            });
+        }
+        if !has_vid {
+            has_vid = raw_msgs.iter().any(|m| {
+                !m.get("_isMeta").and_then(Value::as_bool).unwrap_or(false)
+                    && (m
+                        .get("videos")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+                        || m.get("_ownedVideoRefs")
+                            .and_then(Value::as_array)
+                            .is_some_and(|a| !a.is_empty()))
+            });
+        }
+    }
+    if has_img {
+        required.push("vision".to_owned());
+    }
+    if has_vid {
+        required.push("video".to_owned());
+    }
+    required
+}
+
+/// Verify that a candidate fallback model's declared capabilities satisfy all
+/// non-text media requirements (such as `vision` or `video`). Text-only
+/// requirements remain open when a legacy offering omits capability metadata.
+fn capabilities_satisfy_required(caps: &[String], required: &[String]) -> bool {
+    required
+        .iter()
+        .filter(|req| !req.eq_ignore_ascii_case("text"))
+        .all(|req| caps.iter().any(|cap| cap.eq_ignore_ascii_case(req)))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_provider_with_routing_store_and_health(
     ctx: &ServeContext,
@@ -1808,7 +1868,7 @@ pub(super) fn build_provider_with_routing_store_and_health(
                                 "",
                                 fallback_model,
                                 false,
-                                vec!["text".to_owned()],
+                                required_turn_media_capabilities(attempt_config),
                                 default_max_tokens,
                                 &ctx.circuit_breaker,
                             );
@@ -2080,6 +2140,7 @@ pub(super) fn build_provider_with_routing_store_and_health(
             let mut grouped_providers: HashMap<String, Vec<String>> = HashMap::new();
             let mut grouped_windows: HashMap<String, u64> = HashMap::new();
             let mut grouped_reasoning: HashMap<String, bool> = HashMap::new();
+            let required_capabilities = required_turn_media_capabilities(attempt_config);
 
             // Resolve and filter explicit `fallback_model` lazily from the
             // revision-cached `CompiledAuthority` after hydrating
@@ -2193,7 +2254,9 @@ pub(super) fn build_provider_with_routing_store_and_health(
                                     fb_providers.push(provider_id);
                                 }
                             }
-                            if !fb_probes.is_empty() {
+                            if !fb_probes.is_empty()
+                                && capabilities_satisfy_required(&fb_caps, &required_capabilities)
+                            {
                                 let effective_fb_win =
                                     fb_all_have_window.then_some(fb_window).flatten();
                                 if let Some(w) = effective_fb_win {
@@ -2284,38 +2347,8 @@ pub(super) fn build_provider_with_routing_store_and_health(
                         provider_offering: None,
                         preferred_provider_id: primary_provider_id.clone(),
                     };
-                    let mut required_capabilities = vec!["text".to_owned()];
-                    if let Some(raw_msgs) = attempt_config.get("messages").and_then(Value::as_array)
-                    {
-                        let has_img = raw_msgs.iter().any(|m| {
-                            !m.get("_isMeta").and_then(Value::as_bool).unwrap_or(false)
-                                && (m
-                                    .get("images")
-                                    .and_then(Value::as_array)
-                                    .is_some_and(|a| !a.is_empty())
-                                    || m.get("_ownedImageRefs")
-                                        .and_then(Value::as_array)
-                                        .is_some_and(|a| !a.is_empty()))
-                        });
-                        if has_img {
-                            required_capabilities.push("vision".to_owned());
-                        }
-                        let has_vid = raw_msgs.iter().any(|m| {
-                            !m.get("_isMeta").and_then(Value::as_bool).unwrap_or(false)
-                                && (m
-                                    .get("videos")
-                                    .and_then(Value::as_array)
-                                    .is_some_and(|a| !a.is_empty())
-                                    || m.get("_ownedVideoRefs")
-                                        .and_then(Value::as_array)
-                                        .is_some_and(|a| !a.is_empty()))
-                        });
-                        if has_vid {
-                            required_capabilities.push("video".to_owned());
-                        }
-                    }
                     let opts = tofu_model_routing::traversal::CompileOptions {
-                        required_capabilities,
+                        required_capabilities: required_capabilities.clone(),
                         now: now_s,
                         ..Default::default()
                     };
@@ -6632,6 +6665,116 @@ pub(in crate::engine::serve) mod mock_storage_tests {
                 "gemini-4-neon".to_owned()
             ],
             "explicit bulk_free workload must retain cheapest-first fallback ordering"
+        );
+    }
+
+    #[test]
+    fn image_turn_excludes_text_only_explicit_and_catalog_fallback_models() {
+        let mut img_cfg = Map::new();
+        img_cfg.insert("hasImages".into(), json!(true));
+        assert_eq!(
+            required_turn_media_capabilities(&img_cfg),
+            vec!["text".to_owned(), "vision".to_owned()]
+        );
+        assert!(capabilities_satisfy_required(
+            &["text".into(), "vision".into()],
+            &["text".into(), "vision".into()]
+        ));
+        assert!(!capabilities_satisfy_required(
+            &["text".into(), "thinking".into()],
+            &["text".into(), "vision".into()]
+        ));
+        assert!(!capabilities_satisfy_required(
+            &[],
+            &["text".into(), "vision".into()]
+        ));
+
+        let doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [
+                {"creator_id": "openai", "name": "OpenAI"},
+                {"creator_id": "deepseek", "name": "DeepSeek"},
+                {"creator_id": "google", "name": "Google"}
+            ],
+            "models": [
+                {"creator_id": "openai", "model_id": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra", "capabilities": ["text", "thinking", "vision"], "context_window": 400_000, "quality_rank": 10.0, "release_date": "2026-10-01"},
+                {"creator_id": "deepseek", "model_id": "text-only-default-fb", "display_name": "Text Only FB", "capabilities": ["text", "thinking"], "context_window": 256_000, "quality_rank": 20.0, "release_date": "2026-12-01"},
+                {"creator_id": "google", "model_id": "vision-capable-fb", "display_name": "Vision FB", "capabilities": ["text", "thinking", "vision"], "context_window": 1_000_000, "quality_rank": 30.0, "release_date": "2026-11-01"}
+            ],
+            "providers": [
+                {"provider_id": "sub_credit_codex", "name": "OpenAI", "scope": "public"},
+                {"provider_id": "opencode_go", "name": "OpenCode Go", "scope": "public"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa-oai", "provider_id": "sub_credit_codex", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa-oc", "provider_id": "opencode_go", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c-oai", "provider_access_id": "pa-oai", "protocol": "openai_responses", "base_url": "https://api.openai.com/v1", "enabled": true, "priority": 100},
+                {"connection_id": "c-oc", "provider_access_id": "pa-oc", "protocol": "openai_chat", "base_url": "https://opencode.ai/zen/go/v1", "enabled": true, "priority": 100}
+            ],
+            "credentials": [
+                {
+                    "credential_id": "k-oai",
+                    "provider_access_id": "pa-oai",
+                    "kind": "local_identity",
+                    "secret_reference": "",
+                    "enabled": true,
+                    "authorization": {
+                        "connection_ids": ["c-oai"],
+                        "models": [{"creator_id": "openai", "model_id": "gpt-6.3-astra"}]
+                    }
+                },
+                {
+                    "credential_id": "k-oc",
+                    "provider_access_id": "pa-oc",
+                    "kind": "local_identity",
+                    "secret_reference": "",
+                    "enabled": true,
+                    "authorization": {
+                        "connection_ids": ["c-oc"],
+                        "models": [
+                            {"creator_id": "deepseek", "model_id": "text-only-default-fb"},
+                            {"creator_id": "google", "model_id": "vision-capable-fb"}
+                        ]
+                    }
+                }
+            ],
+            "offerings": [
+                {"offering_id": "off-oai", "provider_access_id": "pa-oai", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-6.3-astra"}, "capabilities": ["text", "thinking", "vision"], "context_window": 400_000, "enabled": true, "stale": false, "priority": 100},
+                {"offering_id": "off-text", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "deepseek", "model_id": "text-only-default-fb"}, "capabilities": ["text", "thinking"], "context_window": 256_000, "enabled": true, "stale": false, "priority": 100},
+                {"offering_id": "off-vis", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "vision-capable-fb"}, "capabilities": ["text", "thinking", "vision"], "context_window": 1_000_000, "enabled": true, "stale": false, "priority": 100}
+            ],
+            "deployments": [
+                {"deployment_id": "d-oai", "offering_id": "off-oai", "connection_id": "c-oai", "wire_model_id": "gpt-6.3-astra", "priority": 100, "identity_confidence": "high", "probe_status": "passed"},
+                {"deployment_id": "d-text", "offering_id": "off-text", "connection_id": "c-oc", "wire_model_id": "text-only-default-fb", "priority": 100, "identity_confidence": "high", "probe_status": "passed"},
+                {"deployment_id": "d-vis", "offering_id": "off-vis", "connection_id": "c-oc", "wire_model_id": "vision-capable-fb", "priority": 100, "identity_confidence": "high", "probe_status": "passed"}
+            ]
+        });
+        let doc_c = doc.clone();
+        let mock = MockStorage::start("vision-fallback-filtering", move |req, _| {
+            match req.operation.as_str() {
+                "model_routing.get" => MockReply::Ok(json!({ "revision": 1, "document": doc_c })),
+                "record.get" => MockReply::Err("database_not_found", "not found"),
+                _ => MockReply::Ok(json!({})),
+            }
+        });
+
+        let (_, vision_ctx) = build_provider_with_routing_store(
+            mock.ctx(),
+            &img_cfg,
+            "gpt-6.3-astra",
+            Some("text-only-default-fb"),
+            "conv-vision-fb",
+            "att-vision-fb",
+            None,
+        )
+        .expect("build provider for vision turn");
+        assert_eq!(
+            vision_ctx.fallback_models,
+            vec!["vision-capable-fb".to_owned()],
+            "image turn must exclude text-only explicit fallback_model and catalog candidates"
         );
     }
 }

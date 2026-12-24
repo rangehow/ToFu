@@ -276,6 +276,22 @@ pub(crate) fn read_host_codex_status_sync(config: &Path, owner: i64) -> Option<V
                                 );
                             }
                             return Some(status);
+                        } else if issue == "account_changed" {
+                            if let Some(obj) = status.as_object_mut() {
+                                obj.insert("authenticated".to_owned(), Value::Bool(false));
+                                obj.insert("logged_in".to_owned(), Value::Bool(false));
+                                obj.insert("auth_issue".to_owned(), json!(issue));
+                                obj.insert("credential_source".to_owned(), json!("local_codex"));
+                                obj.insert(
+                                    "email".to_owned(),
+                                    stored.get("email").cloned().unwrap_or(Value::Null),
+                                );
+                                obj.insert(
+                                    "error".to_owned(),
+                                    json!("Local Codex CLI switched accounts — click Reuse local Codex login or sign in again"),
+                                );
+                            }
+                            return Some(status);
                         }
                     }
                     return None;
@@ -2021,6 +2037,39 @@ async fn sync_oauth_provider_inner(
     };
 
     // 5. Ensure offerings/deployments exist when this provider has none yet.
+    // Un-stale any existing offerings on this OAuth access whose model is
+    // confirmed present in the live Codex catalog (without touching owner
+    // `enabled: false` toggles).
+    if provider == "codex" {
+        let plan = token_data["plan_type"].as_str().unwrap_or("pro");
+        let live_ids: HashSet<String> =
+            load_codex_provision_models(config_dir, plan, allow_host_files)
+                .into_iter()
+                .map(|m| m.model_id.to_ascii_lowercase())
+                .collect();
+        if !live_ids.is_empty() {
+            if let Some(offerings) = doc_obj.get_mut("offerings").and_then(Value::as_array_mut) {
+                for off in offerings.iter_mut().filter_map(Value::as_object_mut) {
+                    if off.get("provider_access_id").and_then(Value::as_str) != Some(&access_id)
+                        || off.get("stale").and_then(Value::as_bool) != Some(true)
+                    {
+                        continue;
+                    }
+                    let mid = off
+                        .get("model")
+                        .and_then(|m| m.get("model_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if !mid.is_empty() && live_ids.contains(&mid) {
+                        off.insert("stale".to_owned(), Value::Bool(false));
+                    }
+                }
+            }
+        }
+    }
+
     let existing_offerings_count = doc_obj["offerings"]
         .as_array()
         .map(|arr| {
@@ -2168,6 +2217,21 @@ async fn sync_oauth_provider_inner(
     }
 
     // 7. Ensure credential exists and seal the OAuth token envelope into its `secret_reference`.
+    let revoked_by_cred: HashSet<(String, String, String)> = doc_obj
+        .get("revocation_history")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter(|r| r.get("model_revoked").and_then(Value::as_bool) == Some(true))
+        .filter_map(|r| {
+            Some((
+                r.get("credential_id")?.as_str()?.to_owned(),
+                r.get("creator_id")?.as_str()?.to_owned(),
+                r.get("model_id")?.as_str()?.to_owned(),
+            ))
+        })
+        .collect();
     let secret_ref = {
         let creds = doc_obj
             .get_mut("credentials")
@@ -2178,6 +2242,11 @@ async fn sync_oauth_provider_inner(
                 && c.get("kind").and_then(Value::as_str) == Some("oauth")
         }) {
             existing["enabled"] = json!(true);
+            let existing_cred_id = existing
+                .get("credential_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
             let existing_ref = existing
                 .get("secret_reference")
                 .and_then(Value::as_str)
@@ -2210,6 +2279,29 @@ async fn sync_oauth_provider_inner(
                 if let Some(models_arr) = models_arr {
                     if models_arr.is_empty() && !model_grants.is_empty() {
                         *models_arr = model_grants.clone();
+                    } else {
+                        for grant in &model_grants {
+                            let Some(cid) = grant.get("creator_id").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let Some(mid) = grant.get("model_id").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            if revoked_by_cred.contains(&(
+                                existing_cred_id.clone(),
+                                cid.to_owned(),
+                                mid.to_owned(),
+                            )) {
+                                continue;
+                            }
+                            let already = models_arr.iter().any(|g| {
+                                g.get("creator_id").and_then(Value::as_str) == Some(cid)
+                                    && g.get("model_id").and_then(Value::as_str) == Some(mid)
+                            });
+                            if !already {
+                                models_arr.push(grant.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -2905,8 +2997,9 @@ mod oauth_flow_unit_tests {
 
         let models = load_codex_provision_models(&tmp, "pro", false);
         let _ = std::fs::remove_dir_all(&tmp);
-        assert_eq!(models.len(), 1);
+        assert_eq!(models.len(), 2);
         assert_eq!(models[0].model_id, "gpt-6-luna");
+        assert_eq!(models[1].model_id, "gpt-6.3-astra");
         assert_eq!(models[0].display_name, "GPT-6-Luna");
         assert_eq!(models[0].context_window, 500_000);
         assert_eq!(

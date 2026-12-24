@@ -813,6 +813,10 @@ async fn unavailable_local_cli_connections(
                         ok
                     }
                 }
+                // Subscriptions with direct native OAuth HTTP (`oauth_codex`,
+                // `oauth_claude`) are served natively rather than bridged
+                // through an external CLI subprocess in chat routing.
+                "codex" | "claude" => false,
                 other => {
                     if let Some(spec) =
                         tofu_agent_runtime::registry::find_spec_by_subscription(other)

@@ -1,42 +1,26 @@
-/* Grouped reply Execution Sheet: ONE calm, elevated paper card holding
- * reasoning, the filterable tool timeline, and the narration fold.
- *
- * Sibling keyed blocks draw one continuous rounded sheet without wrapping
- * live DOM leaves, so streaming never reparents a node:
- *   - `.conversation-tool-panel` owns the distinct tinted header bar with
- *     status glyph tile, count, interactive category/error filter chips, and
- *     disclosure caret;
- *   - every `[data-turn-zone="process"]` sibling (tool calls, exploration
- *     bursts, program batches, round finders, window boundaries) owns a
- *     continuous slice of the elevated sheet (`--tool-row-sheet`) with inset
- *     hairline dividers and zero background gaps;
- *   - every tool family snaps to ONE unified 20px category-tinted icon tile,
- *     structured verb/path/code intent column, trailing metadata lane, and
- *     aligned status/disclosure column.
- *
- * Strict token-only stylesheet (00-design-tokens.css). */
+/* Reasoning, tool activity and narration share a flat, joined disclosure
+ * stack. Keyed siblings paint the edges without reparenting live content. */
 
 /* ---- The Execution Sheet card & joined folds -------------------------- */
 .conversation-surface .conversation-turn-blocks > .conversation-tool-panel {
   margin-block-start: var(--space-2);
   border: var(--control-edge-inset) solid var(--turn-process-line);
   border-radius: var(--conversation-process-radius);
-  background: var(--tool-row-sheet-header);
-  box-shadow: var(--shadow-card);
+  background: var(--turn-process-surface);
 }
 
 .conversation-surface .conversation-turn-blocks > .conversation-narration {
   margin-block: var(--space-2) var(--space-3);
   border: var(--control-edge-inset) solid var(--turn-process-line);
   border-radius: var(--conversation-process-radius);
-  background: var(--tool-row-sheet-header);
+  background: var(--turn-process-surface);
   overflow: hidden;
 }
 
 .conversation-surface .conversation-turn-blocks > .conversation-block--thinking:has(+ .conversation-tool-panel, + .conversation-narration) > .thinking-block {
   border: var(--control-edge-inset) solid var(--turn-process-line);
   border-radius: var(--conversation-process-radius) var(--conversation-process-radius) 0 0;
-  background: var(--tool-row-sheet-header);
+  background: var(--turn-process-surface);
 }
 
 .conversation-surface .conversation-turn-blocks > .conversation-block--thinking:has(+ .conversation-tool-panel, + .conversation-narration) > .thinking-block[open] > .thinking-header,
@@ -48,7 +32,7 @@
 
 .conversation-surface .conversation-turn-blocks > .conversation-block--thinking:has(+ .conversation-tool-panel, + .conversation-narration) .thinking-content {
   --process-scroll-cover: var(--tool-row-sheet);
-  background: var(--tool-row-sheet);
+  background-color: var(--tool-row-sheet);
 }
 
 .conversation-surface .conversation-turn-blocks > .conversation-block--thinking + :is(.conversation-tool-panel, .conversation-narration) {
@@ -78,16 +62,14 @@
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
-  width: var(--space-6);
-  height: var(--space-6);
-  border-radius: var(--radius-sm);
-  background: var(--accent-subtle);
-  color: var(--accent);
+  width: var(--space-5);
+  height: var(--space-5);
+  color: var(--text-secondary);
 }
 
 .conversation-surface .conversation-turn-blocks > .conversation-block--thinking .thinking-header > .thinking-icon svg {
-  width: 58%;
-  height: 58%;
+  width: var(--space-4);
+  height: var(--space-4);
 }
 
 .conversation-surface .conversation-turn-blocks > .conversation-block--thinking .thinking-header > .thinking-toggle {
@@ -102,7 +84,7 @@
   border: 0;
 }
 
-/* ---- Open Tool Panel: seamless elevated body -------------------------- */
+/* ---- Open Tool Panel: joined body -------------------------- */
 .conversation-surface .conversation-turn-blocks > .conversation-tool-panel[data-tool-panel-state="open"] {
   border-block-end-color: var(--turn-process-line);
   border-end-start-radius: 0;
@@ -185,14 +167,13 @@
 
 /* ---- Tool Panel Header Bar + Interactive Filter Chips ----------------- */
 .conversation-surface .conversation-tool-panel__head {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  flex-wrap: wrap;
-  gap: var(--space-1);
   box-sizing: border-box;
   width: 100%;
   min-height: var(--control-h-md);
-  padding-inline-end: var(--space-2);
+  padding-inline-end: var(--space-1);
   border-radius: inherit;
 }
 
@@ -203,7 +184,7 @@
   gap: var(--space-2);
   box-sizing: border-box;
   min-height: var(--control-h-md);
-  padding: var(--space-1-5) var(--space-2) var(--space-1-5) var(--space-2-5);
+  padding: var(--space-1) var(--space-3) var(--space-1) var(--space-2-5);
   border: 0;
   border-radius: inherit;
   background: transparent;
@@ -218,21 +199,18 @@
 }
 
 .conversation-surface .conversation-tool-panel__toggle {
-  flex: 1 1 auto;
   min-width: 0;
 }
 
 .conversation-surface .conversation-narration__toggle {
   width: 100%;
-  padding-inline-end: var(--space-3);
 }
 
 .conversation-surface :is(.conversation-tool-panel__toggle, .conversation-narration__toggle):hover {
   color: var(--text-primary);
 }
-.conversation-surface .conversation-tool-panel__head:hover {
-  background: var(--turn-process-hover);
-}
+.conversation-surface .conversation-turn-blocks > .conversation-block--thinking > .thinking-block > .thinking-header:hover,
+.conversation-surface .conversation-tool-panel__head:has(> :is(.conversation-tool-panel__toggle, .conversation-tool-panel__caret):hover),
 .conversation-surface .conversation-narration__toggle:hover {
   background: var(--turn-process-hover);
 }
@@ -247,35 +225,28 @@
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
-  width: var(--space-6);
-  height: var(--space-6);
-  border-radius: var(--radius-sm);
-  background: var(--accent-subtle);
-  color: var(--accent);
-}
-.conversation-surface .conversation-tool-panel__glyph[data-glyph-kind="done"] {
-  background: color-mix(in srgb, var(--success-text) 14%, transparent);
-  color: var(--success-text);
+  width: var(--space-5);
+  height: var(--space-5);
+  color: var(--text-secondary);
 }
 .conversation-surface .conversation-tool-panel__glyph[data-glyph-kind="error"] {
-  background: var(--chip-err-bg);
-  color: var(--chip-err-color);
+  color: var(--error-text);
 }
-.conversation-surface .conversation-tool-panel[data-tool-panel-active="true"] .conversation-tool-panel__glyph {
-  box-shadow: 0 0 0 var(--control-edge-inset) var(--accent-border);
+.conversation-surface .conversation-tool-panel[data-tool-panel-active="true"] .conversation-tool-panel__glyph,
+.conversation-surface .conversation-turn-blocks > .conversation-block--thinking .thinking-block[data-state="active"] .thinking-header > .thinking-icon {
+  color: var(--accent);
 }
 
 .conversation-surface :is(.conversation-tool-panel__glyph, .conversation-narration__glyph) svg {
-  width: 58%;
-  height: 58%;
+  width: var(--space-4);
+  height: var(--space-4);
 }
 
 .conversation-surface :is(.conversation-tool-panel__label, .conversation-narration__label) {
   flex: 1 1 auto;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
   font-variant-numeric: tabular-nums;
 }
 
@@ -283,53 +254,11 @@
   color: var(--text-primary);
 }
 
-.conversation-surface .conversation-tool-panel__verdict {
-  flex: 0 1 auto;
-  display: inline-flex;
-  align-items: center;
-  max-width: min(18rem, 45vw);
-  height: var(--space-5);
-  padding: 0 var(--space-2);
-  border: var(--control-edge-inset) solid var(--border);
-  border-radius: var(--radius-pill);
-  background: var(--tool-row-sheet);
-  color: var(--text-secondary);
-  font-family: var(--font-ui);
-  font-size: var(--conversation-font-size-caption);
-  font-weight: var(--weight-semibold);
-  line-height: 1;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.conversation-surface .conversation-tool-panel__verdict[hidden] {
-  display: none;
-}
-.conversation-surface .conversation-tool-panel__verdict[data-verdict="verified"] {
-  border-color: var(--success-border);
-  background: var(--success-bg);
-  color: var(--success-text);
-}
-.conversation-surface .conversation-tool-panel__verdict[data-verdict="unverified"] {
-  border-color: var(--warning-border);
-  background: var(--warning-bg);
-  color: var(--warning-text);
-}
-.conversation-surface .conversation-tool-panel__verdict[data-verdict="failed"] {
-  border-color: var(--error-border);
-  background: var(--error-bg);
-  color: var(--error-text);
-}
-.conversation-surface .conversation-tool-panel__verdict[data-verdict="inspected"] {
-  border-color: var(--border-light);
-  background: transparent;
-  color: var(--text-tertiary);
-  font-weight: var(--weight-medium);
-}
-
 .conversation-surface .conversation-tool-panel__filters {
   display: inline-flex;
-  flex: 0 1 auto;
+  grid-column: 1 / -1;
+  grid-row: 2;
+  padding: 0 var(--space-2) var(--space-2);
   align-items: center;
   flex-wrap: wrap;
   gap: var(--space-1);
@@ -343,18 +272,21 @@
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  height: var(--space-5);
-  padding: 0 var(--space-2);
-  border: var(--control-edge-inset) solid var(--border);
-  border-radius: var(--radius-pill);
-  background: var(--tool-row-sheet);
+  box-sizing: border-box;
+  max-width: 100%;
+  min-height: var(--control-h-sm);
+  padding: var(--space-1) var(--space-2);
+  border: var(--control-edge-inset) solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
   color: var(--text-secondary);
   font-family: var(--font-ui);
   font-size: var(--conversation-font-size-caption);
   font-weight: var(--weight-medium);
   font-variant-numeric: tabular-nums;
-  line-height: 1;
-  white-space: nowrap;
+  line-height: var(--leading-title);
+  white-space: normal;
+  overflow-wrap: anywhere;
   cursor: pointer;
   transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
@@ -395,8 +327,8 @@
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
-  width: var(--space-6);
-  height: var(--space-6);
+  width: var(--space-8);
+  height: var(--control-h-md);
   padding: 0;
   border: 0;
   border-radius: var(--radius-sm);
@@ -409,7 +341,8 @@
 }
 
 .conversation-surface :is(.conversation-tool-panel__chevron, .conversation-narration__chevron).conversation-disclosure-chevron {
-  color: currentColor;
+  color: var(--text-tertiary);
+  opacity: 1;
   transform: rotate(-90deg);
   transition: transform var(--motion-fast) var(--ease-standard);
 }
@@ -417,6 +350,13 @@
 .conversation-surface .conversation-tool-panel[data-tool-panel-state="open"] .conversation-tool-panel__chevron.conversation-disclosure-chevron,
 .conversation-surface .conversation-narration[data-narration-state="open"] > .conversation-narration__toggle > .conversation-narration__chevron.conversation-disclosure-chevron {
   transform: none;
+}
+
+@media (pointer: coarse) {
+  .conversation-surface .conversation-turn-blocks > .conversation-block--thinking > .thinking-block > .thinking-header,
+  .conversation-surface :is(.conversation-tool-panel__toggle, .conversation-narration__toggle, .conversation-tool-panel__caret, .conversation-tool-panel__chip) {
+    min-height: var(--control-h-lg);
+  }
 }
 
 /* ---- Pure CSS Category & Error Filtering (zero reparenting) ----------- */
@@ -544,14 +484,6 @@
 }
 
 @media (max-width: 600px) {
-  .conversation-surface .conversation-tool-panel__verdict {
-    max-width: min(14rem, 70vw);
-  }
-  .conversation-surface .conversation-tool-panel__filters {
-    padding: 0 var(--space-2-5) var(--space-1-5);
-    order: 3;
-    flex-basis: 100%;
-  }
   .conversation-surface .conversation-tool-panel[data-tool-panel-state="open"] ~ .conversation-block[data-turn-zone="process"]:not([data-action-state="attention"]) :is(.ptool-result-header, .ptool-results-header, .ptool-cmd-header, .ptool-line, .conversation-tool-summary)[data-action-summary]:not(.ptc-head, :has(> .ptool-error-reason, .ptool-artifact-header, .ptool-repo-map-params)) {
     flex-wrap: nowrap;
   }
@@ -672,7 +604,7 @@
 .conversation-surface .conversation-tool-panel[data-tool-panel-state="open"] ~ .conversation-block[data-turn-zone="process"] .ptool-result-pre > .code-header {
   padding: var(--space-1) var(--space-3);
   border-block-end: var(--control-edge-inset) solid var(--tool-row-divider);
-  background: var(--tool-row-sheet-header);
+  background: var(--turn-process-surface);
   font-family: var(--font-mono);
   font-size: var(--conversation-font-size-caption);
   color: var(--text-tertiary);

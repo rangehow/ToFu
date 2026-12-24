@@ -634,6 +634,130 @@ impl IterationLedger {
     }
 }
 
+/// Deterministic strategic pivot classification emitted alongside multi-model panel verdicts
+/// whenever a manuscript is not yet CCF-A accepted, distinguishing hygiene/craft work from
+/// formal proof repair, thesis re-anchoring, baseline/iso-cost gaps, and algorithmic pivots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrategicPivotMode {
+    CraftVisualOrCurrencyFirst,
+    ProofRepairFirst,
+    ThesisReanchorToProvenDriver,
+    BaselineFidelityAndIsoCost,
+    AlgorithmicBreakthroughRequired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategicPivotDiagnosis {
+    pub mode: StrategicPivotMode,
+    pub craft_ready_but_science_blocked: bool,
+    pub headline_diagnosis: String,
+    pub recommended_concrete_steps: Vec<String>,
+}
+
+/// Diagnose the single highest-leverage strategic path from panel verdicts, iteration
+/// history, and deterministic gate outcomes (zero magic thresholds — strictly driven by
+/// gate pass/fail state and panel flaw evidence).
+pub fn diagnose_strategic_pivot(
+    receipt: &MultiModelPanelReceipt,
+    ledger: &IterationLedger,
+    craft_passed: bool,
+    currency_passed: bool,
+    figures_passed: bool,
+    proof_unsound: bool,
+) -> Option<StrategicPivotDiagnosis> {
+    if receipt.accepted_ccfa {
+        return None;
+    }
+
+    let mut flaw_corpus = String::new();
+    for f in &receipt.fatal_flaws {
+        flaw_corpus.push_str(f);
+        flaw_corpus.push('\n');
+    }
+    for f in &receipt.area_chair.fatal_flaws {
+        flaw_corpus.push_str(f);
+        flaw_corpus.push('\n');
+    }
+    flaw_corpus.push_str(&receipt.rationale);
+    let low = flaw_corpus.to_ascii_lowercase();
+
+    let has_proof_counterexample = proof_unsound
+        || low.contains("counterexample")
+        || low.contains("theorem ") && (low.contains("false") || low.contains("fails"));
+    let has_inert_mechanism = low.contains("ties fifo")
+        || low.contains("fifo tie")
+        || low.contains("identical to fifo")
+        || low.contains("ties uniform")
+        || low.contains("empirically inert")
+        || low.contains("not causally responsible");
+    let has_baseline_or_isocost_gap = low.contains("official code")
+        || low.contains("official implementation")
+        || low.contains("reimplementation")
+        || low.contains("equalize inference tokens")
+        || low.contains("latency") && (low.contains("slower") || low.contains("cost trade-off"));
+
+    let craft_ready = craft_passed && currency_passed && figures_passed;
+    let stalled = ledger.current_generation_stalled();
+
+    if has_proof_counterexample {
+        return Some(StrategicPivotDiagnosis {
+            mode: StrategicPivotMode::ProofRepairFirst,
+            craft_ready_but_science_blocked: craft_ready,
+            headline_diagnosis: "Formal theorem/proof counterexample or unsound assumption blocks technical soundness.".to_string(),
+            recommended_concrete_steps: vec![
+                "Run `paper_audit(action='verify_proofs')` to stress-test every theorem/proposition against small counterexamples before another full panel review.".to_string(),
+                "Repair or scope each broken theorem (or demote unsupported theoretical claims to explicitly scoped design heuristics) and verify a fresh sound `.tofu/proof_audit.json` receipt.".to_string(),
+            ],
+        });
+    }
+
+    if !craft_ready {
+        return Some(StrategicPivotDiagnosis {
+            mode: StrategicPivotMode::CraftVisualOrCurrencyFirst,
+            craft_ready_but_science_blocked: false,
+            headline_diagnosis: "Deterministic publication-craft, figure visual-jury, or model/dataset frontier currency gates are still failing.".to_string(),
+            recommended_concrete_steps: vec![
+                "Clear all blocking errors in `paper_audit` (currency, 22-paper craft, 4/4 dual-channel figure visual audits, and zero PDF overlaps) before escalating to multi-model panel review.".to_string(),
+            ],
+        });
+    }
+
+    if has_inert_mechanism {
+        return Some(StrategicPivotDiagnosis {
+            mode: StrategicPivotMode::ThesisReanchorToProvenDriver,
+            craft_ready_but_science_blocked: true,
+            headline_diagnosis: "Craft, visuals, and currency pass, but reviewers flag that the named headline mechanism ties a trivial substitute (e.g., FIFO/uniform).".to_string(),
+            recommended_concrete_steps: vec![
+                "Path A (Thesis Re-Anchoring): Reframe title, abstract, and contributions around the component whose ablation actually drives the verified empirical gain, demoting the tied sub-mechanism to an honest secondary ablation.".to_string(),
+                "Path B (Algorithmic Upgrade): Return to Research Foundry to design and evaluate a new mechanism that strictly outperforms both FIFO/uniform and baseline execution cost under matched latency/token budgets.".to_string(),
+            ],
+        });
+    }
+
+    if has_baseline_or_isocost_gap && !stalled {
+        return Some(StrategicPivotDiagnosis {
+            mode: StrategicPivotMode::BaselineFidelityAndIsoCost,
+            craft_ready_but_science_blocked: true,
+            headline_diagnosis: "Craft, visuals, and currency pass, but reviewers question custom-harness baseline fidelity or unmatched execution cost (tokens/latency).".to_string(),
+            recommended_concrete_steps: vec![
+                "Run at least one official upstream competitor codebase alongside iso-cost (wall-clock latency / total tokens) Pareto curves.".to_string(),
+                "Re-verify four-way source reconciliation via `paper_audit(action='lock_metrics')` before re-paneling.".to_string(),
+            ],
+        });
+    }
+
+    Some(StrategicPivotDiagnosis {
+        mode: StrategicPivotMode::AlgorithmicBreakthroughRequired,
+        craft_ready_but_science_blocked: true,
+        headline_diagnosis: "Presentation, visuals, and currency clear CCF-A hygiene, but core scientific novelty or empirical surplus remains below the main-conference bar.".to_string(),
+        recommended_concrete_steps: vec![
+            "Call `paper_panel_review(action='pivot')` (or `'restart_from_scratch'`) to archive this generation's post-mortem and return to Research Foundry for a stronger mechanism or clearer problem formulation.".to_string(),
+            "Pass the 7-pillar `paper_audit(action='pre_writing_gate')` and `paper_audit(action='verify_proofs')` before drafting the next generation.".to_string(),
+        ],
+    })
+}
+
 fn round_badness(r: &IterationRoundSummary) -> (usize, i64, i64, i64) {
     (
         r.fatal_flaw_count,
@@ -1665,5 +1789,70 @@ mod tests {
             infer_creator_family("private-corp-v1", Some("custom")),
             "custom"
         );
+    }
+
+    #[test]
+    fn strategic_pivot_advisor_separates_proof_craft_inert_mechanism_and_isocost_modes() {
+        let ledger = IterationLedger::new("paper/main.pdf", "acl");
+        let r1 = reviewer("r1", "gpt-6.3-astra", "openai", 2.5, "weak_reject");
+        let r2 = reviewer("r2", "deepseek-v4.1", "deepseek", 2.5, "reject");
+
+        // 1. Proof counterexample -> ProofRepairFirst
+        let ac_proof = AreaChairSynthesis {
+            model_id: "gpt-6.2-sol".into(),
+            creator_family: "openai".into(),
+            decision: "reject".into(),
+            venue_overall: 2.5,
+            rationale: "Theorem 2 fails with a concrete counterexample.".into(),
+            fatal_flaws: vec!["Theorem 2 fails for general DAGs.".into()],
+            revision_plan: vec![],
+            recommended_action: None,
+        };
+        let rec_proof = evaluate_multi_model_panel(
+            "acl",
+            "sha1",
+            "paper/main.pdf",
+            1,
+            None,
+            vec![r1.clone(), r2.clone()],
+            ac_proof,
+            false,
+        );
+        let d_proof =
+            diagnose_strategic_pivot(&rec_proof, &ledger, true, true, true, true).unwrap();
+        assert_eq!(d_proof.mode, StrategicPivotMode::ProofRepairFirst);
+
+        // 2. Clean craft/visuals/currency + FIFO tie -> ThesisReanchorToProvenDriver
+        let ac_fifo = AreaChairSynthesis {
+            model_id: "gpt-6.2-sol".into(),
+            creator_family: "openai".into(),
+            decision: "weak_reject".into(),
+            venue_overall: 2.5,
+            rationale: "The named allocator shows a FIFO tie on ToolHop.".into(),
+            fatal_flaws: vec!["Online-EB ties FIFO on the main benchmark.".into()],
+            revision_plan: vec![],
+            recommended_action: None,
+        };
+        let rec_fifo = evaluate_multi_model_panel(
+            "acl",
+            "sha2",
+            "paper/main.pdf",
+            2,
+            None,
+            vec![r1.clone(), r2.clone()],
+            ac_fifo,
+            false,
+        );
+        let d_fifo = diagnose_strategic_pivot(&rec_fifo, &ledger, true, true, true, false).unwrap();
+        assert_eq!(
+            d_fifo.mode,
+            StrategicPivotMode::ThesisReanchorToProvenDriver
+        );
+        assert!(d_fifo.craft_ready_but_science_blocked);
+
+        // 3. Failing craft/figures -> CraftVisualOrCurrencyFirst
+        let d_craft =
+            diagnose_strategic_pivot(&rec_fifo, &ledger, false, true, false, false).unwrap();
+        assert_eq!(d_craft.mode, StrategicPivotMode::CraftVisualOrCurrencyFirst);
     }
 }

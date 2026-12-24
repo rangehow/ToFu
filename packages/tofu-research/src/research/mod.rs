@@ -25,6 +25,7 @@ pub mod paper_depth;
 pub mod portfolio;
 pub mod pre_writing_gate;
 pub mod program;
+pub mod proof_audit;
 pub mod protocol_draft;
 pub mod published_resume;
 pub mod quality_eval;

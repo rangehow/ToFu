@@ -560,6 +560,169 @@ fn evaluate_currency_gaps(report: &ExperimentCurrencyReport) -> (Vec<String>, Ve
     (gaps, rx)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScientificBarAudit {
+    pub claims_efficiency_or_speed: bool,
+    pub has_execution_cost_metrics: bool,
+    #[serde(default)]
+    pub inert_named_mechanism_signals: Vec<String>,
+    /// `"official_or_mixed"` | `"reimplemented_only"` | `"unspecified"`
+    pub baseline_provenance: String,
+    #[serde(default)]
+    pub blocking_gaps: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub prescriptions: Vec<String>,
+}
+
+/// Deterministic Pillar-7 scientific bar audit verifying:
+/// 1. Iso-cost honesty (efficiency/latency claims must report actual execution cost, not just step/retry caps),
+/// 2. Named-mechanism causal non-inertness (detecting headline mechanisms explicitly reported as tying
+///    trivial substitutes such as uniform FIFO or random selection), and
+/// 3. Baseline fidelity provenance (flagging reimplementation-only comparisons for fidelity/official checks).
+pub fn audit_scientific_bar(full_corpus: &str, empirical_corpus: &str) -> ScientificBarAudit {
+    let full_lc = full_corpus.to_ascii_lowercase();
+    let emp_lc = empirical_corpus.to_ascii_lowercase();
+
+    // Inspect opening pitch (title + abstract + first 4k chars) for efficiency/latency claims.
+    let opening: String = full_lc.chars().take(4_000).collect();
+    let claims_efficiency_or_speed = [
+        "efficiency",
+        "speedup",
+        "faster",
+        "lower latency",
+        "reduces latency",
+        "latency reduction",
+        "cost-effective",
+        "reduces cost",
+        "reduces waste",
+    ]
+    .iter()
+    .any(|kw| opening.contains(kw));
+
+    // Strip \begin{abstract}...\end{abstract} and \title{...} so marketing words like
+    // "lowers latency" in the Abstract cannot satisfy empirical execution-cost measurement.
+    static RE_ABS_TITLE: OnceLock<Regex> = OnceLock::new();
+    let re_abs_title = RE_ABS_TITLE.get_or_init(|| {
+        Regex::new(r"(?is)\\begin\{abstract\}[\s\S]*?\\end\{abstract\}|\\title\{[^}]*\}")
+            .expect("abs title strip regex")
+    });
+    let emp_no_pitch = re_abs_title.replace_all(&emp_lc, " ");
+
+    let has_execution_cost_metrics = [
+        "wall-clock",
+        "wall clock",
+        "latency",
+        "seconds",
+        "s/q",
+        "ms/q",
+        "tokens/q",
+        "total tokens",
+        "prompt tokens",
+        "flops",
+        "throughput",
+        "gpu-hours",
+        "cost ($",
+        "usd",
+        "\\mathrm{s}",
+    ]
+    .iter()
+    .any(|kw| emp_no_pitch.contains(kw));
+
+    let inert_patterns = [
+        "ties uniform fifo",
+        "tie identically",
+        "identical to fifo",
+        "ties fifo",
+        "matches fifo",
+        "no gain over fifo",
+        "no improvement over fifo",
+        "ties random",
+        "matches random",
+        "indistinguishable from uniform",
+        "empirically inert",
+    ];
+    let mut inert_named_mechanism_signals: Vec<String> = inert_patterns
+        .iter()
+        .filter(|pat| full_lc.contains(**pat))
+        .map(|s| (*s).to_string())
+        .collect();
+    inert_named_mechanism_signals.sort();
+    inert_named_mechanism_signals.dedup();
+
+    let mentions_reimpl = [
+        "reimplemented",
+        "reimplementation",
+        "matched-json harness",
+        "matched-interface",
+        "adapted into our harness",
+        "rather than official external codebases",
+    ]
+    .iter()
+    .any(|kw| full_lc.contains(kw));
+    let mentions_official = [
+        "official implementation",
+        "official codebase",
+        "official repository",
+        "official repo",
+        "authors' code",
+        "authors' official",
+        "upstream implementation",
+    ]
+    .iter()
+    .any(|kw| full_lc.contains(kw));
+    let baseline_provenance = if mentions_official && !full_lc.contains("rather than official") {
+        "official_or_mixed".to_string()
+    } else if mentions_reimpl {
+        "reimplemented_only".to_string()
+    } else {
+        "unspecified".to_string()
+    };
+
+    let mut blocking_gaps = Vec::new();
+    let mut warnings = Vec::new();
+    let mut prescriptions = Vec::new();
+
+    if claims_efficiency_or_speed && !has_execution_cost_metrics {
+        blocking_gaps.push(
+            "scientific_bar.efficiency_claim_without_execution_cost: opening claims efficiency/latency/cost gains without reporting matched execution-cost metrics (wall-clock latency, total tokens, or FLOPs) in empirical sections".to_string(),
+        );
+        prescriptions.push(
+            "Measure and report wall-clock latency, total inference tokens, or tool-call cost across all compared arms (iso-cost curves), or remove efficiency/latency claims.".to_string(),
+        );
+    }
+
+    if !inert_named_mechanism_signals.is_empty() {
+        warnings.push(format!(
+            "scientific_bar.inert_named_mechanism: manuscript reports a mechanism tying a trivial substitute ({}); verify that the title, abstract, and headline contributions are anchored on the empirically active causal driver rather than an inert sub-component",
+            inert_named_mechanism_signals.join(", ")
+        ));
+        prescriptions.push(
+            "Either re-anchor the paper's headline thesis on the component whose ablation drives the observed gain (demoting the tied component to an honest secondary ablation), or upgrade the algorithm/regime so the named mechanism yields a statistically significant advantage over FIFO/uniform.".to_string(),
+        );
+    }
+
+    if baseline_provenance == "reimplemented_only" {
+        warnings.push(
+            "scientific_bar.reimplemented_baselines_only: competing external baselines appear to be reimplemented inside a custom harness without an official-codebase reference check; verify reproduction fidelity against published numbers or run at least one official upstream implementation at matched token/latency cost".to_string(),
+        );
+        prescriptions.push(
+            "Run at least one official upstream competitor codebase (or report a verified reproduction sanity check + iso-cost curve) to rule out harness-artifact collapse.".to_string(),
+        );
+    }
+
+    ScientificBarAudit {
+        claims_efficiency_or_speed,
+        has_execution_cost_metrics,
+        inert_named_mechanism_signals,
+        baseline_provenance,
+        blocking_gaps,
+        warnings,
+        prescriptions,
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PreWritingEvidenceInput {
     pub target_venue: String,
@@ -573,6 +736,8 @@ pub struct PreWritingEvidenceInput {
     pub has_failure_boundary: bool,
     #[serde(default)]
     pub currency: ExperimentCurrencyReport,
+    #[serde(default)]
+    pub scientific_bar: ScientificBarAudit,
     #[serde(default)]
     pub discovered_artifacts: Vec<String>,
 }
@@ -682,6 +847,14 @@ pub fn audit_pre_writing_readiness(ev: PreWritingEvidenceInput) -> PreWritingGat
         prescriptions.extend(currency_rx);
     }
 
+    // Pillar 7: Scientific Bar — Claim-to-Mechanism Causal Isolation & Iso-Cost Honesty
+    if ev.scientific_bar.blocking_gaps.is_empty() {
+        passed += 1;
+    } else {
+        blocking_gaps.extend(ev.scientific_bar.blocking_gaps.iter().cloned());
+    }
+    prescriptions.extend(ev.scientific_bar.prescriptions.iter().cloned());
+
     let ready = blocking_gaps.is_empty();
     PreWritingGateVerdict {
         ready_to_draft: ready,
@@ -691,7 +864,7 @@ pub fn audit_pre_writing_readiness(ev: PreWritingEvidenceInput) -> PreWritingGat
             "RETURN_TO_FOUNDRY".to_string()
         },
         pillars_passed: passed,
-        pillars_total: 6,
+        pillars_total: 7,
         evidence: ev,
         currency_blocking_gaps,
         blocking_gaps,
@@ -835,6 +1008,7 @@ pub fn discover_pre_writing_evidence(
     let mut full_corpus = extra_text.to_string();
     let mut empirical_corpus = strip_non_empirical_tex_sections(extra_text);
     let mut artifacts = Vec::new();
+    let mut candidate_paths = Vec::new();
     for rel_dir in ["results", "data", "analysis", "reports", "."] {
         let dir = project_dir.join(rel_dir);
         let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -842,25 +1016,38 @@ pub fn discover_pre_writing_evidence(
         };
         for entry in rd.flatten().take(48) {
             let p = entry.path();
-            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if matches!(ext, "json" | "md" | "csv" | "tex") {
-                if let Ok(meta) = p.metadata() {
-                    if meta.len() <= 256_000 {
-                        if let Ok(txt) = std::fs::read_to_string(&p) {
-                            if let Ok(rel) = p.strip_prefix(project_dir) {
-                                artifacts.push(rel.to_string_lossy().replace('\\', "/"));
-                            }
-                            full_corpus.push('\n');
-                            full_corpus.push_str(&txt);
-                            empirical_corpus.push('\n');
-                            if ext == "tex" {
-                                empirical_corpus.push_str(&strip_non_empirical_tex_sections(&txt));
-                            } else if ext == "json" {
-                                empirical_corpus
-                                    .push_str(&sanitize_json_for_empirical_currency(&txt));
-                            } else {
-                                empirical_corpus.push_str(&txt);
-                            }
+            if p.is_file() {
+                candidate_paths.push(p);
+            } else if p.is_dir() && matches!(rel_dir, "results" | "data") {
+                if let Ok(sub_rd) = std::fs::read_dir(&p) {
+                    for sub in sub_rd.flatten().take(24) {
+                        let sp = sub.path();
+                        if sp.is_file() {
+                            candidate_paths.push(sp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for p in candidate_paths {
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if matches!(ext, "json" | "md" | "csv" | "tex") {
+            if let Ok(meta) = p.metadata() {
+                if meta.len() <= 256_000 {
+                    if let Ok(txt) = std::fs::read_to_string(&p) {
+                        if let Ok(rel) = p.strip_prefix(project_dir) {
+                            artifacts.push(rel.to_string_lossy().replace('\\', "/"));
+                        }
+                        full_corpus.push('\n');
+                        full_corpus.push_str(&txt);
+                        empirical_corpus.push('\n');
+                        if ext == "tex" {
+                            empirical_corpus.push_str(&strip_non_empirical_tex_sections(&txt));
+                        } else if ext == "json" {
+                            empirical_corpus.push_str(&sanitize_json_for_empirical_currency(&txt));
+                        } else {
+                            empirical_corpus.push_str(&txt);
                         }
                     }
                 }
@@ -992,6 +1179,8 @@ pub fn discover_pre_writing_evidence(
         || lower.contains("error taxonomy")
         || lower.contains("boundary");
 
+    let scientific_bar = audit_scientific_bar(&full_corpus, &empirical_corpus);
+
     PreWritingEvidenceInput {
         target_venue: target_venue.to_string(),
         target_year,
@@ -1003,6 +1192,7 @@ pub fn discover_pre_writing_evidence(
         ablation_count,
         has_failure_boundary,
         currency,
+        scientific_bar,
         discovered_artifacts: artifacts.into_iter().take(24).collect(),
     }
 }
@@ -1378,14 +1568,15 @@ mod tests {
             ablation_count: 1,
             has_failure_boundary: false,
             currency: ExperimentCurrencyReport::default(),
+            scientific_bar: ScientificBarAudit::default(),
             discovered_artifacts: vec![],
         };
         let v_weak = audit_pre_writing_readiness(weak);
         assert!(!v_weak.ready_to_draft);
         assert_eq!(v_weak.decision, "RETURN_TO_FOUNDRY");
-        // 5 structural pillars fail; pillar 6 passes vacuously when no LLM/benchmark is declared
-        assert_eq!(v_weak.pillars_passed, 1);
-        assert_eq!(v_weak.pillars_total, 6);
+        // 5 structural pillars fail; pillars 6-7 pass vacuously when no LLM/benchmark/claims declared
+        assert_eq!(v_weak.pillars_passed, 2);
+        assert_eq!(v_weak.pillars_total, 7);
         assert_eq!(v_weak.blocking_gaps.len(), 5);
 
         let strong = PreWritingEvidenceInput {
@@ -1399,13 +1590,14 @@ mod tests {
             ablation_count: 3,
             has_failure_boundary: true,
             currency: ExperimentCurrencyReport::default(),
+            scientific_bar: ScientificBarAudit::default(),
             discovered_artifacts: vec!["results/summary.json".into()],
         };
         let v_strong = audit_pre_writing_readiness(strong);
         assert!(v_strong.ready_to_draft);
         assert_eq!(v_strong.decision, "READY_TO_DRAFT");
-        assert_eq!(v_strong.pillars_passed, 6);
-        assert_eq!(v_strong.pillars_total, 6);
+        assert_eq!(v_strong.pillars_passed, 7);
+        assert_eq!(v_strong.pillars_total, 7);
     }
 
     #[test]
@@ -1547,7 +1739,7 @@ For continuity we also report 2024 Qwen2.5-7B and Gemma-2-9B results.
             "blocking gaps: {:?}",
             verdict.blocking_gaps
         );
-        assert_eq!(verdict.pillars_passed, 6);
+        assert_eq!(verdict.pillars_passed, 7);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -1663,5 +1855,33 @@ For continuity we also report 2024 Qwen2.5-7B and Gemma-2-9B results.
         let records = parse_bib_records(truncated_cjk);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].key, "k2026");
+    }
+
+    #[test]
+    fn scientific_bar_blocks_unmeasured_efficiency_claims_and_flags_inert_mechanism_and_reimpl() {
+        let pitch_without_cost = r"\title{Faster Parallel Agents}\begin{abstract}Our scheduler improves efficiency and lowers latency.\end{abstract}\section{Experiments}We report accuracy 21.8% across matched-JSON harness reimplementations; Online-EB ties uniform FIFO on ToolHop.";
+        let sb = audit_scientific_bar(pitch_without_cost, pitch_without_cost);
+        assert!(sb.claims_efficiency_or_speed);
+        assert!(!sb.has_execution_cost_metrics);
+        assert!(sb
+            .blocking_gaps
+            .iter()
+            .any(|g| g.contains("efficiency_claim_without_execution_cost")));
+        assert!(!sb.inert_named_mechanism_signals.is_empty());
+        assert_eq!(sb.baseline_provenance, "reimplemented_only");
+        assert!(sb
+            .warnings
+            .iter()
+            .any(|w| w.contains("inert_named_mechanism")));
+        assert!(sb
+            .warnings
+            .iter()
+            .any(|w| w.contains("reimplemented_baselines_only")));
+
+        // Once wall-clock latency is reported, the efficiency-cost blocker clears
+        let with_cost = format!("{pitch_without_cost} End-to-end wall-clock latency is 2.89s/q.");
+        let sb2 = audit_scientific_bar(&with_cost, &with_cost);
+        assert!(sb2.has_execution_cost_metrics);
+        assert!(sb2.blocking_gaps.is_empty());
     }
 }

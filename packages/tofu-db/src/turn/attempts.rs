@@ -2551,6 +2551,7 @@ fn attended_recovery_checkpoint(
     let usage_unconfirmed_err = tofu_contracts::turn_settlement_resume::is_usage_unconfirmed_error(
         &turn["settlement"]["error"],
     );
+    let usage_complete_false = turn["projection"]["usageComplete"] == false;
     if !matches!(turn_status, "interrupted" | "failed")
         || source_status != turn_status
         || source["taskId"] != task_id
@@ -2560,7 +2561,7 @@ fn attended_recovery_checkpoint(
         )
         || !(anchor.is_empty() || anchor.get("type").and_then(Value::as_str) == Some(anchor_type))
         || json_truthy(&turn["projection"]["content"]) != rewind
-        || turn["projection"]["usageComplete"] == false
+        || (usage_complete_false && turn_status != "interrupted")
         || usage_unconfirmed_err
         || error_kind == "budget_exceeded"
         || json_truthy(&turn["settlement"]["error"]["unknownEffects"])
@@ -2571,6 +2572,11 @@ fn attended_recovery_checkpoint(
     let source_document =
         read_attempt_document(database, transaction, source_id)?.ok_or_else(unavailable)?;
     let source_config = source_document.get("_config").ok_or_else(unavailable)?;
+    if usage_complete_false
+        && tofu_contracts::turn_settlement_resume::has_bounded_execution_limits(source_config)
+    {
+        return Err(unavailable());
+    }
     let source_identity = &source_config["_conversationExecutionIdentity"];
     let principal = &request
         .attended_dispatch

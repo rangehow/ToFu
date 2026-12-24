@@ -1422,3 +1422,221 @@ fn external_runtime_turn_admits_authorized_regenerate_and_native_switch() {
     assert_eq!(regen_native["attempt"]["operation"], "regenerate");
     backend.close();
 }
+
+#[test]
+fn attended_sql_resume_admits_uncapped_interrupted_usage_incomplete_but_blocks_bounded_and_failed() {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let principal = json!({
+        "kind": "user",
+        "subject_id": "account:browser",
+        "owner_user_id": 11,
+        "tenant_id": "7",
+        "scopes": [],
+    });
+
+    let run_case = |conv: &str, status: &str, cause: &str, limits: Option<Value>, expect_admitted: bool| {
+        let directory = tempfile::tempdir().unwrap();
+        let backend = Backend::start(Config::for_data_dir(directory.path().to_path_buf())).unwrap();
+        let mut config = json!({
+            "model": "fixture",
+            "_dispatchRequestStartedAtMs": now,
+            "_conversationExecutionIdentity": {
+                "version": 1,
+                "attended": true,
+                "principal": principal,
+            },
+        });
+        if let Some(lim) = limits {
+            config["executionLimits"] = lim;
+        }
+        let birth = format!("birth-{conv}");
+        let source = invoke(
+            &backend,
+            "turn.create_pair",
+            &birth,
+            json!({
+                "conversation_id": conv,
+                "user_id": 11,
+                "command_id": birth,
+                "input_projection": {"content": "Long multi-round task"},
+                "conversation_defaults": {"allowCreate": true},
+                "dispatch_mode": "conversation_executor",
+                "dispatch_worker": true,
+                "dispatch_principal": principal,
+                "config": config,
+            }),
+        )
+        .unwrap();
+        let attempt = source["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        let turn = source["turn"]["turnId"].as_str().unwrap().to_owned();
+        let task = source["attempt"]["taskId"].as_str().unwrap().to_owned();
+        let job = invoke(
+            &backend,
+            "worker_job.claim_next",
+            &format!("claim-{conv}"),
+            json!({
+                "worker_id": "worker-1",
+                "task_kinds": ["conversation-attempt"],
+                "now_ms": now,
+                "lease_ms": 60000,
+            }),
+        )
+        .unwrap();
+        let claim = json!({"worker_id": "worker-1", "fencing_token": job["fencingToken"]});
+        invoke(
+            &backend,
+            "turn.attempt.start",
+            &format!("start-{conv}"),
+            json!({"user_id": 11, "attempt_id": attempt, "task_id": task, "worker_claim": claim}),
+        )
+        .unwrap();
+        let archive = format!("ckpt-{attempt}");
+        invoke(
+            &backend,
+            "compaction_archive.create",
+            &format!("arch-create-{conv}"),
+            json!({
+                "user_id": 11,
+                "conversation_id": conv,
+                "archive_id": archive,
+                "archive_scope": "",
+                "messages": [],
+                "summary": "",
+                "trigger": "checkpoint",
+                "task_id": task,
+            }),
+        )
+        .unwrap();
+        invoke(
+            &backend,
+            "compaction_archive.update_summary",
+            &format!("arch-done-{conv}"),
+            json!({
+                "user_id": 11,
+                "archive_id": archive,
+                "archive_scope": "",
+                "summary": "",
+                "tokens_after": 0,
+                "msgs_after": 3,
+                "receipt": {
+                    "status": "completed",
+                    "implementation": "suspended_working_context",
+                    "trigger": "checkpoint",
+                    "attemptId": attempt,
+                    "turnId": turn,
+                    "resumeWitness": {"version": 1, "turnId": turn, "toolRoundCount": 1},
+                },
+                "post_messages": [{"role": "user", "content": "Long multi-round task"}],
+            }),
+        )
+        .unwrap();
+        invoke(
+            &backend,
+            "turn.event.record",
+            &format!("settle-{conv}"),
+            json!({
+                "user_id": 11,
+                "attempt_id": attempt,
+                "task_id": task,
+                "worker_claim": claim,
+                "event_type": "terminal_settlement",
+                "terminal": true,
+                "status": status,
+                "projection": {
+                    "content": "",
+                    "thinking": "18 tokens of thinking",
+                    "usageComplete": false,
+                    "toolRounds": [{
+                        "toolCallId": "c1",
+                        "toolName": "read_file",
+                        "toolContent": "ok",
+                        "status": "done",
+                    }],
+                },
+                "settlement": {
+                    "outcome": status,
+                    "cause": cause,
+                    "resumeOptions": [
+                        {"operation": "continue", "anchor": {"type": "replay_only", "contentChars": 0}},
+                        {"operation": "regenerate", "anchor": {"type": "turn_start"}},
+                    ],
+                },
+            }),
+        )
+        .unwrap();
+        invoke(
+            &backend,
+            "worker_job.complete",
+            &format!("complete-{conv}"),
+            json!({
+                "task_id": task,
+                "worker_id": "worker-1",
+                "fencing_token": job["fencingToken"],
+                "terminal_status": "cancelled",
+                "now_ms": now + 10,
+            }),
+        )
+        .unwrap();
+        let snap = backend
+            .query(
+                |session| {
+                    (registry()["turn.sync.snapshot"].handler)(
+                        session,
+                        json!({"user_id": 11, "conversation_id": conv}).as_object().unwrap(),
+                    )
+                },
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap();
+        let rev = backend
+            .query(
+                |session| {
+                    (registry()["turn.get"].handler)(
+                        session,
+                        json!({"user_id": 11, "conversation_id": conv, "turn_id": turn}).as_object().unwrap(),
+                    )
+                },
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap()["projectionRevision"]
+            .as_u64()
+            .unwrap();
+        let resume_cmd = format!("continue-{conv}");
+        let res = invoke(
+            &backend,
+            "turn.attempt.create",
+            &resume_cmd,
+            json!({
+                "user_id": 11,
+                "conversation_id": conv,
+                "turn_id": turn,
+                "command_id": resume_cmd,
+                "expected_conversation_revision": snap["conversationRevision"],
+                "expected_projection_revision": rev,
+                "operation": "continue",
+                "dispatch_mode": "conversation_executor",
+                "dispatch_principal": principal,
+                "config": config,
+                "resume_anchor": {"type": "replay_only", "contentChars": 0},
+            }),
+        );
+        if expect_admitted {
+            let ok = res.unwrap_or_else(|e| panic!("{conv} should admit continue: {e:?}"));
+            assert_eq!(ok["attempt"]["operation"], "continue");
+        } else {
+            let err = res.expect_err(&format!("{conv} must refuse continue"));
+            assert_eq!(err.code, "database_conflict");
+        }
+        backend.close();
+    };
+
+    run_case("uncapped-interrupted", "interrupted", "server_restart", None, true);
+    run_case(
+        "bounded-interrupted",
+        "interrupted",
+        "server_restart",
+        Some(json!({"max_tokens": 1000, "max_tool_calls": null, "deadline": null})),
+        false,
+    );
+    run_case("failed-usage-incomplete", "failed", "model_error", None, false);
+}

@@ -2461,3 +2461,569 @@ fn unattended_multi_hop_checkpoint_resume_preserves_cumulative_usage_cost_api_ro
     assert!(total_ms >= 25, "totalMs={total_ms} must span across hops");
     assert!(trace["summary"]["llmMs"].as_u64().unwrap() > 0);
 }
+
+#[test]
+fn multi_hop_midstream_interrupted_thinking_with_incomplete_usage_continues_in_place() {
+    use tofu_core_rs::engine::cost::TurnUsageTotals;
+    use tofu_core_rs::engine::events::Emitter;
+    use tofu_core_rs::engine::ports::DurableStore;
+    use tofu_core_rs::engine::serve::LiveProjection;
+    use tofu_core_rs::engine::storage_v2::{
+        claim_next_worker_job, complete_worker_job, create_successor_attempt,
+        dispatch_attempt_worker, read_attempt, read_turn_record, retire_attempt_interrupted,
+        start_attempt, CheckpointArchive, SteerRequeue, StorageIdentity, StorageV2DurableStore,
+        WorkerClaim,
+    };
+    use tofu_core_rs::engine::types::{Message as ModelMessage, Role, ToolCall};
+    struct Requeue;
+    impl SteerRequeue for Requeue {
+        fn confirm(
+            &self,
+            _: &StorageIdentity,
+            _: &[Value],
+        ) -> Result<(), tofu_core_rs::engine::ports::StoreError> {
+            Ok(())
+        }
+        fn requeue(
+            &self,
+            _: &StorageIdentity,
+            _: &Value,
+            _: &str,
+        ) -> Result<(), tofu_core_rs::engine::ports::StoreError> {
+            Ok(())
+        }
+    }
+
+    let root = scratch("multi-hop-midstream-restart-continue");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
+    let native = authority_with_owner(Some(database), 1);
+    let connection = json!({
+        "backend": "tofudb",
+        "protocol": "storage.v2",
+        "host": "127.0.0.1",
+        "port": native.port,
+        "token": TOKEN,
+        "tenantId": 1,
+        "ownerId": 1,
+    });
+    let client = Arc::new(connect_authority(&root, &connection));
+    let server = launch_server(&root, &connection, true);
+    let conversation = "multi-hop-midstream-thinking";
+    let create = json!({"user_id": 1, "conv_id": conversation, "settings": {"model": "gpt-4.1"}});
+    client
+        .command(
+            "conversation.create",
+            create.as_object(),
+            Some(conversation),
+            None,
+        )
+        .unwrap();
+    let born = post(
+        &server,
+        &format!("/api/v4/conversations/{conversation}/turns"),
+        &json!({
+            "commandId": "start-midstream",
+            "message": "Redesign UI across restarts",
+            "config": {"model": "gpt-4.1"}
+        }),
+        200,
+    );
+    let turn_id = born["data"]["turn"]["turnId"].as_str().unwrap().to_owned();
+    let att1 = born["data"]["attempt"]["attemptId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let task1 = born["data"]["attempt"]["taskId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // ── Hop 1: runs 1 tool call (`hop1-call`), commits checkpoint, interrupted by restart.
+    let claimed1 = claim_next_worker_job(
+        &client,
+        "midstream-w1",
+        &["conversation-attempt"],
+        now(),
+        60_000,
+        "claim-ms-1",
+    )
+    .unwrap();
+    let claim1 = WorkerClaim::from_job_document(&claimed1, "midstream-w1").unwrap();
+    start_attempt(&client, 1, &att1, &task1, &claim1, None, "start-ms-1").unwrap();
+    let initial1 = read_turn_record(&client, 1, conversation, &turn_id).unwrap();
+    let id1 = StorageIdentity {
+        owner_user_id: 1,
+        conversation_id: conversation.into(),
+        task_id: task1.clone(),
+        turn_id: turn_id.clone(),
+        attempt_id: att1.clone(),
+    };
+    let durable1 = StorageV2DurableStore::new(
+        Arc::clone(&client),
+        id1.clone(),
+        CheckpointArchive {
+            archive_id: format!("ckpt-{att1}"),
+            created_at_ms: now(),
+        },
+        Arc::new(LiveProjection::new(
+            initial1["projectionRevision"].as_u64().unwrap(),
+            1,
+            String::new(),
+            String::new(),
+            Vec::new(),
+        )),
+        Arc::new(Requeue),
+    )
+    .unwrap()
+    .with_publication_fence(claim1.to_json(), None);
+    let mut ev1 = Emitter::new(&task1, &att1);
+    let paid1 = TurnUsageTotals::default().record_round(
+        1,
+        "gpt-4.1",
+        "R1",
+        &json!({"prompt_tokens": 5_000, "completion_tokens": 200}),
+    );
+    durable1
+        .record_events(&[
+            ev1.emit("round_start", json!({"roundNum": 1})).unwrap(),
+            ev1.emit("round_usage", paid1).unwrap(),
+            ev1.emit(
+                "delta_reset",
+                json!({"roundNum": 1, "discard": false, "contentEpoch": 1}),
+            )
+            .unwrap(),
+            ev1.emit(
+                "tool_start",
+                json!({
+                    "roundNum": 1,
+                    "llmRound": 0,
+                    "toolCallId": "ms-hop1-call",
+                    "toolName": "read_file",
+                    "toolArgs": "{}",
+                    "query": "Read hop1",
+                    "status": "searching",
+                }),
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+    let mut eff1 = json!({
+        "type": "tool_effect",
+        "roundNum": 1,
+        "toolCallId": "ms-hop1-call",
+        "toolName": "read_file",
+        "executionEffect": {"operationId": "op-ms-1", "state": "entered", "recovery": "reconcile", "scope": "attempt"}
+    });
+    durable1.commit_tool_intent(&eff1).unwrap();
+    eff1["executionEffect"]["state"] = json!("returned");
+    eff1["toolContent"] = json!("hop1-saved-body");
+    durable1.commit_tool_settlement(&eff1).unwrap();
+    durable1
+        .record_events(&[ev1
+            .emit("round_end", json!({"roundNum": 1, "reason": "tool_calls"}))
+            .unwrap()])
+        .unwrap();
+    let mut a1 = ModelMessage::text(Role::Assistant, "");
+    a1.tool_calls.push(ToolCall {
+        id: "ms-hop1-call".into(),
+        name: "read_file".into(),
+        arguments: "{}".into(),
+    });
+    let msgs1 = vec![
+        ModelMessage::text(Role::User, "Redesign UI across restarts"),
+        a1,
+        ModelMessage::tool_result("ms-hop1-call", "hop1-saved-body"),
+    ];
+    let ckpt1 = build_checkpoint(
+        &CheckpointInput {
+            turn_id: &turn_id,
+            attempt_id: &att1,
+            messages: &msgs1,
+            includes_current_run: true,
+            unverified_inbox_delivery: false,
+            repeatable_cut_call_ids: &[],
+            content: "",
+            thinking: "",
+        },
+        None,
+    )
+    .unwrap();
+    durable1.save_checkpoint(&ckpt1).unwrap();
+    let next_seq1 = durable1
+        .read_task_events(0, 50)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["sequence"]
+        .as_u64()
+        .unwrap()
+        + 1;
+    let head1 = durable1.read_turn().unwrap();
+    retire_attempt_interrupted(
+        &client,
+        &id1,
+        head1["projectionRevision"].as_u64().unwrap(),
+        head1["projection"].as_object().unwrap().clone(),
+        next_seq1,
+        "server_restart",
+        now(),
+        Some(&claim1),
+        "retire-ms-1",
+    )
+    .unwrap();
+    complete_worker_job(
+        &client,
+        &task1,
+        &claim1,
+        "cancelled",
+        &task1,
+        json!({}),
+        now(),
+        "close-ms-1",
+    )
+    .unwrap();
+
+    // ── Hop 2: resumes from Hop 1, completes its own tool (`ms-hop2-call`),
+    // then starts Round 2, streams partial thinking, and is force-settled by
+    // `PLANNED_RESTART` with estimated partial usage (`usageComplete: false`)
+    // — mirroring `my15b5tpvbhmpj` exactly.
+    let after_retire1 = read_turn_record(&client, 1, conversation, &turn_id).unwrap();
+    let att1_doc = read_attempt(&client, 1, &att1, true).unwrap();
+    let mut hop2_cfg = att1_doc["config"].as_object().cloned().unwrap();
+    hop2_cfg.remove("_workerExecution");
+    hop2_cfg.remove("_resumeSource");
+    let created2 = create_successor_attempt(
+        &client,
+        1,
+        conversation,
+        &turn_id,
+        "continue",
+        after_retire1["projectionRevision"].as_u64().unwrap(),
+        Value::Object(hop2_cfg),
+        "create-ms-2",
+    )
+    .unwrap();
+    let att2 = created2["attempt"]["attemptId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let task2 = format!("conversation-attempt:{att2}");
+    dispatch_attempt_worker(&client, 1, &att2, now(), "dispatch-ms-2").unwrap();
+    let claimed2 = claim_next_worker_job(
+        &client,
+        "midstream-w2",
+        &["conversation-attempt"],
+        now(),
+        60_000,
+        "claim-ms-2",
+    )
+    .unwrap();
+    let claim2 = WorkerClaim::from_job_document(&claimed2, "midstream-w2").unwrap();
+    start_attempt(&client, 1, &att2, &task2, &claim2, None, "start-ms-2").unwrap();
+
+    let adopted1 = tofu_core_rs::engine::recovery::verify_and_adopt_checkpoint(
+        &client,
+        &tofu_core_rs::engine::recovery::AdoptRecoveryRequest {
+            owner_user_id: 1,
+            conversation_id: conversation.into(),
+            turn_id: turn_id.clone(),
+            successor_attempt_id: att2.clone(),
+            successor_task_id: task2.clone(),
+            claim: claim2.clone(),
+            archive_id: format!("ckpt-{att1}"),
+            expectations: tofu_core_rs::engine::recovery::CheckpointPolicyExpectations {
+                forbid_uncertain_effects: true,
+                ..Default::default()
+            },
+            now_ms: now(),
+        },
+    )
+    .unwrap();
+    let id2 = StorageIdentity {
+        owner_user_id: 1,
+        conversation_id: conversation.into(),
+        task_id: task2.clone(),
+        turn_id: turn_id.clone(),
+        attempt_id: att2.clone(),
+    };
+    let proj2 = Arc::new(
+        LiveProjection::new(
+            adopted1.projection_revision,
+            1,
+            adopted1.committed_content.clone(),
+            adopted1.committed_thinking.clone(),
+            adopted1.adopted_tool_rounds.clone(),
+        )
+        .with_recovery_history(adopted1.prior_usage.clone(), adopted1.rolled_back.clone())
+        .with_recovered_timing_history(adopted1.prior_timing.clone()),
+    );
+    let durable2 = StorageV2DurableStore::new(
+        Arc::clone(&client),
+        id2.clone(),
+        CheckpointArchive {
+            archive_id: format!("ckpt-{att2}"),
+            created_at_ms: now(),
+        },
+        proj2,
+        Arc::new(Requeue),
+    )
+    .unwrap()
+    .with_publication_fence(claim2.to_json(), None);
+    let mut ev2 = Emitter::new(&task2, &att2);
+    let mut usage2 = TurnUsageTotals::default();
+    let paid2 = usage2.record_round(
+        1,
+        "gpt-4.1",
+        "R1",
+        &json!({"prompt_tokens": 6_000, "completion_tokens": 250}),
+    );
+    durable2
+        .record_events(&[
+            ev2.emit("round_start", json!({"roundNum": 1})).unwrap(),
+            ev2.emit("round_usage", paid2).unwrap(),
+            ev2.emit(
+                "delta_reset",
+                json!({"roundNum": 1, "discard": false, "contentEpoch": 1}),
+            )
+            .unwrap(),
+            ev2.emit(
+                "tool_start",
+                json!({
+                    "roundNum": 1,
+                    "llmRound": 0,
+                    "toolCallId": "ms-hop2-call",
+                    "toolName": "read_file",
+                    "toolArgs": "{}",
+                    "query": "Read hop2",
+                    "status": "searching",
+                }),
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+    let mut eff2 = json!({
+        "type": "tool_effect",
+        "roundNum": 1,
+        "toolCallId": "ms-hop2-call",
+        "toolName": "read_file",
+        "executionEffect": {"operationId": "op-ms-2", "state": "entered", "recovery": "reconcile", "scope": "attempt"}
+    });
+    durable2.commit_tool_intent(&eff2).unwrap();
+    eff2["executionEffect"]["state"] = json!("returned");
+    eff2["toolContent"] = json!("hop2-saved-body");
+    durable2.commit_tool_settlement(&eff2).unwrap();
+    durable2
+        .record_events(&[ev2
+            .emit("round_end", json!({"roundNum": 1, "reason": "tool_calls"}))
+            .unwrap()])
+        .unwrap();
+
+    // Round 2 of Hop 2 streams 18 thinking tokens, then planned restart cancels mid-stream.
+    let partial_thinking = "Thinking through final layout tokens before restart";
+    let partial_usage = usage2.record_round(
+        2,
+        "gpt-4.1",
+        "R2",
+        &json!({
+            "prompt_tokens": 8_000,
+            "completion_tokens": 18,
+            "reasoning_tokens": 18,
+            "estimated": true,
+            "interrupted": true,
+            "partial": true,
+        }),
+    );
+    durable2
+        .record_events(&[
+            ev2.emit("round_start", json!({"roundNum": 2})).unwrap(),
+            ev2.emit("delta", json!({"thinking": partial_thinking}))
+                .unwrap(),
+            ev2.emit("round_usage", partial_usage).unwrap(),
+            ev2.emit("round_end", json!({"roundNum": 2, "reason": "aborted"}))
+                .unwrap(),
+        ])
+        .unwrap();
+    let mut a2 = ModelMessage::text(Role::Assistant, "");
+    a2.tool_calls.push(ToolCall {
+        id: "ms-hop2-call".into(),
+        name: "read_file".into(),
+        arguments: "{}".into(),
+    });
+    let mut msgs2 = adopted1.messages.clone();
+    msgs2.push(a2);
+    msgs2.push(ModelMessage::tool_result("ms-hop2-call", "hop2-saved-body"));
+    let ckpt2 = build_checkpoint(
+        &CheckpointInput {
+            turn_id: &turn_id,
+            attempt_id: &att2,
+            messages: &msgs2,
+            includes_current_run: true,
+            unverified_inbox_delivery: false,
+            repeatable_cut_call_ids: &[],
+            content: "",
+            thinking: partial_thinking,
+        },
+        Some("planned_restart"),
+    )
+    .unwrap();
+    durable2.save_checkpoint(&ckpt2).unwrap();
+    let done2 = ev2
+        .emit(
+            "done",
+            json!({"finishReason": "aborted", "model": "gpt-4.1"}),
+        )
+        .unwrap();
+    durable2
+        .settle_terminal(
+            &done2,
+            &json!({
+                "turnId": turn_id,
+                "attemptId": att2,
+                "status": "interrupted",
+                "content": "",
+                "checkpointCommitted": true,
+                "usageComplete": false,
+            }),
+        )
+        .unwrap();
+    complete_worker_job(
+        &client,
+        &task2,
+        &claim2,
+        "cancelled",
+        &task2,
+        json!({}),
+        now(),
+        "close-ms-2",
+    )
+    .unwrap();
+
+    // Verify settlement preserves honest `usageComplete: false` AND advertises `continue` first!
+    let settled2 = read_turn_record(&client, 1, conversation, &turn_id).unwrap();
+    assert_eq!(settled2["status"], "interrupted", "{settled2}");
+    assert_eq!(settled2["settlement"]["cause"], "server_restart");
+    assert_eq!(settled2["projection"]["usageComplete"], false);
+    let ops: Vec<&str> = settled2["settlement"]["resumeOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["operation"].as_str().unwrap())
+        .collect();
+    assert_eq!(ops, vec!["continue", "checkpoint_resume", "regenerate"]);
+
+    // ── Hop 3 (attended browser Continue over HTTP!): proves BOTH storage
+    // admission (`usageComplete: false` on uncapped interrupted) AND multi-hop
+    // resident worker adoption (`attempt_tool_rounds == settled_tools.len()`).
+    let resumed = post(
+        &server,
+        &format!("/api/v4/conversations/{conversation}/turns/{turn_id}/attempts"),
+        &json!({
+            "commandId": "browser-continue-ms-3",
+            "operation": "continue",
+            "expectedProjectionRevision": settled2["projectionRevision"],
+            "resumeAnchor": {"type": "replay_only", "contentChars": 0},
+            "config": {"model": "gpt-4.1"},
+        }),
+        200,
+    );
+    let att3 = resumed["data"]["attempt"]["attemptId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mock = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = mock.local_addr().unwrap();
+    let (sent_tx, sent_rx) = mpsc::channel();
+    let serving = thread::spawn(move || {
+        let (stream, _) = mock.accept().unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut wire = BufReader::new(stream);
+        let mut size = 0usize;
+        loop {
+            let mut line = String::new();
+            wire.read_line(&mut line).unwrap();
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                size = value.trim().parse().unwrap();
+            }
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+        }
+        let mut bytes = vec![0; size];
+        wire.read_exact(&mut bytes).unwrap();
+        sent_tx
+            .send(serde_json::from_slice::<Value>(&bytes).unwrap())
+            .unwrap();
+        let chunk = json!({
+            "choices": [{"index": 0, "delta": {"content": "Continued cleanly without regenerating."}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 9_000, "completion_tokens": 120}
+        });
+        let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        write!(
+            wire.get_mut(),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+            sse.len()
+        )
+        .unwrap();
+    });
+
+    let state = root.join("data/execution-service.json");
+    let log_path = root.join("resident-midstream.stderr");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let mut resident = RunningServer {
+        child: Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "checkpoint_continue::resident_child",
+                "--nocapture",
+            ])
+            .env("TOFU_CHECKPOINT_FIXTURE", &root)
+            .env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"))
+            .env("TOFU_TEST_GUIDANCE_STATE", &state)
+            .stdout(Stdio::piped())
+            .stderr(log)
+            .spawn()
+            .unwrap(),
+        address,
+        data_dir: root.clone(),
+        stderr: Arc::new(Mutex::new(String::new())),
+    };
+    wait_for_resident_ready(&mut resident, &state, &log_path);
+
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        let state3 = read_attempt(&client, 1, &att3, false).unwrap();
+        assert_ne!(
+            state3["status"],
+            "failed",
+            "Attempt 3 refused/failed: {}",
+            read_turn_record(&client, 1, conversation, &turn_id).unwrap()["settlement"]
+        );
+        if state3["status"] == "completed" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline && resident.child.try_wait().unwrap().is_none(),
+            "att3={state3}\n{}",
+            std::fs::read_to_string(&log_path).unwrap()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    let prompt = sent_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    serving.join().unwrap();
+    let prompt_str = prompt["messages"].to_string();
+    assert!(
+        prompt_str.contains("hop1-saved-body") && prompt_str.contains("hop2-saved-body"),
+        "resumed prompt must replay both prior hops' tool results without re-executing: {prompt_str}"
+    );
+    let final_turn = read_turn_record(&client, 1, conversation, &turn_id).unwrap();
+    assert_eq!(final_turn["status"], "completed");
+    assert_eq!(
+        final_turn["projection"]["content"],
+        "Continued cleanly without regenerating."
+    );
+}

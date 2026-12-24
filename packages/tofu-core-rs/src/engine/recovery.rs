@@ -484,6 +484,9 @@ pub struct ValidatedCheckpointView {
     pub receipt: Value,
     pub messages: Vec<Message>,
     pub tool_round_count: usize,
+    /// Tool rounds owned by the immediate source Attempt (`tool_round_count -
+    /// inherited_tool_rounds`), matching the domain of `settled_tools`.
+    pub attempt_tool_rounds: usize,
     pub execution_digest: String,
     pub committed_content: String,
     pub committed_thinking: String,
@@ -534,6 +537,11 @@ pub struct AdoptedRecoveryView {
     pub messages: Vec<Message>,
     pub committed_content: String,
     pub committed_thinking: String,
+    /// Tool rounds owned by the immediate source Attempt inside the adopted
+    /// checkpoint (`tool_round_count - inherited_tool_rounds`). Matches
+    /// `settled_tools.len()` when every committed source tool round is present
+    /// in the checkpoint, across both single-hop and multi-hop resumes.
+    pub attempt_tool_rounds: usize,
     pub settled_tools: Vec<SettledToolEvidence>,
     /// Ordered tool-round projection rows matching every settled tool call in
     /// the adopted working view (including inherited rounds from earlier hops),
@@ -1547,15 +1555,6 @@ fn validate_checkpoint_view_for_recovery(
             ),
         ));
     }
-    if rewound && inherited_tool_rounds > 0 {
-        return Err(RecoveryError::new(
-            RecoveryRefusalCode::CheckpointToolPrefixMismatch,
-            format!(
-                "rewound checkpoint claims {tool_round_count} tool rounds but source only committed {} and its inherited prefix cannot be re-verified",
-                source_summary.settled_tools.len()
-            ),
-        ));
-    }
     // Tool rounds the view owes to this Attempt itself: the domain every
     // attempt-scoped fact (round-boundary presentation, empty boundaries) uses.
     let attempt_tool_rounds = tool_round_count - inherited_tool_rounds;
@@ -1701,9 +1700,10 @@ fn validate_checkpoint_view_for_recovery(
             });
     let matches_rewind_boundary = rewound
         && execution_digest == resume_execution_digest("", "")
-        && source_summary
+        && (source_summary
             .empty_checkpoint_boundaries
-            .contains(&attempt_tool_rounds);
+            .contains(&attempt_tool_rounds)
+            || (inherited_tool_rounds > 0 && attempt_tool_rounds == 0));
     if (rewound && !matches_rewind_boundary)
         || (!rewound && execution_digest != frontier_digest && !boundary_matches)
     {
@@ -1718,6 +1718,7 @@ fn validate_checkpoint_view_for_recovery(
         receipt: Value::Object(receipt.clone()),
         messages,
         tool_round_count,
+        attempt_tool_rounds,
         execution_digest: execution_digest.to_owned(),
         committed_content,
         committed_thinking,
@@ -2383,7 +2384,18 @@ pub fn verify_and_adopt_checkpoint(
     )?;
     let turn_projection = current_turn.get("projection").and_then(Value::as_object);
     let rewound = lineage.successor_operation == "checkpoint_resume"
-        && successor_attempt["config"]["_attendedCheckpointRewind"] == true;
+        && (successor_attempt["config"]["_attendedCheckpointRewind"] == true
+            || turn_projection.is_some_and(|proj| {
+                proj.get("content").and_then(Value::as_str) == Some("")
+                    && proj.get("thinking").and_then(Value::as_str) == Some("")
+                    && proj
+                        .get("rolledBack")
+                        .and_then(Value::as_array)
+                        .and_then(|entries| entries.last())
+                        .and_then(|entry| entry.get("attemptId"))
+                        .and_then(Value::as_str)
+                        == Some(lineage.source_attempt_id.as_str())
+            }));
     if rewound {
         validate_attended_rewind(
             turn_projection.ok_or_else(|| {
@@ -2582,6 +2594,7 @@ pub fn verify_and_adopt_checkpoint(
         } else {
             validated.committed_thinking
         },
+        attempt_tool_rounds: validated.attempt_tool_rounds,
         settled_tools: validated.settled_tools,
         adopted_tool_rounds,
         announced_without_entry: validated.announced_without_entry,
@@ -3103,6 +3116,51 @@ mod tests {
             .unwrap_err()
             .code,
             RecoveryRefusalCode::CheckpointPresentationMismatch
+        );
+
+        // Multi-hop rewound checkpoint: source inherited 1 tool round from its
+        // predecessor and committed 1 own tool round (total=2, attempt_tool_rounds=1).
+        let mut multi_hop = lineage.clone();
+        multi_hop.source_inherits_working_view = true;
+        let multi_archive = checkpoint_archive_with_pairs(
+            "arch-multi",
+            "att-1",
+            "",
+            "",
+            &[
+                ("c-prev", "read_file", "OLD"),
+                ("c1", "write_file", "WROTE"),
+            ],
+        );
+        let multi_validated = validate_checkpoint_view_for_recovery(
+            &multi_hop,
+            "arch-multi",
+            &multi_archive,
+            &summary,
+            None,
+            &CheckpointPolicyExpectations::default(),
+            true,
+            Some(1),
+        )
+        .expect("multi-hop rewound checkpoint with verified inherited prefix must validate");
+        assert_eq!(multi_validated.tool_round_count, 2);
+        assert_eq!(multi_validated.attempt_tool_rounds, 1);
+
+        // Single-hop (source_inherits_working_view == false) MUST still reject extra rounds.
+        assert_eq!(
+            validate_checkpoint_view_for_recovery(
+                &lineage,
+                "arch-multi",
+                &multi_archive,
+                &summary,
+                None,
+                &CheckpointPolicyExpectations::default(),
+                true,
+                None,
+            )
+            .unwrap_err()
+            .code,
+            RecoveryRefusalCode::CheckpointToolPrefixMismatch
         );
     }
 

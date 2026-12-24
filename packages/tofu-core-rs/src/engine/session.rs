@@ -441,6 +441,11 @@ struct Loop<'a> {
     /// Suppresses checkpointing in `settle_failed` after an unverified tool
     /// settlement failure so a prior clean checkpoint is never overwritten.
     skip_next_checkpoint: bool,
+    /// `toolRoundCount` of the most recent cleanly committed empty-prose
+    /// checkpoint (`committed_content == ""`, `committed_thinking == ""`),
+    /// preventing terminal settlement after a mid-prose interruption/failure
+    /// from overwriting that rewindable checkpoint's empty `executionDigest`.
+    last_clean_checkpoint_tool_rounds: Option<usize>,
     deadline_usage_unconfirmed: bool,
     interrupted_usage_unconfirmed: bool,
     tool_limit: Option<u64>,
@@ -566,6 +571,7 @@ pub fn run_with_runtime(
         committed_thinking: runtime.resumed_committed_thinking.clone(),
         stream_deltas_discarded: false,
         skip_next_checkpoint: false,
+        last_clean_checkpoint_tool_rounds: None,
         deadline_usage_unconfirmed: false,
         interrupted_usage_unconfirmed: false,
         tool_limit: ports.tools.attended_tool_limit(),
@@ -4865,26 +4871,52 @@ impl Loop<'_> {
         if let Ok(mut checkpoint) =
             build_checkpoint_cached(&input, abort_reason, &mut self.checkpoint_cache)
         {
-            let mut valid_guidance = true;
-            if let Some(witness) = pending_guidance {
-                if checkpoint["resumeWitness"]["toolRoundCount"] != 0 {
-                    valid_guidance = false;
-                } else {
-                    checkpoint["resumeWitness"]
-                        [tofu_contracts::pending_guidance::PENDING_GUIDANCE_KEY] = json!(witness);
-                    if serde_json::to_vec(&checkpoint).map_or(true, |bytes| {
-                        bytes.len() > super::checkpoint::MAX_CHECKPOINT_VIEW_BYTES
-                    }) {
+            let held_rounds = checkpoint["resumeWitness"]["toolRoundCount"]
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok());
+            // Never overwrite an already-committed clean empty-prose tool-round
+            // checkpoint with a prose-bearing `executionDigest` at the exact
+            // same tool-round frontier: when a Turn streams partial prose on
+            // round N+1 and is then interrupted or fails, `checkpoint_resume`
+            // rewinds that partial prose into `rolledBack` and requires the
+            // checkpoint's `executionDigest` to witness the empty-prose tool
+            // boundary `("", "")`.
+            if pending_guidance.is_none()
+                && !committed_content.is_empty()
+                && held_rounds.is_some()
+                && held_rounds == self.last_clean_checkpoint_tool_rounds
+            {
+                saved = true;
+            } else {
+                let mut valid_guidance = true;
+                if let Some(ref witness) = pending_guidance {
+                    if checkpoint["resumeWitness"]["toolRoundCount"] != 0 {
                         valid_guidance = false;
+                    } else {
+                        checkpoint["resumeWitness"]
+                            [tofu_contracts::pending_guidance::PENDING_GUIDANCE_KEY] =
+                            json!(witness);
+                        if serde_json::to_vec(&checkpoint).map_or(true, |bytes| {
+                            bytes.len() > super::checkpoint::MAX_CHECKPOINT_VIEW_BYTES
+                        }) {
+                            valid_guidance = false;
+                        }
                     }
                 }
-            }
-            if valid_guidance {
-                // A checkpoint is recovery evidence, not the Turn's result: a
-                // failed save keeps the previous one and the round continues.
-                saved = self
-                    .retry_transient(|store| store.save_checkpoint(&checkpoint))
-                    .is_ok();
+                if valid_guidance {
+                    // A checkpoint is recovery evidence, not the Turn's result: a
+                    // failed save keeps the previous one and the round continues.
+                    saved = self
+                        .retry_transient(|store| store.save_checkpoint(&checkpoint))
+                        .is_ok();
+                    if saved
+                        && pending_guidance.is_none()
+                        && committed_content.is_empty()
+                        && committed_thinking.is_empty()
+                    {
+                        self.last_clean_checkpoint_tool_rounds = held_rounds;
+                    }
+                }
             }
         }
         // Publish deferred `round_end` (and any trailing events) strictly after
@@ -7849,6 +7881,7 @@ mod streaming_delta_tests {
             committed_thinking: String::new(),
             stream_deltas_discarded: false,
             skip_next_checkpoint: false,
+            last_clean_checkpoint_tool_rounds: None,
             deadline_usage_unconfirmed: false,
             interrupted_usage_unconfirmed: false,
             tool_limit: None,
@@ -8013,6 +8046,7 @@ mod streaming_delta_tests {
             committed_thinking: String::new(),
             stream_deltas_discarded: false,
             skip_next_checkpoint: false,
+            last_clean_checkpoint_tool_rounds: None,
             deadline_usage_unconfirmed: false,
             interrupted_usage_unconfirmed: false,
             tool_limit: None,
@@ -11604,6 +11638,137 @@ mod smart_429_failover_tests {
                 "committed-think"
             ))
         );
+    }
+
+    #[test]
+    fn mid_prose_restart_stop_preserves_clean_tool_boundary_checkpoint_digest() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RecordingStore {
+            checkpoints: Mutex<Vec<Value>>,
+            terminal_projection: Mutex<Option<Value>>,
+        }
+        impl DurableStore for RecordingStore {
+            fn record_events(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn commit_tool_intent(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn commit_tool_settlement(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn save_checkpoint(&self, checkpoint: &Value) -> Result<(), StoreError> {
+                self.checkpoints.lock().unwrap().push(checkpoint.clone());
+                Ok(())
+            }
+            fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
+                Ok(Vec::new())
+            }
+            fn confirm_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn requeue_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn settle_terminal(&self, _: &Value, projection: &Value) -> Result<(), StoreError> {
+                *self.terminal_projection.lock().unwrap() = Some(projection.clone());
+                Ok(())
+            }
+        }
+        struct ToolThenCancelledProseProvider(AtomicUsize);
+        impl ProviderPort for ToolThenCancelledProseProvider {
+            fn stream(
+                &self,
+                _: &ProviderRequest,
+                emit: &mut dyn FnMut(StreamItem),
+                cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    emit(StreamItem::ToolCall(ToolCall {
+                        id: "c-clean".into(),
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"a"}"#.into(),
+                    }));
+                    ProviderOutcome::Completed {
+                        text: String::new(),
+                        finish_reason: "tool_calls".into(),
+                        tool_calls: vec![ToolCall {
+                            id: "c-clean".into(),
+                            name: "read_file".into(),
+                            arguments: r#"{"path":"a"}"#.into(),
+                        }],
+                        usage: json!({"prompt_tokens": 100, "completion_tokens": 10}),
+                        reasoning_blocks: Vec::new(),
+                    }
+                } else {
+                    emit(StreamItem::Text(
+                        "Partial final summary before restart".into(),
+                    ));
+                    cancel.cancel(super::super::abort::PLANNED_RESTART);
+                    ProviderOutcome::Cancelled {
+                        partial_text: "Partial final summary before restart".into(),
+                    }
+                }
+            }
+        }
+        struct OkTools;
+        impl ToolPort for OkTools {
+            fn effect_class(&self, _: &str) -> EffectClass {
+                EffectClass::ReadOnly
+            }
+            fn run(&self, _: &ToolCall, _: &CancelToken) -> ToolRun {
+                ToolRun::Finished {
+                    output: "file-body".into(),
+                    is_error: false,
+                }
+            }
+        }
+
+        let store = RecordingStore {
+            checkpoints: Mutex::new(Vec::new()),
+            terminal_projection: Mutex::new(None),
+        };
+        let cfg = SessionConfig {
+            task_id: "t-midprose".into(),
+            attempt_id: "a-midprose".into(),
+            turn_id: "turn-midprose".into(),
+            owner_user_id: 1,
+            primary_model: "gpt-5.4".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::default();
+        let sink = super::super::ports::NullEventSink;
+        let cancel = CancelToken::new();
+        let out = run(
+            &cfg,
+            vec![Message::text(Role::User, "go")],
+            &Ports {
+                provider: &ToolThenCancelledProseProvider(AtomicUsize::new(0)),
+                tools: &OkTools,
+                store: &store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &cancel,
+        );
+        assert_eq!(out.kind, TerminalKind::Done);
+        let ckpts = store.checkpoints.lock().unwrap();
+        assert_eq!(
+            ckpts.len(),
+            1,
+            "terminal settlement after partial prose must not overwrite the clean tool-round checkpoint"
+        );
+        assert_eq!(
+            ckpts[0]["resumeWitness"]["executionDigest"],
+            json!(super::super::checkpoint::resume_execution_digest("", ""))
+        );
+        let proj = store.terminal_projection.lock().unwrap().clone().unwrap();
+        assert_eq!(proj["checkpointCommitted"], json!(true));
+        assert_eq!(proj["usageComplete"], json!(false));
     }
 
     #[test]

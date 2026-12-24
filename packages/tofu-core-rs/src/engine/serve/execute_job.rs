@@ -2101,8 +2101,7 @@ fn execute_conversation_attempt(
                         .settled_tools
                         .iter()
                         .any(|tool| tool.effect_state == "unknown")
-                    || checkpoint.checkpoint_receipt["resumeWitness"]["toolRoundCount"]
-                        != checkpoint.settled_tools.len() =>
+                    || checkpoint.attempt_tool_rounds != checkpoint.settled_tools.len() =>
             {
                 settle_checkpoint_refusal(
                     ctx,
@@ -4185,6 +4184,7 @@ fn execute_conversation_attempt(
                     )
                     .with_recovered_timing_history(adopted.prior_timing)
                     .with_turn_metadata(Some(model.clone()), proj_provider_id, proj_thinking_depth)
+                    .with_bounded_execution(limits.is_some())
                     .with_recovery_history(effective_resumed_usage, adopted.rolled_back)
                     .with_initial_background_command_injects(adopted.bg_command_injects)
                     .with_recovered_fallback_and_activity(
@@ -5007,6 +5007,7 @@ fn execute_conversation_attempt(
                                     proj_thinking_depth,
                                 )
                                 .with_planner(planner_turn)
+                                .with_bounded_execution(limits.is_some())
                                 .with_initial_evidence_ledger(initial_evidence_ledger),
                             )
                         };
@@ -5466,10 +5467,7 @@ fn execute_conversation_attempt(
                 && closed_job
                     .as_ref()
                     .is_none_or(|closed| !worker_cancellation_requested(closed))
-                && !super::bootstrap_turn::is_attended_checkpoint_recovery(
-                    &attempt,
-                    &attempt_config,
-                ) {
+            {
                 super::bootstrap_turn::dispatch_or_reconcile_restart_successor(
                     ctx,
                     conversation_id,

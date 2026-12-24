@@ -15,7 +15,18 @@ const PATH: &str = "/api/v4/trading/transactions";
 // Retain the journal window from the trading API's original response contract.
 const TRANSACTION_WINDOW: usize = 200;
 
-pub(super) async fn handle(
+#[inline(never)]
+pub(super) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(routes, method, path, principal, request_id))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,

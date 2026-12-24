@@ -724,7 +724,22 @@ pub(crate) async fn handle_streaming_video_upload(
 
 /// Direct `NativeRoutes::handle_with_peer` fallback (used by unit tests that
 /// feed `Bytes` directly without a live `hyper::body::Incoming` socket).
-pub(crate) async fn handle_buffered_video_upload(
+#[inline(never)]
+pub(crate) fn handle_buffered_video_upload<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DirectResponseFuture<'a> {
+    Box::pin(handle_buffered_video_upload_inner(
+        routes, method, path, headers, body, principal, request_id,
+    ))
+}
+
+async fn handle_buffered_video_upload_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,

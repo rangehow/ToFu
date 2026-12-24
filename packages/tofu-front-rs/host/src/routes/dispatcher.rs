@@ -15,7 +15,10 @@ use http::{HeaderMap, Method, Response};
 use std::future::Future;
 use std::pin::Pin;
 
-type DispatchFuture<'a> = Pin<Box<dyn Future<Output = Option<Response<BoxBody>>> + Send + 'a>>;
+pub(crate) type DispatchFuture<'a> =
+    Pin<Box<dyn Future<Output = Option<Response<BoxBody>>> + Send + 'a>>;
+pub(crate) type DirectResponseFuture<'a> =
+    Pin<Box<dyn Future<Output = Response<BoxBody>> + Send + 'a>>;
 
 /// Bundled HTTP request context passed through internal route dispatch.
 pub(crate) struct RouteRequest<'a> {
@@ -297,9 +300,9 @@ fn dispatch_v4<'a>(
     let started_ms = req.request_started_at_ms;
 
     match segment {
-        "activity" => Some(Box::pin(activity::handle(routes, m, p, h, auth, rid))),
-        "adapter" => Some(Box::pin(adapter::handle(routes, m, p, q, h, b, auth, rid))),
-        "agent" => Some(Box::pin(llm_live::handle(routes, m, p, h, b, auth, rid))),
+        "activity" => Some(activity::handle(routes, m, p, h, auth, rid)),
+        "adapter" => Some(adapter::handle(routes, m, p, q, h, b, auth, rid)),
+        "agent" => Some(llm_live::handle(routes, m, p, h, b, auth, rid)),
         "agents" => Some(Box::pin(async move {
             if let Some(resp) = swarm::handle(routes, m, p, q, h, auth, rid).await {
                 return Some(resp);
@@ -309,15 +312,11 @@ fn dispatch_v4<'a>(
             }
             agents::handle(routes, m, p, q, h, b, auth, rid).await
         })),
-        "artifacts" => Some(Box::pin(artifacts::handle(
-            routes, m, p, q, h, b, auth, rid,
-        ))),
-        "attention" => Some(Box::pin(attention::handle(
-            routes, m, p, h, b, peer, auth, rid,
-        ))),
-        "attempts" => Some(Box::pin(conversations_ext::handle(
+        "artifacts" => Some(artifacts::handle(routes, m, p, q, h, b, auth, rid)),
+        "attention" => Some(attention::handle(routes, m, p, h, b, peer, auth, rid)),
+        "attempts" => Some(conversations_ext::handle(
             routes, m, p, q, h, b, auth, rid, started_ms,
-        ))),
+        )),
         "audio" => Some(Box::pin(async move {
             if let Some(resp) = config_surface::handle(routes, m, p, q, h, b, peer, auth, rid).await
             {
@@ -326,25 +325,17 @@ fn dispatch_v4<'a>(
             audio::handle(routes, m, p, h, b, auth, rid).await
         })),
         "auth" | "boot" | "meta" | "openapi.json" => {
-            Some(Box::pin(meta::handle(routes, m, p, h, b, auth, rid)))
+            Some(meta::handle(routes, m, p, h, b, auth, rid))
         }
-        "auth-sources" => Some(Box::pin(auth_sources::handle(
-            routes, m, p, q, h, b, auth, rid,
-        ))),
-        "automations" => Some(Box::pin(automations::handle(
-            routes, m, p, q, h, b, auth, rid,
-        ))),
-        "billing" => Some(Box::pin(billing::handle(routes, m, p, q, h, b, auth, rid))),
-        "bootstrap" => Some(Box::pin(bootstrap::handle(
-            routes, m, p, q, h, auth, rid, started_ms,
-        ))),
-        "browser" => Some(Box::pin(browser::handle(
-            routes, m, p, q, h, b, peer, auth, rid,
-        ))),
-        "capabilities" | "system-prompt" | "tools" => Some(Box::pin(capabilities::handle(
-            routes, m, p, q, h, auth, rid,
-        ))),
-        "channels" => Some(Box::pin(channels::handle(routes, m, p, q, h, b, auth, rid))),
+        "auth-sources" => Some(auth_sources::handle(routes, m, p, q, h, b, auth, rid)),
+        "automations" => Some(automations::handle(routes, m, p, q, h, b, auth, rid)),
+        "billing" => Some(billing::handle(routes, m, p, q, h, b, auth, rid)),
+        "bootstrap" => Some(bootstrap::handle(routes, m, p, q, h, auth, rid, started_ms)),
+        "browser" => Some(browser::handle(routes, m, p, q, h, b, peer, auth, rid)),
+        "capabilities" | "system-prompt" | "tools" => {
+            Some(capabilities::handle(routes, m, p, q, h, auth, rid))
+        }
+        "channels" => Some(channels::handle(routes, m, p, q, h, b, auth, rid)),
         "chat" => Some(Box::pin(async move {
             if let Some(resp) = conversations::handle(routes, m, p, q, h, b, auth, rid).await {
                 return Some(resp);
@@ -356,12 +347,10 @@ fn dispatch_v4<'a>(
             }
             llm_live::handle(routes, m, p, h, b, auth, rid).await
         })),
-        "client" => Some(Box::pin(client_support::handle(
-            routes, m, p, h, b, auth, rid,
-        ))),
-        "context" | "owner-memory" | "profile" => Some(Box::pin(user_context::handle(
-            routes, m, p, q, h, b, auth, rid,
-        ))),
+        "client" => Some(client_support::handle(routes, m, p, h, b, auth, rid)),
+        "context" | "owner-memory" | "profile" => {
+            Some(user_context::handle(routes, m, p, q, h, b, auth, rid))
+        }
         "conversations" => Some(Box::pin(async move {
             if let Some(resp) =
                 workspace_checkpoints::handle(routes, m, p, q, h, b, auth, rid).await
@@ -391,12 +380,8 @@ fn dispatch_v4<'a>(
         "cost-experiments" | "experiments" | "network" | "server-config" => Some(Box::pin(
             server_config::handle(routes, m, p, q, h, b, auth, rid),
         )),
-        "credentials" | "keys" => {
-            Some(Box::pin(credentials::handle(routes, m, p, h, b, auth, rid)))
-        }
-        "daily-report" => Some(Box::pin(daily_report::handle(
-            routes, m, p, h, b, auth, rid,
-        ))),
+        "credentials" | "keys" => Some(credentials::handle(routes, m, p, h, b, auth, rid)),
+        "daily-report" => Some(daily_report::handle(routes, m, p, h, b, auth, rid)),
         "database" => Some(Box::pin(async move {
             if let Some(resp) = config_surface::handle(routes, m, p, q, h, b, peer, auth, rid).await
             {
@@ -410,12 +395,12 @@ fn dispatch_v4<'a>(
             }
             mcp_media_ext::handle(routes, m, p, h, b, auth, rid).await
         })),
-        "devices" => Some(Box::pin(devices::handle(routes, m, p, q, h, b, auth, rid))),
-        "dispatch" => Some(Box::pin(dispatch::handle(routes, m, p, h, b, auth, rid))),
-        "features" | "feishu" | "private-hosts" => Some(Box::pin(config_surface::handle(
+        "devices" => Some(devices::handle(routes, m, p, q, h, b, auth, rid)),
+        "dispatch" => Some(dispatch::handle(routes, m, p, h, b, auth, rid)),
+        "features" | "feishu" | "private-hosts" => Some(config_surface::handle(
             routes, m, p, q, h, b, peer, auth, rid,
-        ))),
-        "folders" => Some(Box::pin(folders::handle(routes, m, p, h, b, auth, rid))),
+        )),
+        "folders" => Some(folders::handle(routes, m, p, h, b, auth, rid)),
         "images" => Some(Box::pin(async move {
             if let Some(resp) = uploads::handle(routes, m, p, q, h, auth, rid).await {
                 return Some(resp);
@@ -428,13 +413,9 @@ fn dispatch_v4<'a>(
             }
             mcp_media_ext::handle(routes, m, p, h, b, auth, rid).await
         })),
-        "licensing" => Some(Box::pin(licensing::handle(
-            routes, m, p, q, h, b, auth, rid,
-        ))),
-        "local-serve" => Some(Box::pin(local_serve::handle(routes, m, p, q, h, auth, rid))),
-        "logs" | "messages" | "text" => {
-            Some(Box::pin(logs::handle(routes, m, p, q, h, b, auth, rid)))
-        }
+        "licensing" => Some(licensing::handle(routes, m, p, q, h, b, auth, rid)),
+        "local-serve" => Some(local_serve::handle(routes, m, p, q, h, auth, rid)),
+        "logs" | "messages" | "text" => Some(logs::handle(routes, m, p, q, h, b, auth, rid)),
         "mcp" => Some(Box::pin(async move {
             if let Some(resp) = mcp::handle(routes, m, p, q, h, b, auth, rid).await {
                 return Some(resp);
@@ -450,15 +431,9 @@ fn dispatch_v4<'a>(
             }
             mcp_media_ext::handle(routes, m, p, h, b, auth, rid).await
         })),
-        "memory" => Some(Box::pin(memory::handle(
-            routes, m, p, q, h, b, peer, auth, rid,
-        ))),
-        "mobile" => Some(Box::pin(mobile::handle(
-            routes, m, p, q, h, b, peer, auth, rid,
-        ))),
-        "model-intelligence" => Some(Box::pin(model_intelligence::handle(
-            routes, m, p, h, b, auth, rid,
-        ))),
+        "memory" => Some(memory::handle(routes, m, p, q, h, b, peer, auth, rid)),
+        "mobile" => Some(mobile::handle(routes, m, p, q, h, b, peer, auth, rid)),
+        "model-intelligence" => Some(model_intelligence::handle(routes, m, p, h, b, auth, rid)),
         "model-routing" | "providers" => Some(Box::pin(async move {
             if let Some(resp) = model_routing::handle(routes, m, p, q, h, auth, rid).await {
                 return Some(resp);
@@ -468,8 +443,8 @@ fn dispatch_v4<'a>(
             }
             providers_ext::handle(routes, m, p, h, b, auth, rid).await
         })),
-        "motion" => Some(Box::pin(motion::handle(routes, m, p, q, h, b, auth, rid))),
-        "myday" => Some(Box::pin(myday::handle(routes, m, p, h, b, auth, rid))),
+        "motion" => Some(motion::handle(routes, m, p, q, h, b, auth, rid)),
+        "myday" => Some(myday::handle(routes, m, p, h, b, auth, rid)),
         "oauth" => Some(Box::pin(async move {
             if let Some(resp) = oauth::handle(routes, m, p, q, h, b, auth, rid).await {
                 return Some(resp);
@@ -498,9 +473,9 @@ fn dispatch_v4<'a>(
             }
             paper_pipeline::handle(routes, m, p, h, b, auth, rid).await
         })),
-        "paper-folders" => Some(Box::pin(paper::handle(routes, m, p, q, h, b, auth, rid))),
-        "pdf" => Some(Box::pin(uploads::handle(routes, m, p, q, h, auth, rid))),
-        "pricing" => Some(Box::pin(pricing::handle(routes, m, p, h, auth, rid))),
+        "paper-folders" => Some(paper::handle(routes, m, p, q, h, b, auth, rid)),
+        "pdf" => Some(uploads::handle(routes, m, p, q, h, auth, rid)),
+        "pricing" => Some(pricing::handle(routes, m, p, h, auth, rid)),
         "project" => Some(Box::pin(async move {
             if let Some(resp) = project_workspace::handle(routes, m, p, q, h, b, auth, rid).await {
                 return Some(resp);
@@ -513,7 +488,7 @@ fn dispatch_v4<'a>(
             }
             projects::handle(routes, m, p, q, h, b, auth, rid).await
         })),
-        "proof" => Some(Box::pin(proof::handle(routes, m, p, h, b, auth, rid))),
+        "proof" => Some(proof::handle(routes, m, p, h, b, auth, rid)),
         "research" => Some(Box::pin(async move {
             if let Some(resp) = research::handle(routes, m, p, q, h, auth, rid).await {
                 return Some(resp);
@@ -538,14 +513,12 @@ fn dispatch_v4<'a>(
             }
             devices::handle(routes, m, p, q, h, b, auth, rid).await
         })),
-        "router" => Some(Box::pin(router::handle(
-            routes, m, p, q, h, b, peer, auth, rid,
-        ))),
-        "scheduler" | "timer" => Some(Box::pin(scheduler::handle(routes, m, p, q, h, auth, rid))),
-        "site-packs" => Some(Box::pin(site_packs::handle(routes, m, p, h, b, auth, rid))),
-        "skills" => Some(Box::pin(skills::handle(routes, m, p, q, h, b, auth, rid))),
-        "slides" => Some(Box::pin(slides::handle(routes, m, p, q, h, b, auth, rid))),
-        "swarm" => Some(Box::pin(swarm::handle(routes, m, p, q, h, auth, rid))),
+        "router" => Some(router::handle(routes, m, p, q, h, b, peer, auth, rid)),
+        "scheduler" | "timer" => Some(scheduler::handle(routes, m, p, q, h, auth, rid)),
+        "site-packs" => Some(site_packs::handle(routes, m, p, h, b, auth, rid)),
+        "skills" => Some(skills::handle(routes, m, p, q, h, b, auth, rid)),
+        "slides" => Some(slides::handle(routes, m, p, q, h, b, auth, rid)),
+        "swarm" => Some(swarm::handle(routes, m, p, q, h, auth, rid)),
         "tasks" => Some(Box::pin(async move {
             if let Some(resp) = tasks::handle(routes, m, p, q, h, b, auth, rid).await {
                 return Some(resp);
@@ -569,8 +542,8 @@ fn dispatch_v4<'a>(
             }
             update::handle(routes, m, p, q, h, b, auth, rid).await
         })),
-        "usage" => Some(Box::pin(usage::handle(routes, m, p, q, h, auth, rid))),
-        "users" => Some(Box::pin(users::handle(routes, m, p, q, h, b, auth, rid))),
+        "usage" => Some(usage::handle(routes, m, p, q, h, auth, rid)),
+        "users" => Some(users::handle(routes, m, p, q, h, b, auth, rid)),
         "videos" => Some(Box::pin(async move {
             if let Some(resp) = media::handle(routes, m, p, q, h, b, auth, rid).await {
                 return Some(resp);
@@ -582,7 +555,7 @@ fn dispatch_v4<'a>(
             }
             None
         })),
-        "webhooks" => Some(Box::pin(webhooks::handle(routes, m, p, q, h, b, auth, rid))),
+        "webhooks" => Some(webhooks::handle(routes, m, p, q, h, b, auth, rid)),
         _ => None,
     }
 }
@@ -675,13 +648,11 @@ fn dispatch_api_non_v4<'a>(
             }
             non_v4::handle(routes, m, p, q, h, b, auth, rid).await
         })),
-        "paper" => Some(Box::pin(paper_pipeline::handle(
-            routes, m, p, h, b, auth, rid,
-        ))),
+        "paper" => Some(paper_pipeline::handle(routes, m, p, h, b, auth, rid)),
         "artifacts" | "client-error" | "doc" | "docs" | "health" | "images" | "oauth"
         | "openapi.json" | "openapi.refresh" | "openapi.yaml" | "pdf" | "push" | "ready"
         | "redoc" | "response-assets" | "response-surfaces" | "translate" | "videos" => {
-            Some(Box::pin(non_v4::handle(routes, m, p, q, h, b, auth, rid)))
+            Some(non_v4::handle(routes, m, p, q, h, b, auth, rid))
         }
         _ => None,
     }
@@ -697,16 +668,16 @@ fn dispatch_non_api<'a>(routes: &'a NativeRoutes, req: &'a RouteRequest<'a>) -> 
     let rid = req.request_id;
 
     if p.starts_with("/v1/") {
-        return Box::pin(compat_llm::handle(routes, m, p, h, b, auth, rid));
+        return compat_llm::handle(routes, m, p, h, b, auth, rid);
     }
     if p.starts_with("/public/pages/") {
-        return Box::pin(public_pages::handle_public(routes, m, p));
+        return public_pages::handle_public(routes, m, p);
     }
     if p == "/mcp" {
-        return Box::pin(mcp_server::handle(routes, m, p, q, h, b, auth, rid));
+        return mcp_server::handle(routes, m, p, q, h, b, auth, rid);
     }
     if p == "/metrics" || p.starts_with("/health/") {
-        return Box::pin(non_v4::handle(routes, m, p, q, h, b, auth, rid));
+        return non_v4::handle(routes, m, p, q, h, b, auth, rid);
     }
     Box::pin(pages::handle(routes, m, p, h, rid))
 }

@@ -19,7 +19,21 @@ pub trait TradingAssetSearchPort: Send + Sync {
     fn search<'a>(&'a self, owner: u64, term: &'a str) -> AssetSearchFuture<'a>;
 }
 
-pub(super) async fn handle(
+#[inline(never)]
+pub(super) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, query, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,

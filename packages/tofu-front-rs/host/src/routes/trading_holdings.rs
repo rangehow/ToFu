@@ -13,7 +13,18 @@ use tofu_api_contracts::generated_api_v1::{TradingHolding, TradingPortfolio};
 
 const PATH: &str = "/api/v4/trading/holdings";
 const HOLDINGS: &str = "trading_holdings";
-pub(crate) async fn handle(
+#[inline(never)]
+pub(crate) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(routes, method, path, principal, request_id))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,

@@ -117,26 +117,72 @@ pub fn ensure_tls_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
+/// Type-erased join handle returned by [`spawn_blocking`].
+///
+/// Erasing the return type `R` behind `Box<dyn Any + Send>` lets the entire
+/// crate share a single `tokio::runtime::task::harness` monomorphization for
+/// all 600+ `spawn_blocking` call sites instead of compiling ~200 separate
+/// `Harness<BlockingTask<...>>` copies into one release CGU.
+pub(crate) struct BlockingJoinHandle<R> {
+    inner: tokio::task::JoinHandle<Box<dyn std::any::Any + Send>>,
+    _marker: std::marker::PhantomData<fn() -> R>,
+}
+
+impl<R> Unpin for BlockingJoinHandle<R> {}
+
+impl<R> BlockingJoinHandle<R> {
+    pub(crate) fn abort(&self) {
+        self.inner.abort();
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_finished(&self) -> bool {
+        self.inner.is_finished()
+    }
+}
+
+impl<R: Send + 'static> std::future::Future for BlockingJoinHandle<R> {
+    type Output = Result<R, tokio::task::JoinError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.inner).poll(cx).map(|res| {
+            res.map(|boxed| {
+                *boxed
+                    .downcast::<R>()
+                    .expect("spawn_blocking return type matches handle")
+            })
+        })
+    }
+}
+
+#[inline(never)]
+fn spawn_blocking_erased(
+    f: Box<dyn FnOnce() -> Box<dyn std::any::Any + Send> + Send + 'static>,
+) -> tokio::task::JoinHandle<Box<dyn std::any::Any + Send>> {
+    tokio::task::spawn_blocking(f)
+}
+
 /// Type-erased `tokio::task::spawn_blocking` wrapper.
 ///
-/// Boxing the closure before crossing into `tokio::task::spawn_blocking` stops
-/// rustc from monomorphizing `tokio::runtime::task::harness` and inlining
-/// hundreds of distinct blocking closures into a single monolithic CGU, letting
-/// each closure compile in parallel inside its caller module's CGU while
-/// keeping the exact `tokio::task::JoinHandle<R>` return contract.
+/// Boxing both the closure and its return value before crossing into
+/// `tokio::task::spawn_blocking` collapses all blocking task harness
+/// instantiations into one non-generic stub while each closure still compiles
+/// in parallel inside its caller module's CGU.
 #[inline]
-pub(crate) fn spawn_blocking<F, R>(f: F) -> tokio::task::JoinHandle<R>
+pub(crate) fn spawn_blocking<F, R>(f: F) -> BlockingJoinHandle<R>
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    #[inline(never)]
-    fn inner<R: Send + 'static>(
-        f: Box<dyn FnOnce() -> R + Send + 'static>,
-    ) -> tokio::task::JoinHandle<R> {
-        tokio::task::spawn_blocking(f)
+    BlockingJoinHandle {
+        inner: spawn_blocking_erased(Box::new(move || {
+            Box::new(f()) as Box<dyn std::any::Any + Send>
+        })),
+        _marker: std::marker::PhantomData,
     }
-    inner(Box::new(f))
 }
 
 /// Type-erased `tokio::spawn` wrapper for crate-internal background tasks.
@@ -1512,6 +1558,12 @@ pub async fn serve_with_timeouts(
         // `stream.closed` frame, so the graceful drain below is not held
         // open for its full timeout by page-lifetime SSE subscribers.
         sse.broker().close_all("server_shutdown");
+    }
+    if let Some(routes) = &host.native_routes {
+        // End open task-event and supervision watch SSE streams promptly so
+        // graceful shutdown completes in milliseconds instead of waiting for
+        // `timeouts.shutdown_drain`.
+        routes.begin_shutdown();
     }
     tokio::select! {
         _ = graceful.shutdown() => {}

@@ -66,246 +66,280 @@ if ! WORK="$(mktemp -d "$SCRATCH/tofu-smoke.XXXXXX" 2>/dev/null)" || [ -z "$WORK
     exit 78
 fi
 trap 'rm -rf "$WORK"' EXIT
-FAILED=0
 
-say() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*"; }
-fail() { say "FAIL: $*"; FAILED=1; }
-
-# request PATH OUTFILE -> HTTP status (000 on transport failure)
-request() {
-    local code
-    code="$(curl -sS -m 10 -o "$2" -w '%{http_code}' "$BASE$1" 2>/dev/null)" || code="000"
-    printf '%s' "$code"
-}
-
-# A Settings API route is present when the server answers anything except
-# "route not found" or a server error. 401/403 still prove the route exists and
-# authorization is doing its job.
-route_exists() {
-    local path="$1" code
-    code="$(request "$path" "$WORK/body")"
-    case "$code" in
-        2??|401|403) return 0 ;;
-        *) fail "GET $path -> HTTP $code"; return 1 ;;
-    esac
-}
-
-code="$(request /api/health "$WORK/health")"
-if [ "$code" != "200" ] || ! grep -q '"ok":true' "$WORK/health"; then
-    fail "GET /api/health -> HTTP $code without ok=true"
-fi
-
-code="$(request /api/ready "$WORK/ready")"
-if [ "$code" != "200" ] || ! grep -q '"ready":true' "$WORK/ready"; then
-    fail "GET /api/ready -> HTTP $code without ready=true"
-fi
-if ! grep -q '"checks"' "$WORK/ready"; then
-    fail "GET /api/ready has no application checks (stale binary)"
-fi
-
-code="$(request / "$WORK/root")"
-if [ "$code" != "200" ]; then
-    fail "GET / -> HTTP $code"
-else
-    if ! grep -q 'static/vite/' "$WORK/root"; then
-        fail "GET / has no Vite asset"
-    fi
-    if ! grep -q '<script type="module"' "$WORK/root"; then
-        fail "GET / has no module application entry"
-    fi
-    if grep -Eq 'Sign in required|requires a credential|Frontend build unavailable' "$WORK/root"; then
-        fail "GET / returned the login or unavailable shell"
-    fi
-fi
-
-# ── the served frontend bundle ──────────────────────────────────────────────
-# A page that mentions `static/vite/` is not a page that loads a built bundle.
-# Resolve the served manifest, its entry chunk and the shell's own script srcs,
-# and make "a bundle was deployed" a measurement instead of an inference.
 SCRIPTS_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 DIGEST_TOOL="$SCRIPTS_DIR/frontend_bundle_digest.mjs"
-FRONTEND_READY=0
-if [ ! -f "$DIGEST_TOOL" ]; then
-    fail "cannot read $DIGEST_TOOL, so the served bundle cannot be resolved (broken scripts/ install)"
-else
-    code="$(request /static/vite/manifest.json "$WORK/vite-manifest.json")"
-    if [ "$code" != "200" ]; then
-        fail "GET /static/vite/manifest.json -> HTTP $code (no published frontend manifest; the shell would render from a fallback or not at all)"
-    else
-        if [ -n "${TOFU_SMOKE_FRONTEND_MANIFEST_SHA256:-}" ]; then
-            served_sha="$(sha256sum "$WORK/vite-manifest.json" | awk '{print $1}')"
-            if [ "$served_sha" != "$TOFU_SMOKE_FRONTEND_MANIFEST_SHA256" ]; then
-                fail "GET /static/vite/manifest.json is ${served_sha:0:12} but the published bundle manifest is ${TOFU_SMOKE_FRONTEND_MANIFEST_SHA256:0:12}: the live server is not serving the deployed bundle"
-            fi
-        fi
-        FRONTEND_VERDICT="$(SMOKE_MANIFEST="$WORK/vite-manifest.json" SMOKE_ROOT="$WORK/root" \
-            SMOKE_DIGEST_TOOL="$DIGEST_TOOL" node - <<'NODE'
-const fs = require("node:fs");
-const path = require("node:path");
 
-const fail = (message) => {
-  process.stdout.write(`error\t${message.replace(/[\t\r\n]+/g, " ")}\n`);
-  process.exit(0);
-};
+SMOKE_BASE="$BASE" \
+SMOKE_DIGEST_TOOL="$DIGEST_TOOL" \
+SMOKE_EXPECTED_MANIFEST_SHA="${TOFU_SMOKE_FRONTEND_MANIFEST_SHA256:-}" \
+node - <<'NODE'
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const http = require("node:http");
+const https = require("node:https");
+const { pathToFileURL } = require("node:url");
+
+const base = process.env.SMOKE_BASE;
+const digestTool = process.env.SMOKE_DIGEST_TOOL;
+const expectedManifestSha = process.env.SMOKE_EXPECTED_MANIFEST_SHA || "";
+
+let failed = false;
+function nowHms() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+function say(msg) {
+  process.stdout.write(`${nowHms()} ${msg}\n`);
+}
+function fail(msg) {
+  say(`FAIL: ${msg}`);
+  failed = true;
+}
+
+// Single HTTP/HTTPS GET matching `curl -sS -m 10` (10s I/O timeout, status "000" on error).
+function fetchPath(urlPath) {
+  return new Promise((resolve) => {
+    let target;
+    try {
+      target = new URL(`${base}${urlPath}`);
+    } catch {
+      resolve({ status: "000", body: Buffer.alloc(0) });
+      return;
+    }
+    const client = target.protocol === "https:" ? https : http;
+    const req = client.get(target, { timeout: 10000 }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", () => {
+        resolve({
+          status: String(res.statusCode || 0).padStart(3, "0"),
+          body: Buffer.concat(chunks),
+        });
+      });
+      res.on("error", () => resolve({ status: "000", body: Buffer.alloc(0) }));
+    });
+    req.on("timeout", () => {
+      req.destroy();
+      resolve({ status: "000", body: Buffer.alloc(0) });
+    });
+    req.on("error", () => resolve({ status: "000", body: Buffer.alloc(0) }));
+  });
+}
 
 (async () => {
-  const modulo = await import(require("node:url").pathToFileURL(process.env.SMOKE_DIGEST_TOOL).href);
-  let manifest;
-  try {
-    manifest = JSON.parse(fs.readFileSync(process.env.SMOKE_MANIFEST, "utf8"));
-  } catch (error) {
-    fail(`it is not JSON (${error.message})`);
+  // Issue all independent endpoint probes concurrently instead of serially
+  // forking curl + grep per route.
+  const [
+    healthRes,
+    readyRes,
+    rootRes,
+    manifestRes,
+    serverConfigRes,
+    modelRoutingRes,
+    authModeRes,
+  ] = await Promise.all([
+    fetchPath("/api/health"),
+    fetchPath("/api/ready"),
+    fetchPath("/"),
+    fs.existsSync(digestTool) ? fetchPath("/static/vite/manifest.json") : Promise.resolve(null),
+    fetchPath("/api/v4/server-config"),
+    fetchPath("/api/v4/model-routing"),
+    fetchPath("/api/v4/auth/mode"),
+  ]);
+
+  const healthText = healthRes.body.toString("utf8");
+  if (healthRes.status !== "200" || !healthText.includes('"ok":true')) {
+    fail(`GET /api/health -> HTTP ${healthRes.status} without ok=true`);
   }
-  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) fail("it is not a JSON object");
-  const entries = Object.keys(manifest).length;
-  if (entries === 0) fail("it names no entries");
-  const entry = modulo.entryChunk(manifest);
-  if (!entry) fail("it names no entry chunk (no 'frontend/src/main.ts' and no entry with isEntry=true)");
-  const entryNormalised = String(entry).replace(/^\/+/, "");
-  const named = new Set(modulo.referencedFiles(manifest));
-  if (!named.has(entryNormalised)) fail(`its entry chunk '${entry}' is not one of its own files`);
-  const entryRecord =
-    (manifest["frontend/src/main.ts"] && typeof manifest["frontend/src/main.ts"] === "object"
-      ? manifest["frontend/src/main.ts"]
-      : Object.values(manifest).find(
-          (item) => item && typeof item === "object" && String(item.file || "").replace(/^\/+/, "") === entryNormalised
-        )) || {};
-  const entryDeps = new Set();
-  for (const field of ["imports", "dynamicImports"]) {
-    const list = Array.isArray(entryRecord[field]) ? entryRecord[field] : [];
-    for (const key of list) {
-      const target = manifest[key];
-      if (target && typeof target === "object" && typeof target.file === "string") {
-        const depFile = target.file.replace(/^\/+/, "");
-        if (depFile && depFile !== entryNormalised && /\.m?js$/i.test(depFile)) {
-          entryDeps.add(depFile);
+
+  const readyText = readyRes.body.toString("utf8");
+  if (readyRes.status !== "200" || !readyText.includes('"ready":true')) {
+    fail(`GET /api/ready -> HTTP ${readyRes.status} without ready=true`);
+  }
+  if (!readyText.includes('"checks"')) {
+    fail("GET /api/ready has no application checks (stale binary)");
+  }
+
+  const rootHtml = rootRes.body.toString("utf8");
+  if (rootRes.status !== "200") {
+    fail(`GET / -> HTTP ${rootRes.status}`);
+  } else {
+    if (!rootHtml.includes("static/vite/")) {
+      fail("GET / has no Vite asset");
+    }
+    if (!rootHtml.includes('<script type="module"')) {
+      fail("GET / has no module application entry");
+    }
+    if (/Sign in required|requires a credential|Frontend build unavailable/.test(rootHtml)) {
+      fail("GET / returned the login or unavailable shell");
+    }
+  }
+
+  // ── the served frontend bundle ──────────────────────────────────────────
+  if (!fs.existsSync(digestTool)) {
+    fail(`cannot read ${digestTool}, so the served bundle cannot be resolved (broken scripts/ install)`);
+  } else if (manifestRes.status !== "200") {
+    fail(`GET /static/vite/manifest.json -> HTTP ${manifestRes.status} (no published frontend manifest; the shell would render from a fallback or not at all)`);
+  } else {
+    if (expectedManifestSha) {
+      const servedSha = crypto.createHash("sha256").update(manifestRes.body).digest("hex");
+      if (servedSha !== expectedManifestSha) {
+        fail(`GET /static/vite/manifest.json is ${servedSha.slice(0, 12)} but the published bundle manifest is ${expectedManifestSha.slice(0, 12)}: the live server is not serving the deployed bundle`);
+      }
+    }
+
+    const modulo = await import(pathToFileURL(digestTool).href);
+    let bundleError = null;
+    let manifest = null;
+    try {
+      manifest = JSON.parse(manifestRes.body.toString("utf8"));
+    } catch (error) {
+      bundleError = `it is not JSON (${error.message})`;
+    }
+    if (!bundleError && (!manifest || typeof manifest !== "object" || Array.isArray(manifest))) {
+      bundleError = "it is not a JSON object";
+    }
+    if (!bundleError && Object.keys(manifest).length === 0) {
+      bundleError = "it names no entries";
+    }
+    let entryNormalised = "";
+    const entryDeps = new Set();
+    let servedScripts = [];
+    if (!bundleError) {
+      const entry = modulo.entryChunk(manifest);
+      if (!entry) {
+        bundleError = "it names no entry chunk (no 'frontend/src/main.ts' and no entry with isEntry=true)";
+      } else {
+        entryNormalised = String(entry).replace(/^\/+/, "");
+        const named = new Set(modulo.referencedFiles(manifest));
+        if (!named.has(entryNormalised)) {
+          bundleError = `its entry chunk '${entry}' is not one of its own files`;
+        } else {
+          const entryRecord =
+            (manifest["frontend/src/main.ts"] && typeof manifest["frontend/src/main.ts"] === "object"
+              ? manifest["frontend/src/main.ts"]
+              : Object.values(manifest).find(
+                  (item) => item && typeof item === "object" && String(item.file || "").replace(/^\/+/, "") === entryNormalised
+                )) || {};
+          for (const field of ["imports", "dynamicImports"]) {
+            const list = Array.isArray(entryRecord[field]) ? entryRecord[field] : [];
+            for (const key of list) {
+              const target = manifest[key];
+              if (target && typeof target === "object" && typeof target.file === "string") {
+                const depFile = target.file.replace(/^\/+/, "");
+                if (depFile && depFile !== entryNormalised && /\.m?js$/i.test(depFile)) {
+                  entryDeps.add(depFile);
+                }
+              }
+            }
+          }
+
+          const sources = [];
+          for (const tag of rootHtml.match(/<script\b[^>]*>/gi) || []) {
+            if (!/type\s*=\s*["']module["']/i.test(tag)) continue;
+            const src = (tag.match(/src\s*=\s*["']([^"']+)["']/i) || [])[1];
+            if (!src) continue;
+            const normalised = src.replace(/^\.?\//, "").split("?")[0].split("#")[0];
+            if (/^(?:[a-z]+:)?\/\//i.test(normalised)) continue;
+            sources.push({ raw: src, normalised });
+          }
+          const served = sources.filter((source) => source.normalised.startsWith("static/vite/"));
+          if (served.length === 0) {
+            bundleError = `the shell's module scripts (${sources.map((source) => source.raw).join(", ") || "none"}) load nothing from static/vite/, so it is not the application shell of a built bundle`;
+          } else {
+            for (const source of served) {
+              const inside = source.normalised.slice("static/vite/".length);
+              if (!named.has(inside)) {
+                bundleError = `the shell loads '${source.raw}', which the served manifest does not name (a fallback or stale shell: the deployed bundle is not the one being served)`;
+                break;
+              }
+            }
+            if (!bundleError) {
+              const expected = `static/vite/${entryNormalised}`;
+              if (!served.some((source) => source.normalised === expected)) {
+                bundleError = `the shell does not load the served manifest's entry chunk '${expected}' (it loads ${served.map((source) => source.raw).join(", ")})`;
+              } else {
+                servedScripts = served.map((source) => source.normalised.slice("static/vite/".length));
+              }
+            }
+          }
         }
+      }
+    }
+
+    if (bundleError) {
+      fail(`GET /static/vite/manifest.json does not describe a servable bundle: ${bundleError.replace(/[\t\r\n]+/g, " ")}`);
+    } else if (entryNormalised) {
+      const checks = [
+        { relative: entryNormalised, label: "the manifest entry chunk", accumulate: true },
+        ...[...entryDeps].map((relative) => ({ relative, label: "a manifest entry import", accumulate: true })),
+        ...servedScripts
+          .filter((relative) => relative !== entryNormalised)
+          .map((relative) => ({ relative, label: "a module script the shell loads", accumulate: false })),
+      ];
+      const fetched = await Promise.all(checks.map((item) => fetchPath(`/static/vite/${item.relative}`)));
+      let entryGraphBytes = 0;
+      let chunkFailed = false;
+      for (let i = 0; i < checks.length; i += 1) {
+        const { relative, label, accumulate } = checks[i];
+        const res = fetched[i];
+        if (res.status !== "200") {
+          fail(`GET /static/vite/${relative} -> HTTP ${res.status} (${label})`);
+          chunkFailed = true;
+          continue;
+        }
+        const size = res.body.length;
+        if (size === 0) {
+          fail(`GET /static/vite/${relative} -> 0 bytes (${label}; empty JavaScript chunk)`);
+          chunkFailed = true;
+          continue;
+        }
+        const first = res.body.subarray(0, 64).toString("utf8").replace(/\s+/g, "")[0] || "";
+        if (first === "<") {
+          fail(`GET /static/vite/${relative} served HTML (${label}; the bundle is not there)`);
+          chunkFailed = true;
+          continue;
+        }
+        const text = res.body.toString("utf8");
+        if (!/(function|=>|const |let |var |export |import |class )/.test(text)) {
+          fail(`GET /static/vite/${relative} is not JavaScript (${label})`);
+          chunkFailed = true;
+          continue;
+        }
+        if (accumulate) {
+          entryGraphBytes += size;
+        } else if (size <= 1024) {
+          fail(`GET /static/vite/${relative} -> ${size} bytes (${label}; a real chunk is larger than 1 KiB)`);
+          chunkFailed = true;
+        }
+      }
+      if (!failed && !chunkFailed && entryGraphBytes <= 1024) {
+        fail(`GET /static/vite/${entryNormalised} -> ${entryGraphBytes} bytes (the manifest entry chunk; a real entry graph is larger than 1 KiB)`);
       }
     }
   }
 
-  let html = "";
-  try {
-    html = fs.readFileSync(process.env.SMOKE_ROOT, "utf8");
-  } catch (error) {
-    fail(`GET / could not be read (${error.message})`);
-  }
-  const sources = [];
-  for (const tag of html.match(/<script\b[^>]*>/gi) || []) {
-    if (!/type\s*=\s*["']module["']/i.test(tag)) continue;
-    const src = (tag.match(/src\s*=\s*["']([^"']+)["']/i) || [])[1];
-    if (!src) continue;
-    const normalised = src.replace(/^\.?\//, "").split("?")[0].split("#")[0];
-    if (/^(?:[a-z]+:)?\/\//i.test(normalised)) continue;
-    sources.push({ raw: src, normalised });
-  }
-  const served = sources.filter((source) => source.normalised.startsWith("static/vite/"));
-  if (served.length === 0) {
-    fail(`the shell's module scripts (${sources.map((source) => source.raw).join(", ") || "none"}) load nothing from static/vite/, so it is not the application shell of a built bundle`);
-  }
-  for (const source of served) {
-    const inside = source.normalised.slice("static/vite/".length);
-    if (!named.has(inside)) {
-      fail(`the shell loads '${source.raw}', which the served manifest does not name (a fallback or stale shell: the deployed bundle is not the one being served)`);
+  for (const [routePath, res] of [
+    ["/api/v4/server-config", serverConfigRes],
+    ["/api/v4/model-routing", modelRoutingRes],
+  ]) {
+    const code = res.status;
+    if (!(code.startsWith("2") || code === "401" || code === "403")) {
+      fail(`GET ${routePath} -> HTTP ${code}`);
     }
   }
-  const expected = `static/vite/${String(entry).replace(/^\/+/, "")}`;
-  if (!served.some((source) => source.normalised === expected)) {
-    fail(`the shell does not load the served manifest's entry chunk '${expected}' (it loads ${served.map((source) => source.raw).join(", ")})`);
+
+  if (!authModeRes.status.startsWith("2")) {
+    fail(`GET /api/v4/auth/mode -> HTTP ${authModeRes.status}`);
   }
-  process.stdout.write(`entry\t${entryNormalised}\n`);
-  for (const dep of entryDeps) {
-    process.stdout.write(`entrydep\t${dep}\n`);
+
+  if (failed) {
+    say(`smoke gate failed for ${base}`);
+    process.exitCode = 1;
+    return;
   }
-  for (const source of served) {
-    process.stdout.write(`scriptsrc\t${source.normalised.slice("static/vite/".length)}\n`);
-  }
-  process.stdout.write(`files\t${[...named].join(",")}\n`);
+  say("smoke gate passed: health, ready, app shell, frontend-bundle, server-config, model-routing, auth-mode");
 })();
 NODE
-)" || FRONTEND_VERDICT="error	the bundle resolver exited without a verdict"
-        FRONTEND_READY=1
-    fi
-fi
-
-if [ "$FRONTEND_READY" -eq 1 ]; then
-    FRONTEND_ENTRY=""
-    ENTRY_GRAPH_BYTES=0
-    while IFS=$'\t' read -r kind value; do
-        case "$kind" in
-            error)
-                fail "GET /static/vite/manifest.json does not describe a servable bundle: $value"
-                FRONTEND_READY=0
-                ;;
-            entry) FRONTEND_ENTRY="$value" ;;
-            entrydep) printf '%s\n' "$value" >>"$WORK/vite-entry-deps" ;;
-            scriptsrc) printf '%s\n' "$value" >>"$WORK/vite-scripts" ;;
-        esac
-    done <<<"$FRONTEND_VERDICT"
-
-    # The entry chunk first: it is the file whose absence produced a 500 on `/`
-    # in production. Code-split builds may keep the entry bootstrapper under
-    # 1 KiB while dynamically importing the application chunk, so verify each
-    # chunk in the entry graph is served JavaScript and require the combined
-    # served entry graph to exceed 1 KiB.
-    check_bundle_script() { # relative-path label [accumulate-entry-graph]
-        local relative="$1" label="$2" accumulate="${3:-0}" status size first
-        status="$(request "/static/vite/$relative" "$WORK/bundle-script")"
-        if [ "$status" != "200" ]; then
-            fail "GET /static/vite/$relative -> HTTP $status ($label)"
-            return 0
-        fi
-        size="$(wc -c <"$WORK/bundle-script" | tr -d ' ')"
-        if [ "$size" -eq 0 ]; then
-            fail "GET /static/vite/$relative -> 0 bytes ($label; empty JavaScript chunk)"
-            return 0
-        fi
-        first="$(head -c 64 "$WORK/bundle-script" | tr -d '[:space:]' | cut -c1)"
-        if [ "$first" = "<" ]; then
-            fail "GET /static/vite/$relative served HTML ($label; the bundle is not there)"
-            return 0
-        fi
-        if ! grep -Eq '(function|=>|const |let |var |export |import |class )' "$WORK/bundle-script"; then
-            fail "GET /static/vite/$relative is not JavaScript ($label)"
-            return 0
-        fi
-        if [ "$accumulate" = "1" ]; then
-            ENTRY_GRAPH_BYTES=$((ENTRY_GRAPH_BYTES + size))
-        elif [ "$size" -le 1024 ]; then
-            fail "GET /static/vite/$relative -> $size bytes ($label; a real chunk is larger than 1 KiB)"
-        fi
-    }
-    if [ -n "$FRONTEND_ENTRY" ]; then
-        check_bundle_script "$FRONTEND_ENTRY" "the manifest entry chunk" 1
-        if [ -f "$WORK/vite-entry-deps" ]; then
-            while IFS= read -r relative; do
-                [ -z "$relative" ] && continue
-                check_bundle_script "$relative" "a manifest entry import" 1
-            done <"$WORK/vite-entry-deps"
-        fi
-        if [ "$FAILED" -eq 0 ] && [ "$ENTRY_GRAPH_BYTES" -le 1024 ]; then
-            fail "GET /static/vite/$FRONTEND_ENTRY -> $ENTRY_GRAPH_BYTES bytes (the manifest entry chunk; a real entry graph is larger than 1 KiB)"
-        fi
-    fi
-    if [ -f "$WORK/vite-scripts" ]; then
-        while IFS= read -r relative; do
-            [ "$relative" = "$FRONTEND_ENTRY" ] && continue
-            check_bundle_script "$relative" "a module script the shell loads" 0
-        done <"$WORK/vite-scripts"
-    fi
-fi
-
-route_exists /api/v4/server-config
-route_exists /api/v4/model-routing
-
-code="$(request /api/v4/auth/mode "$WORK/auth")"
-case "$code" in
-    2??) : ;;
-    *) fail "GET /api/v4/auth/mode -> HTTP $code" ;;
-esac
-
-if [ "$FAILED" -ne 0 ]; then
-    say "smoke gate failed for $BASE"
-    exit 1
-fi
-say "smoke gate passed: health, ready, app shell, frontend-bundle, server-config, model-routing, auth-mode"

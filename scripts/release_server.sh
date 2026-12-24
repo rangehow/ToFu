@@ -166,9 +166,13 @@ if [ ! "$REL/tofu-server" -ef "$REL/tofu-mcp-host" ]; then
     mv -f "$REL/tofu-mcp-host.new" "$REL/tofu-mcp-host"
 fi
 if [ -n "$ENGINE_BIN" ]; then
-    ENGINE_SHA="$(sha256sum "$ENGINE_BIN" | awk '{print $1}')"
+    if [ "$ENGINE_BIN" -ef "$BIN" ]; then
+        ENGINE_SHA="$SHA"
+    else
+        ENGINE_SHA="$(sha256sum "$ENGINE_BIN" | awk '{print $1}')"
+    fi
     if [ "$ENGINE_SHA" = "$SHA" ]; then
-        # Multicall binary: hardlink inside the slot instead of duplicating ~60 MB on disk.
+        # Multicall binary: hardlink inside the slot instead of duplicating ~180 MB on disk.
         if [ ! "$REL/tofu-server" -ef "$REL/tofu-engine" ]; then
             ln -f "$REL/tofu-server" "$REL/tofu-engine.new"
             mv -f "$REL/tofu-engine.new" "$REL/tofu-engine"
@@ -180,9 +184,15 @@ if [ -n "$ENGINE_BIN" ]; then
     fi
 fi
 if [ -n "$SQL_AUTHORITY_BIN" ]; then
-    cp -p "$SQL_AUTHORITY_BIN" "$REL/tofu-sql-authority.new"
-    chmod 0755 "$REL/tofu-sql-authority.new"
-    mv -f "$REL/tofu-sql-authority.new" "$REL/tofu-sql-authority"
+    # When reusing an untouched binary from an immutable content-addressed
+    # release slot under `$ROOT`, hardlink instead of copying on the same FS.
+    if [[ "$SQL_AUTHORITY_BIN" == "$ROOT/"* ]] && ln -f "$SQL_AUTHORITY_BIN" "$REL/tofu-sql-authority.new" 2>/dev/null; then
+        mv -f "$REL/tofu-sql-authority.new" "$REL/tofu-sql-authority"
+    else
+        cp -p "$SQL_AUTHORITY_BIN" "$REL/tofu-sql-authority.new"
+        chmod 0755 "$REL/tofu-sql-authority.new"
+        mv -f "$REL/tofu-sql-authority.new" "$REL/tofu-sql-authority"
+    fi
 fi
 
 node - "$REL/manifest.json" "$SHA" "$SOURCE_REVISION" "$PROJECT" "$BIN" "$SOURCE_CLEAN" "$MANAGER_SHA" <<'NODE'

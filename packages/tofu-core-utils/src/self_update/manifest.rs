@@ -976,6 +976,7 @@ mod tests {
         let keys = TrustedReleaseKeys::builtin().unwrap();
         assert!(!keys.keys.is_empty());
         assert_eq!(keys.keys[0].key_id, "41d14d60ae5d6828");
+        assert!(keys.keys.iter().any(|k| k.key_id == "07b690df5d4db176"));
     }
 
     #[test]

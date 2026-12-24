@@ -219,27 +219,38 @@ pub fn credential_authorization_for_offering_val(
         .get("models")
         .and_then(Value::as_array)
         .ok_or_else(|| RoutingError::value_error("missing authorization.models"))?;
-    // Scoped OAuth Codex credentials (`codex_account_grants`) are governed by
-    // the account-scoped accessible catalog. A flat `authorization.models`
-    // grant (accumulated by catalog reconciliation) must never widen a scoped
-    // credential beyond the models actually present in its account grants —
-    // otherwise models rejected by the Codex ChatGPT-account endpoint (e.g.
-    // `gpt-6.3-astra`, subreason `model_not_in_accessible_catalog`) get routed
-    // to every linked account and fail with 400 model_not_found.
-    if account_grants_truthy && kind == "oauth" {
-        let credential_id = py_text_or_empty(cred_obj.get("credential_id"));
-        if let Some(revoked) =
-            revoked_grants.get(&(credential_id, creator_id.to_owned(), model_id.to_owned()))
-        {
-            if let Some(robj) = as_plain_object(revoked) {
-                if py_truthy(robj.get("model_revoked")) {
-                    return Ok((Some("credential_model_denied".to_owned()), Vec::new()));
-                }
-                if contains_str(robj.get("excluded_wire_model_ids"), wire_model_id) {
-                    return Ok((Some("credential_wire_denied".to_owned()), Vec::new()));
-                }
+    let credential_id = py_text_or_empty(cred_obj.get("credential_id"));
+    if let Some(revoked) =
+        revoked_grants.get(&(credential_id, creator_id.to_owned(), model_id.to_owned()))
+    {
+        if let Some(robj) = as_plain_object(revoked) {
+            if py_truthy(robj.get("model_revoked")) {
+                return Ok((Some("credential_model_denied".to_owned()), Vec::new()));
+            }
+            if contains_str(robj.get("excluded_wire_model_ids"), wire_model_id) {
+                return Ok((Some("credential_wire_denied".to_owned()), Vec::new()));
             }
         }
+    }
+    // Check explicit non-revoked `authorization.models` grants first so live
+    // catalog reconciliation / OAuth refreshes can authorize newly launched
+    // Codex models (e.g. `gpt-6.3-astra`) on credentials that still carry a
+    // historical narrow-only `codex_account_grants` map.
+    let mut flat_allowed = false;
+    for grant in models {
+        if let Some(gobj) = as_plain_object(grant) {
+            if py_text_or_empty(gobj.get("creator_id")) == creator_id
+                && py_text_or_empty(gobj.get("model_id")) == model_id
+            {
+                if contains_str(gobj.get("excluded_wire_model_ids"), wire_model_id) {
+                    return Ok((Some("credential_wire_denied".to_owned()), Vec::new()));
+                }
+                flat_allowed = true;
+                break;
+            }
+        }
+    }
+    if account_grants_truthy && kind == "oauth" {
         let mut accounts = Vec::new();
         if let Some(acct_map) = account_grants.and_then(as_plain_object) {
             for (account, grants_val) in acct_map {
@@ -257,34 +268,17 @@ pub fn credential_authorization_for_offering_val(
                 }
             }
         }
-        // A flat grant's `excluded_wire_model_ids` still narrows account grants.
-        for grant in models {
-            if let Some(gobj) = as_plain_object(grant) {
-                if py_text_or_empty(gobj.get("creator_id")) == creator_id
-                    && py_text_or_empty(gobj.get("model_id")) == model_id
-                    && contains_str(gobj.get("excluded_wire_model_ids"), wire_model_id)
-                {
-                    return Ok((Some("credential_wire_denied".to_owned()), Vec::new()));
-                }
-            }
+        if !accounts.is_empty() {
+            accounts.sort();
+            return Ok((None, accounts));
         }
-        if accounts.is_empty() {
-            return Ok((Some("credential_model_denied".to_owned()), Vec::new()));
+        if flat_allowed {
+            return Ok((None, Vec::new()));
         }
-        accounts.sort();
-        return Ok((None, accounts));
+        return Ok((Some("credential_model_denied".to_owned()), Vec::new()));
     }
-    for grant in models {
-        if let Some(gobj) = as_plain_object(grant) {
-            if py_text_or_empty(gobj.get("creator_id")) == creator_id
-                && py_text_or_empty(gobj.get("model_id")) == model_id
-            {
-                if contains_str(gobj.get("excluded_wire_model_ids"), wire_model_id) {
-                    return Ok((Some("credential_wire_denied".to_owned()), Vec::new()));
-                }
-                return Ok((None, Vec::new()));
-            }
-        }
+    if flat_allowed {
+        return Ok((None, Vec::new()));
     }
     Ok((Some("credential_model_denied".to_owned()), Vec::new()))
 }
@@ -2048,12 +2042,13 @@ mod tests {
     }
 
     #[test]
-    fn oauth_codex_capability_boundary_skips_unsupported_models_and_scoped_accounts_govern_grants()
-    {
+    fn oauth_codex_live_grants_authorize_gpt_6_3_astra_alongside_scoped_accounts() {
         let empty_rev: BTreeMap<(String, String, String), Value> = BTreeMap::new();
-        // A flat authorization.models grant must NOT widen a scoped OAuth Codex
-        // credential beyond its codex_account_grants (the live accessible catalog).
-        let scoped_without_astra = json!({
+        // A live-reconciled `authorization.models` grant authorizes newly launched
+        // models (e.g. `gpt-6.3-astra`) even when a historical `codex_account_grants`
+        // map only recorded older models, while account-scoped entries still bind
+        // their specific accounts and revocations remain enforced.
+        let scoped_with_live_astra = json!({
             "credential_id": "k-codex",
             "kind": "oauth",
             "authorization": {
@@ -2071,18 +2066,18 @@ mod tests {
         });
         assert_eq!(
             credential_authorization_val(
-                &scoped_without_astra,
+                &scoped_with_live_astra,
                 "c-codex",
                 Some(("openai", "gpt-6.3-astra")),
                 "gpt-6.3-astra",
                 &empty_rev
             )
             .unwrap(),
-            (Some("credential_model_denied".to_owned()), Vec::new())
+            (None, Vec::new())
         );
         assert_eq!(
             credential_authorization_val(
-                &scoped_without_astra,
+                &scoped_with_live_astra,
                 "c-codex",
                 Some(("openai", "gpt-6-luna")),
                 "gpt-6-luna",
@@ -2091,10 +2086,21 @@ mod tests {
             .unwrap(),
             (None, vec!["fp-account".to_owned()])
         );
+        // Unlisted model stays denied.
+        assert_eq!(
+            credential_authorization_val(
+                &scoped_with_live_astra,
+                "c-codex",
+                Some(("openai", "gpt-9-unlisted")),
+                "gpt-9-unlisted",
+                &empty_rev
+            )
+            .unwrap(),
+            (Some("credential_model_denied".to_owned()), Vec::new())
+        );
 
-        // Even an explicit account grant cannot route a model the Codex
-        // ChatGPT-account endpoint rejects; the API-key route of the same
-        // canonical model remains eligible and wins.
+        // Both native oauth_codex (subscription) and sub_credit_codex (API key)
+        // remain eligible for gpt-6.3-astra, with subscription tier ranked first.
         let authority = CompiledAuthority::from_normalized(json!({
             "revision": 5,
             "contract_version": "tofu.model-routing/v2",
@@ -2176,19 +2182,9 @@ mod tests {
             preferred_provider_id: String::new(),
         };
         let out = traverse_candidates(&authority, &astra_sel, &opts, None).unwrap();
-        assert_eq!(
-            out.rejections.get("capability_unsupported").copied(),
-            Some(1)
-        );
-        assert_eq!(out.candidates.len(), 1, "{:?}", out.candidates);
-        assert_eq!(out.candidates[0].score.provider_id, "sub_credit_codex");
-        assert_eq!(
-            out.candidates[0]
-                .credential
-                .get("credential_id")
-                .and_then(Value::as_str),
-            Some("k-credit")
-        );
+        assert_eq!(out.candidates.len(), 2, "{:?}", out.candidates);
+        assert_eq!(out.candidates[0].score.provider_id, "oauth_codex");
+        assert_eq!(out.candidates[1].score.provider_id, "sub_credit_codex");
 
         let luna_sel = NativeModelSelection {
             model: Some(crate::domain::ModelRef {

@@ -93,6 +93,12 @@ pub struct PreparedServer {
 impl PreparedServer {
     pub fn verify(&self) -> Result<(), String> {
         let mut fingerprints = BinaryFingerprints::load(self.fingerprints_path.clone());
+        let ok = self.verify_with(&mut fingerprints);
+        let _ = fingerprints.flush();
+        ok
+    }
+
+    pub(crate) fn verify_with(&self, fingerprints: &mut BinaryFingerprints) -> Result<(), String> {
         if is_executable_file(&self.binary)
             && fingerprints.sha256(&self.binary).ok().as_ref() == Some(&self.sha256)
         {
@@ -120,12 +126,14 @@ pub fn prepare_restart(
 /// Retain the verified executable only after a replacement reports ready.
 /// Cargo builds never write to this recovery slot.
 pub fn retain_ready(project: &Path, pid: i64, candidate: &PreparedServer) -> Result<(), String> {
-    candidate.verify()?;
     let mut fingerprints =
         BinaryFingerprints::load(project.join("data").join(BINARY_FINGERPRINTS_FILE));
+    candidate.verify_with(&mut fingerprints)?;
     let running_exe = crate::procfs::executable_path(pid)
         .ok_or_else(|| format!("Ready server PID {pid} executable path could not be queried"))?;
-    if fingerprints.sha256(&running_exe).ok().as_ref() != Some(&candidate.sha256) {
+    let running_ok = fingerprints.sha256(&running_exe).ok().as_ref() == Some(&candidate.sha256);
+    let _ = fingerprints.flush();
+    if !running_ok {
         return Err(format!(
             "Ready server PID {pid} is not running the prepared executable"
         ));
@@ -134,7 +142,16 @@ pub fn retain_ready(project: &Path, pid: i64, candidate: &PreparedServer) -> Res
     let current = build_root(project).join("current");
     fs::create_dir_all(&current).map_err(|error| error.to_string())?;
     let staged = current.join(format!("tofu-server.{}.new", std::process::id()));
-    fs::copy(&candidate.binary, &staged).map_err(|error| error.to_string())?;
+    let _ = fs::remove_file(&staged);
+    // Immutable content-addressed release slots under `data/releases/` are
+    // never modified in place, so hardlinking avoids duplicating ~180 MiB.
+    let releases_root = crate::win32::canonical_path(&project.join("data").join("releases"));
+    let candidate_canon = crate::win32::canonical_path(&candidate.binary);
+    let linked = candidate_canon.starts_with(&releases_root)
+        && fs::hard_link(&candidate.binary, &staged).is_ok();
+    if !linked {
+        fs::copy(&candidate.binary, &staged).map_err(|error| error.to_string())?;
+    }
     let result = fs::rename(&staged, current.join(&bin));
     if result.is_err() {
         let _ = fs::remove_file(&staged);

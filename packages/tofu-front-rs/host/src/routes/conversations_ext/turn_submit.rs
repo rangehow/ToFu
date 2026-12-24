@@ -870,10 +870,38 @@ pub(super) struct LocalCliAutoPolicy {
     pub(super) has_media: bool,
     pub(super) has_images: bool,
     pub(super) has_videos: bool,
+    /// True when the Turn carries videos or non-image file attachments that
+    /// even image-capable external CLI drivers (e.g. `codex_app_server`) cannot
+    /// accept natively.
+    pub(super) has_non_image_media: bool,
     /// True when `turn_attempt` is executing a mid-turn checkpoint resume
     /// (`continue` / `checkpoint_resume` on a produced Turn or non-empty anchor)
     /// or `answer_guidance` that external CLI runtimes cannot satisfy.
     pub(super) mid_turn_resume: bool,
+}
+
+/// Subscriptions backed by first-class native direct OAuth HTTP in ToFu
+/// (`oauth_codex`, `oauth_claude`) must never silently hijack auto-provider
+/// chat turns into an external CLI subprocess; only CLI-only subscriptions
+/// without direct OAuth (e.g. `antigravity`, `opencode`) participate in
+/// auto-routing to `local_cli:*`.
+pub(super) fn local_cli_subscription_has_native_oauth(subscription: &str) -> bool {
+    matches!(subscription.trim(), "codex" | "claude")
+}
+
+/// Whether an external CLI driver natively supports the Turn's media attachments.
+/// `codex_app_server` accepts verified local image inputs (`localImage` items in
+/// `turn/start`); videos and non-image document attachments still require a
+/// native HTTP route.
+pub(super) fn local_cli_driver_supports_media(
+    driver: &str,
+    has_images: bool,
+    has_non_image_media: bool,
+) -> bool {
+    if !has_images && !has_non_image_media {
+        return true;
+    }
+    driver == "codex_app_server" && has_images && !has_non_image_media
 }
 
 /// Resolved external CLI runtime pair plus provenance needed by `turn_submit`
@@ -1015,11 +1043,18 @@ pub(super) async fn resolve_local_cli_external_pair(
         return Ok(resolved_external_pair);
     }
     let _ = coordinator_required;
-    let allow_cli_auto = !policy.plan_mode && !policy.has_media && !policy.mid_turn_resume;
     let explicit_cli_provider =
         tofu_model_routing::subscriptions::is_local_cli_provider(&eff_provider);
     let explicit_cli = explicit_external.is_some() || explicit_cli_provider;
-    let resolve_cli_route = explicit_cli || allow_cli_auto;
+    let allow_cli_auto_for_driver = |driver: &str| {
+        !policy.plan_mode
+            && !policy.mid_turn_resume
+            && local_cli_driver_supports_media(
+                driver,
+                policy.has_images,
+                policy.has_non_image_media || (policy.has_media && !policy.has_images),
+            )
+    };
     let Some(Ok(routing_row)) = prefetched_routing else {
         return Ok(resolved_external_pair);
     };
@@ -1103,6 +1138,27 @@ pub(super) async fn resolve_local_cli_external_pair(
     ) else {
         return Ok(resolved_external_pair);
     };
+    let winning_local_cli_driver = out
+        .candidates
+        .first()
+        .filter(|c| c.connection.get("protocol").and_then(Value::as_str) == Some("local_cli"))
+        .and_then(|c| c.connection.get("external_runtime"))
+        .and_then(|rt| rt.get("runtime"))
+        .and_then(Value::as_str);
+    let winning_local_cli_subscription = out
+        .candidates
+        .first()
+        .filter(|c| c.connection.get("protocol").and_then(Value::as_str) == Some("local_cli"))
+        .and_then(|c| c.connection.get("external_runtime"))
+        .and_then(|rt| rt.get("subscription"))
+        .and_then(Value::as_str);
+    if !explicit_cli
+        && winning_local_cli_subscription.is_some_and(local_cli_subscription_has_native_oauth)
+    {
+        return Ok(None);
+    }
+    let resolve_cli_route =
+        explicit_cli || winning_local_cli_driver.is_some_and(allow_cli_auto_for_driver);
     if resolve_cli_route {
         if let Some(winner) = out.candidates.first() {
             if winner.connection.get("protocol").and_then(Value::as_str) == Some("local_cli") {
@@ -1215,7 +1271,8 @@ pub(super) async fn authorize_external_runtime_selection(
     coordinator_required: bool,
     non_main_lane: bool,
     empty_text: bool,
-    has_media: bool,
+    has_images: bool,
+    has_non_image_media: bool,
     sources: &[&Map<String, Value>],
     prefetched_routing: Option<Result<Value, crate::routes::RouteStorageError>>,
     invalid_as_unsupported: bool,
@@ -1298,9 +1355,14 @@ pub(super) async fn authorize_external_runtime_selection(
         Some(format!("{vendor} requires the main lane"))
     } else if empty_text {
         Some(format!("{vendor} requires a text message"))
-    } else if has_media {
+    } else if !local_cli_driver_supports_media(spec.driver, has_images, has_non_image_media) {
+        let what = if spec.driver == "codex_app_server" {
+            "non-image attachments"
+        } else {
+            "attachments"
+        };
         Some(format!(
-            "{vendor} turns do not support attachments yet; resend as plain text or switch to a native model"
+            "{vendor} turns do not support {what} yet; resend without unsupported attachments or switch to a native model"
         ))
     } else if !coordinator_required
         && sources.iter().any(|settings| {
@@ -1958,7 +2020,9 @@ pub(super) async fn submit(
     let coordinator_required = protected_selection && !project_ordinary;
     let explicit_external =
         resolve_explicit_external_runtime(config, raw_settings, stored_settings);
-    let has_media = !attachment_ids.is_empty() || !image_ids.is_empty() || !video_ids.is_empty();
+    let has_images = !image_ids.is_empty();
+    let has_non_image_media = !attachment_ids.is_empty() || !video_ids.is_empty();
+    let has_media = has_images || has_non_image_media;
     let resolved_external_pair = match resolve_local_cli_external_pair(
         routes,
         method,
@@ -1974,8 +2038,9 @@ pub(super) async fn submit(
         LocalCliAutoPolicy {
             plan_mode,
             has_media,
-            has_images: !image_ids.is_empty(),
+            has_images,
             has_videos: !video_ids.is_empty(),
+            has_non_image_media,
             mid_turn_resume: false,
         },
         coordinator_required,
@@ -2015,7 +2080,8 @@ pub(super) async fn submit(
                 coordinator_required,
                 parsed.get("laneId").is_some_and(|lane| lane != "main"),
                 text.trim().is_empty(),
-                has_media,
+                has_images,
+                has_non_image_media,
                 &sources,
                 prefetched_routing,
                 false,
@@ -2247,6 +2313,12 @@ pub(super) async fn submit(
         ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY.into(),
         json!(request_started_at_ms),
     );
+    if has_images {
+        config.insert("hasImages".into(), Value::Bool(true));
+    }
+    if !video_ids.is_empty() {
+        config.insert("hasVideos".into(), Value::Bool(true));
+    }
     let relay_destination = tofu_contracts::router_report_notice::ATTEMPT_DESTINATION;
     config.remove(relay_destination);
     config.remove(COORDINATOR_REPORT_SCOPE);
@@ -5020,5 +5092,45 @@ mod coordinator_scope_tests {
         assert_eq!(stored["status"], json!("answered"));
         assert!(stored["answeredAt"].as_i64().unwrap_or(0) > 0);
         assert_eq!(stored["answeredByTurnId"], json!("turn-human-ans-1"));
+    }
+
+    #[test]
+    fn local_cli_driver_media_policy_allows_codex_images_only() {
+        // Text-only turns are supported by every local CLI driver.
+        assert!(local_cli_driver_supports_media(
+            "codex_app_server",
+            false,
+            false
+        ));
+        assert!(local_cli_driver_supports_media("claude_cli", false, false));
+        assert!(local_cli_driver_supports_media("acp", false, false));
+
+        // Codex App Server supports image-only turns via `localImage`,
+        // while rejecting videos/documents and keeping non-Codex CLIs text-only.
+        assert!(local_cli_driver_supports_media(
+            "codex_app_server",
+            true,
+            false
+        ));
+        assert!(!local_cli_driver_supports_media(
+            "codex_app_server",
+            true,
+            true
+        ));
+        assert!(!local_cli_driver_supports_media(
+            "codex_app_server",
+            false,
+            true
+        ));
+        assert!(!local_cli_driver_supports_media("claude_cli", true, false));
+        assert!(!local_cli_driver_supports_media("acp", true, false));
+    }
+
+    #[test]
+    fn native_oauth_subscriptions_never_auto_route_to_external_cli() {
+        assert!(local_cli_subscription_has_native_oauth("codex"));
+        assert!(local_cli_subscription_has_native_oauth("claude"));
+        assert!(!local_cli_subscription_has_native_oauth("antigravity"));
+        assert!(!local_cli_subscription_has_native_oauth("opencode"));
     }
 }

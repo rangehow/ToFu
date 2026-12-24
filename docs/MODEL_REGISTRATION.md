@@ -121,6 +121,43 @@ id arrays are rejected in v2 documents.
        `row.ts`, `main_toolbar_ui.js`), flagging a provider `exhausted`/`cooled`
        only when every enabled credential in its pool has an active outage and
        showing reset-time tooltips and auto-failover hints.
+    4. **Native OAuth preference over external CLI, Codex OAuth `gpt-6.3-astra`
+       re-enablement, failover media filtering & durable fallback explanation**
+       (`packages/tofu-model-routing/src/{provider_capabilities,auto_discovery,traversal}.rs`,
+       `packages/tofu-oauth/src/cloaking.rs`,
+       `packages/tofu-agent-runtime/src/{contracts,codex}.rs`,
+       `packages/tofu-core-rs/src/engine/{provider_routing,recovery,serve/{adapters,antigravity,attachment_input,bootstrap_turn,execute_job}}.rs`,
+       `packages/tofu-front-rs/host/src/routes/{model_routing,oauth,oauth_flow,conversations_ext/{turn_submit,turn_attempt}}.rs`,
+       `frontend/src/conversation/presentation/{conversation-view-model,view-model/{turn-metadata,turn-blocks}}.ts`,
+       `frontend/src/runtime/sections/main/conversation_turn_store.js`):
+       - Prefer native direct OAuth HTTP (`oauth_codex`, `oauth_claude`) over
+         bridging external CLIs (`local_cli:codex`, `local_cli:claude`): exclude
+         native-OAuth-backed CLI subscriptions from chat routing/auto-routing
+         (`model_routing.rs`, `oauth.rs`, `turn_submit.rs`) while keeping
+         CLI-only bridges (`antigravity`, `opencode`) and explicit Worker CLI
+         runtimes (`codex_app_server` with verified `localImage` support).
+       - Remove the stale static blacklist in `provider_capabilities.rs`
+         (`CODEX_CHATGPT_ACCOUNT_UNSUPPORTED_MODELS = &[]`), bump the
+         `CODEX_CLIENT_VERSION` floor to `0.180.0`, allow live-reconciled
+         `authorization.models` grants alongside `codex_account_grants` in
+         `traversal.rs` and `provider_routing.rs`, un-stale live-confirmed
+         `oauth_codex` offerings in `auto_discovery.rs` and `oauth_flow.rs`, and
+         surface `shared_login_issue: "account_changed"` truthfully in
+         `read_host_codex_status_sync` instead of silently hiding it. Runtime
+         HTTP 400 `model_not_in_accessible_catalog` classification/failover
+         remains active as the dynamic per-account boundary.
+       - Stamp `hasImages`/`hasVideos` on attempt config at turn submission and
+         resume so `bootstrap_turn::required_turn_media_capabilities` enforces
+         `vision`/`video` capabilities consistently across startup failover,
+         explicit `fallback_model` admission, and `compile_cost_optimal_fallbacks`.
+       - Persist `model_fallback` in `LiveProjection` (`adapters.rs`) instead
+         of discarding it as a projection no-op: record `fallbackFrom`,
+         `fallbackModel`, `fallbackKind`, `fallbackReason`, schema-valid
+         `TurnActivityTimeline` (`status: "switched"`), and localized live phase
+         across streaming patches, settled projections, external→native
+         handoffs, and checkpoint resumes (`AdoptedRecoveryView`). Surface
+         legacy `FALLBACK`-tagged rounds honestly in the UI from the parent
+         turn's `contextSnapshot` without fabricating a failure reason.
   - **Alternatives considered**: Disabling `local_cli` auto-routing entirely
     for dual-route models was rejected because fresh turns and turn-start
     regenerations benefit from seamlessly overflowing to a healthy local CLI
@@ -472,7 +509,7 @@ existing scheduler owner; no second polling loop is added.
 
 ## Verified 2026-12-15 / 2026-12-16 official registrations
 
-- **`openai/gpt-6.3-astra`** (released `2026-12-11`): 1,050,000 context window, 128,000 max output, USD/1M standard `$8.00` input / `$0.40` cached (`0.05×`) / `$10.00` cache write (`1.25×`) / `$40.00` output and long-context `>272k` tier `$16.00` / `$0.80` / `$60.00`; capabilities `["text", "vision", "audio_chat", "video", "thinking"]`; always-on reasoning (`can_disable: false`, efforts `["low", "medium", "high", "xhigh", "max"]`, default `"medium"`). Surfaced on curated OpenAI **API-key** routes `openai` / `sub_credit_codex` only — **not** on `oauth_codex` (Codex ChatGPT-account): `GET chatgpt.com/backend-api/codex/models` and the live provider response (HTTP 400 `code: model_not_found`, `subreason: model_not_in_accessible_catalog`, "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.") confirm the ChatGPT-account endpoint's accessible catalog does not include `gpt-6.3-astra` (nor `gpt-6.2-sol` / `gpt-6.1-terra`). `packages/tofu-model-routing/src/provider_capabilities.rs` is the single capability boundary authority; catalog reconciliation marks stale any `oauth_codex` offering for those models, resolution/traversal skip them, and scoped `codex_account_grants` credentials are authorized only by their account-scoped grants (a flat `authorization.models` grant never widens a scoped credential). A 400 rejecting the model as unsupported classifies as `not_found` (no whole-turn retry), skips the remaining `oauth_codex` accounts for that request, and prefers any authorized API-key route or the existing cross-model fallback with a `ModelFallbackEvent`/fallback receipt.
+- **`openai/gpt-6.3-astra`** (released `2026-12-11`): 1,050,000 context window, 128,000 max output, USD/1M standard `$8.00` input / `$0.40` cached (`0.05×`) / `$10.00` cache write (`1.25×`) / `$40.00` output and long-context `>272k` tier `$16.00` / `$0.80` / `$60.00`; capabilities `["text", "vision", "audio_chat", "video", "thinking"]`; always-on reasoning (`can_disable: false`, efforts `["low", "medium", "high", "xhigh", "max"]`, default `"medium"`). Callable directly over native `oauth_codex` (`https://chatgpt.com/backend-api/codex/responses`, verified HTTP/2 200 on ChatGPT Pro with `client_version=0.180.0`, 2026-12-24) as well as OpenAI API-key routes (`openai` / `sub_credit_codex`). Live per-account `/backend-api/codex/models` discovery and runtime HTTP 400 `model_not_in_accessible_catalog` classification (`not_found`, skipping unsupported `oauth_codex` accounts and failing over to API-key/fallback with a `ModelFallbackEvent` receipt) govern per-account accessibility rather than a hardcoded static model-name blacklist in `packages/tofu-model-routing/src/provider_capabilities.rs`.
 - **`deepseek/deepseek-v4.1-flash-1214`** (released `2026-12-14`): 1,048,576 context window, 384,192 max output, USD/1M off-peak `$0.15` input / `$0.003` cached (`0.02×`) / `$0.60` output and weekday peak `2×` `$0.30` / `$0.006` / `$1.20`; capabilities `["text", "vision", "thinking"]`; DeepSeek `thinking_type` reasoning ladder (`low`/`high`/`max`, default `"high"`, `can_disable: true`, `preserve_history: "replay"`). Surfaced on curated `deepseek` (`lib/model_info/data/deepseek.json` + `provider_templates_static.json`).
 - **Additional verified models registered in built-in catalog & pricing**: `google/gemini-helium` (`2026-12-18`, 1,048,576 ctx, `$1.50/$7.50`, 5-level thinking `["minimal", "low", "medium", "high", "xhigh"]`, default `"high"`, native Gemini `thinkingLevel`), `google/gemini-4-neon` (`2026-11-18`, 1,048,576 ctx, `$3.00/$15.00`), `zhipu/glm-5.4` (`2026-11-23`, 1,000,000 ctx, 128,000 max out, `$1.40/$4.40`), `tencent/hy4-flash` (`2026-11-16`, 1,048,576 ctx, `$0.070/$0.281`), `stepfun/step-5` (`2026-11-30`, 1,000,000 ctx, `$1.00/$2.70`), `meta/muse-ember-1.1` (`2026-12-08`, 1,048,576 ctx, `$0.07/$0.35`), and `openai/o3` (`2025-04-16` release date + reasoning ladder). Open-weight or unpriced host-specific models (`nvidia/nemotron-3.5-*`, `google/gemma-4-31b-it`, `opencode/*`, `codex-auto-review`) intentionally omit fabricated list pricing and surface their real upstream-reported envelope cleanly.
 

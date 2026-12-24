@@ -230,7 +230,22 @@ fn infer_deliverable_kind(format: &str, filename: Option<&str>, mime: Option<&st
     "document".to_owned()
 }
 
-pub(crate) async fn handle_api(
+#[inline(never)]
+pub(crate) fn handle_api<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_api_inner(
+        routes, method, path, headers, body, principal, request_id,
+    ))
+}
+
+async fn handle_api_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -814,7 +829,16 @@ async fn resolve_raw_payload(
 }
 
 /// Unauthenticated read-only viewer for `/public/pages/{token}` and `/public/pages/{token}/raw`.
-pub(crate) async fn handle_public(
+#[inline(never)]
+pub(crate) fn handle_public<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_public_inner(routes, method, path))
+}
+
+async fn handle_public_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,

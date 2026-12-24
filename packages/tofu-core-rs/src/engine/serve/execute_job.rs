@@ -4055,7 +4055,14 @@ fn execute_conversation_attempt(
                     )
                     .with_turn_metadata(Some(model.clone()), proj_provider_id, proj_thinking_depth)
                     .with_recovery_history(resumed_usage, adopted.rolled_back)
-                    .with_initial_background_command_injects(adopted.bg_command_injects),
+                    .with_initial_background_command_injects(adopted.bg_command_injects)
+                    .with_recovered_fallback_and_activity(
+                        adopted.prior_fallback_from,
+                        adopted.prior_fallback_model,
+                        adopted.prior_fallback_kind,
+                        adopted.prior_fallback_reason,
+                        adopted.prior_activity_timeline,
+                    ),
                 );
                 match StorageV2DurableStore::new(
                     Arc::clone(&ctx.client),

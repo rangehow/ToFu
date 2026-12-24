@@ -536,8 +536,47 @@ pub(super) fn running_storage_sha(status: &Value, pid: u32, server_sha: &str) ->
 
 pub(super) fn inspect_live(root: &Path, server_url: &str, supervisor_url: &str) -> LiveSnapshot {
     let mut snap = LiveSnapshot::default();
+    let max_bytes = crate::api_v4::MAX_STREAMING_BUDGET_BYTES as u64;
+    let mgr_current = root.join("data/releases/manager-current/tofu-manager");
+    let mgr_bin = mgr_current.is_file().then_some(mgr_current);
+    let tofu_db_bin = {
+        let target_p = target_dir(root).join("release/tofu-db");
+        if target_p.is_file() {
+            Some(target_p)
+        } else {
+            let slot_p = root.join("data/releases/current/tofu-db");
+            slot_p.is_file().then_some(slot_p)
+        }
+    };
+    snap.has_slot_manager = mgr_bin.is_some();
+    snap.has_tofu_db = tofu_db_bin.is_some();
 
-    if let Ok((200, health)) = http_get_json(server_url, "/api/health") {
+    // Overlap the three loopback HTTP queries with local slot/binary hashing
+    // so live inspection completes in max(single probe) instead of their sum.
+    let (health_res, mgr_health_res, sup_status_res, mgr_sha, db_sha, disk_manifest_sha) =
+        std::thread::scope(|scope| {
+            let h_server = scope.spawn(|| http_get_json(server_url, "/api/health").ok());
+            let h_mgr_health = scope.spawn(|| http_get_json(supervisor_url, "/health").ok());
+            let h_sup_status = scope.spawn(|| project_status(root, supervisor_url));
+            let h_mgr_sha = mgr_bin
+                .as_deref()
+                .map(|p| scope.spawn(move || sha256_file(p).ok()));
+            let h_db_sha = tofu_db_bin
+                .as_deref()
+                .map(|p| scope.spawn(move || sha256_file(p).ok()));
+            let disk_manifest = root.join("static/vite/manifest.json");
+            let disk_sha = sha256_regular_nofollow(&disk_manifest);
+            (
+                h_server.join().ok().flatten(),
+                h_mgr_health.join().ok().flatten(),
+                h_sup_status.join().ok().flatten(),
+                h_mgr_sha.and_then(|h| h.join().ok().flatten()),
+                h_db_sha.and_then(|h| h.join().ok().flatten()),
+                disk_sha,
+            )
+        });
+
+    if let Some((200, health)) = health_res {
         snap.server_up = health.get("ok").and_then(Value::as_bool) == Some(true);
         snap.server_pid = health
             .get("pid")
@@ -562,7 +601,7 @@ pub(super) fn inspect_live(root: &Path, server_url: &str, supervisor_url: &str) 
             .unwrap_or(false);
     }
 
-    if let Ok((200, mgr_health)) = http_get_json(supervisor_url, "/health") {
+    if let Some((200, mgr_health)) = mgr_health_res {
         snap.manager_up = mgr_health.get("ok").and_then(Value::as_bool) == Some(true);
         snap.manager_running_sha = mgr_health
             .pointer("/executable/sha256")
@@ -598,7 +637,7 @@ pub(super) fn inspect_live(root: &Path, server_url: &str, supervisor_url: &str) 
             .map(str::to_owned);
     }
 
-    if let Some(sup_status) = project_status(root, supervisor_url) {
+    if let Some(sup_status) = sup_status_res {
         if let (true, Some(pid), Some(sha)) = (
             snap.server_up,
             snap.server_pid,
@@ -614,7 +653,6 @@ pub(super) fn inspect_live(root: &Path, server_url: &str, supervisor_url: &str) 
             .map(str::to_owned);
     }
 
-    let max_bytes = crate::api_v4::MAX_STREAMING_BUDGET_BYTES as u64;
     let current_slot = root.join("data/releases/current");
     if let Ok(resolved) = fs::canonicalize(&current_slot) {
         snap.has_slot_server = resolved.join("tofu-server").is_file();
@@ -649,41 +687,9 @@ pub(super) fn inspect_live(root: &Path, server_url: &str, supervisor_url: &str) 
         }
     }
 
-    let mgr_current = root.join("data/releases/manager-current/tofu-manager");
-    let mgr_bin = mgr_current.is_file().then_some(mgr_current);
-    let tofu_db_bin = {
-        let target_p = target_dir(root).join("release/tofu-db");
-        if target_p.is_file() {
-            Some(target_p)
-        } else {
-            let slot_p = root.join("data/releases/current/tofu-db");
-            slot_p.is_file().then_some(slot_p)
-        }
-    };
-    snap.has_slot_manager = mgr_bin.is_some();
-    snap.has_tofu_db = tofu_db_bin.is_some();
-    match (mgr_bin.as_deref(), tofu_db_bin.as_deref()) {
-        (Some(mgr_p), Some(db_p)) => {
-            let (mgr_sha, db_sha) = std::thread::scope(|scope| {
-                let h_mgr = scope.spawn(|| sha256_file(mgr_p).ok());
-                let db_sha = sha256_file(db_p).ok();
-                let mgr_sha = h_mgr.join().ok().flatten();
-                (mgr_sha, db_sha)
-            });
-            snap.manager_published_sha = mgr_sha;
-            snap.tofu_db_sha = db_sha;
-        }
-        (Some(mgr_p), None) => {
-            snap.manager_published_sha = sha256_file(mgr_p).ok();
-        }
-        (None, Some(db_p)) => {
-            snap.tofu_db_sha = sha256_file(db_p).ok();
-        }
-        (None, None) => {}
-    }
-
-    let disk_manifest = root.join("static/vite/manifest.json");
-    snap.disk_frontend_manifest_sha = sha256_regular_nofollow(&disk_manifest);
+    snap.manager_published_sha = mgr_sha;
+    snap.tofu_db_sha = db_sha;
+    snap.disk_frontend_manifest_sha = disk_manifest_sha;
     snap.frontend_bundle_present = snap.disk_frontend_manifest_sha.is_some();
     snap
 }

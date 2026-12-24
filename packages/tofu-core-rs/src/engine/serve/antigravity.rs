@@ -72,6 +72,7 @@ pub(super) struct ExternalDispatchRequest<'a> {
     pub approval_policy: &'a str,
     pub executable: &'a str,
     pub options: BTreeMap<String, Value>,
+    pub local_images: Vec<String>,
     pub turn_metadata: BTreeMap<String, Value>,
 }
 
@@ -326,6 +327,7 @@ impl ExternalSessionCoordinator {
                             model: req.model.to_owned(),
                             workspace: req.cwd.to_owned(),
                             approval_policy: req.approval_policy.to_owned(),
+                            local_images: req.local_images.clone(),
                             metadata: req.turn_metadata.clone(),
                         },
                         events,
@@ -398,6 +400,7 @@ impl ExternalSessionCoordinator {
                             model: req.model.to_owned(),
                             workspace: req.cwd.to_owned(),
                             approval_policy: req.approval_policy.to_owned(),
+                            local_images: Vec::new(),
                             metadata: req.turn_metadata.clone(),
                         },
                         &mut |ev| events(&ev),
@@ -499,6 +502,7 @@ impl ExternalSessionCoordinator {
                             model: req.model.to_owned(),
                             workspace: req.cwd.to_owned(),
                             approval_policy: req.approval_policy.to_owned(),
+                            local_images: Vec::new(),
                             metadata: req.turn_metadata.clone(),
                         },
                         events,
@@ -1304,6 +1308,42 @@ fn execute(
     {
         turn_meta.insert("thinking_depth".to_owned(), json!(depth));
     }
+    let staged_images = if driver == "codex_app_server" {
+        let turn_images = messages
+            .iter()
+            .rev()
+            .find(|m| m.role == crate::engine::types::Role::User && !m.is_meta)
+            .map(|m| m.images.as_slice())
+            .unwrap_or(&[]);
+        if turn_images.is_empty() {
+            None
+        } else {
+            Some(
+                super::attachment_input::materialize_owned_local_images(
+                    &ctx.client,
+                    identity.owner_user_id,
+                    &ctx.data_root,
+                    &identity.attempt_id,
+                    turn_images,
+                    cancel,
+                )
+                .map_err(|detail| failure("external_runtime_attachment_unavailable", detail))?,
+            )
+        }
+    } else {
+        None
+    };
+    let mut effective_prompt = prompt.to_owned();
+    if let Some(ref staged) = staged_images {
+        for marker in &staged.dropped_markers {
+            effective_prompt.push_str(marker);
+            effective_full_handoff_text.push_str(marker);
+        }
+    }
+    let local_images = staged_images
+        .as_ref()
+        .map(|s| s.paths.clone())
+        .unwrap_or_default();
     let req = ExternalDispatchRequest {
         driver,
         subscription,
@@ -1312,15 +1352,17 @@ fn execute(
         turn_id: &identity.turn_id,
         cwd,
         model: requested_model,
-        prompt_only: prompt,
+        prompt_only: &effective_prompt,
         full_handoff_text: &effective_full_handoff_text,
         system_prompt: &effective_system_prompt,
         approval_policy: "never",
         executable,
         options,
+        local_images,
         turn_metadata: turn_meta,
     };
     let outcome = default_external_coordinator().dispatch_turn(&req, cancel, events)?;
+    drop(staged_images);
     drop(mode_c_bridge);
     eprintln!(
         "tofu-engine serve: external runtime driver={driver} subscription={subscription} conv={} transition={:?} session={}",
@@ -1365,6 +1407,7 @@ pub(super) fn run_swarm_external_turn(
         approval_policy: "never",
         executable: "",
         options,
+        local_images: Vec::new(),
         turn_metadata: BTreeMap::new(),
     };
     let mut noop = |_: &RuntimeEvent| {};
@@ -2018,13 +2061,27 @@ pub(super) fn run(
                             }),
                         );
                     }
+                    let detail_suffix = err.message.trim();
+                    let reason = if detail_suffix.is_empty() {
+                        format!("free_rotation:{}", verdict.class.as_str())
+                    } else {
+                        format!(
+                            "{}: [local_cli:{subscription}] {detail_suffix}",
+                            verdict.class.as_str()
+                        )
+                        .chars()
+                        .take(super::super::fallback::FALLBACK_REASON_CHAR_LIMIT)
+                        .collect()
+                    };
                     let _ = emit(
                         "model_fallback",
                         json!({
                             "fallbackFrom": candidate_model,
                             "fallbackModel": next_model,
                             "fallbackKind": verdict.class.as_str(),
-                            "fallbackReason": format!("free_rotation:{}", verdict.class.as_str()),
+                            "fallbackReason": reason,
+                            "fromProvider": format!("local_cli:{subscription}"),
+                            "toProvider": format!("local_cli:{subscription}"),
                         }),
                     );
                     let _ = emit(
@@ -2052,13 +2109,26 @@ pub(super) fn run(
                         }),
                     );
                 }
+                let detail_suffix = err.message.trim();
+                let reason = if detail_suffix.is_empty() {
+                    format!("external_cli_failover:{}", verdict.class.as_str())
+                } else {
+                    format!(
+                        "{}: [local_cli:{subscription}] {detail_suffix}",
+                        verdict.class.as_str()
+                    )
+                    .chars()
+                    .take(super::super::fallback::FALLBACK_REASON_CHAR_LIMIT)
+                    .collect()
+                };
                 let _ = emit(
                     "model_fallback",
                     json!({
                         "fallbackFrom": candidate_model,
                         "fallbackModel": native_model,
                         "fallbackKind": verdict.class.as_str(),
-                        "fallbackReason": format!("external_cli_failover:{}", verdict.class.as_str()),
+                        "fallbackReason": reason,
+                        "fromProvider": format!("local_cli:{subscription}"),
                     }),
                 );
                 let _ = emit(
@@ -2500,6 +2570,7 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     approval_policy: "never",
                     executable: &fake_codex,
                     options: BTreeMap::new(),
+                    local_images: Vec::new(),
                     turn_metadata: BTreeMap::new(),
                 },
                 &cancel,
@@ -2550,6 +2621,7 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     approval_policy: "never",
                     executable: &fake_codex,
                     options: BTreeMap::new(),
+                    local_images: Vec::new(),
                     turn_metadata: BTreeMap::new(),
                 },
                 &cancel,
@@ -2578,6 +2650,7 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     approval_policy: "never",
                     executable: &fake_codex,
                     options: BTreeMap::new(),
+                    local_images: Vec::new(),
                     turn_metadata: BTreeMap::new(),
                 },
                 &cancel,
@@ -2605,6 +2678,7 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     approval_policy: "never",
                     executable: &fake_codex,
                     options: BTreeMap::new(),
+                    local_images: Vec::new(),
                     turn_metadata: BTreeMap::new(),
                 },
                 &cancel,
@@ -2638,6 +2712,7 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     approval_policy: "never",
                     executable: &fake_codex,
                     options: BTreeMap::new(),
+                    local_images: Vec::new(),
                     turn_metadata: BTreeMap::new(),
                 },
                 &cancel,
@@ -2666,6 +2741,7 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     approval_policy: "never",
                     executable: &fake_claude,
                     options: claude_opts.clone(),
+                    local_images: Vec::new(),
                     turn_metadata: BTreeMap::new(),
                 },
                 &cancel,
@@ -2708,6 +2784,7 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     approval_policy: "never",
                     executable: &fake_claude,
                     options: claude_opts.clone(),
+                    local_images: Vec::new(),
                     turn_metadata: BTreeMap::new(),
                 },
                 &cancel,
@@ -2733,6 +2810,7 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     approval_policy: "never",
                     executable: &fake_claude,
                     options: claude_opts,
+                    local_images: Vec::new(),
                     turn_metadata: BTreeMap::new(),
                 },
                 &cancel,
@@ -2909,6 +2987,7 @@ done
                     approval_policy: "never",
                     executable: exe,
                     options: BTreeMap::new(),
+                    local_images: Vec::new(),
                     turn_metadata: BTreeMap::new(),
                 },
                 &cancel,
@@ -2936,6 +3015,7 @@ done
                     approval_policy: "never",
                     executable: exe,
                     options: BTreeMap::new(),
+                    local_images: Vec::new(),
                     turn_metadata: BTreeMap::new(),
                 },
                 &cancel,
@@ -3078,6 +3158,7 @@ done
                     approval_policy: "never",
                     executable: stub.to_str().unwrap(),
                     options,
+                    local_images: Vec::new(),
                     turn_metadata: BTreeMap::new(),
                 },
                 &cancel,

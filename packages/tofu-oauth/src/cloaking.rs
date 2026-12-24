@@ -37,9 +37,9 @@ pub const CLAUDE_OAUTH_BETAS: &[&str] = &[
 pub const CLAUDE_TOOLS_BETA: &str = "advanced-tool-use-2025-11-20";
 
 pub const CODEX_ORIGINATOR: &str = "codex-tui";
-pub const CODEX_CLIENT_VERSION: &str = "0.177.4";
+pub const CODEX_CLIENT_VERSION: &str = "0.180.0";
 pub const CODEX_USER_AGENT: &str =
-    "codex-tui/0.177.4 (Mac OS 26.5.0; arm64) iTerm.app/3.6.10 (codex-tui; 0.177.4)";
+    "codex-tui/0.180.0 (Mac OS 26.5.0; arm64) iTerm.app/3.6.10 (codex-tui; 0.180.0)";
 
 fn is_valid_semver_identifiers(segment: &str) -> bool {
     !segment.is_empty()
@@ -90,7 +90,7 @@ pub fn resolve_codex_client_identity(
     codex_home: Option<&str>,
     home_dir: Option<&str>,
 ) -> (String, String) {
-    let base_triple = parse_semver_triple(CODEX_CLIENT_VERSION).unwrap_or((0, 177, 4));
+    let base_triple = parse_semver_triple(CODEX_CLIENT_VERSION).unwrap_or((0, 180, 0));
     let mut best_ver = CODEX_CLIENT_VERSION.to_owned();
     let mut best_triple = base_triple;
 

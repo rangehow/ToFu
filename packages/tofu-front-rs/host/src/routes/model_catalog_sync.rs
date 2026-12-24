@@ -3372,6 +3372,20 @@ mod tests {
             ]
         });
 
+        let oauth_dir = data_dir.join("config").join("oauth");
+        std::fs::create_dir_all(&oauth_dir).unwrap();
+        std::fs::write(
+            oauth_dir.join("codex_models_cache.json"),
+            serde_json::to_vec(&json!({
+                "models": [
+                    {"slug": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra", "supported_in_api": true, "visibility": "list", "priority": 1},
+                    {"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "supported_in_api": true, "visibility": "list", "priority": 2}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
         let store = Arc::new(InMemoryRoutingStore::new(initial_doc));
         let routes = NativeRoutes::with_store(store.clone())
             .with_data_dir(&data_dir)
@@ -3400,14 +3414,13 @@ mod tests {
             assert_eq!(off["priority"], json!(expected_prio), "{oid}");
         }
 
-        // `gpt-6.3-astra` is rejected by the Codex ChatGPT-account endpoint
-        // (400 model_not_found), so `oauth_codex` must NOT surface it; it stays
-        // callable only through official OpenAI API-key routes. The offline
-        // tier bootstrap does surface genuinely reachable Codex models.
-        assert!(!doc["offerings"].as_array().unwrap().iter().any(|o| {
+        // Live Codex cache lists `gpt-6.3-astra` and `gpt-6-luna`, so both
+        // surface on `oauth_codex` alongside `deepseek-v4.1-flash-1214`.
+        assert!(doc["offerings"].as_array().unwrap().iter().any(|o| {
             o["provider_access_id"] == "pa_codex"
                 && o["model"]["creator_id"] == "openai"
                 && o["model"]["model_id"] == "gpt-6.3-astra"
+                && o["enabled"] == true
         }));
         assert!(doc["offerings"].as_array().unwrap().iter().any(|o| {
             o["provider_access_id"] == "pa_codex"
@@ -3421,20 +3434,15 @@ mod tests {
                 && o["model"]["model_id"] == "deepseek-v4.1-flash-1214"
                 && o["enabled"] == true
         }));
-        // `gpt-6.3-astra` is intentionally NOT registered/surfaced through the
-        // offline oauth_codex tier bootstrap; it remains an official OpenAI
-        // API-key model (see `gpt_6_3_astra_and_deepseek...` built-in catalog).
-        assert!(doc["models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|m| m["model_id"] != "gpt-6.3-astra"));
         assert!(doc["models"]
             .as_array()
             .unwrap()
             .iter()
             .any(|m| m["creator_id"] == "openai" && m["model_id"] == "gpt-6-luna"));
-        for (cid, mid) in [("deepseek", "deepseek-v4.1-flash-1214")] {
+        for (cid, mid) in [
+            ("openai", "gpt-6.3-astra"),
+            ("deepseek", "deepseek-v4.1-flash-1214"),
+        ] {
             let m = doc["models"]
                 .as_array()
                 .unwrap()
@@ -4312,7 +4320,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_curated_specs_exclude_unsupported_astra_even_from_stale_cache() {
+    fn codex_curated_specs_surface_live_cache_models_including_astra() {
         let tmp = tempfile::tempdir().unwrap();
         let oauth_dir = tmp.path().join("oauth");
         std::fs::create_dir_all(&oauth_dir).unwrap();
@@ -4332,8 +4340,11 @@ mod tests {
         .unwrap();
         let specs = load_codex_curated_specs(tmp.path(), "pro", false);
         let ids: Vec<&str> = specs.iter().map(|s| s.model_id.as_str()).collect();
-        assert_eq!(ids, vec!["gpt-6-luna", "gpt-5.6-terra"], "{ids:?}");
-        assert!(ids.iter().all(|id| *id != "gpt-6.3-astra"));
+        assert_eq!(
+            ids,
+            vec!["gpt-6.3-astra", "gpt-6-luna", "gpt-5.6-terra"],
+            "{ids:?}"
+        );
 
         // With no cache at all, the offline tier bootstrap also excludes it on
         // both team (the default) and the default plan.

@@ -24,7 +24,21 @@ use tofu_storage_client::trading_archive::{valid_trading_date, ArchiveScan};
 const PATH: &str = "/api/v4/trading/sim/coverage";
 const SECONDS_PER_DAY: i64 = 86_400;
 
-pub(super) async fn handle(
+#[inline(never)]
+pub(super) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, query, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,

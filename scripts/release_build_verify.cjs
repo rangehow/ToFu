@@ -827,13 +827,13 @@ function hasActiveLiteralInSource(content, literal, ranges) {
   return false;
 }
 
-function deriveRoleLiterals(project, dirs, revision, target) {
+function deriveRoleLiterals(project, dirs, revision, target, sharedCaches) {
   const literals = [];
   if (!dirs.length) return { literals, scannedRevisions: 0 };
   const log = git(project, ["log", `-n${SCAN_REVISIONS}`, "--format=%H", revision, "--", ...dirs]);
   if (!log) return { literals, scannedRevisions: 0 };
   const revisions = log.split("\n").map((line) => line.trim()).filter((line) => /^[0-9a-f]{40}$/.test(line));
-  const contentCache = new Map();
+  const contentCache = (sharedCaches && sharedCaches.contentCache) || new Map();
   const contentAt = (revisionSpec, file) => {
     const key = `${revisionSpec}\0${file}`;
     if (contentCache.has(key)) return contentCache.get(key);
@@ -841,7 +841,7 @@ function deriveRoleLiterals(project, dirs, revision, target) {
     contentCache.set(key, text);
     return text;
   };
-  const inactiveRangesCache = new Map();
+  const inactiveRangesCache = (sharedCaches && sharedCaches.inactiveRangesCache) || new Map();
   const inactiveRangesFor = (revisionSpec, file, text) => {
     const key = `${revisionSpec}\0${file}`;
     if (inactiveRangesCache.has(key)) return inactiveRangesCache.get(key);
@@ -849,24 +849,14 @@ function deriveRoleLiterals(project, dirs, revision, target) {
     inactiveRangesCache.set(key, ranges);
     return ranges;
   };
-  let scanned = 0;
-  for (const rev of revisions) {
-    if (literals.length >= target) break;
-    scanned += 1;
-    // `--first-parent` forces a standard 1-parent unified diff (single `+`
-    // prefix against `rev^`) even on merge commits; without it `git show`
-    // emits combined diffs (`++`), whose extra `+` defeated the leading
-    // comment/attribute filter and extracted doc-comment prose as literals.
-    const diff = git(project, [
-      "show", "--first-parent", "--unified=0", "--no-color", "--no-ext-diff", "--no-renames", "--format=%H", rev, "--", ...dirs,
-    ]);
-    if (!diff) continue;
+
+  const scanCommitLines = (rev, lines) => {
     let file = null;
     // One literal per file per revision: three literals from three different
     // commits are three independent witnesses that these bytes were compiled
     // from this history, where three from one hunk are one witness repeated.
     let fileUsed = false;
-    for (const line of diff.split("\n")) {
+    for (const line of lines) {
       if (literals.length >= target) break;
       if (line.startsWith("+++ b/")) {
         file = line.slice(6);
@@ -886,6 +876,19 @@ function deriveRoleLiterals(project, dirs, revision, target) {
       // derived from `/// ... "executing as pid 3683" ...` and, correctly, is not
       // in any binary.
       if (/^\s*(\/\/|\/\*|\*|#\[|#!\[)/.test(codeLine)) continue;
+      // Extract candidate prose literals BEFORE invoking `git cat-file`: most
+      // added Rust lines carry no prose literal, so skipping them avoids
+      // hundreds of redundant blob reads.
+      const candidates = literalsOnLine(codeLine).filter(
+        (literal) =>
+          !literals.some(
+            (chosen) =>
+              chosen.literal === literal ||
+              chosen.literal.includes(literal) ||
+              literal.includes(chosen.literal),
+          ),
+      );
+      if (candidates.length === 0) continue;
       const content = contentAt(rev, file);
       const headContent = rev === revision ? content : contentAt(revision, file);
       // Skip files deleted before `revision`: their literals cannot exist in
@@ -893,9 +896,7 @@ function deriveRoleLiterals(project, dirs, revision, target) {
       if (headContent === null) continue;
       // `refs` naming a file the diff says was added: fine, there is no parent
       // version, so every literal on the line is new.
-      for (const literal of literalsOnLine(codeLine)) {
-        if (literals.some((chosen) => chosen.literal === literal)) continue;
-        if (literals.some((chosen) => chosen.literal.includes(literal) || literal.includes(chosen.literal))) continue;
+      for (const literal of candidates) {
         if (content !== null && insideInactiveCfg(content, literal, inactiveRangesFor(rev, file, content))) continue;
         // Must still exist in active compiled source at `revision` (not deleted
         // or moved into `#[cfg(test)]` by a later commit).
@@ -909,6 +910,62 @@ function deriveRoleLiterals(project, dirs, revision, target) {
         break;
       }
     }
+  };
+
+  // Fetch 1-parent unified diffs in exponentially growing batches starting at
+  // `target` (standard exponential search; zero tuning knobs). Most roles hit
+  // `target` within the first 1-6 commits in a single `git show` subprocess
+  // instead of spawning one process per revision, while preserving identical
+  // commit order and `scannedRevisions` accounting.
+  const COMMIT_MARKER = "__TOFU_VERIFY_COMMIT__:";
+  let scanned = 0;
+  let offset = 0;
+  let batchSize = Math.max(1, target);
+  while (offset < revisions.length && literals.length < target) {
+    const batch = revisions.slice(offset, offset + batchSize);
+    offset += batch.length;
+    batchSize *= 2;
+    // `--first-parent` forces a standard 1-parent unified diff (single `+`
+    // prefix against `rev^`) even on merge commits; without it `git show`
+    // emits combined diffs (`++`), whose extra `+` defeated the leading
+    // comment/attribute filter and extracted doc-comment prose as literals.
+    const diff = git(project, [
+      "show", "--first-parent", "--unified=0", "--no-color", "--no-ext-diff", "--no-renames",
+      `--format=${COMMIT_MARKER}%H`, ...batch, "--", ...dirs,
+    ]);
+    if (!diff) {
+      scanned += batch.length;
+      continue;
+    }
+    const allLines = diff.split("\n");
+    let nextExpected = 0;
+    let currentRev = null;
+    let currentLines = [];
+    for (const line of allLines) {
+      if (
+        nextExpected < batch.length &&
+        line.startsWith(COMMIT_MARKER) &&
+        line.slice(COMMIT_MARKER.length) === batch[nextExpected]
+      ) {
+        if (currentRev !== null) {
+          scanned += 1;
+          scanCommitLines(currentRev, currentLines);
+          if (literals.length >= target) {
+            currentRev = null;
+            break;
+          }
+        }
+        currentRev = batch[nextExpected];
+        nextExpected += 1;
+        currentLines = [];
+        continue;
+      }
+      if (currentRev !== null) currentLines.push(line);
+    }
+    if (currentRev !== null && literals.length < target) {
+      scanned += 1;
+      scanCommitLines(currentRev, currentLines);
+    }
   }
   return { literals, scannedRevisions: scanned };
 }
@@ -918,10 +975,11 @@ function deriveRoleLiterals(project, dirs, revision, target) {
 // witness is still measured against each artifact's own bytes.
 function literalDeriver(project, revision) {
   const history = new Map();
+  const sharedCaches = { contentCache: new Map(), inactiveRangesCache: new Map() };
   return (dirs) => {
     const key = JSON.stringify(dirs);
     if (!history.has(key)) {
-      history.set(key, deriveRoleLiterals(project, dirs, revision, LITERAL_TARGET));
+      history.set(key, deriveRoleLiterals(project, dirs, revision, LITERAL_TARGET, sharedCaches));
     }
     return history.get(key);
   };

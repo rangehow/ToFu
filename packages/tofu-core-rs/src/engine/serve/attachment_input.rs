@@ -858,6 +858,186 @@ fn verify_source_file(file: std::fs::File, size: u64, digest: &str) -> Resolutio
     Resolution::Ready(bytes)
 }
 
+/// Verified image files materialized into a private attempt-scoped directory
+/// for external runtimes that read local image paths (e.g. Codex `localImage`).
+/// Automatically removed on drop so no copy outlives the Turn.
+pub(super) struct MaterializedLocalImages {
+    dir: Option<std::path::PathBuf>,
+    pub(super) paths: Vec<String>,
+    pub(super) dropped_markers: Vec<String>,
+}
+
+impl Drop for MaterializedLocalImages {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn image_extension_for_mime(mime: &str) -> &'static str {
+    match mime {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    }
+}
+
+/// Verify each owned image attachment through the same Knowledge owner/scope/
+/// SHA-256/MIME authority as [`OwnedAttachmentProvider`] and materialize the
+/// verified bytes into a `0o700` attempt-scoped scratch directory.
+#[cfg(unix)]
+pub(super) fn materialize_owned_local_images(
+    client: &StorageV2Client,
+    owner: u64,
+    data_root: &Path,
+    attempt_id: &str,
+    images: &[MessageImage],
+    cancel: &CancelToken,
+) -> Result<MaterializedLocalImages, String> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    if images.is_empty() {
+        return Ok(MaterializedLocalImages {
+            dir: None,
+            paths: Vec::new(),
+            dropped_markers: Vec::new(),
+        });
+    }
+    let owner_i64 = i64::try_from(owner).map_err(|_| {
+        Fatal::UnaddressableOwner
+            .detail(MediaKind::Image)
+            .to_owned()
+    })?;
+    let safe_attempt: String = attempt_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(64)
+        .collect();
+    let nonce = super::random_hex(8);
+    let base_dir = data_root
+        .join("scratch")
+        .join("ext-images")
+        .join(format!("u{owner}"))
+        .join(format!(
+            "{}-{nonce}",
+            if safe_attempt.is_empty() {
+                "attempt"
+            } else {
+                &safe_attempt
+            }
+        ));
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder
+        .create(&base_dir)
+        .map_err(|e| format!("failed to prepare local image staging directory: {e}"))?;
+
+    let mut out = MaterializedLocalImages {
+        dir: Some(base_dir.clone()),
+        paths: Vec::with_capacity(images.len()),
+        dropped_markers: Vec::new(),
+    };
+    for (idx, image) in images.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err("cancelled while resolving image attachments".to_owned());
+        }
+        let verified = if image.is_ephemeral_tool() {
+            image.clone()
+        } else {
+            match resolve_image_reference(
+                image.reference(),
+                |id| retained_record(client, owner, id),
+                |record, size, digest| {
+                    let Some(stored_name) = record["stored_name"].as_str() else {
+                        return Resolution::Stale {
+                            cause: Stale::SourceMissing,
+                        };
+                    };
+                    let Ok(file) =
+                        tofu_knowledge_studio::knowledge::source_files::open_document_source(
+                            data_root,
+                            owner_i64,
+                            stored_name,
+                        )
+                    else {
+                        return Resolution::Stale {
+                            cause: Stale::SourceMissing,
+                        };
+                    };
+                    verify_source_file(file, size, digest)
+                },
+            ) {
+                Resolution::Ready(img) => img,
+                Resolution::Stale { cause } => {
+                    let dropped = DroppedAttachment {
+                        kind: MediaKind::Image,
+                        attachment_id: image.reference().attachment_id().to_owned(),
+                        message_index: 0,
+                        cause: Skip::Stale(cause),
+                    };
+                    eprintln!("{}", dropped.log_line());
+                    out.dropped_markers.push(dropped.marker());
+                    continue;
+                }
+                Resolution::Corrupt { cause } => {
+                    let dropped = DroppedAttachment {
+                        kind: MediaKind::Image,
+                        attachment_id: image.reference().attachment_id().to_owned(),
+                        message_index: 0,
+                        cause: Skip::Corrupt(cause),
+                    };
+                    eprintln!("{}", dropped.log_line());
+                    out.dropped_markers.push(dropped.marker());
+                    continue;
+                }
+                Resolution::Fatal { reason } => {
+                    return Err(reason.detail(MediaKind::Image).to_owned());
+                }
+            }
+        };
+        let Some(bytes) = verified.bytes() else {
+            continue;
+        };
+        let ext = image_extension_for_mime(verified.mime().unwrap_or("image/png"));
+        let file_path = base_dir.join(format!("img_{idx}.{ext}"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file_path)
+            .map_err(|e| format!("failed to write staged local image: {e}"))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("failed to write staged local image bytes: {e}"))?;
+        if let Some(path_str) = file_path.to_str() {
+            out.paths.push(path_str.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(not(unix))]
+pub(super) fn materialize_owned_local_images(
+    _client: &StorageV2Client,
+    _owner: u64,
+    _data_root: &Path,
+    _attempt_id: &str,
+    images: &[MessageImage],
+    _cancel: &CancelToken,
+) -> Result<MaterializedLocalImages, String> {
+    if images.is_empty() {
+        return Ok(MaterializedLocalImages {
+            dir: None,
+            paths: Vec::new(),
+            dropped_markers: Vec::new(),
+        });
+    }
+    Err(Fatal::HostCannotRead.detail(MediaKind::Image).to_owned())
+}
+
 #[cfg(unix)]
 fn read_verified_bytes(file: std::fs::File, size: u64, digest: &str) -> Option<Vec<u8>> {
     if file.metadata().ok()?.len() != size {

@@ -795,6 +795,7 @@ pub(super) fn call_local_cli_model_json(
         model: cand.wire_model_id.clone(),
         workspace: cwd_str,
         approval_policy: "never".to_string(),
+        local_images: Vec::new(),
         metadata: BTreeMap::new(),
     };
     let turn_res = runtime.run_turn(&session, &turn_req, &mut |_| {});

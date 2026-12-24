@@ -102,7 +102,22 @@ pub(crate) fn claims_read(method: &Method, path: &str) -> bool {
     matches!(method, &Method::GET | &Method::HEAD) && match_route(path).is_some()
 }
 
-pub(crate) async fn handle(
+#[inline(never)]
+pub(crate) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    headers: &'a HeaderMap,
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, query, headers, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -798,6 +813,10 @@ async fn unavailable_local_cli_connections(
                         ok
                     }
                 }
+                // Subscriptions with direct native OAuth HTTP (`oauth_codex`,
+                // `oauth_claude`) are served natively rather than bridged
+                // through an external CLI subprocess in chat routing.
+                "codex" | "claude" => false,
                 other => {
                     if let Some(spec) =
                         tofu_agent_runtime::registry::find_spec_by_subscription(other)
@@ -1115,14 +1134,19 @@ async fn handle_get_model_routing(
 /// because `load_model_routing_row` runs before the cache lookup and
 /// `server_config` needs `subscription_accounts`, which projection strips).
 /// Returns `None` for non-empty tenants or when loading/validation fails.
-pub(super) async fn handle_get_model_routing_with_raw(
-    routes: &NativeRoutes,
-    method: &Method,
-    headers: &HeaderMap,
-    principal: Option<&AuthContext>,
-    request_id: &str,
-) -> (Option<Response<BoxBody>>, Option<Value>) {
-    handle_get_model_routing_inner(routes, method, headers, principal, request_id, true).await
+#[inline(never)]
+pub(super) fn handle_get_model_routing_with_raw<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    headers: &'a HeaderMap,
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = (Option<Response<BoxBody>>, Option<Value>)> + Send + 'a>,
+> {
+    Box::pin(handle_get_model_routing_inner(
+        routes, method, headers, principal, request_id, true,
+    ))
 }
 
 async fn handle_get_model_routing_inner(

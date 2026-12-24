@@ -154,6 +154,14 @@ pub(super) async fn read_cached_external_cli_models(
 /// `codex`, `claude`, `qwen`, `kiro`, `copilot`, `gemini`) into
 /// `GET /api/v4/server-config` without ever spawning a CLI subprocess on the
 /// read path.
+/// Subscriptions that ToFu already serves directly via native OAuth HTTP
+/// (`oauth_codex`, `oauth_claude`) stay on native OAuth for chat turns instead
+/// of advertising duplicate external-CLI chat routes (Antigravity and OpenCode
+/// have no native subscription HTTP API, so their CLI bridges remain active).
+fn local_cli_subscription_uses_native_oauth(subscription: &str) -> bool {
+    matches!(subscription.trim(), "codex" | "claude")
+}
+
 pub(super) async fn extra_external_cli_runtime_catalogs(
     routes: &NativeRoutes,
     principal: Option<&AuthContext>,
@@ -173,6 +181,7 @@ pub(super) async fn extra_external_cli_runtime_catalogs(
                 !spec.executable.is_empty()
                     && spec.subscription != "antigravity"
                     && spec.subscription != "opencode"
+                    && !local_cli_subscription_uses_native_oauth(spec.subscription)
                     && registry::find_cli_executable(spec).is_some()
             })
             .collect()
@@ -717,7 +726,9 @@ async fn build_external_clis_inventory(
             .ext_cli_probes
             .external_cli_status(routes, spec, force_refresh)
             .await;
-        if result.get("state").and_then(Value::as_str) == Some("ready") {
+        if result.get("state").and_then(Value::as_str) == Some("ready")
+            && !local_cli_subscription_uses_native_oauth(spec.subscription)
+        {
             if let Some(models) = result.get("models").and_then(Value::as_array) {
                 if !models.is_empty() {
                     sync_local_cli_catalog_into_authority(
@@ -1577,7 +1588,23 @@ fn read_legacy_agent_id(routes: &NativeRoutes, owner_user_id: i64) -> String {
     candidate.clone()
 }
 
-pub(crate) async fn handle(
+#[inline(never)]
+pub(crate) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, query, headers, body, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -1775,7 +1802,9 @@ pub(crate) async fn handle(
             .external_cli_status(routes, spec, refresh)
             .await;
         let mut synced = false;
-        if status.get("state").and_then(Value::as_str) == Some("ready") {
+        if status.get("state").and_then(Value::as_str) == Some("ready")
+            && !local_cli_subscription_uses_native_oauth(spec.subscription)
+        {
             if let Some(models) = status.get("models").and_then(Value::as_array) {
                 if !models.is_empty() {
                     sync_local_cli_catalog_into_authority(

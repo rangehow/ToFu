@@ -29,7 +29,21 @@ pub trait TradingProviderHistoryPort: Send + Sync {
     fn history(&self, owner: u64, request: HistoryQuery) -> ProviderHistoryFuture<'_>;
 }
 
-pub(super) async fn handle(
+#[inline(never)]
+pub(super) fn handle<'a>(
+    routes: &'a NativeRoutes,
+    method: &'a Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    principal: Option<&'a AuthContext>,
+    request_id: &'a str,
+) -> crate::routes::DispatchFuture<'a> {
+    Box::pin(handle_inner(
+        routes, method, path, query, principal, request_id,
+    ))
+}
+
+async fn handle_inner(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,

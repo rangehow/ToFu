@@ -1165,6 +1165,17 @@ const _nativeTurnRenderers = createLazyClassicConversationRenderers({
       delete finishProjection.fallbackFrom;
       delete finishProjection.fallbackReason;
       delete finishProjection.fallbackKind;
+    } else if (!finishProjection.fallbackModel && turn.metadata.fallback?.model) {
+      finishProjection.fallbackModel = turn.metadata.fallback.model;
+      if (turn.metadata.fallback.from) {
+        finishProjection.fallbackFrom = turn.metadata.fallback.from;
+      }
+      if (turn.metadata.fallback.reason) {
+        finishProjection.fallbackReason = turn.metadata.fallback.reason;
+      }
+      if (turn.metadata.fallback.kind) {
+        finishProjection.fallbackKind = turn.metadata.fallback.kind;
+      }
     }
     const html = renderFinishInfo(finishProjection, turn.turnId);
     if (!html) return '';

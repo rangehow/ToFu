@@ -297,6 +297,7 @@ impl AcpRuntime {
             model: String::new(),
             workspace: workspace.clone(),
             approval_policy: "never".into(),
+            local_images: Vec::new(),
             metadata: BTreeMap::new(),
         };
         request.validate()?;
@@ -1575,6 +1576,7 @@ done"#,
             model: "m-2".into(),
             workspace: dir.path().to_string_lossy().into_owned(),
             approval_policy: "never".into(),
+            local_images: Vec::new(),
             metadata: BTreeMap::new(),
         };
         let res = rt
@@ -1854,6 +1856,7 @@ done"#,
             model: String::new(),
             workspace: dir.path().to_string_lossy().into_owned(),
             approval_policy: "on-request".into(),
+            local_images: Vec::new(),
             metadata: BTreeMap::new(),
         };
         let res = rt
@@ -1955,6 +1958,7 @@ done"#,
                     model: "m-fast".into(),
                     workspace: dir.path().to_string_lossy().into_owned(),
                     approval_policy: "never".into(),
+                    local_images: Vec::new(),
                     metadata: BTreeMap::new(),
                 },
                 &mut |_| {},

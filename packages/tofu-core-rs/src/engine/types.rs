@@ -157,6 +157,13 @@ impl MessageImage {
         }
     }
 
+    pub(crate) fn mime(&self) -> Option<&'static str> {
+        match self {
+            Self::Reference(_) => None,
+            Self::Verified(image) => Some(image.mime),
+        }
+    }
+
     pub(super) fn data_uri(&self) -> Option<&str> {
         match self {
             Self::Reference(_) => None,

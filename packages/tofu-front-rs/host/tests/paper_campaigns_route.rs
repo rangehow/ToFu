@@ -271,6 +271,14 @@ async fn discovers_conversation_acl_papers_auto_collects_and_bundles_zip_and_dir
         "ACL-5 Reasoning Stop",
         "ACL 2027",
     );
+    // Ephemeral worker assignment worktree with a duplicated copy of Para-A must be ignored
+    // so worker conversations never duplicate real papers or bloat discovery latency.
+    let worker_wt = tmp.path().join("data/worktrees/asgn-deadbeef1234");
+    write_acl_paper(
+        &worker_wt.join("paper/acl2027"),
+        "Para-A ACL Paper (Worker Copy)",
+        "ACL 2027",
+    );
 
     let store = Arc::new(MockCampaignStore::new(
         vec![(
@@ -293,6 +301,12 @@ async fn discovers_conversation_acl_papers_auto_collects_and_bundles_zip_and_dir
                     .join("acl3_tool_disclosure")
                     .to_string_lossy()
                     .into_owned(),
+            ),
+            // Internal worker assignment worktree conversation must be excluded.
+            (
+                42,
+                "conv-worker-asgn".to_owned(),
+                worker_wt.to_string_lossy().into_owned(),
             ),
         ],
     ));

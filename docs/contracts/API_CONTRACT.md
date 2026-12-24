@@ -276,7 +276,7 @@ clients. A construction failure returns HTTP 500 with a JSON error.
 
 `contracts/api_v1.yaml` (OpenAPI 3.1) is the generated full OpenAPI document.
 Never edit it directly. Its two hand-authored sources are
-`contracts/api_v1.paths.yaml` (paths, parameters, request/response documents and
+`contracts/api_v1_paths/` (paths, parameters, request/response documents and
 descriptions) and
 `packages/tofu-api-contracts/src/openapi_components.rs` (schemas, responses,
 parameters and security schemes). Route registration metadata (method,
@@ -2047,7 +2047,7 @@ classified `code` label (see
 
 1. Define the route registration (method, rule, transport, scopes, owner,
    handler) in the owning module under `packages/tofu-api-contracts/src/route_registry/`. Add the OpenAPI
-   operation to `contracts/api_v1.paths.yaml`; add any new schema to
+   operation to `contracts/api_v1_paths/`; add any new schema to
    `packages/tofu-api-contracts/src/openapi_components.rs`. Run `make contracts` to
    render `api_v1.yaml`, the endpoint index and Rust operation types.
 2. Register the method in the owning module under

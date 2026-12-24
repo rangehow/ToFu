@@ -203,7 +203,7 @@ endpoint and the behavior a production request actually reaches:
   match an explicit allowlist; a new deferred URL must become a typed route or
   document its non-API owner.
 - `tofu-xtask contracts` renders `contracts/api_v1.yaml` from
-  `contracts/api_v1.paths.yaml` plus
+  `contracts/api_v1_paths/` plus
   `packages/tofu-api-contracts/src/openapi_components.rs`, and generates
   `OPERATIONS` plus the endpoint index from
   `packages/tofu-api-contracts/src/route_registry.rs`.

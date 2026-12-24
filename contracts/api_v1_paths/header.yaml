@@ -1,0 +1,35 @@
+# Hand-authored OpenAPI 3.1 header and domain path shards.
+# Domain path shards live in contracts/api_v1_paths/*.yaml (ordered by
+# contracts/api_v1_paths/manifest.json); components live in
+# packages/tofu-api-contracts/src/openapi_components.rs; route registration
+# lives in packages/tofu-api-contracts/src/route_registry.rs. `make contracts`
+# renders the full contracts/api_v1.yaml from these sources.
+openapi: 3.1.0
+x-tofu-contract: tofu.api-contract/v1
+x-tofu-api-major: 4
+x-tofu-scope: first-party; optional plugin routes are owned by their packages
+info:
+  title: Tofu API
+  version: 4.0.0
+  description: 'Tofu is a self-hosted AI assistant. This OpenAPI spec covers three surfaces:
+
+
+    * `/api/v4/*` — Tofu-native API. Stable, versioned, fully expressive (tool streams, plan/critic verdicts,
+    swarm, paper, translate, scheduler, memory, MCP, trading).
+
+    * `/v1/chat/completions`, `/v1/models`, `/v1/embeddings` — OpenAI-compatible adapter. Use any OpenAI
+    SDK by pointing `base_url` at this server.
+
+    * `/v1/messages` — Anthropic Messages API adapter. Use the Anthropic SDK by pointing `base_url` at
+    this server.
+
+
+    Auth: `Authorization: Bearer tofu_live_…` for headless callers; the browser UI uses the same key through
+    an HttpOnly cookie. See [`docs/contracts/HEADLESS_API.md`](/docs/contracts/HEADLESS_API.md) for the
+    full guide.'
+servers:
+- url: /
+  description: Same-origin
+security:
+- bearerAuth: []
+paths:

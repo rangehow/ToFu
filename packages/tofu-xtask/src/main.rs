@@ -117,7 +117,7 @@ fn read(root: &Path, relative: &str) -> Result<String, String> {
 }
 
 fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
-    let api_paths = read(root, api_v1::PATHS_CONTRACT)?;
+    let api_paths = api_v1::load_paths_source(root)?;
     let api = api_v1::load_with_components(&api_paths)?;
     let events = events::load(&read(root, events::CONTRACT)?)?;
     let storage_ops = storage_operations::load(&read(root, storage_operations::CONTRACT)?)?;

@@ -328,12 +328,8 @@ pub fn lint_academic_prose(section_id: &str, latex: &str) -> Vec<String> {
         ));
     }
 
-    // 7. Raw Unicode em-dash in LaTeX prose (should use `---` or crisp punctuation, and avoid dash overuse).
-    if prose.contains('\u{2014}') {
-        findings.push(
-            "raw Unicode em-dash (—) in LaTeX prose; use concise punctuation or LaTeX `---` sparingly"
-                .to_string(),
-        );
+    if !is_appendix_section_id(&sid) {
+        lint_reader_load(latex, &mut findings);
     }
 
     // 8. Additive transition stuffing (empirically 0.01–0.37/1k words each across 30 real
@@ -372,6 +368,56 @@ pub fn lint_academic_prose(section_id: &str, latex: &str) -> Vec<String> {
     }
 
     findings
+}
+
+fn lint_reader_load(latex: &str, findings: &mut Vec<String>) {
+    static EXCLUDED: OnceLock<Regex> = OnceLock::new();
+    static DASH: OnceLock<Regex> = OnceLock::new();
+    static FORMAL: OnceLock<Regex> = OnceLock::new();
+    static INLINE: OnceLock<Regex> = OnceLock::new();
+    let clean = strip_tex_comments_only(latex);
+    let body = clean
+        .split_once(r"\begin{document}")
+        .map_or(clean.as_str(), |(_, body)| body);
+    let body = appendix_boundary().split(body).next().unwrap_or_default();
+    let body = EXCLUDED.get_or_init(|| Regex::new(r"(?s)\\begin\{(?:tabularx?|longtable|verbatim|lstlisting|minted|tikzpicture|thebibliography)\*?\}.*?\\end\{(?:tabularx?|longtable|verbatim|lstlisting|minted|tikzpicture|thebibliography)\*?\}|\\(?:url|cite\w*|ref|texttt|includegraphics)\s*\{[^{}]*\}|\$\$.*?\$\$").unwrap()).replace_all(body, " ");
+    let inline = INLINE.get_or_init(|| Regex::new(r"(?s)\\\(.*?\\\)|\$[^$]+\$").unwrap());
+    let prose = prose_only_view(&body);
+    let dash = DASH.get_or_init(|| Regex::new(r"—|---|\\textemdash\b").unwrap());
+    if let Some(hit) = dash.find(&inline.replace_all(&prose, " ")) {
+        let spelling = if hit.as_str() == "—" {
+            "raw Unicode em-dash"
+        } else {
+            "TeX em-dash"
+        };
+        findings.push(format!("[prose_em_dash] {spelling} in prose. State the claim directly. Split the aside or list into another sentence instead of changing dash encoding."));
+    }
+    // Review local symbol runs, not a paper-wide equation quota.
+    let formal = FORMAL.get_or_init(|| Regex::new(r"(?s)\\begin\{(theorem|lemma|proposition|corollary|thm|prop)\*?\}(.*?)\\end\{(?:theorem|lemma|proposition|corollary|thm|prop)\*?\}").unwrap());
+    for cap in formal.captures_iter(&body) {
+        let spans = inline.find_iter(&cap[2]).count();
+        let explanation = inline.replace_all(&cap[2], " ");
+        let words = count_prose_words(&explanation);
+        let symbols = inline
+            .find_iter(&cap[2])
+            .map(|m| m.as_str().chars().count() - 2)
+            .sum::<usize>();
+        if spans > 1
+            && (spans >= words
+                || (words > CCFA_MEDIAN_SENTENCE_WORDS && symbols > explanation.chars().count()))
+        {
+            findings.push(format!("[dense_formal_statement] {} has {spans} inline expressions among {words} prose words. Explain the consequence with a worked case, keep necessary assumptions and the central bound, and link the full statement and derivation in the appendix.", &cap[1]));
+            break;
+        }
+    }
+}
+
+fn appendix_boundary() -> &'static Regex {
+    static BOUNDARY: OnceLock<Regex> = OnceLock::new();
+    BOUNDARY.get_or_init(|| {
+        Regex::new(r"\\appendix\b|\\begin\s*\{appendix\}|\\label\s*\{tofu-pipeline-body-end\}")
+            .unwrap()
+    })
 }
 
 fn strip_tables_figures_and_leadin_bold(latex: &str) -> String {
@@ -626,7 +672,6 @@ pub fn audit_manuscript_layout(
     page_limit: u64,
     total_body_words: usize,
 ) -> (usize, usize, Vec<Value>) {
-    static RE_APP_SPLIT: OnceLock<Option<Regex>> = OnceLock::new();
     static RE_TABLE_ENV: OnceLock<Option<Regex>> = OnceLock::new();
     static RE_TABULAR: OnceLock<Option<Regex>> = OnceLock::new();
     static RE_SPAN: OnceLock<Option<Regex>> = OnceLock::new();
@@ -634,11 +679,6 @@ pub fn audit_manuscript_layout(
     static RE_BREAK: OnceLock<Option<Regex>> = OnceLock::new();
     static RE_LBL: OnceLock<Option<Regex>> = OnceLock::new();
 
-    let re_app = RE_APP_SPLIT
-        .get_or_init(|| {
-            opt_re(r"\\appendix\b|\\begin\s*\{appendix\}|\\label\s*\{tofu-pipeline-body-end\}")
-        })
-        .as_ref();
     let re_table = RE_TABLE_ENV
         .get_or_init(|| opt_re(r"\\begin\s*\{(table\*?)\}"))
         .as_ref();
@@ -691,7 +731,7 @@ pub fn audit_manuscript_layout(
 
         if is_appendix_section_id(&sid) {
             app_figs += count_figures_in_slice(&stripped);
-        } else if let Some(m) = re_app.and_then(|re| re.find(&stripped)) {
+        } else if let Some(m) = appendix_boundary().find(&stripped) {
             main_figs += count_figures_in_slice(&stripped[..m.start()]);
             app_figs += count_figures_in_slice(&stripped[m.end()..]);
         } else if sid != "abstract" {
@@ -1054,7 +1094,7 @@ pub fn section_writing_blueprint(section_id: &str, venue_label: &str) -> String 
             "Make the mechanism reproducible. Define inputs, outputs and notation, then work through the simplest revealing case before generalizing. Show exactly which operation changes relative to the strongest alternative and what is lost if it is removed. Use equations where they sharpen the explanation. State assumptions and cost. Include a theorem only when you can justify it."
         }
         "experiments" => {
-            "Organize paragraphs by the scientific question answered, NOT as a table-to-text experiment log (22-paper Best/Oral median is 4.3 numbers per 100 words in Experiments prose — NEVER recite every table cell or chain 10+ inline `a -> b` transitions and p-values in prose!). Verify before drafting that main backbones are current-generation same-scale models (not superseded local cache leftovers like Gemma-2/Qwen2.5/Llama-3.1) and that classic datasets are paired with at least one contemporary peer benchmark from the past 18–24 months. Lead each paragraph with the analytical insight and causal mechanism, cite 1–2 anchor numbers to prove the point, and let clean 1-method-per-row booktabs tables and full-width pure-vector figures carry the full matrix. Report reversals, null results, distinguishing ablations, and measured cost honestly. For temporal novelty, distinguish source publication from redirect creation, edits and retrieval. Never turn correlation into a causal explanation."
+            "Organize paragraphs by the scientific question answered, NOT as a table-to-text experiment log (22-paper Best/Oral median is 4.3 numbers per 100 words in Experiments prose — NEVER recite every table cell or chain 10+ inline `a -> b` transitions and p-values in prose!). Verify before drafting that main backbones are current-generation same-scale models (not superseded local cache leftovers like Gemma-2/Qwen2.5/Llama-3.1) and that classic datasets are paired with at least one contemporary peer benchmark from the past 18–24 months. Lead each paragraph with the analytical insight and causal mechanism, cite 1–2 anchor numbers to prove the point, and give each main table one comparison. Group outcomes separately from costs, align decimals, put units and direction in headers, define uncertainty once, and highlight only the decisive contrast. Retain strongest baselines and adverse tradeoffs. Link the full matrix and secondary diagnostics in the appendix. Report reversals, null results, distinguishing ablations, and measured cost honestly. For temporal novelty, distinguish source publication from redirect creation, edits and retrieval. Never turn correlation into a causal explanation."
         }
         "limitations" | "limitation" => {
             if crate::research::venue::venue_is_acl_family(venue) {
@@ -1088,6 +1128,7 @@ pub fn section_writing_blueprint(section_id: &str, venue_label: &str) -> String 
         ""
     };
     let human_layout_note = "\nHuman-reader narrative & layout discipline:\n\
+         - Write one claim per sentence. Split em-dash asides and long inventories into direct sentences. Explain the intuition and scope before notation. Keep essential assumptions and results visible; cross-reference full derivations and auxiliary lemmas in the appendix.\n\
          - Lead every section with the intuitive reader takeaway, crisp topic sentences, and clean visual hierarchy; never read like a bureaucratic audit log (move file paths, SHA256 hashes, macro counts, and checkout inventories into a concise reproducibility note or appendix).\n\
          - Keep flagship conceptual, method, and headline result figures inside the main body (never banish all figures to the appendix); size wide `figure*` floats to share a page with text (`[t]`/`[tb]`, height compact enough for `\\dbltopfraction`) so LaTeX does not defer them past References.\n\
          - Avoid lonely single-float pages (avoid bare `[p]`, pair complementary floats, tune `\\floatpagefraction`/`\\dbltopfraction`) and avoid isolated skinny tables surrounded by whitespace (use single-column `table`, pair consecutive narrow tables side-by-side in `minipage`s inside one `table*`, or use `tabularx`/`tabular*` with `\\extracolsep{\\fill}`).";
@@ -1135,6 +1176,24 @@ pub fn ccfa_critique_checklist() -> Vec<(&'static str, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reader_first_body_and_appendix() {
+        let dense = r"\begin{theorem}Let $G=(V,E)$, $x\in V$, $p>0$, $y=f(x)$, $d>0$, $a=1$, $b=2$, $c=3$. Then $y>0$.\end{theorem}";
+        for dash in ["—", "---", r"\textemdash{}"] {
+            let text = format!("We tested{dash}on five tasks{dash}the method. {dense}");
+            let issues = lint_academic_prose("main", &text).join(" ");
+            assert!(issues.contains("prose_em_dash"), "{issues}");
+            assert!(issues.contains("dense_formal_statement"), "{issues}");
+        }
+        let clean = format!(
+            r"In 2024--2026, $x---y$ held. % ---
+\begin{{theorem}}Every path ends at $v$.\end{{theorem}}
+\begin{{tabular}}{{lc}}A & ---\end{{tabular}}\appendix {dense}"
+        );
+        assert!(lint_academic_prose("main", &clean).is_empty());
+        assert!(lint_academic_prose("appendix", dense).is_empty());
+    }
 
     #[test]
     fn lint_allows_calibrated_hedging_and_clean_ccfa_prose() {

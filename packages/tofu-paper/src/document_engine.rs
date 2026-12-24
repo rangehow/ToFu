@@ -918,6 +918,32 @@ pub fn booktabs_table_quality_audit_in_project<'a>(
             ));
         }
 
+        // Scope repeated units to a single column of a single wide comparison.
+        static ESTIMATE_UNIT: OnceLock<Regex> = OnceLock::new();
+        let unit = ESTIMATE_UNIT.get_or_init(|| Regex::new(r"(?:\\pm|±)\s*\$?\s*[0-9.]+[\s$}]*(?:\\,)?\s*(?:\\(?:mathrm|text)\{)?(ms|s|sec|min|ns|us)[\s$}]*$").unwrap());
+        let active = strip_unescaped_comments(tex);
+        for spec in tab_re.captures_iter(&active) {
+            let tab = spec.get(0).unwrap();
+            if count_tabular_columns(&spec[1]) < 5 {
+                continue;
+            }
+            let Some((body, _)) = active[tab.end()..].split_once(r"\end{tabular") else {
+                continue;
+            };
+            let mut seen = std::collections::HashSet::new();
+            let mut reported = std::collections::HashSet::new();
+            for row in body.split(r"\\") {
+                for (column, cell) in row.split('&').enumerate().skip(1) {
+                    if let Some(caps) = unit.captures(cell) {
+                        let suffix = caps.get(1).unwrap().as_str();
+                        if !seen.insert((column, suffix)) && reported.insert(column) {
+                            errors.push(format!("table {name:?}: [table_repeated_estimate_unit] column {} repeats {suffix} on uncertainty estimates. Put the common unit in the header, align decimals and define the interval once. Keep material tradeoffs; link secondary diagnostics in the appendix.", column + 1));
+                        }
+                    }
+                }
+            }
+        }
+
         // Numeric precision & visual density hygiene gate:
         // Default to 2 decimal places (or 1 decimal for percentages) unless 3+ digits are
         // mathematically required to break a 2-decimal tie in the same column or represent tiny values (<0.01).
@@ -1171,17 +1197,11 @@ pub fn parse_pdftotext_bbox_xml(xml: &str) -> Vec<PdfPageBoxes> {
                 height_pt,
                 words: Vec::new(),
             });
-            continue;
         }
-        if line.contains("<line ") || line == "<line>" {
+        if line.contains("<line ") || line.contains("<line>") {
             line_id += 1;
         }
-        if line.contains("</page>") {
-            if let Some(prev) = current.take() {
-                pages.push(prev);
-            }
-            continue;
-        }
+        // Compact XML can place a word on the same line as either page tag.
         if let Some(page) = current.as_mut() {
             for cap in word_re.captures_iter(line) {
                 let text = xml_unescape(cap[5].trim());
@@ -1200,6 +1220,11 @@ pub fn parse_pdftotext_bbox_xml(xml: &str) -> Vec<PdfPageBoxes> {
                     y_max,
                     line_id,
                 });
+            }
+        }
+        if line.contains("</page>") {
+            if let Some(prev) = current.take() {
+                pages.push(prev);
             }
         }
     }
@@ -1250,6 +1275,13 @@ struct SvgPoint {
 }
 
 fn svg_path_bbox(d: &str) -> Option<(f64, f64, f64, f64)> {
+    walk_svg_path(d, |_, _| {})
+}
+
+fn walk_svg_path(
+    d: &str,
+    mut line: impl FnMut(SvgPoint, SvgPoint),
+) -> Option<(f64, f64, f64, f64)> {
     // Deterministic bbox from path endpoints/control points. Supports common
     // commands emitted by mutool draw: M/m L/l H/h V/v C/c S/s Q/q T/t A/a Z/z.
     let mut chars = d.chars().peekable();
@@ -1325,6 +1357,8 @@ fn svg_path_bbox(d: &str) -> Option<(f64, f64, f64, f64)> {
             chars.next();
             continue;
         }
+        let previous = cur;
+        let segment = matches!(cmd, 'L' | 'l' | 'H' | 'h' | 'V' | 'v');
         match cmd {
             'M' => {
                 let (x, y) = read_point(&mut chars)?;
@@ -1522,6 +1556,9 @@ fn svg_path_bbox(d: &str) -> Option<(f64, f64, f64, f64)> {
                 return None;
             }
         }
+        if segment {
+            line(previous, cur);
+        }
     }
     if saw_point && min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()
     {
@@ -1632,6 +1669,21 @@ pub fn audit_pdf_graphic_overlaps(xml: &str, svg_pages: &[PdfPageGraphics]) -> V
             continue;
         };
         for g in &gp.graphics {
+            if g.kind == "vertical_stroke" {
+                for w in &pg.words {
+                    let mid = (w.y_min + w.y_max) / 2.;
+                    if w.x_min < g.x_min
+                        && g.x_min < w.x_max
+                        && g.y_min < mid
+                        && mid < g.y_max
+                        && w.text.trim_end_matches('%').parse::<f64>().is_ok()
+                    {
+                        blocking_errors.push(format!("[graphic_text_overlaps] page {}: vertical stroke crosses numeric label {:?}. Move the annotation beyond the label or into the caption.",pg.page,w.text));
+                        graphic_text_overlaps.push(json!({"page":pg.page,"graphic_kind":g.kind,"word":w.text,"x_pt":g.x_min}));
+                    }
+                }
+                continue;
+            }
             if g.area() <= 0.01 {
                 continue;
             }
@@ -1860,6 +1912,42 @@ fn parse_svg_graphic_elements(
             // Skip hollow vector strokes/frames (their axis-aligned bbox is empty interior)
             // and unstroked light pastel/white canvas backdrops (luminance >= 0.85).
             if fill_val.as_deref() == Some("none") {
+                // A bracket has no filled interior. Keep the actual vertical
+                // segments, transformed and clipped, never its enclosing box.
+                if has_stroke && !attrs.contains("stroke-dasharray") {
+                    if let Some(d) = d_re.captures(attrs).map(|c| c.get(1).unwrap().as_str()) {
+                        if !d.contains(['Z', 'z']) {
+                            let matrix = parse_svg_transform_matrix(attrs)
+                                .unwrap_or([1., 0., 0., 1., 0., 0.]);
+                            let (left, top, right, bottom) = clip_stack
+                                .last()
+                                .copied()
+                                .flatten()
+                                .unwrap_or((0., 0., page_w, page_h));
+                            let mut strokes = Vec::new();
+                            if walk_svg_path(d, |a, b| {
+                                let (x, y) = apply_matrix(matrix, a.x, a.y);
+                                let (end, v) = apply_matrix(matrix, b.x, b.y);
+                                let y_min = y.min(v).max(top);
+                                let y_max = y.max(v).min(bottom);
+                                if x == end && left < x && x < right && y_min < y_max {
+                                    strokes.push(PdfGraphicBox {
+                                        page,
+                                        x_min: x,
+                                        x_max: x,
+                                        y_min,
+                                        y_max,
+                                        kind: "vertical_stroke".into(),
+                                    });
+                                }
+                            })
+                            .is_some()
+                            {
+                                out.extend(strokes);
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             if !has_stroke && fill_val.as_deref().is_some_and(is_light_pastel_canvas_fill) {
@@ -2932,6 +3020,37 @@ Ours & Stable & 91.2 \\
         let path = pages[0].graphics.iter().find(|g| g.kind == "path").unwrap();
         assert!((path.x_min - 120.0).abs() < 0.01);
         assert!((path.x_max - 180.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn reader_first_bracket_uses_stroke_not_empty_interior() {
+        let xml = r#"<doc><page width="200" height="100"><line><word xMin="20" yMin="30" xMax="34" yMax="40">6.3</word></line></page></doc>"#;
+        for (x, passes) in [(32, false), (36, true)] {
+            let svg = format!(
+                r#"<svg width="200pt" height="100pt"><path fill="none" stroke="red" transform="matrix(1 0 0 1 10 0)" d="M10 29 H{} V80 H10"/></svg>"#,
+                x - 10
+            );
+            let pages = parse_mutool_svg_graphics(&svg).unwrap();
+            let report = audit_pdf_graphic_overlaps(xml, &pages);
+            assert_eq!(report["passed"], passes, "{report}");
+        }
+    }
+
+    #[test]
+    fn reader_first_unit_belongs_in_header_not_every_estimate() {
+        let tex = r"\begin{tabular}{lcccc}\toprule Method & EM & F1 & Cost & Latency \\ \midrule
+A & 13.3 & 13.5 & 0.56 & $1.56\pm0.14$s \\
+B & 20.7 & 22.8 & 0.76 & $2.55\pm0.21$s \\ \bottomrule\end{tabular}";
+        for (source, passes) in [
+            (tex.to_owned(), false),
+            (
+                tex.replace("$s", "$").replace("Latency", "Latency (s)"),
+                true,
+            ),
+        ] {
+            let report = booktabs_table_quality_audit(&[("results.tex".into(), source)]);
+            assert_eq!(report["passed"], passes, "{report}");
+        }
     }
 
     #[test]

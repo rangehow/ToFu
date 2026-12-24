@@ -103,6 +103,12 @@ that is rigorous instead of a vibe check.
 - All three tools are **read-only** (no write partition, no approval gate);
   the handler reuses `paper_build`'s document resolution and receipt lookup.
 
+## Reader-first comparisons
+
+A valid build can still obscure a claim. Section drafting and revision favor direct sentences, essential assumptions and one comparison per table. Keep adverse results and material costs visible. Link full derivations and secondary measurements in the appendix rather than dropping evidence. The prose lint checks Unicode and TeX em dashes and symbol-heavy formal statements before the appendix, not a global equation quota.
+
+Wide booktabs comparisons flag repeated timing units on uncertainty estimates. Move the unit to the header and define the uncertainty once. Figure authoring and blind review check panel gutters and usable axis width at print size. Finer ticks alone do not spread the data. The PDF graphic audit also checks vertical strokes of open vector annotations against numeric labels. It cannot infer occlusion from raster pixels or certify layouts without a rendered proof.
+
 ## Alternatives considered
 
 - **Subprocess TeXtidote/chktex**: extra install for every user, Java/

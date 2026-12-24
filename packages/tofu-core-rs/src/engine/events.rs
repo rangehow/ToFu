@@ -9,7 +9,6 @@
 //! in emission order (`packages/tofu-core-rs/src` assigns it the same way).
 
 use serde_json::{Map, Value};
-use tofu_contracts::generated_events_v1::ContractedEvent;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventRefused {
@@ -24,11 +23,7 @@ pub fn admit(event: Value) -> Result<Value, EventRefused> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let typed: ContractedEvent = serde_json::from_value(event).map_err(|error| EventRefused {
-        event_type: event_type.clone(),
-        reason: error.to_string(),
-    })?;
-    serde_json::to_value(typed).map_err(|error| EventRefused {
+    tofu_contracts::events_v1_codec::admit_event_value(event).map_err(|error| EventRefused {
         event_type,
         reason: error.to_string(),
     })

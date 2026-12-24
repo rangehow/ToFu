@@ -56,7 +56,8 @@ pub struct TerminalCandidate {
 }
 
 fn contracted(event: ContractedEvent) -> Value {
-    serde_json::to_value(event).expect("generated event types serialize to JSON")
+    tofu_contracts::events_v1_codec::event_to_value(event)
+        .expect("generated event types serialize to JSON")
 }
 
 impl TerminalCandidate {

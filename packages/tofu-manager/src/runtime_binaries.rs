@@ -103,6 +103,23 @@ impl PreparedBinary {
             ))
         }
     }
+
+    pub(crate) fn verify_with(
+        &self,
+        fingerprints: &mut crate::fingerprint::BinaryFingerprints,
+    ) -> Result<(), String> {
+        if server_binary::is_executable_file(&self.binary)
+            && fingerprints.sha256(&self.binary).ok().as_ref() == Some(&self.sha256)
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "Prepared {} executable changed: {}",
+                self.name,
+                self.binary.display()
+            ))
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -152,12 +169,18 @@ impl PreparedRuntime {
     }
 
     pub fn verify(&self) -> Result<(), String> {
-        self.server.verify()?;
-        self.engine.verify()?;
-        if let Some(sql) = &self.sql_authority {
-            sql.verify()?;
-        }
-        Ok(())
+        let mut fingerprints =
+            crate::fingerprint::BinaryFingerprints::load(self.server.fingerprints_path.clone());
+        let outcome = (|| {
+            self.server.verify_with(&mut fingerprints)?;
+            self.engine.verify_with(&mut fingerprints)?;
+            if let Some(sql) = &self.sql_authority {
+                sql.verify_with(&mut fingerprints)?;
+            }
+            Ok(())
+        })();
+        let _ = fingerprints.flush();
+        outcome
     }
 }
 
@@ -1654,6 +1677,27 @@ fn prepared_server(
     })
 }
 
+fn prepared_binary_with(
+    name: &'static str,
+    binary: PathBuf,
+    fingerprints: &mut crate::fingerprint::BinaryFingerprints,
+) -> Result<PreparedBinary, String> {
+    if !server_binary::is_executable_file(&binary) {
+        return Err(format!(
+            "Required {} executable is missing or not executable: {}",
+            name,
+            binary.display()
+        ));
+    }
+    Ok(PreparedBinary {
+        sha256: fingerprints
+            .sha256(&binary)
+            .map_err(|error| format!("Cannot fingerprint {}: {error}", binary.display()))?,
+        binary,
+        name,
+    })
+}
+
 /// Resolve a published release pinned by its exact server digest, without
 /// consulting checkout HEAD or invoking cargo.
 ///
@@ -1696,9 +1740,15 @@ pub fn prepare_pinned_release(
             binary.display()
         ));
     }
-    let server_sha256 = sha256_file(&binary)
+    let fingerprints_path = project
+        .join("data")
+        .join(crate::fingerprint::BINARY_FINGERPRINTS_FILE);
+    let mut fingerprints = crate::fingerprint::BinaryFingerprints::load(fingerprints_path.clone());
+    let server_sha256 = fingerprints
+        .sha256(&binary)
         .map_err(|error| format!("Cannot fingerprint {}: {error}", binary.display()))?;
     if server_sha256 != expected_sha {
+        let _ = fingerprints.flush();
         return Err(format!(
             "Pinned release server {} hashes to {server_sha256}, expected {expected_sha}; refusing to restart",
             binary.display()
@@ -1708,20 +1758,24 @@ pub fn prepare_pinned_release(
     let manifest = read_object(&manifest_path);
     let declared = manifest.str_of("sha256").trim().to_ascii_lowercase();
     if !declared.is_empty() && declared != expected_sha {
+        let _ = fingerprints.flush();
         return Err(format!(
             "Pinned release manifest {} declares server sha256 {declared}, expected {expected_sha}; refusing to restart",
             manifest_path.display()
         ));
     }
     let revision = manifest_source_revision(&manifest);
-    let engine = prepared_binary(
+    let engine = prepared_binary_with(
         ENGINE_BIN,
         slot_dir.join(crate::win32::exe_name(ENGINE_BIN)),
+        &mut fingerprints,
     )?;
-    let sql_authority = prepared_binary(
+    let sql_authority = prepared_binary_with(
         SQL_AUTHORITY_BIN,
         slot_dir.join(crate::win32::exe_name(SQL_AUTHORITY_BIN)),
+        &mut fingerprints,
     )?;
+    let _ = fingerprints.flush();
     let pairs = vec![
         (SERVER_BIN, server_sha256.as_str()),
         (ENGINE_BIN, engine.sha256.as_str()),
@@ -1733,9 +1787,7 @@ pub fn prepare_pinned_release(
             binary,
             sha256: server_sha256,
             source_revision: revision.clone(),
-            fingerprints_path: project
-                .join("data")
-                .join(crate::fingerprint::BINARY_FINGERPRINTS_FILE),
+            fingerprints_path,
         },
         engine,
         sql_authority: Some(sql_authority),

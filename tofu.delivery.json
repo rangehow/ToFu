@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "landBranch": "main",
   "generators": [
-    "CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-$TOFU_DELIVERY_CHECKOUT/target}\" cargo run --locked --offline -p tofu-xtask -- contracts"
+    "t=\"${CARGO_TARGET_DIR:-$TOFU_DELIVERY_CHECKOUT/target}\"; bin=\"$t/debug/tofu-xtask\"; if [ -x \"$bin\" ] && [ -z \"$(find Cargo.toml Cargo.lock packages/tofu-xtask packages/tofu-api-contracts packages/tofu-bytes-util -newer \"$bin\" -print -quit)\" ]; then exec \"$bin\" contracts; else exec env CARGO_TARGET_DIR=\"$t\" cargo run --quiet --locked --offline -p tofu-xtask -- contracts; fi"
   ],
-  "verifyCmd": "CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-$TOFU_DELIVERY_CHECKOUT/target}\" cargo run --locked --offline -p tofu-xtask -- contracts --check && CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-$TOFU_DELIVERY_CHECKOUT/target}\" cargo run --locked --offline -p tofu-xtask -- package-map --check && CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-$TOFU_DELIVERY_CHECKOUT/target}\" cargo run --locked --offline -p tofu-xtask -- docs-paths --check",
-  "shipCmd": "CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-$TOFU_DELIVERY_CHECKOUT/target}\" cargo run --locked --offline -p tofu-xtask -- ship --probe GET:/api/health:200 --probe GET:/api/v4/server-config:200,401 --probe GET:/api/v4/resources/hub:200,401 --json",
+  "verifyCmd": "t=\"${CARGO_TARGET_DIR:-$TOFU_DELIVERY_CHECKOUT/target}\"; bin=\"$t/debug/tofu-xtask\"; if [ ! -x \"$bin\" ] || [ -n \"$(find Cargo.toml Cargo.lock packages/tofu-xtask packages/tofu-api-contracts packages/tofu-bytes-util -newer \"$bin\" -print -quit)\" ]; then CARGO_TARGET_DIR=\"$t\" cargo build --quiet --locked --offline -p tofu-xtask || exit 1; fi; \"$bin\" contracts --check & p1=$!; \"$bin\" package-map --check & p2=$!; \"$bin\" docs-paths --check & p3=$!; rc=0; wait $p1 || rc=1; wait $p2 || rc=1; wait $p3 || rc=1; exit $rc",
+  "shipCmd": "t=\"${CARGO_TARGET_DIR:-$TOFU_DELIVERY_CHECKOUT/target}\"; bin=\"$t/debug/tofu-xtask\"; if [ -x \"$bin\" ] && [ -z \"$(find Cargo.toml Cargo.lock packages/tofu-xtask packages/tofu-api-contracts packages/tofu-bytes-util -newer \"$bin\" -print -quit)\" ]; then exec \"$bin\" ship --probe GET:/api/health:200 --probe GET:/api/v4/server-config:200,401 --probe GET:/api/v4/resources/hub:200,401 --json; else exec env CARGO_TARGET_DIR=\"$t\" cargo run --quiet --locked --offline -p tofu-xtask -- ship --probe GET:/api/health:200 --probe GET:/api/v4/server-config:200,401 --probe GET:/api/v4/resources/hub:200,401 --json; fi",
   "postLandPolicy": "coalesced_ship",
   "cleanupWorktree": true,
   "toolRebuildCmd": "CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-$TOFU_DELIVERY_CHECKOUT/target}\" cargo build --locked --offline --release -p tofu-project --bin tofu-project-cli",

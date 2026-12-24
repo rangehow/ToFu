@@ -28,6 +28,41 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 const PREWARM_THREAD: &str = "tofu-runtime-prewarm";
+const SHIP_LOCK_REL_PATH: &str = "data/.ship.lock";
+
+/// Non-blocking probe for whether `tofu-xtask ship` currently holds the
+/// exclusive cross-process lock `data/.ship.lock`. Never creates or mutates
+/// the lock file: an absent file means no ship is active.
+pub(super) fn ship_lock_is_held(project: &Path) -> bool {
+    let lock_path = project.join(SHIP_LOCK_REL_PATH);
+    let Ok(meta) = std::fs::symlink_metadata(&lock_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(&lock_path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // Probe with non-blocking shared flock: fails with EWOULDBLOCK iff
+        // `tofu-xtask ship` holds LOCK_EX, and never blocks another shared probe.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+        if rc == 0 {
+            let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            false
+        } else {
+            let err = std::io::Error::last_os_error();
+            err.kind() == std::io::ErrorKind::WouldBlock
+        }
+    }
+    #[cfg(windows)]
+    {
+        crate::win32::lock_file(&file, false, true).is_err()
+    }
+}
 
 /// Coordinated ownership of the single background prewarm thread.
 ///
@@ -70,10 +105,16 @@ impl Drop for RestartPreparationGuard<'_> {
 }
 
 /// A restart joins (rather than cancels) an active prewarm only when the
-/// prewarm is building exactly the committed revision the restart will
+/// restart is NOT pinned to an already-published release (`expectedBinarySha256`)
+/// and the prewarm is building exactly the committed revision the restart will
 /// resolve and serve.
-fn restart_joins_prewarm(prewarm_revision: Option<&str>, head: Option<&str>) -> bool {
-    matches!((prewarm_revision, head), (Some(revision), Some(head)) if revision == head)
+fn restart_joins_prewarm(
+    prewarm_revision: Option<&str>,
+    head: Option<&str>,
+    pinned_release: bool,
+) -> bool {
+    !pinned_release
+        && matches!((prewarm_revision, head), (Some(revision), Some(head)) if revision == head)
 }
 
 fn source_head_with(program: &OsStr, root: &Path, timeout: f64) -> Option<String> {
@@ -157,20 +198,38 @@ impl LifecycleManager {
     /// completely, inhibit new prewarms, and acquire `restart_preparation`.
     #[cfg(test)]
     pub(super) fn acquire_restart_preparation(&self) -> RestartPreparationGuard<'_> {
-        self.acquire_restart_preparation_inner(false)
+        self.acquire_restart_preparation_inner(false, false)
+            .expect("blocking restart preparation acquisition")
+    }
+
+    #[cfg(test)]
+    pub(super) fn acquire_restart_preparation_for(
+        &self,
+        pinned_release: bool,
+    ) -> RestartPreparationGuard<'_> {
+        self.acquire_restart_preparation_inner(false, pinned_release)
             .expect("blocking restart preparation acquisition")
     }
 
     /// Serialize the restart state machine without waiting: `None` means another
     /// restart (or a re-exec-driven preparation) already holds the lock, so the
     /// caller answers with the active restart instead of starting a second one.
-    pub(super) fn try_acquire_restart_preparation(&self) -> Option<RestartPreparationGuard<'_>> {
-        self.acquire_restart_preparation_inner(true)
+    ///
+    /// When `pinned_release` is `true` (`expectedBinarySha256` supplied), any
+    /// active background prewarm is cancelled immediately instead of joined:
+    /// `prepare_pinned_release` already has verified published binaries and
+    /// discards prewarm output.
+    pub(super) fn try_acquire_restart_preparation(
+        &self,
+        pinned_release: bool,
+    ) -> Option<RestartPreparationGuard<'_>> {
+        self.acquire_restart_preparation_inner(true, pinned_release)
     }
 
     fn acquire_restart_preparation_inner(
         &self,
         nonblocking: bool,
+        pinned_release: bool,
     ) -> Option<RestartPreparationGuard<'_>> {
         let operation = if nonblocking {
             match self.restart_operation.try_lock() {
@@ -191,16 +250,16 @@ impl LifecycleManager {
             gate.inhibit = gate.inhibit.saturating_add(1);
             (gate.cancel.take(), gate.handle.take(), gate.revision.take())
         };
-        // A prewarm building the revision this restart will serve is not
-        // wasted work: join it and let the restart reuse its cached
-        // generation instead of cancelling minutes of compilation and
-        // rebuilding the same binaries synchronously (the old worker kept
-        // serving throughout either way, so joining costs no downtime).
-        // Any other revision is stale for this restart and is cancelled.
-        let join_same_revision = restart_joins_prewarm(
-            revision.as_deref(),
-            source_head(&self.source_root).as_deref(),
-        );
+        // A prewarm building the revision an unpinned source restart will serve
+        // is reusable work; join it instead of rebuilding synchronously. A
+        // pinned release (`expectedBinarySha256`) already published verified
+        // binaries and discards prewarm output, so cancel prewarm immediately.
+        let join_same_revision = !pinned_release
+            && restart_joins_prewarm(
+                revision.as_deref(),
+                source_head(&self.source_root).as_deref(),
+                false,
+            );
         if !join_same_revision {
             if let Some(cancel) = cancel {
                 cancel.store(true, Ordering::SeqCst);
@@ -264,6 +323,11 @@ impl LifecycleManager {
     /// revision, a stopped worker and an in-flight restart all skip.
     pub(super) fn prewarm_if_needed(self: &Arc<Self>) {
         if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        // Yield 100% of CPU and I/O to an active `tofu-xtask ship` instead of
+        // spawning a second parallel Cargo release build in a separate target.
+        if ship_lock_is_held(&self.project) {
             return;
         }
         let Some(revision) = source_head(&self.source_root) else {
@@ -368,6 +432,15 @@ impl LifecycleManager {
             );
             return;
         }
+        if ship_lock_is_held(&self.project) {
+            self.finish_prewarm(
+                &revision,
+                "superseded",
+                None,
+                "yielded because data/.ship.lock is held by an active ship",
+            );
+            return;
+        }
         let _guard = self
             .restart_preparation
             .lock()
@@ -382,6 +455,15 @@ impl LifecycleManager {
                 "superseded",
                 None,
                 "cancelled because a restart needs the generation",
+            );
+            return;
+        }
+        if ship_lock_is_held(&self.project) {
+            self.finish_prewarm(
+                &revision,
+                "superseded",
+                None,
+                "yielded because data/.ship.lock is held by an active ship",
             );
             return;
         }
@@ -414,12 +496,13 @@ impl LifecycleManager {
             }
         }
         // Cancel a build whose revision stops being HEAD promptly instead
-        // of compiling a generation no restart will ever select. Commits
-        // can land faster than a full generation build; without this every
-        // landing queued another minutes-long stale build behind the last.
+        // of compiling a generation no restart will ever select, and yield
+        // immediately if `tofu-xtask ship` acquires `data/.ship.lock` so two
+        // full release Cargo builds never thrash the host simultaneously.
         let watch_stop = Arc::new(AtomicBool::new(false));
         let watcher = {
             let root = self.source_root.clone();
+            let project = self.project.clone();
             let expected = revision.clone();
             let cancel = Arc::clone(&cancel);
             let stop = Arc::clone(&watch_stop);
@@ -427,6 +510,10 @@ impl LifecycleManager {
                 .name("tofu-prewarm-head-watch".to_string())
                 .spawn(move || {
                     while !stop.load(Ordering::Acquire) {
+                        if ship_lock_is_held(&project) {
+                            cancel.store(true, Ordering::SeqCst);
+                            return;
+                        }
                         match source_head(&root) {
                             Some(head) if head == expected => {}
                             Some(_) => {
@@ -580,11 +667,65 @@ mod tests {
 
     #[test]
     fn restart_joins_only_a_prewarm_for_the_current_head() {
-        assert!(restart_joins_prewarm(Some("abc"), Some("abc")));
-        assert!(!restart_joins_prewarm(Some("abc"), Some("def")));
-        assert!(!restart_joins_prewarm(Some("abc"), None));
-        assert!(!restart_joins_prewarm(None, Some("abc")));
-        assert!(!restart_joins_prewarm(None, None));
+        assert!(restart_joins_prewarm(Some("abc"), Some("abc"), false));
+        assert!(!restart_joins_prewarm(Some("abc"), Some("abc"), true));
+        assert!(!restart_joins_prewarm(Some("abc"), Some("def"), false));
+        assert!(!restart_joins_prewarm(Some("abc"), None, false));
+        assert!(!restart_joins_prewarm(None, Some("abc"), false));
+        assert!(!restart_joins_prewarm(None, None, false));
+    }
+
+    #[test]
+    fn ship_lock_probe_detects_active_exclusive_lock_without_creating_file() {
+        let root =
+            std::env::temp_dir().join(format!("tofu-prewarm-ship-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        let lock_path = root.join(SHIP_LOCK_REL_PATH);
+        assert!(!ship_lock_is_held(&root));
+        assert!(
+            !lock_path.exists(),
+            "probing absent ship lock must never create the file"
+        );
+
+        let held = try_gate_lock(&lock_path).expect("acquire ship lock");
+        assert!(ship_lock_is_held(&root));
+        drop(held);
+        assert!(!ship_lock_is_held(&root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pinned_restart_cancels_same_revision_prewarm_immediately() {
+        let root =
+            std::env::temp_dir().join(format!("tofu-prewarm-pinned-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        let manager = LifecycleManager::new(&root, root.clone()).unwrap();
+        let lock_path = root.join(crate::native_engine::CERTIFICATION_GATE_LOCK);
+        let ready_path = root.join("prewarm-locked");
+
+        assert!(spawn_gate_holding_prewarm(
+            &manager,
+            &lock_path,
+            &ready_path
+        ));
+        // Simulate a prewarm whose revision matches HEAD.
+        manager.prewarm_gate.lock().unwrap().revision = Some("deadbeef".repeat(5));
+        let deadline = crate::timing::Deadline::after(5.0);
+        while !ready_path.exists() && !deadline.expired() {
+            crate::timing::sleep(0.02);
+        }
+        assert!(ready_path.exists());
+
+        let started = Instant::now();
+        let guard = manager.acquire_restart_preparation_for(true);
+        assert!(
+            started.elapsed().as_secs_f64() < 5.0,
+            "pinned restart must cancel prewarm immediately instead of joining it"
+        );
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

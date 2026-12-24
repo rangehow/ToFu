@@ -128,6 +128,33 @@ impl BinaryFingerprints {
                 }
             }
         }
+        // Hardlinks (such as `tofu-engine` -> `tofu-server`) and `/proc/<pid>/exe`
+        // aliases share the exact same kernel inode, size, mtime, and ctime.
+        // Matching all seven identity fields reuses the verified digest safely
+        // without re-reading ~180 MiB binaries.
+        if identity.ino > 0 {
+            if let Some(value) = self.entries.values().find_map(|entry| {
+                identity
+                    .matches(entry)
+                    .then(|| entry.get("sha256").and_then(Value::as_str))
+                    .flatten()
+                    .map(str::to_owned)
+            }) {
+                let mut record = identity.to_json();
+                if let Value::Object(map) = &mut record {
+                    map.insert("sha256".to_owned(), Value::String(value.clone()));
+                }
+                self.entries.insert(key, record);
+                self.dirty = true;
+                self.hits += 1;
+                crate::mlog!(
+                    Info,
+                    "binary fingerprint {} (cached via inode)",
+                    binary.display()
+                );
+                return Ok(value);
+            }
+        }
         let value = crate::certification::sha256_file(binary)
             .map_err(|error| format!("cannot fingerprint {}: {error}", binary.display()))?;
         let mut record = identity.to_json();
@@ -362,6 +389,33 @@ mod tests {
         let mut cache = BinaryFingerprints::load(cache_path);
         let second = cache.sha256(&binary).unwrap();
         assert_ne!(second, first);
+        assert_eq!(cache.counts(), (0, 1));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn binary_fingerprints_reuse_hash_across_hardlinks_and_rehash_when_unlinked() {
+        let root = scratch("binary-fingerprints-hardlink");
+        let server = root.join("tofu-server");
+        let engine = root.join("tofu-engine");
+        std::fs::write(&server, b"multicall payload").unwrap();
+        std::fs::hard_link(&server, &engine).unwrap();
+        let cache_path = root.join("cache.json");
+
+        let mut cache = BinaryFingerprints::load(cache_path.clone());
+        let server_sha = cache.sha256(&server).unwrap();
+        let engine_sha = cache.sha256(&engine).unwrap();
+        assert_eq!(server_sha, engine_sha);
+        assert_eq!(cache.counts(), (1, 1));
+        cache.flush().unwrap();
+
+        // Replacing the hardlink target with a distinct file invalidates its inode match.
+        std::fs::remove_file(&engine).unwrap();
+        std::fs::write(&engine, b"standalone engine").unwrap();
+        let mut cache = BinaryFingerprints::load(cache_path);
+        let replaced_sha = cache.sha256(&engine).unwrap();
+        assert_ne!(replaced_sha, server_sha);
         assert_eq!(cache.counts(), (0, 1));
         std::fs::remove_dir_all(root).unwrap();
     }

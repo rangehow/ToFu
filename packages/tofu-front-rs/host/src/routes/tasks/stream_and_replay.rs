@@ -797,6 +797,7 @@ pub(in crate::routes) async fn handle_task_stream(
     let (tx, rx) = mpsc::channel::<Bytes>(32);
     let store = routes.store_arc();
     let has_wake_broker = routes.wake_broker.is_some();
+    let mut shutdown_rx = routes.subscribe_shutdown();
     let task_id_owned = task_id.to_owned();
     crate::spawn_task(async move {
         struct TaskNotifierGuard {
@@ -853,7 +854,7 @@ pub(in crate::routes) async fn handle_task_stream(
         let heartbeat_interval = Duration::from_secs(15);
 
         loop {
-            if tx.is_closed() {
+            if tx.is_closed() || *shutdown_rx.borrow() {
                 break;
             }
             if let Some(snapshot) = &native_terminal {
@@ -1016,6 +1017,11 @@ pub(in crate::routes) async fn handle_task_stream(
             tokio::select! {
                 biased;
                 _ = tx.closed() => break,
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
                 _ = &mut wake_fut => {}
                 _ = tokio::time::sleep(poll_interval) => {}
             }

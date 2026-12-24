@@ -966,7 +966,9 @@ impl LifecycleManager {
         expected_binary_sha256: Option<&str>,
         trigger_quiesce: Option<Value>,
     ) -> Object {
-        let Some(_preparation) = self.try_acquire_restart_preparation() else {
+        let Some(_preparation) =
+            self.try_acquire_restart_preparation(expected_binary_sha256.is_some())
+        else {
             return self.busy_restart_refusal();
         };
         let started = Instant::now();

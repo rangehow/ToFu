@@ -47,6 +47,19 @@ pub fn is_usage_unconfirmed_error(error: &Value) -> bool {
         && error.get("source").and_then(Value::as_str) != Some("execution-budget")
 }
 
+/// Returns `true` when an attempt `config` carries a finite `executionLimits`
+/// cap (`max_tokens`, `max_tool_calls`, or `deadline`).
+pub fn has_bounded_execution_limits(config: &Value) -> bool {
+    config
+        .get("executionLimits")
+        .and_then(Value::as_object)
+        .is_some_and(|limits| {
+            ["max_tokens", "max_tool_calls", "deadline"]
+                .iter()
+                .any(|key| limits.get(*key).is_some_and(|value| !value.is_null()))
+        })
+}
+
 fn json_truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -413,5 +426,29 @@ mod tests {
             options,
             vec![json!({"operation": "regenerate", "anchor": {"type": "turn_start"}})]
         );
+    }
+
+    #[test]
+    fn has_bounded_execution_limits_distinguishes_capped_from_uncapped_configs() {
+        assert!(!has_bounded_execution_limits(&json!({})));
+        assert!(!has_bounded_execution_limits(&json!({
+            "executionLimits": null
+        })));
+        assert!(!has_bounded_execution_limits(&json!({
+            "executionLimits": {
+                "max_tokens": null,
+                "max_tool_calls": null,
+                "deadline": null,
+            }
+        })));
+        assert!(has_bounded_execution_limits(&json!({
+            "executionLimits": { "max_tokens": 1000, "max_tool_calls": null, "deadline": null }
+        })));
+        assert!(has_bounded_execution_limits(&json!({
+            "executionLimits": { "max_tokens": null, "max_tool_calls": 5, "deadline": null }
+        })));
+        assert!(has_bounded_execution_limits(&json!({
+            "executionLimits": { "max_tokens": null, "max_tool_calls": null, "deadline": 123.0 }
+        })));
     }
 }

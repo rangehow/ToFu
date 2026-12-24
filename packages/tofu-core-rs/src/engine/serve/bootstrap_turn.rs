@@ -3259,13 +3259,11 @@ pub(super) fn recover_crashed_running_attempt(
 
     // Project authorization names the original physical Attempt. Only the
     // project continuation owner can admit a successor under that grant.
-    // A second recovery of an explicit checkpoint Continue would need the
-    // paid lineage of more than one source Attempt. A bounded execution also
-    // needs its original usage and deadline; retain the interrupted head.
-    if worker_cancellation_requested(&closed)
-        || ctx.shutdown.load(Ordering::SeqCst)
-        || is_attended_checkpoint_recovery(attempt, &config_map)
-    {
+    // Bounded executions (`executionLimits`) are also excluded inside
+    // `dispatch_or_reconcile_successor_inner`. Uncapped resumed attempts
+    // survive subsequent crashes and restarts cleanly through multi-hop
+    // lineage verification.
+    if worker_cancellation_requested(&closed) || ctx.shutdown.load(Ordering::SeqCst) {
         if !ctx.shutdown.load(Ordering::SeqCst) {
             if let Some(worker_scope) = config_map
                 .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
@@ -3494,7 +3492,7 @@ fn successor_reissue_command_id(
     }
 }
 
-fn turn_resume_offerings(turn: &Value) -> (bool, bool, bool) {
+fn turn_resume_offerings(turn: &Value) -> (bool, bool, bool, bool) {
     let options = turn["settlement"]["resumeOptions"]
         .as_array()
         .map(Vec::as_slice)
@@ -3502,13 +3500,21 @@ fn turn_resume_offerings(turn: &Value) -> (bool, bool, bool) {
     let offers_continue = options
         .iter()
         .any(|option| option["operation"] == "continue");
+    let offers_checkpoint_resume = options
+        .iter()
+        .any(|option| option["operation"] == "checkpoint_resume");
     let offers_regenerate = options
         .iter()
         .any(|option| option["operation"] == "regenerate");
     let offers_answer_guidance = options
         .iter()
         .any(|option| option["operation"] == "answer_guidance");
-    (offers_continue, offers_regenerate, offers_answer_guidance)
+    (
+        offers_continue,
+        offers_checkpoint_resume,
+        offers_regenerate,
+        offers_answer_guidance,
+    )
 }
 
 fn turn_source_unproduced(turn: &Value) -> bool {
@@ -3549,12 +3555,21 @@ fn select_restart_resume_operation(
     turn: &Value,
     has_completed_checkpoint: bool,
 ) -> Option<&'static str> {
-    let (offers_continue, offers_regenerate, offers_answer_guidance) = turn_resume_offerings(turn);
-    if offers_answer_guidance || (!offers_continue && !offers_regenerate) {
+    let (offers_continue, offers_checkpoint_resume, offers_regenerate, offers_answer_guidance) =
+        turn_resume_offerings(turn);
+    if offers_answer_guidance
+        || (!offers_continue && !offers_checkpoint_resume && !offers_regenerate)
+    {
         return None;
     }
     if has_completed_checkpoint {
-        return offers_continue.then_some("continue");
+        if offers_continue {
+            return Some("continue");
+        }
+        if offers_checkpoint_resume {
+            return Some("checkpoint_resume");
+        }
+        return None;
     }
     // `continue` adopts the source Attempt's completed checkpoint in the
     // resident worker; without one it deterministically settles
@@ -3771,11 +3786,14 @@ fn reconcile_successor_create_conflict(
         return ConflictResolution::Done(RestartSuccessorOutcome::NotDispatched);
     }
 
-    let (offers_continue, offers_regenerate, offers_answer_guidance) =
+    let (offers_continue, offers_checkpoint_resume, offers_regenerate, offers_answer_guidance) =
         turn_resume_offerings(&refreshed_turn);
 
     // Case C: same attempt is already settled/cancelled or offers no resume op.
-    if turn_already_settled || offers_answer_guidance || (!offers_continue && !offers_regenerate) {
+    if turn_already_settled
+        || offers_answer_guidance
+        || (!offers_continue && !offers_checkpoint_resume && !offers_regenerate)
+    {
         eprintln!(
             "tofu-engine serve: info: restart successor for {} standing down after {}: turn no longer eligible (status={})",
             target.attempt_id,
@@ -3791,11 +3809,22 @@ fn reconcile_successor_create_conflict(
     }
 
     // Case B (later turns): never silently discard later turns; only fall back
-    // from `regenerate` to `continue` when `continue` is offered and backed by
-    // a completed checkpoint (appending a later turn does not bump this turn's
-    // `projectionRevision`, so check before requiring strict revision advance).
+    // from `regenerate` to an in-place checkpoint resume (`continue` /
+    // `checkpoint_resume`) when offered and backed by a completed checkpoint
+    // (appending a later turn does not bump this turn's `projectionRevision`,
+    // so check before requiring strict revision advance).
     if err.code == "turn_later_turns_unacknowledged" {
-        if req.allow_reissue && req.operation != "continue" && offers_continue {
+        let in_place_op = if offers_continue {
+            Some("continue")
+        } else if offers_checkpoint_resume {
+            Some("checkpoint_resume")
+        } else {
+            None
+        };
+        if req.allow_reissue
+            && !matches!(req.operation, "continue" | "checkpoint_resume")
+            && in_place_op.is_some()
+        {
             if !*has_completed_checkpoint {
                 *has_completed_checkpoint = locate_source_checkpoint_archive(
                     &ctx.client,
@@ -3808,18 +3837,20 @@ fn reconcile_successor_create_conflict(
                 .is_some();
             }
             if *has_completed_checkpoint {
-                if let Some(next_revision) = refreshed_turn["projectionRevision"]
-                    .as_u64()
-                    .filter(|r| *r >= req.expected_revision)
-                {
+                if let (Some(next_op), Some(next_revision)) = (
+                    in_place_op,
+                    refreshed_turn["projectionRevision"]
+                        .as_u64()
+                        .filter(|r| *r >= req.expected_revision),
+                ) {
                     let command_id =
-                        successor_reissue_command_id(prefix, target, "continue", next_revision);
+                        successor_reissue_command_id(prefix, target, next_op, next_revision);
                     eprintln!(
-                        "tofu-engine serve: info: restart successor for {} switching from {} to continue after turn_later_turns_unacknowledged (rev={next_revision})",
+                        "tofu-engine serve: info: restart successor for {} switching from {} to {next_op} after turn_later_turns_unacknowledged (rev={next_revision})",
                         target.attempt_id, req.operation
                     );
                     return ConflictResolution::Reissue {
-                        operation: "continue",
+                        operation: next_op,
                         expected_revision: next_revision,
                         command_id,
                     };
@@ -3827,7 +3858,7 @@ fn reconcile_successor_create_conflict(
             }
         }
         eprintln!(
-            "tofu-engine serve: info: restart successor for {} standing down after turn_later_turns_unacknowledged (refusing to discard later turns; offers_continue={offers_continue})",
+            "tofu-engine serve: info: restart successor for {} standing down after turn_later_turns_unacknowledged (refusing to discard later turns; offers_continue={offers_continue}; offers_checkpoint_resume={offers_checkpoint_resume})",
             target.attempt_id
         );
         return ConflictResolution::Done(RestartSuccessorOutcome::NotDispatched);
@@ -4046,9 +4077,11 @@ fn dispatch_or_reconcile_successor_inner(
         return RestartSuccessorOutcome::AlreadySettled;
     }
 
-    let (offers_continue, offers_regenerate, offers_answer_guidance) =
+    let (offers_continue, offers_checkpoint_resume, offers_regenerate, offers_answer_guidance) =
         turn_resume_offerings(&retired_turn);
-    if offers_answer_guidance || (!offers_continue && !offers_regenerate) {
+    if offers_answer_guidance
+        || (!offers_continue && !offers_checkpoint_resume && !offers_regenerate)
+    {
         return RestartSuccessorOutcome::NotDispatched;
     }
     let mut has_completed_checkpoint = locate_source_checkpoint_archive(
@@ -4363,6 +4396,7 @@ mod attended_usage_tests {
             messages: Vec::new(),
             committed_content: String::new(),
             committed_thinking: String::new(),
+            attempt_tool_rounds: 0,
             settled_tools: Vec::new(),
             adopted_tool_rounds: Vec::new(),
             announced_without_entry: Vec::new(),
@@ -5394,6 +5428,57 @@ pub(in crate::engine::serve) mod mock_storage_tests {
             select_restart_resume_operation(&turn, true),
             Some("continue")
         );
+    }
+
+    #[test]
+    fn mid_prose_restart_with_checkpoint_selects_checkpoint_resume_and_dispatches() {
+        let turn = interrupted_turn(
+            "att-1",
+            3,
+            "partial summary prose",
+            &["checkpoint_resume", "regenerate"],
+        );
+        assert_eq!(
+            select_restart_resume_operation(&turn, true),
+            Some("checkpoint_resume")
+        );
+        assert_eq!(
+            select_restart_resume_operation(&turn, false),
+            Some("regenerate")
+        );
+
+        let mock = MockStorage::start("mid-prose-checkpoint-resume", |req, _idx| {
+            match req.operation.as_str() {
+                "turn.get" => MockReply::Ok(interrupted_turn(
+                    "att-1",
+                    3,
+                    "partial summary prose",
+                    &["checkpoint_resume", "regenerate"],
+                )),
+                "turn.attempt.create" => MockReply::Ok(json!({
+                    "attempt": {"attemptId": "att-2", "status": "pending", "taskId": ""},
+                })),
+                "turn.attempt.dispatch_worker" => MockReply::Ok(json!({
+                    "created": true,
+                    "attempt": {"attemptId": "att-2", "status": "pending", "taskId": "conversation-attempt:att-2"},
+                    "job": {"taskId": "conversation-attempt:att-2"},
+                })),
+                other => default_checkpoint_hit(other),
+            }
+        });
+        let got = try_dispatch_restart_successor(
+            mock.ctx(),
+            "conv-1",
+            "turn-1",
+            "att-1",
+            Some(3),
+            &Map::new(),
+        );
+        assert_eq!(got.as_deref(), Some("att-2"));
+        let creates = mock.calls("turn.attempt.create");
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0].payload["operation"], "checkpoint_resume");
+        assert_eq!(mock.calls("turn.attempt.dispatch_worker").len(), 1);
     }
 
     #[test]

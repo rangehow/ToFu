@@ -227,6 +227,7 @@ fn emit_refused_event_probe() {
         committed_thinking: String::new(),
         stream_deltas_discarded: false,
         skip_next_checkpoint: false,
+        last_clean_checkpoint_tool_rounds: None,
         deadline_usage_unconfirmed: false,
         interrupted_usage_unconfirmed: false,
         tool_limit: None,

@@ -64,6 +64,7 @@ fn clean_fallback_activity_detail<'a>(reason: &'a str, kind: Option<&str>) -> &'
 /// instead of growing a second projection implementation.
 pub struct LiveProjection {
     pub(super) planner: bool,
+    pub(super) bounded_execution: bool,
     next_sequence: AtomicU64,
     next_revision: AtomicU64,
     checkpoint_committed: AtomicBool,
@@ -1187,6 +1188,7 @@ impl LiveProjection {
         acc.rebuild_indices();
         Self {
             planner: false,
+            bounded_execution: false,
             next_sequence: AtomicU64::new(next_sequence.max(1)),
             next_revision: AtomicU64::new(base_revision),
             checkpoint_committed: AtomicBool::new(false),
@@ -1211,6 +1213,11 @@ impl LiveProjection {
 
     pub(super) fn with_planner(mut self, planner: bool) -> Self {
         self.planner = planner;
+        self
+    }
+
+    pub(super) fn with_bounded_execution(mut self, bounded: bool) -> Self {
+        self.bounded_execution = bounded;
         self
     }
 
@@ -1500,6 +1507,7 @@ impl LiveProjection {
     #[allow(clippy::too_many_arguments)]
     fn apply_event(
         planner: bool,
+        bounded_execution: bool,
         checkpoint_committed: bool,
         guard: &mut ProjectionAccumulator,
         next_sequence: &mut u64,
@@ -3251,7 +3259,14 @@ impl LiveProjection {
                 };
                 settlement_map.insert("cause".into(), json!(cause));
                 settlement_map.insert("evidence".into(), json!(evidence));
-                let usage_unconfirmed = summary["usageComplete"] == false
+                // On an uncapped interrupted Turn, `usageComplete: false` only
+                // records honest mid-stream estimated partial telemetry (e.g. a
+                // planned restart or Stop interrupting an in-flight reasoning
+                // stream before provider usage arrived); it is NOT a billing
+                // refusal. Only finite-limit (`executionLimits`) runs or
+                // explicit non-budget `execution_token_usage_unknown` errors
+                // stand down to `regenerate` alone.
+                let usage_unconfirmed = (bounded_execution && summary["usageComplete"] == false)
                     || tofu_contracts::turn_settlement_resume::is_usage_unconfirmed_error(
                         &attempt_error,
                     );
@@ -3397,6 +3412,7 @@ impl StorageProjection for LiveProjection {
         let mut rev = self.next_revision.load(Ordering::SeqCst);
         let prepared = Self::apply_event(
             self.planner,
+            self.bounded_execution,
             self.checkpoint_committed.load(Ordering::Acquire),
             &mut guard,
             &mut seq,
@@ -3529,6 +3545,7 @@ impl StorageProjection for LiveProjection {
         for event in events {
             prepared.push(Self::apply_event(
                 self.planner,
+                self.bounded_execution,
                 checkpoint_committed,
                 &mut candidate,
                 &mut seq,
@@ -6881,6 +6898,108 @@ mod checkpoint_projection_tests {
             .unwrap();
         assert_eq!(
             settled_interrupted.settlement["resumeOptions"],
+            json!([{"operation": "regenerate", "anchor": {"type": "turn_start"}}])
+        );
+
+        // Uncapped interrupted Turn with mid-stream estimated partial telemetry
+        // (`usageComplete: false`) MUST keep honest `projection.usageComplete = false`
+        // AND still advertise `continue` / `checkpoint_resume` ahead of `regenerate`
+        // (regression for my15b5tpvbhmpj where planned-restart escalation mid-thinking
+        // stripped `continue` and prevented auto-resume).
+        for (status_label, expected_cause) in
+            [("interrupted", "server_restart"), ("aborted", "user_abort")]
+        {
+            let uncapped_thinking = LiveProjection::new(
+                0,
+                0,
+                String::new(),
+                "18 tokens of partial thinking".into(),
+                vec![completed_tool.clone()],
+            );
+            uncapped_thinking.mark_checkpoint_committed();
+            let settled = uncapped_thinking
+                .prepare(
+                    &id,
+                    &json!({"type": "done", "finishReason": "aborted"}),
+                    Some(&json!({
+                        "status": status_label,
+                        "checkpointCommitted": true,
+                        "usageComplete": false,
+                    })),
+                )
+                .unwrap();
+            assert_eq!(settled.settlement["cause"], json!(expected_cause));
+            assert_eq!(settled.projection["usageComplete"], Value::Bool(false));
+            let ops: Vec<&str> = settled.settlement["resumeOptions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| o["operation"].as_str().unwrap())
+                .collect();
+            assert_eq!(ops, vec!["continue", "checkpoint_resume", "regenerate"]);
+
+            // With a partial prose tail, `checkpoint_resume` leads so the prose
+            // is rewound cleanly while preserving completed tool rounds.
+            let uncapped_prose = LiveProjection::new(
+                0,
+                0,
+                "partial summary prose".into(),
+                String::new(),
+                vec![completed_tool.clone()],
+            );
+            uncapped_prose.mark_checkpoint_committed();
+            let settled_prose = uncapped_prose
+                .prepare(
+                    &id,
+                    &json!({"type": "done", "finishReason": "aborted"}),
+                    Some(&json!({
+                        "status": status_label,
+                        "checkpointCommitted": true,
+                        "usageComplete": false,
+                    })),
+                )
+                .unwrap();
+            assert_eq!(
+                settled_prose.projection["usageComplete"],
+                Value::Bool(false)
+            );
+            let prose_ops: Vec<&str> = settled_prose.settlement["resumeOptions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| o["operation"].as_str().unwrap())
+                .collect();
+            assert_eq!(prose_ops, vec!["checkpoint_resume", "regenerate"]);
+        }
+
+        // Bounded (`executionLimits`) interrupted Turn with `usageComplete: false`
+        // MUST still stand down to `regenerate` alone.
+        let bounded_interrupted = LiveProjection::new(
+            0,
+            0,
+            String::new(),
+            "partial thinking".into(),
+            vec![completed_tool.clone()],
+        )
+        .with_bounded_execution(true);
+        bounded_interrupted.mark_checkpoint_committed();
+        let settled_bounded = bounded_interrupted
+            .prepare(
+                &id,
+                &json!({"type": "done", "finishReason": "aborted"}),
+                Some(&json!({
+                    "status": "interrupted",
+                    "checkpointCommitted": true,
+                    "usageComplete": false,
+                })),
+            )
+            .unwrap();
+        assert_eq!(
+            settled_bounded.projection["usageComplete"],
+            Value::Bool(false)
+        );
+        assert_eq!(
+            settled_bounded.settlement["resumeOptions"],
             json!([{"operation": "regenerate", "anchor": {"type": "turn_start"}}])
         );
 

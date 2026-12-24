@@ -6,6 +6,12 @@
       "public_hex": "86843f2dc355e87f0f36158eeac0aa7647c44c935e2784fb54553080fec7a6e5",
       "status": "active",
       "label": "Tofu official release signing key"
+    },
+    {
+      "key_id": "07b690df5d4db176",
+      "public_hex": "429a46b1658407d2a0591adf82a5002a943ec224181c4817211ceb554eac6f79",
+      "status": "active",
+      "label": "Tofu official release & hot-data signing key (2026-12)"
     }
   ]
 }

@@ -67,6 +67,9 @@ use crate::BoxBody;
 /// (marked prerelease so it never hijacks `/releases/latest` from binary app releases).
 const DEFAULT_CATALOG_FEED_URL: &str =
     "https://github.com/rangehow/ToFu/releases/download/data-v1/model-catalog-bundle.json";
+/// Automatic official organization mirror for the `data-v1` hot-data channel.
+const MIRROR_CATALOG_FEED_URL: &str =
+    "https://github.com/NiuTrans/ToFu/releases/download/data-v1/model-catalog-bundle.json";
 /// Legacy default feed URL retained as an automatic fallback mirror.
 const LEGACY_DEFAULT_CATALOG_FEED_URL: &str =
     "https://github.com/rangehow/ToFu/releases/latest/download/model-catalog-bundle.json";
@@ -204,7 +207,9 @@ fn format_explicit_feed_error(feed_url: &str, origin: FeedUrlOrigin, err: &Fetch
 
 fn is_builtin_default_feed_url(url: &str) -> bool {
     let trimmed = url.trim();
-    trimmed == DEFAULT_CATALOG_FEED_URL || trimmed == LEGACY_DEFAULT_CATALOG_FEED_URL
+    trimmed == DEFAULT_CATALOG_FEED_URL
+        || trimmed == MIRROR_CATALOG_FEED_URL
+        || trimmed == LEGACY_DEFAULT_CATALOG_FEED_URL
 }
 
 fn default_unconfigured_feed_mirrors() -> Vec<String> {
@@ -219,6 +224,7 @@ fn default_unconfigured_feed_mirrors() -> Vec<String> {
         }
     }
     mirrors.push(DEFAULT_CATALOG_FEED_URL.to_owned());
+    mirrors.push(MIRROR_CATALOG_FEED_URL.to_owned());
     mirrors.push(LEGACY_DEFAULT_CATALOG_FEED_URL.to_owned());
     mirrors
 }
@@ -331,6 +337,7 @@ async fn resolve_feed_mirrors_for_sync(
         }
     }
     mirrors.push(DEFAULT_CATALOG_FEED_URL.to_owned());
+    mirrors.push(MIRROR_CATALOG_FEED_URL.to_owned());
     mirrors.push(LEGACY_DEFAULT_CATALOG_FEED_URL.to_owned());
     Ok((mirrors, true, FeedUrlOrigin::UnconfiguredDefault))
 }

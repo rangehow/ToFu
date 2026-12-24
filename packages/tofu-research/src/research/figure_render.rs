@@ -203,8 +203,8 @@ impl FigureHouseStyleAudit {
     }
 }
 
-/// Real browser DOM geometry, collision & aesthetic restraint audit produced by
-/// Headless Chromium via `getBoundingClientRect()` / `getComputedStyle()` prior to PDF publication.
+/// Real browser DOM geometry, collision, WCAG contrast & aesthetic restraint audit
+/// produced by single-pass Headless Chromium CDP (`tofu-visual`) prior to PDF publication.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DomLayoutAudit {
     pub active: bool,
@@ -215,6 +215,8 @@ pub struct DomLayoutAudit {
     pub overlap_pair_count: usize,
     pub overflow_count: usize,
     #[serde(default)]
+    pub low_contrast_count: usize,
+    #[serde(default)]
     pub pastel_card_count: usize,
     #[serde(default)]
     pub chromatic_hue_families: usize,
@@ -222,85 +224,63 @@ pub struct DomLayoutAudit {
     pub arrow_misaligned_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_font_pt: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_font_pt: Option<f64>,
+    #[serde(default)]
+    pub font_scale_ratio: f64,
+    #[serde(default)]
+    pub whitespace_ratio: f64,
+    #[serde(default)]
+    pub panel_count: usize,
+    #[serde(default)]
+    pub region_ids: Vec<String>,
+    #[serde(default)]
+    pub visible_texts: Vec<String>,
+    #[serde(default)]
+    pub auto_repairs_applied: Vec<String>,
     #[serde(default)]
     pub findings: Vec<String>,
 }
 
-/// One extracted vector element from a laid-out Chromium DOM/SVG figure,
-/// expressed in exact PDF points (`1pt = 1/72in`) for native editable PPTX export.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum FigureVectorElement {
-    Shape {
-        id: String,
-        /// `"rect"` | `"roundRect"` | `"ellipse"` | `"custom"`
-        shape_name: String,
-        bounds_pt: [f64; 4],
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        corner_radius_pt: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        fill_hex: Option<String>,
-        #[serde(default = "default_alpha_one")]
-        fill_alpha: f64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stroke_hex: Option<String>,
-        #[serde(default)]
-        stroke_width_pt: f64,
-        /// `"solid"` | `"dashed"` | `"dotted"`
-        #[serde(default)]
-        stroke_style: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        svg_path: Option<String>,
-    },
-    Connector {
-        id: String,
-        points_pt: Vec<[f64; 2]>,
-        stroke_hex: String,
-        stroke_width_pt: f64,
-        #[serde(default)]
-        stroke_style: String,
-        #[serde(default)]
-        arrow_start: String,
-        #[serde(default)]
-        arrow_end: String,
-    },
-    Text {
-        id: String,
-        bounds_pt: [f64; 4],
-        text: String,
-        font_family: String,
-        font_size_pt: f64,
-        bold: bool,
-        italic: bool,
-        color_hex: String,
-        align: String,
-    },
-    SvgAsset {
-        id: String,
-        bounds_pt: [f64; 4],
-        svg_markup: String,
-    },
-    /// Embedded curated visual asset (photo, icon, or illustration plate),
-    /// referenced in the source by `{{ASSET:<path>}}` and inlined as a data URI.
-    Image {
-        id: String,
-        bounds_pt: [f64; 4],
-        data_uri: String,
-    },
+impl DomLayoutAudit {
+    fn from_unified(u: tofu_visual::dom_qa::UnifiedDomAudit, auto_repairs: Vec<String>) -> Self {
+        Self {
+            active: u.active,
+            passed: u.passed,
+            viewport_px: u.telemetry.viewport_px,
+            checked_nodes: u.telemetry.checked_text_nodes,
+            clipped_count: u.clipped_count,
+            overlap_pair_count: u.overlap_pair_count,
+            overflow_count: u.overflow_count,
+            low_contrast_count: u.low_contrast_count,
+            pastel_card_count: u.pastel_card_count,
+            chromatic_hue_families: u.chromatic_hue_families,
+            arrow_misaligned_count: u.arrow_misaligned_count,
+            min_font_pt: u.telemetry.min_font_pt,
+            median_font_pt: u.telemetry.median_font_pt,
+            font_scale_ratio: u.telemetry.font_scale_ratio,
+            whitespace_ratio: u.telemetry.whitespace_ratio,
+            panel_count: u.telemetry.panel_count,
+            region_ids: u.telemetry.region_ids,
+            visible_texts: u.visible_texts,
+            auto_repairs_applied: auto_repairs,
+            findings: u.findings,
+        }
+    }
 }
 
-fn default_alpha_one() -> f64 {
-    1.0
-}
+/// Unified editable vector scene types shared across paper figures and slides (`tofu-visual`).
+pub type FigureVectorElement = tofu_visual::scene::VisualElement;
+pub type FigureVectorScene = tofu_visual::scene::VisualScene;
 
-/// Complete laid-out vector+asset scene extracted from a figure in exact print points.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct FigureVectorScene {
-    pub width_pt: f64,
-    pub height_pt: f64,
-    pub background_hex: String,
-    #[serde(default)]
-    pub elements: Vec<FigureVectorElement>,
+/// Combined single-pass render bundle returning the PDF receipt alongside optional
+/// extracted `VisualScene` (for lossless PPTX export) and PNG preview bytes without
+/// launching Chromium more than once.
+#[derive(Debug, Clone)]
+pub struct FigureRenderBundle {
+    pub receipt: FigureRenderReceipt,
+    pub vector_scene: Option<FigureVectorScene>,
+    pub preview_png_bytes: Option<Vec<u8>>,
 }
 
 /// Machine-readable rendering receipt returned alongside the PDF path.
@@ -962,72 +942,8 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         .find(|candidate| is_executable(candidate))
 }
 
-fn chromium_from_cache_roots() -> Option<PathBuf> {
-    let mut roots = Vec::new();
-    if let Ok(raw) = std::env::var("PLAYWRIGHT_BROWSERS_PATH") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() && trimmed != "0" {
-            roots.push(PathBuf::from(trimmed));
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        roots.push(PathBuf::from(home).join(".cache/ms-playwright"));
-    }
-    for root in roots {
-        let Ok(entries) = fs::read_dir(&root) else {
-            continue;
-        };
-        let mut dirs: Vec<PathBuf> = entries
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .collect();
-        dirs.sort();
-        for dir in dirs.into_iter().rev() {
-            let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let rels: &[&str] = if name.starts_with("chromium_headless_shell-") {
-                &[
-                    "chrome-headless-shell-linux64/chrome-headless-shell",
-                    "chrome-linux/headless_shell",
-                ]
-            } else if name.starts_with("chromium-") {
-                &["chrome-linux/chrome"]
-            } else {
-                continue;
-            };
-            if let Some(found) = rels
-                .iter()
-                .map(|rel| dir.join(rel))
-                .find(|candidate| is_executable(candidate))
-            {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
 fn discover_chromium() -> Option<PathBuf> {
-    // Prefer the managed Playwright cache, matching tofu-browser's
-    // `managed_chromium` discovery order; a bare PATH build may lack its
-    // adjacent ICU data files.
-    if let Some(found) = chromium_from_cache_roots() {
-        return Some(found);
-    }
-    if let Some(found) = [
-        "chrome-headless-shell",
-        "chromium",
-        "chromium-browser",
-        "google-chrome",
-        "google-chrome-stable",
-    ]
-    .iter()
-    .find_map(|name| find_in_path(name))
-    {
-        return Some(found);
-    }
-    ["/usr/local/bin/chrome-headless-shell", "/opt/chrome/chrome"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|candidate| is_executable(candidate))
+    tofu_visual::session::discover_chromium(None).filter(|p| is_executable(p))
 }
 
 fn backend_from_executable_name(name: &str, input_is_html: bool) -> FigureBackend {
@@ -1201,6 +1117,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), FigureRenderError> {
 
 struct BoundedRun {
     status: Option<i32>,
+    #[allow(dead_code)]
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     timed_out: bool,
@@ -1673,680 +1590,59 @@ pub fn audit_figure_request(req: &FigureRenderRequest) -> FigureHouseStyleAudit 
     FigureHouseStyleAudit::from_findings(findings)
 }
 
-/// Inject a read-only Chromium DOM layout & text-collision audit probe into an
-/// already-validated (script-free) HTML figure and extract real browser geometry.
-fn run_chromium_dom_layout_audit(
-    renderer: &Path,
-    prepared_html: &str,
-    temp: &TempWorkspace,
+fn build_cdp_canvas_job(
+    html: String,
     layout: &ResolvedLayout,
-) -> Option<DomLayoutAudit> {
-    let vp_w = ((layout.width_mm / MM_PER_INCH) * 96.0).round().max(120.0) as u32;
-    let vp_h = ((layout.height_mm / MM_PER_INCH) * 96.0).round().max(80.0) as u32;
-    let probe_script = format!(
-        r#"<script id="tofu-dom-audit-probe">
-(function(){{
-  const vw = {vp_w}, vh = {vp_h};
-  const nodes = [];
-  const clipped = [];
-  const overflows = [];
-  let minFontPx = Infinity;
-  let pastelCards = 0;
-  const chromaticHues = new Set();
-  function parseRgb(s) {{
-    if (!s || s === 'none' || s === 'transparent') return null;
-    const m = s.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/);
-    if (!m) return null;
-    const a = m[4] === undefined ? 1 : parseFloat(m[4]);
-    if (a < 0.08) return null;
-    return [parseFloat(m[1])/255, parseFloat(m[2])/255, parseFloat(m[3])/255];
-  }}
-  function rgbToHsl(r, g, b) {{
-    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2, d = mx - mn;
-    if (d < 1e-6) return [0, 0, l];
-    const s = l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn);
-    let h = mx === r ? ((g - b) / d + (g < b ? 6 : 0)) : (mx === g ? ((b - r) / d + 2) : ((r - g) / d + 4));
-    return [h * 60, s, l];
-  }}
-  function hueBucket(h) {{
-    const x = ((h % 360) + 360) % 360;
-    if (x < 25 || x >= 335) return 0;
-    if (x < 75) return 1;
-    if (x < 175) return 2;
-    if (x < 235) return 3;
-    if (x < 290) return 4;
-    return 5;
-  }}
-  const all = document.querySelectorAll('body *');
-  for (const el of all) {{
-    if (el.id === 'tofu-dom-audit-probe' || el.id === 'tofu-dom-audit-out') continue;
-    const cs = window.getComputedStyle(el);
-    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width < 1 || r.height < 1) continue;
-    const tag = el.tagName.toLowerCase();
-    const inIcon = !!el.closest('svg.fs-ico');
-    if (!inIcon && r.width >= 30 && r.height >= 14) {{
-      const col = tag === 'rect' ? parseRgb(cs.fill) : parseRgb(cs.backgroundColor);
-      if (col) {{
-        const chroma = Math.max(col[0], col[1], col[2]) - Math.min(col[0], col[1], col[2]);
-        const [h, s, l] = rgbToHsl(col[0], col[1], col[2]);
-        if (chroma >= 0.045 && s >= 0.22 && l >= 0.18 && l <= 0.96) chromaticHues.add(hueBucket(h));
-        if (chroma >= 0.045 && s >= 0.25 && l >= 0.84 && l <= 0.985) pastelCards++;
-      }}
-    }}
-    const isSvgText = tag === 'text' || tag === 'tspan';
-    const hasDirectText = Array.from(el.childNodes).some(n => n.nodeType === 3 && n.textContent.trim().length > 0);
-    if (isSvgText || hasDirectText) {{
-      const fs = parseFloat(cs.fontSize);
-      if (isFinite(fs) && fs > 0 && fs < minFontPx) minFontPx = fs;
-      nodes.push({{ el, tag, text: (el.textContent || '').trim().slice(0, 32), x0: r.left, y0: r.top, x1: r.right, y1: r.bottom }});
-    }}
-    if (!isSvgText && (cs.overflow === 'hidden' || cs.overflowX === 'hidden' || cs.overflowY === 'hidden')) {{
-      if (el.scrollWidth > el.clientWidth + 2 || el.scrollHeight > el.clientHeight + 2) {{
-        clipped.push(tag + ':' + (el.textContent || '').trim().slice(0, 28));
-      }}
-    }}
-    if (r.right > vw + 2.5 || r.bottom > vh + 2.5 || r.left < -2.5 || r.top < -2.5) {{
-      if (isSvgText || hasDirectText) {{
-        overflows.push(tag + ':' + (el.textContent || '').trim().slice(0, 28));
-      }}
-    }}
-  }}
-  const overlaps = [];
-  for (let i = 0; i < nodes.length; i++) {{
-    for (let j = i + 1; j < nodes.length; j++) {{
-      const a = nodes[i], b = nodes[j];
-      if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
-      const ox = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
-      const oy = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
-      if (ox > 1.5 && oy > 1.5 && ox * oy > 4.0) {{
-        overlaps.push(a.text + ' <-> ' + b.text);
-        if (overlaps.length >= 12) break;
-      }}
-    }}
-    if (overlaps.length >= 12) break;
-  }}
-  // Geometric arrow-anchor accuracy audit: inspect SVG arrows (marker-end) via exact CTM tip coordinates.
-  const arrowIssues = [];
-  const targetBoxes = [];
-  for (const el of all) {{
-    const t = el.tagName.toLowerCase();
-    if (el.closest('svg.fs-ico')) continue;
-    if (t === 'rect' || t === 'circle' || t === 'ellipse' || t === 'polygon' || t === 'text') {{
-      const r = el.getBoundingClientRect();
-      if (r.width >= 3 && r.height >= 3 && r.width < vw * 0.92) {{
-        targetBoxes.push({{ el, tag: t, x0: r.left, y0: r.top, x1: r.right, y1: r.bottom, text: (el.textContent || '').trim().slice(0, 24) }});
-      }}
-    }}
-  }}
-  const arrowEls = document.querySelectorAll('svg line[marker-end], svg path[marker-end], svg polyline[marker-end]');
-  for (const ae of arrowEls) {{
-    if (ae.closest('svg.fs-ico')) continue;
-    try {{
-      const len = typeof ae.getTotalLength === 'function' ? ae.getTotalLength() : 0;
-      if (len < 6) continue;
-      const ptEnd = ae.getPointAtLength(len);
-      const ctm = ae.getScreenCTM();
-      if (!ctm) continue;
-      const tx = ptEnd.x * ctm.a + ptEnd.y * ctm.c + ctm.e;
-      const ty = ptEnd.x * ctm.b + ptEnd.y * ctm.d + ctm.f;
-      let minDist = Infinity;
-      let stabbedText = null;
-      let deepBox = false;
-      for (const tb of targetBoxes) {{
-        if (tb.el === ae) continue;
-        const dx = Math.max(tb.x0 - tx, 0, tx - tb.x1);
-        const dy = Math.max(tb.y0 - ty, 0, ty - tb.y1);
-        const dist = Math.hypot(dx, dy);
-        if (dist < minDist) minDist = dist;
-        if (tb.tag === 'text' && tx > tb.x0 + 1.5 && tx < tb.x1 - 1.5 && ty > tb.y0 + 1.5 && ty < tb.y1 - 1.5) {{
-          stabbedText = tb.text || 'text';
-        }}
-        if (tb.tag === 'rect' && tb.x1 - tb.x0 >= 28 && tb.y1 - tb.y0 >= 22) {{
-          const inset = Math.min(tx - tb.x0, tb.x1 - tx, ty - tb.y0, tb.y1 - ty);
-          if (inset > 11) deepBox = true;
-        }}
-      }}
-      if (stabbedText) {{
-        arrowIssues.push('dom.arrow_stab_into_text: tip lands inside "' + stabbedText + '"');
-      }} else if (minDist > 16) {{
-        arrowIssues.push('dom.arrow_floating_tip: tip at (' + Math.round(tx) + ',' + Math.round(ty) + ') is ' + Math.round(minDist) + 'px from nearest target');
-      }} else if (deepBox && minDist === 0) {{
-        // only flag deep penetration if tip is not targeting a circle/node inside that container
-        const nearInner = targetBoxes.some(tb => tb.tag !== 'rect' && Math.hypot(Math.max(tb.x0 - tx, 0, tx - tb.x1), Math.max(tb.y0 - ty, 0, ty - tb.y1)) <= 8);
-        if (!nearInner) {{
-          arrowIssues.push('dom.arrow_deep_penetration: tip penetrates >11px inside container box instead of stopping at border');
-        }}
-      }}
-      if (arrowIssues.length >= 10) break;
-    }} catch (_e) {{}}
-  }}
-  const pre = document.createElement('pre');
-  pre.id = 'tofu-dom-audit-out';
-  pre.textContent = JSON.stringify({{
-    checked: nodes.length,
-    clipped: clipped.slice(0, 12),
-    overlaps: overlaps,
-    overflows: overflows.slice(0, 12),
-    pastelCards: pastelCards,
-    chromaticHues: chromaticHues.size,
-    arrowIssues: arrowIssues,
-    minFontPt: isFinite(minFontPx) ? Math.round((minFontPx * 72 / 96) * 100) / 100 : null
-  }});
-  document.body.appendChild(pre);
-}})();
-</script>"#
-    );
-    let injected = if let Some(pos) = prepared_html.to_ascii_lowercase().rfind("</body>") {
-        let mut s = String::with_capacity(prepared_html.len() + probe_script.len());
-        s.push_str(&prepared_html[..pos]);
-        s.push_str(&probe_script);
-        s.push_str(&prepared_html[pos..]);
-        s
-    } else {
-        format!("{prepared_html}{probe_script}")
-    };
-    let probe_path = temp.path.join("figure_dom_audit.html");
-    fs::write(&probe_path, &injected).ok()?;
-    let profile = temp.path.join("profile_audit");
-    fs::create_dir_all(&profile).ok()?;
-    let mut cmd = Command::new(renderer);
-    cmd.args([
-        "--headless",
-        "--no-sandbox",
-        "--disable-gpu",
-        "--disable-extensions",
-        "--disable-background-networking",
-        "--disable-sync",
-        "--no-first-run",
-        "--no-proxy-server",
-        "--host-resolver-rules=MAP * ~NOTFOUND",
-        "--virtual-time-budget=2000",
-        "--dump-dom",
-    ]);
-    cmd.arg(format!("--window-size={vp_w},{vp_h}"));
-    cmd.arg(format!("--user-data-dir={}", profile.display()));
-    cmd.arg(format!("file://{}", probe_path.display()));
-    let run = run_bounded(&mut cmd, Duration::from_secs(15)).ok()?;
-    if run.timed_out || run.status != Some(0) {
-        return None;
-    }
-    let dom = String::from_utf8_lossy(&run.stdout);
-    let marker = r#"id="tofu-dom-audit-out">"#;
-    let start = dom.find(marker)? + marker.len();
-    let end = dom[start..].find("</pre>")? + start;
-    let raw_json = dom[start..end]
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">");
-    let v: serde_json::Value = serde_json::from_str(&raw_json).ok()?;
-    let checked_nodes = v["checked"].as_u64().unwrap_or(0) as usize;
-    let clipped: Vec<String> = v["clipped"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let overlaps: Vec<String> = v["overlaps"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let overflows: Vec<String> = v["overflows"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let min_font_pt = v["minFontPt"].as_f64();
-    let pastel_card_count = v["pastelCards"].as_u64().unwrap_or(0) as usize;
-    let chromatic_hue_families = v["chromaticHues"].as_u64().unwrap_or(0) as usize;
-    let arrow_issues: Vec<String> = v["arrowIssues"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let mut findings = Vec::new();
-    for c in &clipped {
-        findings.push(format!("dom.text_clipped: {c}"));
-    }
-    for o in &overlaps {
-        findings.push(format!("dom.text_overlap: {o}"));
-    }
-    for ov in &overflows {
-        findings.push(format!("dom.canvas_overflow: {ov}"));
-    }
-    for ai in &arrow_issues {
-        findings.push(ai.clone());
-    }
-    if pastel_card_count >= 5 {
-        findings.push(format!(
-            "dom.ai_pastel_card_mosaic: {pastel_card_count} rendered pastel-tinted boxes detected; use crisp #FFFFFF/#F7F8FA surfaces and thin hairlines"
-        ));
-    }
-    if chromatic_hue_families >= 4 {
-        findings.push(format!(
-            "dom.excessive_accent_palette: {chromatic_hue_families} chromatic hue families rendered; restrict to 1 primary accent + at most 1 semantic contrast + neutrals"
-        ));
-    }
-    if let Some(pt) = min_font_pt {
-        if pt < layout.min_font_pt {
-            findings.push(format!(
-                "dom.font_below_floor: computed min font {pt:.2}pt < {:.1}pt floor",
-                layout.min_font_pt
-            ));
-        }
-    }
-    let passed = findings.is_empty();
-    Some(DomLayoutAudit {
-        active: true,
-        passed,
-        viewport_px: [vp_w, vp_h],
-        checked_nodes,
-        clipped_count: clipped.len(),
-        overlap_pair_count: overlaps.len(),
-        overflow_count: overflows.len(),
-        pastel_card_count,
-        chromatic_hue_families,
-        arrow_misaligned_count: arrow_issues.len(),
-        min_font_pt,
-        findings,
-    })
-}
-
-/// Extract a structured, print-point `FigureVectorScene` (native editable shapes,
-/// connectors with arrowheads, text runs, and crisp vector SVG math/icon assets)
-/// from an already-validated HTML/SVG figure using Headless Chromium layout geometry.
-fn run_chromium_vector_scene_extract(
-    renderer: &Path,
-    prepared_html: &str,
-    temp: &TempWorkspace,
-    layout: &ResolvedLayout,
-) -> Option<FigureVectorScene> {
+    include_qa: bool,
+    include_scene: bool,
+    include_pdf: bool,
+    include_png: bool,
+) -> tofu_visual::session::VisualCanvasJob {
     let vp_w = ((layout.width_mm / MM_PER_INCH) * 96.0).round().max(120.0) as u32;
     let vp_h = ((layout.height_mm / MM_PER_INCH) * 96.0).round().max(80.0) as u32;
     let width_pt = round2(layout.width_mm * PT_PER_MM);
     let height_pt = round2(layout.height_mm * PT_PER_MM);
-    let extract_script = format!(
-        r#"<script id="tofu-scene-extract-probe">
-(function(){{
-  const pxToPt = 72.0 / 96.0;
-  const r2 = v => Math.round(v * 100) / 100;
-  function parseColor(s) {{
-    if (!s || s === 'none' || s === 'transparent') return null;
-    const m = s.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/);
-    if (!m) return null;
-    const a = m[4] === undefined ? 1 : parseFloat(m[4]);
-    if (a < 0.02) return null;
-    const h = n => Math.max(0, Math.min(255, Math.round(parseFloat(n)))).toString(16).padStart(2, '0').toUpperCase();
-    return {{ hex: '#' + h(m[1]) + h(m[2]) + h(m[3]), alpha: r2(a) }};
-  }}
-  function strokeStyleFrom(dash, borderStyle) {{
-    if (borderStyle === 'dotted') return 'dotted';
-    if (borderStyle === 'dashed') return 'dashed';
-    if (dash && dash !== 'none' && dash !== '0px') {{
-      const first = parseFloat(dash.split(/[,\s]+/)[0] || '0');
-      return first > 0 && first <= 2.5 ? 'dotted' : 'dashed';
-    }}
-    return 'solid';
-  }}
-  const elements = [];
-  let seq = 1;
-  const skippedSubtrees = new Set();
-  const isSkipped = el => {{
-    let cur = el;
-    while (cur) {{
-      if (skippedSubtrees.has(cur)) return true;
-      cur = cur.parentElement;
-    }}
-    return false;
-  }};
-  const all = document.querySelectorAll('body *');
-  for (const el of all) {{
-    if (el.id === 'tofu-scene-extract-probe' || el.id === 'tofu-scene-extract-out') continue;
-    if (isSkipped(el)) continue;
-    const cs = window.getComputedStyle(el);
-    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) continue;
-    const r = el.getBoundingClientRect();
-    const tag = el.tagName.toLowerCase();
-    if (el.closest('defs, marker, clipPath, mask')) continue;
-    const isLineLike = (tag === 'line' || tag === 'polyline' || tag === 'path');
-    if (isLineLike ? (r.width < 0.5 && r.height < 0.5) : (r.width < 0.5 || r.height < 0.5)) continue;
-    const xPt = r2(r.left * pxToPt), yPt = r2(r.top * pxToPt);
-    const wPt = r2(r.width * pxToPt), hPt = r2(r.height * pxToPt);
-
-    // 1. Capture inline Computer Modern math SVGs (`fm-math`), flat icons (`fs-ico`), or small emblem SVGs atomically,
-    // while ALWAYS decomposing connector/arrow SVGs (`<line>`, `<polyline>`, `[marker-end]`, `[marker-start]`) into native PPTX connectors!
-    const cls = typeof el.className === 'string' ? el.className : (el.className && el.className.baseVal) || '';
-    const hasConnector = !!el.querySelector('line, polyline, [marker-end], [marker-start]');
-    const isAtomicSvg = tag === 'svg' && (
-      cls.includes('fm-math') || cls.includes('fs-ico') || cls.includes('tofu-math') ||
-      (r.width <= 48 && r.height <= 48 && !hasConnector && !el.querySelector('text, image'))
-    );
-    if (isAtomicSvg) {{
-      skippedSubtrees.add(el);
-      const clone = el.cloneNode(true);
-      if (!clone.getAttribute('xmlns')) clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-      const curCol = parseColor(cs.color);
-      let markup = clone.outerHTML;
-      if (curCol) markup = markup.replace(/currentColor/g, curCol.hex);
-      elements.push({{
-        kind: 'svg_asset',
-        id: 'svg_' + (seq++),
-        bounds_pt: [xPt, yPt, Math.max(wPt, 1), Math.max(hPt, 1)],
-        svg_markup: markup
-      }});
-      continue;
-    }}
-
-    // 1b. Keep both HTML and SVG image placements after asset inlining (SVG 2 and legacy XLink).
-    if (tag === 'img' || tag === 'image') {{
-      const src = tag === 'img' ? (el.currentSrc || el.getAttribute('src') || '')
-        : (el.getAttribute('href') || el.getAttribute('xlink:href') || '');
-      if (src.startsWith('data:image/')) {{
-        elements.push({{
-          kind: 'image',
-          id: 'img_' + (seq++),
-          bounds_pt: [xPt, yPt, Math.max(wPt, 1), Math.max(hPt, 1)],
-          data_uri: src
-        }});
-        continue;
-      }}
-    }}
-
-    // 2. SVG geometric primitives inside larger diagram SVGs
-    if (el.namespaceURI === 'http://www.w3.org/2000/svg') {{
-      if (tag === 'rect' || tag === 'circle' || tag === 'ellipse') {{
-        const fill = parseColor(cs.fill);
-        const stroke = parseColor(cs.stroke);
-        const sw = parseFloat(cs.strokeWidth) || 0;
-        if (!fill && (!stroke || sw <= 0.05)) continue;
-        // Skip full-canvas white backdrop rect
-        if (tag === 'rect' && xPt <= 0.5 && yPt <= 0.5 && wPt >= {width_pt} - 1 && hPt >= {height_pt} - 1 && fill && fill.hex === '#FFFFFF' && (!stroke || sw <= 0.05)) continue;
-        const rx = tag === 'rect' ? (parseFloat(el.getAttribute('rx') || el.getAttribute('ry') || '0') * pxToPt) : 0;
-        const shapeName = (tag === 'circle' || tag === 'ellipse') ? 'ellipse' : (rx > 0.5 ? 'roundRect' : 'rect');
-        elements.push({{
-          kind: 'shape',
-          id: 'shp_' + (seq++),
-          shape_name: shapeName,
-          bounds_pt: [xPt, yPt, Math.max(wPt, 0.5), Math.max(hPt, 0.5)],
-          corner_radius_pt: rx > 0.5 ? r2(rx) : null,
-          fill_hex: fill ? fill.hex : null,
-          fill_alpha: fill ? fill.alpha : 1.0,
-          stroke_hex: (stroke && sw > 0.05) ? stroke.hex : null,
-          stroke_width_pt: (stroke && sw > 0.05) ? r2(sw * pxToPt) : 0.0,
-          stroke_style: strokeStyleFrom(cs.strokeDasharray, ''),
-          svg_path: null
-        }});
-        continue;
-      }}
-      if (tag === 'polygon') {{
-        const fill = parseColor(cs.fill);
-        const stroke = parseColor(cs.stroke);
-        const sw = parseFloat(cs.strokeWidth) || 0;
-        if (!fill && (!stroke || sw <= 0.05)) continue;
-        const ctm = el.getScreenCTM();
-        const ptsAttr = (el.getAttribute('points') || '').trim().split(/[\s,]+/).map(Number).filter(Number.isFinite);
-        if (ctm && ptsAttr.length >= 6) {{
-          const cmds = [];
-          for (let i = 0; i + 1 < ptsAttr.length; i += 2) {{
-            const gx = (ptsAttr[i] * ctm.a + ptsAttr[i+1] * ctm.c + ctm.e) * pxToPt - xPt;
-            const gy = (ptsAttr[i] * ctm.b + ptsAttr[i+1] * ctm.d + ctm.f) * pxToPt - yPt;
-            cmds.push((i === 0 ? 'M' : 'L') + r2(gx) + ',' + r2(gy));
-          }}
-          cmds.push('Z');
-          elements.push({{
-            kind: 'shape',
-            id: 'poly_' + (seq++),
-            shape_name: 'custom',
-            bounds_pt: [xPt, yPt, Math.max(wPt, 0.5), Math.max(hPt, 0.5)],
-            corner_radius_pt: null,
-            fill_hex: fill ? fill.hex : null,
-            fill_alpha: fill ? fill.alpha : 1.0,
-            stroke_hex: (stroke && sw > 0.05) ? stroke.hex : null,
-            stroke_width_pt: (stroke && sw > 0.05) ? r2(sw * pxToPt) : 0.0,
-            stroke_style: strokeStyleFrom(cs.strokeDasharray, ''),
-            svg_path: cmds.join(' ')
-          }});
-        }}
-        continue;
-      }}
-      if (tag === 'line' || tag === 'polyline' || tag === 'path') {{
-        const stroke = parseColor(cs.stroke);
-        const fill = parseColor(cs.fill);
-        const sw = parseFloat(cs.strokeWidth) || 0;
-        const ctm = el.getScreenCTM();
-        if (!ctm) continue;
-        const hasMarkerEnd = !!(el.getAttribute('marker-end') || (cs.markerEnd && cs.markerEnd !== 'none'));
-        const hasMarkerStart = !!(el.getAttribute('marker-start') || (cs.markerStart && cs.markerStart !== 'none'));
-        // Sample stroke connectors/curves into exact page-coordinate polylines
-        if (stroke && sw > 0.05 && (!fill || hasMarkerEnd || hasMarkerStart || tag === 'line' || tag === 'polyline')) {{
-          const pts = [];
-          if (tag === 'line') {{
-            const x1 = parseFloat(el.getAttribute('x1') || '0'), y1 = parseFloat(el.getAttribute('y1') || '0');
-            const x2 = parseFloat(el.getAttribute('x2') || '0'), y2 = parseFloat(el.getAttribute('y2') || '0');
-            pts.push([r2((x1 * ctm.a + y1 * ctm.c + ctm.e) * pxToPt), r2((x1 * ctm.b + y1 * ctm.d + ctm.f) * pxToPt)]);
-            pts.push([r2((x2 * ctm.a + y2 * ctm.c + ctm.e) * pxToPt), r2((x2 * ctm.b + y2 * ctm.d + ctm.f) * pxToPt)]);
-          }} else if (typeof el.getTotalLength === 'function') {{
-            const len = el.getTotalLength();
-            if (len >= 1) {{
-              const steps = Math.max(2, Math.min(20, Math.ceil(len / 14)));
-              for (let i = 0; i <= steps; i++) {{
-                const p = el.getPointAtLength((len * i) / steps);
-                pts.push([r2((p.x * ctm.a + p.y * ctm.c + ctm.e) * pxToPt), r2((p.x * ctm.b + p.y * ctm.d + ctm.f) * pxToPt)]);
-              }}
-            }}
-          }}
-          if (pts.length >= 2) {{
-            elements.push({{
-              kind: 'connector',
-              id: 'conn_' + (seq++),
-              points_pt: pts,
-              stroke_hex: stroke.hex,
-              stroke_width_pt: r2(Math.max(0.4, sw * pxToPt)),
-              stroke_style: strokeStyleFrom(cs.strokeDasharray, ''),
-              arrow_start: hasMarkerStart ? 'triangle' : 'none',
-              arrow_end: hasMarkerEnd ? 'triangle' : 'none'
-            }});
-          }}
-        }} else if (fill && typeof el.getTotalLength === 'function') {{
-          const len = el.getTotalLength();
-          if (len >= 2) {{
-            const steps = Math.max(4, Math.min(24, Math.ceil(len / 10)));
-            const cmds = [];
-            for (let i = 0; i <= steps; i++) {{
-              const p = el.getPointAtLength((len * i) / steps);
-              const gx = (p.x * ctm.a + p.y * ctm.c + ctm.e) * pxToPt - xPt;
-              const gy = (p.x * ctm.b + p.y * ctm.d + ctm.f) * pxToPt - yPt;
-              cmds.push((i === 0 ? 'M' : 'L') + r2(gx) + ',' + r2(gy));
-            }}
-            cmds.push('Z');
-            elements.push({{
-              kind: 'shape',
-              id: 'path_' + (seq++),
-              shape_name: 'custom',
-              bounds_pt: [xPt, yPt, Math.max(wPt, 0.5), Math.max(hPt, 0.5)],
-              corner_radius_pt: null,
-              fill_hex: fill.hex,
-              fill_alpha: fill.alpha,
-              stroke_hex: (stroke && sw > 0.05) ? stroke.hex : null,
-              stroke_width_pt: (stroke && sw > 0.05) ? r2(sw * pxToPt) : 0.0,
-              stroke_style: strokeStyleFrom(cs.strokeDasharray, ''),
-              svg_path: cmds.join(' ')
-            }});
-          }}
-        }}
-        continue;
-      }}
-      if (tag === 'text') {{
-        const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
-        if (!txt) continue;
-        const col = parseColor(cs.fill) || {{ hex: '#1E293B' }};
-        const fsPt = r2((parseFloat(cs.fontSize) || 10) * pxToPt);
-        const fw = parseInt(cs.fontWeight, 10) || 400;
-        const anchor = cs.textAnchor || 'start';
-        const align = anchor === 'middle' ? 'center' : (anchor === 'end' ? 'right' : 'left');
-        elements.push({{
-          kind: 'text',
-          id: 'txt_' + (seq++),
-          bounds_pt: [r2(xPt - 1), r2(yPt - 0.5), r2(wPt + 3), r2(hPt + 1.5)],
-          text: txt,
-          font_family: (cs.fontFamily || 'Inter').split(',')[0].replace(/['"]/g, '').trim() || 'Inter',
-          font_size_pt: Math.max(fsPt, 4.5),
-          bold: fw >= 600 || cs.fontWeight === 'bold',
-          italic: cs.fontStyle === 'italic',
-          color_hex: col.hex,
-          align: align
-        }});
-        continue;
-      }}
-      continue;
-    }}
-
-    // 3. HTML styled containers (cards, macro-stage zones, badges, dividers)
-    const bg = parseColor(cs.backgroundColor);
-    const bw = Math.max(
-      parseFloat(cs.borderTopWidth) || 0,
-      parseFloat(cs.borderRightWidth) || 0,
-      parseFloat(cs.borderBottomWidth) || 0,
-      parseFloat(cs.borderLeftWidth) || 0
-    );
-    const bStyle = cs.borderTopStyle !== 'none' ? cs.borderTopStyle
-      : (cs.borderLeftStyle !== 'none' ? cs.borderLeftStyle : cs.borderBottomStyle);
-    const bCol = bw > 0.1 && bStyle !== 'none'
-      ? (parseColor(cs.borderTopColor) || parseColor(cs.borderLeftColor) || parseColor(cs.borderBottomColor))
-      : null;
-    const isFullCanvasWhite = xPt <= 0.5 && yPt <= 0.5 && wPt >= {width_pt} - 1 && hPt >= {height_pt} - 1 && bg && bg.hex === '#FFFFFF' && !bCol;
-    if ((bg || bCol) && !isFullCanvasWhite) {{
-      const brPx = parseFloat(cs.borderTopLeftRadius) || 0;
-      const brPt = r2(brPx * pxToPt);
-      const isPillCircle = brPx >= Math.min(r.width, r.height) * 0.48 && Math.abs(r.width - r.height) <= 2.0;
-      const shapeName = isPillCircle ? 'ellipse' : (brPt > 0.5 ? 'roundRect' : 'rect');
-      elements.push({{
-        kind: 'shape',
-        id: 'box_' + (seq++),
-        shape_name: shapeName,
-        bounds_pt: [xPt, yPt, Math.max(wPt, 0.5), Math.max(hPt, 0.5)],
-        corner_radius_pt: brPt > 0.5 ? brPt : null,
-        fill_hex: bg ? bg.hex : null,
-        fill_alpha: bg ? bg.alpha : 1.0,
-        stroke_hex: bCol ? bCol.hex : null,
-        stroke_width_pt: bCol ? r2(bw * pxToPt) : 0.0,
-        stroke_style: strokeStyleFrom('', bStyle || 'solid'),
-        svg_path: null
-      }});
-    }}
-
-    // 4. Direct HTML text leaf nodes measured tightly via Range
-    for (const child of el.childNodes) {{
-      if (child.nodeType !== 3) continue;
-      const txt = (child.textContent || '').replace(/\s+/g, ' ').trim();
-      if (!txt) continue;
-      const range = document.createRange();
-      range.selectNodeContents(child);
-      const tr = range.getBoundingClientRect();
-      if (tr.width < 0.5 || tr.height < 0.5) continue;
-      const col = parseColor(cs.color) || {{ hex: '#1E293B' }};
-      const fsPt = r2((parseFloat(cs.fontSize) || 10) * pxToPt);
-      const fw = parseInt(cs.fontWeight, 10) || 400;
-      const ta = cs.textAlign || 'left';
-      const align = ta === 'center' ? 'center' : (ta === 'right' || ta === 'end' ? 'right' : 'left');
-      elements.push({{
-        kind: 'text',
-        id: 'txt_' + (seq++),
-        bounds_pt: [
-          r2(tr.left * pxToPt - 0.5),
-          r2(tr.top * pxToPt - 0.5),
-          r2(tr.width * pxToPt + 2.5),
-          r2(tr.height * pxToPt + 1.5)
-        ],
-        text: txt,
-        font_family: (cs.fontFamily || 'Inter').split(',')[0].replace(/['"]/g, '').trim() || 'Inter',
-        font_size_pt: Math.max(fsPt, 4.5),
-        bold: fw >= 600 || cs.fontWeight === 'bold',
-        italic: cs.fontStyle === 'italic',
-        color_hex: col.hex,
-        align: align
-      }});
-    }}
-  }}
-  const pre = document.createElement('pre');
-  pre.id = 'tofu-scene-extract-out';
-  pre.textContent = JSON.stringify({{
-    width_pt: {width_pt},
-    height_pt: {height_pt},
-    background_hex: '#FFFFFF',
-    elements: elements
-  }});
-  document.body.appendChild(pre);
-}})();
-</script>"#
-    );
-    let injected = if let Some(pos) = prepared_html.to_ascii_lowercase().rfind("</body>") {
-        let mut s = String::with_capacity(prepared_html.len() + extract_script.len());
-        s.push_str(&prepared_html[..pos]);
-        s.push_str(&extract_script);
-        s.push_str(&prepared_html[pos..]);
-        s
-    } else {
-        format!("{prepared_html}{extract_script}")
-    };
-    let probe_path = temp.path.join("figure_scene_extract.html");
-    fs::write(&probe_path, &injected).ok()?;
-    let profile = temp.path.join("profile_scene");
-    fs::create_dir_all(&profile).ok()?;
-    let mut cmd = Command::new(renderer);
-    cmd.args([
-        "--headless",
-        "--no-sandbox",
-        "--disable-gpu",
-        "--disable-extensions",
-        "--disable-background-networking",
-        "--disable-sync",
-        "--no-first-run",
-        "--no-proxy-server",
-        "--host-resolver-rules=MAP * ~NOTFOUND",
-        "--virtual-time-budget=2000",
-        "--dump-dom",
-    ]);
-    cmd.arg(format!("--window-size={vp_w},{vp_h}"));
-    cmd.arg(format!("--user-data-dir={}", profile.display()));
-    cmd.arg(format!("file://{}", probe_path.display()));
-    let run = run_bounded(&mut cmd, Duration::from_secs(15)).ok()?;
-    if run.timed_out || run.status != Some(0) {
-        return None;
+    let pdf_spec = include_pdf.then(|| tofu_visual::session::PdfPageSpec {
+        paper_width_in: layout.width_mm / MM_PER_INCH,
+        paper_height_in: layout.height_mm / MM_PER_INCH,
+        margin_top_in: layout.margins.top_mm / MM_PER_INCH,
+        margin_right_in: layout.margins.right_mm / MM_PER_INCH,
+        margin_bottom_in: layout.margins.bottom_mm / MM_PER_INCH,
+        margin_left_in: layout.margins.left_mm / MM_PER_INCH,
+        prefer_css_page_size: true,
+        scale: if layout.scale.is_finite() && (0.1..=2.0).contains(&layout.scale) {
+            layout.scale
+        } else {
+            1.0
+        },
+    });
+    tofu_visual::session::VisualCanvasJob {
+        html,
+        viewport_width: vp_w,
+        viewport_height: vp_h,
+        width_pt,
+        height_pt,
+        capture_scale: if include_png {
+            2.0
+        } else {
+            layout.scale.clamp(1.0, 2.0)
+        },
+        omit_background: false,
+        qa_policy: include_qa
+            .then(|| tofu_visual::dom_qa::DomQaPolicy::paper_figure(layout.min_font_pt)),
+        extract_scene: include_scene,
+        palette_tokens: Some(tofu_visual::scene::PaletteTokens::for_academic_palette(
+            &layout.palette,
+        )),
+        extra_probes: Vec::new(),
+        print_pdf: pdf_spec,
+        capture_png: include_png,
     }
-    let dom = String::from_utf8_lossy(&run.stdout);
-    let marker = r#"id="tofu-scene-extract-out">"#;
-    let start = dom.find(marker)? + marker.len();
-    let end = dom[start..].find("</pre>")? + start;
-    let raw_json = dom[start..end]
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">");
-    serde_json::from_str::<FigureVectorScene>(&raw_json).ok()
 }
 
-/// Extract a laid-out `FigureVectorScene` (shapes, connectors, editable text runs,
-/// and inline vector SVG assets) from an HTML or SVG figure request via Chromium headless shell.
+/// Extract a laid-out `FigureVectorScene` (shapes, native tables, connectors,
+/// editable wrapped text runs, regions, palette tokens, and inline vector SVG/image assets)
+/// from an HTML or SVG figure request in ONE single-pass CDP Chromium session.
 pub fn extract_figure_vector_scene(
     req: &FigureRenderRequest,
 ) -> Result<FigureVectorScene, FigureRenderError> {
@@ -2368,7 +1664,6 @@ pub fn extract_figure_vector_scene(
                 "vector scene extraction for editable PPTX export requires Chromium headless shell",
             )
         })?;
-    let temp = TempWorkspace::new("scene-extract")?;
     let prepared_html = match &req.input {
         FigureInput::Html { content } => render_html_for_chromium(content, &layout),
         FigureInput::Svg { content } => {
@@ -2376,19 +1671,29 @@ pub fn extract_figure_vector_scene(
             render_svg_html_wrapper(&wrapped, &layout)
         }
     };
-    run_chromium_vector_scene_extract(&chromium, &prepared_html, &temp, &layout).ok_or_else(|| {
+    let job = build_cdp_canvas_job(prepared_html, &layout, false, true, false, false);
+    let outcome = tofu_visual::session::execute_single_canvas(&chromium, job).map_err(|e| {
         FigureRenderError::new(
             "renderer_failed",
-            "Chromium headless shell did not return a valid FigureVectorScene JSON payload",
+            format!("single-pass CDP scene extraction failed: {e}"),
+        )
+    })?;
+    outcome.scene.ok_or_else(|| {
+        FigureRenderError::new(
+            "renderer_failed",
+            "Chromium headless shell did not return a valid VisualScene JSON payload",
         )
     })
 }
 
-/// Render an HTML or SVG figure to a vector PDF and return the receipt.
-///
-/// The destination is written only after the converter succeeds and the PDF
-/// passes magic-header, single-page and page-size validation.
-pub fn render_figure(req: &FigureRenderRequest) -> Result<FigureRenderReceipt, FigureRenderError> {
+/// Render an HTML or SVG figure to a vector PDF in ONE single-pass Chromium CDP
+/// session, optionally returning the extracted `VisualScene` (for lossless PPTX
+/// export) and PNG preview bytes without additional browser launches.
+pub fn render_figure_bundle(
+    req: &FigureRenderRequest,
+    include_scene: bool,
+    include_png: bool,
+) -> Result<FigureRenderBundle, FigureRenderError> {
     let layout = resolve_layout(req)?;
     let source_findings =
         audit_figure_source(&req.input, layout.min_font_pt, layout.base_font_size_pt);
@@ -2407,20 +1712,98 @@ pub fn render_figure(req: &FigureRenderRequest) -> Result<FigureRenderReceipt, F
         )
         .with_backend(renderer.backend.as_str()));
     }
-    let temp = TempWorkspace::new(&req.output_path)?;
     let prepared = match &req.input {
         FigureInput::Html { content } => {
             PreparedInput::Html(render_html_for_chromium(content, &layout))
         }
         FigureInput::Svg { content } => PreparedInput::Svg(prepare_svg_for_page(content, &layout)?),
     };
-    let mut bytes = run_renderer(&renderer, &prepared, &temp, &layout)?;
-    let dom_layout_audit = match (&renderer.backend, &prepared) {
-        (FigureBackend::ChromiumHeadlessShell, PreparedInput::Html(html)) => {
-            run_chromium_dom_layout_audit(&renderer.path, html, &temp, &layout)
+
+    let mut vector_scene: Option<FigureVectorScene> = None;
+    let mut preview_png_bytes: Option<Vec<u8>> = None;
+    let mut dom_layout_audit: Option<DomLayoutAudit> = None;
+
+    let mut bytes = if renderer.backend == FigureBackend::ChromiumHeadlessShell
+        && req.renderer_path.is_none()
+    {
+        let html_for_cdp = match &prepared {
+            PreparedInput::Html(html) => html.clone(),
+            PreparedInput::Svg(svg) => render_svg_html_wrapper(svg, &layout),
+        };
+        let job = build_cdp_canvas_job(
+            html_for_cdp.clone(),
+            &layout,
+            input_is_html,
+            include_scene,
+            true,
+            include_png,
+        );
+        match tofu_visual::session::execute_single_canvas(&renderer.path, job) {
+            Ok(mut outcome) => {
+                // Zero-LLM deterministic CSS micro-repair pass when minor clipping,
+                // overflow, or font-floor issues are detected on HTML figures.
+                let mut applied_repairs: Vec<String> = Vec::new();
+                if input_is_html {
+                    if let Some(ref initial_audit) = outcome.dom_audit {
+                        if let Some((repaired_html, repair_notes)) =
+                            tofu_visual::region_patch::apply_deterministic_css_repairs(
+                                &html_for_cdp,
+                                initial_audit,
+                                layout.min_font_pt,
+                            )
+                        {
+                            let retry_job = build_cdp_canvas_job(
+                                repaired_html,
+                                &layout,
+                                true,
+                                include_scene,
+                                true,
+                                include_png,
+                            );
+                            if let Ok(repaired_outcome) =
+                                tofu_visual::session::execute_single_canvas(
+                                    &renderer.path,
+                                    retry_job,
+                                )
+                            {
+                                let prev_count = initial_audit.findings.len();
+                                let next_count = repaired_outcome
+                                    .dom_audit
+                                    .as_ref()
+                                    .map(|a| a.findings.len())
+                                    .unwrap_or(usize::MAX);
+                                if next_count < prev_count && repaired_outcome.pdf_bytes.is_some() {
+                                    outcome = repaired_outcome;
+                                    applied_repairs = repair_notes;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(u) = outcome.dom_audit {
+                    dom_layout_audit = Some(DomLayoutAudit::from_unified(u, applied_repairs));
+                }
+                vector_scene = outcome.scene;
+                preview_png_bytes = outcome.png_bytes;
+                outcome.pdf_bytes.ok_or_else(|| {
+                    FigureRenderError::new(
+                        "renderer_failed",
+                        "single-pass Chromium CDP session returned no PDF bytes",
+                    )
+                    .with_backend(renderer.backend.as_str())
+                })?
+            }
+            Err(_) => {
+                // Non-Linux or restricted-namespace host fallback to isolated CLI render.
+                let temp = TempWorkspace::new(&req.output_path)?;
+                run_renderer(&renderer, &prepared, &temp, &layout)?
+            }
         }
-        _ => None,
+    } else {
+        let temp = TempWorkspace::new(&req.output_path)?;
+        run_renderer(&renderer, &prepared, &temp, &layout)?
     };
+
     if !bytes.starts_with(b"%PDF-") {
         return Err(FigureRenderError::new(
             "invalid_output",
@@ -2474,7 +1857,7 @@ pub fn render_figure(req: &FigureRenderRequest) -> Result<FigureRenderReceipt, F
     let output_path = PathBuf::from(&req.output_path);
     atomic_write(&output_path, &bytes)?;
     let audit = FigureHouseStyleAudit::from_findings(source_findings);
-    Ok(FigureRenderReceipt {
+    let receipt = FigureRenderReceipt {
         ok: true,
         pdf_path: req.output_path.clone(),
         source_kind: req.input.kind().to_string(),
@@ -2493,7 +1876,20 @@ pub fn render_figure(req: &FigureRenderRequest) -> Result<FigureRenderReceipt, F
         pdf_sha256,
         house_style_audit: audit,
         dom_layout_audit,
+    };
+    Ok(FigureRenderBundle {
+        receipt,
+        vector_scene,
+        preview_png_bytes,
     })
+}
+
+/// Render an HTML or SVG figure to a vector PDF and return the receipt.
+///
+/// The destination is written only after the converter succeeds and the PDF
+/// passes magic-header, single-page and page-size validation.
+pub fn render_figure(req: &FigureRenderRequest) -> Result<FigureRenderReceipt, FigureRenderError> {
+    render_figure_bundle(req, false, false).map(|b| b.receipt)
 }
 
 fn round2(value: f64) -> f64 {

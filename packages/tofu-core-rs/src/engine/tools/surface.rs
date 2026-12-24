@@ -442,15 +442,12 @@ pub const CINEMA_WORKFLOW_GUIDE: &str = "\
 4. Custom film audio-first narration: for bespoke non-PPT films, call `generate_speech` with per-scene `segments` FIRST for exact `timeline_cues` & `recommended_frames_24fps`/`30fps`, then lock hero plates (`cinema_lock_anchor` + `cinema_prepare_first_frame`) before `generate_video` I2V, verify cadence (`cinema_check_clip` / `cinema_retime_clip`), and composite via `cinema_render_cutlist` / `cinema_mux_av`.
 5. Mandatory visual & A/V acceptance: inspect `av_qa` (`has_audio: true`, `av_drift_s`), `audio_qa` (`integrated_lufs`, `ducked_buses`), and the visual contact sheet (`inspect_video` / `contact_sheet`) before delivering. Save under `plates/`, `clips/`, `audio/`, `renders/`.";
 
-/// Concise, model-agnostic Slides / PPTX workflow guide returned automatically
-/// when `search_tools` discloses slides tools.
+/// Slides / PPTX workflow guide returned automatically on tool disclosure.
 pub const SLIDES_WORKFLOW_GUIDE: &str = "\
-# Editable Slides / PPTX Production Workflow (Pure-Rust Deck Studio)
-1. Plan first with `slides_plan` (topic, page_count, aspect size, grounded material cards, curated WCAG theme presets, and recommended narrative arc) — zero API cost, no budget approval needed.
-2. Author structured slides and call `produce_slides` with `out_path` (e.g. `slides/deck.pptx`), `theme_preset`, and semantic `slides[]` (native `chart`, `table`, `notes` with optional `[Speaker]:` role tags, and `motion`). `produce_slides` writes native editable OOXML `.pptx` + `<stem>.pptd.json` sidecar + durable undo history + `pptx_qa` + visual contact sheet.
-3. Iterate deterministically (zero LLM, zero cost): use `patch_slides` (`set_text`, `set_style`, `set_bounds`, `add_element`, `set_chart`, `set_table`, `set_shape`, `set_image`, `delete`, `duplicate`, `swap_image`, `set_notes`, plus `page_ops`: `add_page`, `duplicate_page`, `delete_page`, `move_page`, `reorder_pages`, `set_page_background`), `restyle_slides` (instant theme switch), and `revert_slides` (undo/redo/restore snapshot).
-4. One-click narrated video: call `slides_to_video` on the `.pptx` to render a synchronized narrated MP4 with per-page audio caching, BGM ducking, and CJK+Latin subtitles.
-5. Mandatory visual QA: inspect the auto-attached slide contact sheet (`slides_qa`) and `pptx_qa` before delivering. Keep outputs under `slides/`.";
+# Editable Slides / PPTX Production Workflow (Unified Visual Substrate + Deck Studio)
+1. Plan with `slides_plan` (exemplar pack from `contracts/slide_exemplar_pack_v1.json`, creative plan, grounded material cards, WCAG theme presets, 300+ `{{ICON:...}}` & LaTeX `{{MATH:...}}` macros).
+2. Author directly via `produce_slides` (16 layouts including freeform native-OOXML `html_diagram` & lossless paper-to-slide `figure_embed`, automatic single-pass Chromium CDP `layout_qa` + deterministic auto-repair + `ExactDecimal` numeric grounding + `pptx_qa`) OR run autonomous multi-candidate `slides_workshop` (divergent K-candidates + independent Dual-Channel Visual Jury + monotonic refinement).
+3. Iterate deterministically (`patch_slides`, `restyle_slides`, `revert_slides`), narrate (`slides_to_video`), and audit via `slides_qa` (deterministic OOXML + CDP layout QA, plus optional `visual_audit=true` Dual-Channel Visual Jury). Keep outputs under `slides/`.";
 
 /// Concise, model-agnostic CCF-A Academic Paper Studio workflow guide returned automatically
 /// when `search_tools` discloses paper tools (and referenced by delegated Workers).
@@ -971,6 +968,7 @@ const DELIVERABLE_TOOL_NAMES: &[&str] = &[
     "generate_speech",
     "slides_plan",
     "produce_slides",
+    "slides_workshop",
     "edit_slides",
     "patch_slides",
     "restyle_slides",
@@ -2298,6 +2296,7 @@ pub fn is_direct_execution_tool(name: &str) -> bool {
             | "workspace_checkpoint"
             | "workspace_rewind"
             | "produce_slides"
+            | "slides_workshop"
             | "slides_create"
             | "slides_render"
             | "edit_slides"

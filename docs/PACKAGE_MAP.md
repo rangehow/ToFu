@@ -54,11 +54,12 @@ See [CRATE_STRUCTURE.md](CRATE_STRUCTURE.md) for the crate census and the mixed-
 | `tofu-tasks` | [`packages/tofu-tasks`](../packages/tofu-tasks) | Pure task-domain helpers: background command formatting, turn compaction payloads, external runtime handoff, message projection, interaction-mode identity, segment assembly, snapshot replay and wire inspection. | — | root | [AGENTS.md](../packages/tofu-tasks/AGENTS.md) | `cargo test --locked --offline -p tofu-tasks` |
 | `tofu-trading` | [`plugins/tofu-trading`](../plugins/tofu-trading) | Native historical trading simulation and reporting | — | root | [AGENTS.md](../plugins/tofu-trading/AGENTS.md) | `cargo test --locked --offline -p tofu-trading` |
 | `tofu-turn-lifecycle` | [`packages/tofu-turn-lifecycle`](../packages/tofu-turn-lifecycle) | First-party Turn lifecycle, projection, batch state machine and conversation domain engine. | — | root | [AGENTS.md](../packages/tofu-turn-lifecycle/AGENTS.md) | `cargo test --locked --offline -p tofu-turn-lifecycle` |
+| `tofu-visual` | [`packages/tofu-visual`](../packages/tofu-visual) | Unified visual production substrate shared by slide decks and academic paper figures: LaTeX Computer Modern SVG math, 314 flat duotone icons, editable VisualScene IR, single-pass DOM/contrast/arrow QA, ExactDecimal numeric grounding, region-scoped patching, and domain-parametric Visual Jury convergence. | — | root | [AGENTS.md](../packages/tofu-visual/AGENTS.md) | `cargo test --locked --offline -p tofu-visual` |
 | `tofu-xtask` | [`packages/tofu-xtask`](../packages/tofu-xtask) | Rust/TypeScript contract and package-map generators for Tofu machine-readable contracts and repository navigation. | `tofu-xtask` | root | [AGENTS.md](../packages/tofu-xtask/AGENTS.md) | `cargo test --locked --offline -p tofu-xtask` |
 
-42 crates. `Role` is the manifest description; `Owner guide` prefers
+43 crates. `Role` is the manifest description; `Owner guide` prefers
 `AGENTS.md` over `README.md`.
-42 crates name an owner guide; 0 do not yet.
+43 crates name an owner guide; 0 do not yet.
 
 ## Key modules
 
@@ -107,4 +108,5 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-tasks` | `background`, `compaction_payload`, `external_runtime`, `message_builder`, `mode_identity`, `segments`, `snapshot_replay`, `tool_display`, … |
 | `tofu-trading` | `fees`, `ledger`, `market`, `metrics`, `reconcile`, `replay`, `risk`, `scenario`, … |
 | `tofu-turn-lifecycle` | `commitments`, `continuation`, `deliverables`, `diagnostic`, `domain_batch2_ops`, `error`, `mailbox_progress_ops`, `progress`, … |
+| `tofu-visual` | `dom_qa`, `exemplars`, `grounding`, `icons`, `icons_extended`, `jury`, `math`, `region_patch`, … |
 | `tofu-xtask` | — |

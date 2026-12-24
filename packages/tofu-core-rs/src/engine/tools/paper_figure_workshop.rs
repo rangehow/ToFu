@@ -28,7 +28,6 @@ use tofu_media_studio::motion::cinema::budget::{
     read_ledger_total_usd, record_spend_and_check_budget, LedgerEntry, MediaSpendKind,
 };
 use tofu_media_studio::slides::figure_pptx::export_figure_scene_to_pptx;
-use tofu_paper::document_engine;
 use tofu_paper::figure_audit_receipt::sha256_file_hex;
 use tofu_paper::figure_visual_audit_receipt::{
     self, upsert_visual_receipt_entry, FigureVisualAuditReceiptEntry,
@@ -58,15 +57,16 @@ use crate::engine::types::MessageImage;
 use super::fs_ops::resolve_confined_path;
 use super::media_inspect::load_sheet_as_verified_image;
 use super::paper_panel::{
-    build_resolver, call_local_cli_model_json, call_resolved_model_json,
-    discover_local_cli_panel_candidates, filter_vision_capable_candidates,
-    is_missing_image_placeholder, parse_string_vec, write_json_atomic, LocalCliCandidate,
-    PaperPanelContext,
+    call_local_cli_model_json, call_resolved_model_json, is_missing_image_placeholder,
+    parse_string_vec, write_json_atomic, LocalCliCandidate, PaperPanelContext,
 };
 use super::paper_studio::{
-    self, audit_figure_preview_png, figure_receipt_root_for, inspect_pdf_raster_coverage,
-    now_millis_studio, record_figure_audit_receipt, rel_display, render_single_pdf_png,
-    run_mutool_graphic_audit, run_paper_subprocess, run_pdftotext_bbox, PaperStudioContext,
+    self, figure_receipt_root_for, now_millis_studio, record_figure_audit_receipt, rel_display,
+    render_single_pdf_png, run_paper_subprocess, PaperStudioContext,
+};
+use super::visual_runtime::{
+    call_one_vision_model_json as shared_call_one_vision_model_json, discover_vision_pool,
+    region_patch_prompt_hint, render_and_qa_html_candidate, resolve_synthesis_html,
 };
 use super::SessionRole;
 
@@ -447,39 +447,7 @@ pub(super) fn run_paper_figure_export_pptx(
     Ok((out.to_string(), None))
 }
 
-/// Resolve diverse vision-capable HTTP & local_cli candidates for autonomous design & jury calls.
-fn discover_vision_pool(
-    ctx: &PaperPanelContext<'_>,
-    requested_models: &[String],
-    limit: usize,
-) -> (
-    Vec<(String, String, Vec<ResolvedProviderRoute>)>,
-    Vec<LocalCliCandidate>,
-) {
-    let http = build_resolver(ctx)
-        .ok()
-        .and_then(|resolver| {
-            resolver
-                .resolve_diverse_review_panel_routes_with_health(
-                    ctx.owner_user_id,
-                    ctx.tenant_id,
-                    None, // allow the active vision model too for design/jury diversity
-                    requested_models,
-                    limit.max(8),
-                    ctx.circuit_breaker.map(Arc::as_ref),
-                )
-                .ok()
-        })
-        .map(filter_vision_capable_candidates)
-        .unwrap_or_default();
-    let cli = discover_local_cli_panel_candidates(ctx, None, requested_models, limit.max(4));
-    (http, cli)
-}
-
-use std::sync::Arc;
-
-/// Invoke one vision-capable model (trying HTTP candidate first, then local_cli fallback)
-/// returning `(model_id, creator_family, parsed_json, used_vision)`.
+/// Thin delegate to shared multi-model vision JSON dispatch (`visual_runtime`).
 #[allow(clippy::too_many_arguments)]
 fn call_one_vision_model_json(
     ctx: &PaperPanelContext<'_>,
@@ -494,70 +462,20 @@ fn call_one_vision_model_json(
     max_tokens: u64,
     require_vision: bool,
 ) -> Result<(String, String, Value, bool), String> {
-    let mut errors = Vec::new();
-    if !http_cands.is_empty() {
-        let len = http_cands.len();
-        for offset in 0..len {
-            let (m_id, fam, routes) = &http_cands[(preferred_index + offset) % len];
-            match call_resolved_model_json(
-                ctx.owner_user_id,
-                ctx.data_root,
-                ctx.oauth_manager,
-                ctx.circuit_breaker,
-                ctx.conversation_id,
-                purpose,
-                "figure_workshop",
-                m_id,
-                routes,
-                system_prompt,
-                user_prompt,
-                images,
-                max_tokens,
-                ctx.cancel,
-            ) {
-                Ok((val, used_vision)) => {
-                    if require_vision && (!used_vision || is_missing_image_placeholder(&val)) {
-                        errors.push(format!("{m_id}: vision dropped or placeholder"));
-                        continue;
-                    }
-                    return Ok((m_id.clone(), fam.clone(), val, used_vision));
-                }
-                Err(e) => errors.push(format!("{m_id}: {e}")),
-            }
-        }
-    }
-    if !cli_cands.is_empty() {
-        let len = cli_cands.len();
-        for offset in 0..len {
-            let cand = &cli_cands[(preferred_index + offset) % len];
-            match call_local_cli_model_json(
-                ctx.workspace,
-                ctx.conversation_id,
-                cand,
-                system_prompt,
-                user_prompt,
-                image_paths,
-            ) {
-                Ok((val, used_vision)) => {
-                    if require_vision && (!used_vision || is_missing_image_placeholder(&val)) {
-                        errors.push(format!("{} (local_cli): vision placeholder", cand.model_id));
-                        continue;
-                    }
-                    return Ok((
-                        cand.model_id.clone(),
-                        cand.creator_family.clone(),
-                        val,
-                        used_vision,
-                    ));
-                }
-                Err(e) => errors.push(format!("{} (local_cli): {e}", cand.model_id)),
-            }
-        }
-    }
-    Err(format!(
-        "{purpose} failed across all vision routes: {}",
-        errors.join(" | ")
-    ))
+    shared_call_one_vision_model_json(
+        ctx,
+        purpose,
+        "figure_workshop",
+        http_cands,
+        cli_cands,
+        preferred_index,
+        system_prompt,
+        user_prompt,
+        images,
+        image_paths,
+        max_tokens,
+        require_vision,
+    )
 }
 
 fn render_asset_to_png_for_vision(asset_path: &Path, out_stem: &Path, dpi: u32) -> Option<PathBuf> {
@@ -1293,129 +1211,6 @@ pub(super) fn run_autonomous_t2i_concept(
     }
 }
 
-/// Render an HTML figure candidate to PDF + 200-DPI PNG and collect deterministic QA issues.
-fn render_and_qa_html_candidate(
-    workspace: &Path,
-    html_raw: &str,
-    pdf_out: &Path,
-    png_stem: &Path,
-    width_mm: f64,
-    height_mm: f64,
-    palette: PalettePreset,
-    font_family: &str,
-    visual_assets: Option<&[tofu_research::research::figure_assets::FigureVisualAsset]>,
-) -> Result<
-    (
-        PathBuf,
-        Option<PathBuf>,
-        bool,
-        Vec<String>,
-        Value,
-        Option<Value>,
-        Value,
-        Option<String>,
-    ),
-    String,
-> {
-    let with_assets = super::paper_figure_assets::expand_candidate_assets(
-        workspace,
-        html_raw,
-        visual_assets.unwrap_or_default(),
-    )?;
-    let expanded = figure_studio::expand_all_figure_macros(&with_assets);
-    let req = FigureRenderRequest {
-        input: FigureInput::Html { content: expanded },
-        output_path: pdf_out.to_string_lossy().into_owned(),
-        width_mm,
-        height_mm: Some(height_mm),
-        dpi: None,
-        scale: None,
-        margins_mm: None,
-        palette: Some(
-            match palette {
-                PalettePreset::Editorial => "editorial",
-                PalettePreset::OkabeIto => "okabe_ito",
-                PalettePreset::Nature => "nature",
-                PalettePreset::Acl => "acl",
-            }
-            .to_string(),
-        ),
-        font_family: Some(font_family.to_string()),
-        base_font_size_pt: None,
-        min_font_pt: None,
-        renderer_path: None,
-    };
-    let receipt = figure_render::render_figure(&req).map_err(|e| e.to_string())?;
-    let target_w_cm = width_mm / 10.0;
-    let bbox_xml = run_pdftotext_bbox(pdf_out);
-    let visual_geom = bbox_xml
-        .as_deref()
-        .map(|xml| {
-            document_engine::audit_pdf_visual_geometry(
-                xml,
-                document_engine::PdfVisualMode::StandaloneFigure {
-                    target_width_cm: target_w_cm,
-                },
-            )
-        })
-        .unwrap_or(Value::Null);
-    let graphic_audit = bbox_xml
-        .as_deref()
-        .and_then(|xml| run_mutool_graphic_audit(pdf_out, xml));
-    let mut pixel_audit = Value::Null;
-    let png_path = render_single_pdf_png(pdf_out, png_stem, 200);
-    if let Some(ref png) = png_path {
-        if let Some(pa) = audit_figure_preview_png(png, 200) {
-            pixel_audit = pa;
-        }
-    }
-    let mut issues = Vec::new();
-    if let Some(ref dom) = receipt.dom_layout_audit {
-        if dom.active && !dom.passed {
-            issues.extend(dom.findings.clone());
-        }
-    }
-    if visual_geom["passed"] == false {
-        let n = visual_geom["total_text_overlaps"].as_u64().unwrap_or(0);
-        if n > 0 {
-            issues.push(format!("pdf.text_overlap: {n} overlapping text pairs"));
-        }
-    }
-    if let Some(ref ga) = graphic_audit {
-        if ga["passed"] == false {
-            let n = ga["total_graphic_overlaps"].as_u64().unwrap_or(0);
-            issues.push(format!("pdf.graphic_overlap: {n} graphic overlaps"));
-        }
-    }
-    if pixel_audit["edge_clipped"] == true {
-        issues.push(format!(
-            "pixel.edge_clipped: {:?}",
-            pixel_audit["clipped_edges"]
-        ));
-    }
-    let (raster_cnt, _, raster_frac) = inspect_pdf_raster_coverage(
-        pdf_out,
-        visual_geom["page_width_pt"].as_f64(),
-        visual_geom["page_height_pt"].as_f64(),
-    );
-    if visual_assets.is_none() && raster_cnt > 0 {
-        issues.push(format!(
-            "pdf.embedded_raster: {raster_cnt} raster image(s) covering {:.1}% of figure",
-            raster_frac * 100.0
-        ));
-    }
-    Ok((
-        pdf_out.to_path_buf(),
-        png_path,
-        issues.is_empty(),
-        issues,
-        visual_geom,
-        graphic_audit,
-        pixel_audit,
-        bbox_xml,
-    ))
-}
-
 fn parse_comparative_ballot(
     model_id: String,
     family: String,
@@ -1787,6 +1582,7 @@ pub(super) fn run_autonomous_figure_workshop(
                 let http_ref = &http_cands;
                 let cli_ref = &cli_cands;
                 let workshop_dir = &workshop_dir;
+                let manuscript_ref = manuscript_excerpt.as_str();
                 handles.push(scope.spawn(move || {
                     let call_res = call_one_vision_model_json(
                         panel_ctx,
@@ -1821,6 +1617,8 @@ pub(super) fn run_autonomous_figure_workshop(
                         palette,
                         font_family,
                         candidate_assets,
+                        manuscript_ref,
+                        false,
                     );
                     (cid, strat.clone(), Some((html.to_string(), rendered)))
                 }));
@@ -1831,8 +1629,8 @@ pub(super) fn run_autonomous_figure_workshop(
             if let Some((html, rendered)) = maybe {
                 stage1_html_by_id.insert(cid.clone(), html);
                 match rendered {
-                    Ok((pdf_p, png_p, det_ok, issues, _, _, _, _)) => {
-                        if let Some(ref png) = png_p {
+                    Ok(out) => {
+                        if let Some(ref png) = out.png_path {
                             stage1_png_by_id.insert(cid.clone(), png.clone());
                         }
                         stage1_records.push(FigureCandidateRecord {
@@ -1842,10 +1640,10 @@ pub(super) fn run_autonomous_figure_workshop(
                             strategy_label: strat.label,
                             track: effective_track,
                             source_kind: "html_vector".to_string(),
-                            artifact_path: rel_display(workspace, &pdf_p),
-                            preview_png: png_p.as_ref().map(|p| rel_display(workspace, p)),
-                            deterministic_ok: det_ok,
-                            deterministic_issues: issues,
+                            artifact_path: rel_display(workspace, &out.pdf_path),
+                            preview_png: out.png_path.as_ref().map(|p| rel_display(workspace, p)),
+                            deterministic_ok: out.det_ok,
+                            deterministic_issues: out.issues,
                             jury_composite_10: None,
                         });
                     }
@@ -1974,6 +1772,7 @@ pub(super) fn run_autonomous_figure_workshop(
                 let http_ref = &http_cands;
                 let cli_ref = &cli_cands;
                 let workshop_dir = &workshop_dir;
+                let manuscript_ref = manuscript_excerpt.as_str();
                 let rec = rec.clone();
                 handles.push(scope.spawn(move || {
                     let call_res = call_one_vision_model_json(
@@ -2013,6 +1812,8 @@ pub(super) fn run_autonomous_figure_workshop(
                         palette,
                         font_family,
                         candidate_assets,
+                        manuscript_ref,
+                        false,
                     );
                     (rec, html, s1_html, rendered)
                 }));
@@ -2021,7 +1822,7 @@ pub(super) fn run_autonomous_figure_workshop(
         });
         for (rec, s2_html, s1_html, rendered) in stage2_out {
             match rendered {
-                Ok((pdf_p, png_p, det_ok, issues, _, _, _, _)) => {
+                Ok(out) => {
                     stage2_html_by_id.insert(rec.candidate_id.clone(), s2_html);
                     stage2_records.push(FigureCandidateRecord {
                         candidate_id: rec.candidate_id,
@@ -2030,10 +1831,10 @@ pub(super) fn run_autonomous_figure_workshop(
                         strategy_label: rec.strategy_label,
                         track: effective_track,
                         source_kind: "html_vector_redrawn".to_string(),
-                        artifact_path: rel_display(workspace, &pdf_p),
-                        preview_png: png_p.as_ref().map(|p| rel_display(workspace, p)),
-                        deterministic_ok: det_ok,
-                        deterministic_issues: issues,
+                        artifact_path: rel_display(workspace, &out.pdf_path),
+                        preview_png: out.png_path.as_ref().map(|p| rel_display(workspace, p)),
+                        deterministic_ok: out.det_ok,
+                        deterministic_issues: out.issues,
                         jury_composite_10: None,
                     });
                 }
@@ -2212,6 +2013,8 @@ pub(super) fn run_autonomous_figure_workshop(
     let mut best_graphic: Option<Value> = None;
     let mut best_pixel = Value::Null;
     let mut best_bbox: Option<String> = None;
+    let mut best_dom_audit: Option<figure_render::DomLayoutAudit> = None;
+    let mut best_scene: Option<figure_render::FigureVectorScene> = None;
     let mut best_audit: Option<(DualChannelVisualConsensus, FigureVisualAuditReceiptEntry)> = None;
     let mut prior_feedback: Option<String> = None;
 
@@ -2229,6 +2032,13 @@ pub(super) fn run_autonomous_figure_workshop(
             &pack,
             &asset_catalog,
         );
+        if round > 1 {
+            if let Some(ref prev_html) = best_html {
+                if let Some(patch_hint) = region_patch_prompt_hint(prev_html) {
+                    synth_user.push_str(&patch_hint);
+                }
+            }
+        }
         let mut synth_imgs = comparative_imgs.clone();
         let mut synth_paths = comparative_paths.clone();
         let mut attachment_labels = jury_cids.clone();
@@ -2263,12 +2073,11 @@ pub(super) fn run_autonomous_figure_workshop(
             false,
         );
         let synth_html = match call_res {
-            Ok((_, _, v, _)) => v["html"].as_str().map(str::to_string),
+            Ok((_, _, v, _)) => resolve_synthesis_html(&v, best_html.as_deref()),
             Err(_) => None,
         };
         let Some(html) = synth_html.filter(|s| s.trim().len() > 40) else {
             if round == 1 {
-                // Fallback to highest-ranked pure-vector Stage 2 candidate if synthesizer returned empty
                 if let Some(base_src) = stage2_html_by_id.get(&part_plan.base_candidate_id) {
                     best_html = Some(base_src.clone());
                 }
@@ -2291,12 +2100,29 @@ pub(super) fn run_autonomous_figure_workshop(
             palette,
             font_family,
             candidate_assets,
+            &manuscript_excerpt,
+            export_pptx,
         ) {
-            Ok((pdf_p, png_p, det_ok, issues, geom, graphic, pixel, bbox)) => {
+            Ok(mut out) => {
+                // Guard against silently dropping grounded numbers during refinement.
+                if let (Some(prev_dom), Some(curr_dom)) = (&best_dom_audit, &out.dom_audit) {
+                    let dropped = tofu_visual::grounding::audit_no_dropped_numbers(
+                        &prev_dom.visible_texts,
+                        &curr_dom.visible_texts,
+                        prior_feedback.as_deref().unwrap_or(""),
+                    );
+                    if !dropped.is_empty() {
+                        out.issues.push(format!(
+                            "grounding.dropped_numbers: refinement dropped previously grounded numbers [{}]",
+                            dropped.join(", ")
+                        ));
+                        out.det_ok = false;
+                    }
+                }
                 let (audit, visual_audit_error) = match run_dual_channel_visual_audit_for_figure(
                     panel_ctx,
                     &receipt_root,
-                    &pdf_p,
+                    &out.pdf_path,
                     figure_label.clone(),
                     category,
                     &caption_text,
@@ -2317,28 +2143,30 @@ pub(super) fn run_autonomous_figure_workshop(
                     || is_monotonic_figure_improvement(
                         best_det_ok,
                         best_audit.as_ref().map(|(c, _)| c),
-                        det_ok,
+                        out.det_ok,
                         consensus_opt.as_ref(),
                     );
                 synthesis_revisions.push(SynthesisRevisionRecord {
                     round,
-                    pdf_path: rel_display(workspace, &pdf_p),
-                    preview_png: png_p.as_ref().map(|p| rel_display(workspace, p)),
-                    deterministic_ok: det_ok,
-                    deterministic_issues: issues.clone(),
+                    pdf_path: rel_display(workspace, &out.pdf_path),
+                    preview_png: out.png_path.as_ref().map(|p| rel_display(workspace, p)),
+                    deterministic_ok: out.det_ok,
+                    deterministic_issues: out.issues.clone(),
                     consensus: consensus_opt.clone(),
                     visual_audit_error,
                     accepted_as_best: accept,
                 });
                 if accept {
                     best_html = Some(html);
-                    best_pdf = Some(pdf_p);
-                    best_png = png_p;
-                    best_det_ok = det_ok;
-                    best_geom = geom;
-                    best_graphic = graphic;
-                    best_pixel = pixel;
-                    best_bbox = bbox;
+                    best_pdf = Some(out.pdf_path);
+                    best_png = out.png_path;
+                    best_det_ok = out.det_ok;
+                    best_geom = out.visual_geom;
+                    best_graphic = out.graphic_audit;
+                    best_pixel = out.pixel_audit;
+                    best_bbox = out.bbox_xml;
+                    best_dom_audit = out.dom_audit;
+                    best_scene = out.vector_scene;
                     best_audit = audit;
                 }
 
@@ -2347,9 +2175,8 @@ pub(super) fn run_autonomous_figure_workshop(
                     break;
                 }
 
-                // Compose targeted repair brief for next monotonic round
                 let mut fb_lines = Vec::new();
-                for iss in &issues {
+                for iss in &out.issues {
                     fb_lines.push(format!("[DETERMINISTIC FIX REQUIRED] {iss}"));
                 }
                 if let Some(ref c) = consensus_opt {
@@ -2388,26 +2215,29 @@ pub(super) fn run_autonomous_figure_workshop(
         {
             let fb_pdf = workshop_dir.join("master_fallback.pdf");
             let fb_png_stem = workshop_dir.join("master_fallback");
-            let (pdf_p, png_p, det_ok, _, geom, graphic, pixel, bbox) =
-                render_and_qa_html_candidate(
-                    workspace,
-                    &fallback_html,
-                    &fb_pdf,
-                    &fb_png_stem,
-                    width_mm,
-                    height_mm,
-                    palette,
-                    font_family,
-                    candidate_assets,
-                )?;
+            let out = render_and_qa_html_candidate(
+                workspace,
+                &fallback_html,
+                &fb_pdf,
+                &fb_png_stem,
+                width_mm,
+                height_mm,
+                palette,
+                font_family,
+                candidate_assets,
+                &manuscript_excerpt,
+                export_pptx,
+            )?;
             best_html = Some(fallback_html);
-            best_pdf = Some(pdf_p);
-            best_png = png_p;
-            best_det_ok = det_ok;
-            best_geom = geom;
-            best_graphic = graphic;
-            best_pixel = pixel;
-            best_bbox = bbox;
+            best_pdf = Some(out.pdf_path);
+            best_png = out.png_path;
+            best_det_ok = out.det_ok;
+            best_geom = out.visual_geom;
+            best_graphic = out.graphic_audit;
+            best_pixel = out.pixel_audit;
+            best_bbox = out.bbox_xml;
+            best_dom_audit = out.dom_audit;
+            best_scene = out.vector_scene;
         }
     }
 
@@ -2426,26 +2256,43 @@ pub(super) fn run_autonomous_figure_workshop(
     let final_preview_png =
         render_single_pdf_png(&final_pdf_path, &final_preview_stem, 200).or(best_png);
 
-    // Export native editable vector .pptx + .pptd.json directly from Chromium vector scene!
+    // Export native editable vector .pptx + .pptd.json reusing the single-pass VisualScene
+    // when available (avoiding a second Chromium boot).
     let mut final_pptx_rel: Option<String> = None;
     let mut final_pptd_rel: Option<String> = None;
     let mut pptx_export_receipt = Value::Null;
     if export_pptx && !winning_html.trim().is_empty() {
         let pptx_path = final_pdf_path.with_extension("pptx");
         let pptd_path = final_pdf_path.with_extension("pptd.json");
-        match export_source_to_editable_pptx(
-            workspace,
-            &winning_html,
-            true,
-            width_mm,
-            height_mm,
-            palette,
-            font_family,
-            &pptx_path,
-            Some(&pptd_path),
-            pptx_scale,
-            figure_label.as_deref().or(Some(&fig_stem)),
-        ) {
+        let pptx_result = if let Some(ref scene) = best_scene {
+            serde_json::to_value(scene)
+                .map_err(|e| format!("failed serializing VisualScene: {e}"))
+                .and_then(|scene_val| {
+                    export_figure_scene_to_pptx(
+                        &scene_val,
+                        &pptx_path,
+                        Some(&pptd_path),
+                        pptx_scale,
+                        figure_label.as_deref().or(Some(&fig_stem)),
+                    )
+                    .map_err(|e| format!("native vector PPTX export failed: {e}"))
+                })
+        } else {
+            export_source_to_editable_pptx(
+                workspace,
+                &winning_html,
+                true,
+                width_mm,
+                height_mm,
+                palette,
+                font_family,
+                &pptx_path,
+                Some(&pptd_path),
+                pptx_scale,
+                figure_label.as_deref().or(Some(&fig_stem)),
+            )
+        };
+        match pptx_result {
             Ok(rec) => {
                 final_pptx_rel = Some(rel_display(workspace, &pptx_path));
                 final_pptd_rel = Some(rel_display(workspace, &pptd_path));
@@ -2457,16 +2304,29 @@ pub(super) fn run_autonomous_figure_workshop(
         }
     }
 
-    // Record deterministic `.tofu/figure_audits.json` SHA-256 receipt bound to the published final PDF
+    // Record deterministic `.tofu/figure_audits.json` SHA-256 receipt with REAL measured
+    // Chromium DOM telemetry (replacing legacy hardcoded placeholders).
     let role = match category {
         "problem_story" => FigureRole::ConceptHero,
         "result_chart" => FigureRole::ResultChart,
         _ => FigureRole::MethodDiagram,
     };
-    // Curated raster assets are legitimate hybrid-figure material; only a generated
-    // T2I illustration plate marks the figure as `t2i_assisted`.
     let winning_uses_t2i =
         super::paper_figure_assets::source_references_generated_t2i(&winning_html);
+    let measured_font_scale = best_dom_audit
+        .as_ref()
+        .map(|d| d.font_scale_ratio)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    let measured_whitespace = best_dom_audit
+        .as_ref()
+        .map(|d| d.whitespace_ratio)
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        .unwrap_or(0.32);
+    let measured_panels = best_dom_audit
+        .as_ref()
+        .map(|d| d.panel_count)
+        .filter(|&n| n > 0);
     let final_audit_entry = record_figure_audit_receipt(
         workspace,
         &final_pdf_path,
@@ -2478,17 +2338,17 @@ pub(super) fn run_autonomous_figure_workshop(
         &best_geom,
         best_graphic.as_ref(),
         &best_pixel,
-        1.0,
-        0.32,
+        measured_font_scale,
+        measured_whitespace,
         PanelAlignment::Center,
         winning_uses_t2i,
-        if role == FigureRole::ConceptHero {
+        measured_panels.or(if role == FigureRole::ConceptHero {
             Some(4)
         } else if role == FigureRole::MethodDiagram {
             Some(3)
         } else {
             None
-        },
+        }),
         if role == FigureRole::ConceptHero {
             Some(1)
         } else {

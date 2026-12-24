@@ -5,10 +5,13 @@ Parent crate guide: [`../../AGENTS.md`](../../AGENTS.md).
 ## Scope & boundaries
 
 Owns Tofu's pure-Rust slide-deck authoring, `.pptd.json` sidecar representation,
-14-layout semantic deck composition, deterministic page/element patching and
-undo/redo history, HTML/SVG browser preview rendering, layout & PPTX QA,
-slide-motion export, and OOXML `.pptx` import/export (`docs/SLIDE_MOTION.md`,
-`docs/modules/production.md`).
+16-layout semantic deck composition (including freeform native-OOXML
+`html_diagram` and lossless paper-to-slide `figure_embed`), deterministic
+page/element patching and undo/redo history, HTML/SVG browser preview rendering
+with shared `tofu-visual` `{{MATH:...}}` & 304+ `{{ICON:...}}` macros,
+single-pass Chromium CDP layout QA & deterministic auto-repair, slide-motion
+export, and OOXML `.pptx` import/export (`docs/UNIFIED_VISUAL_PIPELINE.md`,
+`docs/SLIDE_MOTION.md`, `docs/modules/production.md`).
 
 - **Owns**: PPTD schema & contracts, semantic layout compilers, theme presets,
   richtext/components expansion, layout legibility QA, OOXML `.pptx` read/write,
@@ -27,11 +30,19 @@ slide-motion export, and OOXML `.pptx` import/export (`docs/SLIDE_MOTION.md`,
     `richtext.rs`.
 - **High-level editable deck composer (`deck_composer/`, `#![forbid(unsafe_code)]`)**:
   - `deck_composer/mod.rs` (`SEMANTIC_LAYOUTS`, `.pptd.json`/`.pptx` path pairing,
-    `slides_plan`), `deck_composer/primitives.rs` (element builders, ID dedup,
-    image data-URI inlining, page renumbering), `deck_composer/layouts.rs`
-    (semantic layout compilers & header chrome), `deck_composer/io_and_edit.rs`
-    (atomic sidecar I/O, durable undo/redo history, live element patching,
-    restyling, preview manifest & contact-sheet QA), `deck_composer/tests.rs`.
+    `slides_plan` with `contracts/slide_exemplar_pack_v1.json` & `creative_plan`),
+    `deck_composer/primitives.rs` (element builders, ID dedup, image data-URI
+    inlining, page renumbering), `deck_composer/layouts.rs` (16 semantic layout
+    compilers including `html_diagram` & `figure_embed`), `deck_composer/visual_qa.rs`
+    (single-pass Chromium CDP `layout_qa` + deterministic auto-repair +
+    `ExactDecimal` numeric grounding + HTML vector extraction + paper-to-slide bridge),
+    `deck_composer/io_and_edit.rs` (atomic sidecar I/O, durable undo/redo history,
+    live element patching, restyling, preview manifest & contact-sheet QA),
+    `deck_composer/tests.rs`.
+- **Lossless `VisualScene` <-> OOXML & Paper-to-Slide Bridge**:
+  - `figure_pptx.rs` (`scene_to_pptd_elements` with native `<a:tbl>`,
+    `export_figure_scene_to_pptx`, `embed_pptd_figure_into_slide` with theme-token
+    remapping & `data-region` `motion.reveal`).
 - **PPTD, HTML/SVG preview, patching & QA**:
   - `pptd.rs`, `patch.rs`, `render_html.rs`, `layout_qa.rs`, `review_context.rs`,
     `motion.rs` (slide-to-motion export).

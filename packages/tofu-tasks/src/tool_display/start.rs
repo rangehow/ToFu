@@ -2004,7 +2004,7 @@ fn format_domain_start(
             }
             d
         }
-        "produce_slides" => {
+        "produce_slides" | "slides_workshop" => {
             let topic = get_trimmed(args, "topic");
             let style = get_trimmed(args, "style");
             let mut d = if topic.is_empty() {

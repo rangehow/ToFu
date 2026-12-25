@@ -124,22 +124,35 @@ fn extract_included_figure_paths(project_dir: &Path, main_tex: &Path) -> Vec<Pat
     out
 }
 
+pub(super) struct ManuscriptVisionBundle {
+    pub(super) images: Vec<MessageImage>,
+    pub(super) image_paths: Vec<PathBuf>,
+    pub(super) page_sheets_attached: usize,
+    _tmp_dir: Option<tempfile::TempDir>,
+}
+
 /// Auto-render crisp 4-page-per-sheet contact sheets covering ALL main-body pages
 /// (pages 1..=min(total, 9)) plus up to 8 referenced main-body figures at 160 DPI so
-/// vision-capable panel reviewers and the Area Chair inspect EVERY page's layout,
-/// tables, spacing, and real figure pixels — never just Page 1 or captions blind.
+/// vision-capable HTTP AND local_cli panel reviewers and the Area Chair inspect EVERY
+/// page's layout, tables, spacing, and real figure pixels — never blind to images.
 fn collect_manuscript_vision_images(
     project_dir: &Path,
     main_tex: &Path,
     pdf: &Path,
-) -> (Vec<MessageImage>, usize) {
+) -> ManuscriptVisionBundle {
     let mut images: Vec<MessageImage> = Vec::new();
+    let mut image_paths: Vec<PathBuf> = Vec::new();
     let mut page_sheets_attached = 0usize;
     let Ok(tmp_dir) = tempfile::Builder::new()
         .prefix("tofu-panel-vision-")
         .tempdir()
     else {
-        return (images, page_sheets_attached);
+        return ManuscriptVisionBundle {
+            images,
+            image_paths,
+            page_sheets_attached,
+            _tmp_dir: None,
+        };
     };
 
     // 1. Render ALL main-body pages (up to 9 pages) into crisp 2x2 contact sheets (<=4 pages/sheet)
@@ -161,6 +174,7 @@ fn collect_manuscript_vision_images(
             if let Some(written) = compose_pages_contact_sheet_numbered(chunk, &sheet_path) {
                 if let Some(img) = load_sheet_as_verified_image(&written) {
                     images.push(img);
+                    image_paths.push(written);
                     page_sheets_attached += 1;
                 }
             }
@@ -175,6 +189,7 @@ fn collect_manuscript_vision_images(
             if cand.is_file() {
                 if let Some(img) = load_sheet_as_verified_image(&cand) {
                     images.push(img);
+                    image_paths.push(cand);
                     page_sheets_attached += 1;
                     break;
                 }
@@ -208,16 +223,23 @@ fn collect_manuscript_vision_images(
                 if out.status.success() && png.is_file() {
                     if let Some(img) = load_sheet_as_verified_image(&png) {
                         images.push(img);
+                        image_paths.push(png);
                     }
                 }
             }
         } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
             if let Some(img) = load_sheet_as_verified_image(&fig_path) {
                 images.push(img);
+                image_paths.push(fig_path);
             }
         }
     }
-    (images, page_sheets_attached)
+    ManuscriptVisionBundle {
+        images,
+        image_paths,
+        page_sheets_attached,
+        _tmp_dir: Some(tmp_dir),
+    }
 }
 
 /// Extract `.tex` source files from a gzipped arXiv e-print archive (POSIX tar.gz or single gzipped `.tex`)
@@ -429,6 +451,60 @@ fn rel_display(workspace: &Path, path: &Path) -> String {
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/")
+}
+
+pub(super) fn parse_excluded_model_set(args: &Value) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for item in parse_string_vec(args.get("exclude_models")) {
+        let low = item.trim().to_ascii_lowercase();
+        if !low.is_empty() {
+            set.insert(low);
+        }
+    }
+    if let Some(single) = args
+        .get("exclude_model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        set.insert(single.to_ascii_lowercase());
+    }
+    set
+}
+
+pub(super) fn parse_requested_models_with_single(args: &Value) -> Vec<String> {
+    let mut out = parse_string_vec(args.get("models"));
+    if let Some(single) = args
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !out.iter().any(|m| m.eq_ignore_ascii_case(single)) {
+            out.push(single.to_string());
+        }
+    }
+    out
+}
+
+pub(super) fn model_is_excluded(model_id: &str, excluded: &HashSet<String>) -> bool {
+    if excluded.is_empty() {
+        return false;
+    }
+    let low = model_id.trim().to_ascii_lowercase();
+    excluded.contains(&low)
+        || excluded
+            .iter()
+            .any(|ex| low.ends_with(&format!("/{ex}")) || ex.ends_with(&format!("/{low}")))
+}
+
+pub(super) fn parse_explicit_ac_model(args: &Value) -> Option<String> {
+    args.get("ac_model")
+        .or_else(|| args.get("chair_model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 pub(super) fn build_resolver(
@@ -1812,8 +1888,11 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
     let prompt_text = take_bounded_chars(&full_text, MAX_MANUSCRIPT_PROMPT_CHARS);
 
     // Auto-render ALL main-body pages (up to 9 pages across 2x2 sheets) + up to 8 main-body figures.
-    let (vision_images, page_sheets_attached) =
-        collect_manuscript_vision_images(&project_dir, &main_tex, &pdf);
+    // Retain `_tmp_dir` inside `vision_bundle` so local_cli reviewers/SAC also inspect real PNGs.
+    let vision_bundle = collect_manuscript_vision_images(&project_dir, &main_tex, &pdf);
+    let vision_images = &vision_bundle.images;
+    let vision_image_paths = &vision_bundle.image_paths;
+    let page_sheets_attached = vision_bundle.page_sheets_attached;
 
     // Load external evidence receipts (novelty audit + figure audit) and compute deterministic
     // CCF-A section-anatomy, publication craft, figure coverage/style, and appendix telemetry.
@@ -2137,7 +2216,9 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         evidence_context.push_str(&take_bounded_chars(&s, 3_500));
     }
 
-    let requested_models = parse_string_vec(args.get("models"));
+    let requested_models = parse_requested_models_with_single(args);
+    let excluded_models = parse_excluded_model_set(args);
+    let explicit_ac_model = parse_explicit_ac_model(args);
     let has_explicit_models = requested_models.iter().any(|m| !m.trim().is_empty());
     let panel_size = args
         .get("panel_size")
@@ -2150,7 +2231,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
     } else {
         (panel_size * 5).clamp(16, 24)
     };
-    let candidates = resolver
+    let mut candidates = resolver
         .resolve_diverse_review_panel_routes_with_health(
             ctx.owner_user_id,
             ctx.tenant_id,
@@ -2160,12 +2241,14 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             ctx.circuit_breaker.map(Arc::as_ref),
         )
         .unwrap_or_default();
-    let local_cli_candidates = discover_local_cli_panel_candidates(
+    candidates.retain(|(m_id, _, _)| !model_is_excluded(m_id, &excluded_models));
+    let mut local_cli_candidates = discover_local_cli_panel_candidates(
         ctx,
         ctx.current_model,
         &requested_models,
         (panel_size * 3).max(6),
     );
+    local_cli_candidates.retain(|c| !model_is_excluded(&c.model_id, &excluded_models));
     if candidates.is_empty() && local_cli_candidates.is_empty() {
         if has_explicit_models {
             return Err(format!(
@@ -2364,7 +2447,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             routes,
             &sys_prompt,
             &user_prompt,
-            &vision_images,
+            vision_images,
             PANEL_REVIEW_MAX_TOKENS,
             cancel,
         )?;
@@ -2489,7 +2572,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
                     cand,
                     &sys_prompt,
                     &user_prompt,
-                    &[],
+                    vision_image_paths,
                 ) {
                     Ok((parsed, used_vis)) => {
                         let (verdict, resolutions) = parse_reviewer_verdict(
@@ -2553,59 +2636,132 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         .iter()
         .map(|r| r.model_id.to_ascii_lowercase())
         .collect();
-    let mut sac_order: Vec<&(String, String, Vec<ResolvedProviderRoute>)> = Vec::new();
+    // Explicitly requested `ac_model` (or `chair_model`) takes strict priority over auto-selection,
+    // resolving across BOTH HTTP OAuth/API routes and `local_cli` (e.g., Antigravity / OpenCode).
+    let mut explicit_ac_http: Option<(String, String, Vec<ResolvedProviderRoute>)> = None;
+    let mut explicit_ac_cli: Option<LocalCliCandidate> = None;
+    if let Some(ref ac_req) = explicit_ac_model {
+        let req_vec = vec![ac_req.clone()];
+        if let Ok(resolved) = resolver.resolve_diverse_review_panel_routes_with_health(
+            ctx.owner_user_id,
+            ctx.tenant_id,
+            None,
+            &req_vec,
+            1,
+            ctx.circuit_breaker.map(Arc::as_ref),
+        ) {
+            if let Some(found) = resolved.into_iter().next() {
+                if !model_is_excluded(&found.0, &excluded_models) {
+                    explicit_ac_http = Some(found);
+                }
+            }
+        }
+        if explicit_ac_http.is_none() {
+            explicit_ac_cli = discover_local_cli_panel_candidates(ctx, None, &req_vec, 1)
+                .into_iter()
+                .find(|c| !model_is_excluded(&c.model_id, &excluded_models));
+        }
+    }
+
+    let mut sac_order: Vec<(String, String, Vec<ResolvedProviderRoute>, &'static str)> = Vec::new();
+    let mut seen_sac_models: HashSet<String> = HashSet::new();
+    if let Some((m_id, fam, routes)) = explicit_ac_http {
+        seen_sac_models.insert(m_id.to_ascii_lowercase());
+        sac_order.push((m_id, fam, routes, "explicit_requested_area_chair"));
+    }
     let is_unrequested_speed_premium = |model_id: &str| {
         !requested_set.contains(&model_id.to_ascii_lowercase())
             && tofu_model_routing::creator_identity::is_speed_premium_model_id(model_id)
     };
     for cand in &candidates {
-        if !tried_models.contains(&cand.0.to_ascii_lowercase())
+        let low = cand.0.to_ascii_lowercase();
+        if !tried_models.contains(&low)
             && !is_unrequested_speed_premium(&cand.0)
+            && seen_sac_models.insert(low)
         {
-            sac_order.push(cand);
+            let reason = if requested_set.contains(&cand.0.to_ascii_lowercase()) {
+                "explicit_requested_area_chair"
+            } else {
+                "auto_area_chair"
+            };
+            sac_order.push((cand.0.clone(), cand.1.clone(), cand.2.clone(), reason));
         }
     }
     for cand in &candidates {
-        if healthy_reviewer_models.contains(&cand.0.to_ascii_lowercase())
+        let low = cand.0.to_ascii_lowercase();
+        if healthy_reviewer_models.contains(&low)
             && !is_unrequested_speed_premium(&cand.0)
+            && seen_sac_models.insert(low)
         {
-            sac_order.push(cand);
+            let reason = if requested_set.contains(&cand.0.to_ascii_lowercase()) {
+                "explicit_requested_area_chair"
+            } else {
+                "auto_area_chair"
+            };
+            sac_order.push((cand.0.clone(), cand.1.clone(), cand.2.clone(), reason));
         }
     }
     for cand in &candidates {
-        if !sac_order.iter().any(|existing| existing.0 == cand.0) {
-            sac_order.push(cand);
+        let low = cand.0.to_ascii_lowercase();
+        if seen_sac_models.insert(low) {
+            let reason = if requested_set.contains(&cand.0.to_ascii_lowercase()) {
+                "explicit_requested_area_chair"
+            } else {
+                "auto_area_chair"
+            };
+            sac_order.push((cand.0.clone(), cand.1.clone(), cand.2.clone(), reason));
         }
     }
     let mut sac_result: Option<(String, String, Value)> = None;
     let mut sac_errors: Vec<String> = Vec::new();
-    for (m_id, fam, routes) in sac_order {
-        let sac_reason = if requested_set.contains(&m_id.to_ascii_lowercase()) {
-            "explicit_requested_area_chair"
-        } else {
-            "auto_area_chair"
-        };
-        match call_resolved_model_json(
-            owner_id,
-            data_root,
-            oauth_mgr,
-            circuit_breaker,
+    // If the user explicitly requested a `local_cli`-only `ac_model` (e.g. `gemini-4-helium`
+    // via `local_cli:antigravity`), try it FIRST before auto-discovered HTTP fallbacks.
+    if let Some(ref cli_ac) = explicit_ac_cli {
+        match call_local_cli_model_json(
+            ctx.workspace,
             conv_id,
-            "paper_panel_review:area_chair",
-            sac_reason,
-            m_id,
-            routes,
+            cli_ac,
             &sac_sys,
             &sac_user,
-            &vision_images,
-            PANEL_SAC_MAX_TOKENS,
-            cancel,
+            vision_image_paths,
         ) {
             Ok((parsed, _)) => {
-                sac_result = Some((m_id.clone(), fam.clone(), parsed));
-                break;
+                sac_result = Some((
+                    cli_ac.model_id.clone(),
+                    cli_ac.creator_family.clone(),
+                    parsed,
+                ));
             }
-            Err(e) => sac_errors.push(format!("{m_id}: {e}")),
+            Err(e) => sac_errors.push(format!(
+                "{} (local_cli explicit ac_model): {e}",
+                cli_ac.model_id
+            )),
+        }
+    }
+    if sac_result.is_none() {
+        for (m_id, fam, routes, sac_reason) in &sac_order {
+            match call_resolved_model_json(
+                owner_id,
+                data_root,
+                oauth_mgr,
+                circuit_breaker,
+                conv_id,
+                "paper_panel_review:area_chair",
+                sac_reason,
+                m_id,
+                routes,
+                &sac_sys,
+                &sac_user,
+                vision_images,
+                PANEL_SAC_MAX_TOKENS,
+                cancel,
+            ) {
+                Ok((parsed, _)) => {
+                    sac_result = Some((m_id.clone(), fam.clone(), parsed));
+                    break;
+                }
+                Err(e) => sac_errors.push(format!("{m_id}: {e}")),
+            }
         }
     }
     // Cross-runtime `local_cli` SAC fallback when HTTP SAC candidates fail or are empty
@@ -2623,8 +2779,14 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             cli_sac_pool.extend(local_cli_candidates.iter());
         }
         for cand in cli_sac_pool {
-            match call_local_cli_model_json(ctx.workspace, conv_id, cand, &sac_sys, &sac_user, &[])
-            {
+            match call_local_cli_model_json(
+                ctx.workspace,
+                conv_id,
+                cand,
+                &sac_sys,
+                &sac_user,
+                vision_image_paths,
+            ) {
                 Ok((parsed, _)) => {
                     sac_result = Some((cand.model_id.clone(), cand.creator_family.clone(), parsed));
                     break;
@@ -2935,9 +3097,10 @@ pub(super) fn run_adversarial_proof_verification(
     extracted: &proof_audit::ExtractedFormalClaims,
     args: &Value,
 ) -> Result<proof_audit::ProofAuditReceipt, String> {
-    let requested_models = parse_string_vec(args.get("models"));
+    let requested_models = parse_requested_models_with_single(args);
+    let excluded_models = parse_excluded_model_set(args);
     let resolver = build_resolver(ctx)?;
-    let candidates = resolver
+    let mut candidates = resolver
         .resolve_diverse_review_panel_routes_with_health(
             ctx.owner_user_id,
             ctx.tenant_id,
@@ -2947,8 +3110,10 @@ pub(super) fn run_adversarial_proof_verification(
             ctx.circuit_breaker.map(Arc::as_ref),
         )
         .unwrap_or_default();
-    let local_cli_candidates =
+    candidates.retain(|(m_id, _, _)| !model_is_excluded(m_id, &excluded_models));
+    let mut local_cli_candidates =
         discover_local_cli_panel_candidates(ctx, ctx.current_model, &requested_models, 6);
+    local_cli_candidates.retain(|c| !model_is_excluded(&c.model_id, &excluded_models));
     if candidates.is_empty() && local_cli_candidates.is_empty() {
         return Err(
             "no authorized HTTP or local_cli model available for adversarial proof verification"

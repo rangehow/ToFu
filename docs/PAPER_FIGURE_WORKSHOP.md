@@ -141,6 +141,13 @@ pass cleanly.
 - Receipts bind each figure's exact live `asset_sha256` and re-evaluate consensus from raw
   judge scores on audit (`figure_visual_audit_receipt::audit_main_body_visual_receipts`),
   preventing forged `"passed": true` flags or un-audited post-audit PDF edits.
+- **Deterministic preflight before Vision Jury (`paper_studio.rs`):** `paper_figure(action="visual_audit")`
+  checks PDF `pdftotext` text overlaps and `mutool` graphic overlaps before spending multi-model
+  vision calls (returning `preflight_blocked: true` with actionable raster-heatmap `patches.Rectangle`
+  and gridline-overlap guidance unless `skip_preflight=true` is passed). `visual_audit` and
+  `workshop` also honor `exclude_models`, while `render_html`/`render_svg` accept workspace-confined
+  `html_path`/`svg_path`/`source_path` and `inspect`/`visual_audit`/`export_pptx` accept `file_path`
+  and `figure_path` aliases.
 - `paper_panel_review(action="review")` automatically runs missing/stale visual audits inline
   and **hard-blocks `accepted_ccfa`** if any main-body figure fails. `paper_audit` hard-blocks
   immediately on any failed/stale receipt (or missing receipts when `require_visual_audit=true`).

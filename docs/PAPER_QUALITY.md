@@ -418,9 +418,13 @@ unbiased multi-model CCF-A acceptance or non-linear rollback / restart-from-scra
   consensus decision is recognized and internally coherent (accepted requires a
   positive normalized decision, unbiased multi-model independence with ≥2
   models/families, empty gaps, zero fatal flaws, zero rejecting reviewers).
-  Unknown decisions, wrong-manuscript/legacy empty-identity receipts, and stale
-  receipts never verify; full and summary analysis apply the same review fields.
-  `writing_craft::lint_academic_prose` additionally flags
+  Four-digit and two-digit/apostrophe editions (`ICML 2026` / `ICML'26`,
+  `AAAI 2027` / `AAAI-27`) normalize to the same year, and `meta.year` supplies
+  the target edition when the venue label omits it; a stale venue year never
+  verifies. Unknown decisions, wrong-manuscript/legacy empty-identity receipts,
+  and stale receipts never verify; full and summary analysis apply the same
+  review fields, including the panel-overridden `review_score` on the compact
+  project summary. `writing_craft::lint_academic_prose` additionally flags
   leaked lab-notebook tags (`[MS1]`, `[AUD §4]`), repo `file:line` references,
   and oversized `>261` printed-word or `\textbf`-spammed abstracts.
 

@@ -4937,19 +4937,7 @@ fn truncate_text(raw: &str, max_chars: usize) -> String {
 }
 
 fn parse_year_token(text: &str) -> Option<u32> {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i + 4 <= bytes.len() {
-        if bytes[i..i + 4].iter().all(u8::is_ascii_digit) {
-            if let Ok(year) = text[i..i + 4].parse::<u32>() {
-                if (2000..=2099).contains(&year) {
-                    return Some(year);
-                }
-            }
-        }
-        i += 1;
-    }
-    None
+    crate::submission_bundle::extract_year_from_str(text)
 }
 
 /// Load the optional `.tofu_paper_meta.json` written by `paper_frame`
@@ -5057,8 +5045,11 @@ fn compute_venue_gate(
         .or_else(|| venue_hint.map(str::to_owned));
     let year = meta
         .get("year")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
+        .and_then(|v| {
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .or_else(|| v.as_str().and_then(parse_year_token))
+        })
         .or_else(|| venue.as_deref().and_then(parse_year_token));
     let Some(venue_label) = venue.as_deref() else {
         return (None, year, None, None);
@@ -5189,6 +5180,7 @@ fn panel_receipt_venue_matches(
     receipt_venue: &str,
     receipt_manuscript_rel: &str,
     target_venue: Option<&str>,
+    target_year: Option<u32>,
 ) -> bool {
     let Some(target) = target_venue.map(str::trim).filter(|v| !v.is_empty()) else {
         return false;
@@ -5202,8 +5194,9 @@ fn panel_receipt_venue_matches(
     let Some(target_norm) = crate::submission_bundle::normalize_venue(Some(target), None) else {
         return false;
     };
+    let target_year = target_year.or(target_norm.year);
     receipt_norm.family == target_norm.family
-        && match (receipt_norm.year, target_norm.year) {
+        && match (receipt_norm.year, target_year) {
             (Some(receipt_year), Some(target_year)) => receipt_year == target_year,
             (None, Some(_)) => false,
             _ => true,
@@ -5244,6 +5237,7 @@ fn load_verified_panel_review(
     workspace_pdf: Option<&Path>,
     pdf_is_stale: bool,
     target_venue: Option<&str>,
+    target_year: Option<u32>,
     main_rel: Option<&str>,
     recorder: &mut WatchRecorder,
 ) -> Option<tofu_research::research::iteration::MultiModelPanelReceipt> {
@@ -5283,8 +5277,12 @@ fn load_verified_panel_review(
         ) {
             continue;
         }
-        if !panel_receipt_venue_matches(&receipt.venue, &receipt.manuscript_rel_path, target_venue)
-        {
+        if !panel_receipt_venue_matches(
+            &receipt.venue,
+            &receipt.manuscript_rel_path,
+            target_venue,
+            target_year,
+        ) {
             continue;
         }
         if !panel_receipt_is_coherent(&receipt) {
@@ -6745,6 +6743,9 @@ struct SummaryTexCandidate {
     log_error_count: usize,
     log_text: Option<String>,
     workspace_pdf: Option<PathBuf>,
+    /// Review score after applying any verified multi-model panel receipt, so
+    /// the compact summary matches the full overview's primary review score.
+    review_score: Option<String>,
 }
 
 fn analyze_tex_manuscript_summary_brief(
@@ -6859,6 +6860,7 @@ fn analyze_tex_manuscript_summary_brief(
         log_error_count: log_errors.len(),
         log_text,
         workspace_pdf: workspace_pdf.clone(),
+        review_score: None,
     })
 }
 
@@ -7177,6 +7179,7 @@ fn analyze_tex_manuscript(
         workspace_pdf.as_deref(),
         pdf_is_stale,
         submission_venue.as_deref(),
+        submission_year,
         Some(&main_rel),
         recorder,
     );
@@ -7655,6 +7658,7 @@ pub fn analyze_paper_project_summary_with_manifest(
                 cand.workspace_pdf.as_deref(),
                 cand.pdf_is_stale,
                 venue.as_deref(),
+                year,
                 cand.brief.main_tex_path.as_deref(),
                 &mut recorder,
             );
@@ -7662,6 +7666,7 @@ pub fn analyze_paper_project_summary_with_manifest(
             if let Some(ref panel) = cand_panel {
                 apply_panel_review_to_check_health(&mut check_health, panel);
             }
+            cand.review_score = check_health.review_score.clone();
             let mut readiness = derive_submission_readiness(
                 venue,
                 year,
@@ -7792,7 +7797,7 @@ pub fn analyze_paper_project_summary_with_manifest(
             figure_count,
             table_count,
             citation_count,
-            review_score: parsed_review.review_score,
+            review_score: primary.review_score.clone(),
             open_blocker_count,
             verdict: aggregated_verdict.to_owned(),
             manuscript_count,
@@ -11085,6 +11090,20 @@ Figure~\ref{fig:overview} summarizes the deterministic readiness pipeline.
         let base_ms = manuscript_readiness(&base, "paper/main.tex");
         assert!(base_ms.multi_model_panel.is_some());
         assert_eq!(base_ms.verdict, "green", "{:#?}", base_ms);
+        let base_summary = summarize_paper_project(&base).expect("fresh summary");
+        assert_eq!(
+            base_summary.review_score.as_deref(),
+            Some("7.5/10"),
+            "panel score must override the old 3/10 local review"
+        );
+        let base_fast =
+            analyze_paper_project_summary(&test_overview_input("panel-fresh-fast", &canon))
+                .expect("fresh fast summary");
+        assert_eq!(
+            base_fast.review_score, base_summary.review_score,
+            "fast summary must report the panel 7.5/10, not the old 3/10 local score"
+        );
+        assert_eq!(base_fast.verdict, base_summary.verdict);
 
         // Version changed after the reviewed PDF: source newer than PDF -> old receipt is stale.
         let f = fs::File::options()
@@ -11113,10 +11132,14 @@ Figure~\ref{fig:overview} summarizes the deterministic readiness pipeline.
             analyze_paper_project_summary(&test_overview_input("panel-stale-fast", &canon))
                 .expect("fast summary");
         assert_eq!(stale_summary.verdict, "red");
+        let stale_full_summary = summarize_paper_project(&stale).expect("summary");
+        assert_eq!(stale_full_summary.verdict, "red");
         assert_eq!(
-            summarize_paper_project(&stale).expect("summary").verdict,
-            "red"
+            stale_summary.review_score.as_deref(),
+            Some("3/10"),
+            "rejected stale panel must fall back to the local 3/10 review"
         );
+        assert_eq!(stale_summary.review_score, stale_full_summary.review_score);
 
         // Venue switched after the receipt: ICML 2026 receipt cannot govern ICML 2027.
         let switched = TempDir::new().expect("tempdir");
@@ -11130,6 +11153,108 @@ Figure~\ref{fig:overview} summarizes the deterministic readiness pipeline.
             "receipt bound to another venue edition must not apply"
         );
         assert_ne!(venue_ms.verdict, "green", "{:#?}", venue_ms);
+    }
+
+    #[test]
+    fn panel_receipt_uses_meta_year_and_normalizes_two_and_four_digit_venue_years() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (canon, receipt) = write_panel_receipt_fixture(&tmp, "ICML 2026");
+        let meta = |venue: &str, year_json: &str| {
+            format!(
+                r#"{{"venue":"{venue}","year":{year_json},"stage":"submission","paper_type":"long","entry_tex":"main.tex"}}"#
+            )
+        };
+        let analyze_panel = |id: &str| {
+            let ov = analyze_paper_project(&test_overview_input(id, &canon));
+            let ms = manuscript_readiness(&ov, "paper/main.tex");
+            (ms.multi_model_panel.is_some(), ms.verdict.clone())
+        };
+
+        // `meta.year` (venue label without a year) must govern the panel venue year:
+        // an ICML 2026 receipt cannot pass for meta venue ICML + meta.year 2027.
+        write_paper_fixture(
+            canon.as_path(),
+            "paper/.tofu_paper_meta.json",
+            meta("ICML", "2027"),
+        );
+        let (panel_applied, verdict) = analyze_panel("panel-meta-year-mismatch");
+        assert!(
+            !panel_applied,
+            "ICML 2027 must reject an ICML 2026 receipt resolved via meta.year"
+        );
+        assert_ne!(verdict, "green");
+
+        // The same meta.year 2026 accepted (numeric and string spellings) applies the receipt.
+        for year_json in ["2026", "\"2026\""] {
+            write_paper_fixture(
+                canon.as_path(),
+                "paper/.tofu_paper_meta.json",
+                meta("ICML", year_json),
+            );
+            let (panel_applied, _) = analyze_panel("panel-meta-year-match");
+            assert!(
+                panel_applied,
+                "meta.year={year_json} must accept the ICML 2026 receipt"
+            );
+        }
+
+        // Two-digit / apostrophe spellings unify with four-digit editions.
+        let mut icml_apostrophe = receipt.clone();
+        icml_apostrophe.venue = "ICML'26".to_owned();
+        write_paper_fixture(
+            &canon,
+            "paper/.tofu/paper_panel_review.json",
+            serde_json::to_string_pretty(&icml_apostrophe).expect("json"),
+        );
+        write_paper_fixture(
+            canon.as_path(),
+            "paper/.tofu_paper_meta.json",
+            meta("ICML", "2026"),
+        );
+        assert!(
+            analyze_panel("panel-apostrophe-receipt").0,
+            "ICML'26 receipt must match ICML 2026 target"
+        );
+        write_paper_fixture(
+            &canon,
+            "paper/.tofu/paper_panel_review.json",
+            serde_json::to_string_pretty(&receipt).expect("json"),
+        );
+        write_paper_fixture(
+            canon.as_path(),
+            "paper/.tofu_paper_meta.json",
+            meta("ICML'26", "null"),
+        );
+        assert!(
+            analyze_panel("panel-apostrophe-target").0,
+            "ICML 2026 receipt must match ICML'26 target"
+        );
+
+        // AAAI-27 and AAAI 2027 are the same edition; AAAI 2026 is a different one.
+        let mut aaai27 = receipt.clone();
+        aaai27.venue = "AAAI-27".to_owned();
+        write_paper_fixture(
+            &canon,
+            "paper/.tofu/paper_panel_review.json",
+            serde_json::to_string_pretty(&aaai27).expect("json"),
+        );
+        write_paper_fixture(
+            canon.as_path(),
+            "paper/.tofu_paper_meta.json",
+            meta("AAAI 2027", "null"),
+        );
+        assert!(analyze_panel("panel-aaai27-match").0);
+        let mut aaai26 = receipt.clone();
+        aaai26.venue = "AAAI 2026".to_owned();
+        write_paper_fixture(
+            &canon,
+            "paper/.tofu/paper_panel_review.json",
+            serde_json::to_string_pretty(&aaai26).expect("json"),
+        );
+        assert!(
+            !analyze_panel("panel-aaai26-mismatch").0,
+            "AAAI 2027 must reject an AAAI 2026 receipt"
+        );
     }
 
     #[test]

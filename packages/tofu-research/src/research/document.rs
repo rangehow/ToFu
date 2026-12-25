@@ -2220,10 +2220,74 @@ pub fn review_badness(critique: &Value) -> (i64, i64, i64, i64) {
     (failed, -overall, -rubric_sum, findings)
 }
 
+/// Rejoin TeX log warning lines wrapped at `max_print_line` (79 columns).
+/// TeX breaks such lines at exactly 79 bytes with no continuation marker,
+/// splitting even keys and their suffixes; only structured warnings we parse
+/// are rejoined, only while the preceding physical line is exactly 79 bytes,
+/// and only when the logical warning completes (so unrelated lines are never
+/// concatenated).
+fn rejoin_wrapped_warning_lines(
+    log: &str,
+    re_ref: &Regex,
+    re_cite: &Regex,
+    re_dup_lbl: &Regex,
+) -> String {
+    const TEX_MAX_PRINT_LINE: usize = 79;
+    let lines: Vec<&str> = log.lines().collect();
+    let mut repaired = String::with_capacity(log.len());
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let line = lines[idx];
+        let matcher = if line.starts_with("LaTeX Warning: Reference `") {
+            Some(re_ref)
+        } else if line.starts_with("LaTeX Warning: Citation `")
+            || line.starts_with("Package natbib Warning: Citation `")
+        {
+            Some(re_cite)
+        } else if line.starts_with("LaTeX Warning: Label `") {
+            Some(re_dup_lbl)
+        } else {
+            None
+        };
+        if let Some(re) = matcher {
+            let mut joined = line.to_owned();
+            let mut consumed = 1usize;
+            loop {
+                if re.is_match(&joined) {
+                    repaired.push_str(&joined);
+                    repaired.push('\n');
+                    idx += consumed;
+                    break;
+                }
+                if lines[idx + consumed - 1].len() != TEX_MAX_PRINT_LINE {
+                    repaired.push_str(line);
+                    repaired.push('\n');
+                    idx += 1;
+                    break;
+                }
+                let Some(next) = lines.get(idx + consumed) else {
+                    repaired.push_str(line);
+                    repaired.push('\n');
+                    idx += 1;
+                    break;
+                };
+                joined.push_str(next);
+                consumed += 1;
+            }
+            continue;
+        }
+        repaired.push_str(line);
+        repaired.push('\n');
+        idx += 1;
+    }
+    repaired
+}
+
 /// Parse pdflatex `.log`, `.aux`, and BibTeX `.blg` diagnostics:
 /// overfull hbox/vbox warnings (both `>1pt` severe and ALL TeX kernel boxes `>0.1pt`),
 /// `Float too large for page`, duplicate labels, missing font characters,
-/// undefined references & citations, BibTeX errors, and body page count from
+/// undefined references & citations (rejoined across TeX's 79-column log
+/// wraps), BibTeX errors, and body page count from
 /// `\newlabel{tofu-pipeline-body-end}`.
 pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Option<&str>) -> Value {
     // If `log_text` is a multi-pass `latexmk` transcript, analyze ONLY the final TeX pass
@@ -2256,11 +2320,11 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
             .expect("valid static regex: tex_overfull")
     });
     let re_ref = RE_UNDEF_REF.get_or_init(|| {
-        Regex::new(r"LaTeX Warning: Reference `([^']+)' on page \d+ undefined")
+        Regex::new(r"LaTeX Warning: Reference `([^'\n]+)' on page \d+ undefined")
             .expect("valid static regex: tex_undef_ref")
     });
     let re_cite = RE_UNDEF_CITE.get_or_init(|| {
-        Regex::new(r"(?:LaTeX|Package natbib) Warning: Citation `([^']+)' on page \d+ undefined")
+        Regex::new(r"(?:LaTeX|Package natbib) Warning: Citation `([^'\n]+)' on page \d+ undefined")
             .expect("valid static regex: tex_undef_cite")
     });
     let re_bib = RE_BIB_ERR.get_or_init(|| {
@@ -2275,12 +2339,17 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
             .expect("valid static regex: tex_float_large")
     });
     let re_dup_lbl = RE_DUP_LABEL.get_or_init(|| {
-        Regex::new(r"LaTeX Warning: Label `([^']+)' multiply defined")
+        Regex::new(r"LaTeX Warning: Label `([^'\n]+)' multiply defined")
             .expect("valid static regex: tex_dup_label")
     });
     let re_missing_char = RE_MISSING_CHAR.get_or_init(|| {
         Regex::new(r"(?m)^Missing character:.*$").expect("valid static regex: tex_missing_char")
     });
+
+    // Rejoin warnings TeX wrapped at max_print_line before scanning, but only
+    // inside the final pass so early-pass warnings can never leak in.
+    let rejoined_log = rejoin_wrapped_warning_lines(final_pass_log, re_ref, re_cite, re_dup_lbl);
+    let final_pass_log = rejoined_log.as_str();
 
     // Walk `final_pass_log` line-by-line while tracking TeX's `(...file.tex` / `)` open-file
     // stack so every `Overfull \hbox` / `\vbox` reports the exact owning `.tex` file!
@@ -3275,6 +3344,14 @@ Latency is 12.3 ms.
             log.contains("' on\n page"),
             "fixture must exercise natbib on/page wrap"
         );
+        for key in [digits_key(41), author_year_key(41)] {
+            assert!(
+                log.contains(&format!(
+                    "Package natbib Warning: Citation `{key}' on\n page 1 undefined"
+                )),
+                "fixture must wrap the 41-char natbib citation between on and page"
+            );
+        }
         assert!(
             log.contains(&format!("{}\n", &digits_key(80)[..53])),
             "fixture must wrap a reference label key across physical lines"
@@ -3309,8 +3386,9 @@ Latency is 12.3 ms.
 
     #[test]
     fn compile_log_parser_rejoins_real_duplicate_label_warnings() {
-        let log =
-            include_str!("../../tests/fixtures/compile_logs/pdflatex_duplicate_labels_wrapped.log.txt");
+        let log = include_str!(
+            "../../tests/fixtures/compile_logs/pdflatex_duplicate_labels_wrapped.log.txt"
+        );
         let short = format!("dup:{}", "a".repeat(36));
         let long = format!("dup:{}", "b".repeat(86));
         assert_eq!(short.len(), 40);
@@ -3331,8 +3409,9 @@ Latency is 12.3 ms.
 
     #[test]
     fn compile_log_parser_rejoins_real_kernel_citation_warnings() {
-        let log =
-            include_str!("../../tests/fixtures/compile_logs/pdflatex_kernel_citations_wrapped.log.txt");
+        let log = include_str!(
+            "../../tests/fixtures/compile_logs/pdflatex_kernel_citations_wrapped.log.txt"
+        );
         let lengths = [
             1, 12, 13, 24, 25, 32, 33, 34, 40, 41, 52, 53, 54, 55, 65, 79, 95,
         ];

@@ -21,9 +21,16 @@ dialog.drd-dialog[open] {
 dialog.drd-dialog::backdrop {
   background: var(--backdrop);
 }
+.drd-host {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
 .drd-shell {
   display: flex;
   flex-direction: column;
+  flex: 1;
   height: 100%;
   min-height: 0;
 }
@@ -91,6 +98,7 @@ dialog.drd-dialog::backdrop {
   font-size: var(--font-size-xs);
   font-weight: var(--weight-medium);
   line-height: 1;
+  text-decoration: none;
   cursor: pointer;
   transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
 }
@@ -365,6 +373,9 @@ dialog.drd-dialog::backdrop {
   flex-direction: column;
   gap: var(--space-1);
 }
+.drd-file-list > .drd-empty {
+  flex: 1;
+}
 .drd-file-item {
   width: 100%;
   display: flex;
@@ -535,6 +546,11 @@ dialog.drd-dialog::backdrop {
 .drd-empty--compact {
   padding: var(--space-5) var(--space-3);
 }
+.drd-stage > .drd-empty,
+.drd-empty--stage {
+  flex: 1;
+  min-height: 0;
+}
 .drd-empty-title {
   margin: var(--space-0);
   color: var(--text-secondary);
@@ -621,6 +637,12 @@ dialog.drd-dialog::backdrop {
   font-size: var(--font-size-xs);
   color: var(--text-primary);
 }
+.drd-branch-name {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .drd-wt-tag,
 .drd-staged-chip,
 .drd-count-chip {
@@ -652,6 +674,12 @@ dialog.drd-dialog::backdrop {
   flex: 1;
   min-width: 240px;
   max-width: none;
+}
+.drd-commit-panel {
+  row-gap: var(--space-2);
+}
+.drd-commit-panel .drd-commit-actions {
+  margin-left: auto;
 }
 .drd-check-label {
   display: inline-flex;
@@ -802,6 +830,41 @@ dialog.drd-dialog::backdrop {
   display: flex;
   align-items: center;
   gap: var(--space-2);
+}
+.drd-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  border-top: var(--control-edge-inset) solid var(--border-light);
+  background: var(--surface-panel);
+  color: var(--text-tertiary);
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  flex-shrink: 0;
+}
+.drd-footer > span {
+  min-width: 0;
+}
+.drd-footer > span:last-child {
+  color: var(--text-secondary);
+  text-align: right;
+}
+.drd-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--space-4);
+  padding: var(--space-0) var(--space-1);
+  border-radius: var(--radius-xs);
+  border: var(--control-edge-inset) solid var(--border-light);
+  background: var(--surface-elevated);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  line-height: 1.4;
 }
 @media (max-width: 720px) {
   .drd-split-row {

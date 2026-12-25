@@ -1522,12 +1522,11 @@ fn contours_bbox(contours: &[Vec<PdfPoint>]) -> Option<(f64, f64, f64, f64)> {
 
 fn is_axis_aligned_rect_contour(contour: &[PdfPoint]) -> Option<(f64, f64, f64, f64)> {
     let mut pts: Vec<PdfPoint> = contour.to_vec();
-    if pts.len() > 1 {
-        let first = pts[0];
-        let last = *pts.last().unwrap();
-        if (first.x - last.x).abs() < 1e-9 && (first.y - last.y).abs() < 1e-9 {
-            pts.pop();
-        }
+    if matches!(
+        pts.as_slice(),
+        [first, .., last] if (first.x - last.x).abs() < 1e-9 && (first.y - last.y).abs() < 1e-9
+    ) {
+        pts.pop();
     }
     if pts.len() != 4 {
         return None;
@@ -2034,12 +2033,11 @@ fn clean_contour(contour: &[PdfPoint]) -> Vec<PdfPoint> {
         }
         poly.push(*p);
     }
-    if poly.len() >= 2 {
-        let first = poly[0];
-        let last = *poly.last().unwrap();
-        if (first.x - last.x).abs() <= 1e-9 && (first.y - last.y).abs() <= 1e-9 {
-            poly.pop();
-        }
+    if matches!(
+        poly.as_slice(),
+        [first, .., last] if (first.x - last.x).abs() <= 1e-9 && (first.y - last.y).abs() <= 1e-9
+    ) {
+        poly.pop();
     }
     poly
 }
@@ -2766,7 +2764,9 @@ fn unescape_xml_text(raw: &str) -> String {
                 }
             }
         }
-        let ch = raw[i..].chars().next().unwrap();
+        let Some(ch) = raw[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -3618,25 +3618,22 @@ fn parse_svg_page_geometry(
                 } else {
                     PdfPoint { x: 1.0, y: 0.0 }
                 };
-                let cont = if let Some((rid, prev_o, prev_d, prev_s)) = run_meta {
+                let cont_run_id = run_meta.and_then(|(rid, prev_o, prev_d, prev_s)| {
                     let dx = origin.x - prev_o.x;
                     let dy = origin.y - prev_o.y;
                     let along = dx * prev_d.x + dy * prev_d.y;
                     let perp = (dx * prev_d.y - dy * prev_d.x).abs();
                     let dot = dir.x * prev_d.x + dir.y * prev_d.y;
                     let size_ok = (dir_len - prev_s).abs() <= 0.02 * prev_s.max(1e-6);
-                    dot > 0.9995
+                    (dot > 0.9995
                         && perp <= 0.35 * prev_s
                         && along >= -0.05 * prev_s
                         && along <= 1.05 * prev_s
                         && size_ok
-                        && runs.get(rid).is_some()
-                } else {
-                    false
-                };
-                let run_id = if cont {
-                    run_meta.unwrap().0
-                } else {
+                        && runs.get(rid).is_some())
+                    .then_some(rid)
+                });
+                let run_id = cont_run_id.unwrap_or_else(|| {
                     let rid = runs.len();
                     runs.push(PdfTextRun {
                         run_id: rid,
@@ -3649,7 +3646,7 @@ fn parse_svg_page_geometry(
                         y_max,
                     });
                     rid
-                };
+                });
                 if let Some(run) = runs.get_mut(run_id) {
                     run.text.push_str(&text);
                     run.x_min = run.x_min.min(x_min);
@@ -3977,14 +3974,16 @@ pub fn audit_pdf_graphic_overlaps(xml: &str, svg_pages: &[PdfPageGraphics]) -> V
                 {
                     continue;
                 }
-                if glyph_tris_cache[ga_i].is_none() {
-                    glyph_tris_cache[ga_i] = Some(triangulate_contours(&ga.contours, ga.fill_rule));
-                }
-                if glyph_tris_cache[gb_i].is_none() {
-                    glyph_tris_cache[gb_i] = Some(triangulate_contours(&gb.contours, gb.fill_rule));
-                }
-                let ta = glyph_tris_cache[ga_i].as_ref().unwrap();
-                let tb = glyph_tris_cache[gb_i].as_ref().unwrap();
+                glyph_tris_cache[ga_i]
+                    .get_or_insert_with(|| triangulate_contours(&ga.contours, ga.fill_rule));
+                glyph_tris_cache[gb_i]
+                    .get_or_insert_with(|| triangulate_contours(&gb.contours, gb.fill_rule));
+                let (Some(ta), Some(tb)) = (
+                    glyph_tris_cache[ga_i].as_deref(),
+                    glyph_tris_cache[gb_i].as_deref(),
+                ) else {
+                    continue;
+                };
                 let inter = clipped_shape_intersection_area(
                     ta,
                     tb,
@@ -4101,16 +4100,10 @@ pub fn audit_pdf_graphic_overlaps(xml: &str, svg_pages: &[PdfPageGraphics]) -> V
                         continue;
                     }
                 }
-                if glyph_tris_cache[gi].is_none() {
-                    glyph_tris_cache[gi] =
-                        Some(triangulate_contours(&glyph.contours, glyph.fill_rule));
-                }
-                if graphic_tris_cache[gj].is_none() {
-                    graphic_tris_cache[gj] =
-                        Some(triangulate_contours(&g.fill_contours, g.fill_rule));
-                }
-                let gt = glyph_tris_cache[gi].as_ref().unwrap();
-                let ft = graphic_tris_cache[gj].as_ref().unwrap();
+                let gt = glyph_tris_cache[gi]
+                    .get_or_insert_with(|| triangulate_contours(&glyph.contours, glyph.fill_rule));
+                let ft = graphic_tris_cache[gj]
+                    .get_or_insert_with(|| triangulate_contours(&g.fill_contours, g.fill_rule));
                 let inter = clipped_shape_intersection_area(
                     gt,
                     ft,
@@ -4204,17 +4197,11 @@ pub fn audit_pdf_graphic_overlaps(xml: &str, svg_pages: &[PdfPageGraphics]) -> V
                 {
                     continue;
                 }
-                if glyph_tris_cache[gi].is_none() {
-                    glyph_tris_cache[gi] =
-                        Some(triangulate_contours(&glyph.contours, glyph.fill_rule));
-                }
-                if stroke_tris_cache[si].is_none() {
-                    let quads: Vec<Vec<PdfPoint>> = stroke.quads.clone();
-                    stroke_tris_cache[si] =
-                        Some(triangulate_contours(&quads, PdfFillRule::EvenOdd));
-                }
-                let gt = glyph_tris_cache[gi].as_ref().unwrap();
-                let st = stroke_tris_cache[si].as_ref().unwrap();
+                let gt = glyph_tris_cache[gi]
+                    .get_or_insert_with(|| triangulate_contours(&glyph.contours, glyph.fill_rule));
+                let st = stroke_tris_cache[si].get_or_insert_with(|| {
+                    triangulate_contours(&stroke.quads, PdfFillRule::EvenOdd)
+                });
                 let inter =
                     clipped_shape_intersection_area(gt, st, &gp.clip_defs, &glyph.clip_idxs, &[]);
                 if inter > 0.0 {
@@ -4361,15 +4348,11 @@ pub fn parse_mutool_svg_graphics(svg: &str) -> Result<Vec<PdfPageGraphics>, Stri
         let height_pt = height_re
             .captures(attrs)
             .and_then(|c| parse_svg_len_pt(&c[1]));
-        let header_err = match (width_pt, height_pt) {
-            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => None,
-            _ => Some(format!(
+        let page_result = match (width_pt, height_pt) {
+            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => parse_svg_page_geometry(body, page, w, h),
+            _ => Err(format!(
                 "svg page {page} has missing/invalid width or height"
             )),
-        };
-        let page_result = match header_err {
-            Some(err) => Err(err),
-            None => parse_svg_page_geometry(body, page, width_pt.unwrap(), height_pt.unwrap()),
         };
         let (width_pt, height_pt) = (width_pt.unwrap_or(0.0), height_pt.unwrap_or(0.0));
         match page_result {

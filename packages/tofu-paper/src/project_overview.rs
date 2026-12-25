@@ -6790,15 +6790,20 @@ fn record_build_dirs(canon_root: &Path, main_dir: &Path, recorder: &mut WatchRec
     }
 }
 
+#[path = "manuscript_analysis.rs"]
+mod manuscript_analysis;
+
 struct SummaryTexCandidate {
     brief: PaperBriefSummary,
     compiled_at_ms: Option<i64>,
     pdf_is_stale: bool,
     main_dir: PathBuf,
     sources: Vec<(String, String, Option<i64>)>,
+    graphicspaths: Vec<String>,
     retained_error_count: usize,
     log_error_count: usize,
     log_text: Option<String>,
+    workspace_log: Option<PathBuf>,
     workspace_pdf: Option<PathBuf>,
     /// Review score after applying any verified multi-model panel receipt, so
     /// the compact summary matches the full overview's primary review score.
@@ -6812,107 +6817,21 @@ fn analyze_tex_manuscript_summary_brief(
     artifacts: &(Option<PathBuf>, Option<PathBuf>, Option<PathBuf>),
     recorder: &mut WatchRecorder,
 ) -> Option<SummaryTexCandidate> {
-    let main_rel = path_to_posix(canon_root, main_file)?;
-    let main_dir = main_file.parent().unwrap_or(canon_root).to_path_buf();
-    record_build_dirs(canon_root, &main_dir, recorder);
-    let sources = expand_manuscript_sources(canon_root, main_file, recorder);
-    if sources.is_empty() {
-        return None;
-    }
-
-    let main_raw = &sources[0].1;
-    let combined_raw_owned = (sources.len() > 1).then(|| {
-        sources
-            .iter()
-            .map(|(_, raw, _)| raw.as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
-    });
-    let title = extract_manuscript_title(
-        main_raw,
-        Some(combined_raw_owned.as_deref().unwrap_or(main_raw)),
-    )
-    .unwrap_or_else(|| {
-        if main_rel.contains('/') {
-            main_dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&input.project_name)
-                .to_owned()
-        } else {
-            input.project_name.clone()
-        }
-    });
-    let venue_hint = detect_venue_hint(main_raw);
-    let retained = input
-        .retained_builds
-        .iter()
-        .find(|b| b.main_file == main_rel);
-    let (workspace_pdf, workspace_log, _) = artifacts;
-    if let Some(p) = workspace_pdf.as_deref() {
-        recorder.record_file(p);
-    }
-    if let Some(l) = workspace_log.as_deref() {
-        recorder.record_file(l);
-    }
-    // Skip `.synctex.gz` decompression and `overfull_boxes` in summary mode.
-    let log_text = workspace_log
-        .as_deref()
-        .and_then(|p| safe_read_file_inside(canon_root, p))
-        .map(|b| String::from_utf8_lossy(&b).into_owned());
-    let log_errors = log_text
-        .as_deref()
-        .map(|t| extract_latex_errors(t, 12))
-        .unwrap_or_default();
-    let workspace_pdf_rel = workspace_pdf
-        .as_deref()
-        .and_then(|p| path_to_posix(canon_root, p));
-    let workspace_pdf_mtime = workspace_pdf.as_deref().and_then(file_mtime_ms);
-    let known_pages_from_aux = pages_from_log_text(log_text.as_deref())
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|&p| p > 0);
-    let workspace_pdf_pages =
-        read_workspace_pdf_pages(canon_root, workspace_pdf.as_deref(), known_pages_from_aux);
-    let graphicspaths = parse_graphicspaths(&sources);
-    let newest_source_mtime =
-        sources
-            .iter()
-            .filter_map(|(_, _, m)| *m)
-            .max()
-            .max(record_figure_asset_files(
-                canon_root,
-                &main_dir,
-                &sources,
-                &graphicspaths,
-                recorder,
-            ));
-    let (pdf_url, compile_status, compiled_at_ms, page_count) = resolve_compile_status_and_pages(
-        &input.asset_url_prefix,
-        retained,
-        workspace_pdf_rel.as_deref(),
-        workspace_pdf_mtime,
-        workspace_pdf_pages,
-        workspace_log.as_deref(),
-        log_text.as_deref(),
-        &log_errors,
-        None,
-    );
-    let pdf_is_stale = match (newest_source_mtime, compiled_at_ms) {
-        (Some(src_ms), Some(pdf_ms)) => src_ms > pdf_ms + 1_000,
-        _ => false,
-    };
+    let core = manuscript_analysis::analyze_tex_manuscript_core(
+        input, canon_root, main_file, artifacts, false, recorder,
+    )?;
     Some(SummaryTexCandidate {
         brief: PaperBriefSummary {
-            id: stable_manuscript_id(&main_rel),
-            title,
-            venue_hint,
+            id: core.manuscript_id,
+            title: core.title,
+            venue_hint: core.venue_hint,
             target_venue: None,
-            compile_status,
-            compiled_at_ms,
-            pdf_is_stale,
-            page_count,
-            main_tex_path: Some(main_rel),
-            pdf_url,
+            compile_status: core.compile_status,
+            compiled_at_ms: core.compiled_at_ms,
+            pdf_is_stale: core.pdf_is_stale,
+            page_count: core.page_count,
+            main_tex_path: Some(core.main_rel),
+            pdf_url: core.pdf_url,
             verdict: "unknown".to_owned(),
             open_blocker_count: 0,
             panel_score: None,
@@ -6921,14 +6840,16 @@ fn analyze_tex_manuscript_summary_brief(
             panel_accepted_ccfa: None,
             force_submit: false,
         },
-        compiled_at_ms,
-        pdf_is_stale,
-        main_dir,
-        sources,
-        retained_error_count: retained.map_or(0, |r| r.error_messages.len()),
-        log_error_count: log_errors.len(),
-        log_text,
-        workspace_pdf: workspace_pdf.clone(),
+        compiled_at_ms: core.compiled_at_ms,
+        pdf_is_stale: core.pdf_is_stale,
+        main_dir: core.main_dir,
+        sources: core.sources,
+        graphicspaths: core.graphicspaths,
+        retained_error_count: core.retained.map_or(0, |r| r.error_messages.len()),
+        log_error_count: core.log_errors.len(),
+        log_text: core.log_text,
+        workspace_log: core.workspace_log,
+        workspace_pdf: core.workspace_pdf,
         review_score: None,
     })
 }
@@ -6946,13 +6867,36 @@ fn analyze_tex_manuscript(
     include_recent_changes: bool,
     recorder: &mut WatchRecorder,
 ) -> Option<PaperManuscriptOverview> {
-    let main_rel = path_to_posix(root, main_file)?;
-    let main_dir = main_file.parent().unwrap_or(root);
-    record_build_dirs(root, main_dir, recorder);
-    let sources = expand_manuscript_sources(root, main_file, recorder);
-    if sources.is_empty() {
-        return None;
-    }
+    let owned_artifacts;
+    let artifacts = match precomputed_artifacts {
+        Some(a) => a,
+        None => {
+            owned_artifacts = find_compiled_artifacts(root, main_file, all_pdfs);
+            &owned_artifacts
+        }
+    };
+    let core = manuscript_analysis::analyze_tex_manuscript_core(
+        input, root, main_file, artifacts, true, recorder,
+    )?;
+    let manuscript_id = core.manuscript_id;
+    let main_rel = core.main_rel;
+    let main_dir = core.main_dir.as_path();
+    let sources = core.sources;
+    let title = core.title;
+    let venue_hint = core.venue_hint;
+    let retained = core.retained;
+    let workspace_pdf = core.workspace_pdf;
+    let workspace_pdf_rel = core.workspace_pdf_rel;
+    let workspace_log = core.workspace_log;
+    let synctex = core.synctex;
+    let log_text = core.log_text;
+    let log_errors = core.log_errors;
+    let graphicspaths = core.graphicspaths;
+    let pdf_url = core.pdf_url;
+    let compile_status = core.compile_status;
+    let compiled_at_ms = core.compiled_at_ms;
+    let page_count = core.page_count;
+    let pdf_is_stale = core.pdf_is_stale;
 
     let combined_raw = sources
         .iter()
@@ -6960,110 +6904,14 @@ fn analyze_tex_manuscript(
         .collect::<Vec<_>>()
         .join("\n");
     let main_raw = &sources[0].1;
-
-    let title = extract_manuscript_title(main_raw, Some(&combined_raw)).unwrap_or_else(|| {
-        if main_rel.contains('/') {
-            main_dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&input.project_name)
-                .to_owned()
-        } else {
-            input.project_name.clone()
-        }
-    });
     let authors = extract_authors(main_raw);
-    let venue_hint = detect_venue_hint(main_raw);
-
     let stripped_combined = strip_tex_comments(&combined_raw);
     let abstract_text = re_abstract_env()
         .and_then(|re| re.captures(&stripped_combined))
         .and_then(|c| c.get(1))
         .map(|m| clean_latex_prose(m.as_str()))
         .unwrap_or_default();
-
-    let retained = input
-        .retained_builds
-        .iter()
-        .find(|b| b.main_file == main_rel);
-    let owned_artifacts;
-    let (workspace_pdf, workspace_log, workspace_synctex) = match precomputed_artifacts {
-        Some(a) => a,
-        None => {
-            owned_artifacts = find_compiled_artifacts(root, main_file, all_pdfs);
-            &owned_artifacts
-        }
-    };
-    if let Some(p) = workspace_pdf.as_deref() {
-        recorder.record_file(p);
-    }
-    if let Some(l) = workspace_log.as_deref() {
-        recorder.record_file(l);
-    }
-    if let Some(s) = workspace_synctex.as_deref() {
-        recorder.record_file(s);
-    }
-    let synctex = workspace_synctex
-        .as_deref()
-        .and_then(|p| load_synctex(root, p));
-
-    let log_text = workspace_log
-        .as_deref()
-        .and_then(|p| safe_read_file_inside(root, p))
-        .map(|b| String::from_utf8_lossy(&b).into_owned());
-    let log_errors = log_text
-        .as_deref()
-        .map(|t| extract_latex_errors(t, 12))
-        .unwrap_or_default();
     let log_overfull = log_text.as_deref().map(overfull_boxes).unwrap_or_default();
-
-    let workspace_pdf_rel = workspace_pdf
-        .as_deref()
-        .and_then(|p| path_to_posix(root, p));
-    let workspace_pdf_mtime = workspace_pdf.as_deref().and_then(file_mtime_ms);
-    let known_pages_from_aux = synctex
-        .as_ref()
-        .and_then(|s| usize::try_from(s.max_page).ok())
-        .filter(|&p| p > 0)
-        .or_else(|| {
-            pages_from_log_text(log_text.as_deref())
-                .and_then(|n| usize::try_from(n).ok())
-                .filter(|&p| p > 0)
-        });
-    let workspace_pdf_pages =
-        read_workspace_pdf_pages(root, workspace_pdf.as_deref(), known_pages_from_aux);
-
-    let graphicspaths = parse_graphicspaths(&sources);
-    let newest_source_mtime =
-        sources
-            .iter()
-            .filter_map(|(_, _, m)| *m)
-            .max()
-            .max(record_figure_asset_files(
-                root,
-                main_dir,
-                &sources,
-                &graphicspaths,
-                recorder,
-            ));
-
-    // Decide authoritative PDF URL, compile status, timestamp, and page count.
-    let (pdf_url, compile_status, compiled_at_ms, page_count) = resolve_compile_status_and_pages(
-        &input.asset_url_prefix,
-        retained,
-        workspace_pdf_rel.as_deref(),
-        workspace_pdf_mtime,
-        workspace_pdf_pages,
-        workspace_log.as_deref(),
-        log_text.as_deref(),
-        &log_errors,
-        synctex.as_ref(),
-    );
-
-    let pdf_is_stale = match (newest_source_mtime, compiled_at_ms) {
-        (Some(src_ms), Some(pdf_ms)) => src_ms > pdf_ms + 1_000,
-        _ => false,
-    };
 
     let (sections, body_word_count) =
         extract_sections_and_word_spans(&sources, synctex.as_ref(), page_count);
@@ -7214,55 +7062,6 @@ fn analyze_tex_manuscript(
 
     let open_blocker_count = issues.iter().filter(|i| i.severity == "error").count();
     let warning_count = issues.iter().filter(|i| i.severity == "warning").count();
-    let manuscript_id = stable_manuscript_id(&main_rel);
-    let figure_audit = audit_overview_figures_with_receipts(
-        Some(root),
-        Some(main_dir),
-        Some(&main_rel),
-        &graphicspaths,
-        &sources,
-        &figures,
-        Some(recorder),
-    );
-    let meta = load_paper_meta_for(root, main_dir, &main_rel, recorder);
-    let venue_sources: Vec<(String, String)> = sources
-        .iter()
-        .map(|(rel, raw, _)| (rel.clone(), raw.clone()))
-        .collect();
-    let aux_text = workspace_log
-        .as_deref()
-        .map(|p| p.with_extension("aux"))
-        .and_then(|p| safe_read_file_inside(root, &p))
-        .or_else(|| {
-            let stem = Path::new(&main_rel).file_stem()?.to_str()?;
-            safe_read_file_inside(root, &main_dir.join(format!("{stem}.aux")))
-        })
-        .map(|b| String::from_utf8_lossy(&b).into_owned());
-    let pdf_plain_text = workspace_pdf
-        .as_deref()
-        .and_then(|p| safe_read_file_inside(root, p))
-        .and_then(|bytes| crate::pdf_text::extract_manuscript_text(&bytes));
-    let (submission_venue, submission_year, venue_policy, completeness_audit) = compute_venue_gate(
-        &meta,
-        venue_hint.as_deref(),
-        main_raw,
-        &venue_sources,
-        log_text.as_deref(),
-        aux_text.as_deref(),
-        pdf_plain_text.as_deref(),
-    );
-    // Panel verification runs after venue resolution so a stale source version
-    // or a switched target venue cannot apply an old acceptance receipt.
-    let verified_panel = load_verified_panel_review(
-        root,
-        main_dir,
-        workspace_pdf.as_deref(),
-        pdf_is_stale,
-        submission_venue.as_deref(),
-        submission_year,
-        Some(&main_rel),
-        recorder,
-    );
     let mut check_health = PaperCheckHealth {
         paper_hash: None,
         simulated_review: None,
@@ -7277,59 +7076,31 @@ fn analyze_tex_manuscript(
         has_local_review_venue: parsed_review.has_local_review_venue,
         has_local_review_issues: parsed_review.has_local_review_issues,
     };
-    if let Some(ref panel) = verified_panel {
-        apply_panel_review_to_check_health(&mut check_health, panel);
-    }
-    let overrides = load_submission_overrides(root, recorder);
-    let submission_policy =
-        derive_overview_submission_policy(root, submission_venue.as_deref(), &authors);
-    let mut submission_readiness = derive_submission_readiness(
-        submission_venue.clone(),
-        submission_year,
-        &check_health,
+    let shared_readiness = manuscript_analysis::evaluate_tex_manuscript_readiness(
+        root,
+        main_dir,
+        &main_rel,
+        &manuscript_id,
+        venue_hint.as_deref(),
         &compile_status,
+        pdf_is_stale,
+        &sources,
+        &tex_pairs,
+        &graphicspaths,
+        &figures,
+        workspace_log.as_deref(),
+        log_text.as_deref(),
+        workspace_pdf.as_deref(),
+        &mut check_health,
         true,
-        venue_policy.as_ref(),
-        &figure_audit,
-        completeness_audit.as_ref(),
-        overrides.get(&manuscript_id).cloned(),
+        recorder,
     );
-    if let Some(pdf_abs) = workspace_pdf.as_deref() {
-        let venue_for_phys = submission_venue
-            .as_deref()
-            .or(venue_hint.as_deref())
-            .unwrap_or("");
-        let page_lim = venue_policy
-            .as_ref()
-            .and_then(|v| v.page_limit)
-            .or_else(|| completeness_audit.as_ref().map(|c| c.page_limit as u32))
-            .unwrap_or(8);
-        let body_end_p = completeness_audit
-            .as_ref()
-            .and_then(|c| c.body_pages)
-            .map(|p| p as u32);
-        let app_start_p = aux_text.as_deref().and_then(|aux| {
-            let marker = "\\newlabel{tofu-pipeline-appendix-start}{{";
-            let idx = aux.find(marker)?;
-            let rest = &aux[idx + marker.len()..];
-            let sep = rest.find("}{")?;
-            let after_sep = &rest[sep + 2..];
-            let end = after_sep.find('}')?;
-            after_sep[..end].trim().parse::<u32>().ok()
-        });
-        if let Some(phys) = crate::pdf_layout_physics::audit_pdf_file_layout_physics(
-            pdf_abs,
-            venue_for_phys,
-            page_lim,
-            body_end_p,
-            app_start_p,
-        ) {
-            apply_pdf_layout_physics_to_readiness(&mut submission_readiness, &phys);
-        }
-    }
-    if let Some(ref panel) = verified_panel {
-        apply_verified_panel_to_readiness(&mut submission_readiness, panel);
-    }
+    let submission_policy = derive_overview_submission_policy(
+        root,
+        shared_readiness.submission_venue.as_deref(),
+        &authors,
+    );
+    let submission_readiness = shared_readiness.submission_readiness;
 
     let recent_changes = if include_recent_changes {
         collect_recent_changes(git_snapshot, &sources, &sections)
@@ -7683,7 +7454,7 @@ pub fn analyze_paper_project_summary_with_manifest(
                 + count_sev("error")
                 + review_error_count;
             let warnings = count_sev("warning");
-            let check_health = PaperCheckHealth {
+            let mut check_health = PaperCheckHealth {
                 paper_hash: None,
                 simulated_review: None,
                 review_score: parsed.review_score,
@@ -7699,80 +7470,27 @@ pub fn analyze_paper_project_summary_with_manifest(
                 has_local_review_venue: parsed.has_local_review_venue,
                 has_local_review_issues: parsed.has_local_review_issues,
             };
-            let meta = load_paper_meta_for(
+            let shared_readiness = manuscript_analysis::evaluate_tex_manuscript_readiness(
                 &canon_root,
                 &cand.main_dir,
                 cand.brief.main_tex_path.as_deref().unwrap_or(""),
-                &mut recorder,
-            );
-            let main_raw = cand
-                .sources
-                .first()
-                .map(|(_, raw, _)| raw.as_str())
-                .unwrap_or("");
-            let cand_aux_text = cand
-                .brief
-                .main_tex_path
-                .as_deref()
-                .and_then(|rel| Path::new(rel).file_stem().and_then(|s| s.to_str()))
-                .and_then(|stem| {
-                    safe_read_file_inside(&canon_root, &cand.main_dir.join(format!("{stem}.aux")))
-                })
-                .map(|b| String::from_utf8_lossy(&b).into_owned());
-            let cand_pdf_text = cand
-                .workspace_pdf
-                .as_deref()
-                .and_then(|p| safe_read_file_inside(&canon_root, p))
-                .and_then(|bytes| crate::pdf_text::extract_manuscript_text(&bytes));
-            let (venue, year, venue_policy, cand_completeness) = compute_venue_gate(
-                &meta,
+                &cand.brief.id,
                 cand.brief.venue_hint.as_deref(),
-                main_raw,
-                &tex_pairs,
-                cand.log_text.as_deref(),
-                cand_aux_text.as_deref(),
-                cand_pdf_text.as_deref(),
-            );
-            let overrides = load_submission_overrides(&canon_root, &mut recorder);
-            let cand_graphicspaths = parse_graphicspaths(&cand.sources);
-            let figure_audit = audit_overview_figures_with_receipts(
-                Some(&canon_root),
-                Some(&cand.main_dir),
-                cand.brief.main_tex_path.as_deref(),
-                &cand_graphicspaths,
-                &cand.sources,
-                &[],
-                Some(&mut recorder),
-            );
-            let cand_panel = load_verified_panel_review(
-                &canon_root,
-                &cand.main_dir,
-                cand.workspace_pdf.as_deref(),
+                &cand.brief.compile_status,
                 cand.pdf_is_stale,
-                venue.as_deref(),
-                year,
-                cand.brief.main_tex_path.as_deref(),
+                &cand.sources,
+                &tex_pairs,
+                &cand.graphicspaths,
+                &[],
+                cand.workspace_log.as_deref(),
+                cand.log_text.as_deref(),
+                cand.workspace_pdf.as_deref(),
+                &mut check_health,
+                false,
                 &mut recorder,
             );
-            let mut check_health = check_health;
-            if let Some(ref panel) = cand_panel {
-                apply_panel_review_to_check_health(&mut check_health, panel);
-            }
             cand.review_score = check_health.review_score.clone();
-            let mut readiness = derive_submission_readiness(
-                venue,
-                year,
-                &check_health,
-                &cand.brief.compile_status,
-                true,
-                venue_policy.as_ref(),
-                &figure_audit,
-                cand_completeness.as_ref(),
-                overrides.get(&cand.brief.id).cloned(),
-            );
-            if let Some(ref panel) = cand_panel {
-                apply_verified_panel_to_readiness(&mut readiness, panel);
-            }
+            let readiness = shared_readiness.submission_readiness;
             cand.brief.target_venue = readiness
                 .venue
                 .clone()

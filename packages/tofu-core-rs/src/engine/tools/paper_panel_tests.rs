@@ -341,3 +341,140 @@ fn panel_model_selection_helpers_honor_ac_model_exclude_models_and_singular_mode
     assert!(model_is_excluded("gpt-5.6", &excluded));
     assert!(!model_is_excluded("gpt-6.1-terra", &excluded));
 }
+
+#[test]
+fn novelty_audit_queries_scope_to_computer_science_and_trim_overconstrained_arxiv_terms() {
+    assert!(is_cs_ai_venue("ACL 2027"));
+    assert!(is_cs_ai_venue("ICML 2027"));
+    assert!(!is_cs_ai_venue("Nature Physics"));
+
+    let oa_cs = build_openalex_works_url("self-doubt answer flips reasoning", 8, true);
+    assert!(oa_cs.contains("filter=primary_topic.field.id:17"));
+    let oa_non_cs = build_openalex_works_url("astrophysics criticality", 8, false);
+    assert!(!oa_non_cs.contains("primary_topic.field.id:17"));
+
+    let ax_cs = build_arxiv_search_url(
+        "Diagnosing Self-Doubt Answer Flips and Verifier-Free Convergence Stopping survey benchmark",
+        6,
+        true,
+    )
+    .expect("arxiv url");
+    assert!(ax_cs.contains("cat:cs.CL"));
+    assert!(!ax_cs.contains("all:survey"));
+    assert!(!ax_cs.contains("all:benchmark"));
+    assert_eq!(ax_cs.matches("all:").count(), 4);
+}
+
+#[test]
+fn triage_ledger_and_pivot_archive_and_reset_stale_issue_ledgers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paper_dir = tmp.path().join("paper");
+    std::fs::create_dir_all(paper_dir.join(".tofu")).unwrap();
+    std::fs::write(
+        paper_dir.join("main.tex"),
+        "\\documentclass{article}\n\\begin{document}v1\\end{document}",
+    )
+    .unwrap();
+    std::fs::write(
+        paper_dir.join(".tofu_paper_meta.json"),
+        r#"{"venue":"ACL 2027","entry_tex":"main.tex"}"#,
+    )
+    .unwrap();
+
+    // Seed a bloated issue ledger with semantic duplicates and obsolete items.
+    let mut ledger = PaperIssueLedger::new("paper/main.pdf");
+    ledger
+        .issues
+        .push(tofu_research::research::iteration::PaperIssueItem {
+            id: "ISS-001".into(),
+            severity: "fatal".into(),
+            summary: "Missing ToolHop factorial evaluation in main experiments table".into(),
+            opened_in_pdf_sha256: "old1".into(),
+            opened_at_ms: 10,
+            last_seen_at_ms: 10,
+            status: PaperIssueStatus::Open,
+            last_author_response: None,
+            last_reviewer_verdict_note: None,
+            resolved_in_pdf_sha256: None,
+        });
+    ledger
+        .issues
+        .push(tofu_research::research::iteration::PaperIssueItem {
+            id: "ISS-002".into(),
+            severity: "fatal".into(),
+            summary: "ToolHop factorial evaluation is missing from the main experiments table"
+                .into(),
+            opened_in_pdf_sha256: "old2".into(),
+            opened_at_ms: 20,
+            last_seen_at_ms: 20,
+            status: PaperIssueStatus::Open,
+            last_author_response: None,
+            last_reviewer_verdict_note: None,
+            resolved_in_pdf_sha256: None,
+        });
+    ledger.next_issue_seq = 3;
+    write_json_atomic(
+        &paper_dir.join(".tofu/issue_ledger.json"),
+        &serde_json::to_value(&ledger).unwrap(),
+    )
+    .unwrap();
+
+    let web_cfg = WebToolConfig::default();
+    let cancel = CancelToken::new();
+    let ctx = PaperPanelContext {
+        workspace: tmp.path(),
+        owner_user_id: 1,
+        tenant_id: "default",
+        conversation_id: "conv-triage",
+        storage_client: None,
+        data_root: None,
+        oauth_manager: None,
+        circuit_breaker: None,
+        current_model: None,
+        web_config: &web_cfg,
+        cancel: &cancel,
+    };
+
+    let triaged: Value = serde_json::from_str(
+        &run_paper_panel_review(
+            &ctx,
+            &json!({"action": "triage_ledger", "project_dir": "paper"}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(triaged["ok"], true);
+    assert_eq!(triaged["open_before"], 2);
+    assert_eq!(triaged["retired_count"], 1);
+    assert_eq!(triaged["open_after"], 1);
+
+    // Pivot must archive issue_ledger.json into gen_1 and reset live issue_ledger.json cleanly.
+    let pivoted: Value = serde_json::from_str(
+        &run_paper_panel_review(
+            &ctx,
+            &json!({
+                "action": "pivot",
+                "project_dir": "paper",
+                "new_direction_hypothesis": "Re-anchored diagnostic thesis"
+            }),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pivoted["ok"], true);
+    assert!(paper_dir
+        .join(".tofu/paper_generations/gen_1/issue_ledger.json")
+        .is_file());
+    let live_after: PaperIssueLedger =
+        serde_json::from_slice(&std::fs::read(paper_dir.join(".tofu/issue_ledger.json")).unwrap())
+            .unwrap();
+    assert!(live_after.open_issues().is_empty());
+}
+
+#[test]
+fn figure_grounded_excerpt_retains_downstream_appendix_tables() {
+    let mut big = "A".repeat(30_000);
+    big.push_str("\n\\appendix\n\\begin{table}\\caption{Shared Closed}\\begin{tabular}{lc}CS-b512 & 55.76\\%\\\\\\end{tabular}\\end{table}\n");
+    let excerpt = build_figure_grounded_excerpt(&big);
+    assert!(excerpt.contains("55.76\\%"));
+}

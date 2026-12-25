@@ -3,7 +3,7 @@
 - 复核对象：ToFu 仓库 `reports/knowledge_manuscript_model_resource_audit_20261225/REPORT.md`
   - 提交：`41e08c13a3ac4ca62d706e831040bfea2e88c819`（`2026-12-25 13:06:47 +0800`，`docs(audit): tighten §10 per f900 independent review`）
   - blob：`225636d107b77b52865dd30ca8b522c5bf427088`；文件 sha256：`a311724044ef64c6e6c30c93a598154251a4818f77f7f6f0654749d6bc01a4d0`；622 行
-  - 该报告在本复核工作树合并 `main` 后的 blob 逐字节一致：初始合并 `a900217b78` → `43338b0220` → 补版本对照前再次合并 `main = 9a5269f1b8`（合并提交 `a1386835d7`）；`git diff 41e08c13a3 HEAD -- reports/knowledge_manuscript_model_resource_audit_20261225/REPORT.md` 为空。
+  - 该报告在本复核工作树合并 `main` 后的 blob 逐字节一致：初始合并 `a900217b78` → `43338b0220` → 补版本对照前再次合并 `main = 9a5269f1b8`（合并提交 `a1386835d7`）→ 独审8c7c 修订保存前再合并 `main = e937326367`（合并提交 `90ed28f43c`）；`git diff 41e08c13a3 HEAD -- reports/knowledge_manuscript_model_resource_audit_20261225/REPORT.md` 为空。
 - 复核工作树：`/mnt/rangehow/github-recovery-2026-11/.tofu-worktrees/7fbed8cffe2bf2bb/asgn-dbc868c0f76e`，分支 `worker/asgn-dbc868c0f76e`。报告从 git 对象只读读取并另存 `$TMPDIR` 只读副本（`mktemp -d`）；未写 `knowledge-restored` 或任何其他项目。
 - 证据标签（全文据此区分来源与等级）：
   - `[本次实核]`：本次在 **ToFu** 或**本机共享模型目录/主机**只读直接测得（命令见 §7）。
@@ -11,10 +11,11 @@
   - `[报告-delta]`：报告 §1.1 记录的 `e46d2b9`（`2026-12-25 09:00:39`）现场推进。
   - `[报告-复核]`：报告 §10 在 `a870700`（`2026-12-25 11:01:26`）的只读复核（含 `41e08c13a3` 收紧）。
   - `[负责人回报]`：Knowledge 负责人通过本次任务转达的稿件/提交状态（`368432c4`、`1d9f226c`）；**不是本次实核**——本次未访问 `knowledge-restored`，未读取这两个提交的 diff/blob，未运行其校验器。
+  - `[独审8c7c]`：独立审查 8c7c 转达的观测（`datasets/` 下有 HotpotQA fullwiki 与 SQuAD Arrow 缓存）；本次未复查该目录，不等同本次实核。
   - `[欠]`：报告未给证据，或本次无法/未复核。
-- 边界（按任务约束执行）：**未访问 `knowledge-restored` 或其他项目；未外查训练/集群/网页/供应商；未查数据库；未训练、评估、部署、付费或外传；未加载模型权重**（权重仅按目录、`.safetensors` 字节数与 `config.json` 统计；符号链接目标为 HF 内容寻址 blob 名，未重算大文件哈希）。本机共享模型目录只做只读 `stat`/`find`，不属其他项目树。负责人回报的 `368432c4`（B）与 `1d9f226c`（C）未读取、未实核。
+- 边界（按任务约束执行）：**未访问 `knowledge-restored` 或其他项目；未外查训练/集群/网页/供应商；未查数据库；未训练、评估、部署、付费或外传；未加载模型权重**（权重仅按目录、`.safetensors` 字节数与 `config.json` 统计；符号链接目标为 HF 内容寻址 blob 名，未重算大文件哈希）。本机共享模型目录只做只读 `stat`/`find`，不属其他项目树。负责人回报的 `368432c4`（B）与 `1d9f226c`（C）未读取、未实核。本次修订只用已有材料核对本文件与 git 净差，未重新探测设备/目录、未访问外部或其他项目、未训练。
 
-> 结论先行：本复核能**独立复现**的只有 ToFu 内报告本身与 ToFu 锁存的 Qwen 模型缓存、以及本机模型目录/主机的只读存在性；三篇稿件的 run 级数据、GPU 逐 run 归属、原集群与 `knowledge-restored` 当前状态均属 `[报告-基线]`/`[报告-复核]` 或 `[欠]`，**不是**本次直接核实。报告正文以 `e1b87bb` 为主、§1.1 补 `e46d2b9`、§10 再补 `a870700`；阅读时不能把这三层时点混成一个“当前”。**Knowledge 负责人回报 `368432c4`（B 改 `244=229+15`、`196=98 resolved cells×2 arms`、`7B 12` 单列）与 `1d9f226c`（C fix3 后仍待 fix4）另列 §9，均为未实核的负责人回报；旧 `442` 仅保留为 `41e08c13a3` 历史报告事实，不得当作现稿。**
+> 结论先行：本复核能**独立复现**的只有 ToFu 内报告本身与 ToFu 锁存的 Qwen 模型缓存、以及本机模型目录/主机的只读存在性；三篇稿件的 run 级数据、GPU 逐 run 归属、原集群与 `knowledge-restored` 当前状态均属 `[报告-基线]`/`[报告-复核]` 或 `[欠]`，**不是**本次直接核实。报告正文以 `e1b87bb` 为主、§1.1 补 `e46d2b9`、§10 再补 `a870700`；阅读时不能把这三层时点混成一个“当前”。**Knowledge 负责人回报 `368432c4`（B 改 `244=229+15`、`196=98 resolved cells×2 arms`、`7B primary 12 + extended 12` 另列）与 `1d9f226c`（C fix3 后仍待 fix4）另列 §9，均为未实核的负责人回报；旧 `442` 仅保留为 `41e08c13a3` 历史报告事实，不得当作现稿。**
 
 ---
 
@@ -22,9 +23,9 @@
 
 | 项 | 数值/结果 | 证据 |
 |---|---|---|
-| ToFu 复核基线（本文件提交前） | 初始合并 `a900217b78dddcd87311348529fe45054485c366`（`2026-12-25 13:36:01 +0800`）→ fast-forward `43338b022024466dec00ecee5565d5d41f0d4b7e`（`13:44:15`）→ 补版本对照前再次合并 `main = 9a5269f1b8d94c36d6a0d8d82b383e1a715ce960`（`13:57:04`），合并提交 `a1386835d7ac3a1745c38d9a9a3698f7aab16aa5`（`13:59:35`）；`REPORT.md` 未变 | `[本次实核]` |
+| ToFu 复核基线（本文件提交前） | 初始合并 `a900217b78dddcd87311348529fe45054485c366`（`2026-12-25 13:36:01 +0800`）→ fast-forward `43338b022024466dec00ecee5565d5d41f0d4b7e`（`13:44:15`）→ 补版本对照前再次合并 `main = 9a5269f1b8d94c36d6a0d8d82b383e1a715ce960`（`13:57:04`），合并提交 `a1386835d7ac3a1745c38d9a9a3698f7aab16aa5`（`13:59:35`）→ 独审8c7c 修订保存前再合并 `main = e9373263677ad5dbc6a93c39121a7abcd3534f51`（`14:23:33`），合并提交 `90ed28f43c09d1cf8d7763d5425c05c19789987c`（`14:25:24`）；`REPORT.md` 未变 | `[本次实核]` |
 | 报告提交/文件 | `41e08c13a3`；622 行；sha256 `a3117240…` | `[本次实核]` |
-| ToFu 跟踪的 `reports/` 文件（新增本文件前） | 仅 `reports/knowledge_manuscript_model_resource_audit_20261225/REPORT.md`；ToFu 跟踪文件中**没有** `gpu_probe` / `gpu_env` / `probe_7b_capacity` 等工件 | `[本次实核]` |
+| ToFu 跟踪的 `reports/` 文件（基线 `a900217b78`/`9a5269f1b8` 时，新增本文件前） | 仅 `reports/knowledge_manuscript_model_resource_audit_20261225/REPORT.md`；ToFu 跟踪文件中**没有** `gpu_probe` / `gpu_env` / `probe_7b_capacity` 等工件；main 后续新增的 `reports/training_resource_observability_20261225/REPORT.md` 不属本次修改/核对范围 | `[本次实核]` |
 | ToFu `data/mcp-cache/huggingface/hub`（非 git 跟踪，ToFu 本地数据） | 5 个 Qwen 快照：仅 `Qwen2.5-1.5B`、`Qwen3-0.6B-Base` 有 `model.safetensors` 权重；`Qwen2.5-3B`、`Qwen2.5-7B`、`Qwen3-0.6B` **只有 `config.json`**（无 tokenizer、无权重） | `[本次实核]`，见 §5 |
 | 本机共享模型目录 | `/mnt/rangehow/models`、`/mnt/rangehow/.cache/huggingface/hub` 中与三稿相关模型的权重字节数与报告 §3.2 一致（节选见 §5.2）；`/mnt/dolphinfs` 不存在 | `[本次实核]`，见 §5 |
 | 当前主机 GPU | `/proc/driver/nvidia/gpus` 枚举 **7 张 RTX 3090**（BDF 与报告 2026-12-21 探针一致；UUID 含报告示例 `GPU-bf72…`、`GPU-6a36…`）；`nvidia-smi -L` 返回 `Failed to initialize NVML: Unknown Error`（rc=255），驱动模块 580.196.07 | `[本次实核]` |
@@ -58,7 +59,7 @@
 1. `[欠]` 读者/判官服务的 GPU/节点证据与模型身份证据（含 8105/8106 实际服务 `model` 字段日志、起止时间）。
 2. `[欠]` 现行表格/数值到 raw run 的执行链：报告记 `paper/figs/check_numbers.py` 因删除 `sections/analysis.tex` 直接 `FileNotFoundError`（rc=1），`review/check_shipped.py` 6 failures（§6 P1）；且未提供 Know-A 的 run 目录级 digest。
 3. `[欠]` M8a 3B 旧数据/表/校验器的处置决定（保留为历史、归档或删除），避免与现行覆盖混淆（§6 P3）。
-4. `[欠]` 语料可离线重建：百万规模扫描依赖脚本现场 `load_dataset("hotpot_qa","fullwiki")`；本机 HF hub 无 `hotpot_qa`/`squad` 数据集缓存，`data_rebuild` 版明确不是论文原语料（§3.3）。
+4. `[欠]` 语料可离线重建：百万规模扫描依赖脚本现场 `load_dataset("hotpot_qa","fullwiki")`；原报告 §3.3 只查了 `hub/` 而称“本机 HF hub 无 hotpot_qa/squad 数据集缓存”，但 `hub/` 与 `datasets/` 是不同缓存位置：`[独审8c7c]` 在 `datasets/` 看到 HotpotQA fullwiki 与 SQuAD Arrow 缓存，**不能据 `hub/` 缺失断言无缓存**；但缓存存在也**不证明可离线重建**（脚本调用/config/切分/与原语料一致性未核，`data_rebuild` 版明确不是论文原语料，§3.3）。
 5. `[欠]` 权重完整性哈希：本次仅核对字节数与 `config.json`，未重算 15–16 GB 权重 sha256；报告亦未做。
 
 ---
@@ -67,7 +68,7 @@
 
 稿件身份（`[报告-基线]` §1）：`paper/allocation/main.tex` 579 行、自包含；标题 *When Excess-Loss Mixing Breaks Down: Finite-Corpus Reference-Model Collapse, Rolling-EMA Mirror Descent, and Allocation Trade-Offs in Knowledge Injection*；`e1b87bb` HEAD PDF `f9cd7470…`，14 页。
 
-> **版本提示（详见 §9）**：本节“231 + 15 + 196 = 442”是 `[报告-基线]` 对 `e1b87bb` 的历史事实；按 `[负责人回报]`，`368432c4` 的 B 已改为 `244 = 229 + 15`、`196 = 98 resolved cells × 2 arms`、`7B 12` 单列，**旧 `442` 不得当作现稿**（负责人回报未实核）。
+> **版本提示（详见 §9）**：本节“231 + 15 + 196 = 442”是 `[报告-基线]` 对 `e1b87bb` 的历史事实；按 `[负责人回报]`，`368432c4` 的 B 已改为 `244 = 229 + 15`、`196 = 98 resolved cells × 2 arms`、`7B primary 12 + extended 12` 另列，**旧 `442` 不得当作现稿**（负责人回报未实核）。
 
 ### 3.1 模型覆盖
 
@@ -75,9 +76,9 @@
 |---|---|---|---|---|
 | `Qwen3-0.6B-Base` | 231 runs（micro-allocation、3×2 decoupling、DWA、Kendall、K=3 multi-domain、N=1,000 Wiki；`e1b87bb` 历史自述） | `paper/allocation/data/` 中 **244** 个同时含 `DONE` 与 `MANIFEST.json` 的目录（交集=并集=244；`仅 DONE=0`、`仅 MANIFEST=0`）；其中 **84** 个 `model_path=/mnt/rangehow/models/Qwen3-0.6B-Base` | ToFu mcp-cache：**1,192,135,096 B（1.19 GB）**；另有 `/mnt/rangehow/models` 与 HF hub 同模型 | `[报告-基线]` 未把 244 个 manifest 逐项映射到 231 的自述计数；`[负责人回报]` `368432c4` 改为 `244=229+15`，但本次未核 229 的逐目录来源；`149` 个缺 `model_path` 不能推断归属 → `[欠]` 对账 |
 | Google `Gemma-2B`（2.51B） | 15 runs（wide-bound DoReMi-Retention 等；`e1b87bb` 历史自述） | 244 交集中 **11** 个 `model_path=/mnt/rangehow/models/gemma-2b`；报告 §2.2 另称“gemma2b 相关 15 个 manifest”；149 个无 `model_path` 键 | `/mnt/rangehow/models/gemma-2b`：**5,012,363,872 B（5.01 GB）**；ToFu mcp-cache 无 | `[报告-基线]` 中 **15 vs 11 两口径未对齐**（相关 manifest vs `model_path` 命中）；`[负责人回报]` `368432c4` 取 15；149 个缺 `model_path` 不能推断为 gemma（目录数 ≠ 模型归属）→ `[欠]` 统一定义 |
-| `Qwen2.5-7B` | 自述 `196 cross-scale macro cells`（`e1b87bb` 历史；`[负责人回报]` `368432c4` 已改 `196 = 98 resolved cells × 2 arms`，见 §9） | 本地仅：`predictions_preregistered.csv` 108 行；`scored_pairs.csv` 98 行（94 decisive + 4 tie，全部 `model=Qwen2.5-7B`、`corpus=wiki200`）；`dispositions.csv` 108 行（94 scored + 4 tie + 10 unresolved_budget）；`primary30_dispositions.csv` 108 行（4 scored + 24 missing_pair + 80 unresolved_budget）。**98 行 × 2 臂 = 196 条评估臂**与原文 196 **仅数值吻合**，不是 196 定义/证明（§10.2） | HF hub `models--Qwen--Qwen2.5-7B`：**15,231,271,888 B（15.23 GB）**；ToFu mcp-cache 仅 `config.json`，0 权重 | 244 个 DONE+MANIFEST 目录无任何 7B 记录；7B×wiki200 仅有冻结 CSV/既有集群结转；7B×c200 记录为 not run；`[负责人回报]` `368432c4` 将 `7B 12` 单列（未实核其口径） |
+| `Qwen2.5-7B` | 自述 `196 cross-scale macro cells`（`e1b87bb` 历史；`[负责人回报]` `368432c4` 已改 `196 = 98 resolved cells × 2 arms`，见 §9） | 本地仅：`predictions_preregistered.csv` 108 行；`scored_pairs.csv` 98 行（94 decisive + 4 tie，全部 `model=Qwen2.5-7B`、`corpus=wiki200`）；`dispositions.csv` 108 行（94 scored + 4 tie + 10 unresolved_budget）；`primary30_dispositions.csv` 108 行（4 scored + 24 missing_pair + 80 unresolved_budget）。**98 行 × 2 臂 = 196 条评估臂**与原文 196 **仅数值吻合**，不是 196 定义/证明（§10.2） | HF hub `models--Qwen--Qwen2.5-7B`：**15,231,271,888 B（15.23 GB）**；ToFu mcp-cache 仅 `config.json`，0 权重 | 244 个 DONE+MANIFEST 目录无任何 7B 记录；7B×wiki200 仅有冻结 CSV/既有集群结转；7B×c200 记录为 not run；`[负责人回报]` `368432c4` 将 `7B primary 12 + extended 12` 另列（未实核） |
 
-- **7B 冻结路径（报告 §10.3）**：`primary30_dispositions.csv` 唯一路径 **12** 个（12 primary cells）；`scored_pairs.csv` 唯一路径 **12** 个（6 pair × 2 臂）；交集 **0**、并集 **24**。报告只做了本机 `[ -e ]`：**0/12、0/12 存在**；原集群**未核实**（不可以说“原集群没跑/数据缺失”，也不可把并集 24 当 24 个已核实 run）。
+- **7B 冻结路径（报告 §10.3）**：`primary30_dispositions.csv` 唯一路径 **12** 个（12 primary cells）；`scored_pairs.csv` 唯一路径 **12** 个（6 pair × 2 臂）；交集 **0**、并集 **24**。报告只做了本机 `[ -e ]`：**0/12、0/12 存在**；原集群**未核实**（不可以说“原集群没跑/数据缺失”，也不可把并集 24 当 24 个已核实 run）。`[负责人回报]` `368432c4` 的 `7B primary 12 + extended 12` 另列是稿件口径（未实核），不改变本机可达性/原集群未核实限制。
 - **禁止相加**（报告 §10.4）：`244 + 12 + 12 = 268`、`244 + 196 = 440`、`196 + 12 = 208`、`231 + 15 + 196 = 442 runs`、`12 + 12 = 24 runs` 均非可用口径；`231+15=246` 与 `442` 拆分只是基于论文文字的**推断**。
 
 ### 3.2 硬件实际使用
@@ -89,10 +90,10 @@
 
 ### 3.3 仍欠证据（Know-B）
 
-1. `[欠]` `442 runs` 的统计边界与来源清单（`e1b87bb` 历史报告口径；`[负责人回报]` `368432c4` 已改为 `244=229+15`、`196=98 resolved cells×2 arms`、`7B 12` 单列，但未实核）→ 需按新口径核逐目录清单、模型归属与 7B 12 的边界。
+1. `[欠]` `442 runs` 的统计边界与来源清单（`e1b87bb` 历史报告口径；`[负责人回报]` `368432c4` 已改为 `244=229+15`、`196=98 resolved cells×2 arms`、`7B primary 12 + extended 12` 另列，但未实核）→ 需按新口径核逐目录清单、模型归属与 `7B primary 12 / extended 12` 的边界。
 2. `[欠]` `196` 的 cell 级证据与定义：本地只有 108/98 CSV 行；`[负责人回报]` `368432c4` 写 `196 = 98 resolved cells × 2 arms`，本次未核 `resolved cells` 与本地 98 行的一一对应。
 3. `[欠]` 逐 run 硬件 provenance（3090 vs H200/h800_elastic；实际 GPU 型号需由调度记录而非论文文字证明）。
-4. `[欠]` 7B 原集群核实：12 primary + 12 extended 冻结路径本机不可达；244 个 DONE+MANIFEST 无 7B；7B×c200 未跑；`/mnt/dolphinfs` 不存在（`[本次实核]`：`ls` 报 `No such file or directory`）；`[负责人回报]` `368432c4` 的 `7B 12` 单列需核是 primary 12 还是其他口径。
+4. `[欠]` 7B 原集群核实：12 primary + 12 extended 冻结路径本机不可达；244 个 DONE+MANIFEST 无 7B；7B×c200 未跑；`/mnt/dolphinfs` 不存在（`[本次实核]`：`ls` 报 `No such file or directory`）；`[负责人回报]` `368432c4` 将 `7B primary 12 + extended 12` 另列，但未实核其与冻结路径定义是否一致；**原集群仍未核实**。
 5. `[欠]` 语料原件：`c400`、`s500`、原 `wiki200` 缺失；`data_rebuild/data/wiki200` 明确不是论文原件（§3.3）。
 6. `[欠]` Gemma-2B 的 15 vs 11 口径对齐（`[负责人回报]` `368432c4` 取 15；`model_path` 只直接命中 11，149 个缺 `model_path` 不能推断为任何模型）；244 DONE+MANIFEST 之外的 4 个空目录 + 1 个语料目录只是旁证，不能混入 244（§10.1）。
 7. `[欠]` Know-B 数值校验链：`paper/allocation/scripts/check_numbers.py` rc=1（`CHECK FAILED ... prereg: main.tex does not state the >= 0.90 bar` 等）；`check_shipped.py` 6 failures（§6 P1）。
@@ -211,8 +212,8 @@ ls: cannot access '/mnt/dolphinfs': No such file or directory
 
 | 稿件 | 权重可用（本次只读） | 稿件自述/现行覆盖 | 已核实到哪一步（证据等级） | 主要缺口 `[欠]` |
 |---|---|---|---|---|
-| Know-A | 4 个模型在本机共享目录有完整权重（gte-multilingual-base、bge-large-en-v1.5、Qwen2.5-7B-Instruct、Meta-Llama-3.1-8B-Instruct）；ToFu mcp-cache 无 | 2 编码器 + 2 读者/跨族判官（§2.1） | 仅 `[报告-基线]` 的稿件/脚本引用；无 run 级；报告时 vLLM 端点未见运行 | 实际 GPU/节点与模型身份日志、数值校验链（checker 崩/`check_shipped` 6 failures）、M8a 3B 处置、离线语料、权重哈希 |
-| Know-B | Qwen3-0.6B-Base（ToFu mcp-cache 有）、Gemma-2B（/mnt/rangehow/models）、Qwen2.5-7B（HF hub；ToFu mcp-cache 仅 config） | `e1b87bb` 自述 231 + 15 + 196 = 442（历史）；`[负责人回报]` `368432c4` 已改 `244=229+15`、`196=98 resolved cells×2 arms`、`7B 12` 单列（未实核，见 §9）；**旧 442 不得当作现稿** | `[报告-复核]`：244 个 DONE+MANIFEST 交集；108/98 CSV；12+12 冻结路径（本机 0 存在、原集群未核）；负责人回报口径本次未核 | 按 `368432c4` 新口径核目录清单/229 vs 15 模型归属（149 缺 `model_path` 不能推断）、196 的 98 resolved cells×2 arms 定义、7B 12 口径、7B×c200、H200/h800 原集群核实、逐 run GPU provenance、原语料、checker |
+| Know-A | 4 个模型在本机共享目录有完整权重（gte-multilingual-base、bge-large-en-v1.5、Qwen2.5-7B-Instruct、Meta-Llama-3.1-8B-Instruct）；ToFu mcp-cache 无 | 2 编码器 + 2 读者/跨族判官（§2.1） | 仅 `[报告-基线]` 的稿件/脚本引用；无 run 级；报告时 vLLM 端点未见运行 | 实际 GPU/节点与模型身份日志、数值校验链（checker 崩/`check_shipped` 6 failures）、M8a 3B 处置、离线语料（`hub/` vs `datasets/` 见 §2.3/§9.3；缓存存在不证明可离线重建）、权重哈希 |
+| Know-B | Qwen3-0.6B-Base（ToFu mcp-cache 有）、Gemma-2B（/mnt/rangehow/models）、Qwen2.5-7B（HF hub；ToFu mcp-cache 仅 config） | `e1b87bb` 自述 231 + 15 + 196 = 442（历史）；`[负责人回报]` `368432c4` 已改 `244=229+15`、`196=98 resolved cells×2 arms`、`7B primary 12 + extended 12` 另列（未实核，见 §9）；**旧 442 不得当作现稿** | `[报告-复核]`：244 个 DONE+MANIFEST 交集；108/98 CSV；primary 12 + extended 12 冻结路径（本机 0 存在、原集群未核）；负责人回报口径本次未核 | 按 `368432c4` 新口径核目录清单/229 vs 15 模型归属（149 缺 `model_path` 不能推断）、196 的 98 resolved cells×2 arms 定义、`7B primary 12 / extended 12` 口径（未实核）、7B×c200、H200/h800 原集群核实、逐 run GPU provenance、原语料、checker |
 | Know-C | Qwen3-0.6B-Base、Qwen2.5-1.5B（ToFu mcp-cache 有）；Gemma-2B、Qwen2.5-3B、Qwen2.5-7B、Meta-Llama-3.1-8B（/mnt/rangehow/models 或 HF hub） | “3 scales, 2 families” → e46d2b9 改为 “3 model settings”；方法仅 q06b + gemma-2b（§4.1） | `[报告-基线]`/`[报告-复核]`：per-seed raw 目录存在于 repo，Table 1 数值可由 raw 复算（报告抽验）；`ccfa_ext.json` 在 a870700 为 48 complete + 1 excluded（仅 manifest 摘要核对） | 1.5B 方法臂、3B 方法/7B 结果/8B 未完成、同规模跨代、sr_drift 冻结与缺 DONE、48 cell metrics 重算、硬件 provenance、旧 3B NPU 型号、checkers 全红 |
 
 ### 6.2 历史 vs 当前（按报告三层时点 + 本次）
@@ -224,10 +225,10 @@ ls: cannot access '/mnt/dolphinfs': No such file or directory
 | 三篇 PDF 哈希/页数 | A `bf718060…` 17pp；B `f9cd7470…` 14pp；C `8e34d0a7…` 14pp（HEAD）；Dec-24 工作树 `2fb88d13…/4a6ab3d7…/d7920cf8…` 历史观测（已不存在） | A `6de900c0…` 17pp；B `41a965a4…` 14pp；C `57e8febd…` 15pp | 报告未更新 PDF 哈希 | 未验证 |
 | `knowledge-restored` 工作树 dirty | 会话初期 58 条（28 M + 30 ??，历史观测） | 12 条 untracked | 复核前后 12 条 untracked、无 tracked 改动 | 未访问 |
 | 本机 GPU 状态 | 2026-12-13 快照：8 on bus / 7 driver-bound / 6 NVML（a1 dead） | 报告 §3.4 引 2026-12-21 10:06Z 探针：7 设备全 PASS、7/7 matmul 过，但 7 卡都被 python 进程占用（归属未记） | 同 §3.4 | 7×RTX 3090 仍在总线枚举（BDF 一致）；`nvidia-smi` NVML 失败；**空闲/占用未测** |
-| 7B 状态 | 容量探针：fp32 6 卡 / bf16 5 卡（2×24 GiB 不可容）；7B×c200 not run；7B×wiki200 冻结路径 12+12 | 同左（报告未记 7B 新结果） | 报告未记 7B 新结果 | 权重 15.23 GB 可用；原集群/无新 run 证据 |
+| 7B 状态 | 容量探针：fp32 6 卡 / bf16 5 卡（2×24 GiB 不可容）；7B×c200 not run；7B×wiki200 冻结路径 primary 12 + extended 12 | 同左（报告未记 7B 新结果） | 报告未记 7B 新结果 | 权重 15.23 GB 可用；原集群/无新 run 证据 |
 | 校验器 | `check_numbers` 456 problems、`check_artifacts` 488、`check_7b_evidence` 10 FAIL、`check_shipped` 6 failures（均 rc=1） | `check_shipped` 仍 rc=1（6 failures）；`\nm{}`=0；`3B` 提及仍 0 | 报告未复跑 | 未运行（目标在 `knowledge-restored`） |
 | ToFu mcp-cache 权重 | 报告 §3.2 记 1.5B/0.6B-Base 有，其余 3 个 0 GB | — | — | `[本次实核]` 一致；但其余 3 个**只有 config.json（无 tokenizer）** |
-| Knowledge 负责人回报（未实核） | — | — | — | `[负责人回报]`：B `368432c4` 已改 `244=229+15`、`196=98 resolved cells×2 arms`、`7B 12` 单列；C `1d9f226c` 为 fix3 后仍待 fix4；旧 `442` 不得当作现稿（§9） |
+| Knowledge 负责人回报（未实核） | — | — | — | `[负责人回报]`：B `368432c4` 已改 `244=229+15`、`196=98 resolved cells×2 arms`、`7B primary 12 + extended 12` 另列；C `1d9f226c` 为 fix3 后仍待 fix4；旧 `442` 不得当作现稿（§9） |
 
 ### 6.3 对 `41e08c13a3` 报告的限定/修正
 
@@ -238,7 +239,7 @@ ls: cannot access '/mnt/dolphinfs': No such file or directory
 5. **H200/h800 命名不一致**：7B×wiki200 冻结文字写 `full 8×H200 nodes`，同一来源路径是 `root.shxs_training_cluster.hadoop-aipnlp.h800_elastic`（报告 §2.2/§10.3）；原集群未核，不能把任一名称当作已验证的实际 GPU 型号。
 6. **“1.5B 2×3090 足够”是历史配置成本**：报告 §4.3/§7 引用 `repl_config` 30ep ≈ 0.81 h/9 cells 的历史实测；当前主机 NVML 失败、2026-12-21 探针 7 卡被占，**不能**据此声称现在有 2 张空闲卡。
 7. **单位与集合不混加**：244（DONE∩MANIFEST 目录，并集亦 244）、12+12（7B 冻结路径，交集 0/并集 24）、0/12+0/12 本机存在性、98×2=196 评估臂、108 预注册行/108 dispositions、4/108 vs 98/108 均为各自口径；`231+15+196=442` 与 `246` 是 `e1b87bb` 论文文字推断，不是已复算事实（§3.1、报告 §10.4）。
-8. **负责人回报不是本次实核**：`[负责人回报]` Knowledge 负责人转达 `368432c4`（B 已改 `244=229+15`、`196=98 resolved cells×2 arms`、`7B 12` 单列）与 `1d9f226c`（C fix3 后仍待 fix4）；旧 `442` 仅属 `41e08c13a3` 历史报告，不得当作现稿。本复核未访问 `knowledge-restored`、未读两提交，详见 §9。
+8. **负责人回报不是本次实核**：`[负责人回报]` Knowledge 负责人转达 `368432c4`（B 已改 `244=229+15`、`196=98 resolved cells×2 arms`、`7B primary 12 + extended 12` 另列）与 `1d9f226c`（C fix3 后仍待 fix4）；旧 `442` 仅属 `41e08c13a3` 历史报告，不得当作现稿。本复核未访问 `knowledge-restored`、未读两提交，详见 §9。
 9. **`2 卡` 容量/成本估算不能推导 `7 卡` 可用性**：`1.5B 2-card × 30 ep ≈ 0.81 h/9 cells` 是历史配置/成本估算，7B 需 fp32 6 / bf16 5 卡是容量探针结论；两者均不等于当前有 2/6/7 张空闲或可分配的 3090（当前主机 NVML 失败，空闲未测）。
 
 ---
@@ -296,9 +297,9 @@ ls -ld /mnt/dolphinfs 2>&1                          # No such file or directory
 
 ## 8. 本次未做 / 边界
 
-- 未访问 `/mnt/rangehow/github-recovery-2026-11/knowledge-restored` 或其他项目；所有涉及该树的事实均标为 `[报告-基线]/[报告-复核]`，引用其 §节与行号；本次新增的版本对照中 `368432c4` 与 `1d9f226c` 仅标为 `[负责人回报]`，未读取、未实核。
+- 未访问 `/mnt/rangehow/github-recovery-2026-11/knowledge-restored` 或其他项目；所有涉及该树的事实均标为 `[报告-基线]/[报告-复核]`，引用其 §节与行号；本次新增的版本对照中 `368432c4` 与 `1d9f226c` 仅标为 `[负责人回报]`，未读取、未实核；`[独审8c7c]` 关于 `datasets/` 的观测仅转达，本次未复查、未重新探测设备/目录、未访问外部或其他项目、未训练。
 - 未联网、未外查训练/原集群、未读取数据库、未训练/评估/部署、未付费/外传、未加载任何权重；对权重只做 `stat`/`find -L` 与 `config.json` 读取，未重算 sha256。
-- 未修改 `REPORT.md`；本文件为增量补充，落盘于隔离工作树 `worker/asgn-dbc868c0f76e`（合并 `main` 至 `a900217b78` → `43338b0220` → 补版本对照前合并 `9a5269f1b8`，合并提交 `a1386835d7`）。报告行号均以 622 行 blob `225636d1…`（sha256 `a3117240…`）为准。
+- 未修改 `REPORT.md`；本文件为增量补充，落盘于隔离工作树 `worker/asgn-dbc868c0f76e`（合并 `main` 至 `a900217b78` → `43338b0220` → 补版本对照前合并 `9a5269f1b8`，合并提交 `a1386835d7` → 独审8c7c 修订保存前再合并 `e937326367`，合并提交 `90ed28f43c`）。报告行号均以 622 行 blob `225636d1…`（sha256 `a3117240…`）为准。
 - 主机 GPU 结论仅限「总线可见 7 张 RTX 3090、NVML 沙箱不可用、当前空闲/占用未测」；`2026-12-21T10:06:50Z` 的 7/7 占用与 `2026-12-13` 的 8/7/6 均为报告记录的历史时点；`2 卡` 容量/成本估算不推导 `7 卡` 可用性。
 - 未试图通过知识检索/网络补足 `442`、`196`、7B raw run、旧 3B NPU 集群或外部语料；这些仍按 §2.3/§3.3/§4.3 的欠证据处理；`442` 仅作为 `41e08c13a3` 历史报告事实保留，不得当作现稿。
 
@@ -312,16 +313,22 @@ ls -ld /mnt/dolphinfs 2>&1                          # No such file or directory
 
 | 项目 | 原报告历史事实（`41e08c13a3`；`e1b87bb`/`e46d2b9`/`a870700`） | Knowledge 负责人回报（`[负责人回报]`，未实核） |
 |---|---|---|
-| Know-B 稿件计数 | `e1b87bb` 正文：`442 controlled runs = 231 Qwen3-0.6B-Base + 15 Gemma-2B + 196 cross-scale macro cells`；报告 §10.2 明确 `231+15=246` 与 `442` 拆分只是论文文字推断，冻结数据无 231/15/442 独立计数；`442` 范围待核 | `368432c4`：B 已改 `244 = 229 + 15`；`196 = 98 resolved cells × 2 arms`；`7B 12` 单列。**旧 `442` 仅属 `41e08c13a3` 历史报告，不得当作现稿** |
+| Know-B 稿件计数 | `e1b87bb` 正文：`442 controlled runs = 231 Qwen3-0.6B-Base + 15 Gemma-2B + 196 cross-scale macro cells`；报告 §10.2 明确 `231+15=246` 与 `442` 拆分只是论文文字推断，冻结数据无 231/15/442 独立计数；`442` 范围待核 | `368432c4`：B 已改 `244 = 229 + 15`；`196 = 98 resolved cells × 2 arms`；`7B primary 12 + extended 12` 另列。**旧 `442` 仅属 `41e08c13a3` 历史报告，不得当作现稿** |
 | 目录数 vs 模型归属（Know-B） | 本地冻结目录：`paper/allocation/data/` 中同时含 `DONE` 与 `MANIFEST.json` 的目录交集 `244`（并集亦 244）；`model_path` 显式字段：`84` 个 `Qwen3-0.6B-Base`、`11` 个 `gemma-2b`、`149` 个缺该键 | `244=229+15` 为负责人回报的现稿口径；**本次未核** 229/15 的逐目录来源；`149` 个缺 `model_path` **不能推断**为 Qwen3-0.6B-Base、Gemma-2B 或任何模型（缺失 ≠ 归属）。`244` 是目录数，不是模型归属计数；`84+11+149=244` 与 `229+15=244` 是两套口径，不可互换或据此把 149 拆分 |
 | Know-B `196` | 原报告：本地 `scored_pairs.csv` 98 行 × 2 臂 = 196 条评估臂记录；原文 196 的定义/cell 级证据未在冻结数据记录，`98×2=196` 与原文 196 **仅数值吻合** | 负责人在 `368432c4` 将 B 写成 `196 = 98 resolved cells × 2 arms`；本次未核 `resolved cells` 定义与本地 98 行的一一对应；即使成立也不是 196 个训练 run |
-| Know-B `7B 12` | 原报告：7B 冻结路径 `primary 12 + extended 12`（交集 0、并集 24），本机 0/12、0/12 可达，原集群未核；`244` 个 DONE+MANIFEST 目录无 7B 的 `model_path`/运行记录 | `368432c4`：`7B 12` 单列（不再与 244 混写）；本次未核该 12 是 primary 12 还是其他口径，原集群仍未核 |
+| Know-B `7B primary 12 / extended 12` | 原报告：7B 冻结路径 `primary 12 + extended 12`（交集 0、并集 24），本机 0/12、0/12 可达，原集群未核；`244` 个 DONE+MANIFEST 目录无 7B 的 `model_path`/运行记录 | `368432c4`：`7B primary 12` 与 `extended 12` 另列（不再与 244 混写，未实核）；本次未核其与冻结路径定义是否一致，**原集群仍未核**，本机可达性限制不变 |
 | Know-C 稿件状态 | `41e08c13a3` 核 `e1b87bb`：`main.tex:86` 写 “3 scales, 2 families”；`[报告-delta]` 记 `e46d2b9` 的 `d750ee7` 已改为 “3 model settings … 1.5B baseline-only”；`a870700` 复核 `ccfa_ext.json` 48 complete + 1 excluded（仅 manifest 摘要核对）等 | `1d9f226c`：C 为 `fix3` 后状态，**仍待 `fix4`**（本次未核 fix3 内容、未核 fix4 范围或是否已完成） |
 | 权威来源分层 | 原报告事实与历史观测保留在 `41e08c13a3` 的 `REPORT.md`（622 行，sha256 `a3117240…`）及本文件 §2–§6 | `[负责人回报]` 状态仅作版本对照；未替代 `REPORT.md`、未替代本文件 `[本次实核]`，不得表述为“已核实” |
 
 ### 9.2 边界复述（避免误读）
 
-1. **旧 `442` 不是现稿**：`231 + 15 + 196 = 442` 仅保留为 `e1b87bb` 历史报告事实；按负责人回报 `368432c4`，现稿 B 采用 `244=229+15`、`196=98 resolved cells×2 arms`、`7B 12` 单列（均未实核）。
+1. **旧 `442` 不是现稿**：`231 + 15 + 196 = 442` 仅保留为 `e1b87bb` 历史报告事实；按负责人回报 `368432c4`，现稿 B 采用 `244=229+15`、`196=98 resolved cells×2 arms`、`7B primary 12 + extended 12` 另列（均未实核，原集群限制不变）。
 2. **目录数 ≠ 模型归属**：`244` 是同时含 `DONE` 与 `MANIFEST.json` 的目录数（本地报告 §10.1 事实）；`model_path` 仅显式标注 84 + 11，`149` 个缺 `model_path` 不能推断为任何模型。负责人回报的 `244=229+15` 是稿件口径，本次未用 `149` 做任何归类推断。
 3. **2 卡估算不能推导 7 卡可用性**：`1.5B 2-card × 30 ep ≈ 0.81 h/9 cells` 是历史配置/成本估算；`7B` 需 fp32 6 卡 / bf16 5 卡是 2×24 GiB 容量探针结论。两者都不能推导当前 `7 张` RTX 3090 的可用性/空闲状态；当前主机仅总线可见 7 张 3090、`nvidia-smi` NVML 失败，空闲/占用未测。
 4. **`[负责人回报]` 未实核**：本次未访问 `knowledge-restored`，未查看 `368432c4` 或 `1d9f226c` 的 diff、blob、校验器输出或 PDF；如后续获得授权访问，需另行复核。
+
+### 9.3 语料缓存位置（`hub/` vs `datasets/`；`[独审8c7c]`）
+
+- 原报告 §3.3 的“本机 HF hub 无 `hotpot_qa`/`squad` 数据集缓存”只检查了 `hub/`，**不能外推为整个缓存不存在**：`hub/` 与 `datasets/` 是不同缓存位置。
+- `[独审8c7c]`：在 `datasets/` 看到 HotpotQA `fullwiki` 与 SQuAD Arrow 缓存（本次未复查该目录，仅为独审转达，**不是本次实核**）。
+- 结论：**不能据 `hub/` 缺失断言无缓存**；但 **Arrow 缓存存在也不证明可离线重建**（脚本 `load_dataset` 调用、config、切分、与原语料一致性未核，`data_rebuild` 版明确不是论文原语料）。Know-A 的“语料可离线重建”仍为 `[欠]`。

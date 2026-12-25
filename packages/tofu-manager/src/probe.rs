@@ -436,24 +436,30 @@ fn value_text(value: &Value) -> String {
     }
 }
 
+fn auth_mode_from_body(body: &str) -> String {
+    let Ok(parsed) = serde_json::from_str::<Value>(body) else {
+        return String::new();
+    };
+    parsed
+        .get("data")
+        .and_then(|d| d.get("mode"))
+        .or_else(|| parsed.get("mode"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
 /// Verify the application surface behind a ready lifecycle, not just the
 /// process. A worker can answer `/api/ready` while `/` returns the sign-in
-/// page, the Vite entry is missing, or a Settings route is absent; every one
-/// of those states makes the product unusable even though the process is live.
+/// page in open mode, the Vite entry is missing, or a Settings route is
+/// absent; every one of those states makes the product unusable even though
+/// the process is live. In `private` / `multi-user` auth modes, `/` must
+/// challenge unauthenticated callers (401/302/303) while `/admin` carries
+/// the built Vite shell.
 fn probe_application_surface(port: u16, scheme: &str, timeout: f64) -> Result<(), String> {
     let mut failures = Vec::new();
-    match get_text_over(port, "/", timeout, scheme) {
-        Ok((status, body)) => {
-            if !(200..300).contains(&status) {
-                failures.push(format!("/ -> HTTP {status}"));
-            } else if body.contains("Sign in required") || body.contains("requires a credential") {
-                failures.push("/ returned the sign-in page".to_owned());
-            } else if !body.contains("<script type=\"module\"") || !body.contains("static/vite/") {
-                failures.push("/ did not include the Vite application entry".to_owned());
-            }
-        }
-        Err(error) => failures.push(format!("/ probe failed: {error}")),
-    }
+    let root_probe = get_text_over(port, "/", timeout, scheme);
     for route in ["/api/v4/server-config", "/api/v4/model-routing"] {
         match get_status_over(port, route, timeout, scheme) {
             // 401/403 mean the route exists and authorization is doing its
@@ -463,10 +469,64 @@ fn probe_application_surface(port: u16, scheme: &str, timeout: f64) -> Result<()
             Err(error) => failures.push(format!("{route} probe failed: {error}")),
         }
     }
-    match get_status_over(port, "/api/v4/auth/mode", timeout, scheme) {
-        Ok(status) if (200..300).contains(&status) => {}
-        Ok(status) => failures.push(format!("/api/v4/auth/mode -> HTTP {status}")),
-        Err(error) => failures.push(format!("/api/v4/auth/mode probe failed: {error}")),
+    let auth_mode = match get_body_over(
+        port,
+        "/api/v4/auth/mode",
+        timeout,
+        scheme,
+        "application/json",
+        HTTP_PROBE_RESPONSE_LIMIT,
+    ) {
+        Ok((status, body)) if (200..300).contains(&status) => {
+            auth_mode_from_body(&String::from_utf8_lossy(&body))
+        }
+        Ok((status, _)) => {
+            failures.push(format!("/api/v4/auth/mode -> HTTP {status}"));
+            String::new()
+        }
+        Err(error) => {
+            failures.push(format!("/api/v4/auth/mode probe failed: {error}"));
+            String::new()
+        }
+    };
+    let requires_auth = matches!(auth_mode.as_str(), "private" | "multi-user");
+    if requires_auth {
+        match root_probe {
+            Ok((401 | 302 | 303, _)) => {}
+            Ok((status, _)) => failures.push(format!(
+                "/ -> HTTP {status} (expected 401/302/303 auth challenge in {auth_mode} mode)"
+            )),
+            Err(error) => failures.push(format!("/ probe failed: {error}")),
+        }
+        match get_text_over(port, "/admin", timeout, scheme) {
+            Ok((status, body)) => {
+                if !(200..300).contains(&status) {
+                    failures.push(format!("/admin -> HTTP {status}"));
+                } else if !body.contains("<script type=\"module\"")
+                    || !body.contains("static/vite/")
+                {
+                    failures.push("/admin did not include the Vite application entry".to_owned());
+                }
+            }
+            Err(error) => failures.push(format!("/admin probe failed: {error}")),
+        }
+    } else {
+        match root_probe {
+            Ok((status, body)) => {
+                if !(200..300).contains(&status) {
+                    failures.push(format!("/ -> HTTP {status}"));
+                } else if body.contains("Sign in required")
+                    || body.contains("requires a credential")
+                {
+                    failures.push("/ returned the sign-in page".to_owned());
+                } else if !body.contains("<script type=\"module\"")
+                    || !body.contains("static/vite/")
+                {
+                    failures.push("/ did not include the Vite application entry".to_owned());
+                }
+            }
+            Err(error) => failures.push(format!("/ probe failed: {error}")),
+        }
     }
     if failures.is_empty() {
         Ok(())
@@ -808,6 +868,90 @@ mod tests {
             .as_str()
             .unwrap_or_default()
             .contains("returned the sign-in page"));
+    }
+
+    #[test]
+    fn private_and_multi_user_modes_accept_root_auth_challenge_and_verify_admin_shell() {
+        for (mode, root_status) in [
+            ("private", 401u16),
+            ("private", 303u16),
+            ("multi-user", 302u16),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            serve_once(
+                listener,
+                vec![
+                    reply("{\"ok\":true,\"ready\":true,\"pid\":42,\"state\":\"ready\"}"),
+                    reply_status(root_status, "<h1>Sign in required</h1>"),
+                    reply_status(401, "{\"code\":\"unauthorized\"}"),
+                    reply_status(401, "{\"code\":\"unauthorized\"}"),
+                    reply(&format!("{{\"data\":{{\"mode\":\"{mode}\"}}}}")),
+                    reply("<script type=\"module\" src=\"/static/vite/assets/admin-xyz.js\"></script>"),
+                ],
+            );
+            let result = probe_application_readiness(port, Some(42), "http", 2.0);
+            assert_eq!(
+                result["liveness"],
+                json!(true),
+                "mode={mode} status={root_status}"
+            );
+            assert_eq!(
+                result["ready"],
+                json!(true),
+                "mode={mode} status={root_status} err={}",
+                result["readinessError"]
+            );
+        }
+    }
+
+    #[test]
+    fn private_mode_rejects_unauthenticated_root_200_or_missing_admin_shell() {
+        // Unauthenticated 200 on `/` in private mode must fail readiness.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            serve_once(
+                listener,
+                vec![
+                    reply("{\"ok\":true,\"ready\":true,\"pid\":42,\"state\":\"ready\"}"),
+                    reply("<script type=\"module\" src=\"static/vite/assets/main-abc.js\"></script>"),
+                    reply_status(401, "{\"code\":\"unauthorized\"}"),
+                    reply_status(401, "{\"code\":\"unauthorized\"}"),
+                    reply("{\"data\":{\"mode\":\"private\"}}"),
+                    reply("<script type=\"module\" src=\"/static/vite/assets/admin-xyz.js\"></script>"),
+                ],
+            );
+            let result = probe_application_readiness(port, Some(42), "http", 2.0);
+            assert_eq!(result["ready"], json!(false));
+            assert!(result["readinessError"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("expected 401/302/303 auth challenge in private mode"));
+        }
+
+        // Missing Vite entry on `/admin` in private mode must fail readiness.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            serve_once(
+                listener,
+                vec![
+                    reply("{\"ok\":true,\"ready\":true,\"pid\":42,\"state\":\"ready\"}"),
+                    reply_status(401, "<h1>Sign in required</h1>"),
+                    reply_status(401, "{\"code\":\"unauthorized\"}"),
+                    reply_status(401, "{\"code\":\"unauthorized\"}"),
+                    reply("{\"data\":{\"mode\":\"private\"}}"),
+                    reply("<html><body>Admin without vite</body></html>"),
+                ],
+            );
+            let result = probe_application_readiness(port, Some(42), "http", 2.0);
+            assert_eq!(result["ready"], json!(false));
+            assert!(result["readinessError"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("/admin did not include the Vite application entry"));
+        }
     }
 
     #[test]

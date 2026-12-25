@@ -1824,13 +1824,33 @@ if [ "$MODE" = "frontend" ]; then
             || die "smoke verification failed after frontend refresh"
         CURRENT_SLOT="$(readlink -f "$PROJECT/data/releases/current" 2>/dev/null || true)"
         if [ -n "$CURRENT_SLOT" ] && [ -f "$CURRENT_SLOT/deploy-receipt.json" ] && [ -x "$RECEIPT" ]; then
-            DEPLOY_RECEIPT_FRONTEND="$NEW_FRONTEND_JSON" "$RECEIPT" frontend \
+            if DEPLOY_RECEIPT_FRONTEND="$NEW_FRONTEND_JSON" "$RECEIPT" frontend \
                 --release-dir "$CURRENT_SLOT" \
                 --live-frontend-manifest-sha "$NEW_MANIFEST_SHA" \
                 --detail "zero-downtime frontend-only refresh (${NEW_MANIFEST_SHA:0:12}); smoke_server.sh passed" \
-                >/dev/null \
-                || say "warning: could not update frontend attestation in $CURRENT_SLOT/deploy-receipt.json"
-            say "Updated release slot frontend attestation (${NEW_MANIFEST_SHA:0:12}); /api/health stays green."
+                >/dev/null; then
+                fe_stage="$CURRENT_SLOT/.frontend.refresh.$$"
+                fe_old="$CURRENT_SLOT/.frontend.old.$$"
+                rm -rf "$fe_stage" "$fe_old"
+                if cp -RP "$PROJECT/static/vite" "$fe_stage"; then
+                    if [ -e "$CURRENT_SLOT/frontend" ]; then
+                        mv "$CURRENT_SLOT/frontend" "$fe_old" 2>/dev/null || rm -rf "$CURRENT_SLOT/frontend"
+                    fi
+                    if mv "$fe_stage" "$CURRENT_SLOT/frontend"; then
+                        rm -rf "$fe_old"
+                    else
+                        [ -e "$fe_old" ] && mv "$fe_old" "$CURRENT_SLOT/frontend" 2>/dev/null || true
+                        rm -rf "$fe_stage"
+                        say "warning: could not swap refreshed frontend snapshot into $CURRENT_SLOT/frontend"
+                    fi
+                else
+                    rm -rf "$fe_stage"
+                    say "warning: could not archive refreshed frontend snapshot into $CURRENT_SLOT/frontend"
+                fi
+                say "Updated release slot frontend attestation (${NEW_MANIFEST_SHA:0:12}); /api/health stays green."
+            else
+                say "warning: could not update frontend attestation in $CURRENT_SLOT/deploy-receipt.json"
+            fi
         fi
     fi
     say "Done! Open browser tabs will detect the new bundle automatically (no server restart needed)."

@@ -3842,8 +3842,7 @@ fn directory_catalog_page(
             .iter()
             .filter(|(_, conversation_id)| !is_delegated_worker_id_bytes(conversation_id))
             .collect();
-        let filtered_total = u64::try_from(filtered.len())
-            .map_err(|_| invalid_data("conversation count exceeds u64"))?;
+        let filtered_total = u64::try_from(filtered.len()).unwrap_or(live_count);
         let start = request
             .before_updated_at_ms
             .map_or(0, |before_updated_at_ms| {

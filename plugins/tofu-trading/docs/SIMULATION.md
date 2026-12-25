@@ -5,7 +5,7 @@
 The Rust `market` module validates immutable bar inputs and indexes them by
 symbol and date. `replay::Replay` stages the next trading day. It settles
 previously admitted orders at that day's open, updates valuations from that
-day's close, and queues fixed or adaptive risk exits on decision days. New
+day's close, and queues fixed or adaptive risk exits on every trading bar. New
 decisions can then be evaluated against the staged cash and positions. A missing
 open produces a rejection on the next symbol bar. The replay records the
 decision and execution dates separately and calculates redemption fee tiers

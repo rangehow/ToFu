@@ -25,12 +25,15 @@ pub mod flow;
 pub mod forensics;
 pub mod image_ops;
 pub mod narrated_deck;
+pub(super) mod process_utils;
 pub mod retime;
 pub mod score;
 pub mod showcase;
 pub mod typography;
 pub mod vfx;
 
+#[cfg(test)]
+mod cinema_hardening_tests;
 #[cfg(test)]
 mod cinema_tests;
 #[cfg(test)]
@@ -59,6 +62,7 @@ use cutlist::{
     CinemaCutList,
 };
 use forensics::{analyze_video_forensics, ShotSpan};
+use process_utils::{configure_isolated_process_group, kill_process_group_if_owned};
 use retime::{retime_clip_to_dir, RetimeConfig, RetimeMode};
 use score::{
     analyze_audio_buffer, load_audio_file, render_score_to_file, AudioAnalyzeMode, ScoreSpec,
@@ -219,6 +223,7 @@ fn wait_child_until(
             Ok(None) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
+                    kill_process_group_if_owned(child.id());
                     let _ = child.kill();
                     reap_child_bounded(child, context);
                     return Err(io::Error::new(
@@ -229,6 +234,7 @@ fn wait_child_until(
                 thread::sleep(remaining.min(POLL_INTERVAL));
             }
             Err(err) => {
+                kill_process_group_if_owned(child.id());
                 let _ = child.kill();
                 reap_child_bounded(child, context);
                 return Err(err);
@@ -259,6 +265,7 @@ impl KillOnDropChild {
     fn terminate(&mut self) {
         if self.armed {
             self.armed = false;
+            kill_process_group_if_owned(self.child.id());
             let _ = self.child.kill();
             reap_child_bounded(&mut self.child, &self.context);
         }
@@ -289,6 +296,7 @@ pub(super) struct StderrBoundedChild {
     res_rx: Option<Receiver<io::Result<ExitStatus>>>,
     watcher: Option<JoinHandle<()>>,
     stderr_reader: Option<PipeReader>,
+    child_pid: u32,
     deadline: Instant,
     context: String,
 }
@@ -300,11 +308,13 @@ impl StderrBoundedChild {
         max_stderr_bytes: usize,
         context: &str,
     ) -> io::Result<Self> {
+        configure_isolated_process_group(cmd);
         let child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()?;
+        let child_pid = child.id();
         let mut guarded = KillOnDropChild::new(child, context.to_string());
         let Some(stdin) = guarded.child.stdin.take() else {
             return Err(io::Error::other("missing piped stdin"));
@@ -382,6 +392,7 @@ impl StderrBoundedChild {
             res_rx: Some(res_rx),
             watcher: Some(watcher),
             stderr_reader: Some(stderr_reader),
+            child_pid,
             deadline,
             context: context.to_string(),
         })
@@ -415,11 +426,16 @@ impl StderrBoundedChild {
         match status_res {
             Ok(status) => {
                 let stderr = match stderr_reader {
-                    Some(reader) => reader.join_until(
-                        self.deadline.max(Instant::now() + REAP_GRACE),
-                        &self.context,
-                        "stderr",
-                    )?,
+                    Some(reader) => {
+                        let join_deadline = self.deadline.min(Instant::now() + REAP_GRACE);
+                        match reader.join_until(join_deadline, &self.context, "stderr") {
+                            Ok(pipe) => pipe,
+                            Err(err) => {
+                                kill_process_group_if_owned(self.child_pid);
+                                return Err(err);
+                            }
+                        }
+                    }
                     None => PipeOutput::default(),
                 };
                 Ok(BoundedCommandOutput {
@@ -432,6 +448,7 @@ impl StderrBoundedChild {
                 })
             }
             Err(err) => {
+                kill_process_group_if_owned(self.child_pid);
                 if let Some(reader) = stderr_reader {
                     let _ = reader.join_until(Instant::now() + REAP_GRACE, &self.context, "stderr");
                 }
@@ -553,45 +570,46 @@ fn run_command_bounded_with_stdout(
     context: &str,
     collect: impl FnMut(&mut Vec<u8>, usize, &[u8]) + Send + 'static,
 ) -> io::Result<BoundedCommandOutput> {
-    let mut child = cmd
+    configure_isolated_process_group(cmd);
+    let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let stdout_pipe = child
+    let child_pid = child.id();
+    let mut guarded = KillOnDropChild::new(child, context.to_string());
+    let stdout_pipe = guarded
+        .child
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("missing piped stdout"))?;
-    let stderr_pipe = child
+    let stderr_pipe = guarded
+        .child
         .stderr
         .take()
         .ok_or_else(|| io::Error::other("missing piped stderr"))?;
-    let stdout_reader = match PipeReader::spawn(stdout_pipe, max_stdout_bytes, collect) {
-        Ok(reader) => reader,
-        Err(err) => {
-            let _ = child.kill();
-            reap_child_bounded(&mut child, context);
-            return Err(err);
-        }
-    };
+    let stdout_reader = PipeReader::spawn(stdout_pipe, max_stdout_bytes, collect)?;
     let stderr_reader = match PipeReader::spawn(stderr_pipe, max_stderr_bytes, append_bytes) {
         Ok(reader) => reader,
         Err(err) => {
-            let _ = child.kill();
-            reap_child_bounded(&mut child, context);
+            guarded.terminate();
             let _ = stdout_reader.join_until(Instant::now() + REAP_GRACE, context, "stdout");
             return Err(err);
         }
     };
 
     let deadline = Instant::now() + timeout;
-    let status_res = wait_child_until(&mut child, deadline, timeout, context);
+    let status_res = wait_child_until(&mut guarded.child, deadline, timeout, context);
+    guarded.disarm();
 
     match status_res {
         Ok(status) => {
-            let join_deadline = deadline.max(Instant::now() + REAP_GRACE);
+            let join_deadline = deadline.min(Instant::now() + REAP_GRACE);
             let stdout = stdout_reader.join_until(join_deadline, context, "stdout");
             let stderr = stderr_reader.join_until(join_deadline, context, "stderr");
+            if stdout.is_err() || stderr.is_err() {
+                kill_process_group_if_owned(child_pid);
+            }
             let (stdout, stderr) = (stdout?, stderr?);
             Ok(BoundedCommandOutput {
                 status,
@@ -603,6 +621,7 @@ fn run_command_bounded_with_stdout(
             })
         }
         Err(err) => {
+            kill_process_group_if_owned(child_pid);
             let join_deadline = Instant::now() + REAP_GRACE;
             let _ = stdout_reader.join_until(join_deadline, context, "stdout");
             let _ = stderr_reader.join_until(join_deadline, context, "stderr");

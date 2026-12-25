@@ -488,8 +488,72 @@ pub fn render_icon_svg(name: &str, tone: DiagramTone, size_px: f64) -> Option<St
     render_icon_svg_colored(name, stroke, fill, size_px)
 }
 
+fn is_valid_hex_color(s: &str) -> bool {
+    s.starts_with('#')
+        && matches!(s.len(), 4 | 5 | 7 | 9)
+        && s.is_ascii()
+        && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_functional_svg_color(s: &str) -> bool {
+    static RE_RGB: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_HSL: OnceLock<Option<Regex>> = OnceLock::new();
+    let rgb_ok = RE_RGB
+        .get_or_init(|| {
+            Regex::new(
+                r"(?i)^rgba?\(\s*\d{1,3}(?:\.\d+)?%?\s*[,\s]\s*\d{1,3}(?:\.\d+)?%?\s*[,\s]\s*\d{1,3}(?:\.\d+)?%?(?:\s*[,/]\s*(?:0?\.\d+|1(?:\.0+)?|0|\d{1,3}(?:\.\d+)?%))?\s*\)$",
+            )
+            .ok()
+        })
+        .as_ref()
+        .is_some_and(|re| re.is_match(s));
+    if rgb_ok {
+        return true;
+    }
+    RE_HSL
+        .get_or_init(|| {
+            Regex::new(
+                r"(?i)^hsla?\(\s*\d{1,3}(?:\.\d+)?(?:deg|rad|grad|turn)?\s*[,\s]\s*\d{1,3}(?:\.\d+)?%\s*[,\s]\s*\d{1,3}(?:\.\d+)?%(?:\s*[,/]\s*(?:0?\.\d+|1(?:\.0+)?|0|\d{1,3}(?:\.\d+)?%))?\s*\)$",
+            )
+            .ok()
+        })
+        .as_ref()
+        .is_some_and(|re| re.is_match(s))
+}
+
+fn sanitize_svg_paint(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.is_ascii()
+        || trimmed.bytes().any(|b| {
+            b.is_ascii_control() || matches!(b, b'"' | b'\'' | b'<' | b'>' | b'&' | b';' | b'\\')
+        })
+    {
+        return fallback.to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("none") {
+        return "none".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("transparent") {
+        return "transparent".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("currentcolor") {
+        return "currentColor".to_string();
+    }
+    if is_valid_hex_color(trimmed) || is_valid_functional_svg_color(trimmed) {
+        return trimmed.to_string();
+    }
+    if (1..=32).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return trimmed.to_ascii_lowercase();
+    }
+    fallback.to_string()
+}
+
 /// Render a curated flat-vector duotone icon using explicit stroke/fill CSS colors
 /// (enabling light and dark slide themes to recolor any of the 304+ icons natively).
+///
+/// Validates `stroke`, `fill`, and `size_px` so untrusted icon props can never inject
+/// SVG attributes or markup.
 pub fn render_icon_svg_colored(
     name: &str,
     stroke: &str,
@@ -497,20 +561,20 @@ pub fn render_icon_svg_colored(
     size_px: f64,
 ) -> Option<String> {
     let icon = find_icon(name)?;
-    let sz = size_px.clamp(8.0, 256.0);
+    let sz = if size_px.is_finite() {
+        size_px.clamp(8.0, 256.0)
+    } else {
+        14.0
+    };
+    let safe_stroke = sanitize_svg_paint(stroke, "#334155");
+    let safe_fill = sanitize_svg_paint(fill, "rgba(100,116,139,0.16)");
     let inner = icon
         .svg_inner
-        .replace("{{STROKE}}", stroke)
-        .replace("{{FILL}}", fill);
+        .replace("{{STROKE}}", &safe_stroke)
+        .replace("{{FILL}}", &safe_fill);
     Some(format!(
         r#"<svg class="fs-ico" viewBox="0 0 24 24" width="{sz:.1}" height="{sz:.1}" style="display:inline-block;vertical-align:middle;flex-shrink:0;" xmlns="http://www.w3.org/2000/svg">{inner}</svg>"#
     ))
-}
-
-fn is_valid_hex_color(s: &str) -> bool {
-    s.starts_with('#')
-        && (s.len() == 4 || s.len() == 7 || s.len() == 9)
-        && s[1..].chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// Derive a soft translucent duotone fill from a stroke hex color (`rgba(r,g,b,0.16)`),
@@ -578,5 +642,36 @@ mod tests {
         assert!(out.contains(r##"stroke="#1B655E""##), "{out}");
         assert!(out.contains(r##"stroke="#38BDF8""##), "{out}");
         assert!(out.contains("rgba(56,189,248,0.16)"), "{out}");
+    }
+
+    #[test]
+    fn render_icon_svg_colored_blocks_attribute_and_markup_injection() {
+        let injected = render_icon_svg_colored(
+            "cpu",
+            r##"#000" onload="alert(1)"##,
+            r##"red"/><script>alert(1)</script><rect x=""##,
+            f64::NAN,
+        )
+        .expect("icon exists");
+        assert!(!injected.contains("onload"), "{injected}");
+        assert!(!injected.contains("<script"), "{injected}");
+        assert!(!injected.contains("NaN"), "{injected}");
+        assert!(injected.contains(r#"width="14.0""#), "{injected}");
+        assert!(injected.contains(r##"stroke="#334155""##), "{injected}");
+        assert!(
+            injected.contains(r#"fill="rgba(100,116,139,0.16)""#),
+            "{injected}"
+        );
+
+        let url_inject = render_icon_svg_colored("cpu", "url(javascript:alert(1))", "none", 20.0)
+            .expect("icon exists");
+        assert!(!url_inject.contains("javascript:"), "{url_inject}");
+        assert!(url_inject.contains(r##"stroke="#334155""##), "{url_inject}");
+        assert!(url_inject.contains(r#"fill="none""#), "{url_inject}");
+
+        let valid = render_icon_svg_colored("cpu", "rgb(30, 64, 175)", "hsl(210, 50%, 90%)", 24.0)
+            .expect("icon exists");
+        assert!(valid.contains(r#"stroke="rgb(30, 64, 175)""#), "{valid}");
+        assert!(valid.contains(r#"fill="hsl(210, 50%, 90%)""#), "{valid}");
     }
 }

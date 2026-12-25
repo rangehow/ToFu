@@ -378,6 +378,9 @@ impl VisualScene {
 /// Parse `#RGB`, `#RRGGBB`, or `#RRGGBBAA` into `[r, g, b]` (`0..=255`).
 pub fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
     let s = hex.trim().strip_prefix('#')?;
+    if !s.is_ascii() || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     match s.len() {
         3 => {
             let r = u8::from_str_radix(&s[0..1], 16).ok()?;
@@ -912,5 +915,23 @@ mod tests {
         assert!(dark_on_white > 12.0);
         assert_eq!(readable_ink_on("#0B1220"), "#F8FAFC");
         assert_eq!(readable_ink_on("#FAF8F5"), "#111827");
+    }
+
+    #[test]
+    fn parse_hex_rgb_rejects_non_ascii_and_invalid_hex_without_panicking() {
+        assert_eq!(parse_hex_rgb("#abc"), Some([0xAA, 0xBB, 0xCC]));
+        assert_eq!(parse_hex_rgb("#1D4E6E"), Some([0x1D, 0x4E, 0x6E]));
+        assert_eq!(parse_hex_rgb("#1D4E6EFF"), Some([0x1D, 0x4E, 0x6E]));
+        // Byte lengths 3, 6, and 8 containing multi-byte UTF-8 must never panic on slice boundaries.
+        assert_eq!(parse_hex_rgb("#中"), None);
+        assert_eq!(parse_hex_rgb("#你好"), None);
+        assert_eq!(parse_hex_rgb("#你好ab"), None);
+        assert_eq!(parse_hex_rgb("#🦀🦀"), None);
+        assert_eq!(parse_hex_rgb("#éa"), None);
+        assert_eq!(parse_hex_rgb("#ééé"), None);
+        // Invalid alpha digits and leading `+` signs must also be rejected.
+        assert_eq!(parse_hex_rgb("#1D4E6EZZ"), None);
+        assert_eq!(parse_hex_rgb("#+1+2+3"), None);
+        assert_eq!(readable_ink_on("#你好"), "#111827");
     }
 }

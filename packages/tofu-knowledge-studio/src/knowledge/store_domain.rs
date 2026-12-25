@@ -269,12 +269,18 @@ pub fn op_safe_source_name(payload: &Value) -> StudioResult<Value> {
     let digest = val_str(payload.get("digest"));
     let kind = val_str(payload.get("kind"));
     let document_id = val_str(payload.get("document_id"));
+    validate_stored_name_component("digest", &digest)?;
+    validate_stored_name_component("document_id", &document_id)?;
     let suffix = if source_suffix_re().is_match(&kind) {
         kind.as_str()
     } else {
         ".bin"
     };
-    Ok(Value::String(format!("{digest}-{document_id}{suffix}")))
+    let stored_name = format!("{digest}-{document_id}{suffix}");
+    if !is_safe_basename(&stored_name) {
+        return Err(StudioError::value_error("invalid stored_name"));
+    }
+    Ok(Value::String(stored_name))
 }
 
 /// RPC: `knowledge_merged_document_scope`
@@ -416,6 +422,7 @@ pub fn op_plan_media_assets(payload: &Value) -> StudioResult<Value> {
         ));
     }
     let document_id = val_str(payload.get("document_id"));
+    validate_stored_name_component("document_id", &document_id)?;
     let now = payload.get("now").cloned().unwrap_or_else(|| json!(0.0));
     let candidates = payload
         .get("assets")
@@ -428,6 +435,7 @@ pub fn op_plan_media_assets(payload: &Value) -> StudioResult<Value> {
             .as_object()
             .ok_or_else(|| StudioError::type_error("asset candidate must be an object"))?;
         let asset_id = val_str(cand.get("asset_id"));
+        validate_stored_name_component("asset_id", &asset_id)?;
         let raw_suffix = {
             let s = val_str(cand.get("suffix"));
             if s.is_empty() {
@@ -442,6 +450,9 @@ pub fn op_plan_media_assets(payload: &Value) -> StudioResult<Value> {
             ".bin"
         };
         let stored_name = format!("{document_id}-{ordinal:04}-{asset_id}{suffix}");
+        if !is_safe_basename(&stored_name) {
+            return Err(StudioError::value_error("invalid stored_name"));
+        }
         let kind = {
             let s = val_str(cand.get("kind"));
             if s.is_empty() {
@@ -587,6 +598,16 @@ pub fn is_safe_basename(name: &str) -> bool {
         && !name.contains('/')
         && !name.contains('\\')
         && !name.contains('\0')
+        && !name.chars().any(char::is_control)
+}
+
+fn validate_stored_name_component(field: &str, value: &str) -> StudioResult<()> {
+    if !is_safe_basename(value) || value.contains("..") {
+        return Err(StudioError::value_error(format!(
+            "invalid stored_name component '{field}'"
+        )));
+    }
+    Ok(())
 }
 
 /// RPC: `knowledge_filter_safe_basenames`
@@ -705,6 +726,8 @@ pub fn op_validate_portable_receipt(payload: &Value) -> StudioResult<Value> {
 pub fn op_build_visual_asset_row(payload: &Value) -> StudioResult<Value> {
     let document_id = val_str(payload.get("document_id"));
     let asset_id = val_str(payload.get("asset_id"));
+    validate_stored_name_component("document_id", &document_id)?;
+    validate_stored_name_component("asset_id", &asset_id)?;
     let ordinal = val_i64(payload.get("ordinal")).max(0) as usize;
     let now = payload.get("now").cloned().unwrap_or_else(|| json!(0.0));
     let enrich_visuals = payload
@@ -731,6 +754,9 @@ pub fn op_build_visual_asset_row(payload: &Value) -> StudioResult<Value> {
         ".bin"
     };
     let stored_name = format!("{document_id}-{ordinal:04}-{asset_id}{suffix}");
+    if !is_safe_basename(&stored_name) {
+        return Err(StudioError::value_error("invalid stored_name"));
+    }
     let page = val_i64(extracted.get("page"));
     let kind = {
         let s = val_str(extracted.get("kind"));
@@ -823,9 +849,14 @@ pub fn op_build_portable_document(payload: &Value) -> StudioResult<Value> {
     let user_id = val_i64(payload.get("user_id"));
     let doc_id = val_str(payload.get("document_id"));
     let digest = val_str(payload.get("digest"));
+    validate_stored_name_component("document_id", &doc_id)?;
+    validate_stored_name_component("digest", &digest)?;
     let size_bytes = val_i64(payload.get("size_bytes"));
     let now = payload.get("now").cloned().unwrap_or_else(|| json!(0.0));
     let stored_name = format!("{digest}-{doc_id}.bin");
+    if !is_safe_basename(&stored_name) {
+        return Err(StudioError::value_error("invalid stored_name"));
+    }
     Ok(json!({
         "stored_name": stored_name.clone(),
         "entry": {
@@ -1106,5 +1137,101 @@ mod tests {
         assert_eq!(vis["section"], "Visual evidence");
         assert_eq!(vis["location"], "Page 4");
         assert_eq!(vis["row"]["enrichment_status"], "pending");
+    }
+
+    #[test]
+    fn test_stored_name_component_validation_rejects_traversal_and_control_chars() {
+        assert!(!is_safe_basename("bad\nname"));
+        assert!(!is_safe_basename("bad\x07name"));
+        assert!(!is_safe_basename("bad\x7fname"));
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            r"a\b",
+            "a..b",
+            "null\0id",
+            "ctrl\nid",
+            "bell\x07id",
+        ] {
+            let err = op_safe_source_name(&json!({
+                "digest": bad,
+                "kind": ".pdf",
+                "document_id": "d1"
+            }))
+            .unwrap_err();
+            assert_eq!(err.error_type, "ValueError", "safe_source digest={bad:?}");
+
+            let err = op_safe_source_name(&json!({
+                "digest": "abc",
+                "kind": ".pdf",
+                "document_id": bad
+            }))
+            .unwrap_err();
+            assert_eq!(err.error_type, "ValueError", "safe_source doc={bad:?}");
+
+            let err = op_plan_media_assets(&json!({
+                "scope": "attachment",
+                "document_id": bad,
+                "assets": [{"asset_id": "a1"}]
+            }))
+            .unwrap_err();
+            assert_eq!(err.error_type, "ValueError", "plan_media doc={bad:?}");
+
+            let err = op_plan_media_assets(&json!({
+                "scope": "attachment",
+                "document_id": "d1",
+                "assets": [{"asset_id": bad}]
+            }))
+            .unwrap_err();
+            assert_eq!(err.error_type, "ValueError", "plan_media asset={bad:?}");
+
+            let err = op_build_visual_asset_row(&json!({
+                "document_id": bad,
+                "asset_id": "a1",
+                "ordinal": 0
+            }))
+            .unwrap_err();
+            assert_eq!(err.error_type, "ValueError", "visual doc={bad:?}");
+
+            let err = op_build_visual_asset_row(&json!({
+                "document_id": "d1",
+                "asset_id": bad,
+                "ordinal": 0
+            }))
+            .unwrap_err();
+            assert_eq!(err.error_type, "ValueError", "visual asset={bad:?}");
+
+            let err = op_build_portable_document(&json!({
+                "user_id": 1,
+                "document_id": bad,
+                "digest": "abc",
+                "size_bytes": 10
+            }))
+            .unwrap_err();
+            assert_eq!(err.error_type, "ValueError", "portable doc={bad:?}");
+
+            let err = op_build_portable_document(&json!({
+                "user_id": 1,
+                "document_id": "d1",
+                "digest": bad,
+                "size_bytes": 10
+            }))
+            .unwrap_err();
+            assert_eq!(err.error_type, "ValueError", "portable digest={bad:?}");
+        }
+
+        // Valid portable document still builds cleanly
+        let ok = op_build_portable_document(&json!({
+            "user_id": 7,
+            "document_id": "doc_123",
+            "digest": "deadbeef",
+            "size_bytes": 42
+        }))
+        .unwrap();
+        assert_eq!(ok["stored_name"], "deadbeef-doc_123.bin");
     }
 }

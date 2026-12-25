@@ -14,7 +14,8 @@
 use crate::build_ops::base64_decode_strict;
 use crate::error::{PaperError, PaperResult};
 use crate::overleaf_ops::{
-    build_overleaf_receipt, plan_overleaf_chunk_reads, verify_overleaf_chunk,
+    build_overleaf_receipt, max_overleaf_artifact_bytes, plan_overleaf_chunk_reads,
+    verify_overleaf_chunk,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -240,7 +241,9 @@ fn validate_manifest(
     if artifacts.is_empty() || artifacts.len() > ARTIFACT_NAMES.len() {
         return Err(identity_error("Overleaf build artifacts are invalid"));
     }
+    let max_artifact_bytes = max_overleaf_artifact_bytes();
     let mut seen = [false; ARTIFACT_NAMES.len()];
+    let mut total_size: u64 = 0;
     for artifact in artifacts {
         let Some(artifact) = artifact.as_object() else {
             return Err(identity_error("Overleaf build artifact is invalid"));
@@ -270,13 +273,31 @@ fn validate_manifest(
             .get("sha256")
             .and_then(Value::as_str)
             .is_some_and(|sha| hex_len(sha, 64))
-            || !artifact
-                .get("size_bytes")
-                .and_then(Value::as_u64)
-                .is_some_and(|size| size > 0)
         {
             return Err(identity_error("Overleaf build artifact is invalid"));
         }
+        let Some(size) = artifact
+            .get("size_bytes")
+            .and_then(Value::as_u64)
+            .filter(|size| *size > 0)
+        else {
+            return Err(identity_error("Overleaf build artifact is invalid"));
+        };
+        if size > max_artifact_bytes {
+            return Err(PaperError::build_error(
+                "transfer_data",
+                "Overleaf artifact exceeds the contract size limit",
+            ));
+        }
+        total_size = total_size
+            .checked_add(size)
+            .filter(|sum| *sum <= max_artifact_bytes.saturating_mul(ARTIFACT_NAMES.len() as u64))
+            .ok_or_else(|| {
+                PaperError::build_error(
+                    "transfer_data",
+                    "Overleaf artifacts exceed the contract size limit",
+                )
+            })?;
     }
     Ok(artifacts.clone())
 }
@@ -291,6 +312,13 @@ fn artifact_bytes(
     let name = artifact["name"].as_str().unwrap_or_default();
     let size = artifact["size_bytes"].as_u64().unwrap_or_default();
     let sha = artifact["sha256"].as_str().unwrap_or_default();
+    let max_artifact_bytes = max_overleaf_artifact_bytes();
+    if size == 0 || size > max_artifact_bytes {
+        return Err(PaperError::build_error(
+            "transfer_data",
+            "Overleaf artifact exceeds the contract size limit",
+        ));
+    }
     let size_usize = usize::try_from(size)
         .map_err(|_| PaperError::build_error("transfer_data", "Overleaf artifact is too large"))?;
     let plan = plan_overleaf_chunk_reads(&json!({
@@ -298,7 +326,8 @@ fn artifact_bytes(
         "transfer_chunk_bytes": TRANSFER_CHUNK_BYTES,
     }))?;
     let chunks = plan["chunks"].as_array().cloned().unwrap_or_default();
-    let mut bytes = Vec::with_capacity(size_usize);
+    // Append verified chunks incrementally rather than preallocating from untrusted remote metadata.
+    let mut bytes = Vec::new();
     let identity = json!({
         "schema_version": 1,
         "owner_user_id": request.owner_user_id,
@@ -336,6 +365,16 @@ fn artifact_bytes(
                 "MCP artifact chunk is incomplete or corrupt",
             )
         })?;
+        if bytes
+            .len()
+            .checked_add(decoded.len())
+            .is_none_or(|next| next > size_usize)
+        {
+            return Err(PaperError::build_error(
+                "transfer_data",
+                "Overleaf artifact chunk exceeds declared size",
+            ));
+        }
         bytes.extend_from_slice(&decoded);
     }
     if bytes.len() != size_usize {
@@ -677,6 +716,44 @@ mod tests {
         assert_eq!(
             mock.calls.borrow().last().unwrap().0,
             "mcp__overleaf__paper_release_build"
+        );
+    }
+
+    #[test]
+    fn rejects_unbounded_remote_artifact_size_without_preallocation_or_reading() {
+        struct HugeManifestMock {
+            calls: RefCell<Vec<String>>,
+        }
+        impl OverleafMcp for HugeManifestMock {
+            fn call(&self, tool: &str, payload: &Value) -> Result<Value, String> {
+                self.calls.borrow_mut().push(tool.to_owned());
+                if tool.ends_with("paper_build_bundle") {
+                    let mut m = manifest(payload["project_id"].as_str().unwrap_or_default());
+                    m["artifacts"] = json!([
+                        {"name": "document.pdf", "sha256": sha(b"hello"), "size_bytes": i64::MAX}
+                    ]);
+                    Ok(m)
+                } else if tool.ends_with("paper_release_build") {
+                    Ok(json!({"released": true}))
+                } else {
+                    Err(format!("unexpected tool {tool}"))
+                }
+            }
+        }
+        let mock = HugeManifestMock {
+            calls: RefCell::new(Vec::new()),
+        };
+        let mut sink = Sink::default();
+        let err = execute_overleaf_build(&request(), &mock, &mut sink).unwrap_err();
+        assert_eq!(err.code(), Some("transfer_data"));
+        assert!(sink.files.is_empty());
+        let calls = mock.calls.borrow();
+        assert_eq!(
+            calls.as_slice(),
+            &[
+                "mcp__overleaf__paper_build_bundle".to_owned(),
+                "mcp__overleaf__paper_release_build".to_owned()
+            ]
         );
     }
 }

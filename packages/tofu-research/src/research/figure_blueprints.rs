@@ -914,8 +914,8 @@ fn render_shift_scatter(
         let mut chosen = (x0 - est_w * 0.52 - 5.5, y0 + 2.8);
         let mut best_cost = f64::INFINITY;
         for (idx, (raw_cx, raw_cy)) in candidates.iter().enumerate() {
-            let cx = raw_cx.clamp(pl + est_w / 2.0 + 2.0, pl + pw - est_w / 2.0 - 2.0);
-            let cy = raw_cy.clamp(pt + 9.5, pt + ph - 2.5);
+            let cx = clamp_or_center(*raw_cx, pl + est_w / 2.0 + 2.0, pl + pw - est_w / 2.0 - 2.0);
+            let cy = clamp_or_center(*raw_cy, pt + 9.5, pt + ph - 2.5);
             let bx0 = cx - est_w / 2.0;
             let by0 = cy - est_h + 1.5;
             let bx1 = cx + est_w / 2.0;
@@ -958,6 +958,19 @@ fn render_shift_scatter(
     )
 }
 
+/// Clamp `val` to `[lo, hi]` without panicking when `lo > hi` (for example, a long label
+/// wider than the plot box) or when any input is non-finite. Centers at `(lo + hi) * 0.5`
+/// whenever `lo > hi` or `val` is non-finite.
+fn clamp_or_center(val: f64, lo: f64, hi: f64) -> f64 {
+    if !lo.is_finite() || !hi.is_finite() {
+        return if val.is_finite() { val } else { 0.0 };
+    }
+    if lo > hi || !val.is_finite() {
+        return (lo + hi) * 0.5;
+    }
+    val.clamp(lo, hi)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_token_mask_grid(
     query_label: Option<&str>,
@@ -989,11 +1002,11 @@ fn render_token_mask_grid(
     if !tokens.is_empty() {
         let n = tokens.len();
         let vw = 210.0;
-        let vh = 68.0;
+        let vh = 71.0;
         let pad_l = 6.0;
         let pad_r = 6.0;
         let bar_top = 8.0;
-        let bar_h = 34.0;
+        let bar_h = 32.0;
         let slot_w = (vw - pad_l - pad_r) / (n as f64);
         let bw = (slot_w * 0.62).clamp(12.0, 34.0);
 
@@ -1039,7 +1052,7 @@ fn render_token_mask_grid(
             let _ = write!(
                 svg,
                 r#"<text x="{cx:.1}" y="{:.1}" font-size="8.9" font-weight="600" fill="{}" text-anchor="middle">{}</text>"#,
-                base_y + 10.5,
+                base_y + 11.0,
                 theme.ink(),
                 esc_svg(&tok.token)
             );
@@ -1051,7 +1064,7 @@ fn render_token_mask_grid(
             let _ = write!(
                 svg,
                 r#"<text x="{cx:.1}" y="{:.1}" font-size="8.0" fill="{txt_c}" text-anchor="middle">{state_tag}</text>"#,
-                base_y + 19.0
+                base_y + 23.0
             );
         }
         if let Some(tf) = threshold_fraction {
@@ -1075,8 +1088,11 @@ fn render_token_mask_grid(
                     .map(|(i, _)| i)
                     .unwrap_or(tokens.len().saturating_sub(1));
                 let est_w = (tl.chars().count() as f64) * 4.8 + 6.0;
-                let tx = (pad_l + slot_w * (best_slot as f64 + 0.5))
-                    .clamp(pad_l + est_w / 2.0 + 1.0, vw - pad_r - est_w / 2.0 - 1.0);
+                let tx = clamp_or_center(
+                    pad_l + slot_w * (best_slot as f64 + 0.5),
+                    pad_l + est_w / 2.0 + 1.0,
+                    vw - pad_r - est_w / 2.0 - 1.0,
+                );
                 let _ = write!(
                     svg,
                     r##"<rect x="{:.1}" y="{:.1}" width="{est_w:.1}" height="9.8" rx="1.5" fill="#FFFFFF" fill-opacity="0.92"/><text x="{tx:.1}" y="{:.1}" font-size="8.2" font-weight="700" fill="{}" text-anchor="middle">{}</text>"##,
@@ -1793,7 +1809,7 @@ fn render_line_chart(
             let mut best_dist = -1.0f64;
             for (sx, anchor) in slots {
                 for dy in [9.2f64, -3.2f64] {
-                    let sy = (yy + dy).clamp(pt + 9.0, pt + ph - 3.0);
+                    let sy = clamp_or_center(yy + dy, pt + 9.0, pt + ph - 3.0);
                     let min_d = series_list
                         .iter()
                         .flat_map(|s| s.points.iter())
@@ -1959,8 +1975,8 @@ fn render_line_chart(
     // Crisp direct text callouts (NO thick borders, NO crossing arrows!)
     for co in callouts {
         let col = pal[co.color_idx % pal.len()];
-        let cx = (tx(co.x) + co.dx_px).clamp(pl + 16.0, pl + pw - 16.0);
-        let cy = (ty(co.y) + co.dy_px).clamp(pt + 9.0, pt + ph - 4.0);
+        let cx = clamp_or_center(tx(co.x) + co.dx_px, pl + 16.0, pl + pw - 16.0);
+        let cy = clamp_or_center(ty(co.y) + co.dy_px, pt + 9.0, pt + ph - 4.0);
         let _ = write!(
             svg,
             r#"<text x="{cx:.1}" y="{cy:.1}" font-size="8.6" font-weight="700" fill="{col}" text-anchor="middle">{}</text>"#,
@@ -2543,7 +2559,7 @@ fn place_label_no_overlap(
         (-7.5, -21.0, "end"),
         (7.5, 22.0, "start"),
     ];
-    let mut best = (px + 5.5, (py - 4.5).clamp(min_y, max_y), "start");
+    let mut best = (px + 5.5, clamp_or_center(py - 4.5, min_y, max_y), "start");
     let mut best_cost = f64::INFINITY;
     for (idx, &(dx, dy, anchor)) in candidates.iter().enumerate() {
         let lx = px + dx;
@@ -3087,202 +3103,4 @@ pub fn compile_figure_blueprint_html(spec: &FigureBlueprintSpec) -> Result<Strin
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn blueprint_compiles_all_four_categories_without_ai_slop() {
-        let spec = FigureBlueprintSpec {
-            width_mm: 165.0,
-            height_mm: 68.0,
-            theme: AcademicTheme::Editorial,
-            layout: "row".into(),
-            panel_dividers: true,
-            panels: vec![
-                BlueprintPanel {
-                    tag: "(a)".into(),
-                    title: "Zipf Posting-List Pruning".into(),
-                    width_weight: 1.05,
-                    content: PanelContent::TokenMaskGrid {
-                        query_label: Some("Query: \"Which liner sank in 1912?\"".into()),
-                        tokens: vec![
-                            TokenScoreCell {
-                                token: "which".into(),
-                                metric_label: "df 318k".into(),
-                                magnitude: 0.96,
-                                state: "prune".into(),
-                            },
-                            TokenScoreCell {
-                                token: "liner".into(),
-                                metric_label: "df 14k".into(),
-                                magnitude: 0.24,
-                                state: "keep".into(),
-                            },
-                            TokenScoreCell {
-                                token: "1912".into(),
-                                metric_label: "df 18k".into(),
-                                magnitude: 0.30,
-                                state: "anchor".into(),
-                            },
-                        ],
-                        threshold_label: Some("D_max(N)".into()),
-                        threshold_fraction: Some(0.45),
-                        mask_title: None,
-                        mask_rows: Vec::new(),
-                        mask_legend: Vec::new(),
-                        memory_title: Some("96.4 B/doc RAM Record".into()),
-                        memory_segments: vec![
-                            MemoryStripSegment {
-                                label: "ID".into(),
-                                size_label: "8B".into(),
-                                bytes: 8.0,
-                                tone: "muted".into(),
-                            },
-                            MemoryStripSegment {
-                                label: "Pruned Keys".into(),
-                                size_label: "56B".into(),
-                                bytes: 56.0,
-                                tone: "primary".into(),
-                            },
-                            MemoryStripSegment {
-                                label: "Dict".into(),
-                                size_label: "24B".into(),
-                                bytes: 24.0,
-                                tone: "secondary".into(),
-                            },
-                            MemoryStripSegment {
-                                label: "CRC".into(),
-                                size_label: "8B".into(),
-                                bytes: 8.0,
-                                tone: "muted".into(),
-                            },
-                        ],
-                        equation_latex: Some(
-                            r"D_{\max}(N)=\min(\alpha_0 N,\,C_0 N^{\gamma})".into(),
-                        ),
-                    },
-                },
-                BlueprintPanel {
-                    tag: "(b)".into(),
-                    title: "Dual-Track Routing and Claim Gate".into(),
-                    width_weight: 1.15,
-                    content: PanelContent::ArchitectureSchematic {
-                        horizontal: false,
-                        stages: vec![
-                            ArchStage {
-                                group_label: Some("Sub-Kilobyte RAM Index".into()),
-                                edge_from_prev: None,
-                                nodes: vec![
-                                    ArchNode {
-                                        title: "Lexical CCK-Scale".into(),
-                                        subtitle: Some("Zipf-bounded keys".into()),
-                                        shape: "block".into(),
-                                        role: "novel".into(),
-                                    },
-                                    ArchNode {
-                                        title: "Neural mGTE-Cal".into(),
-                                        subtitle: Some("Zero-retrain transfer".into()),
-                                        shape: "block".into(),
-                                        role: "secondary".into(),
-                                    },
-                                ],
-                            },
-                            ArchStage {
-                                group_label: None,
-                                edge_from_prev: Some("top-1 doc id".into()),
-                                nodes: vec![ArchNode {
-                                    title: "Cold-Store Fetch + Reader".into(),
-                                    subtitle: Some("Full text loaded on demand".into()),
-                                    shape: "storage".into(),
-                                    role: "neutral".into(),
-                                }],
-                            },
-                            ArchStage {
-                                group_label: None,
-                                edge_from_prev: Some("claim check".into()),
-                                nodes: vec![ArchNode {
-                                    title: "Log-Odds Gate".into(),
-                                    subtitle: Some(
-                                        "{{MATH:\\log(P_{\\mathrm{ent}}/P_{\\mathrm{con}}) \\ge \\tau^*|7.0|#1E293B}}"
-                                            .into(),
-                                    ),
-                                    shape: "gate".into(),
-                                    role: "accent".into(),
-                                }],
-                            },
-                        ],
-                        legend: vec![],
-                    },
-                },
-                BlueprintPanel {
-                    tag: "(c)".into(),
-                    title: "956k-Doc Recall vs. Latency".into(),
-                    width_weight: 1.1,
-                    content: PanelContent::ParetoChart {
-                        xlabel: "Median Query Latency (ms, log)".into(),
-                        ylabel: "Pooled R@1".into(),
-                        log_x: true,
-                        x_min: Some(0.25),
-                        x_max: Some(35.0),
-                        y_min: Some(0.15),
-                        y_max: Some(0.50),
-                        better_corner: Some("top_left".into()),
-                        curves: vec![ParetoCurve {
-                            name: "CCK-Scale (256B)".into(),
-                            points: vec![
-                                (0.68, 0.308, None),
-                                (2.74, 0.417, Some("gamma=0.60".into())),
-                                (20.18, 0.457, None),
-                            ],
-                            is_ours: true,
-                            dashed: false,
-                            color_idx: Some(0),
-                        }],
-                        points: vec![
-                            ParetoPoint {
-                                label: "Carmel-01".into(),
-                                x: 0.52,
-                                y: 0.222,
-                                is_ours: false,
-                                color_idx: Some(2),
-                                marker: Some("triangle".into()),
-                            },
-                            ParetoPoint {
-                                label: "DeMoura-05".into(),
-                                x: 1.95,
-                                y: 0.307,
-                                is_ours: false,
-                                color_idx: Some(3),
-                                marker: Some("diamond".into()),
-                            },
-                            ParetoPoint {
-                                label: "Blanco-10".into(),
-                                x: 21.4,
-                                y: 0.462,
-                                is_ours: false,
-                                color_idx: Some(4),
-                                marker: Some("square".into()),
-                            },
-                            ParetoPoint {
-                                label: "BM25-trunc".into(),
-                                x: 19.76,
-                                y: 0.458,
-                                is_ours: false,
-                                color_idx: Some(5),
-                                marker: Some("circle".into()),
-                            },
-                        ],
-                    },
-                },
-            ],
-        };
-
-        let html = compile_figure_blueprint_html(&spec).expect("compile blueprint");
-        assert!(html.contains("@page { size: 165.0mm 68.0mm; margin: 0; }"));
-        assert!(html.contains("{{MATH:D_{\\max}(N)"));
-        assert!(!html.contains("✓") && !html.contains("✗"));
-        // Expand macros and confirm zero unresolved macros remain
-        let expanded = crate::research::figure_math::expand_math_macros(&html);
-        assert!(!expanded.contains("{{MATH:"));
-    }
-}
+mod tests;

@@ -430,10 +430,10 @@ fn parse_explicit_date(text: &str, today: NaiveDate) -> Option<NaiveDate> {
 fn parse_relative_date(text: &str, today: NaiveDate) -> Option<NaiveDate> {
     let low = text.to_lowercase();
     for &(phrase, delta) in &[
-        ("后天", 2u64),
+        ("大后天", 3u64),
+        ("后天", 2),
         ("明天", 1),
         ("今天", 0),
-        ("大后天", 3),
         ("tomorrow", 1),
         ("today", 0),
     ] {
@@ -778,7 +778,7 @@ fn strip_days_later_cjk(s: &str) -> String {
 }
 
 fn strip_in_n_days(s: &str) -> String {
-    let low = s.to_lowercase();
+    let low = s.to_ascii_lowercase();
     let mut out = String::with_capacity(s.len());
     let b = low.as_bytes();
     let mut i = 0;
@@ -827,7 +827,7 @@ fn strip_in_n_days(s: &str) -> String {
 }
 
 fn strip_word_icase(s: &str, word: &str) -> String {
-    let low = s.to_lowercase();
+    let low = s.to_ascii_lowercase();
     let b = low.as_bytes();
     let wb = word.as_bytes();
     let mut out = String::with_capacity(s.len());
@@ -909,7 +909,7 @@ fn strip_en_weekday(s: &str) -> String {
         "saturday",
         "sunday",
     ];
-    let low = s.to_lowercase();
+    let low = s.to_ascii_lowercase();
     let b = low.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
@@ -953,7 +953,7 @@ fn strip_en_weekday(s: &str) -> String {
 fn clean_place(raw: &str) -> String {
     let mut out = raw.trim().to_string();
     for cue in FLIGHT_CUES.iter().chain(HOTEL_CUES.iter()) {
-        if out.to_lowercase().ends_with(cue) {
+        if out.to_ascii_lowercase().ends_with(cue) {
             let new_len = out.len().saturating_sub(cue.len());
             if out.is_char_boundary(new_len) {
                 out = out[..new_len].trim().to_string();
@@ -962,7 +962,7 @@ fn clean_place(raw: &str) -> String {
     }
     for word in STOPWORDS_PLACE {
         let prefix = format!("{word} ");
-        if out.to_lowercase().starts_with(&prefix) {
+        if out.to_ascii_lowercase().starts_with(&prefix) {
             let rest = &out[prefix.len()..];
             out = rest.trim().to_string();
         }
@@ -1154,8 +1154,8 @@ fn parse_en_from_to(text: &str, require_from: bool) -> Option<(String, String)> 
                             let mut d_len = 2;
                             while d_len <= dest_slice.len()
                                 && d_len <= 21
-                                && dest_slice[..d_len]
-                                    .bytes()
+                                && dest_slice.as_bytes()[..d_len]
+                                    .iter()
                                     .all(|b| b.is_ascii_alphabetic() || b.is_ascii_whitespace())
                             {
                                 if is_en_stop_boundary(&dest_slice[d_len..]) {
@@ -1558,7 +1558,7 @@ fn scrub_qualifiers(text: &str) -> String {
         out = out.replace(tok, " ");
     }
     // Strip \b\d+\s*(?:nights?|adults?|children|kids?|child)\b
-    let low = out.to_lowercase();
+    let low = out.to_ascii_lowercase();
     let lb = low.as_bytes();
     let mut buf4 = String::with_capacity(out.len());
     i = 0;
@@ -1667,7 +1667,7 @@ fn parse_hotel_place(text: &str) -> (Option<String>, String) {
         }
     }
     // 3. (?:hotels?|stay|accommodation)\s+(?:in|near|around)\s+([A-Za-z][A-Za-z\s]{1,25}?)(?=\s*(?:on|for|,|$))
-    let low = scrubbed.to_lowercase();
+    let low = scrubbed.to_ascii_lowercase();
     for kw in ["hotels", "hotel", "stay", "accommodation"] {
         if let Some(pos) = find_word(&low, kw) {
             let after_kw = &low[pos + kw.len()..];
@@ -1730,13 +1730,13 @@ fn match_en_hotel_place(slice: &str) -> Option<String> {
         return None;
     }
     for len in 2..=slice.len().min(26) {
-        if !slice[..len]
-            .bytes()
+        if !slice.as_bytes()[..len]
+            .iter()
             .all(|b| b.is_ascii_alphabetic() || b.is_ascii_whitespace())
         {
             break;
         }
-        let rest = slice[len..].trim_start().to_lowercase();
+        let rest = slice[len..].trim_start().to_ascii_lowercase();
         if rest.is_empty()
             || rest.starts_with(',')
             || rest == "on"
@@ -2580,195 +2580,5 @@ pub fn mcp_headers(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sha256_and_hmac_match_standard_vectors() {
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        // RFC 4231 Test Case 1
-        let tc1 = hmac_sha256(&[0x0b; 20], b"Hi There");
-        assert_eq!(
-            tc1.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
-        );
-        // RFC 4231 Test Case 2
-        let tc2 = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
-        assert_eq!(
-            tc2.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
-        // RFC 4231 Test Case 6 (key > 64-byte block size -> pre-hashed key path)
-        let tc6 = hmac_sha256(
-            &[0xaa; 131],
-            b"Test Using Larger Than Block-Size Key - Hash Key First",
-        );
-        assert_eq!(
-            tc6.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
-        );
-
-        // Exact FlyAI HMAC-SHA256 base64url digest (cross-checked against OpenSSL)
-        let headers = sign_flyai_headers(
-            r#"{"jsonrpc":"2.0"}"#,
-            "my-key",
-            "my-secret",
-            "/mcp",
-            "POST",
-            "1700000000000",
-            "deadbeef",
-        );
-        let find_hdr = |name: &str| {
-            headers
-                .iter()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v.as_str())
-                .unwrap()
-        };
-        assert_eq!(find_hdr("Authorization"), "Bearer my-key");
-        assert_eq!(find_hdr("x-flyai-sign-ver"), "7");
-        assert_eq!(find_hdr("x-flyai-sign-alg"), "hmac-sha256");
-        assert_eq!(find_hdr("x-flyai-ts"), "1700000000000");
-        assert_eq!(find_hdr("x-flyai-nonce"), "deadbeef");
-        assert_eq!(
-            find_hdr("x-flyai-sign"),
-            "CEK1kafgYmUxC8JQfk8Yaj8zKmpxzO8kk2Edh0J64HI"
-        );
-
-        // Determinism and sensitivity to secret, nonce, path, and body mutations
-        let repeat = sign_flyai_headers(
-            r#"{"jsonrpc":"2.0"}"#,
-            "my-key",
-            "my-secret",
-            "/mcp",
-            "POST",
-            "1700000000000",
-            "deadbeef",
-        );
-        assert_eq!(headers, repeat);
-        let diff_secret = sign_flyai_headers(
-            r#"{"jsonrpc":"2.0"}"#,
-            "my-key",
-            "other-secret",
-            "/mcp",
-            "POST",
-            "1700000000000",
-            "deadbeef",
-        );
-        let diff_sig = diff_secret
-            .iter()
-            .find(|(k, _)| k == "x-flyai-sign")
-            .unwrap()
-            .1
-            .as_str();
-        assert_ne!(diff_sig, "CEK1kafgYmUxC8JQfk8Yaj8zKmpxzO8kk2Edh0J64HI");
-    }
-
-    #[test]
-    fn parses_flight_and_hotel_queries_faithfully_and_handles_malformed_inputs() {
-        let today = NaiveDate::from_ymd_opt(2026, 8, 1).unwrap();
-        assert!(looks_like_flight("8月3日北京到上海的机票"));
-        assert!(looks_like_hotel("上海外滩 8/3 住2晚 五星酒店"));
-        assert!(!looks_like_flight("Rust async runtime benchmarks"));
-        assert!(!looks_like_hotel("Rust async runtime benchmarks"));
-
-        let fl = parse_flight_query("8月3日北京到上海的机票 2大1小 商务舱", today).unwrap();
-        assert_eq!(fl.from_text, "北京");
-        assert_eq!(fl.to_text, "上海");
-        assert_eq!(fl.from_date, "2026-08-03");
-        assert_eq!(fl.adults, 2);
-        assert_eq!(fl.children, 1);
-        assert_eq!(fl.cabin, "BUSINESS");
-
-        let rt = parse_flight_query("round trip flights from Shanghai to Tokyo, 8/3-8/8", today)
-            .unwrap();
-        assert_eq!(rt.trip_type, "ROUND_TRIP");
-        assert_eq!(rt.from_date, "2026-08-03");
-        assert_eq!(rt.ret_date, "2026-08-08");
-
-        let ht = parse_hotel_query("上海外滩 8/3 住2晚 五星酒店", today).unwrap();
-        assert_eq!(ht.place, "上海外滩");
-        assert_eq!(ht.place_type, "景点");
-        assert_eq!(ht.check_in_date, "2026-08-03");
-        assert_eq!(ht.stay_nights, 2);
-        assert_eq!(ht.star_ratings, vec![5.0]);
-
-        // Empty or non-travel queries return None
-        assert!(parse_flight_query("", today).is_none());
-        assert!(parse_flight_query("just some random text", today).is_none());
-        assert!(parse_hotel_query("", today).is_none());
-        assert!(parse_hotel_query("only weather forecast", today).is_none());
-
-        // Malformed calendar dates (e.g. Feb 30 / month 13) do not panic or fabricate invalid ISO dates
-        if let Some(parsed) = parse_flight_query("2026-02-30 北京到上海 机票", today) {
-            assert!(
-                NaiveDate::parse_from_str(&parsed.from_date, "%Y-%m-%d").is_ok(),
-                "must emit valid calendar date, got {}",
-                parsed.from_date
-            );
-            assert_ne!(parsed.from_date, "2026-02-30");
-        }
-        if let Some(parsed) = parse_hotel_query("13月45日 北京 酒店", today) {
-            assert!(
-                NaiveDate::parse_from_str(&parsed.check_in_date, "%Y-%m-%d").is_ok(),
-                "must emit valid calendar date, got {}",
-                parsed.check_in_date
-            );
-        }
-    }
-
-    #[test]
-    fn sse_partial_error_frames_and_mcp_unwrap_contracts() {
-        let sse = "event: progress\ndata: {\"jsonrpc\":\"2.0\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"ok\\\":true}\"}]}}\n\n";
-        let frame = parse_sse_frames(sse).unwrap();
-        let unwrapped = unwrap_mcp_tool_result(&frame).unwrap();
-        assert_eq!(unwrapped.get_bool("ok"), Some(true));
-
-        // Partial/trailing corrupted final frame falls back to the last valid JSON frame
-        let partial_sse = "data: {\"jsonrpc\":\"2.0\",\"id\":1}\r\n\r\ndata: {\"truncated\":\r\n";
-        let recovered = parse_sse_frames(partial_sse).unwrap();
-        assert_eq!(recovered.get_i64("id"), Some(1));
-
-        // Completely non-JSON SSE returns None
-        assert_eq!(parse_sse_frames("event: ping\ndata: keepalive\n\n"), None);
-        assert_eq!(parse_sse_frames(""), None);
-
-        // MCP error envelopes and isError=true tool results unwrap to None
-        let rpc_err = json_lite::parse(
-            r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"upstream failed"}}"#,
-        )
-        .unwrap();
-        assert_eq!(unwrap_mcp_tool_result(&rpc_err), None);
-
-        let tool_err = json_lite::parse(
-            r#"{"jsonrpc":"2.0","result":{"isError":true,"content":[{"type":"text","text":"boom"}]}}"#,
-        )
-        .unwrap();
-        assert_eq!(unwrap_mcp_tool_result(&tool_err), None);
-
-        // Plain-text content wraps into {"_text": ...}
-        let plain = json_lite::parse(
-            r#"{"jsonrpc":"2.0","result":{"content":[{"type":"text","text":"Plain itinerary summary"}]}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            unwrap_mcp_tool_result(&plain).unwrap().get_str("_text"),
-            Some("Plain itinerary summary")
-        );
-
-        // structuredContent fallback when content array has no usable text
-        let structured = json_lite::parse(
-            r#"{"jsonrpc":"2.0","result":{"content":[],"structuredContent":{"flights":3}}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            unwrap_mcp_tool_result(&structured)
-                .unwrap()
-                .get_i64("flights"),
-            Some(3)
-        );
-    }
-}
+#[path = "travel_tests.rs"]
+mod tests;

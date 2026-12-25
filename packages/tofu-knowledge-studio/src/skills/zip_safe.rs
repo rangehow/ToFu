@@ -93,10 +93,7 @@ enum EntryKind {
 fn zip_entry_kind(info: &ZipEntryInfo) -> StudioResult<EntryKind> {
     let mode = (info.external_attr >> 16) & 0xFFFF;
     let file_type = mode & 0o170000;
-    if info.is_dir() || file_type == 0o040000 {
-        return Ok(EntryKind::Directory);
-    }
-    if file_type != 0 && file_type != 0o100000 {
+    if file_type != 0 && file_type != 0o100000 && file_type != 0o040000 {
         return Err(StudioError::installer_error(format!(
             "Archive special file or symlink rejected: {}",
             info.name
@@ -107,6 +104,9 @@ fn zip_entry_kind(info: &ZipEntryInfo) -> StudioResult<EntryKind> {
             "Encrypted archive entry rejected: {}",
             info.name
         )));
+    }
+    if info.is_dir() || file_type == 0o040000 {
+        return Ok(EntryKind::Directory);
     }
     Ok(EntryKind::File)
 }
@@ -128,7 +128,8 @@ pub fn guard_zip_directory<R: Read + Seek>(
             "Multi-disk zip archives are not supported",
         ));
     }
-    if eocd.total_entries_u16 == 0xFFFF
+    if eocd.is_zip64
+        || eocd.total_entries_u16 == 0xFFFF
         || eocd.cd_size_u32 == 0xFFFF_FFFF
         || eocd.cd_offset_u32 == 0xFFFF_FFFF
     {

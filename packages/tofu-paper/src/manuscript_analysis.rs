@@ -224,10 +224,15 @@ pub(super) fn evaluate_tex_manuscript_readiness(
         .unwrap_or("");
     let aux_text = workspace_log
         .map(|p| p.with_extension("aux"))
-        .and_then(|p| safe_read_file_inside(canon_root, &p))
+        .and_then(|p| {
+            recorder.record_file(&p);
+            safe_read_file_inside(canon_root, &p)
+        })
         .or_else(|| {
             let stem = Path::new(main_rel).file_stem()?.to_str()?;
-            safe_read_file_inside(canon_root, &main_dir.join(format!("{stem}.aux")))
+            let aux_path = main_dir.join(format!("{stem}.aux"));
+            recorder.record_file(&aux_path);
+            safe_read_file_inside(canon_root, &aux_path)
         })
         .map(|b| String::from_utf8_lossy(&b).into_owned());
     let pdf_plain_text = workspace_pdf

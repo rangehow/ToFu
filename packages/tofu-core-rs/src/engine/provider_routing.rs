@@ -366,6 +366,43 @@ impl ResolvedProviderRoute {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn test_resolved_media_route(
+    provider_id: &str,
+    base_url: &str,
+    creator_id: &str,
+    model_id: &str,
+    wire_model_id: &str,
+) -> ResolvedProviderRoute {
+    let base_url = base_url.trim_end_matches('/').to_owned();
+    ResolvedProviderRoute {
+        provider_id: provider_id.to_owned(),
+        offering_id: format!("offering_{provider_id}"),
+        deployment_id: format!("deployment_{provider_id}"),
+        connection_id: format!("connection_{provider_id}"),
+        credential_id: format!("credential_{provider_id}"),
+        creator_id: creator_id.to_owned(),
+        logical_model_id: model_id.to_owned(),
+        wire_model_id: wire_model_id.to_owned(),
+        vendor: ProviderVendor::detect(provider_id, &base_url, wire_model_id),
+        base_url,
+        dialect: ProviderDialect::parse("gemini").unwrap_or(ProviderDialect::Chat),
+        keyless_local: true,
+        oauth_bearer: false,
+        api_key: String::new(),
+        extra_headers: Vec::new(),
+        inference_profile: None,
+        max_output_tokens: None,
+        context_window: None,
+        explicit_zero_price: false,
+        revision: 1,
+        subscription_provider: String::new(),
+        account_id: String::new(),
+        account_label: String::new(),
+        oauth_context: None,
+    }
+}
+
 fn is_sensitive_header_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.contains("auth")

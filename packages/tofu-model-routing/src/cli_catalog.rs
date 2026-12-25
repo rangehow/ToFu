@@ -498,6 +498,13 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
         if wire.is_empty() || !seen_wire_ids.insert(wire.to_owned()) {
             continue;
         }
+        // Only OpenCode's catalog carries an authoritative per-model free
+        // marker. Every other CLI (Antigravity, Command Code, Kiro, Copilot,
+        // Gemini, Codex, Claude, Qwen, custom ACP) remains a non-free
+        // authorized path even if a cached row was mislabeled free.
+        let item_is_free = input.runtime.eq_ignore_ascii_case("opencode_acp")
+            && subscription.eq_ignore_ascii_case("opencode")
+            && item.free;
         let (_, paren_effort) = strip_parenthetical_effort(&item.display_name);
         let (wire_base, effort) = match split_wire_effort_suffix(wire) {
             Some((base, eff))
@@ -523,8 +530,8 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
             .and_then(Value::as_str)
             .map(str::to_owned)
             .unwrap_or_else(|| clean_cli_display_name(&item.display_name, &model_id));
-        let service_tier: &'static str = if item.free { "free" } else { "subscription" };
-        let priority = if item.free { 10 } else { 50 };
+        let service_tier: &'static str = if item_is_free { "free" } else { "subscription" };
+        let priority = if item_is_free { 10 } else { 50 };
         let group = groups
             .entry((creator_id.clone(), model_id.clone(), service_tier))
             .or_insert_with(|| CanonicalGroup {
@@ -535,7 +542,7 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
             });
         group.entries.push(CanonicalWireEntry {
             wire_model_id: wire.to_owned(),
-            free: item.free,
+            free: item_is_free,
             effort,
             priority,
         });
@@ -1363,6 +1370,54 @@ mod tests {
             neon_auto["depths"],
             json!(["default", "low", "medium", "high", "xhigh"])
         );
+    }
+
+    #[test]
+    fn non_opencode_cli_free_flags_are_never_promoted_to_free_supply() {
+        let mut base = empty_document(1);
+        base["creators"] = json!([{"creator_id": "google", "name": "Google"}]);
+        base["models"] = json!([{
+            "creator_id": "google",
+            "model_id": "gemini-4-neon",
+            "display_name": "Gemini 4 Neon",
+            "capabilities": ["text", "thinking"],
+            "context_window": 1_000_000,
+            "quality_rank": 1
+        }]);
+        let input = CliCatalogInput {
+            runtime: "acp".into(),
+            subscription: "antigravity".into(),
+            label: "Antigravity (CLI)".into(),
+            brand: "antigravity".into(),
+            models: vec![CliCatalogModel {
+                wire_model_id: "gemini-4-neon-high".into(),
+                display_name: "Gemini 4 Neon (High)".into(),
+                // Even a mislabeled cached row must never become free supply
+                // outside OpenCode's authoritative catalog.
+                free: true,
+            }],
+        };
+        let reconciled = reconcile_local_cli_catalog(&base, &input);
+        let normalized =
+            normalize_document(&reconciled, None, &ModelDefaultsTable::default(), &[]).unwrap();
+        let offering = normalized["offerings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["model"]["model_id"] == "gemini-4-neon")
+            .expect("antigravity offering");
+        assert_eq!(offering["service_tier"], "subscription");
+        assert!(
+            offering.get("free_tier").is_none(),
+            "Antigravity must not be promoted to free_tier: {offering}"
+        );
+        let deployment = normalized["deployments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["wire_model_id"] == "gemini-4-neon-high")
+            .expect("antigravity deployment");
+        assert!(deployment.get("free_tier").is_none());
     }
 
     #[test]

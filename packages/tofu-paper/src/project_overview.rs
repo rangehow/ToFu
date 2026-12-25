@@ -3137,6 +3137,48 @@ fn resolve_graphic_asset(
     None
 }
 
+/// Record the resolved local inputs that a LaTeX compile reads from
+/// `\includegraphics` and standalone figure directories, and return their
+/// newest mtime so `pdf_is_stale` reacts to figure-only edits.
+fn record_figure_asset_files(
+    canon_root: &Path,
+    manuscript_dir: &Path,
+    sources: &[(String, String, Option<i64>)],
+    graphicspaths: &[String],
+    recorder: &mut WatchRecorder,
+) -> Option<i64> {
+    let mut newest = None;
+    if let Some(re) = re_includegraphics() {
+        for (_, raw, _) in sources {
+            let stripped = strip_tex_comments(raw);
+            for cap in re.captures_iter(&stripped) {
+                let Some(target) = cap.get(1) else {
+                    continue;
+                };
+                if let Some((resolved_rel, _)) = resolve_graphic_asset(
+                    canon_root,
+                    manuscript_dir,
+                    graphicspaths,
+                    target.as_str(),
+                ) {
+                    let path = canon_root.join(&resolved_rel);
+                    recorder.record_file(&path);
+                    if let Some(mtime) = file_mtime_ms(&path) {
+                        newest = Some(newest.map_or(mtime, |current: i64| current.max(mtime)));
+                    }
+                }
+            }
+        }
+    }
+    for (path, _) in collect_standalone_figure_images(canon_root, manuscript_dir, recorder) {
+        recorder.record_file(&path);
+        if let Some(mtime) = file_mtime_ms(&path) {
+            newest = Some(newest.map_or(mtime, |current: i64| current.max(mtime)));
+        }
+    }
+    newest
+}
+
 /// Extract the repository-relative `.tex` path compiled by a LaTeX `.log` file
 /// from its initial `**<target>` or `(<path>.tex` header line, bounded to 4 KiB.
 fn latex_log_target_rel(root: &Path, log_dir: &Path, log_path: &Path) -> Option<String> {
@@ -6481,6 +6523,21 @@ fn resolve_compile_status_and_pages(
     }
 }
 
+/// Match a retained build to a fallback PDF-only manuscript by its compiled
+/// `main_file` (e.g. `paper/main.tex` -> `paper/main.pdf`).
+fn retained_build_for_pdf<'a>(
+    input: &'a PaperOverviewInput,
+    pdf_rel: &str,
+) -> Option<&'a RetainedBuildHint> {
+    input.retained_builds.iter().find(|b| {
+        let expected = Path::new(&b.main_file)
+            .with_extension("pdf")
+            .to_string_lossy()
+            .replace('\\', "/");
+        b.main_file == pdf_rel || expected == pdf_rel
+    })
+}
+
 fn read_workspace_pdf_pages(
     canon_root: &Path,
     workspace_pdf: Option<&Path>,
@@ -6602,7 +6659,19 @@ fn analyze_tex_manuscript_summary_brief(
         .filter(|&p| p > 0);
     let workspace_pdf_pages =
         read_workspace_pdf_pages(canon_root, workspace_pdf.as_deref(), known_pages_from_aux);
-    let newest_source_mtime = sources.iter().filter_map(|(_, _, m)| *m).max();
+    let graphicspaths = parse_graphicspaths(&sources);
+    let newest_source_mtime =
+        sources
+            .iter()
+            .filter_map(|(_, _, m)| *m)
+            .max()
+            .max(record_figure_asset_files(
+                canon_root,
+                &main_dir,
+                &sources,
+                &graphicspaths,
+                recorder,
+            ));
     let (pdf_url, compile_status, compiled_at_ms, page_count) = resolve_compile_status_and_pages(
         &input.asset_url_prefix,
         retained,
@@ -6749,7 +6818,19 @@ fn analyze_tex_manuscript(
     let workspace_pdf_pages =
         read_workspace_pdf_pages(root, workspace_pdf.as_deref(), known_pages_from_aux);
 
-    let newest_source_mtime = sources.iter().filter_map(|(_, _, m)| *m).max();
+    let graphicspaths = parse_graphicspaths(&sources);
+    let newest_source_mtime =
+        sources
+            .iter()
+            .filter_map(|(_, _, m)| *m)
+            .max()
+            .max(record_figure_asset_files(
+                root,
+                main_dir,
+                &sources,
+                &graphicspaths,
+                recorder,
+            ));
 
     // Decide authoritative PDF URL, compile status, timestamp, and page count.
     let (pdf_url, compile_status, compiled_at_ms, page_count) = resolve_compile_status_and_pages(
@@ -6772,7 +6853,6 @@ fn analyze_tex_manuscript(
     let (sections, body_word_count) =
         extract_sections_and_word_spans(&sources, synctex.as_ref(), page_count);
     let word_count = body_word_count.max(count_words(&clean_latex_prose(&combined_raw)));
-    let graphicspaths = parse_graphicspaths(&sources);
     let figures = extract_figures_and_tables(
         root,
         main_dir,
@@ -7127,6 +7207,18 @@ fn analyze_pdf_only_manuscript(
     let rel = path_to_posix(root, pdf_path)?;
     let (pages, extracted_text) = extract_pdf_text(&bytes);
     let mtime = file_mtime_ms(pdf_path);
+    let retained = retained_build_for_pdf(input, &rel);
+    let (pdf_url, compile_status, compiled_at_ms, page_count) = resolve_compile_status_and_pages(
+        &input.asset_url_prefix,
+        retained,
+        Some(&rel),
+        mtime,
+        Some(pages),
+        None,
+        None,
+        &[],
+        None,
+    );
     let title = pdf_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -7178,7 +7270,7 @@ fn analyze_pdf_only_manuscript(
         None,
         None,
         &check_health,
-        "compiled",
+        &compile_status,
         false,
         None,
         &figure_audit,
@@ -7200,7 +7292,7 @@ fn analyze_pdf_only_manuscript(
             &[],
             &check_health,
             &recent_changes,
-            pages,
+            page_count,
         )
     } else {
         Vec::new()
@@ -7214,12 +7306,12 @@ fn analyze_pdf_only_manuscript(
         abstract_text,
         main_tex_path: None,
         source_files: Vec::new(),
-        pdf_url: Some(build_asset_url(&input.asset_url_prefix, &rel)),
+        pdf_url,
         pdf_rel_path: Some(rel),
-        compile_status: "compiled".to_owned(),
-        compiled_at_ms: mtime,
+        compile_status,
+        compiled_at_ms,
         pdf_is_stale: false,
-        page_count: pages,
+        page_count,
         word_count,
         figure_count: 0,
         table_count: 0,
@@ -7616,6 +7708,19 @@ pub fn analyze_paper_project_summary_with_manifest(
         };
         let (pages, _) = extract_pdf_text(&bytes);
         let mtime = file_mtime_ms(&pdf);
+        let retained = retained_build_for_pdf(input, &rel);
+        let (pdf_url, compile_status, compiled_at_ms, page_count) =
+            resolve_compile_status_and_pages(
+                &input.asset_url_prefix,
+                retained,
+                Some(&rel),
+                mtime,
+                Some(pages),
+                None,
+                None,
+                &[],
+                None,
+            );
         let title = pdf
             .file_stem()
             .and_then(|s| s.to_str())
@@ -7627,12 +7732,12 @@ pub fn analyze_paper_project_summary_with_manifest(
             title,
             venue_hint: None,
             target_venue: None,
-            compile_status: "compiled".to_owned(),
-            compiled_at_ms: mtime,
+            compile_status,
+            compiled_at_ms,
             pdf_is_stale: false,
-            page_count: pages,
+            page_count,
             main_tex_path: None,
-            pdf_url: Some(build_asset_url(&input.asset_url_prefix, &rel)),
+            pdf_url,
             verdict: "unknown".to_owned(),
             open_blocker_count: 0,
             panel_score: None,
@@ -7641,7 +7746,7 @@ pub fn analyze_paper_project_summary_with_manifest(
             panel_accepted_ccfa: None,
             force_submit: false,
         };
-        pdf_entries.push((brief, mtime, pdf));
+        pdf_entries.push((brief, compiled_at_ms.or(mtime), pdf));
     }
     if pdf_entries.is_empty() {
         return (None, recorder.finish());
@@ -11948,5 +12053,108 @@ entering extended mode\n\
             "expected >= 3 excluded legacy manuscripts, got {}",
             overview.excluded_aux_count
         );
+    }
+
+    fn set_fixture_mtime(path: &Path, secs: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open fixture")
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .expect("set fixture mtime");
+    }
+
+    #[test]
+    fn figure_only_mutation_marks_pdf_stale_and_records_asset_in_manifest() {
+        let tmp = TempDir::new().expect("tempdir");
+        write_paper_fixture(
+            tmp.path(),
+            "main.tex",
+            "\\documentclass{article}\n\\title{Figure Stale Paper}\n\\begin{document}\n\\begin{figure}\n\\includegraphics{figures/plot.png}\n\\caption{Plot.}\n\\end{figure}\n\\end{document}\n",
+        );
+        write_paper_fixture(tmp.path(), "figures/plot.png", "old figure");
+        write_paper_fixture(tmp.path(), "main.pdf", sample_pdf_bytes(2));
+        set_fixture_mtime(&tmp.path().join("main.tex"), 100);
+        set_fixture_mtime(&tmp.path().join("figures/plot.png"), 100);
+        set_fixture_mtime(&tmp.path().join("main.pdf"), 200);
+
+        let canon = fs::canonicalize(tmp.path()).expect("canon");
+        let input = test_overview_input("figure-fresh", &canon);
+        let (fresh, manifest) = analyze_paper_project_with_manifest(&input);
+        assert!(!fresh.manuscripts[0].pdf_is_stale);
+        assert!(
+            manifest
+                .watched_files
+                .iter()
+                .any(|(path, _)| { path.ends_with(Path::new("figures").join("plot.png")) }),
+            "figure asset must be in the overview watch manifest"
+        );
+
+        write_paper_fixture(tmp.path(), "figures/plot.png", "new figure");
+        set_fixture_mtime(&tmp.path().join("figures/plot.png"), 300);
+        let (stale, _) = analyze_paper_project_with_manifest(&input);
+        assert!(stale.manuscripts[0].pdf_is_stale);
+        let summary = analyze_paper_project_summary(&input).expect("summary");
+        assert!(summary.pdf_is_stale);
+    }
+
+    #[test]
+    fn retained_build_selection_matches_between_overview_and_summary() {
+        let tmp = TempDir::new().expect("tempdir");
+        write_paper_fixture(
+            tmp.path(),
+            "main.tex",
+            "\\documentclass{article}\n\\title{Retained Selection Paper}\n\\begin{document}Hi\\end{document}\n",
+        );
+        write_paper_fixture(tmp.path(), "main.pdf", sample_pdf_bytes(2));
+        set_fixture_mtime(&tmp.path().join("main.tex"), 100);
+        set_fixture_mtime(&tmp.path().join("main.pdf"), 200);
+
+        let canon = fs::canonicalize(tmp.path()).expect("canon");
+        let url = format!(
+            "/api/v4/paper/builds/{}/{}/artifacts/document.pdf",
+            "a".repeat(64),
+            "b".repeat(32)
+        );
+        let mut input = test_overview_input("retained-parity", &canon);
+        input.retained_builds = vec![RetainedBuildHint {
+            main_file: "main.tex".to_owned(),
+            document_id: "a".repeat(64),
+            build_id: "b".repeat(32),
+            status: "success".to_owned(),
+            pdf_url: Some(url.clone()),
+            compiled_at_ms: Some(300_000),
+            page_count: Some(2),
+            error_messages: Vec::new(),
+        }];
+
+        let overview = analyze_paper_project(&input);
+        let summary = analyze_paper_project_summary(&input).expect("summary");
+        assert_eq!(
+            overview.manuscripts[0].pdf_url.as_deref(),
+            Some(url.as_str())
+        );
+        assert_eq!(summary.pdf_url.as_deref(), Some(url.as_str()));
+        assert_eq!(overview.manuscripts[0].compiled_at_ms, Some(300_000));
+        assert_eq!(summary.compiled_at_ms, Some(300_000));
+        assert_eq!(
+            serde_json::to_value(summarize_paper_project(&overview).expect("from full"))
+                .expect("json"),
+            serde_json::to_value(&summary).expect("summary json")
+        );
+
+        // Replacing the same-name workspace PDF after the retained build makes both
+        // entry points select the newer workspace bytes.
+        write_paper_fixture(tmp.path(), "main.pdf", sample_pdf_bytes(4));
+        set_fixture_mtime(&tmp.path().join("main.pdf"), 400);
+        let overview = analyze_paper_project(&input);
+        let summary = analyze_paper_project_summary(&input).expect("summary");
+        let workspace_url = format!("{}main.pdf", input.asset_url_prefix);
+        assert_eq!(
+            overview.manuscripts[0].pdf_url.as_deref(),
+            Some(workspace_url.as_str())
+        );
+        assert_eq!(summary.pdf_url.as_deref(), Some(workspace_url.as_str()));
+        assert_eq!(summary.page_count, 4);
     }
 }

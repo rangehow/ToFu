@@ -306,9 +306,10 @@ pub(in crate::engine::tools) fn tool_delegate_project_work(
     //   `qwen_acp`, `kiro_acp`, `copilot_acp`, `gemini_acp`, or `"native"`).
     // - Otherwise, when the owner/project Resource Charter enables free external
     //   workers and prefers free-first for this `work_class`, automatically pick
-    //   the best healthy zero-cost CLI pool (OpenCode Free -> verified
-    //   Antigravity CLI) with sibling-model rotation AND automatic failover back
-    //   to `native_fallback_model` if free/CLI models fail!
+    //   the best healthy OpenCode pool model explicitly marked `free: true` in
+    //   the authoritative OpenCode catalog, with sibling-model rotation AND
+    //   automatic failover back to `native_fallback_model` if free models fail.
+    //   Other CLIs (including Antigravity) are never auto-selected as free.
     let opencode_selection = json!({
         "runtime": "opencode_acp",
         "subscription": "opencode",
@@ -443,7 +444,7 @@ pub(in crate::engine::tools) fn tool_delegate_project_work(
                         healthy.into_iter().filter(|id| id != &chosen).collect();
                     supply_resolution = "antigravity_cli_pool";
                     route_chosen_provider = Some(spec.display_name.to_owned());
-                    route_chosen_tier = Some("free");
+                    route_chosen_tier = Some("subscription");
                 } else if charter.auto_fallback_on_free_failure {
                     route_skipped.push(json!({
                         "runtime": spec.driver,
@@ -510,7 +511,7 @@ pub(in crate::engine::tools) fn tool_delegate_project_work(
                 _ => "external_cli",
             };
             route_chosen_provider = Some(spec.display_name.to_owned());
-            route_chosen_tier = Some(if spec.has_free_or_cli_quota {
+            route_chosen_tier = Some(if spec.has_authoritative_free_models() {
                 "free"
             } else {
                 "subscription"
@@ -559,6 +560,15 @@ pub(in crate::engine::tools) fn tool_delegate_project_work(
                         .collect(),
                 )
             });
+            let cached_free_ids: Vec<String> = cc
+                .data_root
+                .map(|root| {
+                    crate::engine::tools::resource_brief::read_opencode_free_models(
+                        root,
+                        cc.storage.owner_user_id,
+                    )
+                })
+                .unwrap_or_default();
             if let Some(chosen) = healthy.first().cloned().or_else(|| explicit_model.clone()) {
                 let valid_model = match cached_ids {
                     Some(ref ids) if !ids.is_empty() => ids.iter().any(|id| id == &chosen),
@@ -575,9 +585,18 @@ pub(in crate::engine::tools) fn tool_delegate_project_work(
                 worker_model = chosen.clone();
                 opencode_fallback_models = healthy.into_iter().filter(|id| id != &chosen).collect();
                 use_opencode = true;
-                supply_resolution = "opencode_free_pool";
                 route_chosen_provider = Some("OpenCode CLI".to_owned());
-                route_chosen_tier = Some("free");
+                if tofu_resource_fabric::supply::is_authoritative_free_cli_model(
+                    "opencode_acp",
+                    &chosen,
+                    &cached_free_ids,
+                ) {
+                    supply_resolution = "opencode_free_pool";
+                    route_chosen_tier = Some("free");
+                } else {
+                    supply_resolution = "opencode_authorized_cli_model";
+                    route_chosen_tier = Some("subscription");
+                }
             } else if charter.auto_fallback_on_free_failure && !settings_opencode {
                 supply_resolution = "native_fallback_prelaunch_all_free_cooled";
             } else {
@@ -612,38 +631,6 @@ pub(in crate::engine::tools) fn tool_delegate_project_work(
                     supply_resolution = "opencode_free_charter_auto";
                     route_chosen_provider = Some("OpenCode CLI".to_owned());
                     route_chosen_tier = Some("free");
-                }
-            }
-            // Secondary zero-marginal-cost CLI pool: if OpenCode free is missing or
-            // all cooled, automatically use verified Antigravity CLI when available.
-            if !use_opencode && tofu_oauth::antigravity::find_cli().is_some() {
-                if let Some(account_id) = load_verified_antigravity_account() {
-                    let (ag_healthy, ag_skipped) = cc
-                        .data_root
-                        .map(|root| {
-                            crate::engine::tools::resource_brief::select_healthy_antigravity_models(
-                                root,
-                                cc.storage.client,
-                                cc.storage.owner_user_id,
-                                None,
-                                now_ms,
-                            )
-                        })
-                        .unwrap_or_default();
-                    skipped_cooled_free.extend(ag_skipped);
-                    if let Some((first, rest)) = ag_healthy.split_first() {
-                        external_runtime_driver = Some("acp");
-                        external_runtime_selection = Some(json!({
-                            "runtime": "acp",
-                            "subscription": "antigravity",
-                        }));
-                        external_antigravity_account = Some(account_id);
-                        worker_model = first.clone();
-                        opencode_fallback_models = rest.to_vec();
-                        supply_resolution = "antigravity_cli_charter_auto";
-                        route_chosen_provider = Some("Antigravity (CLI)".to_owned());
-                        route_chosen_tier = Some("free");
-                    }
                 }
             }
             if !use_opencode

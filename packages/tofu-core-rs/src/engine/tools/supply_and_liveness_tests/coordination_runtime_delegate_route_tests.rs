@@ -163,6 +163,49 @@ fn delegate_deep_reasoning_keeps_native_owner_route() {
 }
 
 #[test]
+fn delegate_charter_auto_still_selects_authoritative_opencode_free_model() {
+    let fixture = delegate_with_work_class_fixture(
+        json!({"work_class": "standard_coding"}),
+        true,
+        Some(json!({"model": null})),
+        Some(json!({"models": [{"id": "opencode/minimax-free", "free": true}]})),
+    );
+    let output = &fixture.output;
+    assert_eq!(
+        output["model"],
+        json!("opencode/minimax-free"),
+        "an unconfigured Worker still auto-selects the authoritative OpenCode free model: {output}"
+    );
+    assert_eq!(
+        output["supply_resolution"],
+        json!("opencode_free_charter_auto"),
+        "{output}"
+    );
+    assert_eq!(
+        output["route_decision"]["chosen"]["runtime"],
+        json!("opencode_acp"),
+        "{output}"
+    );
+    assert_eq!(
+        output["route_decision"]["chosen"]["tier"],
+        json!("free"),
+        "{output}"
+    );
+    assert_eq!(
+        fixture.doc["model"],
+        json!("opencode/minimax-free"),
+        "{}",
+        fixture.doc
+    );
+    assert_eq!(
+        fixture.doc["external_runtime"],
+        json!({"runtime": "opencode_acp", "subscription": "opencode"}),
+        "{}",
+        fixture.doc
+    );
+}
+
+#[test]
 fn delegate_explicit_native_worker_model_is_not_demoted_by_charter_auto_cli() {
     let fixture = delegate_with_work_class_fixture(
         json!({"work_class": "standard_coding"}),

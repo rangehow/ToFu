@@ -98,7 +98,8 @@ The setting is read from the owned conversation, not from an unrelated active
 request. Only the logical model is inherited, not the Coordinator's provider
 route. Models cannot choose models. A resolved concrete native model (for
 example an explicit backend DeepSeek model) is the Worker's primary route; the
-Resource Charter's automatic free-CLI pool never demotes it to
+Resource Charter's automatic OpenCode free-CLI pool (authoritative free models
+only) never demotes it to
 `nativeFallbackModel` on new dispatch, follow-up dispatch, review rework, or
 dependent launch.
 
@@ -429,7 +430,10 @@ is `contracts/hope_queue_policy_v1.schema.json`.
     models); enabled read-only OpenCode workers (`approval_mode: deny`); and wired intra-pool
     free-model rotation plus lossless `ExternalRunOutcome::FallbackToNative` continuation into
     ToFu's native Rust loop backed by the durable `SupplyHealthLedger` circuit breaker
-    (`docs/modules/resource_fabric.md`). Mounted a compact per-Lead Resource Strategy selector
+    (`docs/modules/resource_fabric.md`). Only OpenCode models explicitly marked `free: true`
+    by its authoritative vendor catalog count as free CLI supply; Antigravity (including Neon)
+    and other installed/quota-bearing CLIs remain explicit authorized non-free paths and never
+    enter free-pool rotation. Mounted a compact per-Lead Resource Strategy selector
     (`frontend/src/features/router-resource-charter.ts`) alongside `workerModel`.
   - *Alternatives considered*: Letting Leads specify raw free model names directly (rejected:
     bypasses R5 and breaks when free catalogs rotate); failing the Worker Turn on free-tier
@@ -623,8 +627,8 @@ is `contracts/hope_queue_policy_v1.schema.json`.
   - *Alternatives considered*: Per-watch cooldown timers or queue-length caps (rejected: arbitrary tuning thresholds violate Standing Principle 5 and still wake on unchanged state); removing `completed` from the `conversation_watch` API (rejected: ordinary conversations keep full event semantics); renaming the native receipt field only in one producer (rejected: persisted historical rounds and both wire shapes must stay readable); adding a second swarm status source instead of fixing lookup keys (rejected: the persistent session and reused status route are already authoritative).
 
 - **Explicit native Worker model precedence over automatic free-CLI selection** (2026-12-25):
-  - *Problem*: `delegate_project_work` unconditionally treated the R5-resolved Worker model (for example the backend-explicit DeepSeek model) as `native_fallback_model` and let the default `free_first` Resource Charter select an admitted OpenCode/Antigravity CLI as primary, so the explicit backend model was only used after CLI failure; follow-up dispatch, review rework, and dependent launch then kept injecting the persisted auto-CLI `external_runtime` route.
-  - *Decision*: `packages/tofu-core-rs/src/engine/tools/coordination_runtime/delegate_work.rs` suppresses charter auto free-CLI selection whenever an admitted external CLI would override a concrete R5-resolved native Worker model; unadmitted hosts keep recording the admission-skip audit entry. `explicit_native_model_overriding_auto_cli` in `coordination_runtime/board_revival.rs` resolves any persisted charter-auto route (`opencode_free_charter_auto`/`antigravity_cli_charter_auto`) with a concrete `native_fallback_model` back to that native model on follow-up dispatch, review rework, and dependent launch, clearing `externalRuntime` and emitting `dispatch_route_admission.reason = "explicit_native_model_overrides_auto_cli"`; explicit runtime selections (`opencode_free_pool`, `antigravity_cli_pool`, explicit CLI drivers) stay untouched.
+  - *Problem*: `delegate_project_work` unconditionally treated the R5-resolved Worker model (for example the backend-explicit DeepSeek model) as `native_fallback_model` and let the default `free_first` Resource Charter select an admitted free OpenCode CLI as primary, so the explicit backend model was only used after CLI failure; follow-up dispatch, review rework, and dependent launch then kept injecting the persisted auto-CLI `external_runtime` route.
+  - *Decision*: `packages/tofu-core-rs/src/engine/tools/coordination_runtime/delegate_work.rs` suppresses charter auto free-CLI selection whenever an admitted external CLI would override a concrete R5-resolved native Worker model; only authoritative OpenCode free models can be auto-selected (Antigravity and other CLIs stay explicit), and unadmitted hosts keep recording the admission-skip audit entry. `explicit_native_model_overriding_auto_cli` in `coordination_runtime/board_revival.rs` resolves any persisted charter-auto route (`opencode_free_charter_auto`, plus legacy `antigravity_cli_charter_auto`) with a concrete `native_fallback_model` back to that native model on follow-up dispatch, review rework, and dependent launch, clearing `externalRuntime` and emitting `dispatch_route_admission.reason = "explicit_native_model_overrides_auto_cli"`; explicit runtime selections (`opencode_free_pool`, `opencode_authorized_cli_model`, `antigravity_cli_pool`, explicit CLI drivers) stay untouched.
   - *Alternatives considered*: Disabling the Resource Charter free-first pool globally (rejected: it remains valid for Workers without an explicit native model and breaks zero-cost routing); treating the CLI route as authoritative on continuation (rejected: freezes the original automatic override and leaves the explicit native model fallback-only); letting follow-up tool arguments choose any raw model (rejected: violates R5).
 
 ## Verification

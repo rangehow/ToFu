@@ -191,6 +191,7 @@ pub(super) async fn collect_model_supply(
                     read_opencode_free_catalog(&data_dir, owner),
                 );
                 let opencode_cli_installed = opencode_cli_res.unwrap_or(false);
+                let opencode_has_free_models = !opencode_free_models.is_empty();
                 let mut healthy_free = 0usize;
                 let mut cooled_free = 0usize;
                 for mid in &opencode_free_models {
@@ -268,12 +269,14 @@ pub(super) async fn collect_model_supply(
                             },
                         ),
                     ],
-                    tags: vec![
-                        "free".into(),
-                        "opencode".into(),
-                        "cli".into(),
-                        "auto-failover".into(),
-                    ],
+                    tags: {
+                        let mut tags =
+                            vec!["opencode".into(), "cli".into(), "auto-failover".into()];
+                        if opencode_has_free_models {
+                            tags.insert(0, "free".into());
+                        }
+                        tags
+                    },
                     notes: None,
                     source: HubSourceKind::OAuth,
                     managed: false,
@@ -287,8 +290,12 @@ pub(super) async fn collect_model_supply(
                         kind: "open_settings_tab".into(),
                         target: Some("subscriptions".into()),
                     }),
-                    supply_tier: Some(SupplyTier::Free),
-                    free_quota: Some(true),
+                    supply_tier: Some(if opencode_has_free_models {
+                        SupplyTier::Free
+                    } else {
+                        SupplyTier::Subscription
+                    }),
+                    free_quota: opencode_has_free_models.then_some(true),
                     meta: Some(json!({
                         "cli_installed": opencode_cli_installed,
                         "free_models": opencode_free_models,
@@ -321,13 +328,15 @@ pub(super) async fn collect_model_supply(
                     }
                     if cli.driver == "acp" {
                         if personal_cli && !ag_model_ids.is_empty() {
-                            highlights.free_models += ag_model_ids.len();
                             for mid in &ag_model_ids {
                                 supply_units.push(SupplyUnit {
                                     id: format!("antigravity:{mid}"),
                                     label: format!("Antigravity CLI · {mid}"),
                                     provider: "Antigravity (CLI)".into(),
-                                    tier: SupplyTier::Free,
+                                    // Antigravity is an independent authorized
+                                    // non-free CLI path; installation, health,
+                                    // or personal quota never makes it free.
+                                    tier: SupplyTier::Subscription,
                                     runtime: Some("acp".into()),
                                     model_id: Some(mid.clone()),
                                     family: Some("google".into()),
@@ -336,17 +345,13 @@ pub(super) async fn collect_model_supply(
                                     resets_at_ms: None,
                                     expires_at_ms: None,
                                     used_percent: None,
-                                    unit_cost_usd_per_mtok: Some(0.0),
+                                    unit_cost_usd_per_mtok: None,
                                 });
                             }
                         }
                         continue;
                     }
-                    let tier = if cli.has_free_or_cli_quota {
-                        SupplyTier::Free
-                    } else {
-                        SupplyTier::Subscription
-                    };
+                    let tier = SupplyTier::Subscription;
                     supply_units.push(SupplyUnit {
                         id: format!("cli:{}", cli.driver),
                         label: cli.display_name.clone(),
@@ -360,7 +365,7 @@ pub(super) async fn collect_model_supply(
                         resets_at_ms: None,
                         expires_at_ms: None,
                         used_percent: None,
-                        unit_cost_usd_per_mtok: cli.has_free_or_cli_quota.then_some(0.0),
+                        unit_cost_usd_per_mtok: None,
                     });
                     items.push(HubResourceItem {
                         id: format!("cli:{}", cli.driver),
@@ -402,7 +407,7 @@ pub(super) async fn collect_model_supply(
                             target: Some("subscriptions".into()),
                         }),
                         supply_tier: Some(tier),
-                        free_quota: cli.has_free_or_cli_quota.then_some(true),
+                        free_quota: None,
                         meta: Some(json!({
                             "driver": cli.driver,
                             "subscription": cli.subscription,
@@ -604,6 +609,20 @@ mod tests {
                 "model": {"model_id": "gemini-2.5-flash:free"},
             }),
             json!({
+                "offering_id": "off-oc-free",
+                "provider_access_id": "pa-oc",
+                "enabled": true,
+                "service_tier": "free",
+                "free_tier": true,
+                "model": {"model_id": "muse-ember-1.1"},
+            }),
+            json!({
+                "offering_id": "off-oc-unmarked",
+                "provider_access_id": "pa-oc",
+                "enabled": true,
+                "model": {"model_id": "opencode/paid-free-name"},
+            }),
+            json!({
                 "offering_id": "off-or-paid",
                 "provider_access_id": "pa-or",
                 "enabled": true,
@@ -678,12 +697,20 @@ mod tests {
         assert_eq!(ag_provider.tier, SupplyTier::Subscription);
         assert!(!ag_provider.local_only);
 
-        let ag_free = acc
-            .supply_units
-            .iter()
-            .find(|u| u.id == "free_api:local_cli:antigravity:gemini-2.5-flash:free")
-            .expect("antigravity free unit");
-        assert_eq!(ag_free.runtime.as_deref(), Some("local_cli"));
+        assert!(
+            !acc.supply_units.iter().any(|u| {
+                u.tier == SupplyTier::Free
+                    && (u.label.contains("Antigravity") || u.id.contains("local_cli:antigravity"))
+            }),
+            "Antigravity must never be listed as free: {:?}",
+            acc.supply_units
+        );
+        assert!(
+            !acc.supply_units
+                .iter()
+                .any(|u| u.id == "free_api:local_cli:antigravity:gemini-2.5-flash:free"),
+            "Antigravity model-name suffix must not create a free unit"
+        );
 
         let oc_upper = acc
             .supply_units
@@ -692,6 +719,17 @@ mod tests {
             .expect("uppercase local_cli unit");
         assert_eq!(oc_upper.runtime.as_deref(), Some("local_cli"));
         assert_eq!(oc_upper.tier, SupplyTier::Subscription);
+        let oc_free: Vec<&SupplyUnit> = acc
+            .supply_units
+            .iter()
+            .filter(|u| u.id.starts_with("free_api:LOCAL_CLI:Opencode:"))
+            .collect();
+        assert_eq!(
+            oc_free.len(),
+            1,
+            "only the explicitly free-marked OpenCode offering is free: {oc_free:?}"
+        );
+        assert_eq!(oc_free[0].model_id.as_deref(), Some("muse-ember-1.1"));
 
         let vllm = acc
             .supply_units
@@ -733,7 +771,10 @@ mod tests {
             "expected 16 total non-stale enabled offerings, got {:?}",
             or_item.metrics
         );
-        assert_eq!(acc.highlights.free_models, 16);
+        assert_eq!(
+            acc.highlights.free_models, 16,
+            "15 OpenRouter :free offerings + 1 free-marked OpenCode model"
+        );
 
         // Exhausting openrouter's credential marks its provider and all 15 free units cooled.
         let now = 1_800_000_000_000i64;
@@ -749,6 +790,14 @@ mod tests {
         assert_eq!(
             (free_tier.total, free_tier.healthy, free_tier.cooled),
             (16, 1, 15)
+        );
+        assert!(
+            free_tier
+                .sources
+                .iter()
+                .all(|source| !source.contains("Antigravity")),
+            "Antigravity must not appear as a Free waterfall source: {:?}",
+            free_tier.sources
         );
     }
 }

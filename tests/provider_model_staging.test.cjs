@@ -13,8 +13,16 @@ function load(file, imports = {}) {
   return mod.exports;
 }
 const base = 'frontend/src/features/settings/';
+const freePolicy = {exports: {}};
+new Function('module', 'exports', ts.transpileModule(fs.readFileSync(
+  'frontend/src/core/model-free-policy.ts', 'utf8'), {
+  compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022},
+}).outputText)(freePolicy, freePolicy.exports);
+const projection = load(base + 'provider-settings-projection.ts', {
+  '../../core/model-free-policy': freePolicy.exports,
+});
 const {addProviderModels} = load(base + 'provider-model-staging.ts', {
-  './provider-settings-projection': load(base + 'provider-settings-projection.ts'),
+  './provider-settings-projection': projection,
   './provider-connection-staging': load(base + 'provider-connection-staging.ts'),
 });
 

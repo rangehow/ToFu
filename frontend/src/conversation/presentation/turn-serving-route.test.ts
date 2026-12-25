@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createErrorEnvelopePresentation } from '../../error-presentation';
 import { escapeHtml } from '../../html-safety';
 import { normalizeTokenUsage } from '../../token-usage';
 import {
@@ -23,6 +24,62 @@ const vm = await vi.importActual<{
 }>('node:vm');
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '../../../..');
+
+/** Load the production retained-footer renderer with its real fallback cause
+ *  formatting owner, as the composed app runtime provides it. */
+function renderFinishInfoHtml(): (msg: Record<string, unknown>) => string {
+  const finishInfoSource = readFileSync(
+    join(REPO_ROOT, 'frontend/src/runtime/sections/ui/finish_info.js'),
+    'utf8',
+  );
+  const sandbox: Record<string, unknown> = {
+    console,
+    Date,
+    Math,
+    JSON,
+    Object,
+    Array,
+    Map,
+    Set,
+    WeakMap,
+    Number,
+    String,
+    Boolean,
+    RegExp,
+    Error,
+    runtimeScope: Object.create(null),
+    document: { getElementById: () => null, querySelectorAll: () => [] },
+    window: undefined,
+    t: (key: string) => key,
+    Icon: () => '<svg/>',
+    escapeHtml,
+    normalizeTokenUsage,
+    presentTurnReasoningMapping,
+    resolveTurnServingRoute,
+    calcCostCny: () => null,
+    _modelBrand: () => 'gemini',
+    _brandSvg: () => '<svg class="brand"/>',
+    _providerDisplayName: (id: string) => id,
+    fallbackCauseParts: createErrorEnvelopePresentation({
+      translate: ((key: string) => key) as never,
+    }).fallbackCauseParts,
+  };
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(finishInfoSource, sandbox);
+  return sandbox.renderFinishInfo as (msg: Record<string, unknown>) => string;
+}
+
+function legacyRouteSnapshot(model: string, providerId: string) {
+  return {
+    contract_version: 'tofu.route-snapshot/v2', legacy: true, selected_model: null,
+    provider_scoped_selection: null, preferred_provider_id: providerId,
+    actual_model: { creator_id: 'legacy', model_id: model },
+    provider_id: providerId, offering_id: '', deployment_id: '', connection_id: '',
+    credential: null, wire_model_id: model, transitions: [],
+    degradation_reasons: ['legacy_turn_projection'], recorded_at: 0,
+  };
+}
 
 describe('stripModelTransportPrefix', () => {
   it('strips Google models/ transport namespace while keeping vendor prefixes intact', () => {
@@ -154,43 +211,7 @@ describe('resolveTurnServingRoute', () => {
   });
 
   it('renders finish-tag preset without models/ prefix while preserving raw wire id in route tooltip', () => {
-    const finishInfoSource = readFileSync(
-      join(REPO_ROOT, 'frontend/src/runtime/sections/ui/finish_info.js'),
-      'utf8',
-    );
-    const sandbox: Record<string, unknown> = {
-      console,
-      Date,
-      Math,
-      JSON,
-      Object,
-      Array,
-      Map,
-      Set,
-      WeakMap,
-      Number,
-      String,
-      Boolean,
-      RegExp,
-      Error,
-      runtimeScope: Object.create(null),
-      document: { getElementById: () => null, querySelectorAll: () => [] },
-      window: undefined,
-      t: (k: string) => k,
-      Icon: () => '<svg/>',
-      escapeHtml,
-      normalizeTokenUsage,
-      presentTurnReasoningMapping,
-      resolveTurnServingRoute,
-      calcCostCny: () => null,
-      _modelBrand: () => 'gemini',
-      _brandSvg: () => '<svg class="brand"/>',
-      _providerDisplayName: (id: string) => id,
-    };
-    sandbox.window = sandbox;
-    vm.createContext(sandbox);
-    vm.runInContext(finishInfoSource, sandbox);
-    const renderFinishInfo = sandbox.renderFinishInfo as (msg: Record<string, unknown>) => string;
+    const renderFinishInfo = renderFinishInfoHtml();
 
     const html = renderFinishInfo({
       _turnStatus: 'completed',
@@ -214,5 +235,57 @@ describe('resolveTurnServingRoute', () => {
     expect(html).not.toContain('title="Model: models/gemini-3.5-flash-lite"');
     expect(html).not.toContain('> models/gemini-3.5-flash-lite<');
     expect(html).toContain('Actual model: models/gemini-3.5-flash-lite');
+  });
+
+  it('shows the actual native route over a legacy snapshot in the production finish_info footer', () => {
+    const html = renderFinishInfoHtml()({
+      _turnStatus: 'completed',
+      model: 'gemini-4-neon',
+      providerId: 'sub_credit_antigravity',
+      routeSnapshot: legacyRouteSnapshot('gemini-4-neon', 'sub_credit_antigravity'),
+      lastRoundUsage: {
+        round: 2, model: 'gemini-4-neon', resolvedModel: 'deepseek-v4.1-flash',
+        providerId: 'opencode_go', keyName: 'k_ocgo', keyTail: '1234',
+      },
+      usage: { prompt_tokens: 1000, completion_tokens: 100, total_tokens: 1100 },
+    });
+
+    expect(html).toContain('title="Model: deepseek-v4.1-flash"');
+    expect(html).toContain('<span class="finish-tag preset"');
+    expect(html).toContain('<span class="finish-tag route"');
+    expect(html).toContain('opencode_go');
+    expect(html).toContain('••1234');
+    expect(html).toContain('Actual model: deepseek-v4.1-flash');
+    expect(html).not.toContain('gemini-4-neon');
+    expect(html).not.toContain('sub_credit_antigravity');
+  });
+
+  it('keeps the explicit fallback separate from the actual CLI route in the production finish_info footer', () => {
+    const html = renderFinishInfoHtml()({
+      _turnStatus: 'completed',
+      model: 'gemini-4-neon',
+      providerId: 'sub_credit_antigravity',
+      fallbackFrom: 'gemini-4-neon',
+      fallbackModel: 'muse-ember-1.1',
+      fallbackKind: 'quota',
+      fallbackReason: 'quota: You have no credits remaining.',
+      routeSnapshot: legacyRouteSnapshot('gemini-4-neon', 'sub_credit_antigravity'),
+      lastRoundUsage: {
+        round: 2, model: 'muse-ember-1.1', resolvedModel: 'opencode/muse-ember-1.1-free',
+        providerId: 'local_cli:opencode', keyName: 'local_identity', keyTail: '',
+      },
+      usage: { prompt_tokens: 1000, completion_tokens: 100, total_tokens: 1100 },
+    });
+
+    expect(html).toContain('title="Model: opencode/muse-ember-1.1-free"');
+    expect(html).toContain('Provider: local_cli:opencode');
+    expect(html).toContain('Actual model: opencode/muse-ember-1.1-free');
+    expect(html).toContain('finishInfo.fallbackTag');
+    expect(html).toContain('→ muse-ember-1.1');
+    expect(html).toContain('class="finish-tag warn fb-cause"');
+    expect(html).toContain('Quota exhausted');
+    expect(html).toContain('You have no credits remaining.');
+    expect(html).not.toContain('gemini-4-neon');
+    expect(html).not.toContain('sub_credit_antigravity');
   });
 });

@@ -870,6 +870,16 @@ impl LandingQueue {
     /// - `status: "refused" | "replan"` with refusal diagnostics when publication
     ///   is refused or blocked.
     pub fn land_branch(&self, branch: &str, owner: &str, user_id: i64) -> ProjectResult<Value> {
+        self.land_branch_with_options(branch, owner, user_id, &publication::LandOptions::default())
+    }
+
+    pub fn land_branch_with_options(
+        &self,
+        branch: &str,
+        owner: &str,
+        user_id: i64,
+        options: &publication::LandOptions,
+    ) -> ProjectResult<Value> {
         let base = cl_rev(&self.checkout, &self.target, &self.env)?;
         if base.is_empty() {
             return Err(landing_err(format!(
@@ -919,7 +929,13 @@ impl LandingQueue {
         }
         let (verified_top, verified_index) =
             publication::verify_queue_checkout(&self.checkout, &self.env)?;
-        let result = publication::land_verified(&verified_top, &verified_index, branch, &self.env)?;
+        let result = publication::land_verified_with_options(
+            &verified_top,
+            &verified_index,
+            branch,
+            options,
+            &self.env,
+        )?;
         let status = field(&result, "status");
         if status != "replan"
             && field(&result, "reason") != "local edits overlap the landing"

@@ -21,7 +21,7 @@ const USAGE: &str = "\
 tofu-project-cli — pure-Rust project landing, workspace folder preparation, landing-queue, and deterministic delivery CLI
 
 USAGE:
-  tofu-project-cli land <BRANCH> [--into <CHECKOUT>] [--resolution-dir <DIRECTORY>]
+  tofu-project-cli land <BRANCH> [--into <CHECKOUT>] [--resolution-dir <DIRECTORY>] [--skip-verify]
   tofu-project-cli prepare-landing <BRANCH> --resolution-dir <NEW_DIRECTORY> [--into <CHECKOUT>]
   tofu-project-cli prepare-folder <PATH> [--apply | --hash] [--nested-projects shared|versioned] [--shared-folder <DIRECTORY>]
   tofu-project-cli recover-landing [--into <CHECKOUT>]
@@ -54,23 +54,45 @@ fn run_landing(args: &[String]) -> Result<bool, String> {
     };
     let mut checkout = None;
     let mut resolution = None;
-    let mut options = remaining.chunks_exact(2);
-    for pair in &mut options {
-        let slot = match pair[0].as_str() {
-            "--into" => &mut checkout,
-            "--resolution-dir" if command != "recover-landing" => &mut resolution,
+    let mut skip_verify = false;
+    let mut idx = 0usize;
+    while idx < remaining.len() {
+        match remaining[idx].as_str() {
+            "--into" => {
+                let value = remaining
+                    .get(idx + 1)
+                    .ok_or_else(|| "landing option requires a path".to_owned())?;
+                if checkout.replace(std::path::PathBuf::from(value)).is_some() {
+                    return Err("duplicate landing option: --into".into());
+                }
+                idx += 2;
+            }
+            "--resolution-dir" if command != "recover-landing" => {
+                let value = remaining
+                    .get(idx + 1)
+                    .ok_or_else(|| "landing option requires a path".to_owned())?;
+                if resolution
+                    .replace(std::path::PathBuf::from(value))
+                    .is_some()
+                {
+                    return Err("duplicate landing option: --resolution-dir".into());
+                }
+                idx += 2;
+            }
+            "--skip-verify" if command == "land" => {
+                skip_verify = true;
+                idx += 1;
+            }
             option => return Err(format!("unexpected landing option: {option}")),
-        };
-        if slot.replace(std::path::PathBuf::from(&pair[1])).is_some() {
-            return Err(format!("duplicate landing option: {}", pair[0]));
         }
-    }
-    if !options.remainder().is_empty() {
-        return Err("landing option requires a path".into());
     }
     let checkout =
         checkout.map_or_else(|| env::current_dir().map_err(|error| error.to_string()), Ok)?;
     let environment = env::vars().collect();
+    let land_options = publication::LandOptions {
+        verify_cmd: None,
+        skip_verify,
+    };
     let result = match (command, branch, resolution.as_deref()) {
         ("prepare-landing", Some(branch), Some(directory)) => {
             publication::prepare_resolution(&checkout, branch, directory, &environment)
@@ -78,10 +100,16 @@ fn run_landing(args: &[String]) -> Result<bool, String> {
         ("prepare-landing", _, _) => {
             return Err("prepare-landing requires --resolution-dir <new directory>".into())
         }
-        ("land", Some(branch), Some(directory)) => {
-            publication::land_resolved(&checkout, branch, directory, &environment)
+        ("land", Some(branch), Some(directory)) => publication::land_resolved_with_options(
+            &checkout,
+            branch,
+            directory,
+            &land_options,
+            &environment,
+        ),
+        ("land", Some(branch), None) => {
+            publication::land_with_options(&checkout, branch, &land_options, &environment)
         }
-        ("land", Some(branch), None) => publication::land(&checkout, branch, &environment),
         _ => publication::recover(&checkout, &environment),
     }
     .map_err(|error| error.to_json_string())?;

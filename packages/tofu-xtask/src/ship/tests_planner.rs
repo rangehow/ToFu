@@ -857,3 +857,42 @@ fn ship_plan_rebuilds_consumers_for_compiled_in_lib_and_embedded_assets() {
         "expected at least 5 compiled-in lib/ includes, found {checked}"
     );
 }
+
+#[test]
+fn ship_plan_recognizes_settings_panels_styles_and_frontend_build_scripts_as_frontend_paths() {
+    let graph = sample_graph();
+    let live = healthy_live();
+
+    for path in [
+        "static/settings_panels/general.html",
+        "static/styles.css",
+        "static/project-integration.css",
+        "scripts/compose_frontend_runtime.mjs",
+        "scripts/compose_frontend_styles.mjs",
+        "scripts/build_frontend.mjs",
+        "scripts/gen_i18n_contract.mjs",
+        "scripts/frontend_vendor_assets.mjs",
+        "scripts/compose_settings_panels.mjs",
+    ] {
+        assert!(
+            is_frontend_path(path),
+            "expected is_frontend_path({path:?}) == true"
+        );
+        let plan = compute_ship_plan(&graph, &[path.to_owned()], &live, false, false, false);
+        assert_eq!(
+            plan.mode,
+            ShipMode::FrontendOnly,
+            "{path} should trigger FrontendOnly ship mode, not {:?}",
+            plan.mode
+        );
+        assert!(
+            plan.build.frontend && !plan.build.any_rust(),
+            "{path} should rebuild frontend only; got {:?}",
+            plan.build
+        );
+    }
+
+    // Non-frontend scripts must NOT trigger a frontend rebuild.
+    assert!(!is_frontend_path("scripts/deploy_local.sh"));
+    assert!(!is_frontend_path("scripts/check_chassis_guardrails.mjs"));
+}

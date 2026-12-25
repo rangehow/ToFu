@@ -20,7 +20,7 @@
 #    make clippy        — cargo clippy --workspace --all-targets
 #    make healthcheck   — Rust `tofu healthcheck`
 #    make stop          — Rust `tofu ctl stop`
-#    make ci            — fmt, maps/docs/contracts, and full workspace tests
+#    make ci            — fmt, maps/docs/contracts/guardrails, full Rust + frontend tests
 # ═══════════════════════════════════════════════════════════════
 
 CARGO ?= cargo
@@ -322,7 +322,7 @@ healthcheck: ## Run the Rust healthcheck
 stop: ## Stop the running Tofu server through the Rust manager
 	$(TOFU) ctl stop
 
-ci: fmt check-rust-locks package-map-check docs-paths-check architecture-check guardrails-check contracts-check test-full ## Run formatting, lock/map/doc/contract/guardrail gates and full workspace tests
+ci: fmt check-rust-locks package-map-check docs-paths-check architecture-check guardrails-check contracts-check test-full test-frontend ## Run formatting, lock/map/doc/contract/guardrail gates, full workspace tests, and frontend verification
 
 smoke: ## Rust smoke tests
 	$(CARGO) test --workspace --locked --offline -- smoke

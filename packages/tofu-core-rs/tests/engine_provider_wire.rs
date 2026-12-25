@@ -4278,6 +4278,37 @@ fn stream_decode_classifies_provider_finish_reasons_instead_of_opaque_internal_e
 }
 
 #[test]
+fn repetition_finish_reason_is_an_abnormal_drop_not_a_replay_refusal() {
+    // vLLM repetition detection ends an OpenAI-compatible stream with
+    // finish_reason="repetition" (normally in the same chunk as the last text).
+    // It is a real non-success provider termination, not a replay-metadata
+    // defect: preserve the provider's finish reason and settle it as an
+    // abnormal drop instead of an opaque internal refusal.
+    let body = frame(json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"content": "looping text"},
+            "finish_reason": "repetition"
+        }]
+    })) + "data: [DONE]\n\n";
+    for report in [
+        stream_decoded_for(Protocol::OpenAi, "deepseek-v4.1-flash-1214", body.clone()),
+        decoded(body),
+    ] {
+        assert!(
+            matches!(
+                &report.outcome,
+                ProviderOutcome::Dropped { ref partial_text, ref detail }
+                    if partial_text == "looping text"
+                        && detail.contains("finish_reason=repetition")
+            ),
+            "{:?}",
+            report.outcome
+        );
+    }
+}
+
+#[test]
 fn stream_decode_accepts_tool_call_caller_and_replays_gemini_extra_content_without_cross_protocol_leakage(
 ) {
     // 1. OpenAI-compat tool_calls with `caller: null`, `caller: {"type":"direct"}`, and `caller: {"type":"program"}`.

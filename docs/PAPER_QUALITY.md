@@ -169,7 +169,7 @@ Wide booktabs comparisons flag repeated timing units on uncertainty estimates. M
 **Problem:** The paper project showcase showed compile state, check counts and review scores as separate fragments, so the user could not see at a glance whether each paper in a multi-paper project is realistically submittable to its target venue, what the simulated review said, what blocks submission, or what to do next. A deadline-sensitive user may still choose to "force submit" (投炸弹), but that choice must be recorded explicitly without rewriting the honest red/amber score.
 
 **Decision:**
-- `packages/tofu-paper/src/project_overview.rs` projects one `submission_readiness` record per manuscript (`PaperManuscriptOverview.submission_readiness`, plus `PaperBriefSummary.verdict` / `PaperProjectSummary.verdict` in the compact project list). It carries target `venue`/`year`, `verdict` (`green|amber|red|unknown`), `reasons`, `blocking_gaps`, `next_actions`, `gate_summary`, `venue_policy`, `simulated_review` and `user_override`.
+- `packages/tofu-paper/src/project_overview.rs` projects one `submission_readiness` record per manuscript (`PaperManuscriptOverview.submission_readiness`, plus per-manuscript `PaperBriefSummary.verdict` / aggregated `PaperProjectSummary.verdict` in the compact project list). It carries target `venue`/`year`, `verdict` (`green|amber|red|unknown`), `reasons`, `blocking_gaps`, `next_actions`, `gate_summary`, `venue_policy`, `simulated_review` and `user_override`. `PaperProjectSummary.verdict` is the worst verdict across all manuscripts in the project (`red > amber > unknown > green`) via `aggregate_submission_verdicts`; `unknown`/empty verdicts never pass, a `green` claim with blocking gaps is downgraded to `amber` (`effective_submission_verdict`), and the fast summary path and full-overview `summarize_paper_project` agree. Completeness blocking errors (missing appendix / experiment evidence, body fill, section anatomy) survive the general blocking-gap budget so they are never omitted from `blocking_gaps` or `next_actions`.
 - Every verdict is deterministic from existing gates, with no invented numbers: source/LaTeX/review blocker and warning counts (`check_health`), the pinned venue-policy gate (`tofu_research::research::venue::audit_venue_conformance` on `.tofu_paper_meta.json` venue/stage/paper_type + TeX sources and compile log), and the `paper_review` receipt/cached review (`review_score`, `review_summary`, `decision`, weaknesses). `simulated_review` is always `simulated: true` and names its source (`paper_review_receipt` or `cached_paper_review`).
 - Verdict rules: `unknown` when no evaluation signal exists (no source checks, no review, no venue gate); `red` on any blocking check error, compile error, venue-policy error, or `reject`/`borderline_reject` review decision; `amber` when evaluated and not red but warnings exist, the venue policy failed/unverified, no target venue is set, or the review requests changes/needs confirmation; `green` only when source checks passed with zero blockers and warnings, the venue-policy gate passed cleanly, and the review does not request revision. A missing target venue or missing venue gate is never green.
 - User override persistence is `.tofu/paper_submission_overrides.json` (schema `tofu.paper.submission-override/v1`), keyed by manuscript id with `{force_submit, reason, updated_at_ms}`. `POST /api/v4/projects/{project_id}/paper-submission-override` requires a non-empty reason for `force_submit: true` and clears an entry when `force_submit: false`; the overview watches this file so its cache invalidates on change. The override is surfaced as `user_override` and added to `reasons`/`next_actions`, while `verdict` stays the honest gate-derived value.
@@ -412,7 +412,20 @@ unbiased multi-model CCF-A acceptance or non-linear rollback / restart-from-scra
 - **Unified readiness & prose lint**: `project_overview.rs` projects verified
   `.tofu/paper_panel_review.json` into `SubmissionReadiness.multi_model_panel`,
   fixes `apply_manuscript_review` decision extraction, and feeds `.aux` into
-  `compute_venue_gate`. `writing_craft::lint_academic_prose` additionally flags
+  `compute_venue_gate`. A panel receipt is version- and venue-bound: it applies
+  only when its `pdf_sha256` matches the live PDF, the source is not newer than
+  that PDF (`pdf_is_stale=false`), `manuscript_rel_path` identifies the current
+  manuscript, its venue matches the resolved target family/year, and its
+  consensus decision is recognized and internally coherent (accepted requires a
+  positive normalized decision, unbiased multi-model independence with ≥2
+  models/families, empty gaps, zero fatal flaws, zero rejecting reviewers).
+  Four-digit and two-digit/apostrophe editions (`ICML 2026` / `ICML'26`,
+  `AAAI 2027` / `AAAI-27`) normalize to the same year, and `meta.year` supplies
+  the target edition when the venue label omits it; a stale venue year never
+  verifies. Unknown decisions, wrong-manuscript/legacy empty-identity receipts,
+  and stale receipts never verify; full and summary analysis apply the same
+  review fields, including the panel-overridden `review_score` on the compact
+  project summary. `writing_craft::lint_academic_prose` additionally flags
   leaked lab-notebook tags (`[MS1]`, `[AUD §4]`), repo `file:line` references,
   and oversized `>261` printed-word or `\textbf`-spammed abstracts.
 

@@ -6416,6 +6416,50 @@ pub(in crate::engine::serve) mod mock_storage_tests {
     }
 
     #[test]
+    fn recover_crashed_running_attempt_refuses_missing_pid_live_registry_attempt() {
+        // 缺PID + suspended + attempt running, but attempt is still live in this
+        // process registry: real in-flight must NOT be prematurely retired.
+        let mock = MockStorage::start("no-pid-live-registry", |req, _| {
+            panic!(
+                "live missing-PID attempt must not touch storage, got {}",
+                req.operation
+            );
+        });
+        let _live_guard = mock
+            .ctx()
+            .registry
+            .register(crate::engine::resident::ActiveTurnRegistration {
+                owner_user_id: 7,
+                task_id: "task-nopid-live".into(),
+                conversation_id: "conv-1".into(),
+                turn_id: "turn-1".into(),
+                attempt_id: "att-nopid-live".into(),
+                status: "running".into(),
+                cancel: CancelToken::new(),
+                pid: Some(std::process::id()),
+            })
+            .unwrap();
+        assert!(mock.ctx().registry.has_live_attempt("att-nopid-live"));
+        recover_crashed_running_attempt(
+            mock.ctx(),
+            &json!({"status": "suspended"}),
+            "task-nopid-live",
+            &WorkerClaim {
+                worker_id: "w-1".into(),
+                fencing_token: 3,
+            },
+            &json!({
+                "attemptId": "att-nopid-live",
+                "status": "running",
+                "config": {}
+            }),
+            "conv-1",
+            "turn-1",
+            "att-nopid-live",
+        );
+    }
+
+    #[test]
     fn retire_dead_external_runtime_attempt_advertises_only_regenerate_without_checkpoint() {
         let saw_options = Arc::new(Mutex::new(Vec::<Value>::new()));
         let saw_options_w = Arc::clone(&saw_options);

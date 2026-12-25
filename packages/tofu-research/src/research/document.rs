@@ -4106,6 +4106,155 @@ Latency is 12.3 ms.
     }
 
     #[test]
+    fn compile_log_parser_rejoins_real_width_key_continuation_starting_package_delta() {
+        for (width, log) in [
+            (
+                60usize,
+                include_str!(
+                    "../../tests/fixtures/compile_logs/pdflatex_label_package_delta_max_print_line_60.log.txt"
+                ),
+            ),
+            (
+                79usize,
+                include_str!(
+                    "../../tests/fixtures/compile_logs/pdflatex_label_package_delta_max_print_line_79.log.txt"
+                ),
+            ),
+            (
+                100usize,
+                include_str!(
+                    "../../tests/fixtures/compile_logs/pdflatex_label_package_delta_max_print_line_100.log.txt"
+                ),
+            ),
+            (
+                120usize,
+                include_str!(
+                    "../../tests/fixtures/compile_logs/pdflatex_label_package_delta_max_print_line_120.log.txt"
+                ),
+            ),
+        ] {
+            let key = format!("{}Package delta", "k".repeat(width - 26));
+            assert!(
+                log.lines()
+                    .any(|line| line.len() == width
+                        && line.starts_with("LaTeX Warning: Reference `")),
+                "width {width}: fixture must wrap exactly after the repeated key prefix"
+            );
+            assert!(
+                log.contains("Package delta' on page 1 undefined"),
+                "width {width}: continuation line must start with Package delta"
+            );
+            let parsed = parse_compile_logs(log, None, None);
+            assert_eq!(
+                string_list(&parsed["undefined_references"]),
+                vec![key],
+                "width {width}: {parsed}"
+            );
+            assert_eq!(parsed["parse_uncertain"], false, "width {width}: {parsed}");
+            assert_eq!(parsed["clean"], false, "width {width}: {parsed}");
+        }
+    }
+
+    #[test]
+    fn compile_log_parser_adjacent_real_record_not_swallowed_by_package_delta_key() {
+        for width in [60usize, 79, 100, 120] {
+            let first = format!("LaTeX Warning: Reference `{}", "k".repeat(width - 26));
+            assert_eq!(first.len(), width);
+            let next_ref =
+                "LaTeX Warning: Reference `real' on page 1 undefined on input line 6.";
+
+            // A real warning record after the truncated line must stay separate.
+            let package_warning =
+                "Package natbib Warning: Citation `foo' on page 1 undefined on input line 5.";
+            let log = format!(
+                "This is pdfTeX, Version 3.141592653\n{first}\n{package_warning}\n{next_ref}\n"
+            );
+            let parsed = parse_compile_logs(&log, None, None);
+            assert_eq!(
+                string_list(&parsed["undefined_references"]),
+                vec!["real".to_string()],
+                "width {width}: {parsed}"
+            );
+            assert_eq!(
+                string_list(&parsed["undefined_citations"]),
+                vec!["foo".to_string()],
+                "width {width}: {parsed}"
+            );
+            assert_eq!(parsed["parse_uncertain"], true, "width {width}: {parsed}");
+            assert_eq!(parsed["clean"], false, "width {width}: {parsed}");
+
+            // A different package record is not a key continuation either.
+            let package_record = "Package delta Warning: unrelated package diagnostic";
+            let log = format!(
+                "This is pdfTeX, Version 3.141592653\n{first}\n{package_record}\n{next_ref}\n"
+            );
+            let parsed = parse_compile_logs(&log, None, None);
+            assert_eq!(
+                string_list(&parsed["undefined_references"]),
+                vec!["real".to_string()],
+                "width {width}: {parsed}"
+            );
+            assert_eq!(parsed["parse_uncertain"], true, "width {width}: {parsed}");
+            assert_eq!(parsed["clean"], false, "width {width}: {parsed}");
+            for key in string_list(&parsed["undefined_references"]) {
+                assert!(!key.contains("Package"), "{key}");
+                assert!(!key.contains("kkkk"), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn compile_log_parser_marks_eof_truncated_warning_headers_uncertain() {
+        for (label, log) in [
+            (
+                "reference",
+                include_str!(
+                    "../../tests/fixtures/compile_logs/synthetic_eof_truncated_reference_header.log.txt"
+                ),
+            ),
+            (
+                "citation",
+                include_str!(
+                    "../../tests/fixtures/compile_logs/synthetic_eof_truncated_citation_header.log.txt"
+                ),
+            ),
+            (
+                "label",
+                include_str!(
+                    "../../tests/fixtures/compile_logs/synthetic_eof_truncated_label_header.log.txt"
+                ),
+            ),
+            (
+                "natbib citation",
+                include_str!(
+                    "../../tests/fixtures/compile_logs/synthetic_eof_truncated_natbib_citation_header.log.txt"
+                ),
+            ),
+            (
+                "midline reference",
+                include_str!(
+                    "../../tests/fixtures/compile_logs/synthetic_eof_truncated_midline_reference_header.log.txt"
+                ),
+            ),
+        ] {
+            assert!(!log.ends_with(' '), "{label}: fixture must end without a space");
+            let parsed = parse_compile_logs(log, None, None);
+            assert_eq!(parsed["parse_uncertain"], true, "{label}: {parsed}");
+            assert_eq!(parsed["clean"], false, "{label}: {parsed}");
+            assert!(string_list(&parsed["undefined_references"]).is_empty());
+            assert!(string_list(&parsed["undefined_citations"]).is_empty());
+            assert!(string_list(&parsed["duplicate_labels"]).is_empty());
+        }
+
+        // Ordinary prose that merely ends with the same words is not uncertain.
+        let prose = "This is pdfTeX, Version 3.141592653\n\
+                     ordinary prose ending with LaTeX Warning: Reference\n";
+        let parsed = parse_compile_logs(prose, None, None);
+        assert_eq!(parsed["parse_uncertain"], false, "{parsed}");
+        assert_eq!(parsed["clean"], true, "{parsed}");
+    }
+
+    #[test]
     fn bib_years_corpus_blocks_volume_and_page_numbers_from_sourcing_prose_metrics() {
         let bib = "@inproceedings{li2024,\n  title={SnapKV},\n  author={Li, Yuhong},\n  volume={37},\n  pages={120--145},\n  year={2024}\n}\n";
         let years_only = extract_bib_years_corpus(bib);

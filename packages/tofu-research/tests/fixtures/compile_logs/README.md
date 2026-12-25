@@ -20,6 +20,7 @@ fixtures cover several widths.
 | `latexmk_partial_long_keys.log.txt` | `latexmk -pdf` + BibTeX, default 79 | multi-pass transcript whose final pass still warns only the permanently unresolved wrapped ref/citation keys |
 | `latexmk_max_print_line_100_resolved.log.txt` | `max_print_line=100 latexmk -pdf` + BibTeX | clean final-pass convergence at a non-default width |
 | `latexmk_max_print_line_100_partial.log.txt` | `max_print_line=100 latexmk -pdf` + BibTeX | final-pass wrapped warnings at a non-default width |
+| `pdflatex_label_package_delta_max_print_line_{60,79,100,120}.log.txt` | `max_print_line=<w> pdflatex` on `\ref{k*(w-26)Package delta}` | real TeX wraps exactly after the `k*(w-26)` key prefix, so the continuation line begins `Package delta'...`; a key may legitimately continue with a line that starts `Package ` and must be rejoined exactly |
 
 Key shapes: numeric keys repeat `0123456789`; author-year keys are
 `smith2020` plus cycling `a..z`, both truncated to the requested length.
@@ -67,3 +68,11 @@ file-stack token sequence (`(`path / `)`), never arbitrary prose.
 | `synthetic_midline_long_keys_wrapped_79.log.txt` | synthetic, 79-col hard wrap | mid-line long reference key and natbib citation key crossing the 79-col boundary |
 | `synthetic_midline_adjacent_records_79.log.txt` | synthetic, 79-col hard wrap | truncated mid-line warning followed by a wrapped warning record; next record must survive and the truncated line makes the log uncertain |
 | `synthetic_ordinary_text.log.txt` | synthetic, ordinary transcript text | parentheses/file tokens and prose mentioning `Warning:` must stay clean and must not be stitched into keys |
+| `synthetic_eof_truncated_{reference,citation,label,natbib_citation}_header.log.txt` | synthetic, EOF truncation | log ends exactly at `LaTeX Warning: Reference`, `LaTeX Warning: Citation`, `LaTeX Warning: Label`, or `Package natbib Warning: Citation` with no trailing space; must be uncertain and never clean |
+| `synthetic_eof_truncated_midline_reference_header.log.txt` | synthetic, EOF truncation after file token | same truncation immediately after `(./main.tex `; must be uncertain and never clean |
+
+The EOF-truncated header fixtures model a cut-off external log file; standard
+TeX completes the warning line, so this is a synthetic truncation boundary.
+Keys may contain spaces (`\label{a b}` is legal and real `pdflatex` emits the
+space verbatim), which is why the real `pdflatex_label_package_delta_*`
+fixtures legitimately have a continuation line starting with `Package `.

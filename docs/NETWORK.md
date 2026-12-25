@@ -250,14 +250,24 @@ The lost pooled connection is evicted, the provider result carries the
 policy settles it as a terminal `delivery_unknown` failure (`Dropped`, never
 `Resend`, `RetryTurn`, or `RetryOnFallback`). Only a provably
 `TransportFailure::NotDelivered` failure (no request byte reached the
-provider, or the request body/END_STREAM was not completed) is eligible for
-replay. Once a response status/headers arrive, received HTTP responses keep
-the provider's domain policy; streamed output is never replayed, and a
-response-stream read failure after delivery carries the same
-delivery-unknown marker. Connection-setup failures remain eligible for
-failover. An HTTP 403 carrying the structured provider code `RegionError` ends
-the current dispatch before credential rotation or connection recovery. An
-ordinary account-level rejection retains its existing failover behavior.
+provider, the request body/END_STREAM was not completed, or HTTP/2 remote
+`GOAWAY` / `RST_STREAM(REFUSED_STREAM)` proved per RFC 9113 §6.8/§8.1.4 that
+no application processing occurred) is eligible for pre-head replay. Once a
+response status/headers arrive, delivery is known rather than
+`delivery_unknown`: non-200 error responses keep the provider's HTTP status
+policy even if the error body truncates; an HTTP 200 stream whose completion
+frame already arrived finishes cleanly even if trailing socket teardown drops;
+and an incomplete HTTP 200 stream aborted mid-flight (such as HTTP/2
+`RST_STREAM(INTERNAL_ERROR)` or TLS/TCP reset) classifies as
+`TransportFailure::StreamAborted` (never `provider_delivery_unknown`).
+Non-metered `StreamAborted` drops with zero emitted output retry/fail over
+within the provider's bounded budget, while streams that already emitted
+partial output are never replayed by the provider and enter `Session`'s
+continuation-prefix / `premature_close` recovery. Connection-setup failures
+remain eligible for failover. An HTTP 403 carrying the structured provider code
+`RegionError` ends the current dispatch before credential rotation or
+connection recovery. An ordinary account-level rejection retains its existing
+failover behavior.
 
 Machine-egress listener registration remains a separate lifecycle operation.
 The callback and transport tests use only loopback TCP.

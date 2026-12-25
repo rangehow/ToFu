@@ -194,3 +194,27 @@ describe('batch header operation counts', () => {
     expect(header.renderBadgeHtml({ toolName: 'edit_file', status: 'error' }, {})).toContain('tool.failed');
   });
 });
+
+describe('missing tool call details', () => {
+  it.each([
+    { toolName: 'external_tool', query: '$', status: 'searching' },
+    { toolName: 'external_tool', query: ' $ ', status: 'done', toolContent: 'recorded output' },
+    { toolName: 'external_tool', query: '', status: 'done', toolContent: 'recorded output' },
+  ])('replaces a prompt-only or absent ACP title with explicit missing details: %j', round => {
+    expect(header.queryText(round)).toBe('tool.detailsUnavailable');
+  });
+
+  it.each([
+    { toolName: 'run_command', query: '{"command":"ls -la"}', status: 'done' },
+    { toolName: 'code_exec', query: '{"code":"return 1;"}', status: 'searching' },
+    { toolName: 'run_command', query: '$', status: 'done' },
+    { toolName: 'code_exec', query: '', status: 'searching' },
+  ])('replaces missing or serialized command evidence with an explicit hint: %j', round => {
+    expect(header.queryText(round)).toBe('toolCommandExecution.commandUnavailable');
+  });
+
+  it('keeps real recorded native queries and non-shell ACP titles', () => {
+    expect(header.queryText({ toolName: 'run_command', query: '$ cargo test' })).toBe('$ cargo test');
+    expect(header.queryText({ toolName: 'external_tool', query: 'Read repository' })).toBe('Read repository');
+  });
+});

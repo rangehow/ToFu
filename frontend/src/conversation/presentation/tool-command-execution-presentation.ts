@@ -14,6 +14,7 @@ import { safeImageSource } from './image-source-policy';
 import { commandCardContextHtml, commandCardDescriptionHtml, commandCardFoldChipHtml } from './command-card-chrome';
 import {
   record, field, stringField, boundedCommandText as boundedText,
+  commandFromQuery, recordedCommandText,
   type UnknownRecord, type BoundedTextSlice as BoundedText,
 } from './tool-payload-values';
 import { plainToolStatus } from './tool-round-presentation';
@@ -277,12 +278,35 @@ export function createToolCommandExecutionPresentation(
    * first line is shown: the open command pane remains the exact evidence.
    * Leading `cd <dir> &&` setup is skipped: as a label it repeats one long
    * path on every row and pushes the actual work past the clamped line. */
-  function intentHtml(description: BoundedText, command: BoundedText): string {
+  function intentHtml(
+    description: BoundedText,
+    command: BoundedText,
+    commandAvailable: boolean,
+  ): string {
     if (description.value) return commandCardDescriptionHtml(description.value);
-    const raw = command.value.trim().replace(/^\$\s+/, '');
+    if (!commandAvailable) {
+      return `<span class="ptool-cmd-desc-inline ptool-cmd-unavailable">${escapeHtmlText(
+        translate('tool.detailsUnavailable'),
+      )}</span>`;
+    }
+    const raw = command.value.trim();
     const firstLine = (raw.replace(LEADING_CD_SETUP, '') || raw).split('\n', 1)[0];
     if (!firstLine) return '';
     return `<span class="ptool-cmd-desc-inline ptool-cmd-desc-command">${escapeHtmlText(firstLine)}</span>`;
+  }
+
+  function commandPaneHtml(
+    command: BoundedText,
+    argumentsProjection: CommandArgumentsProjection,
+    collapsible: boolean,
+    commandLimitHtml: string,
+  ): string {
+    if (!command.value) {
+      return `<div class="ptool-cmd-missing ptool-result-trunc" role="note">${escapeHtmlText(
+        translate('toolCommandExecution.commandUnavailable'),
+      )}</div>`;
+    }
+    return `<pre class="ptool-cmd-code${collapsible ? ' ptool-cmd-collapsible' : ''}"><code>${workingDirectoryHtml(argumentsProjection)}$ ${escapeHtmlText(command.value)}</code></pre>${commandLimitHtml}`;
   }
 
   /* One explicit fold chip per collapsible pane (owner call 2026-09-05:
@@ -342,11 +366,12 @@ export function createToolCommandExecutionPresentation(
   ): string {
     if (!commandRound(round)) return '';
     const argumentsProjection = projectArguments(field(round, 'toolArgs'));
-    const rawQuery = stringField(round, 'query').replace(/^\$\s+/, '');
     const command = boundedText(
-      argumentsProjection.command.value || rawQuery,
+      recordedCommandText(argumentsProjection.command.value)
+        || commandFromQuery(stringField(round, 'query')),
       COMMAND_UNITS,
     );
+    const commandAvailable = Boolean(command.value);
     const description = argumentsProjection.description;
     const key = interactionKey(round);
     const collapsible = Boolean(key && command.value) || commandIsCollapsible(command, description);
@@ -387,11 +412,11 @@ export function createToolCommandExecutionPresentation(
     return `<div class="ptool-cmd-block ptool-cmd-running${bodyOpen ? ' cmd-open' : ''}"${collapsible ? ` data-cmd-key="${escapeHtmlText(key)}"` : ''} data-progress-status="${escapeHtmlText(progressStatus)}">
            <div class="ptool-cmd-header">
              <span class="ptool-cmd-icon">${header.iconHtml}</span>
-             ${intentHtml(description, command)}
+             ${intentHtml(description, command, commandAvailable)}
              <div class="ptool-cmd-meta"><span class="ptool-cmd-identity">${commandCardContextHtml('terminal', translate)}${header.rootPillHtml}${grepInterceptBadgeHtml()}</span>
              <span class="ptool-cmd-right">${collapsible ? foldChipHtml('cmd', bodyOpen) : ''}${header.interruptHtml}<span class="ptool-cmd-verdict">${statusLabel ? `<span class="ptool-cmd-label">${escapeHtmlText(statusLabel)}</span>` : ''}${header.timerHtml}<span class="ptool-spinner"></span></span></span></div>
            </div>${argumentsLimitHtml}${descriptionLimitHtml}
-           <pre class="ptool-cmd-code${collapsible ? ' ptool-cmd-collapsible' : ''}"><code>${workingDirectoryHtml(argumentsProjection)}$ ${escapeHtmlText(command.value)}</code></pre>${commandLimitHtml}
+           ${commandPaneHtml(command, argumentsProjection, collapsible, commandLimitHtml)}
            ${qrStripHtml(round)}${liveOutputHtml}
          </div>`;
   }
@@ -408,11 +433,13 @@ export function createToolCommandExecutionPresentation(
     const lazyReference = field(round, '_snapshotToolResult');
     const nativeOutput = Boolean(lazyReference || field(round, '_displayToolResultReference'));
     const argumentsProjection = projectArguments(field(round, 'toolArgs'));
-    const command = boundedText(firstDefinedString(
-      field(metadata, 'command'),
-      argumentsProjection.command.value || undefined,
-      field(round, 'query'),
-    ), COMMAND_UNITS);
+    const command = boundedText(
+      recordedCommandText(firstDefinedString(field(metadata, 'command')))
+        || recordedCommandText(argumentsProjection.command.value)
+        || commandFromQuery(stringField(round, 'query')),
+      COMMAND_UNITS,
+    );
+    const commandAvailable = Boolean(command.value);
     const description = boundedText(firstDefinedString(
       field(metadata, 'description'),
       argumentsProjection.description.value,
@@ -543,11 +570,11 @@ export function createToolCommandExecutionPresentation(
     return `<div class="ptool-cmd-block ${statusClassName}${bodyOpen ? ' cmd-open' : ''}${hasOutput ? ' ptool-cmd-hasoutput' : ''}${outputOpen ? ' output-open' : ''}" data-rn="${escapeHtmlText(field(round, 'roundNum'))}"${collapsible ? ` data-cmd-key="${escapeHtmlText(key)}"` : ''}${hasOutput ? ` data-output-key="${escapeHtmlText(key)}"` : ''}>
          <div class="ptool-cmd-header">
            <span class="ptool-cmd-icon">${header.iconHtml}</span>
-           ${intentHtml(description, command)}
+           ${intentHtml(description, command, commandAvailable)}
            <div class="ptool-cmd-meta"><span class="ptool-cmd-identity">${commandCardContextHtml('terminal', translate)}${header.rootPillHtml}${grepInterceptBadgeHtml()}</span>
            <span class="ptool-cmd-right">${collapsible ? foldChipHtml('cmd', bodyOpen) : ''}${hasOutput ? foldChipHtml('output', outputOpen) : ''}${header.rightControlsHtml}<span class="ptool-cmd-verdict"><span class="ptool-cmd-status">${escapeHtmlText(statusLabel)}</span></span></span></div>
          </div>${argumentsLimitHtml}${descriptionLimitHtml}
-         <pre class="ptool-cmd-code${collapsible ? ' ptool-cmd-collapsible' : ''}"><code>${workingDirectoryHtml(argumentsProjection)}$ ${escapeHtmlText(command.value)}</code></pre>${commandLimitHtml}
+         ${commandPaneHtml(command, argumentsProjection, collapsible, commandLimitHtml)}
          ${qrStripHtml(metadata)}${outputHtml}
        </div>`;
   }

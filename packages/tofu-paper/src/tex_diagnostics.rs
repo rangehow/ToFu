@@ -377,11 +377,11 @@ pub fn overfull_diagnostics(
 // ── Academic source & PDF quality checks (packages/tofu-paper/src) ────────────
 
 const MAX_ROWS: usize = 64;
-const MAX_ROWS_PER_RULE: usize = 16;
+pub(crate) const MAX_ROWS_PER_RULE: usize = 16;
 const DPI_WARNING: i64 = 200;
 const DPI_ERROR: i64 = 120;
 
-fn strip_tex_comments(raw: &str) -> String {
+pub(crate) fn strip_tex_comments(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     let mut prev: Option<char> = None;
@@ -402,7 +402,7 @@ fn strip_tex_comments(raw: &str) -> String {
     out
 }
 
-fn line_at(text: &str, byte_pos: usize) -> i64 {
+pub(crate) fn line_at(text: &str, byte_pos: usize) -> i64 {
     let end = byte_pos.min(text.len());
     text[..end].bytes().filter(|&b| b == b'\n').count() as i64 + 1
 }
@@ -453,15 +453,15 @@ fn float_begin_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\\begin\{(figure\*?|table\*?)\}").expect("static regex"))
 }
 
-struct FloatBlock<'a> {
-    env: &'a str,
-    full_start: usize,
-    full_end: usize,
+pub(crate) struct FloatBlock<'a> {
+    pub(crate) env: &'a str,
+    pub(crate) full_start: usize,
+    pub(crate) full_end: usize,
     body_start: usize,
-    body: &'a str,
+    pub(crate) body: &'a str,
 }
 
-fn find_float_blocks(text: &str) -> Vec<FloatBlock<'_>> {
+pub(crate) fn find_float_blocks(text: &str) -> Vec<FloatBlock<'_>> {
     let mut blocks = Vec::new();
     let mut cursor = 0usize;
     while cursor < text.len() {
@@ -495,7 +495,7 @@ fn find_float_blocks(text: &str) -> Vec<FloatBlock<'_>> {
     blocks
 }
 
-fn label_re() -> &'static Regex {
+pub(crate) fn label_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\\label\s*\{([^{}\s]+)\}").expect("static regex"))
 }
@@ -878,7 +878,7 @@ fn layout_usepackage_re() -> Option<&'static Regex> {
         .as_ref()
 }
 
-fn layout_token_re() -> Option<&'static Regex> {
+pub(crate) fn layout_token_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         opt_regex(concat!(
@@ -964,7 +964,7 @@ fn normalize_tex_lookup_key(path: &str) -> String {
     stripped.to_ascii_lowercase()
 }
 
-fn is_standalone_tex_source(stripped: &str) -> bool {
+pub(crate) fn is_standalone_tex_source(stripped: &str) -> bool {
     layout_documentclass_re()
         .and_then(|re| re.captures(stripped))
         .and_then(|c| c.get(2))
@@ -1185,7 +1185,7 @@ fn resolve_doc_index(
     None
 }
 
-fn path_looks_appendix(path: &str) -> bool {
+pub(crate) fn path_looks_appendix(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.split('/').any(|seg| {
         seg.contains("appendix")
@@ -2777,9 +2777,9 @@ pub fn run_pure_source_checks(tex_files: &[(String, String)], extra_rows: &[Valu
         all_rows.extend(rows.into_iter().take(MAX_ROWS_PER_RULE));
     }
 
-    // 13. Human-readability & layout QA checks (figure balance, skinny/consecutive tables)
+    // 13. Human-readability & layout QA checks (figure balance, tables, table readability)
     all_rows.extend(layout_quality_rows(tex_files));
-
+    all_rows.extend(crate::table_readability::table_readability_rows(tex_files));
     all_rows.sort_by(|a, b| {
         let sa = severity_rank(a.get("severity").and_then(Value::as_str).unwrap_or(""));
         let sb = severity_rank(b.get("severity").and_then(Value::as_str).unwrap_or(""));

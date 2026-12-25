@@ -233,6 +233,12 @@ pub struct RuntimeOptions<'a> {
     /// Optional compiled ledger view prefetched concurrently in Group B so
     /// `prepare_ledger` skips a duplicate `turn.ledger.compile_view` RPC.
     pub precompiled_ledger_view: Option<super::ports::CompiledRoundContext>,
+    /// Exact count of prior-turn `Role::Tool` messages present in the initial
+    /// `messages` prefix. `Some(n)` is supplied by checkpoint adoption so
+    /// multi-hop resumes preserve the Turn's exact baseline; `None` infers the
+    /// count from `messages` on fresh Attempts (`resumed_accepted_model.is_none()`)
+    /// and defaults to `0` on resumed Attempts without an explicit count.
+    pub prior_turn_tool_count: Option<usize>,
 }
 
 impl RuntimeOptions<'_> {
@@ -424,6 +430,13 @@ struct Loop<'a> {
     /// the `Arc` list (refcounts) instead of deep-cloning every message.
     /// Materialized into `trace.messages` once at return.
     history: Vec<std::sync::Arc<Message>>,
+    /// Number of `Role::Tool` messages in `self.history` originating from
+    /// prior completed Turns (e.g. hydrated from the compiled L0 context
+    /// ledger at Turn startup), excluded from `resumeWitness.toolRoundCount`.
+    prior_turn_tool_count: usize,
+    /// Call IDs of the initial prior-turn `Role::Tool` messages so non-ledger
+    /// mid-turn compaction of `self.history` keeps `prior_turn_tool_count` exact.
+    prior_turn_tool_call_ids: std::collections::HashSet<String>,
     turn_retries: u32,
     stall_nudges: u32,
     /// Recovered presentation and answers vetoed by an intent-stall nudge.
@@ -543,6 +556,26 @@ pub fn run_with_runtime(
         runtime.fallback_disabled,
         runtime.fallback_429_max_override,
     );
+    let prior_turn_tool_count = match runtime.prior_turn_tool_count {
+        Some(count) => count,
+        None if config.resumed_accepted_model.is_none() => {
+            messages.iter().filter(|m| m.role == Role::Tool).count()
+        }
+        None => 0,
+    };
+    let prior_turn_tool_call_ids: std::collections::HashSet<String> = if prior_turn_tool_count == 0
+    {
+        std::collections::HashSet::new()
+    } else {
+        messages
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .take(prior_turn_tool_count)
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
     let mut state = Loop {
         config,
         ports,
@@ -563,6 +596,8 @@ pub fn run_with_runtime(
         ledger_unmarked_tail: None,
         checkpoint_cache: CheckpointMessageCache::new(),
         history: messages.into_iter().map(std::sync::Arc::new).collect(),
+        prior_turn_tool_count,
+        prior_turn_tool_call_ids,
         turn_retries: 0,
         stall_nudges: 0,
         live_text: content.clone(),
@@ -1863,6 +1898,7 @@ impl Loop<'_> {
             &mut summary_usage,
             scheduled,
         );
+        self.sync_prior_turn_tool_count_after_compaction();
         if summary_usage.is_none()
             && matches!(outcome, ContextEnforcement::Cancelled)
             && self.cancel.reason().as_deref() == Some(super::serve::attended_deadline::EXCEEDED)
@@ -3056,7 +3092,7 @@ impl Loop<'_> {
             }
             res
         } else {
-            compact_after_context_overflow(
+            let res = compact_after_context_overflow(
                 &conv_id,
                 checklist,
                 tool_schema_tokens,
@@ -3067,7 +3103,9 @@ impl Loop<'_> {
                 self.ports.store,
                 self.cancel,
                 &mut summary_usage,
-            )
+            );
+            self.sync_prior_turn_tool_count_after_compaction();
+            res
         };
 
         if summary_usage.is_none()
@@ -4763,6 +4801,28 @@ impl Loop<'_> {
             .collect()
     }
 
+    fn sync_prior_turn_tool_count_after_compaction(&mut self) {
+        if self.prior_turn_tool_count == 0 {
+            return;
+        }
+        if self.prior_turn_tool_call_ids.is_empty() {
+            self.prior_turn_tool_count = self
+                .prior_turn_tool_count
+                .min(self.history.iter().filter(|m| m.role == Role::Tool).count());
+            return;
+        }
+        self.prior_turn_tool_count = self
+            .history
+            .iter()
+            .filter(|m| {
+                m.role == Role::Tool
+                    && m.tool_call_id
+                        .as_deref()
+                        .is_some_and(|id| self.prior_turn_tool_call_ids.contains(id))
+            })
+            .count();
+    }
+
     fn checkpoint(&mut self, abort_reason: Option<&str>) -> bool {
         self.checkpoint_with_guidance(abort_reason, None)
     }
@@ -4776,6 +4836,13 @@ impl Loop<'_> {
             return Vec::new();
         };
         if end != self.history.len() {
+            return Vec::new();
+        }
+        let prior_tools_before_span = self.history[..start]
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .count();
+        if prior_tools_before_span < self.prior_turn_tool_count {
             return Vec::new();
         }
         let announced = &self.history[start].tool_calls;
@@ -4864,6 +4931,7 @@ impl Loop<'_> {
             includes_current_run: true,
             unverified_inbox_delivery: !self.ledger.pending().is_empty(),
             repeatable_cut_call_ids: &repeatable_cut,
+            prior_turn_tool_count: self.prior_turn_tool_count,
             content: &committed_content,
             thinking: &committed_thinking,
         };
@@ -4949,6 +5017,28 @@ impl Loop<'_> {
     /// quiesce: flush events, persist the checkpoint, mark the resumable
     /// boundary when saved, stamp `PLANNED_RESTART` on `self.cancel` (keeping
     /// any earlier cancel reason if one raced us), and settle `interrupted`.
+    fn has_preserved_clean_checkpoint(&self, abort_reason: Option<&str>) -> bool {
+        let Some(clean_rounds) = self.last_clean_checkpoint_tool_rounds else {
+            return false;
+        };
+        if clean_rounds == 0
+            || self.skip_next_checkpoint
+            || self.tool_settlement_error.is_some()
+            || !self.ledger.pending().is_empty()
+            || !self.repeatable_cut_call_ids(abort_reason).is_empty()
+        {
+            return false;
+        }
+        let Some((view, _)) = super::checkpoint::rewind_slice(&self.history) else {
+            return false;
+        };
+        if view.len() != self.history.len() {
+            return false;
+        }
+        let total_tool_messages = view.iter().filter(|m| m.role == Role::Tool).count();
+        total_tool_messages.checked_sub(self.prior_turn_tool_count) == Some(clean_rounds)
+    }
+
     fn yield_for_quiesce(
         &mut self,
         round: u32,
@@ -4973,10 +5063,15 @@ impl Loop<'_> {
             if !self.stream_deltas_discarded {
                 self.checkpoint(Some(super::abort::PLANNED_RESTART))
             } else {
-                if let Err(error) = self.commit_pending_events() {
-                    self.trace.control_errors.push(error);
-                }
-                false
+                let events_committed = match self.commit_pending_events() {
+                    Ok(()) => true,
+                    Err(error) => {
+                        self.trace.control_errors.push(error);
+                        false
+                    }
+                };
+                events_committed
+                    && self.has_preserved_clean_checkpoint(Some(super::abort::PLANNED_RESTART))
             }
         };
         if checkpointed {
@@ -5237,10 +5332,16 @@ impl Loop<'_> {
             if plan.save_checkpoint_first && !self.stream_deltas_discarded {
                 self.checkpoint(Some(&reason))
             } else {
-                if let Err(error) = self.commit_pending_events() {
-                    self.trace.control_errors.push(error);
-                }
-                false
+                let events_committed = match self.commit_pending_events() {
+                    Ok(()) => true,
+                    Err(error) => {
+                        self.trace.control_errors.push(error);
+                        false
+                    }
+                };
+                plan.save_checkpoint_first
+                    && events_committed
+                    && self.has_preserved_clean_checkpoint(Some(&reason))
             }
         } else {
             quiesce_checkpointed.unwrap_or(true)
@@ -7873,6 +7974,8 @@ mod streaming_delta_tests {
             ledger_unmarked_tail: None,
             checkpoint_cache: CheckpointMessageCache::new(),
             history: vec![Arc::new(assistant), Arc::new(tool_msg.clone())],
+            prior_turn_tool_count: 0,
+            prior_turn_tool_call_ids: std::collections::HashSet::new(),
             turn_retries: 0,
             stall_nudges: 0,
             live_text: String::new(),
@@ -8038,6 +8141,8 @@ mod streaming_delta_tests {
             ledger_unmarked_tail: None,
             checkpoint_cache: CheckpointMessageCache::new(),
             history: Vec::new(),
+            prior_turn_tool_count: 0,
+            prior_turn_tool_call_ids: std::collections::HashSet::new(),
             turn_retries: 0,
             stall_nudges: 0,
             live_text: String::new(),
@@ -11641,137 +11746,6 @@ mod smart_429_failover_tests {
     }
 
     #[test]
-    fn mid_prose_restart_stop_preserves_clean_tool_boundary_checkpoint_digest() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct RecordingStore {
-            checkpoints: Mutex<Vec<Value>>,
-            terminal_projection: Mutex<Option<Value>>,
-        }
-        impl DurableStore for RecordingStore {
-            fn record_events(&self, _: &[Value]) -> Result<(), StoreError> {
-                Ok(())
-            }
-            fn commit_tool_intent(&self, _: &Value) -> Result<(), StoreError> {
-                Ok(())
-            }
-            fn commit_tool_settlement(&self, _: &Value) -> Result<(), StoreError> {
-                Ok(())
-            }
-            fn save_checkpoint(&self, checkpoint: &Value) -> Result<(), StoreError> {
-                self.checkpoints.lock().unwrap().push(checkpoint.clone());
-                Ok(())
-            }
-            fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
-                Ok(Vec::new())
-            }
-            fn confirm_steers(&self, _: &[Value]) -> Result<(), StoreError> {
-                Ok(())
-            }
-            fn requeue_steers(&self, _: &[Value]) -> Result<(), StoreError> {
-                Ok(())
-            }
-            fn settle_terminal(&self, _: &Value, projection: &Value) -> Result<(), StoreError> {
-                *self.terminal_projection.lock().unwrap() = Some(projection.clone());
-                Ok(())
-            }
-        }
-        struct ToolThenCancelledProseProvider(AtomicUsize);
-        impl ProviderPort for ToolThenCancelledProseProvider {
-            fn stream(
-                &self,
-                _: &ProviderRequest,
-                emit: &mut dyn FnMut(StreamItem),
-                cancel: &CancelToken,
-            ) -> ProviderOutcome {
-                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-                    emit(StreamItem::ToolCall(ToolCall {
-                        id: "c-clean".into(),
-                        name: "read_file".into(),
-                        arguments: r#"{"path":"a"}"#.into(),
-                    }));
-                    ProviderOutcome::Completed {
-                        text: String::new(),
-                        finish_reason: "tool_calls".into(),
-                        tool_calls: vec![ToolCall {
-                            id: "c-clean".into(),
-                            name: "read_file".into(),
-                            arguments: r#"{"path":"a"}"#.into(),
-                        }],
-                        usage: json!({"prompt_tokens": 100, "completion_tokens": 10}),
-                        reasoning_blocks: Vec::new(),
-                    }
-                } else {
-                    emit(StreamItem::Text(
-                        "Partial final summary before restart".into(),
-                    ));
-                    cancel.cancel(super::super::abort::PLANNED_RESTART);
-                    ProviderOutcome::Cancelled {
-                        partial_text: "Partial final summary before restart".into(),
-                    }
-                }
-            }
-        }
-        struct OkTools;
-        impl ToolPort for OkTools {
-            fn effect_class(&self, _: &str) -> EffectClass {
-                EffectClass::ReadOnly
-            }
-            fn run(&self, _: &ToolCall, _: &CancelToken) -> ToolRun {
-                ToolRun::Finished {
-                    output: "file-body".into(),
-                    is_error: false,
-                }
-            }
-        }
-
-        let store = RecordingStore {
-            checkpoints: Mutex::new(Vec::new()),
-            terminal_projection: Mutex::new(None),
-        };
-        let cfg = SessionConfig {
-            task_id: "t-midprose".into(),
-            attempt_id: "a-midprose".into(),
-            turn_id: "turn-midprose".into(),
-            owner_user_id: 1,
-            primary_model: "gpt-5.4".into(),
-            fallback_model: None,
-            resumed_accepted_model: None,
-            auto_turn_retry_max: 0,
-        };
-        let redactor = super::super::redaction::ExactValueRedactor::default();
-        let sink = super::super::ports::NullEventSink;
-        let cancel = CancelToken::new();
-        let out = run(
-            &cfg,
-            vec![Message::text(Role::User, "go")],
-            &Ports {
-                provider: &ToolThenCancelledProseProvider(AtomicUsize::new(0)),
-                tools: &OkTools,
-                store: &store,
-                sink: &sink,
-                redactor: &redactor,
-                pause: &|_| {},
-            },
-            &cancel,
-        );
-        assert_eq!(out.kind, TerminalKind::Done);
-        let ckpts = store.checkpoints.lock().unwrap();
-        assert_eq!(
-            ckpts.len(),
-            1,
-            "terminal settlement after partial prose must not overwrite the clean tool-round checkpoint"
-        );
-        assert_eq!(
-            ckpts[0]["resumeWitness"]["executionDigest"],
-            json!(super::super::checkpoint::resume_execution_digest("", ""))
-        );
-        let proj = store.terminal_projection.lock().unwrap().clone().unwrap();
-        assert_eq!(proj["checkpointCommitted"], json!(true));
-        assert_eq!(proj["usageComplete"], json!(false));
-    }
-
-    #[test]
     fn delta_reset_clears_resumed_text_and_settle_stopped_preserves_checkpoint_on_flush_failure() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -13461,3 +13435,5 @@ mod session_shape_guard_tests {
 
 #[cfg(test)]
 mod ledger_compaction_event_tests;
+#[cfg(test)]
+mod prior_turn_and_h2_tests;

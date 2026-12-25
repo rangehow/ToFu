@@ -1,7 +1,9 @@
 /**
  * Shared untrusted tool-payload reads for presentation and card actions.
  * Entry points: record, field, stringField, scalarText, safeCoercedText,
- * boundedEllipsisText, boundedSliceText, boundedCommandText, and nonNegativeInteger.
+ * boundedEllipsisText, boundedSliceText, boundedCommandText,
+ * shellPromptOnly, serializedArgumentsPreview, recordedCommandText,
+ * commandFromQuery, and nonNegativeInteger.
  * No DOM, input mutation or application state dependencies.
  */
 import { asRecordOrEmpty as record, nonNegativeInteger } from '../../core/value-guards';
@@ -91,4 +93,30 @@ export function boundedCommandText(
     truncated,
     omittedUnits: truncated ? text.length - limit : 0,
   };
+}
+
+/** A recorded shell prompt alone (`$`) is not command evidence. */
+export function shellPromptOnly(value: string): boolean {
+  return value.trim() === '$';
+}
+
+/** A serialized arguments-object preview (`{"command": ...}`) is not a displayable command. */
+export function serializedArgumentsPreview(value: string): boolean {
+  const trimmed = value.trim();
+  return /^\{\s*"/.test(trimmed) || /^\{\s*\}/.test(trimmed);
+}
+
+/** Normalize one recorded command: strip one leading `$ ` prompt and reject prompt-only text. */
+export function recordedCommandText(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed || shellPromptOnly(trimmed)) return '';
+  return trimmed.replace(/^\$\s+/, '');
+}
+
+/**
+ * Command evidence from a round's display query. ACP argument-JSON previews are
+ * rejected instead of being rendered after a fabricated shell prompt.
+ */
+export function commandFromQuery(value: string): string {
+  return serializedArgumentsPreview(value) ? '' : recordedCommandText(value);
 }

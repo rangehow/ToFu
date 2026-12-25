@@ -158,7 +158,7 @@ impl LazyCompactionSpec {
         .with_aa_cache_root(config_dir)
         .with_oauth_manager(Arc::clone(&oauth));
         let circuit_breaker = Arc::clone(&self.circuit_breaker);
-        let cheap = if let Some(model) = self.explicit_model.as_deref() {
+        let explicit_candidate = self.explicit_model.as_deref().and_then(|model| {
             let lookup = RouteLookup {
                 tenant_id: tenant.clone(),
                 ..RouteLookup::for_model(self.identity.owner_user_id, model)
@@ -168,31 +168,43 @@ impl LazyCompactionSpec {
                 .ok()
                 .filter(|routes| !routes.is_empty())
                 .map(|routes| (model.to_owned(), routes))
+        });
+        let cheap_candidates = if explicit_candidate.is_some() {
+            Vec::new()
         } else {
             resolver
-                .resolve_cheap_compaction_routes_vs_main_with_health(
+                .resolve_cheap_compaction_candidates_vs_main_with_health(
                     self.identity.owner_user_id,
                     &tenant,
                     Some(&self.model),
                     Some(circuit_breaker.as_ref()),
                 )
                 .ok()
-                .flatten()
+                .unwrap_or_default()
         };
+        let mut routes_map: HashMap<String, Vec<WireEndpointTarget>> = HashMap::new();
+        let mut ordered_models: Vec<String> = Vec::new();
+        for (model_id, routes) in explicit_candidate.into_iter().chain(cheap_candidates) {
+            let targets: Vec<WireEndpointTarget> = routes
+                .into_iter()
+                .map(|route| {
+                    let cap = tofu_core_rs::engine::ledger_runtime::compaction_target_max_tokens(
+                        route.max_output_tokens,
+                        route.inference_profile.as_ref(),
+                    );
+                    WireEndpointTarget::from_resolved(route, cap)
+                })
+                .collect();
+            if !targets.is_empty() && !routes_map.contains_key(&model_id) {
+                routes_map.insert(model_id.clone(), targets);
+                ordered_models.push(model_id);
+            }
+        }
         let (summary_model, fallback_models, summary_provider): (
             String,
             Vec<String>,
             Arc<dyn tofu_core_rs::engine::ports::ProviderPort>,
-        ) = if let Some((cheap_model, routes)) = cheap {
-            let targets: Vec<WireEndpointTarget> = routes
-                .into_iter()
-                .map(|route| {
-                    let cap = route.max_output_tokens.unwrap_or(2048).min(2048);
-                    WireEndpointTarget::from_resolved(route, cap)
-                })
-                .collect();
-            let mut routes_map = HashMap::from([(cheap_model.clone(), targets)]);
-            let mut fallbacks = Vec::new();
+        ) = if let Some(first_model) = ordered_models.first().cloned() {
             let q = json!({
                 "owner_user_id": self.identity.owner_user_id,
                 "tenant_id": tenant,
@@ -202,41 +214,57 @@ impl LazyCompactionSpec {
                 .query("model_routing.get", q.as_object(), None, None)
             {
                 if let Some(doc) = row.get("document") {
-                    let extra =
+                    let mut extra =
                         tofu_core_rs::engine::supply_broker::resolve_healthy_fallback_models(
                             &resolver,
                             doc,
                             self.identity.owner_user_id,
                             &tenant,
-                            &cheap_model,
+                            &first_model,
                             "",
-                            Some(&self.model),
+                            None,
                             true,
                             vec!["text".to_owned()],
                             2048,
                             &circuit_breaker,
                         );
-                    fallbacks = tofu_core_rs::engine::supply_broker::extend_routes_with_fallbacks(
+                    for fb in &mut extra {
+                        for target in &mut fb.targets {
+                            target.max_tokens =
+                                tofu_core_rs::engine::ledger_runtime::compaction_target_max_tokens(
+                                    Some(target.max_tokens),
+                                    target.inference_profile.as_ref(),
+                                );
+                        }
+                    }
+                    // Keep the flagship main model strictly after every cheaper
+                    // healthy candidate.
+                    extra.sort_by_key(|fb| usize::from(fb.model_id == self.model));
+                    let added = tofu_core_rs::engine::supply_broker::extend_routes_with_fallbacks(
                         &mut routes_map,
                         extra,
                     );
+                    ordered_models.extend(added);
                 }
             }
+            let fallbacks: Vec<String> = ordered_models.into_iter().skip(1).collect();
             let transport = network.transport;
             (
-                cheap_model,
+                first_model,
                 fallbacks,
                 Arc::new(ResilientStreamingProvider {
                     routes: routes_map,
                     transport,
                     retry: RetryBackoffConfig {
-                        max_retries_per_endpoint: 1,
+                        max_retries_per_endpoint: 0,
                         max_total_attempts: 4,
                         ..RetryBackoffConfig::default()
                     },
                     temperature: None,
                     tools: None,
-                    reasoning: None,
+                    reasoning: Some(
+                        tofu_core_rs::engine::ledger_runtime::compaction_minimal_reasoning(),
+                    ),
                     lineage: format!("{}:compaction", self.identity.conversation_id),
                     working_dir: self.working_dir,
                     trace_id: format!("native-{}-ledger-compaction", self.identity.attempt_id),
@@ -255,6 +283,16 @@ impl LazyCompactionSpec {
             let mut fallback_identity = self.identity.clone();
             fallback_identity.conversation_id =
                 format!("{}:compaction", self.identity.conversation_id);
+            let mut fallback_ctx = self.fallback_context;
+            if let Some(provider_obj) = fallback_ctx
+                .get_mut("provider")
+                .and_then(Value::as_object_mut)
+            {
+                provider_obj.insert(
+                    "reasoning".to_owned(),
+                    tofu_core_rs::engine::ledger_runtime::compaction_minimal_reasoning(),
+                );
+            }
             let summary_task = StartRequest {
                 identity: fallback_identity,
                 model: self.model.clone(),
@@ -263,7 +301,7 @@ impl LazyCompactionSpec {
                 messages: Vec::new(),
                 content: String::new(),
                 base_revision: 0,
-                context: self.fallback_context,
+                context: fallback_ctx,
             };
             let mut fallback_factory = NativeEnginePortsFactory::new(self.config)
                 .with_model_routing_config_dir(self.model_routing_config_dir);

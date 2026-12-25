@@ -88,7 +88,11 @@ impl ServeContext {
                     .iter()
                     .map(|target| {
                         let mut cloned = target.clone();
-                        cloned.max_tokens = cloned.max_tokens.min(2048);
+                        cloned.max_tokens =
+                            super::super::ledger_runtime::compaction_target_max_tokens(
+                                Some(cloned.max_tokens),
+                                cloned.inference_profile.as_ref(),
+                            );
                         cloned
                     })
                     .collect()
@@ -116,30 +120,6 @@ impl ServeContext {
             trace_id.to_owned(),
             self.shutdown_cancel.clone(),
         )))
-    }
-}
-
-/// Derive minimal reasoning configuration for background L2/L3 compaction
-/// summaries directly from the resolved endpoint's declared `inference_profile`:
-/// - Toggleable reasoning models (`can_disable == true`) explicitly disable
-///   thinking (`thinking_enabled: false`) so JSON sealing returns quickly.
-/// - Always-on reasoning models (`can_disable == false`, e.g. `gpt-6.3-astra`)
-///   request the lowest effort (`thinking_depth: "low"`, clamped by
-///   `reasoning::adapt_request_for_profile` to the model's declared ladder)
-///   instead of falling back to slow default `"medium"` reasoning.
-pub(super) fn compaction_reasoning_for_targets(targets: &[WireEndpointTarget]) -> Option<Value> {
-    let reasoning = targets
-        .first()
-        .and_then(|t| t.inference_profile.as_ref())
-        .and_then(|p| p.get("reasoning"))
-        .and_then(Value::as_object)?;
-    if reasoning.get("support").and_then(Value::as_str) != Some("supported") {
-        return None;
-    }
-    match reasoning.get("can_disable").and_then(Value::as_bool) {
-        Some(false) => Some(json!({"thinking_depth": "low"})),
-        Some(true) => Some(json!({"thinking_enabled": false})),
-        None => None,
     }
 }
 
@@ -217,7 +197,7 @@ impl LazyCompactionSummarizer {
                 )
                 .with_aa_cache_root(self.data_root.clone())
                 .with_oauth_manager(Arc::clone(&self.oauth_manager));
-                let resolved_cheap = if let Some(explicit) = self.explicit_model.as_deref() {
+                let explicit_candidate = self.explicit_model.as_deref().and_then(|explicit| {
                     let lookup = RouteLookup {
                         tenant_id: tenant.clone(),
                         ..RouteLookup::for_model(self.owner_user_id, explicit)
@@ -227,47 +207,76 @@ impl LazyCompactionSummarizer {
                         .ok()
                         .filter(|routes| !routes.is_empty())
                         .map(|routes| (explicit.to_owned(), routes))
+                });
+                let cheap_candidates = if explicit_candidate.is_some() {
+                    Vec::new()
                 } else {
                     resolver
-                        .resolve_cheap_compaction_routes_vs_main_with_health(
+                        .resolve_cheap_compaction_candidates_vs_main_with_health(
                             self.owner_user_id,
                             &tenant,
                             Some(&self.model),
                             Some(&self.circuit_breaker),
                         )
                         .ok()
-                        .flatten()
+                        .unwrap_or_default()
                 };
                 let capped_fallbacks: Vec<WireEndpointTarget> = self
                     .fallback_targets
                     .iter()
                     .map(|t| {
                         let mut capped = t.clone();
-                        capped.max_tokens = capped.max_tokens.min(2048);
+                        capped.max_tokens =
+                            super::super::ledger_runtime::compaction_target_max_tokens(
+                                Some(capped.max_tokens),
+                                capped.inference_profile.as_ref(),
+                            );
                         capped
                     })
                     .collect();
-                let (summary_model, targets) = if let Some((cheap_model, routes)) = resolved_cheap {
-                    let targets = routes
+                let mut routes_map: HashMap<String, Vec<WireEndpointTarget>> = HashMap::new();
+                let mut ordered_models: Vec<String> = Vec::new();
+                let push_routes = |model_id: String,
+                                   routes: Vec<super::super::provider_routing::ResolvedProviderRoute>,
+                                   routes_map: &mut HashMap<String, Vec<WireEndpointTarget>>,
+                                   ordered_models: &mut Vec<String>| {
+                    let targets: Vec<WireEndpointTarget> = routes
                         .into_iter()
                         .map(|route| {
-                            let cap = route.max_output_tokens.unwrap_or(2048).min(2048);
+                            let cap = super::super::ledger_runtime::compaction_target_max_tokens(
+                                route.max_output_tokens,
+                                route.inference_profile.as_ref(),
+                            );
                             WireEndpointTarget::from_resolved(route, cap)
                         })
-                        .collect::<Vec<_>>();
-                    (cheap_model, targets)
-                } else if !capped_fallbacks.is_empty() {
-                    (self.model.clone(), capped_fallbacks.clone())
-                } else {
-                    return None;
+                        .collect();
+                    if !targets.is_empty() && !routes_map.contains_key(&model_id) {
+                        routes_map.insert(model_id.clone(), targets);
+                        ordered_models.push(model_id);
+                    }
                 };
-                let compaction_reasoning = compaction_reasoning_for_targets(&targets);
-                let mut routes_map: HashMap<String, Vec<WireEndpointTarget>> =
-                    HashMap::from([(summary_model.clone(), targets)]);
-                let mut fallback_models: Vec<String> = Vec::new();
-                if !capped_fallbacks.is_empty() && !routes_map.contains_key(&self.model) {
-                    routes_map.insert(self.model.clone(), capped_fallbacks);
-                    fallback_models.push(self.model.clone());
+                if let Some((explicit_model, routes)) = explicit_candidate {
+                    push_routes(explicit_model, routes, &mut routes_map, &mut ordered_models);
+                }
+                let had_cheap_candidates = !cheap_candidates.is_empty();
+                for (cheap_model, routes) in cheap_candidates {
+                    push_routes(cheap_model, routes, &mut routes_map, &mut ordered_models);
+                }
+                let main_is_healthy = !capped_fallbacks.is_empty()
+                    && self
+                        .circuit_breaker
+                        .has_available_target_for_owner(self.owner_user_id, &capped_fallbacks);
+                // When no strictly cheaper model exists and the main model is
+                // itself healthy (e.g. a cheap/flash main model), keep the main
+                // model ahead of broader catalog fallbacks so we do not upgrade
+                // to a pricier model. Otherwise put all cheaper/healthy models
+                // first and keep the main model strictly last as a last resort.
+                if !had_cheap_candidates
+                    && main_is_healthy
+                    && !routes_map.contains_key(&self.model)
+                {
+                    routes_map.insert(self.model.clone(), capped_fallbacks.clone());
+                    ordered_models.push(self.model.clone());
                 }
                 let q = json!({
                     "owner_user_id": self.owner_user_id,
@@ -278,41 +287,65 @@ impl LazyCompactionSummarizer {
                     .query("model_routing.get", q.as_object(), None, None)
                 {
                     if let Some(doc) = row.get("document") {
-                        let extra = super::super::supply_broker::resolve_healthy_fallback_models(
-                            &resolver,
-                            doc,
-                            self.owner_user_id,
-                            &tenant,
-                            &summary_model,
-                            "",
-                            None,
-                            true,
-                            vec!["text".to_owned()],
-                            2048,
-                            &self.circuit_breaker,
-                        );
+                        let exclude = ordered_models
+                            .first()
+                            .map(String::as_str)
+                            .unwrap_or(self.model.as_str());
+                        let mut extra =
+                            super::super::supply_broker::resolve_healthy_fallback_models(
+                                &resolver,
+                                doc,
+                                self.owner_user_id,
+                                &tenant,
+                                exclude,
+                                "",
+                                None,
+                                true,
+                                vec!["text".to_owned()],
+                                2048,
+                                &self.circuit_breaker,
+                            );
+                        for fb in &mut extra {
+                            for target in &mut fb.targets {
+                                target.max_tokens =
+                                    super::super::ledger_runtime::compaction_target_max_tokens(
+                                        Some(target.max_tokens),
+                                        target.inference_profile.as_ref(),
+                                    );
+                            }
+                        }
+                        // Keep `self.model` at the very end when cheaper or
+                        // alternate healthy models are being tried first.
+                        extra.retain(|fb| fb.model_id != self.model);
                         let added = super::super::supply_broker::extend_routes_with_fallbacks(
                             &mut routes_map,
                             extra,
                         );
-                        fallback_models.extend(added);
+                        ordered_models.extend(added);
                     }
                 }
+                if !capped_fallbacks.is_empty() && !routes_map.contains_key(&self.model) {
+                    routes_map.insert(self.model.clone(), capped_fallbacks);
+                    ordered_models.push(self.model.clone());
+                }
+                let summary_model = ordered_models.first().cloned()?;
+                let fallback_models: Vec<String> = ordered_models.into_iter().skip(1).collect();
                 let summary_provider = Arc::new(ResilientStreamingProvider {
                     routes: routes_map,
                     transport: Arc::clone(&self.transport),
                     retry: RetryBackoffConfig {
-                        max_retries_per_endpoint: 1,
+                        max_retries_per_endpoint: 0,
                         max_total_attempts: 4,
                         ..RetryBackoffConfig::default()
                     },
                     temperature: None,
                     tools: None,
                     // Background L2/L3 JSON sealing minimizes/disables reasoning
-                    // per the resolved model's contract and uses an isolated
+                    // independently per concrete target via
+                    // `reasoning::adapt_request_for_profile` and uses an isolated
                     // compaction lineage so it never thrashes the main
                     // conversation's KV prompt-cache affinity.
-                    reasoning: compaction_reasoning,
+                    reasoning: Some(super::super::ledger_runtime::compaction_minimal_reasoning()),
                     lineage: if self.lineage.is_empty() {
                         String::new()
                     } else {
@@ -7289,42 +7322,5 @@ pub(in crate::engine::serve) mod mock_storage_tests {
         });
         let kept = sanitize_successor_config(caller.as_object().unwrap());
         assert!(kept.get("tools").is_some());
-    }
-
-    #[test]
-    fn compaction_reasoning_minimizes_always_on_and_disables_toggleable_models() {
-        let always_on = WireEndpointTarget {
-            inference_profile: Some(json!({
-                "reasoning": {
-                    "support": "supported",
-                    "can_disable": false,
-                    "default_effort": "medium",
-                    "supported_efforts": ["low", "medium", "high", "xhigh", "max"]
-                }
-            })),
-            ..WireEndpointTarget::default()
-        };
-        assert_eq!(
-            compaction_reasoning_for_targets(&[always_on]),
-            Some(json!({"thinking_depth": "low"}))
-        );
-
-        let toggleable = WireEndpointTarget {
-            inference_profile: Some(json!({
-                "reasoning": {
-                    "support": "supported",
-                    "can_disable": true,
-                    "default_effort": "medium"
-                }
-            })),
-            ..WireEndpointTarget::default()
-        };
-        assert_eq!(
-            compaction_reasoning_for_targets(&[toggleable]),
-            Some(json!({"thinking_enabled": false}))
-        );
-
-        let plain = WireEndpointTarget::default();
-        assert_eq!(compaction_reasoning_for_targets(&[plain]), None);
     }
 }

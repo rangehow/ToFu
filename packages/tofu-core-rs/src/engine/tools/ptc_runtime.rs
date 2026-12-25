@@ -796,6 +796,16 @@ enum Token {
     MinusAssign,
     StarAssign,
     SlashAssign,
+    PercentAssign,
+    PipeAssign,
+    AmpAssign,
+    CaretAssign,
+    LtLtAssign,
+    GtGtAssign,
+    GtGtGtAssign,
+    AndAndAssign,
+    OrOrAssign,
+    QuestionQuestionAssign,
     Plus,
     Minus,
     Star,
@@ -812,6 +822,13 @@ enum Token {
     LtEq,
     Gt,
     GtEq,
+    LtLt,
+    GtGt,
+    GtGtGt,
+    Pipe,
+    Amp,
+    Caret,
+    Tilde,
     AndAnd,
     OrOr,
     Bang,
@@ -841,9 +858,20 @@ fn token_can_precede_regex(prev: Option<&Token>) -> bool {
             | Token::MinusAssign
             | Token::StarAssign
             | Token::SlashAssign
+            | Token::PercentAssign
+            | Token::PipeAssign
+            | Token::AmpAssign
+            | Token::CaretAssign
+            | Token::LtLtAssign
+            | Token::GtGtAssign
+            | Token::GtGtGtAssign
+            | Token::AndAndAssign
+            | Token::OrOrAssign
+            | Token::QuestionQuestionAssign
             | Token::Plus
             | Token::Minus
             | Token::Star
+            | Token::StarStar
             | Token::Slash
             | Token::Percent
             | Token::EqEq
@@ -854,6 +882,13 @@ fn token_can_precede_regex(prev: Option<&Token>) -> bool {
             | Token::LtEq
             | Token::Gt
             | Token::GtEq
+            | Token::LtLt
+            | Token::GtGt
+            | Token::GtGtGt
+            | Token::Pipe
+            | Token::Amp
+            | Token::Caret
+            | Token::Tilde
             | Token::AndAnd
             | Token::OrOr
             | Token::QuestionQuestion
@@ -861,7 +896,7 @@ fn token_can_precede_regex(prev: Option<&Token>) -> bool {
         ) => true,
         Some(Token::Ident(kw)) => matches!(
             kw.as_str(),
-            "return" | "throw" | "case" | "typeof" | "in" | "of" | "await" | "else"
+            "return" | "throw" | "case" | "typeof" | "void" | "in" | "of" | "await" | "else"
         ),
         _ => false,
     }
@@ -1125,9 +1160,17 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             let start = i;
             let mut is_float = false;
             let mut has_underscore = false;
-            if b == b'0' && i + 1 < n && matches!(bytes[i + 1], b'x' | b'X') {
+            if b == b'0'
+                && i + 1 < n
+                && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
+            {
+                let (radix, label) = match bytes[i + 1] {
+                    b'x' | b'X' => (16u32, "hex"),
+                    b'b' | b'B' => (2u32, "binary"),
+                    _ => (8u32, "octal"),
+                };
                 i += 2;
-                while i < n && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                while i < n && (bytes[i] == b'_' || (bytes[i] as char).is_digit(radix)) {
                     if bytes[i] == b'_' {
                         has_underscore = true;
                     }
@@ -1143,12 +1186,12 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 };
                 if i < n && bytes[i] == b'n' {
                     i += 1;
-                    let v = i128::from_str_radix(raw, 16)
-                        .map_err(|e| format!("SyntaxError: invalid hex BigInt: {e}"))?;
+                    let v = i128::from_str_radix(raw, radix)
+                        .map_err(|e| format!("SyntaxError: invalid {label} BigInt: {e}"))?;
                     tokens.push(Token::BigInt(v));
                 } else {
-                    let v = i128::from_str_radix(raw, 16)
-                        .map_err(|e| format!("SyntaxError: invalid hex number: {e}"))?;
+                    let v = i128::from_str_radix(raw, radix)
+                        .map_err(|e| format!("SyntaxError: invalid {label} number: {e}"))?;
                     tokens.push(Token::Number(v as f64));
                 }
                 continue;
@@ -1217,6 +1260,16 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             continue;
         }
         // Multi-char operators
+        if i + 3 < n
+            && matches!(
+                (b, bytes[i + 1], bytes[i + 2], bytes[i + 3]),
+                (b'>', b'>', b'>', b'=')
+            )
+        {
+            tokens.push(Token::GtGtGtAssign);
+            i += 4;
+            continue;
+        }
         if i + 2 < n {
             match (b, bytes[i + 1], bytes[i + 2]) {
                 (b'=', b'=', b'=') => {
@@ -1234,6 +1287,36 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     i += 3;
                     continue;
                 }
+                (b'>', b'>', b'>') => {
+                    tokens.push(Token::GtGtGt);
+                    i += 3;
+                    continue;
+                }
+                (b'<', b'<', b'=') => {
+                    tokens.push(Token::LtLtAssign);
+                    i += 3;
+                    continue;
+                }
+                (b'>', b'>', b'=') => {
+                    tokens.push(Token::GtGtAssign);
+                    i += 3;
+                    continue;
+                }
+                (b'&', b'&', b'=') => {
+                    tokens.push(Token::AndAndAssign);
+                    i += 3;
+                    continue;
+                }
+                (b'|', b'|', b'=') => {
+                    tokens.push(Token::OrOrAssign);
+                    i += 3;
+                    continue;
+                }
+                (b'?', b'?', b'=') => {
+                    tokens.push(Token::QuestionQuestionAssign);
+                    i += 3;
+                    continue;
+                }
                 _ => {}
             }
         }
@@ -1244,6 +1327,8 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 (b'!', b'=') => Some(Token::BangEq),
                 (b'<', b'=') => Some(Token::LtEq),
                 (b'>', b'=') => Some(Token::GtEq),
+                (b'<', b'<') => Some(Token::LtLt),
+                (b'>', b'>') => Some(Token::GtGt),
                 (b'&', b'&') => Some(Token::AndAnd),
                 (b'|', b'|') => Some(Token::OrOr),
                 (b'?', b'?') => Some(Token::QuestionQuestion),
@@ -1254,6 +1339,10 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 (b'-', b'=') => Some(Token::MinusAssign),
                 (b'*', b'=') => Some(Token::StarAssign),
                 (b'/', b'=') => Some(Token::SlashAssign),
+                (b'%', b'=') => Some(Token::PercentAssign),
+                (b'|', b'=') => Some(Token::PipeAssign),
+                (b'&', b'=') => Some(Token::AmpAssign),
+                (b'^', b'=') => Some(Token::CaretAssign),
                 (b'*', b'*') => Some(Token::StarStar),
                 _ => None,
             };
@@ -1283,6 +1372,10 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             b'%' => Token::Percent,
             b'<' => Token::Lt,
             b'>' => Token::Gt,
+            b'|' => Token::Pipe,
+            b'&' => Token::Amp,
+            b'^' => Token::Caret,
+            b'~' => Token::Tilde,
             b'!' => Token::Bang,
             other => {
                 return Err(format!(
@@ -1373,10 +1466,36 @@ fn scan_template_expr_end(bytes: &[u8], start: usize) -> Option<usize> {
 // ── AST ──────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
+enum ArrayPatternElem {
+    Hole,
+    Elem {
+        pattern: Pattern,
+        default: Option<Expr>,
+    },
+    Rest(Box<Pattern>),
+}
+
+#[derive(Debug, Clone)]
+enum ObjectPatternKey {
+    Static(String),
+    Computed(Expr),
+}
+
+#[derive(Debug, Clone)]
+enum ObjectPatternElem {
+    Prop {
+        key: ObjectPatternKey,
+        pattern: Pattern,
+        default: Option<Expr>,
+    },
+    Rest(String),
+}
+
+#[derive(Debug, Clone)]
 enum Pattern {
     Ident(String),
-    Array(Vec<Option<String>>),
-    Object(Vec<(String, String)>),
+    Array(Vec<ArrayPatternElem>),
+    Object(Vec<ObjectPatternElem>),
 }
 
 #[derive(Debug, Clone)]
@@ -1489,14 +1608,20 @@ enum Expr {
     },
     Call {
         construct: bool,
+        optional: bool,
         callee: Box<Expr>,
         args: Vec<ArrayItem>,
     },
     Await(Box<Expr>),
+    PrefixUpdate {
+        target: Box<Expr>,
+        inc: bool,
+    },
     PostfixUpdate {
         target: Box<Expr>,
         inc: bool,
     },
+    Sequence(Vec<Expr>),
 }
 
 #[derive(Debug, Clone)]
@@ -1508,6 +1633,7 @@ enum ArrayItem {
 #[derive(Debug, Clone)]
 enum ObjectItem {
     Prop(String, Expr),
+    ComputedProp(Expr, Expr),
     Spread(Expr),
 }
 
@@ -1516,7 +1642,9 @@ enum UnaryOp {
     Neg,
     Pos,
     Not,
+    BitNot,
     Typeof,
+    Void,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1527,6 +1655,12 @@ enum BinOp {
     Div,
     Rem,
     Pow,
+    BitOr,
+    BitXor,
+    BitAnd,
+    Shl,
+    Shr,
+    Ushr,
     Eq,
     StrictEq,
     Neq,
@@ -1548,6 +1682,16 @@ enum AssignOp {
     Sub,
     Mul,
     Div,
+    Rem,
+    BitOr,
+    BitAnd,
+    BitXor,
+    Shl,
+    Shr,
+    Ushr,
+    And,
+    Or,
+    Nullish,
 }
 
 // ── Parser ───────────────────────────────────────────────────────────────────
@@ -1662,6 +1806,10 @@ impl Parser {
     }
 
     fn parse_pattern(&mut self) -> Result<Pattern, String> {
+        self.guard_depth(Self::parse_pattern_inner)
+    }
+
+    fn parse_pattern_inner(&mut self) -> Result<Pattern, String> {
         match self.peek() {
             Token::Ident(name) => {
                 let n = name.clone();
@@ -1670,54 +1818,94 @@ impl Parser {
             }
             Token::LBracket => {
                 self.pos += 1;
-                let mut names = Vec::new();
+                let mut elems = Vec::new();
                 while !matches!(self.peek(), Token::RBracket | Token::Eof) {
                     if matches!(self.peek(), Token::Comma) {
-                        names.push(None);
+                        elems.push(ArrayPatternElem::Hole);
                         self.pos += 1;
                         continue;
                     }
-                    let Token::Ident(name) = self.next() else {
-                        return Err(
-                            "SyntaxError: expected identifier in array destructuring".into()
-                        );
+                    if matches!(self.peek(), Token::DotDotDot) {
+                        self.pos += 1;
+                        let rest_pat = self.parse_pattern()?;
+                        elems.push(ArrayPatternElem::Rest(Box::new(rest_pat)));
+                        break;
+                    }
+                    let pattern = self.parse_pattern()?;
+                    let default = if matches!(self.peek(), Token::Assign) {
+                        self.pos += 1;
+                        Some(self.parse_assign()?)
+                    } else {
+                        None
                     };
-                    names.push(Some(name));
+                    elems.push(ArrayPatternElem::Elem { pattern, default });
                     if matches!(self.peek(), Token::Comma) {
                         self.pos += 1;
                     }
                 }
                 self.expect(&Token::RBracket)?;
-                Ok(Pattern::Array(names))
+                Ok(Pattern::Array(elems))
             }
             Token::LBrace => {
                 self.pos += 1;
-                let mut pairs = Vec::new();
+                let mut elems = Vec::new();
                 while !matches!(self.peek(), Token::RBrace | Token::Eof) {
-                    let key = match self.next() {
-                        Token::Ident(k) | Token::Str(k) => k,
-                        other => {
-                            return Err(format!(
-                            "SyntaxError: expected property name in destructuring, got {other:?}"
-                        ))
-                        }
-                    };
-                    let bind = if matches!(self.peek(), Token::Colon) {
+                    if matches!(self.peek(), Token::DotDotDot) {
                         self.pos += 1;
-                        match self.next() {
-                            Token::Ident(b) => b,
-                            _ => return Err("SyntaxError: expected binding identifier".into()),
-                        }
+                        let Token::Ident(rest_name) = self.next() else {
+                            return Err(
+                                "SyntaxError: expected identifier after '...' in object destructuring"
+                                    .into(),
+                            );
+                        };
+                        elems.push(ObjectPatternElem::Rest(rest_name));
+                        break;
+                    }
+                    let (key, shorthand_name) = if matches!(self.peek(), Token::LBracket) {
+                        self.pos += 1;
+                        let key_expr = self.parse_assign()?;
+                        self.expect(&Token::RBracket)?;
+                        (ObjectPatternKey::Computed(key_expr), None)
                     } else {
-                        key.clone()
+                        let k = match self.next() {
+                            Token::Ident(k) | Token::Str(k) => k,
+                            Token::Number(n) => n.to_string(),
+                            other => {
+                                return Err(format!(
+                                    "SyntaxError: expected property name in destructuring, got {other:?}"
+                                ))
+                            }
+                        };
+                        (ObjectPatternKey::Static(k.clone()), Some(k))
                     };
-                    pairs.push((key, bind));
+                    let pattern = if matches!(self.peek(), Token::Colon) {
+                        self.pos += 1;
+                        self.parse_pattern()?
+                    } else if let Some(name) = shorthand_name {
+                        Pattern::Ident(name)
+                    } else {
+                        return Err(
+                            "SyntaxError: computed destructuring property requires ':' binding"
+                                .into(),
+                        );
+                    };
+                    let default = if matches!(self.peek(), Token::Assign) {
+                        self.pos += 1;
+                        Some(self.parse_assign()?)
+                    } else {
+                        None
+                    };
+                    elems.push(ObjectPatternElem::Prop {
+                        key,
+                        pattern,
+                        default,
+                    });
                     if matches!(self.peek(), Token::Comma) {
                         self.pos += 1;
                     }
                 }
                 self.expect(&Token::RBrace)?;
-                Ok(Pattern::Object(pairs))
+                Ok(Pattern::Object(elems))
             }
             other => Err(format!("SyntaxError: invalid binding pattern {other:?}")),
         }
@@ -1835,7 +2023,7 @@ impl Parser {
             let update = if matches!(self.peek(), Token::RParen) {
                 None
             } else {
-                Some(self.parse_expr()?)
+                Some(self.parse_sequence_expr()?)
             };
             self.expect(&Token::RParen)?;
             let body = Box::new(self.parse_stmt()?);
@@ -1850,10 +2038,10 @@ impl Parser {
             if matches!(self.peek(), Token::Semi | Token::RBrace | Token::Eof) {
                 return Ok(Stmt::Return(None));
             }
-            return Ok(Stmt::Return(Some(self.parse_expr()?)));
+            return Ok(Stmt::Return(Some(self.parse_sequence_expr()?)));
         }
         if self.eat_kw("throw") {
-            return Ok(Stmt::Throw(self.parse_expr()?));
+            return Ok(Stmt::Throw(self.parse_sequence_expr()?));
         }
         if self.eat_kw("break") {
             return Ok(Stmt::Break);
@@ -1887,7 +2075,7 @@ impl Parser {
                 finally_body,
             });
         }
-        Ok(Stmt::Expr(self.parse_expr()?))
+        Ok(Stmt::Expr(self.parse_sequence_expr()?))
     }
 
     fn parse_param_list(&mut self) -> Result<Vec<Parameter>, String> {
@@ -1923,6 +2111,19 @@ impl Parser {
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
         self.parse_assign()
+    }
+
+    fn parse_sequence_expr(&mut self) -> Result<Expr, String> {
+        let first = self.parse_assign()?;
+        if !matches!(self.peek(), Token::Comma) {
+            return Ok(first);
+        }
+        let mut exprs = vec![first];
+        while matches!(self.peek(), Token::Comma) {
+            self.pos += 1;
+            exprs.push(self.parse_assign()?);
+        }
+        Ok(Expr::Sequence(exprs))
     }
 
     fn try_parse_arrow(&mut self) -> Result<Option<Expr>, String> {
@@ -1997,6 +2198,16 @@ impl Parser {
             Token::MinusAssign => Some(AssignOp::Sub),
             Token::StarAssign => Some(AssignOp::Mul),
             Token::SlashAssign => Some(AssignOp::Div),
+            Token::PercentAssign => Some(AssignOp::Rem),
+            Token::PipeAssign => Some(AssignOp::BitOr),
+            Token::AmpAssign => Some(AssignOp::BitAnd),
+            Token::CaretAssign => Some(AssignOp::BitXor),
+            Token::LtLtAssign => Some(AssignOp::Shl),
+            Token::GtGtAssign => Some(AssignOp::Shr),
+            Token::GtGtGtAssign => Some(AssignOp::Ushr),
+            Token::AndAndAssign => Some(AssignOp::And),
+            Token::OrOrAssign => Some(AssignOp::Or),
+            Token::QuestionQuestionAssign => Some(AssignOp::Nullish),
             _ => None,
         };
         if let Some(op) = op {
@@ -2012,7 +2223,7 @@ impl Parser {
     }
 
     fn parse_ternary(&mut self) -> Result<Expr, String> {
-        let cond = self.parse_nullish()?;
+        let cond = self.parse_binary(1)?;
         if matches!(self.peek(), Token::Question) {
             self.pos += 1;
             let then_e = self.parse_assign()?;
@@ -2027,140 +2238,57 @@ impl Parser {
         Ok(cond)
     }
 
-    fn parse_nullish(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_or()?;
-        while matches!(self.peek(), Token::QuestionQuestion) {
-            self.pos += 1;
-            let right = self.parse_or()?;
-            left = Expr::Binary {
-                op: BinOp::Nullish,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
+    fn binary_op_prec(tok: &Token) -> Option<(BinOp, u8, bool)> {
+        match tok {
+            Token::QuestionQuestion => Some((BinOp::Nullish, 1, false)),
+            Token::OrOr => Some((BinOp::Or, 2, false)),
+            Token::AndAnd => Some((BinOp::And, 3, false)),
+            Token::Pipe => Some((BinOp::BitOr, 4, false)),
+            Token::Caret => Some((BinOp::BitXor, 5, false)),
+            Token::Amp => Some((BinOp::BitAnd, 6, false)),
+            Token::EqEq => Some((BinOp::Eq, 7, false)),
+            Token::EqEqEq => Some((BinOp::StrictEq, 7, false)),
+            Token::BangEq => Some((BinOp::Neq, 7, false)),
+            Token::BangEqEq => Some((BinOp::StrictNeq, 7, false)),
+            Token::Lt => Some((BinOp::Lt, 8, false)),
+            Token::LtEq => Some((BinOp::LtEq, 8, false)),
+            Token::Gt => Some((BinOp::Gt, 8, false)),
+            Token::GtEq => Some((BinOp::GtEq, 8, false)),
+            Token::Ident(s) if s == "in" => Some((BinOp::In, 8, false)),
+            Token::LtLt => Some((BinOp::Shl, 9, false)),
+            Token::GtGt => Some((BinOp::Shr, 9, false)),
+            Token::GtGtGt => Some((BinOp::Ushr, 9, false)),
+            Token::Plus => Some((BinOp::Add, 10, false)),
+            Token::Minus => Some((BinOp::Sub, 10, false)),
+            Token::Star => Some((BinOp::Mul, 11, false)),
+            Token::Slash => Some((BinOp::Div, 11, false)),
+            Token::Percent => Some((BinOp::Rem, 11, false)),
+            Token::StarStar => Some((BinOp::Pow, 12, true)),
+            _ => None,
         }
-        Ok(left)
     }
 
-    fn parse_or(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_and()?;
-        while matches!(self.peek(), Token::OrOr) {
+    // Precedence climbing keeps per-expression recursion shallow so deeply
+    // nested expressions hit `PTC_MAX_CALL_DEPTH` cleanly without overflowing
+    // the Rust thread stack.
+    fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, String> {
+        let mut left = self.parse_unary()?;
+        while let Some((op, prec, right_assoc)) = Self::binary_op_prec(self.peek()) {
+            if prec < min_prec {
+                break;
+            }
             self.pos += 1;
-            let right = self.parse_and()?;
-            left = Expr::Binary {
-                op: BinOp::Or,
-                left: Box::new(left),
-                right: Box::new(right),
+            let next_min = if right_assoc { prec } else { prec + 1 };
+            let right = if right_assoc {
+                self.guard_depth(|p| p.parse_binary(next_min))?
+            } else {
+                self.parse_binary(next_min)?
             };
-        }
-        Ok(left)
-    }
-
-    fn parse_and(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_equality()?;
-        while matches!(self.peek(), Token::AndAnd) {
-            self.pos += 1;
-            let right = self.parse_equality()?;
-            left = Expr::Binary {
-                op: BinOp::And,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_equality(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_comparison()?;
-        loop {
-            let op = match self.peek() {
-                Token::EqEq => BinOp::Eq,
-                Token::EqEqEq => BinOp::StrictEq,
-                Token::BangEq => BinOp::Neq,
-                Token::BangEqEq => BinOp::StrictNeq,
-                _ => break,
-            };
-            self.pos += 1;
-            let right = self.parse_comparison()?;
             left = Expr::Binary {
                 op,
                 left: Box::new(left),
                 right: Box::new(right),
             };
-        }
-        Ok(left)
-    }
-
-    fn parse_comparison(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_additive()?;
-        loop {
-            let op = match self.peek() {
-                Token::Lt => BinOp::Lt,
-                Token::LtEq => BinOp::LtEq,
-                Token::Gt => BinOp::Gt,
-                Token::GtEq => BinOp::GtEq,
-                Token::Ident(s) if s == "in" => BinOp::In,
-                _ => break,
-            };
-            self.pos += 1;
-            let right = self.parse_additive()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_additive(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_multiplicative()?;
-        loop {
-            let op = match self.peek() {
-                Token::Plus => BinOp::Add,
-                Token::Minus => BinOp::Sub,
-                _ => break,
-            };
-            self.pos += 1;
-            let right = self.parse_multiplicative()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_multiplicative(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_power()?;
-        loop {
-            let op = match self.peek() {
-                Token::Star => BinOp::Mul,
-                Token::Slash => BinOp::Div,
-                Token::Percent => BinOp::Rem,
-                _ => break,
-            };
-            self.pos += 1;
-            let right = self.parse_power()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_power(&mut self) -> Result<Expr, String> {
-        let left = self.parse_unary()?;
-        if matches!(self.peek(), Token::StarStar) {
-            self.pos += 1;
-            let right = self.guard_depth(Self::parse_power)?;
-            return Ok(Expr::Binary {
-                op: BinOp::Pow,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
         }
         Ok(left)
     }
@@ -2172,6 +2300,12 @@ impl Parser {
         if self.eat_kw("typeof") {
             return Ok(Expr::Unary {
                 op: UnaryOp::Typeof,
+                expr: Box::new(self.guard_depth(Self::parse_unary)?),
+            });
+        }
+        if self.eat_kw("void") {
+            return Ok(Expr::Unary {
+                op: UnaryOp::Void,
                 expr: Box::new(self.guard_depth(Self::parse_unary)?),
             });
         }
@@ -2198,6 +2332,27 @@ impl Parser {
                 Ok(Expr::Unary {
                     op: UnaryOp::Not,
                     expr: Box::new(self.guard_depth(Self::parse_unary)?),
+                })
+            }
+            Token::Tilde => {
+                self.pos += 1;
+                Ok(Expr::Unary {
+                    op: UnaryOp::BitNot,
+                    expr: Box::new(self.guard_depth(Self::parse_unary)?),
+                })
+            }
+            Token::PlusPlus => {
+                self.pos += 1;
+                Ok(Expr::PrefixUpdate {
+                    target: Box::new(self.guard_depth(Self::parse_unary)?),
+                    inc: true,
+                })
+            }
+            Token::MinusMinus => {
+                self.pos += 1;
+                Ok(Expr::PrefixUpdate {
+                    target: Box::new(self.guard_depth(Self::parse_unary)?),
+                    inc: false,
                 })
             }
             _ => self.parse_postfix(false),
@@ -2249,6 +2404,15 @@ impl Parser {
                             index: Box::new(index),
                             optional: true,
                         };
+                    } else if matches!(self.peek(), Token::LParen) {
+                        self.pos += 1;
+                        let args = self.parse_items(Token::RParen)?;
+                        expr = Expr::Call {
+                            construct: false,
+                            optional: true,
+                            callee: Box::new(expr),
+                            args,
+                        };
                     } else {
                         let Token::Ident(prop) = self.next() else {
                             return Err("SyntaxError: expected property name after '?.'".into());
@@ -2275,6 +2439,7 @@ impl Parser {
                     let args = self.parse_items(Token::RParen)?;
                     expr = Expr::Call {
                         construct: std::mem::take(&mut construct),
+                        optional: false,
                         callee: Box::new(expr),
                         args,
                     };
@@ -2366,7 +2531,7 @@ impl Parser {
                 _ => Ok(Expr::Ident(s)),
             },
             Token::LParen => {
-                let e = self.parse_expr()?;
+                let e = self.parse_sequence_expr()?;
                 self.expect(&Token::RParen)?;
                 Ok(e)
             }
@@ -2378,20 +2543,51 @@ impl Parser {
                         self.pos += 1;
                         items.push(ObjectItem::Spread(self.parse_expr()?));
                     } else {
-                        let key = match self.next() {
-                            Token::Ident(k) | Token::Str(k) => k,
-                            Token::Number(n) => n.to_string(),
-                            other => {
-                                return Err(format!("SyntaxError: invalid object key {other:?}"))
-                            }
-                        };
-                        let val = if matches!(self.peek(), Token::Colon) {
+                        // Support optional `async` modifier on shorthand methods:
+                        // `{ async run(x) { ... } }` or `{ async [k](x) { ... } }`.
+                        if self.is_kw("async")
+                            && !matches!(
+                                self.peek_at(1),
+                                Token::Colon | Token::Comma | Token::RBrace | Token::LParen
+                            )
+                        {
                             self.pos += 1;
-                            self.parse_expr()?
+                        }
+                        if matches!(self.peek(), Token::LBracket) {
+                            self.pos += 1;
+                            let key_expr = self.parse_sequence_expr()?;
+                            self.expect(&Token::RBracket)?;
+                            let val = if matches!(self.peek(), Token::LParen) {
+                                let params = self.parse_param_list()?;
+                                let body = self.parse_block()?;
+                                Expr::Arrow { params, body }
+                            } else {
+                                self.expect(&Token::Colon)?;
+                                self.parse_expr()?
+                            };
+                            items.push(ObjectItem::ComputedProp(key_expr, val));
                         } else {
-                            Expr::Ident(key.clone())
-                        };
-                        items.push(ObjectItem::Prop(key, val));
+                            let key = match self.next() {
+                                Token::Ident(k) | Token::Str(k) => k,
+                                Token::Number(n) => n.to_string(),
+                                other => {
+                                    return Err(format!(
+                                        "SyntaxError: invalid object key {other:?}"
+                                    ))
+                                }
+                            };
+                            let val = if matches!(self.peek(), Token::Colon) {
+                                self.pos += 1;
+                                self.parse_expr()?
+                            } else if matches!(self.peek(), Token::LParen) {
+                                let params = self.parse_param_list()?;
+                                let body = self.parse_block()?;
+                                Expr::Arrow { params, body }
+                            } else {
+                                Expr::Ident(key.clone())
+                            };
+                            items.push(ObjectItem::Prop(key, val));
+                        }
                     }
                     if matches!(self.peek(), Token::Comma) {
                         self.pos += 1;
@@ -2422,6 +2618,18 @@ enum EvalSignal {
 }
 
 type EvalResult<T> = Result<T, EvalSignal>;
+
+fn js_to_uint32(n: f64) -> u32 {
+    if !n.is_finite() || n == 0.0 {
+        return 0;
+    }
+    let int = n.trunc();
+    int.rem_euclid(4_294_967_296.0) as u32
+}
+
+fn js_to_int32(n: f64) -> i32 {
+    js_to_uint32(n) as i32
+}
 
 // A resolved location in the VM's value-based environment. Replaying an
 // index expression to write a result back could dispatch a child tool twice.
@@ -2733,34 +2941,89 @@ impl<'a> Vm<'a> {
         flat
     }
 
-    fn bind_pattern(&mut self, pat: &Pattern, value: JsValue) {
+    fn bind_pattern(&mut self, pat: &Pattern, value: JsValue) -> EvalResult<()> {
         match pat {
-            Pattern::Ident(name) => self.define(name.clone(), value),
-            Pattern::Array(names) => {
-                let items = match value {
+            Pattern::Ident(name) => {
+                self.define(name.clone(), value);
+                Ok(())
+            }
+            Pattern::Array(elems) => {
+                let items: Vec<JsValue> = match value {
                     JsValue::Array(a) => a,
+                    JsValue::String(s) => s.chars().map(|c| JsValue::String(c.into())).collect(),
                     _ => Vec::new(),
                 };
-                for (i, slot) in names.iter().enumerate() {
-                    if let Some(name) = slot {
-                        self.define(
-                            name.clone(),
-                            items.get(i).cloned().unwrap_or(JsValue::Undefined),
-                        );
+                let mut idx = 0usize;
+                for elem in elems {
+                    match elem {
+                        ArrayPatternElem::Hole => {
+                            idx += 1;
+                        }
+                        ArrayPatternElem::Elem { pattern, default } => {
+                            let mut val = items.get(idx).cloned().unwrap_or(JsValue::Undefined);
+                            if matches!(val, JsValue::Undefined) {
+                                if let Some(def_expr) = default {
+                                    val = self.eval_expr(def_expr)?;
+                                }
+                            }
+                            self.bind_pattern(pattern, val)?;
+                            idx += 1;
+                        }
+                        ArrayPatternElem::Rest(rest_pat) => {
+                            let rest = items.get(idx..).unwrap_or(&[]).to_vec();
+                            self.bind_pattern(rest_pat, JsValue::Array(rest))?;
+                            break;
+                        }
                     }
                 }
+                Ok(())
             }
-            Pattern::Object(pairs) => {
+            Pattern::Object(elems) => {
                 let map = match value {
                     JsValue::Object(m) => m,
                     _ => BTreeMap::new(),
                 };
-                for (key, bind) in pairs {
-                    self.define(
-                        bind.clone(),
-                        map.get(key).cloned().unwrap_or(JsValue::Undefined),
-                    );
+                let mut excluded = std::collections::HashSet::new();
+                for elem in elems {
+                    match elem {
+                        ObjectPatternElem::Prop {
+                            key,
+                            pattern,
+                            default,
+                        } => {
+                            let prop_key = match key {
+                                ObjectPatternKey::Static(k) => k.clone(),
+                                ObjectPatternKey::Computed(e) => self.eval_expr(e)?.to_js_string(),
+                            };
+                            let mut val = map.get(&prop_key).cloned().unwrap_or(JsValue::Undefined);
+                            excluded.insert(prop_key);
+                            if matches!(val, JsValue::Undefined) {
+                                if let Some(def_expr) = default {
+                                    val = self.eval_expr(def_expr)?;
+                                }
+                            }
+                            self.bind_pattern(pattern, val)?;
+                        }
+                        ObjectPatternElem::Rest(rest_name) => {
+                            let mut rest_map = BTreeMap::new();
+                            let limit = self.max_value_bytes();
+                            let mut total = 0usize;
+                            for (k, v) in &map {
+                                if excluded.contains(k) {
+                                    continue;
+                                }
+                                self.tick()?;
+                                if !check_object_entry(&rest_map, k, v, &mut total, limit) {
+                                    return Err(self.range_error("Object rest destructuring"));
+                                }
+                                rest_map.insert(k.clone(), v.clone());
+                            }
+                            self.define(rest_name.clone(), JsValue::Object(rest_map));
+                            break;
+                        }
+                    }
                 }
+                Ok(())
             }
         }
     }
@@ -2782,7 +3045,7 @@ impl<'a> Vm<'a> {
                         Some(e) => self.eval_expr(e)?,
                         None => JsValue::Undefined,
                     };
-                    self.bind_pattern(pattern, val);
+                    self.bind_pattern(pattern, val)?;
                 }
                 Ok(())
             }
@@ -2869,8 +3132,9 @@ impl<'a> Vm<'a> {
                         for ch in s.chars() {
                             self.tick()?;
                             self.scopes.push(HashMap::new());
-                            self.bind_pattern(pattern, JsValue::String(ch.to_string()));
-                            let res = self.exec_stmt(body);
+                            let res = self
+                                .bind_pattern(pattern, JsValue::String(ch.to_string()))
+                                .and_then(|()| self.exec_stmt(body));
                             self.scopes.pop();
                             match res {
                                 Ok(()) | Err(EvalSignal::Continue) => {}
@@ -2899,8 +3163,9 @@ impl<'a> Vm<'a> {
                 for item in elements {
                     self.tick()?;
                     self.scopes.push(HashMap::new());
-                    self.bind_pattern(pattern, item);
-                    let res = self.exec_stmt(body);
+                    let res = self
+                        .bind_pattern(pattern, item)
+                        .and_then(|()| self.exec_stmt(body));
                     self.scopes.pop();
                     match res {
                         Ok(()) | Err(EvalSignal::Continue) => {}
@@ -3052,6 +3317,14 @@ impl<'a> Vm<'a> {
                             }
                             map.insert(k.clone(), v);
                         }
+                        ObjectItem::ComputedProp(ke, ve) => {
+                            let k = self.eval_expr(ke)?.to_js_string();
+                            let v = self.eval_expr(ve)?;
+                            if !check_object_entry(&map, &k, &v, &mut total, limit) {
+                                return Err(self.range_error("Object literal"));
+                            }
+                            map.insert(k, v);
+                        }
                         ObjectItem::Spread(e) => {
                             if let JsValue::Object(src) = self.eval_expr(e)? {
                                 for (k, v) in src {
@@ -3081,7 +3354,12 @@ impl<'a> Vm<'a> {
                     },
                     UnaryOp::Pos => Ok(JsValue::Number(v.to_number())),
                     UnaryOp::Not => Ok(JsValue::Bool(!v.is_truthy())),
+                    UnaryOp::BitNot => match v {
+                        JsValue::BigInt(b) => Ok(JsValue::BigInt(!b)),
+                        other => Ok(JsValue::Number((!js_to_int32(other.to_number())) as f64)),
+                    },
                     UnaryOp::Typeof => Ok(JsValue::String(v.type_of().to_owned())),
+                    UnaryOp::Void => Ok(JsValue::Undefined),
                 }
             }
             Expr::Binary { op, left, right } => self.eval_binary(*op, left, right),
@@ -3099,6 +3377,18 @@ impl<'a> Vm<'a> {
             Expr::Assign { target, op, value } => {
                 self.eval_assign(target, *op, value).map(|(v, _)| v)
             }
+            Expr::PrefixUpdate { target, inc } => {
+                let (cur, location) = self.eval_location(target)?;
+                let delta = if *inc { 1.0 } else { -1.0 };
+                let next = match &cur {
+                    JsValue::BigInt(b) => {
+                        JsValue::BigInt(b.wrapping_add(if *inc { 1 } else { -1 }))
+                    }
+                    other => JsValue::Number(other.to_number() + delta),
+                };
+                self.write_location(&location.ok_or_else(Self::invalid_target)?, next.clone())?;
+                Ok(next)
+            }
             Expr::PostfixUpdate { target, inc } => {
                 let (cur, location) = self.eval_location(target)?;
                 let delta = if *inc { 1.0 } else { -1.0 };
@@ -3110,6 +3400,13 @@ impl<'a> Vm<'a> {
                 };
                 self.write_location(&location.ok_or_else(Self::invalid_target)?, next)?;
                 Ok(cur)
+            }
+            Expr::Sequence(exprs) => {
+                let mut last = JsValue::Undefined;
+                for sub in exprs {
+                    last = self.eval_expr(sub)?;
+                }
+                Ok(last)
             }
             Expr::Member {
                 object,
@@ -3142,6 +3439,7 @@ impl<'a> Vm<'a> {
                 callee,
                 args,
                 construct,
+                optional,
             } => {
                 if let (true, Expr::Ident(name)) = (construct, callee.as_ref()) {
                     match self.lookup(name) {
@@ -3156,7 +3454,7 @@ impl<'a> Vm<'a> {
                         _ => {}
                     }
                 }
-                self.eval_call(callee, args)
+                self.eval_call(callee, args, *optional)
             }
         }
     }
@@ -3241,6 +3539,48 @@ impl<'a> Vm<'a> {
                 _ => Ok(JsValue::Number(l.to_number() % r.to_number())),
             },
             BinOp::Pow => Ok(JsValue::Number(l.to_number().powf(r.to_number()))),
+            BinOp::BitOr => match (&l, &r) {
+                (JsValue::BigInt(a), JsValue::BigInt(b)) => Ok(JsValue::BigInt(*a | *b)),
+                _ => Ok(JsValue::Number(
+                    (js_to_int32(l.to_number()) | js_to_int32(r.to_number())) as f64,
+                )),
+            },
+            BinOp::BitXor => match (&l, &r) {
+                (JsValue::BigInt(a), JsValue::BigInt(b)) => Ok(JsValue::BigInt(*a ^ *b)),
+                _ => Ok(JsValue::Number(
+                    (js_to_int32(l.to_number()) ^ js_to_int32(r.to_number())) as f64,
+                )),
+            },
+            BinOp::BitAnd => match (&l, &r) {
+                (JsValue::BigInt(a), JsValue::BigInt(b)) => Ok(JsValue::BigInt(*a & *b)),
+                _ => Ok(JsValue::Number(
+                    (js_to_int32(l.to_number()) & js_to_int32(r.to_number())) as f64,
+                )),
+            },
+            BinOp::Shl => match (&l, &r) {
+                (JsValue::BigInt(a), JsValue::BigInt(b)) => {
+                    let shift = (*b).clamp(0, 127) as u32;
+                    Ok(JsValue::BigInt(a.wrapping_shl(shift)))
+                }
+                _ => Ok(JsValue::Number(
+                    (js_to_int32(l.to_number()).wrapping_shl(js_to_uint32(r.to_number()) & 0x1f))
+                        as f64,
+                )),
+            },
+            BinOp::Shr => match (&l, &r) {
+                (JsValue::BigInt(a), JsValue::BigInt(b)) => {
+                    let shift = (*b).clamp(0, 127) as u32;
+                    Ok(JsValue::BigInt(a.wrapping_shr(shift)))
+                }
+                _ => Ok(JsValue::Number(
+                    (js_to_int32(l.to_number()).wrapping_shr(js_to_uint32(r.to_number()) & 0x1f))
+                        as f64,
+                )),
+            },
+            BinOp::Ushr => Ok(JsValue::Number(
+                (js_to_uint32(l.to_number()).wrapping_shr(js_to_uint32(r.to_number()) & 0x1f))
+                    as f64,
+            )),
             BinOp::StrictEq => Ok(JsValue::Bool(l.strict_eq(&r))),
             BinOp::StrictNeq => Ok(JsValue::Bool(!l.strict_eq(&r))),
             BinOp::Eq => Ok(JsValue::Bool(l.loose_eq(&r))),
@@ -3382,9 +3722,18 @@ impl<'a> Vm<'a> {
     ) -> EvalResult<(JsValue, Option<Location>)> {
         let (cur, location) = self.eval_location(target)?;
         let loc = location.ok_or_else(Self::invalid_target)?;
+        // Short-circuit logical assignments: never evaluate RHS or mutate when skipped.
+        match op {
+            AssignOp::And if !cur.is_truthy() => return Ok((cur, Some(loc))),
+            AssignOp::Or if cur.is_truthy() => return Ok((cur, Some(loc))),
+            AssignOp::Nullish if !matches!(cur, JsValue::Null | JsValue::Undefined) => {
+                return Ok((cur, Some(loc)));
+            }
+            _ => {}
+        }
         let rhs = self.eval_expr(value)?;
         let next = match op {
-            AssignOp::Set => rhs,
+            AssignOp::Set | AssignOp::And | AssignOp::Or | AssignOp::Nullish => rhs,
             AssignOp::Add => match (&cur, &rhs) {
                 (JsValue::String(_), _) | (_, JsValue::String(_)) => {
                     JsValue::String(self.concat_js_strings(&cur, &rhs, "String concatenation")?)
@@ -3395,6 +3744,28 @@ impl<'a> Vm<'a> {
             AssignOp::Sub => JsValue::Number(cur.to_number() - rhs.to_number()),
             AssignOp::Mul => JsValue::Number(cur.to_number() * rhs.to_number()),
             AssignOp::Div => JsValue::Number(cur.to_number() / rhs.to_number()),
+            AssignOp::Rem => JsValue::Number(cur.to_number() % rhs.to_number()),
+            AssignOp::BitOr => JsValue::Number(
+                (js_to_int32(cur.to_number()) | js_to_int32(rhs.to_number())) as f64,
+            ),
+            AssignOp::BitAnd => JsValue::Number(
+                (js_to_int32(cur.to_number()) & js_to_int32(rhs.to_number())) as f64,
+            ),
+            AssignOp::BitXor => JsValue::Number(
+                (js_to_int32(cur.to_number()) ^ js_to_int32(rhs.to_number())) as f64,
+            ),
+            AssignOp::Shl => JsValue::Number(
+                (js_to_int32(cur.to_number()).wrapping_shl(js_to_uint32(rhs.to_number()) & 0x1f))
+                    as f64,
+            ),
+            AssignOp::Shr => JsValue::Number(
+                (js_to_int32(cur.to_number()).wrapping_shr(js_to_uint32(rhs.to_number()) & 0x1f))
+                    as f64,
+            ),
+            AssignOp::Ushr => JsValue::Number(
+                (js_to_uint32(cur.to_number()).wrapping_shr(js_to_uint32(rhs.to_number()) & 0x1f))
+                    as f64,
+            ),
         };
         self.write_location(&loc, next.clone())?;
         Ok((next, Some(loc)))
@@ -3840,7 +4211,7 @@ impl<'a> Vm<'a> {
             for param in &func.params {
                 if param.rest {
                     let rest_vals: Vec<JsValue> = args.by_ref().collect();
-                    self.bind_pattern(&param.pattern, JsValue::Array(rest_vals));
+                    self.bind_pattern(&param.pattern, JsValue::Array(rest_vals))?;
                     break;
                 }
                 let mut value = args.next().unwrap_or(JsValue::Undefined);
@@ -3849,7 +4220,7 @@ impl<'a> Vm<'a> {
                         value = self.eval_expr(expr)?;
                     }
                 }
-                self.bind_pattern(&param.pattern, value);
+                self.bind_pattern(&param.pattern, value)?;
             }
             self.exec_stmts(&func.body)
         })();
@@ -3928,8 +4299,13 @@ impl<'a> Vm<'a> {
         self.eval_items(args, expanded)
     }
 
-    fn eval_call(&mut self, callee: &Expr, arg_exprs: &[ArrayItem]) -> EvalResult<JsValue> {
-        // Member call: `recv.method(args...)`
+    fn eval_call(
+        &mut self,
+        callee: &Expr,
+        arg_exprs: &[ArrayItem],
+        optional_call: bool,
+    ) -> EvalResult<JsValue> {
+        // Member call: `recv.method(args...)` or `recv.method?.(args...)`
         if let Expr::Member {
             object,
             prop,
@@ -3940,20 +4316,68 @@ impl<'a> Vm<'a> {
             if *optional && matches!(recv, JsValue::Null | JsValue::Undefined) {
                 return Ok(JsValue::Undefined);
             }
-            let args = self.eval_arguments(arg_exprs)?;
-            // If `recv` is an ordinary object storing a closure property, call it.
+            // If `recv` is an ordinary object storing a closure (or nullish for `?.()`),
+            // check before evaluating arguments so optional calls short-circuit cleanly.
             if let JsValue::Object(ref map) = recv {
-                if let Some(JsValue::Function(f)) = map.get(prop) {
-                    return self.call_user_fn(f, args);
+                match map.get(prop) {
+                    Some(JsValue::Function(f)) => {
+                        let func = f.clone();
+                        let args = self.eval_arguments(arg_exprs)?;
+                        return self.call_user_fn(&func, args);
+                    }
+                    Some(
+                        callable @ (JsValue::PromiseSettler { .. }
+                        | JsValue::HostObject("String.raw")),
+                    ) => {
+                        let callable = callable.clone();
+                        let args = self.eval_arguments(arg_exprs)?;
+                        return self.call_callable(&callable, args);
+                    }
+                    None | Some(JsValue::Null | JsValue::Undefined) if optional_call => {
+                        return Ok(JsValue::Undefined);
+                    }
+                    _ => {}
                 }
             }
+            let args = self.eval_arguments(arg_exprs)?;
             return self.eval_method_call(location, recv, prop, args);
         }
 
-        // Direct global / closure call
+        // Direct global / closure call (`fn(args)` or `fn?.(args)`)
         if let Expr::Ident(name) = callee {
             // Resolve the capability before evaluating effectful arguments.
             Self::check_global(name)?;
+            let is_builtin_fn = matches!(
+                name.as_str(),
+                "String"
+                    | "Number"
+                    | "Boolean"
+                    | "BigInt"
+                    | "parseInt"
+                    | "parseFloat"
+                    | "isNaN"
+                    | "isFinite"
+                    | "Error"
+                    | "RegExp"
+            );
+            if !is_builtin_fn {
+                let val = self.lookup(name);
+                if optional_call && matches!(val, JsValue::Null | JsValue::Undefined) {
+                    return Ok(JsValue::Undefined);
+                }
+                let args = self.eval_arguments(arg_exprs)?;
+                if matches!(
+                    val,
+                    JsValue::Function(_)
+                        | JsValue::PromiseSettler { .. }
+                        | JsValue::HostObject("String.raw")
+                ) {
+                    return self.call_callable(&val, args);
+                }
+                return Err(EvalSignal::Fatal(format!(
+                    "TypeError: {name} is not a function"
+                )));
+            }
             let args = self.eval_arguments(arg_exprs)?;
             match name.as_str() {
                 "String" => {
@@ -4022,20 +4446,8 @@ impl<'a> Vm<'a> {
                     map.insert("__regex_flags".into(), JsValue::String(flags));
                     return Ok(JsValue::Object(map));
                 }
-                _ => {}
+                _ => unreachable!(),
             }
-            let val = self.lookup(name);
-            if matches!(
-                val,
-                JsValue::Function(_)
-                    | JsValue::PromiseSettler { .. }
-                    | JsValue::HostObject("String.raw")
-            ) {
-                return self.call_callable(&val, args);
-            }
-            return Err(EvalSignal::Fatal(format!(
-                "TypeError: {name} is not a function"
-            )));
         }
 
         // Resolve a computed receiver and key once, before arguments. A host
@@ -4060,6 +4472,9 @@ impl<'a> Vm<'a> {
         } else {
             self.eval_expr(callee)?
         };
+        if optional_call && matches!(func_val, JsValue::Null | JsValue::Undefined) {
+            return Ok(JsValue::Undefined);
+        }
         let args = self.eval_arguments(arg_exprs)?;
         self.call_callable(&func_val, args)
     }
@@ -7461,5 +7876,126 @@ mod tests {
         assert_eq!(res.value["aliasCallRaw"], "x\\ty!z");
         assert_eq!(res.value["tagged"], "HELLO [world]!");
         assert_eq!(res.value["plain"], "cooked\n3");
+    }
+
+    #[test]
+    fn ptc_supports_es6_destructuring_rest_optional_call_bitwise_computed_keys_and_sequence() {
+        let code = r#"
+            // 1. Object & array rest destructuring + defaults + nesting + computed key
+            const dynKey = "extra";
+            const src = { a: 1, b: 2, [dynKey]: 9, nested: { x: 42 }, tail1: "t1", tail2: "t2" };
+            const { a, b: renamedB, missing = 7, [dynKey]: dynVal, nested: { x, y = 99 }, ...objRest } = src;
+            const [first, , third = 30, [innerA, ...innerRest], ...arrRest] = [10, 20, undefined, [1, 2, 3], 4, 5];
+            const arrowDestruct = ({ keep, ...others }) => ({ keep, restKeys: Object.keys(others) });
+
+            // 2. Optional calls `fn?.()`, `obj.method?.()`, `obj[k]?.()` with argument short-circuit
+            let sideEffects = 0;
+            const bump = () => (++sideEffects, 123);
+            const nilFn = null;
+            const undefFn = undefined;
+            const add1 = (n) => n + 1;
+            const holder = {
+                ok(v) { return v * 3; },
+                async asyncOk(v) { return v + 10; },
+                none: undefined,
+                [dynKey](v) { return v - 1; },
+            };
+            const opt1 = nilFn?.(bump());
+            const opt2 = undefFn?.(bump());
+            const opt3 = holder.missing?.(bump());
+            const opt4 = holder.none?.(bump());
+            const opt5 = holder[("no_such")]?.(bump());
+            const opt6 = add1?.(41);
+            const opt7 = holder.ok?.(7);
+            const opt8 = await holder.asyncOk?.(5);
+            const opt9 = holder[dynKey]?.(10);
+
+            // 3. Bitwise operators, precedence, 32-bit ToInt32/ToUint32, compound & logical assigns
+            let mask = 0b0 || (1 << 0);
+            mask |= 1 << 3;
+            mask &= 0xff;
+            mask ^= 1 << 1;
+            const shifted = (-1 >>> 0);
+            const signedShift = (-16 >> 2);
+            const bitNot = (~0);
+            const floorBit = (3.9 | 0);
+            let rem = 17;
+            rem %= 5;
+            let lazyVal = null;
+            lazyVal ??= 55;
+            lazyVal ??= bump();
+            let orVal = 0;
+            orVal ||= 88;
+            orVal ||= bump();
+            let andVal = 1;
+            andVal &&= 99;
+            let zeroAnd = 0;
+            zeroAnd &&= bump();
+
+            // 4. Sequence (comma) expressions & prefix ++/--
+            const counts = ["a", "b", "a", "c", "a"].reduce((acc, ch) => (acc[ch] = (acc[ch] || 0) + 1, acc), {});
+            let p = 5;
+            const preInc = ++p;
+            const preDec = --p;
+            let loopSum = 0;
+            for (let i = 0, j = 3; i < j; i++, j--) {
+                loopSum += i * 10 + j;
+            }
+
+            return {
+                a, renamedB, missing, dynVal, x, y, objRest,
+                first, third, innerA, innerRest, arrRest,
+                arrowOut: arrowDestruct({ keep: "k", u: 1, v: 2 }),
+                optNil: opt1 === undefined && opt2 === undefined && opt3 === undefined && opt4 === undefined && opt5 === undefined,
+                sideEffects,
+                opt6, opt7, opt8, opt9,
+                mask, shifted, signedShift, bitNot, floorBit, rem,
+                lazyVal, orVal, andVal, zeroAnd,
+                counts, preInc, preDec, p, loopSum,
+            };
+        "#;
+        let res = execute_ptc_program(code, &MockBridge);
+        assert_eq!(res.status, "ok", "{:?}", res.error);
+        assert_eq!(res.value["a"], json!(1));
+        assert_eq!(res.value["renamedB"], json!(2));
+        assert_eq!(res.value["missing"], json!(7));
+        assert_eq!(res.value["dynVal"], json!(9));
+        assert_eq!(res.value["x"], json!(42));
+        assert_eq!(res.value["y"], json!(99));
+        assert_eq!(res.value["objRest"], json!({"tail1": "t1", "tail2": "t2"}));
+        assert_eq!(res.value["first"], json!(10));
+        assert_eq!(res.value["third"], json!(30));
+        assert_eq!(res.value["innerA"], json!(1));
+        assert_eq!(res.value["innerRest"], json!([2, 3]));
+        assert_eq!(res.value["arrRest"], json!([4, 5]));
+        assert_eq!(
+            res.value["arrowOut"],
+            json!({"keep": "k", "restKeys": ["u", "v"]})
+        );
+        assert_eq!(res.value["optNil"], json!(true));
+        assert_eq!(
+            res.value["sideEffects"],
+            json!(0),
+            "short-circuited optional calls and logical assigns must not evaluate RHS/args"
+        );
+        assert_eq!(res.value["opt6"], json!(42));
+        assert_eq!(res.value["opt7"], json!(21));
+        assert_eq!(res.value["opt8"], json!(15));
+        assert_eq!(res.value["opt9"], json!(9));
+        assert_eq!(res.value["mask"], json!(1 | 8 | 2));
+        assert_eq!(res.value["shifted"], json!(4_294_967_295u64));
+        assert_eq!(res.value["signedShift"], json!(-4));
+        assert_eq!(res.value["bitNot"], json!(-1));
+        assert_eq!(res.value["floorBit"], json!(3));
+        assert_eq!(res.value["rem"], json!(2));
+        assert_eq!(res.value["lazyVal"], json!(55));
+        assert_eq!(res.value["orVal"], json!(88));
+        assert_eq!(res.value["andVal"], json!(99));
+        assert_eq!(res.value["zeroAnd"], json!(0));
+        assert_eq!(res.value["counts"], json!({"a": 3, "b": 1, "c": 1}));
+        assert_eq!(res.value["preInc"], json!(6));
+        assert_eq!(res.value["preDec"], json!(5));
+        assert_eq!(res.value["p"], json!(5));
+        assert_eq!(res.value["loopSum"], json!(15));
     }
 }

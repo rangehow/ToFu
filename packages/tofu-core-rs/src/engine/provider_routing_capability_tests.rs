@@ -219,6 +219,140 @@ fn cheap_compaction_falls_back_to_strictly_cheaper_verified_model_and_skips_open
 }
 
 #[test]
+fn cheap_compaction_excludes_zero_priced_subscription_main_model_and_ranks_all_healthy_candidates()
+{
+    let key = test_fernet_key();
+    let api_secret = seal_secret("sk-sub-paradox", 7, "sec-1", &key, [33u8; 16], 100).unwrap();
+    let aa_dir = tempfile::tempdir().expect("temp aa dir");
+    std::fs::create_dir_all(aa_dir.path().join("aa_index")).unwrap();
+    std::fs::write(
+        aa_dir.path().join("aa_index/models.json"),
+        serde_json::to_vec(&json!({
+            "schema": AA_CACHE_SCHEMA,
+            "fetched_at": now_seconds_f64(),
+            "models": [
+                {
+                    "aa_slug": "gpt-6-3-astra",
+                    "aa_name": "GPT-6.3 Astra",
+                    "aa_creator": "OpenAI",
+                    "intelligence": 68.0,
+                    "release_date": "2026-12-15"
+                },
+                {
+                    "aa_slug": "claude-opus-5",
+                    "aa_name": "Claude Opus 5",
+                    "aa_creator": "Anthropic",
+                    "intelligence": 67.0,
+                    "release_date": "2026-12-10"
+                },
+                {
+                    "aa_slug": "deepseek-v4-1-flash-1214",
+                    "aa_name": "DeepSeek V4.1 Flash 1214",
+                    "aa_creator": "DeepSeek",
+                    "intelligence": 38.0,
+                    "release_date": "2026-12-14"
+                },
+                {
+                    "aa_slug": "gemini-3-8-flash",
+                    "aa_name": "Gemini 3.8 Flash",
+                    "aa_creator": "Google",
+                    "intelligence": 36.0,
+                    "release_date": "2026-09-02"
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let authority = json!({
+        "revision": 6,
+        "document": {
+            "contract_version": MODEL_ROUTING_CONTRACT_VERSION,
+            "revision": 6,
+            "creators": [
+                {"creator_id": "openai", "name": "OpenAI"},
+                {"creator_id": "anthropic", "name": "Anthropic"},
+                {"creator_id": "deepseek", "name": "DeepSeek"},
+                {"creator_id": "google", "name": "Google"}
+            ],
+            "models": [
+                {"creator_id": "openai", "model_id": "gpt-6.3-astra", "capabilities": ["text", "thinking"], "context_window": 1_050_000, "list_pricing": {"input": 8.0, "output": 40.0, "currency": "USD"}},
+                {"creator_id": "anthropic", "model_id": "claude-opus-5", "capabilities": ["text", "thinking"], "context_window": 1_000_000, "list_pricing": {"input": 15.0, "output": 75.0, "currency": "USD"}},
+                {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214", "capabilities": ["text", "thinking"], "context_window": 1_000_000, "list_pricing": {"input": 0.15, "output": 0.60, "currency": "USD"}},
+                {"creator_id": "google", "model_id": "gemini-3.8-flash", "capabilities": ["text", "thinking"], "context_window": 1_000_000, "list_pricing": {"input": 1.50, "output": 7.50, "currency": "USD"}}
+            ],
+            "providers": [
+                {"provider_id": "oauth_codex", "name": "Codex", "scope": "owner"},
+                {"provider_id": "opencode_go", "name": "OpenCode Go", "scope": "owner"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa-codex", "provider_id": "oauth_codex", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa-oc", "provider_id": "opencode_go", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c-codex", "provider_access_id": "pa-codex", "base_url": "https://chatgpt.com/backend-api/codex", "protocol": "openai_responses", "enabled": true, "priority": 10, "extra_headers": {}},
+                {"connection_id": "c-oc", "provider_access_id": "pa-oc", "base_url": "https://opencode.ai/inference/go/openai/v1", "protocol": "openai_chat", "enabled": true, "priority": 10, "extra_headers": {}}
+            ],
+            "credentials": [
+                {
+                    "credential_id": "cred-codex",
+                    "provider_access_id": "pa-codex",
+                    "kind": "api_key",
+                    "enabled": true,
+                    "secret_reference": "sec-1",
+                    "authorization": {
+                        "connection_ids": ["c-codex"],
+                        "models": [{"creator_id": "openai", "model_id": "gpt-6.3-astra"}]
+                    }
+                },
+                {
+                    "credential_id": "cred-oc",
+                    "provider_access_id": "pa-oc",
+                    "kind": "api_key",
+                    "enabled": true,
+                    "secret_reference": "sec-1",
+                    "authorization": {
+                        "connection_ids": ["c-oc"],
+                        "models": [
+                            {"creator_id": "anthropic", "model_id": "claude-opus-5"},
+                            {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"},
+                            {"creator_id": "google", "model_id": "gemini-3.8-flash"}
+                        ]
+                    }
+                }
+            ],
+            "offerings": [
+                {"offering_id": "off-astra", "provider_access_id": "pa-codex", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-6.3-astra"}, "capabilities": ["text", "thinking"], "actual_pricing": {"input": 0.0, "output": 0.0}, "enabled": true, "enablement_source": "owner_explicit", "priority": 1},
+                {"offering_id": "off-opus", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "anthropic", "model_id": "claude-opus-5"}, "capabilities": ["text", "thinking"], "actual_pricing": {"input": 0.0, "output": 0.0}, "enabled": true, "enablement_source": "owner_explicit", "priority": 2},
+                {"offering_id": "off-ds", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"}, "capabilities": ["text", "thinking"], "actual_pricing": {"input": 0.0, "output": 0.0}, "enabled": true, "enablement_source": "owner_explicit", "priority": 20},
+                {"offering_id": "off-gem", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-3.8-flash"}, "capabilities": ["text", "thinking"], "actual_pricing": {"input": 0.0, "output": 0.0}, "enabled": true, "enablement_source": "owner_explicit", "priority": 30}
+            ],
+            "deployments": [
+                {"deployment_id": "d-astra", "offering_id": "off-astra", "connection_id": "c-codex", "wire_model_id": "gpt-6.3-astra", "identity_confidence": "high", "probe_status": "passed"},
+                {"deployment_id": "d-opus", "offering_id": "off-opus", "connection_id": "c-oc", "wire_model_id": "claude-opus-5", "identity_confidence": "high", "probe_status": "passed"},
+                {"deployment_id": "d-ds", "offering_id": "off-ds", "connection_id": "c-oc", "wire_model_id": "deepseek-v4.1-flash", "identity_confidence": "high", "probe_status": "passed"},
+                {"deployment_id": "d-gem", "offering_id": "off-gem", "connection_id": "c-oc", "wire_model_id": "gemini-3.8-flash", "identity_confidence": "high", "probe_status": "passed"}
+            ],
+            "revocation_history": []
+        }
+    });
+    let store = MockModelRoutingStore::new(7, Some(authority), vec![("sec-1", api_secret)]);
+    let resolver = StorageProviderResolver::new(store, SecretKeySource::Explicit(key))
+        .with_aa_cache_root(aa_dir.path().to_path_buf());
+
+    let ranked = resolver
+        .resolve_cheap_compaction_candidates_vs_main_with_health(7, "", Some("gpt-6.3-astra"), None)
+        .expect("resolve ranked cheap candidates");
+    let model_ids: Vec<&str> = ranked.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(
+        model_ids,
+        vec!["deepseek-v4.1-flash-1214", "gemini-3.8-flash"],
+        "subscription `$0` actual_pricing must not let flagship self or pricier opus outrank flash models"
+    );
+}
+
+#[test]
 fn cheap_compaction_prefers_pareto_frontier_over_legacy_cheap_tagged_gemini_35_flash() {
     let key = test_fernet_key();
     let api_secret = seal_secret("sk-compaction-cap", 7, "sec-1", &key, [29u8; 16], 100).unwrap();

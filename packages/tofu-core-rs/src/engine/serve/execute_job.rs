@@ -1346,7 +1346,7 @@ struct LazyScheduledCompactionProvider {
     trace_id: String,
     resolved: std::sync::OnceLock<
         Option<(
-            String,
+            Vec<String>,
             ResilientStreamingProvider<Arc<HttpStreamingTransport>>,
         )>,
     >,
@@ -1365,54 +1365,60 @@ impl ProviderPort for LazyScheduledCompactionProvider {
                 SecretKeySource::ConfigDir(self.config_dir.clone()),
             )
             .with_oauth_manager(Arc::clone(&self.oauth_manager));
-            let (chosen_model, scheduled_targets) = resolver
-                .resolve_cheap_compaction_routes_vs_main_with_health(
+            let cheap_candidates = resolver
+                .resolve_cheap_compaction_candidates_vs_main_with_health(
                     self.owner_user_id,
                     &self.tenant,
                     Some(&self.model),
                     self.circuit_breaker.as_deref(),
                 )
                 .ok()
-                .flatten()
-                .map(|(cheap_model, routes)| {
-                    let targets: Vec<WireEndpointTarget> = routes
-                        .into_iter()
-                        .map(|route| {
-                            let cap = route.max_output_tokens.unwrap_or(2048).min(2048);
-                            WireEndpointTarget::from_resolved(route, cap)
-                        })
-                        .collect();
-                    (cheap_model, targets)
-                })
-                .filter(|(_, targets)| !targets.is_empty())
-                .or_else(|| {
-                    self.fallback_primary_target.clone().map(|mut t| {
-                        t.max_tokens = t.max_tokens.min(2048);
-                        (self.model.clone(), vec![t])
+                .unwrap_or_default();
+            let mut routes_map: HashMap<String, Vec<WireEndpointTarget>> = HashMap::new();
+            let mut ordered_models: Vec<String> = Vec::new();
+            for (cheap_model, routes) in cheap_candidates {
+                let targets: Vec<WireEndpointTarget> = routes
+                    .into_iter()
+                    .map(|route| {
+                        let cap = super::super::ledger_runtime::compaction_target_max_tokens(
+                            route.max_output_tokens,
+                            route.inference_profile.as_ref(),
+                        );
+                        WireEndpointTarget::from_resolved(route, cap)
                     })
-                })?;
-            let compaction_reasoning =
-                super::bootstrap_turn::compaction_reasoning_for_targets(&scheduled_targets);
-            let mut routes_map = HashMap::from([(chosen_model.clone(), scheduled_targets)]);
-            if let Some(mut fallback) = self.fallback_primary_target.clone() {
-                if !routes_map.contains_key(&self.model) {
-                    fallback.max_tokens = fallback.max_tokens.min(2048);
-                    routes_map.insert(self.model.clone(), vec![fallback]);
+                    .collect();
+                if !targets.is_empty() && !routes_map.contains_key(&cheap_model) {
+                    routes_map.insert(cheap_model.clone(), targets);
+                    ordered_models.push(cheap_model);
                 }
             }
+            if let Some(mut fallback) = self.fallback_primary_target.clone() {
+                if !routes_map.contains_key(&self.model) {
+                    fallback.max_tokens =
+                        super::super::ledger_runtime::compaction_target_max_tokens(
+                            Some(fallback.max_tokens),
+                            fallback.inference_profile.as_ref(),
+                        );
+                    routes_map.insert(self.model.clone(), vec![fallback]);
+                    ordered_models.push(self.model.clone());
+                }
+            }
+            if ordered_models.is_empty() {
+                return None;
+            }
             Some((
-                chosen_model,
+                ordered_models,
                 ResilientStreamingProvider {
                     routes: routes_map,
                     transport: Arc::clone(&self.transport),
                     retry: RetryBackoffConfig {
                         max_retries_per_endpoint: 0,
-                        max_total_attempts: 1,
+                        max_total_attempts: 4,
                         ..RetryBackoffConfig::default()
                     },
                     temperature: None,
                     tools: None,
-                    reasoning: compaction_reasoning,
+                    reasoning: Some(super::super::ledger_runtime::compaction_minimal_reasoning()),
                     lineage: self.lineage.clone(),
                     working_dir: self.working_dir.clone(),
                     trace_id: self.trace_id.clone(),
@@ -1426,14 +1432,45 @@ impl ProviderPort for LazyScheduledCompactionProvider {
             ))
         });
         match provider_opt {
-            Some((chosen_model, provider)) => {
-                if request.model == *chosen_model {
-                    provider.stream(request, on_item, cancel)
-                } else {
+            Some((ordered_models, provider)) => {
+                let mut last_outcome = super::super::types::ProviderOutcome::RouteUnavailable {
+                    reason: super::super::provider_wire::RouteAvailabilityFailure::NotConfigured,
+                };
+                for chosen_model in ordered_models {
+                    if cancel.is_cancelled() {
+                        return super::super::types::ProviderOutcome::Cancelled {
+                            partial_text: String::new(),
+                        };
+                    }
+                    let mut emitted_any = false;
                     let mut routed = request.clone();
                     routed.model = chosen_model.clone();
-                    provider.stream(&routed, on_item, cancel)
+                    let outcome = provider.stream(
+                        &routed,
+                        &mut |item| {
+                            emitted_any = true;
+                            on_item(item);
+                        },
+                        cancel,
+                    );
+                    let can_advance = !emitted_any
+                        && matches!(
+                            &outcome,
+                            super::super::types::ProviderOutcome::HttpError { partial_text, .. }
+                            | super::super::types::ProviderOutcome::Dropped { partial_text, .. }
+                                if partial_text.is_empty()
+                        )
+                        || (!emitted_any
+                            && matches!(
+                                &outcome,
+                                super::super::types::ProviderOutcome::RouteUnavailable { .. }
+                            ));
+                    if !can_advance {
+                        return outcome;
+                    }
+                    last_outcome = outcome;
                 }
+                last_outcome
             }
             None => super::super::types::ProviderOutcome::RouteUnavailable {
                 reason: super::super::provider_wire::RouteAvailabilityFailure::NotConfigured,

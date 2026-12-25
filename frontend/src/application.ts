@@ -28,6 +28,7 @@ import {
 import { inspectSurfaceTree } from './surfaces/provenance';
 import { goToWorkspace, installWorkspaceNavigation, showWorkspace, workspaceFromPath, workspacePath } from './application-shell/page-host';
 import { createFeatureLoadRecovery, installFeatureLoadRecovery } from './core/feature-load-recovery';
+import { showAuthExpiredBannerFallback } from './connectivity-banner-fallback';
 import { createFeatureModuleCache } from './core/feature-module-cache';
 import { getSharedPageWakeCoordinator } from './core/page-wake-coordinator';
 import { getSharedAttentionStore } from './core/attention-store';
@@ -1395,7 +1396,11 @@ export function startApplication(): Promise<void> {
   const displayAuthExpiredBanner = (reason: string): void => {
     void import('./connectivity-banner-host').then(
       (module) => { module.showAuthExpiredBanner({ reason }); },
-      (error: unknown) => { console.warn('[modules] connectivity banner host load failed', error); },
+      (error: unknown) => {
+        console.warn('[modules] connectivity banner host load failed; using inline fallback', error);
+        showAuthExpiredBannerFallback();
+        featureLoadRecovery.offerRecovery('connectivityBanner', error);
+      },
     );
   };
   observeAuthExpired(({ status }) => {

@@ -15,6 +15,7 @@ import {
 import { cancelProjectPaperRefresh, getActiveProjectManuscript, refreshActiveProjectPaper } from './project-bridge';
 import { bindProjectManuscript } from './library';
 import type { PaperManuscriptOverview } from './project-overview-client';
+import { hasManuscriptPdfRevisionChanged, syncPaperPdfViewer } from './revision-cache';
 
 type State = Record<string, any>;
 const state = (): State => featureRegistry as unknown as State;
@@ -90,9 +91,11 @@ export function renderPaperWorkbench(failed = false): void {
   const applyProjectManuscriptToViewer = (ms: PaperManuscriptOverview | null) => {
     generation += 1;
     bindProjectManuscript(ms);
-    if (ms?.pdf_url) void shared._loadPaperPdf?.(ms.pdf_url);
-    else if (ms) shared._showProjectSourceOnlyLanding?.(ms);
-    else shared._showPaperLanding?.();
+    syncPaperPdfViewer({
+      loadPdf: (url) => shared._loadPaperPdf?.(url),
+      showSourceOnlyLanding: (target) => shared._showProjectSourceOnlyLanding?.(target),
+      showPaperLanding: () => shared._showPaperLanding?.(),
+    }, ms, { forceTeardown: true });
     renderPaperWorkbench();
   };
   const projectRendered = renderProjectFastReadGuide(fragment, {
@@ -287,17 +290,12 @@ export async function openPaperWorkbench(load: () => Promise<void>): Promise<voi
     const refreshed = await refreshActiveProjectPaper();
     if (refreshed && token === generation) {
       const after = getActiveProjectManuscript();
-      if (before && after && (
-        before.id !== after.id
-        || before.pdf_url !== after.pdf_url
-        || before.compiled_at_ms !== after.compiled_at_ms
-        || before.page_count !== after.page_count
-        || before.pdf_rel_path !== after.pdf_rel_path
-        || before.pdf_is_stale !== after.pdf_is_stale
-      )) {
+      if (before && after && hasManuscriptPdfRevisionChanged(before, after)) {
         bindProjectManuscript(after);
-        if (after.pdf_url) void state()._loadPaperPdf?.(after.pdf_url);
-        else state()._showProjectSourceOnlyLanding?.(after);
+        syncPaperPdfViewer({
+          loadPdf: (url) => state()._loadPaperPdf?.(url),
+          showSourceOnlyLanding: (target) => state()._showProjectSourceOnlyLanding?.(target),
+        }, after, { forceTeardown: true });
       }
       renderPaperWorkbench();
     }

@@ -257,6 +257,57 @@ describe('model fallback attribution and legacy FALLBACK round detection', () =>
     expect(vm.metadata.fallbackInTimeline).toBe(false);
   });
 
+  it('labels the actual serving model instead of the registered projection model', () => {
+    const state = createTurnState('conv-actual-model');
+    const turn = reply({
+      model: 'gemini-4-neon',
+      providerId: 'sub_credit_antigravity',
+      lastRoundUsage: {
+        round: 3,
+        model: 'gemini-4-neon',
+        resolvedModel: 'deepseek-v4.1-flash',
+        providerId: 'opencode_go',
+      },
+    });
+    state.turnsById[turn.turnId] = turn;
+    state.laneOrder.main = [turn.turnId];
+
+    const vm = selectConversationViewModel(state).mainLane.turns[0];
+    expect(vm.metadata.model).toBe('deepseek-v4.1-flash');
+  });
+
+  it('keeps an explicit fallback separate from the actual CLI serving model', () => {
+    const state = createTurnState('conv-cli-fallback');
+    const turn = reply({
+      model: 'gemini-4-neon',
+      providerId: 'sub_credit_antigravity',
+      fallbackFrom: 'gemini-4-neon',
+      fallbackModel: 'muse-ember-1.1',
+      fallbackKind: 'quota',
+      fallbackReason: 'quota: You have no credits remaining.',
+      lastRoundUsage: {
+        round: 3,
+        model: 'muse-ember-1.1',
+        resolvedModel: 'opencode/muse-ember-1.1-free',
+        providerId: 'local_cli:opencode',
+        keyName: 'local_identity',
+        keyTail: '',
+      },
+    });
+    state.turnsById[turn.turnId] = turn;
+    state.laneOrder.main = [turn.turnId];
+
+    const vm = selectConversationViewModel(state).mainLane.turns[0];
+    expect(vm.metadata.model).toBe('opencode/muse-ember-1.1-free');
+    expect(vm.metadata.fallback).toEqual({
+      from: 'gemini-4-neon',
+      model: 'muse-ember-1.1',
+      kind: 'quota',
+      reason: 'quota: You have no credits remaining.',
+    });
+    expect(vm.metadata.fallbackInTimeline).toBe(false);
+  });
+
   it('does not mark ordinary R1 turns as legacy fallback', () => {
     const state = createTurnState('conv-normal');
     const turn = reply({

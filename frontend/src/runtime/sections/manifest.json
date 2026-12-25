@@ -836,6 +836,12 @@
      ]
     },
     {
+     "source": "frontend/src/core/model-free-policy.ts",
+     "bindings": [
+      "providerMayCarryFreeTier"
+     ]
+    },
+    {
      "source": "frontend/src/features/settings/mcp-commands.ts",
      "bindings": [
       "createMcpCommands"

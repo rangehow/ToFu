@@ -61,6 +61,11 @@ export function metadataFrom(
   costSignature?: string,
   requestedModelHint?: string,
 ): TurnMetadataViewModel {
+  const servingRoute = resolveTurnServingRoute(projection);
+  const actualModel = servingRoute.model
+    || (servingRoute.source !== 'projection' ? servingRoute.logicalModel : '')
+    || projection.model
+    || '';
   const hasExplicitFallback = Boolean(
     projection.fallbackModel || projection.fallbackFrom
     || projection.fallbackReason || projection.fallbackKind,
@@ -77,8 +82,6 @@ export function metadataFrom(
   // turn's contextSnapshot when distinct, never inventing a failure cause).
   let legacyFallback: TurnMetadataViewModel['fallback'] | undefined;
   if (!hasExplicitFallback && !fallbackInTimeline && hasLegacyFallbackRoundTag(projection)) {
-    const route = resolveTurnServingRoute(projection);
-    const actualModel = route.model || route.logicalModel || projection.model || '';
     const hint = typeof requestedModelHint === 'string' ? requestedModelHint.trim() : '';
     const candidateFrom = hint
       || (projection.model && projection.model !== actualModel ? projection.model : '');
@@ -111,7 +114,7 @@ export function metadataFrom(
     ? failureText(activity?.error) || failureText(activity?.message)
     : failureText(translation?.sendFailure) || failureText(translation?.error);
   return {
-    ...(projection.model ? { model: projection.model } : {}),
+    ...(actualModel ? { model: actualModel } : {}),
     ...(projection.preset ? { preset: projection.preset } : {}),
     ...((projection.providerId || projection.provider_id)
       ? { providerId: projection.providerId || projection.provider_id } : {}),

@@ -84,6 +84,12 @@ pub struct PlateLockRecord {
     pub name: String,
     pub width: usize,
     pub height: usize,
+    /// Target canvas dimensions for which `framing` was solved (optional for
+    /// backward compatibility with legacy `lock.json` files).
+    #[serde(default)]
+    pub canvas_width: Option<usize>,
+    #[serde(default)]
+    pub canvas_height: Option<usize>,
     pub anchor: DetectedAnchor,
     pub framing: FramingSolution,
 }
@@ -547,6 +553,8 @@ pub fn lock_plates_batch(
                 name: name.clone(),
                 width: img.width,
                 height: img.height,
+                canvas_width: Some(canvas_w),
+                canvas_height: Some(canvas_h),
                 anchor,
                 framing,
             },

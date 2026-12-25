@@ -11,6 +11,7 @@ use std::{
     collections::BTreeMap,
     io,
     sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 #[path = "checkpoint_control/goal.rs"]
 mod goal;
@@ -114,6 +115,8 @@ struct Entries {
 pub struct Registry {
     entries: Mutex<Entries>,
     document_maximum_bytes: usize,
+    epoch_wall_ms: u128,
+    epoch_monotonic: Instant,
 }
 fn invalid() -> io::Error {
     io::Error::new(
@@ -222,10 +225,45 @@ impl Registry {
         if document_maximum_bytes == 0 || document_maximum_bytes.checked_add(headroom()).is_none() {
             return Err(invalid());
         }
+        let epoch_wall_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_millis();
         Ok(Self {
             entries: Mutex::new(Entries::default()),
             document_maximum_bytes,
+            epoch_wall_ms,
+            epoch_monotonic: Instant::now(),
         })
+    }
+    fn deadline_elapsed(&self, deadline_unix_ms: u64) -> bool {
+        let deadline_ms = u128::from(deadline_unix_ms);
+        if deadline_ms <= self.epoch_wall_ms {
+            return true;
+        }
+        let delta_ms = deadline_ms - self.epoch_wall_ms;
+        let Ok(delta_u64) = u64::try_from(delta_ms) else {
+            return false;
+        };
+        match self
+            .epoch_monotonic
+            .checked_add(Duration::from_millis(delta_u64))
+        {
+            Some(deadline_at) => Instant::now() >= deadline_at,
+            None => false,
+        }
+    }
+    fn remove_capability(&self, capability_id: u64) -> io::Result<()> {
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| io::Error::other("checkpoint capability registry poisoned"))?;
+        if let Some(removed) = entries.live.remove(&capability_id) {
+            if let Some(digest) = removed.group_digest.as_ref() {
+                entries.groups.remove(digest.as_ref());
+            }
+        }
+        Ok(())
     }
     /// Volatile capability count for lifecycle and resource observation.
     pub fn live_capabilities(&self) -> io::Result<usize> {
@@ -279,11 +317,7 @@ impl Registry {
         deadline: u64,
     ) -> io::Result<Vec<u8>> {
         let p = parse(operation, bytes, self.document_maximum_bytes)?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_millis();
-        if now >= u128::from(deadline) {
+        if self.deadline_elapsed(deadline) {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "checkpoint deadline elapsed before effects",
@@ -387,68 +421,90 @@ impl Registry {
             }
         } else {
             let capability_id = id.ok_or_else(invalid)?;
-            let lease = {
-                let mut entries = self
-                    .entries
-                    .lock()
-                    .map_err(|_| io::Error::other("checkpoint capability registry poisoned"))?;
-                let entry = entries.live.get(&capability_id).cloned();
-                if let Some(digest) = entry.as_ref().and_then(|entry| entry.group_digest.as_ref()) {
-                    entries.groups.remove(digest.as_ref());
+            if operation == "forget" {
+                self.remove_capability(capability_id)?;
+                Ok(None)
+            } else {
+                let lease = {
+                    let mut entries = self
+                        .entries
+                        .lock()
+                        .map_err(|_| io::Error::other("checkpoint capability registry poisoned"))?;
+                    let entry = entries.live.get(&capability_id).cloned();
+                    if let Some(digest) =
+                        entry.as_ref().and_then(|entry| entry.group_digest.as_ref())
+                    {
+                        entries.groups.remove(digest.as_ref());
+                    }
+                    entry
+                };
+                match lease {
+                    None => Err(Error::Ineligible),
+                    Some(entry) => match operation {
+                        "load" => entry.lease.load(),
+                        "begin" => entry
+                            .lease
+                            .begin(p.round.ok_or_else(invalid)?)
+                            .map(|_| None),
+                        "complete" | "pending" => {
+                            let raw_state = p.state.ok_or_else(invalid)?;
+                            let state =
+                                serde_json::from_str(raw_state.get()).map_err(|_| invalid())?;
+                            if operation == "pending" {
+                                entry.lease.pending(&state).map(|_| None)
+                            } else {
+                                entry.lease.complete(&state).map(|_| None)
+                            }
+                        }
+                        "seal" => {
+                            let outcome = entry.lease.seal().map(|_| None);
+                            if outcome.is_ok() {
+                                self.remove_capability(capability_id)?;
+                            }
+                            outcome
+                        }
+                        "release" => {
+                            let outcome = entry.lease.release().map(|_| None);
+                            if outcome.is_ok() {
+                                self.remove_capability(capability_id)?;
+                            }
+                            outcome
+                        }
+                        "finish" => {
+                            use crate::task::TaskStatus;
+                            let status = match p.status.as_deref() {
+                                Some("done") => TaskStatus::Done,
+                                Some("error") => TaskStatus::Error,
+                                Some("aborted") => TaskStatus::Aborted,
+                                _ => return Err(invalid()),
+                            };
+                            let candidate = (status, p.suspended.ok_or_else(invalid)?);
+                            let admitted = {
+                                let mut frozen = entry.finish.lock().map_err(|_| {
+                                    io::Error::other("checkpoint finish scope poisoned")
+                                })?;
+                                if frozen.is_some_and(|saved| saved != candidate) {
+                                    false
+                                } else {
+                                    *frozen = Some(candidate);
+                                    true
+                                }
+                            };
+                            if !admitted {
+                                Err(Error::Invalid)
+                            } else {
+                                let outcome =
+                                    entry.lease.finish(candidate.0, candidate.1).map(|_| None);
+                                let terminal = !(candidate.1 && candidate.0 == TaskStatus::Aborted);
+                                if outcome.is_ok() && terminal {
+                                    self.remove_capability(capability_id)?;
+                                }
+                                outcome
+                            }
+                        }
+                        _ => return Err(invalid()),
+                    },
                 }
-                entry
-            };
-            match lease {
-                None => Err(Error::Ineligible),
-                Some(entry) => match operation {
-                    "load" => entry.lease.load(),
-                    "begin" => entry
-                        .lease
-                        .begin(p.round.ok_or_else(invalid)?)
-                        .map(|_| None),
-                    "complete" | "pending" => {
-                        let raw_state = p.state.ok_or_else(invalid)?;
-                        let state = serde_json::from_str(raw_state.get()).map_err(|_| invalid())?;
-                        if operation == "pending" {
-                            entry.lease.pending(&state).map(|_| None)
-                        } else {
-                            entry.lease.complete(&state).map(|_| None)
-                        }
-                    }
-                    "seal" => entry.lease.seal().map(|_| None),
-                    "release" => entry.lease.release().map(|_| None),
-                    "finish" => {
-                        use crate::task::TaskStatus;
-                        let status = match p.status.as_deref() {
-                            Some("done") => TaskStatus::Done,
-                            Some("error") => TaskStatus::Error,
-                            Some("aborted") => TaskStatus::Aborted,
-                            _ => return Err(invalid()),
-                        };
-                        let candidate = (status, p.suspended.ok_or_else(invalid)?);
-                        let mut frozen = entry
-                            .finish
-                            .lock()
-                            .map_err(|_| io::Error::other("checkpoint finish scope poisoned"))?;
-                        if frozen.is_some_and(|saved| saved != candidate) {
-                            Err(Error::Invalid)
-                        } else {
-                            *frozen = Some(candidate);
-                            entry.lease.finish(candidate.0, candidate.1).map(|_| None)
-                        }
-                    }
-                    "forget" => {
-                        self.entries
-                            .lock()
-                            .map_err(|_| {
-                                io::Error::other("checkpoint capability registry poisoned")
-                            })?
-                            .live
-                            .remove(&capability_id);
-                        Ok(None)
-                    }
-                    _ => return Err(invalid()),
-                },
             }
         };
         let (accepted, state, error) = match result {

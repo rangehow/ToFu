@@ -275,18 +275,104 @@ pub(in crate::engine::tools) fn tool_watchdog_schedule_recheck(
     let reason = args
         .get("reason")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("watchdog recheck");
+    let idempotency_key = args
+        .get("idempotency_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let now_ms = now_unix_ms();
     // Round up onto a clean future UTC minute so `once:YYYY-MM-DD HH:MM` is strictly > now.
     let due_at_ms = ((now_ms / 60_000) + delay_min.max(1) + 1) * 60_000;
+
+    // Deduplicate against already-armed rechecks for this Watchdog conversation:
+    // 1. Exact `idempotency_key` replay returns the prior recheck without re-arming.
+    // 2. An already-pending future recheck (`due_at_ms > now_ms`) that fires at or
+    //    before the requested `due_at_ms` (or carries the same reason) already wakes
+    //    this exact Watchdog conversation, preventing stacked wake storms.
+    if let Ok(existing_rows) = record_list_all(
+        cc.storage.client,
+        owner,
+        WATCHDOG_RECHECKS_NAMESPACE,
+        Some(&format!("{owner}:")),
+    ) {
+        let mut covering: Option<(u64, Value)> = None;
+        for row in existing_rows {
+            let Some(rec) = row.get("value").filter(|v| v.is_object()) else {
+                continue;
+            };
+            if rec.get("target_conv_id").and_then(Value::as_str) != Some(cc.storage.conversation_id)
+            {
+                continue;
+            }
+            if let Some(key) = idempotency_key {
+                if rec.get("idempotency_key").and_then(Value::as_str) == Some(key) {
+                    return ToolRun::Finished {
+                        output: json!({
+                            "ok": true,
+                            "scheduler_armed": true,
+                            "deduplicated": true,
+                            "namespace": WATCHDOG_RECHECKS_NAMESPACE,
+                            "recheck": rec.clone()
+                        })
+                        .to_string(),
+                        is_error: false,
+                    };
+                }
+            }
+            if rec.get("status").and_then(Value::as_str) != Some("scheduled") {
+                continue;
+            }
+            let existing_due = rec.get("due_at_ms").and_then(Value::as_u64).unwrap_or(0);
+            if existing_due <= now_ms {
+                continue;
+            }
+            let same_reason = rec
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|prev| prev.eq_ignore_ascii_case(reason));
+            if (same_reason || existing_due <= due_at_ms)
+                && covering
+                    .as_ref()
+                    .is_none_or(|(best, _)| existing_due < *best)
+            {
+                covering = Some((existing_due, rec.clone()));
+            }
+        }
+        if let Some((_, existing)) = covering {
+            return ToolRun::Finished {
+                output: json!({
+                    "ok": true,
+                    "scheduler_armed": true,
+                    "deduplicated": true,
+                    "namespace": WATCHDOG_RECHECKS_NAMESPACE,
+                    "recheck": existing
+                })
+                .to_string(),
+                is_error: false,
+            };
+        }
+    }
+
     let schedule = format_once_schedule_utc(due_at_ms);
-    let id = short_id("recheck", &format!("{owner}:{now_ms}:{reason}"));
-    let task_id = format!("wd-recheck-{id}");
+    let id_seed = match idempotency_key {
+        Some(key) => format!("{owner}:{}:key:{key}", cc.storage.conversation_id),
+        None => format!(
+            "{owner}:{}:{due_at_ms}:{reason}",
+            cc.storage.conversation_id
+        ),
+    };
+    let id = short_id("recheck", &id_seed);
+    // `short_id("recheck", ..)` already prefixes `recheck-`, yielding `wd-recheck-<hex>`.
+    let task_id = format!("wd-{id}");
     let command = format!(
         "[Watchdog Scheduled Recheck]\nReason: {reason}\nRun watchdog_snapshot and verify recovery."
     );
     let now_s = now_iso();
-    let rec = json!({
+    let mut rec = json!({
         "id": id,
         "owner": owner,
         "task_id": task_id,
@@ -298,6 +384,9 @@ pub(in crate::engine::tools) fn tool_watchdog_schedule_recheck(
         "due_at_ms": due_at_ms,
         "status": "scheduled",
     });
+    if let Some(key) = idempotency_key {
+        rec["idempotency_key"] = json!(key);
+    }
 
     // Call real `scheduler.task.create` with canonical `once:YYYY-MM-DD HH:MM`,
     // `target_conv_id`, and `command`.

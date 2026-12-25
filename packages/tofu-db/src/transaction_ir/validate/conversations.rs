@@ -430,6 +430,7 @@ pub(super) fn validate_step(
             before_id,
             limit,
             settings_keys,
+            exclude_workers: _,
             slot,
         } => {
             let initialized = ctx.initialized_slots.get_or_insert(*slot);

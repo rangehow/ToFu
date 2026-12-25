@@ -2,22 +2,26 @@ import { createButton, createField } from '../ui';
 import type { AdminOverview } from './studio-console';
 
 export interface IssuerPreflight {
-  auth_mode: 'private';
+  auth_mode: 'open' | 'private';
   issuer: 'missing' | 'invalid' | 'untrusted' | 'ready';
   expected_verification: string | null;
   merchant_configured: boolean;
   sku_configured: boolean;
 }
 
+export function isAuthorizedIssuerMode(authMode: string | undefined): boolean {
+  return authMode === 'private' || authMode === 'open';
+}
+
 export const accessHelp: Record<string, string> = {
-  license_private_issuer_required: '当前处于开放模式或未以管理员登录，暂时不能签发或查看订单。点下方按钮即可开启私有登录保护（无需命令行；若受环境变量控制，则需设置 TOFU_AUTH_MODE=private 后重启），用管理员凭据登录后自动进入签发台。',
+  license_private_issuer_required: '当前部署模式或会话不允许签发（多用户模式不支持签发；私有模式需使用管理员凭据登录；若受环境变量控制，请在个人本机使用 open 或 TOFU_AUTH_MODE=private 后重新进入）。',
   license_issuer_disabled: '这是客户验签版，签发和台账均已锁定。请在你自己的本机管理台操作，切勿移除客户发行版的验签公钥。',
   issuer_key_mismatch: '签发身份与验签公钥不一致。请检查 licensing 备份和 public_keys.json，修复后重新检查。',
 };
 
 export function canSign(data: AdminOverview): boolean {
   const check = data.preflight;
-  return check?.auth_mode === 'private' && check.issuer === 'ready'
+  return isAuthorizedIssuerMode(check?.auth_mode) && check?.issuer === 'ready'
     && /^embedded\/[0-9a-f]{64}$/.test(check.expected_verification ?? '')
     && Boolean(data.issuer && data.trusted_public_keys.includes(data.issuer.public_key_b64));
 }
@@ -46,7 +50,8 @@ export function addPreflight(
 ): void {
   const doc = parent.ownerDocument;
   const check = data.preflight;
-  const authorized = check?.auth_mode === 'private';
+  const authorized = isAuthorizedIssuerMode(check?.auth_mode);
+  const isPrivate = check?.auth_mode === 'private';
   const ready = canSign(data);
   const afdianReady = Boolean(check?.merchant_configured && check.sku_configured && data.afdian_configured);
   const hasBlocker = !authorized || !ready;
@@ -76,7 +81,12 @@ export function addPreflight(
 
   chips.append(
     titleLabel,
-    chip(`私有保护 · ${authorized ? '正常' : '未启用'}`, authorized ? 'ok' : 'revoked'),
+    chip(
+      authorized
+        ? (isPrivate ? '私有保护 · 正常' : '本地开放 · 正常')
+        : '签发环境 · 未就绪',
+      authorized ? 'ok' : 'revoked',
+    ),
     chip(`Ed25519 密钥 · ${ready ? data.issuer?.key_id ?? '就绪' : '待初始化'}`, ready ? 'ok' : 'revoked'),
   );
   if (afdianReady) {
@@ -119,10 +129,12 @@ export function addPreflight(
   line(
     '签发环境',
     authorized ? 'ok' : 'revoked',
-    authorized ? '通过' : '待处理',
+    authorized ? (isPrivate ? '私有模式通过' : '本地开放模式通过') : '待处理',
     authorized
-      ? '私有登录已验证。请确认仅本人可访问本机管理台。'
-      : '未收到私有环境检查结果。请开启私有模式并重新登录。',
+      ? (isPrivate
+          ? '私有登录已验证。请确认仅本人可访问本机管理台。'
+          : '个人本机开放模式已就绪，可直接签发（仅本机回环访问有效，无需切换私有登录）。')
+      : '未收到受支持的签发环境检查结果。请在个人 open 或 private 模式本机访问。',
   );
   line(
     '签发密钥',

@@ -430,8 +430,17 @@ pub(super) fn validate_step(
         } => {
             validate_worker_job_slot(&mut ctx.initialized_slots, *slot)?;
             if ctx.ir.operation == "worker_job.enqueue"
-                && crate::generated_tofudb_ir::AUTOMATION_RESERVED_WORKER_TASK_KINDS
+                && (crate::generated_tofudb_ir::AUTOMATION_RESERVED_WORKER_TASK_KINDS
                     .contains(&task_kind.as_str())
+                    || task_kind == tofu_contracts::integration_execution::JOB_KIND
+                    || task_kind == tofu_contracts::assignment_publication::JOB_KIND
+                    || task_kind == tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND
+                    || task_id
+                        .starts_with(tofu_contracts::swarm_native_dispatch::WORKER_TASK_PREFIX)
+                    || task_kind == tofu_contracts::router_report_notice::JOB_KIND
+                    || task_id.starts_with(tofu_contracts::router_report_notice::RELAY_PREFIX)
+                    || task_kind == crate::orchestration::text_role::TASK_KIND
+                    || crate::orchestration::text_role::is_task_id(task_id))
             {
                 return Err(invalid_input("automation jobs require their atomic owner"));
             }
@@ -482,11 +491,13 @@ pub(super) fn validate_step(
             now_ms,
             lease_ms,
             task_kinds,
+            user_id,
             slot,
         } => {
             validate_worker_job_slot(&mut ctx.initialized_slots, *slot)?;
             let unique: std::collections::BTreeSet<_> = task_kinds.iter().collect();
             if !valid_worker_job_text(worker_id, 256, false)
+                || *user_id == Some(0)
                 || *now_ms > MAX_WORKER_JOB_CLOCK_MILLISECONDS
                 || !(10_000..=300_000).contains(lease_ms)
                 || task_kinds.is_empty()
@@ -507,10 +518,15 @@ pub(super) fn validate_step(
         }
         TransactionIrStep::WorkerJobActiveList {
             user_id: Some(0), ..
+        }
+        | TransactionIrStep::WorkerJobClaimHorizon {
+            user_id: Some(0), ..
         } => {
             return Err(invalid_input("invalid worker activity owner"));
         }
-        TransactionIrStep::WorkerJobClaimHorizon { task_kinds, slot }
+        TransactionIrStep::WorkerJobClaimHorizon {
+            task_kinds, slot, ..
+        }
         | TransactionIrStep::WorkerJobActiveList {
             task_kinds, slot, ..
         } => {
@@ -539,12 +555,14 @@ pub(super) fn validate_step(
             now_ms,
             available_at_ms,
             automation_clock,
+            user_id,
             slot,
             ..
         } => {
             validate_worker_job_slot(&mut ctx.initialized_slots, *slot)?;
             if !valid_worker_job_text(task_id, 256, false)
                 || !valid_worker_job_text(worker_id, 256, false)
+                || *user_id == Some(0)
                 || *fencing_token == 0
                 || *now_ms > MAX_WORKER_JOB_CLOCK_MILLISECONDS
                 || *available_at_ms < *now_ms
@@ -567,12 +585,14 @@ pub(super) fn validate_step(
             fencing_token,
             now_ms,
             lease_ms,
+            user_id,
             slot,
             ..
         } => {
             validate_worker_job_slot(&mut ctx.initialized_slots, *slot)?;
             if !valid_worker_job_text(task_id, 256, false)
                 || !valid_worker_job_text(worker_id, 256, false)
+                || *user_id == Some(0)
                 || *fencing_token == 0
                 || *now_ms > MAX_WORKER_JOB_CLOCK_MILLISECONDS
                 || !(10_000..=300_000).contains(lease_ms)
@@ -590,11 +610,13 @@ pub(super) fn validate_step(
             worker_id,
             fencing_token,
             now_ms,
+            user_id,
             slot,
         } => {
             validate_worker_job_slot(&mut ctx.initialized_slots, *slot)?;
             if !valid_worker_job_text(task_id, 256, false)
                 || !valid_worker_job_text(worker_id, 256, false)
+                || *user_id == Some(0)
                 || *fencing_token == 0
                 || *now_ms > MAX_WORKER_JOB_CLOCK_MILLISECONDS
             {
@@ -635,12 +657,14 @@ pub(super) fn validate_step(
             terminal_status,
             result_ref,
             error_json,
+            user_id,
             slot,
             ..
         } => {
             validate_worker_job_slot(&mut ctx.initialized_slots, *slot)?;
             if !valid_worker_job_text(task_id, 256, false)
                 || !valid_worker_job_text(worker_id, 256, false)
+                || *user_id == Some(0)
                 || *fencing_token == 0
                 || *now_ms > MAX_WORKER_JOB_CLOCK_MILLISECONDS
                 || !matches!(

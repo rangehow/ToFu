@@ -966,6 +966,20 @@ pub trait ContextLedgerPort: Send + Sync {
     ) -> Result<Option<Vec<Value>>, StoreError> {
         Ok(None)
     }
+    /// Recompute the frame's working-history budget (`b_hist_tokens`) when an
+    /// in-flight turn fails over to a fallback model with a different context
+    /// window or pricing-tier cliff (e.g. from a dead 32K local endpoint onto a
+    /// 200K/1M cloud model, or down to a smaller fallback). Preserves the
+    /// existing ledger policy and dispatch-coordinator cap.
+    fn reconfigure_for_model(
+        &self,
+        _context_window: u64,
+        _max_output_tokens: u64,
+        _fixed_overhead_tokens: u64,
+        _model_id: &str,
+        _provider_id: Option<&str>,
+    ) {
+    }
 }
 
 /// Lexical path extraction for standard single/multi-file mutating tools so

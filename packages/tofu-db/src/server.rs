@@ -634,6 +634,37 @@ impl StorageV2Session {
         self.finish_admitted(admitted, result, notices)
     }
 
+    /// Speculative zero-pin cache-only execution path. Executes directly before
+    /// `finish_admitted`/`error_response` so any cold page/blob `CacheOnlyMiss`
+    /// or non-ok result silently falls back to the pinned replica without ever
+    /// formatting or logging a `request_error` (`database_conflict`).
+    pub(crate) fn dispatch_admitted_cache_only(
+        &self,
+        database: &mut AuthorityDatabase,
+        admitted: crate::semantic::AdmittedRequest<'_>,
+        now_unix_ms: u64,
+        authority_gc_budget: AuthorityGarbageCollectionBudget,
+    ) -> Option<DispatchedResponse> {
+        let mut notices = Vec::new();
+        let result = execute_admitted_request_with_notices(
+            database,
+            admitted,
+            now_unix_ms,
+            authority_gc_budget,
+            &mut notices,
+        );
+        if database.cache_only_missed()
+            || matches!(result, Err(SemanticExecutionError::CacheOnlyMiss))
+        {
+            return None;
+        }
+        let Ok(payload) = result else {
+            return None;
+        };
+        let response = self.finish_admitted(admitted, Ok(payload), notices);
+        (response.status == 0).then_some(response)
+    }
+
     pub(crate) fn dispatch_admitted_compiled(
         &self,
         database: &mut AuthorityDatabase,
@@ -2007,8 +2038,10 @@ fn dispatch_one_request_inner_mode_with_cancel(
                         }
                         // LAT-1.4: zero-pin, non-blocking cache-only fast path for
                         // hot published reads on the wire daemon (falls back
-                        // seamlessly to pinned `build_query_replica_until` on any
-                        // cold page, external blob, contention, or non-ok result).
+                        // silently to pinned `build_query_replica_until` before
+                        // error response emission on any cold page/blob miss or
+                        // non-ok result). `turn.sync.snapshot` is excluded because
+                        // it structurally reads external blobs.
                         if matches!(
                             admitted.operation.name,
                             "record.get"
@@ -2018,7 +2051,6 @@ fn dispatch_one_request_inner_mode_with_cancel(
                                 | "conversation.list"
                                 | "turn.get"
                                 | "turn.revision"
-                                | "turn.sync.snapshot"
                                 | "attempt.get"
                         ) {
                             let now = now_unix_ms();
@@ -2027,14 +2059,13 @@ fn dispatch_one_request_inner_mode_with_cancel(
                                     let _probe = crate::request_profile::Probe::new(
                                         crate::request_profile::QUERY_EXECUTE,
                                     );
-                                    let response = session.dispatch_admitted(
+                                    let response = session.dispatch_admitted_cache_only(
                                         &mut replica,
                                         admitted,
                                         now,
                                         stores.authority_gc_budget,
-                                    );
-                                    (!replica.cache_only_missed() && response.status == 0)
-                                        .then_some((snapshot, response))
+                                    )?;
+                                    Some((snapshot, response))
                                 })
                             {
                                 view.remember(request, snapshot, &response);
@@ -2932,7 +2963,8 @@ fn error_response(
                 SemanticExecutionError::Integrity(_) => STATUS_INTEGRITY_FAILURE,
                 SemanticExecutionError::Internal(_) => STATUS_INTERNAL,
                 SemanticExecutionError::StorageUnavailable
-                | SemanticExecutionError::StorageFull => STATUS_UNAVAILABLE,
+                | SemanticExecutionError::StorageFull
+                | SemanticExecutionError::CacheOnlyMiss => STATUS_UNAVAILABLE,
                 SemanticExecutionError::PayloadTooLarge
                 | SemanticExecutionError::ResourceExhausted(_)
                 | SemanticExecutionError::ResourceBound(_)
@@ -2984,13 +3016,21 @@ fn error_response(
         }
         _ => String::new(),
     };
-    crate::engine_log::error(
-        "request_error",
-        &format!(
-            "operation={} code={} retryable={} correlation_id={} message={}{}",
-            request.operation, code, retryable, correlation_id, error_message, resource_reason
-        ),
+    let log_line = format!(
+        "operation={} code={} retryable={} correlation_id={} message={}{}",
+        request.operation, code, retryable, correlation_id, error_message, resource_reason
     );
+    let expected_optimistic_cas = matches!(
+        &error,
+        SessionDispatchError::Execution(SemanticExecutionError::ConflictFence(
+            "StaleCasRejected" | crate::semantic_executor::VERSION_CONFLICT
+        ))
+    );
+    if expected_optimistic_cas {
+        crate::engine_log::info("request_cas_conflict", &log_line);
+    } else {
+        crate::engine_log::error("request_error", &log_line);
+    }
     Response {
         correlation_id: request.correlation_id,
         schema_id: response_schema_id,
@@ -3006,218 +3046,5 @@ fn error_response(
 mod tests;
 
 #[cfg(test)]
-mod published_query_tests {
-    use super::*;
-    use std::sync::{mpsc, Arc};
-    fn writer() -> (
-        tempfile::TempDir,
-        Mutex<AuthorityDatabase>,
-        crate::authority::PublishedQueryView,
-    ) {
-        let directory = tempfile::tempdir().unwrap();
-        let mut authority = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let mut tx = authority.begin(7, 11).unwrap();
-        authority
-            .entity_put(
-                &mut tx,
-                crate::entity::EntityKey::new(7, 11, "published", b"k").unwrap(),
-                b"old".to_vec(),
-            )
-            .unwrap();
-        authority.commit(tx).unwrap();
-        let view = authority.enable_published_queries().unwrap();
-        (directory, Mutex::new(authority), view)
-    }
-    #[test]
-    fn published_query_acquires_while_writer_fifo_and_authority_are_held() {
-        let (_directory, database, view) = writer();
-        let gate = crate::authority_admission::AuthorityAdmission::default();
-        let crate::authority_admission::Admission::Entered(_permit) = gate
-            .acquire(Instant::now() + Duration::from_secs(5), &mut || true)
-            .unwrap()
-        else {
-            panic!()
-        };
-        let _writer_guard = database.lock().unwrap();
-        thread::scope(|scope| {
-            let (tx, rx) = mpsc::channel();
-            let database = &database;
-            let gate = &gate;
-            let view = &view;
-            scope.spawn(move || {
-                let result =
-                    build_query_replica_until(database, 100, &mut || true, gate, Some(view))
-                        .unwrap();
-                tx.send(matches!(result, ReadReplicaAcquisition::Built(_)))
-                    .unwrap();
-            });
-            assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
-        });
-    }
-    #[test]
-    fn published_queries_start_with_all_old_readers_and_writer_guards_retained() {
-        let (_directory, database, view) = writer();
-        let gate = crate::authority_admission::AuthorityAdmission::default();
-        let readers: Vec<_> = (0..512)
-            .map(|_| view.try_build().unwrap().unwrap())
-            .collect();
-        assert!(matches!(
-            build_query_replica_until(&database, 0, &mut || true, &gate, Some(&view)).unwrap(),
-            ReadReplicaAcquisition::DeadlineElapsed
-        ));
-        assert!(matches!(
-            build_query_replica_until(&database, 1000, &mut || false, &gate, Some(&view)).unwrap(),
-            ReadReplicaAcquisition::ConnectionClosed
-        ));
-        let crate::authority_admission::Admission::Entered(_permit) = gate
-            .acquire(Instant::now() + Duration::from_secs(5), &mut || true)
-            .unwrap()
-        else {
-            panic!()
-        };
-        let _authority = database.lock().unwrap();
-        thread::scope(|scope| {
-            let (sender, receiver) = mpsc::channel();
-            for _ in 0..32 {
-                let sender = sender.clone();
-                let database = &database;
-                let gate = &gate;
-                let view = &view;
-                scope.spawn(move || {
-                    let result =
-                        build_query_replica_until(database, 1000, &mut || true, gate, Some(view))
-                            .unwrap();
-                    sender
-                        .send(matches!(result, ReadReplicaAcquisition::Built(_)))
-                        .unwrap();
-                });
-            }
-            for _ in 0..32 {
-                assert!(receiver.recv_timeout(Duration::from_secs(5)).unwrap());
-            }
-        });
-        drop(_authority);
-        drop(readers);
-    }
-    #[test]
-    fn published_query_does_not_bypass_poisoned_authority() {
-        let (_directory, database, view) = writer();
-        let database = Arc::new(database);
-        let other = Arc::clone(&database);
-        assert!(thread::spawn(move || {
-            let _guard = other.lock().unwrap();
-            panic!("authority poison");
-        })
-        .join()
-        .is_err());
-        let gate = crate::authority_admission::AuthorityAdmission::default();
-        assert_eq!(
-            build_query_replica_until(&database, 100, &mut || true, &gate, Some(&view))
-                .err()
-                .unwrap()
-                .to_string(),
-            "storage.v2 authority mutex is poisoned"
-        );
-    }
-}
-
-#[cfg(test)]
-mod snapshot_capture_deadline_tests {
-    use super::*;
-    #[test]
-    fn authority_capture_preserves_deadline_and_connection_close_without_leaking_roots() {
-        for connection_closes in [true, false] {
-            let directory = tempfile::tempdir().unwrap();
-            let mut authority = AuthorityDatabase::initialize(directory.path()).unwrap();
-            let view = authority.enable_published_queries().unwrap();
-            let database = Mutex::new(authority);
-            let held = database.lock().unwrap();
-            let admission = crate::authority_admission::AuthorityAdmission::default();
-            let mut probes = 0;
-            let started = Instant::now();
-            let outcome = build_replica_until(
-                &database,
-                20,
-                &mut || {
-                    probes += 1;
-                    !connection_closes || probes == 1
-                },
-                &admission,
-                ReplicaPurpose::Preparation,
-                None,
-            )
-            .unwrap();
-            if connection_closes {
-                assert!(matches!(outcome, ReplicaBuildOutcome::ConnectionClosed));
-            } else {
-                assert!(matches!(outcome, ReplicaBuildOutcome::DeadlineElapsed));
-            }
-            assert!(started.elapsed() < Duration::from_secs(1));
-            // With an active PublishedQueryView, Preparation captures lock-free even while
-            // the authority mutex is held, and releases its pin cleanly on drop.
-            let lock_free = build_replica_until(
-                &database,
-                20,
-                &mut || true,
-                &admission,
-                ReplicaPurpose::Preparation,
-                Some(&view),
-            )
-            .unwrap();
-            assert!(matches!(lock_free, ReplicaBuildOutcome::Built(_)));
-            drop(lock_free);
-            drop(held);
-            assert_eq!(
-                database
-                    .lock()
-                    .unwrap()
-                    .snapshot_pin_metrics()
-                    .unwrap()
-                    .active_handles,
-                0
-            );
-            assert!(view.try_build().unwrap().is_ok());
-        }
-    }
-}
-
-#[cfg(test)]
-mod poisoned_snapshot_capture_tests {
-    use super::*;
-    use std::sync::Arc;
-    #[test]
-    fn snapshot_capture_keeps_authority_poison_visible_with_many_live_readers() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut authority = AuthorityDatabase::initialize(directory.path()).unwrap();
-        let view = authority.enable_published_queries().unwrap();
-        let readers: Vec<_> = (0..512)
-            .map(|_| view.try_build().unwrap().unwrap())
-            .collect();
-        let database = Arc::new(Mutex::new(authority));
-        let poison = Arc::clone(&database);
-        assert!(std::thread::spawn(move || {
-            let _guard = poison.lock().unwrap();
-            panic!("intentional authority poison");
-        })
-        .join()
-        .is_err());
-        let admission = crate::authority_admission::AuthorityAdmission::default();
-        for purpose in [ReplicaPurpose::Preparation, ReplicaPurpose::Query] {
-            let result = build_replica_until(
-                &database,
-                1000,
-                &mut || true,
-                &admission,
-                purpose,
-                Some(&view),
-            );
-            let error = match result {
-                Err(error) => error,
-                Ok(_) => panic!("authority poison was hidden"),
-            };
-            assert_eq!(error.kind(), io::ErrorKind::Other);
-            assert_eq!(error.to_string(), "storage.v2 authority mutex is poisoned");
-        }
-        drop(readers);
-    }
-}
+#[path = "server/published_query_tests.rs"]
+mod published_query_tests;

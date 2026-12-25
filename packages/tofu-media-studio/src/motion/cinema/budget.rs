@@ -35,7 +35,22 @@ struct MediaFactEntry {
 
 #[derive(Clone, Debug, Deserialize)]
 struct MediaPricing {
+    #[serde(default = "default_usd_currency")]
+    currency: String,
     rates: Vec<MediaRate>,
+}
+
+fn default_usd_currency() -> String {
+    "USD".to_string()
+}
+
+fn normalize_currency(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "USD".to_string()
+    } else {
+        trimmed.to_ascii_uppercase()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -98,6 +113,11 @@ pub struct CostQuoteRequest {
     pub retry_multiplier: f64,
     #[serde(default)]
     pub budget_cap_usd: Option<f64>,
+    /// Optional explicit CNY-per-USD conversion rate (e.g. `7.2`) supplied by the
+    /// owner/caller to convert CNY-priced catalog models (such as ByteDance Seedance)
+    /// into USD equivalents without inventing a hardcoded exchange rate.
+    #[serde(default)]
+    pub cny_per_usd: Option<f64>,
     #[serde(default)]
     pub project_dir: Option<String>,
 }
@@ -139,7 +159,7 @@ fn find_rate<'a>(
     creator_id: &str,
     model_id: &str,
     tier: Option<&str>,
-) -> Option<(&'a MediaFactEntry, &'a MediaRate)> {
+) -> Option<(&'a MediaFactEntry, String, &'a MediaRate)> {
     let entry = catalog.models.iter().find(|m| {
         m.creator_id.eq_ignore_ascii_case(creator_id) && m.model_id.eq_ignore_ascii_case(model_id)
     })?;
@@ -147,6 +167,7 @@ fn find_rate<'a>(
     if pricing.rates.is_empty() {
         return None;
     }
+    let currency = normalize_currency(&pricing.currency);
     if let Some(wanted) = tier {
         let wanted_l = wanted.to_lowercase();
         if let Some(hit) = pricing.rates.iter().find(|r| {
@@ -155,7 +176,7 @@ fn find_rate<'a>(
                 .map(|t| t.to_lowercase().contains(&wanted_l))
                 .unwrap_or(false)
         }) {
-            return Some((entry, hit));
+            return Some((entry, currency, hit));
         }
     }
     // Prefer median/lowest non-zero rate deterministically if tier wasn't specified.
@@ -163,17 +184,30 @@ fn find_rate<'a>(
         .rates
         .iter()
         .min_by(|a, b| a.price.total_cmp(&b.price))?;
-    Some((entry, best))
+    Some((entry, currency, best))
+}
+
+fn rate_to_usd(price: f64, currency: &str, cny_per_usd: Option<f64>) -> Option<f64> {
+    match currency {
+        "USD" => Some(price),
+        "CNY" => cny_per_usd
+            .filter(|fx| fx.is_finite() && *fx > 0.0)
+            .map(|fx| price / fx),
+        _ => None,
+    }
 }
 
 fn find_cheaper_alternative(
     catalog: &MediaFactsCatalog,
     kind: &MediaSpendKind,
     current_unit_price: f64,
+    current_currency: &str,
     current_model: &str,
+    cny_per_usd: Option<f64>,
 ) -> Option<Value> {
     let target_kind = kind.fact_kind();
-    let mut best: Option<(&MediaFactEntry, &MediaRate)> = None;
+    let current_usd = rate_to_usd(current_unit_price, current_currency, cny_per_usd);
+    let mut best: Option<(&MediaFactEntry, String, &MediaRate, f64)> = None;
     for m in &catalog.models {
         if m.kind != target_kind {
             continue;
@@ -181,25 +215,47 @@ fn find_cheaper_alternative(
         let Some(pricing) = &m.media_pricing else {
             continue;
         };
+        let alt_currency = normalize_currency(&pricing.currency);
         for r in &pricing.rates {
-            if r.price <= 0.0 || r.price >= current_unit_price * 0.92 {
+            if r.price <= 0.0 {
                 continue;
             }
-            if m.model_id.eq_ignore_ascii_case(current_model) && r.price >= current_unit_price {
+            let (cmp_curr, cmp_alt) = if alt_currency == current_currency {
+                (current_unit_price, r.price)
+            } else if let (Some(cu), Some(au)) = (
+                current_usd,
+                rate_to_usd(r.price, &alt_currency, cny_per_usd),
+            ) {
+                (cu, au)
+            } else {
+                // Never compare raw prices across different currencies without an explicit FX rate.
+                continue;
+            };
+            if cmp_alt >= cmp_curr * 0.92 {
                 continue;
             }
-            if best.map(|(_, br)| r.price < br.price).unwrap_or(true) {
-                best = Some((m, r));
+            if m.model_id.eq_ignore_ascii_case(current_model) && cmp_alt >= cmp_curr {
+                continue;
+            }
+            if best
+                .as_ref()
+                .map(|(_, _, _, bp)| cmp_alt < *bp)
+                .unwrap_or(true)
+            {
+                best = Some((m, alt_currency.clone(), r, cmp_alt));
             }
         }
     }
-    best.map(|(m, r)| {
+    best.map(|(m, cur, r, _)| {
+        let usd = rate_to_usd(r.price, &cur, cny_per_usd).map(|v| (v * 10000.0).round() / 10000.0);
         json!({
             "creator_id": m.creator_id,
             "model_id": m.model_id,
             "tier": r.tier,
             "unit": r.unit,
-            "unit_price_usd": r.price,
+            "currency": cur,
+            "unit_price": r.price,
+            "unit_price_usd": usd,
         })
     })
 }
@@ -209,10 +265,13 @@ fn find_cheaper_alternative(
 pub fn build_cost_quote(req: &CostQuoteRequest) -> io::Result<Value> {
     let catalog = load_catalog();
     let retry_mult = req.retry_multiplier.clamp(1.0, 5.0);
+    let cny_per_usd = req.cny_per_usd.filter(|fx| fx.is_finite() && *fx > 0.0);
 
     let mut line_items = Vec::with_capacity(req.items.len());
     let mut base_total_usd = 0.0f64;
+    let mut totals_by_currency: BTreeMap<String, f64> = BTreeMap::new();
     let mut all_pricing_known = true;
+    let mut all_usd_known = true;
     let mut cheaper_alternatives = Vec::new();
 
     for item in &req.items {
@@ -223,61 +282,103 @@ pub fn build_cost_quote(req: &CostQuoteRequest) -> io::Result<Value> {
             &item.model_id,
             item.tier.as_deref(),
         );
-        let (unit, unit_price, pricing_source, estimated, matched_tier) =
-            if let Some((_, rate)) = resolved {
-                (
-                    rate.unit.clone(),
-                    Some(rate.price),
-                    "official_media_model_facts",
-                    rate.estimated,
-                    rate.tier.clone(),
-                )
-            } else if let Some(explicit) = item.explicit_unit_price_usd {
-                let unit_name = match item.kind {
-                    MediaSpendKind::Image => "per_image",
-                    MediaSpendKind::Video => {
-                        if item.duration_s.is_some() {
-                            "per_second"
-                        } else {
-                            "per_request"
-                        }
-                    }
-                    MediaSpendKind::Audio | MediaSpendKind::Speech => "per_request",
-                };
-                (
-                    unit_name.to_string(),
-                    Some(explicit.max(0.0)),
-                    "owner_explicit_rate",
-                    true,
-                    item.tier.clone(),
-                )
+        let (
+            unit,
+            native_currency,
+            native_unit_price,
+            unit_price_usd,
+            pricing_source,
+            estimated,
+            matched_tier,
+        ) = if let Some((_, cur, rate)) = resolved {
+            let usd = rate_to_usd(rate.price, &cur, cny_per_usd)
+                .map(|v| (v * 10000.0).round() / 10000.0)
+                .or_else(|| item.explicit_unit_price_usd.map(|v| v.max(0.0)));
+            let source = if cur == "USD" {
+                "official_media_model_facts"
+            } else if cny_per_usd.is_some() {
+                "official_media_model_facts_fx_converted"
+            } else if item.explicit_unit_price_usd.is_some() {
+                "owner_explicit_usd_rate"
             } else {
-                all_pricing_known = false;
-                (
-                    "unknown".to_string(),
-                    None,
-                    "unverified_requires_owner_rate",
-                    true,
-                    item.tier.clone(),
-                )
+                "official_media_model_facts_native_currency"
             };
+            (
+                rate.unit.clone(),
+                cur,
+                Some(rate.price),
+                usd,
+                source,
+                rate.estimated,
+                rate.tier.clone(),
+            )
+        } else if let Some(explicit) = item.explicit_unit_price_usd {
+            let unit_name = match item.kind {
+                MediaSpendKind::Image => "per_image",
+                MediaSpendKind::Video => {
+                    if item.duration_s.is_some() {
+                        "per_second"
+                    } else {
+                        "per_request"
+                    }
+                }
+                MediaSpendKind::Audio | MediaSpendKind::Speech => "per_request",
+            };
+            let clamped = explicit.max(0.0);
+            (
+                unit_name.to_string(),
+                "USD".to_string(),
+                Some(clamped),
+                Some(clamped),
+                "owner_explicit_rate",
+                true,
+                item.tier.clone(),
+            )
+        } else {
+            all_pricing_known = false;
+            all_usd_known = false;
+            (
+                "unknown".to_string(),
+                "USD".to_string(),
+                None,
+                None,
+                "unverified_requires_owner_rate",
+                true,
+                item.tier.clone(),
+            )
+        };
 
         let units = if unit == "per_second" {
             count as f64 * item.duration_s.unwrap_or(5.0).max(0.1)
         } else {
             count as f64
         };
-        let subtotal_usd = unit_price.map(|p| (p * units * 10000.0).round() / 10000.0);
+        let native_subtotal = native_unit_price.map(|p| (p * units * 10000.0).round() / 10000.0);
+        let subtotal_usd = unit_price_usd.map(|p| (p * units * 10000.0).round() / 10000.0);
+
+        if let Some(nsub) = native_subtotal {
+            *totals_by_currency
+                .entry(native_currency.clone())
+                .or_insert(0.0) += nsub;
+        }
         if let Some(sub) = subtotal_usd {
             base_total_usd += sub;
-            if let Some(p) = unit_price {
-                if let Some(alt) = find_cheaper_alternative(&catalog, &item.kind, p, &item.model_id)
-                {
-                    cheaper_alternatives.push(json!({
-                        "for_model": format!("{}/{}", item.creator_id, item.model_id),
-                        "alternative": alt,
-                    }));
-                }
+        } else {
+            all_usd_known = false;
+        }
+        if let Some(np) = native_unit_price {
+            if let Some(alt) = find_cheaper_alternative(
+                &catalog,
+                &item.kind,
+                np,
+                &native_currency,
+                &item.model_id,
+                cny_per_usd,
+            ) {
+                cheaper_alternatives.push(json!({
+                    "for_model": format!("{}/{}", item.creator_id, item.model_id),
+                    "alternative": alt,
+                }));
             }
         }
 
@@ -290,7 +391,10 @@ pub fn build_cost_quote(req: &CostQuoteRequest) -> io::Result<Value> {
             "duration_s": item.duration_s,
             "unit": unit,
             "units": (units * 1000.0).round() / 1000.0,
-            "unit_price_usd": unit_price,
+            "native_currency": native_currency,
+            "native_unit_price": native_unit_price,
+            "native_subtotal": native_subtotal,
+            "unit_price_usd": unit_price_usd,
             "subtotal_usd": subtotal_usd,
             "pricing_source": pricing_source,
             "estimated": estimated,
@@ -300,6 +404,27 @@ pub fn build_cost_quote(req: &CostQuoteRequest) -> io::Result<Value> {
     let base_total_usd = (base_total_usd * 10000.0).round() / 10000.0;
     let retry_ceiling_usd = (base_total_usd * retry_mult * 10000.0).round() / 10000.0;
 
+    let mut rounded_by_currency: BTreeMap<String, f64> = BTreeMap::new();
+    let mut ceilings_by_currency: BTreeMap<String, f64> = BTreeMap::new();
+    for (cur, total) in totals_by_currency {
+        let r = (total * 10000.0).round() / 10000.0;
+        let c = (r * retry_mult * 10000.0).round() / 10000.0;
+        rounded_by_currency.insert(cur.clone(), r);
+        ceilings_by_currency.insert(cur, c);
+    }
+
+    let quote_currency = if all_usd_known {
+        "USD"
+    } else if rounded_by_currency.len() == 1 {
+        rounded_by_currency
+            .keys()
+            .next()
+            .map(String::as_str)
+            .unwrap_or("USD")
+    } else {
+        "MIXED"
+    };
+
     let mut hasher = Sha256::new();
     hasher.update(serde_json::to_vec(&line_items)?);
     hasher.update(format!(":{retry_mult:.3}").as_bytes());
@@ -307,17 +432,21 @@ pub fn build_cost_quote(req: &CostQuoteRequest) -> io::Result<Value> {
 
     let exceeds_cap = req
         .budget_cap_usd
-        .map(|cap| retry_ceiling_usd > cap + 1e-6)
+        .map(|cap| all_usd_known && retry_ceiling_usd > cap + 1e-6)
         .unwrap_or(false);
 
     let quote = json!({
         "ok": true,
         "quote_hash": quote_hash,
-        "currency": "USD",
+        "currency": quote_currency,
         "pricing_known": all_pricing_known,
+        "usd_equivalent_known": all_usd_known,
+        "cny_per_usd": cny_per_usd,
         "base_total_usd": base_total_usd,
         "retry_multiplier": retry_mult,
         "retry_ceiling_usd": retry_ceiling_usd,
+        "totals_by_currency": rounded_by_currency,
+        "retry_ceilings_by_currency": ceilings_by_currency,
         "budget_cap_usd": req.budget_cap_usd,
         "exceeds_budget_cap": exceeds_cap,
         "requires_human_approval": true,
@@ -326,6 +455,8 @@ pub fn build_cost_quote(req: &CostQuoteRequest) -> io::Result<Value> {
         "cheaper_alternatives": cheaper_alternatives,
         "notes": if !all_pricing_known {
             "One or more requested models have no verified official list price in lib/model_info/media_model_facts.json; supply explicit_unit_price_usd from your provider console or confirm cap manually before spending."
+        } else if !all_usd_known {
+            "One or more items are officially priced in non-USD currency (see totals_by_currency). Supply cny_per_usd or explicit_unit_price_usd to compute a USD-equivalent cap without mislabeling CNY as USD."
         } else if exceeds_cap {
             "Retry ceiling exceeds budget_cap_usd; reduce clip count/duration, switch to a cheaper alternative, or raise the approved cap."
         } else {

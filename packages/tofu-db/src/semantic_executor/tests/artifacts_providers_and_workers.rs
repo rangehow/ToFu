@@ -1685,3 +1685,212 @@ fn daily_cost_demand_preserves_large_documents_complete_months_and_date_probes()
         json!([])
     );
 }
+
+#[test]
+fn worker_job_active_list_validates_fields_enforces_owner_isolation_and_defer_accepts_owner() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    database.set_worker_lease_test_time(50_000);
+    database.set_worker_queue_test_time(1_000);
+
+    // Enqueue jobs for owner 41 and owner 42.
+    execute(
+        &mut database,
+        &request(
+            "worker_job.enqueue",
+            41,
+            json!({
+                "task_id": "conversation-attempt:att-41",
+                "user_id": 41,
+                "tenant_id": "tenant-7",
+                "task_kind": "conversation-attempt",
+                "payload": {"conversationId": "conv-41", "attemptId": "att-41"},
+                "idempotency_key": "idem-41",
+                "now_ms": 1_000
+            }),
+            Some("enq-41"),
+        ),
+        1_000,
+    )
+    .unwrap();
+    execute(
+        &mut database,
+        &request(
+            "worker_job.enqueue",
+            42,
+            json!({
+                "task_id": "conversation-attempt:att-42",
+                "user_id": 42,
+                "tenant_id": "tenant-7",
+                "task_kind": "conversation-attempt",
+                "payload": {"conversationId": "conv-42", "attemptId": "att-42"},
+                "idempotency_key": "idem-42",
+                "now_ms": 1_000
+            }),
+            Some("enq-42"),
+        ),
+        1_000,
+    )
+    .unwrap();
+
+    // Field-level validation errors name user_id vs task_kinds distinctly.
+    let missing_user = execute(
+        &mut database,
+        &request(
+            "worker_job.active.list",
+            41,
+            json!({"task_kinds": ["conversation-attempt"]}),
+            None,
+        ),
+        1_000,
+    )
+    .unwrap_err();
+    assert_eq!(
+        missing_user,
+        SemanticExecutionError::InvalidPayloadFence(
+            "worker_job.active.list: missing required field user_id".to_owned()
+        )
+    );
+    let bad_user = execute(
+        &mut database,
+        &request(
+            "worker_job.active.list",
+            41,
+            json!({"user_id": "bad", "task_kinds": ["conversation-attempt"]}),
+            None,
+        ),
+        1_000,
+    )
+    .unwrap_err();
+    assert_eq!(
+        bad_user,
+        SemanticExecutionError::InvalidPayloadFence(
+            "worker_job.active.list: invalid field user_id".to_owned()
+        )
+    );
+    let bad_kinds = execute(
+        &mut database,
+        &request(
+            "worker_job.active.list",
+            41,
+            json!({"user_id": 41, "task_kinds": []}),
+            None,
+        ),
+        1_000,
+    )
+    .unwrap_err();
+    assert_eq!(
+        bad_kinds,
+        SemanticExecutionError::InvalidPayloadFence(
+            "worker_job.active.list: invalid or missing field task_kinds".to_owned()
+        )
+    );
+
+    // Cross-owner user_id is rejected with AuthorityScopeMismatch.
+    assert_eq!(
+        execute(
+            &mut database,
+            &request(
+                "worker_job.active.list",
+                41,
+                json!({"user_id": 42, "task_kinds": ["conversation-attempt"]}),
+                None,
+            ),
+            1_000,
+        )
+        .unwrap_err(),
+        SemanticExecutionError::AuthorityScopeMismatch
+    );
+
+    // Passing user_id: null with an authenticated owner_id != 0 stays isolated to owner 41
+    // and projects attemptId.
+    let scoped = execute(
+        &mut database,
+        &request(
+            "worker_job.active.list",
+            41,
+            json!({"user_id": null, "task_kinds": ["conversation-attempt"]}),
+            None,
+        ),
+        1_000,
+    )
+    .unwrap();
+    assert_eq!(scoped.as_array().unwrap().len(), 1);
+    assert_eq!(scoped[0]["userId"], 41);
+    assert_eq!(scoped[0]["attemptId"], "att-41");
+
+    // Reserved orchestration text-role kind/task_id and swarm task_id prefix are refused.
+    for (task_id, task_kind) in [
+        ("role-task-1", crate::orchestration::text_role::TASK_KIND),
+        ("orchestration-role:run-1", "ordinary-kind"),
+        ("orchestration-role-step:run-1:0", "ordinary-kind"),
+        ("swarm-native-worker:session-1:child-1", "ordinary-kind"),
+    ] {
+        assert_eq!(
+            execute(
+                &mut database,
+                &request(
+                    "worker_job.enqueue",
+                    41,
+                    json!({
+                        "task_id": task_id,
+                        "user_id": 41,
+                        "tenant_id": "tenant-7",
+                        "task_kind": task_kind,
+                        "idempotency_key": format!("reserved-{task_id}"),
+                        "now_ms": 1_000
+                    }),
+                    Some(&format!("reserved-cmd-{task_id}")),
+                ),
+                1_000,
+            )
+            .unwrap_err(),
+            SemanticExecutionError::InvalidPayloadFence(
+                "worker_job.enqueue: invalid payload".to_owned()
+            )
+        );
+    }
+
+    // Claim owner 41's job with optional user_id and defer it with optional user_id.
+    let claimed = execute(
+        &mut database,
+        &request(
+            "worker_job.claim_next",
+            41,
+            json!({
+                "worker_id": "worker-41",
+                "user_id": 41,
+                "now_ms": 1_000,
+                "task_kinds": ["conversation-attempt"]
+            }),
+            Some("claim-41"),
+        ),
+        1_000,
+    )
+    .unwrap();
+    assert_eq!(claimed["taskId"], "conversation-attempt:att-41");
+    let fence = claimed["fencingToken"].as_u64().unwrap();
+
+    let deferred = execute(
+        &mut database,
+        &request(
+            "worker_job.defer",
+            41,
+            json!({
+                "task_id": "conversation-attempt:att-41",
+                "worker_id": "worker-41",
+                "user_id": 41,
+                "fencing_token": fence,
+                "now_ms": 1_100,
+                "available_at_ms": 2_000,
+                "replay_cursor": 0,
+                "observed_cancel_sequence": 0
+            }),
+            Some("defer-41"),
+        ),
+        1_100,
+    )
+    .unwrap();
+    assert_eq!(deferred["ok"], true);
+    assert_eq!(deferred["job"]["status"], "suspended");
+}

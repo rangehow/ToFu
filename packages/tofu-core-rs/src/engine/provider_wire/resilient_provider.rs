@@ -746,22 +746,20 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 || (is_exact && reset_ms.saturating_sub(now_ms) > max_backoff_ms)
                         })
                 });
-                if self.has_healthy_alternate_model(&request.model) || all_exceed_exact_backoff {
-                    if let Some(detail_json) = build_all_open_error_detail(
+                let all_hard_blocked =
+                    cb.all_targets_hard_blocked_for_owner(self.owner_user_id, targets);
+                if self.has_healthy_alternate_model(&request.model)
+                    || all_exceed_exact_backoff
+                    || all_hard_blocked
+                {
+                    if let Some(outcome) = build_all_unavailable_outcome(
                         &request.model,
                         targets,
                         cb,
                         self.owner_user_id,
                         now_ms,
                     ) {
-                        return (
-                            ProviderOutcome::HttpError {
-                                status: 429,
-                                partial_text: String::new(),
-                                detail: detail_json,
-                            },
-                            total_attempts,
-                        );
+                        return (outcome, total_attempts);
                     }
                 }
             }
@@ -787,21 +785,14 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             if candidate_targets.is_empty() {
                 if let Some(ref cb) = self.circuit_breaker {
                     let now_ms = cb.now_ms();
-                    if let Some(detail_json) = build_all_open_error_detail(
+                    if let Some(outcome) = build_all_unavailable_outcome(
                         &request.model,
                         targets,
                         cb,
                         self.owner_user_id,
                         now_ms,
                     ) {
-                        return (
-                            ProviderOutcome::HttpError {
-                                status: 429,
-                                partial_text: String::new(),
-                                detail: detail_json,
-                            },
-                            total_attempts,
-                        );
+                        return (outcome, total_attempts);
                     }
                 }
                 break;
@@ -1007,7 +998,21 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             // replay on a fresh connection/route within the
                             // bounded budget.
                             if let Some(ref cb) = self.circuit_breaker {
-                                cb.record_transient_failure_for_owner(self.owner_user_id, &ep_key);
+                                let state = cb.record_transient_failure_for_owner(
+                                    self.owner_user_id,
+                                    &ep_key,
+                                );
+                                if state == CircuitState::Open {
+                                    cb.record_supply_failure_for_owner(
+                                        self.owner_user_id,
+                                        target,
+                                        &request.model,
+                                        None,
+                                        Some("endpoint_unreachable"),
+                                        &detail,
+                                        false,
+                                    );
+                                }
                             }
                             had_transient = true;
                             pass_saw_transient = true;
@@ -1367,6 +1372,17 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                     if self.transport.heal_geo_blocked(&prepared.sealed.url) {
                                         continue;
                                     }
+                                    if let Some(ref cb) = self.circuit_breaker {
+                                        cb.record_supply_failure_for_owner(
+                                            self.owner_user_id,
+                                            target,
+                                            &request.model,
+                                            Some(*status),
+                                            Some("geo_blocked"),
+                                            detail,
+                                            false,
+                                        );
+                                    }
                                     if cand_idx + 1 < total_candidates || !failed_sources.is_empty()
                                     {
                                         let now_ms = self
@@ -1384,12 +1400,6 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                         if first_failed_provider.is_none() {
                                             first_failed_provider =
                                                 Some((target_source_label(target), "geo_blocked"));
-                                        }
-                                        if let Some(ref cb) = self.circuit_breaker {
-                                            cb.record_transient_failure_for_owner(
-                                                self.owner_user_id,
-                                                &ep_key,
-                                            );
                                         }
                                         skipped_endpoint_keys.insert(ep_key);
                                         last_outcome = Some(report.outcome);
@@ -1604,48 +1614,57 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                     && self.transport.allows_response_retry()
                                     && !emitted_any
                                     && partial_text.is_empty()
-                                    && (matches!(*status, 401 | 403 | 404)
+                                    && (matches!(*status, 401 | 403 | 404 | 410)
                                         || (matches!(*status, 400 | 422)
                                             && is_model_not_found_detail(detail))
-                                        || is_geo_blocked_http_error(*status, detail))
-                                    && (cand_idx + 1 < total_candidates
-                                        || !failed_sources.is_empty()) =>
+                                        || is_geo_blocked_http_error(*status, detail)) =>
                                 {
-                                    let now_ms = self
-                                        .circuit_breaker
-                                        .as_ref()
-                                        .map(|cb| cb.now_ms())
-                                        .unwrap_or_else(current_unix_ms);
                                     let skip_kind = if is_geo_blocked_http_error(*status, detail) {
                                         "geo_blocked"
-                                    } else if *status == 404 || is_model_not_found_detail(detail) {
+                                    } else if matches!(*status, 404 | 410)
+                                        || is_model_not_found_detail(detail)
+                                    {
                                         "not_found"
                                     } else if *status == 401 {
                                         "unauthorized"
                                     } else {
                                         "permission"
                                     };
-                                    if is_codex_chatgpt_account_unsupported_detail(detail)
-                                        && is_codex_chatgpt_account_endpoint(target)
-                                    {
-                                        codex_chatgpt_model_unsupported = true;
-                                    }
-                                    failed_sources.push(build_failed_source_entry(
-                                        target, *status, skip_kind, now_ms, None,
-                                    ));
-                                    if first_failed_provider.is_none() {
-                                        first_failed_provider =
-                                            Some((target_source_label(target), skip_kind));
-                                    }
                                     if let Some(ref cb) = self.circuit_breaker {
-                                        cb.record_transient_failure_for_owner(
+                                        cb.record_supply_failure_for_owner(
                                             self.owner_user_id,
-                                            &ep_key,
+                                            target,
+                                            &request.model,
+                                            Some(*status),
+                                            Some(skip_kind),
+                                            detail,
+                                            *status == 401 && refreshed_401,
                                         );
                                     }
-                                    skipped_endpoint_keys.insert(ep_key);
-                                    last_outcome = Some(report.outcome);
-                                    break;
+                                    if cand_idx + 1 < total_candidates || !failed_sources.is_empty()
+                                    {
+                                        let now_ms = self
+                                            .circuit_breaker
+                                            .as_ref()
+                                            .map(|cb| cb.now_ms())
+                                            .unwrap_or_else(current_unix_ms);
+                                        if is_codex_chatgpt_account_unsupported_detail(detail)
+                                            && is_codex_chatgpt_account_endpoint(target)
+                                        {
+                                            codex_chatgpt_model_unsupported = true;
+                                        }
+                                        failed_sources.push(build_failed_source_entry(
+                                            target, *status, skip_kind, now_ms, None,
+                                        ));
+                                        if first_failed_provider.is_none() {
+                                            first_failed_provider =
+                                                Some((target_source_label(target), skip_kind));
+                                        }
+                                        skipped_endpoint_keys.insert(ep_key);
+                                        last_outcome = Some(report.outcome);
+                                        break;
+                                    }
+                                    return (report.outcome, total_attempts);
                                 }
                                 ProviderOutcome::HttpError {
                                     status,

@@ -699,6 +699,11 @@ pub(super) fn compile_conversation(
                     Some(Value::String(value)) if value.chars().count() <= 256 => value.clone(),
                     _ => return Err(SemanticExecutionError::InvalidPayload),
                 };
+                let exclude_workers = match payload.get("exclude_workers") {
+                    None => false,
+                    Some(Value::Bool(value)) => *value,
+                    _ => return Err(SemanticExecutionError::InvalidPayload),
+                };
                 if before_updated_at_ms.is_none() && !before_id.is_empty() {
                     return Err(SemanticExecutionError::InvalidPayload);
                 }
@@ -709,6 +714,7 @@ pub(super) fn compile_conversation(
                         before_id,
                         limit: limit as usize,
                         settings_keys,
+                        exclude_workers,
                         slot: 0,
                     }],
                     TransactionIrResult::SlotOrLiteral {

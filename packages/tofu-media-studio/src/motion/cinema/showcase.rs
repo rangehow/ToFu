@@ -343,6 +343,11 @@ pub struct ShowcaseSpec {
     pub divider_rgb: [f32; 3],
     #[serde(default)]
     pub left_panels: Vec<ShowcasePanelSpec>,
+    /// Optional streaming animated left-pane timeline (`video` / `frames` / `still` / `html`),
+    /// decoded frame-by-frame via `Rgb24FramePipe` in O(1) memory alongside `right_segments`.
+    /// When present, renders beneath any overlapping static `left_panels`.
+    #[serde(default)]
+    pub left_segments: Vec<ShowcaseRightSegment>,
     /// Transparent full-canvas (`width x height`) RGBA overlays (HUD, progress ribbon, badges).
     #[serde(default)]
     pub overlay_panels: Vec<ShowcasePanelSpec>,
@@ -356,6 +361,10 @@ pub struct ShowcaseSpec {
     pub audio_fade_in_s: f64,
     #[serde(default = "default_audio_fade_out_s")]
     pub audio_fade_out_s: f64,
+    /// Optional integrated loudness target in LUFS (e.g. `-14.0` or `-13.5`) applied via
+    /// FFmpeg EBU R128 `loudnorm` so outputs are consistently audible across speakers.
+    #[serde(default)]
+    pub audio_normalize_lufs: Option<f64>,
 }
 
 fn default_contain_fit() -> ComparisonFitMode {
@@ -418,6 +427,42 @@ impl ShowcaseSpec {
             .is_none()
         {
             findings.push("showcase total frames overflow".to_string());
+        }
+        for (i, seg) in self.left_segments.iter().enumerate() {
+            if seg.frames == 0 {
+                findings.push(format!("left_segments[{i}] '{}' has frames == 0", seg.id));
+            }
+            match seg.kind {
+                ShowcaseRightKind::Html => {
+                    if seg.html.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                        findings.push(format!(
+                            "left_segments[{i}] '{}' (html) missing 'html'",
+                            seg.id
+                        ));
+                    }
+                }
+                ShowcaseRightKind::Video | ShowcaseRightKind::Still | ShowcaseRightKind::Frames => {
+                    if seg
+                        .source_path
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                    {
+                        findings.push(format!(
+                            "left_segments[{i}] '{}' missing 'source_path'",
+                            seg.id
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(lufs) = self.audio_normalize_lufs {
+            if !lufs.is_finite() || !(-36.0..=-5.0).contains(&lufs) {
+                findings.push(format!(
+                    "audio_normalize_lufs {lufs} must be finite and within [-36.0, -5.0]"
+                ));
+            }
         }
         for (i, seg) in self.right_segments.iter().enumerate() {
             if seg.frames == 0 {
@@ -591,6 +636,21 @@ pub fn render_showcase_video_with_rasterizer(
             left_html_idx.push(None);
         }
     }
+    let mut left_seg_html_idx: Vec<Option<usize>> = Vec::with_capacity(spec.left_segments.len());
+    for seg in &spec.left_segments {
+        if seg.kind == ShowcaseRightKind::Html {
+            let idx = html_batch.len();
+            html_batch.push((
+                seg.html.clone().unwrap_or_default(),
+                left_w as u32,
+                h as u32,
+                false,
+            ));
+            left_seg_html_idx.push(Some(idx));
+        } else {
+            left_seg_html_idx.push(None);
+        }
+    }
     let mut right_html_idx: Vec<Option<usize>> = Vec::with_capacity(spec.right_segments.len());
     for seg in &spec.right_segments {
         if seg.kind == ShowcaseRightKind::Html {
@@ -683,6 +743,23 @@ pub fn render_showcase_video_with_rasterizer(
         }
     }
 
+    // Decode HTML left segments.
+    let mut left_seg_html_buffers: Vec<Option<RgbF32>> =
+        Vec::with_capacity(spec.left_segments.len());
+    for (i, seg) in spec.left_segments.iter().enumerate() {
+        if let Some(bi) = left_seg_html_idx[i] {
+            let bytes = pngs.get(bi).ok_or_else(|| {
+                io::Error::other(format!("missing rasterized left html '{}'", seg.id))
+            })?;
+            let img = image::load_from_memory(bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
+                .into_rgb8();
+            left_seg_html_buffers.push(Some(RgbF32::from_rgb_image(&img)));
+        } else {
+            left_seg_html_buffers.push(None);
+        }
+    }
+
     // Decode HTML right segments.
     let mut right_html_buffers: Vec<Option<RgbF32>> = Vec::with_capacity(spec.right_segments.len());
     for (i, seg) in spec.right_segments.iter().enumerate() {
@@ -744,8 +821,14 @@ pub fn render_showcase_video_with_rasterizer(
     cmd.args([
         "-map",
         "0:v:0",
+        "-vf",
+        "setsar=1:1",
         "-c:v",
         "libx264",
+        "-profile:v",
+        "high",
+        "-level:v",
+        "4.1",
         "-crf",
         &spec.crf.to_string(),
         "-preset",
@@ -767,6 +850,9 @@ pub fn render_showcase_video_with_rasterizer(
             let delay_ms = (spec.audio_offset_s * 1000.0).round() as u64;
             afilters.push(format!("adelay={delay_ms}:all=1"));
         }
+        if let Some(lufs) = spec.audio_normalize_lufs {
+            afilters.push(format!("loudnorm=I={lufs:.1}:TP=-1.5:LRA=11"));
+        }
         if spec.audio_fade_in_s > 1e-3 {
             afilters.push(format!("afade=t=in:st=0:d={:.3}", spec.audio_fade_in_s));
         }
@@ -779,6 +865,7 @@ pub fn render_showcase_video_with_rasterizer(
             let fade_st = (expected_duration_s - fade_out).max(0.0);
             afilters.push(format!("afade=t=out:st={fade_st:.3}:d={fade_out:.3}"));
         }
+        afilters.push("aresample=async=1:first_pts=0".to_string());
         cmd.args([
             "-map",
             "1:a:0",
@@ -788,6 +875,12 @@ pub fn render_showcase_video_with_rasterizer(
             &dur_arg,
             "-c:a",
             "aac",
+            "-profile:a",
+            "aac_low",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
             "-b:a",
             "256k",
         ]);
@@ -798,6 +891,132 @@ pub fn render_showcase_video_with_rasterizer(
     let mut sheet_tiles: Vec<RgbF32> = Vec::with_capacity(spec.right_segments.len());
     let mut global_idx = 0usize;
     let mut prev_tail_frame: Option<RgbF32> = None;
+
+    enum SegmentStream {
+        Single(RgbF32),
+        Sequence(Vec<RgbF32>),
+        VideoPipe {
+            pipe: Rgb24FramePipe,
+            last: Option<RgbF32>,
+        },
+    }
+
+    let open_segment_stream = |seg: &ShowcaseRightSegment,
+                               html_buf: Option<&RgbF32>,
+                               pane_w: usize,
+                               pane_h: usize,
+                               label: &'static str|
+     -> io::Result<SegmentStream> {
+        match seg.kind {
+            ShowcaseRightKind::Html => {
+                Ok(SegmentStream::Single(html_buf.cloned().unwrap_or_else(
+                    || fill_solid(pane_w, pane_h, spec.bg_rgb),
+                )))
+            }
+            ShowcaseRightKind::Still => {
+                let p = resolve_rel(base_dir, seg.source_path.as_deref().unwrap_or(""));
+                let raw = load_rgb_f32(&p)?;
+                Ok(SegmentStream::Single(fit_rgb_into_box(
+                    &raw,
+                    pane_w,
+                    pane_h,
+                    seg.fit_mode,
+                    spec.bg_rgb,
+                )))
+            }
+            ShowcaseRightKind::Frames => {
+                let p = resolve_rel(base_dir, seg.source_path.as_deref().unwrap_or(""));
+                Ok(SegmentStream::Sequence(load_frame_sequence(&p)?))
+            }
+            ShowcaseRightKind::Video => {
+                let p = resolve_rel(base_dir, seg.source_path.as_deref().unwrap_or(""));
+                let (src_w, src_h) = probe_video_dimensions(ffmpeg, &p)?;
+                let decode_size = match seg.fit_mode {
+                    ComparisonFitMode::Stretch => (pane_w, pane_h),
+                    ComparisonFitMode::Contain => {
+                        let s = (pane_w as f64 / src_w.max(1) as f64)
+                            .min(pane_h as f64 / src_h.max(1) as f64);
+                        (
+                            ((src_w as f64 * s).round() as usize).clamp(2, pane_w),
+                            ((src_h as f64 * s).round() as usize).clamp(2, pane_h),
+                        )
+                    }
+                    ComparisonFitMode::Cover => {
+                        let s = (pane_w as f64 / src_w.max(1) as f64)
+                            .max(pane_h as f64 / src_h.max(1) as f64);
+                        (
+                            ((src_w as f64 * s).round() as usize).max(pane_w),
+                            ((src_h as f64 * s).round() as usize).max(pane_h),
+                        )
+                    }
+                };
+                let max_dec = seg.source_start_frame.saturating_add(seg.frames);
+                let mut pipe = Rgb24FramePipe::open(
+                    ffmpeg,
+                    &p,
+                    Some(decode_size),
+                    Some(max_dec),
+                    None,
+                    label,
+                )?;
+                if seg.source_start_frame > 0 {
+                    pipe.skip_frames(seg.source_start_frame)?;
+                }
+                Ok(SegmentStream::VideoPipe { pipe, last: None })
+            }
+        }
+    };
+
+    let next_stream_frame = |stream: &mut SegmentStream,
+                             seg: &ShowcaseRightSegment,
+                             local_idx: usize,
+                             pane_w: usize,
+                             pane_h: usize|
+     -> io::Result<RgbF32> {
+        match stream {
+            SegmentStream::Single(img) => Ok(img.clone()),
+            SegmentStream::Sequence(seq) => {
+                if seq.is_empty() {
+                    Ok(fill_solid(pane_w, pane_h, spec.bg_rgb))
+                } else {
+                    let idx = seg
+                        .source_start_frame
+                        .saturating_add(local_idx)
+                        .min(seq.len() - 1);
+                    Ok(fit_rgb_into_box(
+                        &seq[idx],
+                        pane_w,
+                        pane_h,
+                        seg.fit_mode,
+                        spec.bg_rgb,
+                    ))
+                }
+            }
+            SegmentStream::VideoPipe { pipe, last } => match pipe.next_frame()? {
+                Some(f) => {
+                    let fitted = fit_rgb_into_box(&f, pane_w, pane_h, seg.fit_mode, spec.bg_rgb);
+                    *last = Some(fitted.clone());
+                    Ok(fitted)
+                }
+                None => Ok(last
+                    .clone()
+                    .unwrap_or_else(|| fill_solid(pane_w, pane_h, spec.bg_rgb))),
+            },
+        }
+    };
+
+    struct LeftCursor {
+        seg_idx: usize,
+        seg_local: usize,
+        stream: Option<SegmentStream>,
+        last_frame: Option<RgbF32>,
+    }
+    let mut left_cursor = LeftCursor {
+        seg_idx: 0,
+        seg_local: 0,
+        stream: None,
+        last_frame: None,
+    };
 
     let enc_out = run_command_with_stdin_bounded(
         &mut cmd,
@@ -818,108 +1037,59 @@ pub fn render_showcase_video_with_rasterizer(
                     )
                 };
 
-                // Prepare per-segment streaming source (dropped immediately at segment boundary).
-                enum SegmentStream {
-                    Single(RgbF32),
-                    Sequence(Vec<RgbF32>),
-                    VideoPipe {
-                        pipe: Rgb24FramePipe,
-                        last: Option<RgbF32>,
-                    },
-                }
-
-                let mut stream = match seg.kind {
-                    ShowcaseRightKind::Html => SegmentStream::Single(
-                        right_html_buffers[seg_idx]
-                            .clone()
-                            .unwrap_or_else(|| fill_solid(pane_w, pane_h, spec.bg_rgb)),
-                    ),
-                    ShowcaseRightKind::Still => {
-                        let p = resolve_rel(base_dir, seg.source_path.as_deref().unwrap_or(""));
-                        let raw = load_rgb_f32(&p)?;
-                        SegmentStream::Single(fit_rgb_into_box(
-                            &raw,
-                            pane_w,
-                            pane_h,
-                            seg.fit_mode,
-                            spec.bg_rgb,
-                        ))
-                    }
-                    ShowcaseRightKind::Frames => {
-                        let p = resolve_rel(base_dir, seg.source_path.as_deref().unwrap_or(""));
-                        SegmentStream::Sequence(load_frame_sequence(&p)?)
-                    }
-                    ShowcaseRightKind::Video => {
-                        let p = resolve_rel(base_dir, seg.source_path.as_deref().unwrap_or(""));
-                        let (src_w, src_h) = probe_video_dimensions(ffmpeg, &p)?;
-                        let decode_size = match seg.fit_mode {
-                            ComparisonFitMode::Stretch => (pane_w, pane_h),
-                            ComparisonFitMode::Contain => {
-                                let s = (pane_w as f64 / src_w.max(1) as f64)
-                                    .min(pane_h as f64 / src_h.max(1) as f64);
-                                (
-                                    ((src_w as f64 * s).round() as usize).clamp(2, pane_w),
-                                    ((src_h as f64 * s).round() as usize).clamp(2, pane_h),
-                                )
-                            }
-                            ComparisonFitMode::Cover => {
-                                let s = (pane_w as f64 / src_w.max(1) as f64)
-                                    .max(pane_h as f64 / src_h.max(1) as f64);
-                                (
-                                    ((src_w as f64 * s).round() as usize).max(pane_w),
-                                    ((src_h as f64 * s).round() as usize).max(pane_h),
-                                )
-                            }
-                        };
-                        let max_dec = seg.source_start_frame.saturating_add(seg.frames);
-                        let mut pipe = Rgb24FramePipe::open(
-                            ffmpeg,
-                            &p,
-                            Some(decode_size),
-                            Some(max_dec),
-                            None,
-                            "cinema::showcase_video_pipe",
-                        )?;
-                        if seg.source_start_frame > 0 {
-                            pipe.skip_frames(seg.source_start_frame)?;
-                        }
-                        SegmentStream::VideoPipe { pipe, last: None }
-                    }
-                };
+                let mut stream = open_segment_stream(
+                    seg,
+                    right_html_buffers[seg_idx].as_ref(),
+                    pane_w,
+                    pane_h,
+                    "cinema::showcase_video_pipe",
+                )?;
 
                 let mid_local = seg.frames / 2;
                 for local_idx in 0..seg.frames {
-                    let raw_right = match &mut stream {
-                        SegmentStream::Single(img) => img.clone(),
-                        SegmentStream::Sequence(seq) => {
-                            if seq.is_empty() {
-                                fill_solid(pane_w, pane_h, spec.bg_rgb)
-                            } else {
-                                let idx = seg
-                                    .source_start_frame
-                                    .saturating_add(local_idx)
-                                    .min(seq.len() - 1);
-                                fit_rgb_into_box(
-                                    &seq[idx],
-                                    pane_w,
-                                    pane_h,
-                                    seg.fit_mode,
-                                    spec.bg_rgb,
-                                )
+                    // Advance streaming left timeline (if present) by 1 frame in lockstep.
+                    let streamed_left = if !spec.left_segments.is_empty() {
+                        while left_cursor.seg_idx < spec.left_segments.len()
+                            && left_cursor.seg_local
+                                >= spec.left_segments[left_cursor.seg_idx].frames
+                        {
+                            if let Some(SegmentStream::VideoPipe { pipe, .. }) =
+                                left_cursor.stream.take()
+                            {
+                                pipe.finish(true)?;
                             }
+                            left_cursor.seg_idx += 1;
+                            left_cursor.seg_local = 0;
                         }
-                        SegmentStream::VideoPipe { pipe, last } => match pipe.next_frame()? {
-                            Some(f) => {
-                                let fitted =
-                                    fit_rgb_into_box(&f, pane_w, pane_h, seg.fit_mode, spec.bg_rgb);
-                                *last = Some(fitted.clone());
-                                fitted
+                        if left_cursor.seg_idx < spec.left_segments.len() {
+                            let lseg = &spec.left_segments[left_cursor.seg_idx];
+                            if left_cursor.stream.is_none() {
+                                left_cursor.stream = Some(open_segment_stream(
+                                    lseg,
+                                    left_seg_html_buffers[left_cursor.seg_idx].as_ref(),
+                                    left_w,
+                                    h,
+                                    "cinema::showcase_left_pipe",
+                                )?);
                             }
-                            None => last
-                                .clone()
-                                .unwrap_or_else(|| fill_solid(pane_w, pane_h, spec.bg_rgb)),
-                        },
+                            if let Some(lstream) = left_cursor.stream.as_mut() {
+                                let lf = next_stream_frame(
+                                    lstream,
+                                    lseg,
+                                    left_cursor.seg_local,
+                                    left_w,
+                                    h,
+                                )?;
+                                left_cursor.last_frame = Some(lf);
+                            }
+                            left_cursor.seg_local += 1;
+                        }
+                        left_cursor.last_frame.as_ref()
+                    } else {
+                        None
                     };
+
+                    let raw_right = next_stream_frame(&mut stream, seg, local_idx, pane_w, pane_h)?;
 
                     let t = local_idx as f64 / seg.frames.saturating_sub(1).max(1) as f64;
                     let zoom_scale = (seg.zoom_start_scale
@@ -949,7 +1119,10 @@ pub fn render_showcase_video_with_rasterizer(
                         right_img
                     } else {
                         let mut c = fill_solid(w, h, spec.bg_rgb);
-                        // Left panel(s) with smooth fade blending.
+                        if let Some(lf) = streamed_left {
+                            blit_rgb(&mut c, lf, 0, 0);
+                        }
+                        // Static left panel(s) with smooth fade blending on top.
                         for (pi, panel) in spec.left_panels.iter().enumerate() {
                             let a = panel_alpha(panel, global_idx);
                             if a <= 1e-4 {
@@ -1051,6 +1224,9 @@ pub fn render_showcase_video_with_rasterizer(
                 if let SegmentStream::VideoPipe { pipe, .. } = stream {
                     pipe.finish(true)?;
                 }
+            }
+            if let Some(SegmentStream::VideoPipe { pipe, .. }) = left_cursor.stream.take() {
+                pipe.finish(true)?;
             }
             Ok(())
         },

@@ -551,7 +551,7 @@
     "type": "function",
     "function": {
       "name": "cinema_compose_showcase",
-      "description": "Compose a Process-vs-Output split-screen showcase MP4 (e.g., left Agent workflow/code/metrics HTML panels synchronized with right evolving video/still/frame segments, optional fullscreen cutaways, live anchor-lock overlays, transparent HUDs, and audio passthrough) via streaming FFmpeg + headless Chromium.",
+      "description": "Compose a Process-vs-Output split-screen showcase MP4 (supporting both static left HTML/image panels and streaming animated left_segments video/frames synchronized with right evolving video/still/frame segments, optional fullscreen cutaways, live anchor-lock overlays, transparent HUDs, audio passthrough, and optional EBU R128 loudness normalization via audio_normalize_lufs) via streaming FFmpeg + headless Chromium.",
       "parameters": {
         "type": "object",
         "required": [

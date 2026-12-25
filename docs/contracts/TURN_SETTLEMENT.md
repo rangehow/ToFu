@@ -563,6 +563,50 @@ Alternatives rejected: omitting estimated partial usage on mid-stream interrupti
 regress honest cost/token telemetry and `golden_streaming_e2e` Scenario 7b); adding a
 longer restart drain timeout knob (violates Principle 5 and still fails whenever a slow
 reasoning round exceeds any fixed window).
+
+### Prior-turn ledger tool accounting in checkpoints (`priorTurnToolCount`, 2026-12-25)
+
+Problem: Wave-3 O(1) ledger hydration (`execute_job.rs`) initializes Turn 2+ `Session`
+`self.history` from `non_system_messages_from_compiled_view(&compiled.messages)` plus
+the trailing user turn, which preserves prior completed Turns' L0 `Role::Assistant`
+(`tool_calls`) and `Role::Tool` messages in `self.history`. `build_checkpoint` and
+`build_checkpoint_cached` counted every `Role::Tool` message across the entire working
+view into `resumeWitness.toolRoundCount`, while `recovery.rs` compared that inflated
+count against the current Attempt's `settled_tools.len()` and storage authorities
+(`tofu-db`, `tofu-sql-authority`) compared it against `turn.projection.toolRounds.len()`.
+Every interrupted Turn 2+ whose prior turns had executed tools failed checkpoint resume
+with `checkpoint_tool_prefix_mismatch` (for example claiming 68 rounds when the source
+only committed 6), silently rejected `ask_human` `pending_guidance` checkpoints
+(`toolRoundCount != 0`), and risked leaking prior-turn tool rows into
+`adopted_tool_rounds`.
+
+Decision:
+1. Track `prior_turn_tool_count` explicitly in `Session` (inferred from initial
+   `Role::Tool` count on fresh Attempts, preserved via `RuntimeOptions.prior_turn_tool_count`
+   across checkpoint-adopted hops, and kept exact after any non-ledger history compaction)
+   and pass it through `CheckpointInput::prior_turn_tool_count`.
+2. Subtract `prior_turn_tool_count` when computing `resumeWitness.toolRoundCount` (so
+   `toolRoundCount` strictly counts this Turn's settled tool rounds, matching
+   `turn.projection.toolRounds.len()` and `pending_guidance` `toolRoundCount == 0`) and
+   stamp additive `resumeWitness.priorTurnToolCount` whenever `prior_turn_tool_count > 0`.
+3. In `recovery.rs`, validate that any claimed `priorTurnToolCount` prefix precedes a
+   non-meta `Role::User` turn boundary (failing closed on forged single-turn prefixes),
+   verify `priorTurnToolCount` consistency across multi-hop grandparent checkpoints,
+   slice `post_pairs` after `prior_turn_tool_count` for tool-prefix verification and
+   `reconstruct_adopted_tool_rounds`, and safely recover legacy Wave-3 checkpoints
+   lacking `priorTurnToolCount` only when a non-meta `Role::User` turn boundary cleanly
+   separates prior-turn tools from the uniquely anchored committed settlements.
+4. In `session.rs`, preserve `checkpointCommitted: true` without overwriting the clean
+   tool-round checkpoint when a planned-restart or pause stop cancels mid-prose while
+   `StreamingDeltaShared` drops uncommitted in-memory deltas (`has_preserved_clean_checkpoint`),
+   provided events commit cleanly and the working view remains at that exact tool boundary.
+
+Alternatives rejected: stripping prior-turn `Role::Tool` messages from `self.history`
+(would discard KV-cache-hot L0 tool history on non-ledger/fallback resume paths and
+still fail for caller-supplied `config.messages` containing prior tool turns); relaxing
+`CheckpointToolPrefixMismatch` without requiring a Turn user boundary (would weaken
+tamper resistance on forged single-turn checkpoints).
+
 rewound to the same boundary, before any context is composed, so the resent
 request keeps every context carrier, steer and tool result in place and only
 genuinely changed context is appended at the resume point; the retained rounds

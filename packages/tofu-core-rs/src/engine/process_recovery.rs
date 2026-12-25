@@ -409,6 +409,7 @@ impl<'a> ProcessScriptedProvider<'a> {
                     includes_current_run: true,
                     unverified_inbox_delivery: false,
                     repeatable_cut_call_ids: &[],
+                    prior_turn_tool_count: 0,
                     content: &content,
                     thinking: "",
                 },
@@ -1619,6 +1620,7 @@ mod tests {
                 includes_current_run: true,
                 unverified_inbox_delivery: false,
                 repeatable_cut_call_ids: &[],
+                prior_turn_tool_count: 0,
                 content: "",
                 thinking: "",
             },
@@ -2036,17 +2038,13 @@ mod tests {
         assert_eq!(at_limit.len(), MAX_RECEIPT_COMMAND_ID_BYTES);
         assert!(at_limit.starts_with(&format!("{max_kind}:{}:", u64::MAX)));
 
-        let long_a = "a".repeat(115);
-        let long_b = "b".repeat(250);
-        let fb_a = bounded_receipt_command_id(&long_a, u64::MAX, over_ascii.clone(), &["s"]);
-        let fb_b = bounded_receipt_command_id(&long_b, u64::MAX, over_ascii.clone(), &["s"]);
-        let fb_utf8 =
-            bounded_receipt_command_id(&"中".repeat(39), u64::MAX, over_ascii.clone(), &["s"]);
-        let fb_ctrl_a =
-            bounded_receipt_command_id("bad\nkind", u64::MAX, over_ascii.clone(), &["s"]);
-        let fb_ctrl_b =
-            bounded_receipt_command_id("bad\x001kind", u64::MAX, over_ascii.clone(), &["s"]);
-        let fb_empty = bounded_receipt_command_id("", u64::MAX, over_ascii, &["s"]);
+        let mk = |k: &str| bounded_receipt_command_id(k, u64::MAX, over_ascii.clone(), &["s"]);
+        let (fb_a, fb_b, fb_utf8) = (
+            mk(&"a".repeat(115)),
+            mk(&"b".repeat(250)),
+            mk(&"中".repeat(39)),
+        );
+        let (fb_ctrl_a, fb_ctrl_b, fb_empty) = (mk("bad\nkind"), mk("bad\x001kind"), mk(""));
         let cmd_prefix = format!("cmd:{}:", u64::MAX);
         for out in [&fb_a, &fb_b, &fb_utf8, &fb_ctrl_a, &fb_ctrl_b, &fb_empty] {
             assert!(out.len() <= MAX_RECEIPT_COMMAND_ID_BYTES, "{out}");

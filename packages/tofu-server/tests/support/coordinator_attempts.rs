@@ -448,6 +448,7 @@ fn interrupt_with_checkpoint(
             includes_current_run: true,
             unverified_inbox_delivery: false,
             repeatable_cut_call_ids: &[],
+            prior_turn_tool_count: 0,
             content: "",
             thinking: "",
         },

@@ -1048,6 +1048,22 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             );
                             return (outcome, total_attempts);
                         }
+                        Err(TransportFailure::StreamAborted(detail)) => {
+                            let outcome = ProviderOutcome::Dropped {
+                                partial_text: String::new(),
+                                detail,
+                            };
+                            self.emit_llm_audit(
+                                request,
+                                target,
+                                &attempt_trace,
+                                total_attempts,
+                                &outcome,
+                                Some(stream_started.elapsed().as_millis() as u64),
+                                None,
+                            );
+                            return (outcome, total_attempts);
+                        }
                         Err(TransportFailure::RouteUnavailable(reason)) => {
                             // Pre-dispatch availability failure: retryable without
                             // treating the request as delivered or marking the
@@ -1653,6 +1669,40 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                         },
                                         total_attempts,
                                     );
+                                }
+                                ProviderOutcome::Dropped {
+                                    partial_text,
+                                    detail,
+                                } if metered_protocol.is_none()
+                                    && self.transport.allows_response_retry()
+                                    && !emitted_any
+                                    && partial_text.is_empty()
+                                    && !detail.starts_with(DEGENERATE_REPETITION_PREFIX)
+                                    && !is_delivery_unknown_detail(detail)
+                                    && matches!(
+                                        report.response.failure,
+                                        Some(TransportFailure::StreamAborted(_))
+                                    ) =>
+                                {
+                                    // Upstream sent HTTP 200 response headers
+                                    // and then aborted the stream (e.g., H2
+                                    // `RST_STREAM(INTERNAL_ERROR)` or TLS/TCP
+                                    // drop) before emitting any text, thinking,
+                                    // or tool-call delta. Because zero output
+                                    // was emitted and this call is non-metered,
+                                    // fail over to sibling endpoints or retry
+                                    // within the bounded budget.
+                                    pass_all_have_long_reset = false;
+                                    if let Some(ref cb) = self.circuit_breaker {
+                                        cb.record_transient_failure_for_owner(
+                                            self.owner_user_id,
+                                            &ep_key,
+                                        );
+                                    }
+                                    had_transient = true;
+                                    pass_saw_transient = true;
+                                    last_outcome = Some(report.outcome);
+                                    break;
                                 }
                                 _ => return (report.outcome, total_attempts),
                             }

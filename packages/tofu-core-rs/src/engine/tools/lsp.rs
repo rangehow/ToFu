@@ -1378,12 +1378,16 @@ fn find_binary_in_dirs(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
+#[path = "lsp_discovery_cache.rs"]
+mod lsp_discovery_cache;
+
 struct WorkspaceToolchainSearch {
     repo_local_dirs: Vec<PathBuf>,
     tc_prepend_dirs: Vec<PathBuf>,
     system_path_dirs: Vec<PathBuf>,
     tc_append_dirs: Vec<PathBuf>,
     env_updates: BTreeMap<String, String>,
+    registry_read_ok: bool,
 }
 
 impl WorkspaceToolchainSearch {
@@ -1405,9 +1409,10 @@ impl WorkspaceToolchainSearch {
         let mut tc_append_dirs = Vec::new();
         let mut env_updates = BTreeMap::new();
         let root_str = workspace.to_string_lossy();
-        if let Ok(Some(Value::Object(reg))) =
-            tofu_project::toolchains_core::load_registry(Some(root_str.as_ref()), tmp_roots)
-        {
+        let registry_res =
+            tofu_project::toolchains_core::load_registry(Some(root_str.as_ref()), tmp_roots);
+        let registry_read_ok = registry_res.is_ok();
+        if let Ok(Some(Value::Object(reg))) = registry_res {
             for (_name, spec) in reg {
                 let loc = spec.get("location").and_then(Value::as_str).unwrap_or("");
                 if loc.is_empty() || !Path::new(loc).is_dir() {
@@ -1475,6 +1480,7 @@ impl WorkspaceToolchainSearch {
             system_path_dirs,
             tc_append_dirs,
             env_updates,
+            registry_read_ok,
         }
     }
 
@@ -1503,14 +1509,28 @@ impl WorkspaceToolchainSearch {
     }
 }
 
+fn discover_lsp_server_for_lang_checked(
+    workspace: &Path,
+    lang: LspLang,
+    tmp_roots: &[String],
+) -> (
+    Option<(PathBuf, Vec<String>, BTreeMap<String, String>)>,
+    bool,
+) {
+    let tc = WorkspaceToolchainSearch::collect(workspace, tmp_roots);
+    let registry_read_ok = tc.registry_read_ok;
+    let found = tc
+        .discover_for_lang(lang)
+        .map(|(bin, args)| (bin, args, tc.env_updates));
+    (found, registry_read_ok)
+}
+
 fn discover_lsp_server_for_lang(
     workspace: &Path,
     lang: LspLang,
     tmp_roots: &[String],
 ) -> Option<(PathBuf, Vec<String>, BTreeMap<String, String>)> {
-    let tc = WorkspaceToolchainSearch::collect(workspace, tmp_roots);
-    let (bin, args) = tc.discover_for_lang(lang)?;
-    Some((bin, args, tc.env_updates))
+    discover_lsp_server_for_lang_checked(workspace, lang, tmp_roots).0
 }
 
 /// Discover the preferred LSP server binary and arguments for `(workspace, file)`,
@@ -1595,41 +1615,6 @@ pub fn register_warm_session_with_command(
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LspDiscoveryStamp {
-    toolchains_mtime_ns: i128,
-    path_env: String,
-    node_bin_mtime_ns: i128,
-    dot_venv_bin_mtime_ns: i128,
-    venv_bin_mtime_ns: i128,
-    dot_cargo_bin_mtime_ns: i128,
-}
-
-fn path_mtime_ns_opt(path: &Path) -> i128 {
-    fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as i128)
-        .unwrap_or(0)
-}
-
-fn lsp_discovery_stamp(canonical_root: &Path) -> LspDiscoveryStamp {
-    LspDiscoveryStamp {
-        toolchains_mtime_ns: path_mtime_ns_opt(&canonical_root.join("tofu.toolchains.json")),
-        path_env: std::env::var("PATH").unwrap_or_default(),
-        node_bin_mtime_ns: path_mtime_ns_opt(&canonical_root.join("node_modules").join(".bin")),
-        dot_venv_bin_mtime_ns: path_mtime_ns_opt(&canonical_root.join(".venv").join("bin")),
-        venv_bin_mtime_ns: path_mtime_ns_opt(&canonical_root.join("venv").join("bin")),
-        dot_cargo_bin_mtime_ns: path_mtime_ns_opt(&canonical_root.join(".cargo").join("bin")),
-    }
-}
-
-fn lsp_unavailable_cache() -> &'static Mutex<HashMap<(PathBuf, LspLang), LspDiscoveryStamp>> {
-    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, LspLang), LspDiscoveryStamp>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 /// Non-blocking LSP warm-up invoked on first `read_file` of a code file (and on
 /// post-edit miss) when no warm server is running yet for `(workspace, lang)`.
 /// Never stalls the read/edit and deduplicates via the single-flight pool.
@@ -1667,24 +1652,31 @@ fn warm_session_async_canonical_lang(canonical_root: PathBuf, lang: LspLang) {
             _ => {}
         }
     }
-    // Exact-invalidation negative cache so repeated `read_file` calls never
-    // re-parse `tofu.toolchains.json` and re-stat every `PATH` directory when
-    // no LSP server is installed for `(canonical_root, lang)`.
-    let stamp = lsp_discovery_stamp(&canonical_root);
+    // Exact-invalidation negative cache (including PATH directory mtimes); never
+    // cache a negative result when metadata or toolchain registry reads fail.
+    let stamp = lsp_discovery_cache::capture_stamp(&canonical_root);
     let cache_key = (canonical_root.clone(), lang);
-    if let Ok(cache) = lsp_unavailable_cache().lock() {
-        if cache.get(&cache_key) == Some(&stamp) {
-            return;
+    if let Some(ref stamp) = stamp {
+        if let Ok(cache) = lsp_discovery_cache::unavailable_cache().lock() {
+            if cache.get(&cache_key) == Some(stamp) {
+                return;
+            }
         }
     }
     let tmp_roots = default_toolchain_tmp_roots(&BTreeMap::new());
-    if discover_lsp_server_for_lang(&canonical_root, lang, &tmp_roots).is_none() {
-        if let Ok(mut cache) = lsp_unavailable_cache().lock() {
-            cache.insert(cache_key, stamp);
+    let (discovered, registry_read_ok) =
+        discover_lsp_server_for_lang_checked(&canonical_root, lang, &tmp_roots);
+    if discovered.is_none() {
+        if registry_read_ok {
+            if let Some(stamp) = stamp {
+                if let Ok(mut cache) = lsp_discovery_cache::unavailable_cache().lock() {
+                    cache.insert(cache_key, stamp);
+                }
+            }
         }
         return;
     }
-    if let Ok(mut cache) = lsp_unavailable_cache().lock() {
+    if let Ok(mut cache) = lsp_discovery_cache::unavailable_cache().lock() {
         cache.remove(&cache_key);
     }
     let _ = thread::Builder::new()

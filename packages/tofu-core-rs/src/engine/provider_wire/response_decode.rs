@@ -684,10 +684,12 @@ pub fn decode(
             partial_text,
             detail: detail.clone(),
         },
-        Some(TransportFailure::DeliveryUnknown(detail)) => ProviderOutcome::Dropped {
-            partial_text,
-            detail: delivery_unknown_outcome_detail(detail.clone()),
-        },
+        Some(TransportFailure::DeliveryUnknown(detail)) => {
+            crate::engine::delivery_fence::dropped_outcome_delivery_unknown(
+                partial_text,
+                detail.clone(),
+            )
+        }
         Some(TransportFailure::StreamAborted(detail)) => ProviderOutcome::Dropped {
             partial_text,
             detail: detail.clone(),

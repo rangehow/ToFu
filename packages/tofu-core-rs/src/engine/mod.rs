@@ -35,6 +35,7 @@ pub mod compaction;
 pub mod context;
 pub mod context_registry;
 pub mod cost;
+pub mod delivery_fence;
 pub mod events;
 pub mod evidence_ledger;
 pub mod execution_spec;

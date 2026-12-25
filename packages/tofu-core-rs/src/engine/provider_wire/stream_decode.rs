@@ -620,10 +620,12 @@ impl<T: StreamingTransportPort> StreamingWireProvider<'_, T> {
                         partial_text: String::new(),
                         detail: detail.clone(),
                     },
-                    TransportFailure::DeliveryUnknown(detail) => ProviderOutcome::Dropped {
-                        partial_text: String::new(),
-                        detail: delivery_unknown_outcome_detail(detail.clone()),
-                    },
+                    TransportFailure::DeliveryUnknown(detail) => {
+                        crate::engine::delivery_fence::dropped_outcome_delivery_unknown(
+                            String::new(),
+                            detail.clone(),
+                        )
+                    }
                     TransportFailure::StreamAborted(detail) => ProviderOutcome::Dropped {
                         partial_text: String::new(),
                         detail: detail.clone(),

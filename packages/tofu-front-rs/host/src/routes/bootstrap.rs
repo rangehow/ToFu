@@ -337,9 +337,12 @@ async fn handle_inner(
                     &Method::GET,
                     "/api/v4/conversations",
                     // Align initial bootstrap page with the sidebar window page
-                    // (`_CONV_WINDOW_PAGE = 50` in conversation_list.js); X-Total-Count
-                    // preserves the full total for lazy infinite-scroll pagination.
-                    Some("meta=1&limit=50"),
+                    // (`_CONV_WINDOW_PAGE = 50` in conversation_list.js) and
+                    // exclude delegated `worker-*` rows so background worker
+                    // bursts never crowd out the user's sidebar conversations;
+                    // X-Total-Count preserves the full non-worker total for
+                    // lazy infinite-scroll pagination.
+                    Some("meta=1&limit=50&excludeWorkers=1"),
                     &inner_headers,
                     empty_body,
                     Some(ctx),

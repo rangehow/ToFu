@@ -107,6 +107,48 @@ pub fn run_paper_studio_tool_with_context(
     }
 }
 
+/// Build a bounded manuscript excerpt for Dual-Channel Visual Figure Auditing that
+/// preserves the front-matter / main-body narrative (first 28k chars) AND appends
+/// downstream `\begin{table}` / `\begin{table*}` blocks (up to +28k chars) so vision
+/// judges can verify Experiment & Appendix numbers directly without false mismatches.
+pub(super) fn build_figure_grounded_excerpt(expanded: &str) -> String {
+    let head: String = expanded.chars().take(28_000).collect();
+    let head_byte_end = head.len();
+    let mut combined = head;
+    if head_byte_end < expanded.len() {
+        let tail = &expanded[head_byte_end..];
+        let mut cursor = 0usize;
+        let mut extra_budget = 28_000usize;
+        while extra_budget > 200 {
+            let Some(rel_start) = tail[cursor..].find("\\begin{table") else {
+                break;
+            };
+            let start = cursor + rel_start;
+            let end = tail[start..]
+                .find("\\end{table*}")
+                .map(|i| start + i + "\\end{table*}".len())
+                .or_else(|| {
+                    tail[start..]
+                        .find("\\end{table}")
+                        .map(|i| start + i + "\\end{table}".len())
+                })
+                .unwrap_or(tail.len());
+            let tbl = &tail[start..end];
+            let tbl_chars = tbl.chars().count();
+            if tbl_chars <= extra_budget {
+                combined.push_str("\n\n% [Appendix/downstream table excerpt]\n");
+                combined.push_str(tbl);
+                extra_budget = extra_budget.saturating_sub(tbl_chars);
+            }
+            cursor = end;
+            if cursor >= tail.len() {
+                break;
+            }
+        }
+    }
+    combined
+}
+
 pub(super) fn now_millis_studio() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2840,43 +2882,7 @@ fn run_paper_figure_with_context(
                     }
                 }
                 if excerpt.trim().is_empty() {
-                    let head: String = expanded.chars().take(28_000).collect();
-                    let head_byte_end = head.len();
-                    let mut combined = head;
-                    // Append tabular blocks from the remainder (e.g. `\input{appendix}` tables)
-                    // so vision judges can verify appendix-referenced figure values directly.
-                    if head_byte_end < expanded.len() {
-                        let tail = &expanded[head_byte_end..];
-                        let mut cursor = 0usize;
-                        let mut extra_budget = 28_000usize;
-                        while extra_budget > 200 {
-                            let Some(rel_start) = tail[cursor..].find("\\begin{table") else {
-                                break;
-                            };
-                            let start = cursor + rel_start;
-                            let end = tail[start..]
-                                .find("\\end{table*}")
-                                .map(|i| start + i + "\\end{table*}".len())
-                                .or_else(|| {
-                                    tail[start..]
-                                        .find("\\end{table}")
-                                        .map(|i| start + i + "\\end{table}".len())
-                                })
-                                .unwrap_or(tail.len());
-                            let tbl = &tail[start..end];
-                            let tbl_chars = tbl.chars().count();
-                            if tbl_chars <= extra_budget {
-                                combined.push_str("\n\n% [Appendix table excerpt]\n");
-                                combined.push_str(tbl);
-                                extra_budget = extra_budget.saturating_sub(tbl_chars);
-                            }
-                            cursor = end;
-                            if cursor >= tail.len() {
-                                break;
-                            }
-                        }
-                    }
-                    excerpt = combined;
+                    excerpt = build_figure_grounded_excerpt(&expanded);
                 }
             }
         }

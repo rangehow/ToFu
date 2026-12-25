@@ -405,7 +405,35 @@ describe('商家开售检查', () => {
     };
     return {root,ports,ctrl:mountStudioAdminConsole(root,ports)};
   }
-  it('clears stale orders and offers remediation after switching to open mode',async()=>{
+  it('allows signing directly in personal open mode without forcing private login', async () => {
+    const root = document.createElement('div');
+    document.body.replaceChildren(root);
+    const openOverview: AdminOverview = {
+      ...sampleOverview(true),
+      preflight: {
+        auth_mode: 'open',
+        issuer: 'ready',
+        expected_verification: `embedded/${'a'.repeat(64)}`,
+        merchant_configured: true,
+        sku_configured: true,
+      },
+    };
+    const mint = vi.fn().mockResolvedValue({ minted: [sampleRecord()] });
+    const ctrl = mountStudioAdminConsole(root, {
+      overview: vi.fn(async () => openOverview),
+      initKey: vi.fn(),
+      mint,
+      fulfill: vi.fn(),
+      revoke: vi.fn(),
+      unrevoke: vi.fn(),
+    });
+    await ctrl.refresh();
+    expect(root.textContent).toContain('本地开放 · 正常');
+    expect(root.querySelector('[data-studio-mint-submit]')).not.toBeNull();
+    root.remove();
+  });
+
+  it('clears stale orders and offers remediation when issuer access is denied',async()=>{
     const {ApiError} = await import('../api/transport');
     const {root,ports,ctrl}=setup();
     await ctrl.refresh();

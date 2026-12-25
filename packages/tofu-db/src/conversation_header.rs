@@ -132,6 +132,17 @@ pub(crate) struct CatalogPageRequest {
     pub before_id: String,
     pub limit: usize,
     pub settings_keys: Option<Vec<String>>,
+    pub exclude_workers: bool,
+}
+
+#[inline]
+fn is_delegated_worker_id(conversation_id: &str) -> bool {
+    conversation_id.starts_with("worker-")
+}
+
+#[inline]
+fn is_delegated_worker_id_bytes(conversation_id: &[u8]) -> bool {
+    conversation_id.starts_with(b"worker-")
 }
 
 #[derive(Clone, Copy)]
@@ -3637,11 +3648,16 @@ fn candidate_catalog_page(
         return Ok(None);
     }
     let mut newest = NewestRows::new(request.limit.saturating_add(1));
+    let mut matched_count = 0_u64;
     let Some(owner_count) = scan_complete_candidates(
         database,
         transaction,
         deadline_elapsed,
         &mut |conversation_id, created_at_ms, updated_at_ms| {
+            if request.exclude_workers && is_delegated_worker_id(&conversation_id) {
+                return;
+            }
+            matched_count += 1;
             if follows_cursor(
                 updated_at_ms,
                 &conversation_id,
@@ -3675,7 +3691,12 @@ fn candidate_catalog_page(
             request.settings_keys.as_deref(),
         )?);
     }
-    encode_catalog_page(items, owner_count, has_more).map(Some)
+    let total_count = if request.exclude_workers {
+        matched_count
+    } else {
+        owner_count
+    };
+    encode_catalog_page(items, total_count, has_more).map(Some)
 }
 
 /// The exact plan: every live header in stable key order. Folder pages count
@@ -3713,7 +3734,9 @@ fn document_catalog_page(
                     .and_then(Value::as_str)
                     == Some(folder_id.as_str())
             });
-            if in_folder {
+            let matches_worker_filter =
+                !request.exclude_workers || !is_delegated_worker_id(&row.conversation_id);
+            if in_folder && matches_worker_filter {
                 total_count += 1;
                 if follows_cursor(
                     row.updated_at_ms,
@@ -3807,6 +3830,47 @@ fn directory_catalog_page(
     let Some((live_count, entries)) = recency::covered_entries(database, transaction)? else {
         return Ok(None);
     };
+    let live_count_rows = usize::try_from(live_count)
+        .map_err(|_| invalid_data("conversation count exceeds address space"))?;
+    if request.exclude_workers {
+        // A truncated directory cannot report the exact non-worker total or rows
+        // pushed behind recent workers; fall back to the compact candidate index.
+        if entries.len() < live_count_rows {
+            return Ok(None);
+        }
+        let filtered: Vec<&(u64, Vec<u8>)> = entries
+            .iter()
+            .filter(|(_, conversation_id)| !is_delegated_worker_id_bytes(conversation_id))
+            .collect();
+        let filtered_total = u64::try_from(filtered.len()).unwrap_or(live_count);
+        let start = request
+            .before_updated_at_ms
+            .map_or(0, |before_updated_at_ms| {
+                filtered.partition_point(|(updated_at_ms, conversation_id)| {
+                    *updated_at_ms > before_updated_at_ms
+                        || *updated_at_ms == before_updated_at_ms
+                            && conversation_id.as_slice() >= request.before_id.as_bytes()
+                })
+            });
+        let following = filtered.len() - start;
+        let page_rows = following.min(request.limit);
+        let mut items = Vec::with_capacity(page_rows);
+        for (updated_at_ms, conversation_id) in &filtered[start..start + page_rows] {
+            let Ok(conversation_id) = std::str::from_utf8(conversation_id) else {
+                return Ok(None);
+            };
+            let Some((header, _)) = load_header(database, transaction, conversation_id)? else {
+                return Ok(None);
+            };
+            if header.get("updated_at").and_then(Value::as_u64) != Some(*updated_at_ms)
+                || header.get("id").and_then(Value::as_str) != Some(conversation_id)
+            {
+                return Ok(None);
+            }
+            items.push(project_header(header, request.settings_keys.as_deref())?);
+        }
+        return encode_catalog_page(items, filtered_total, following > request.limit).map(Some);
+    }
     let start = request
         .before_updated_at_ms
         .map_or(0, |before_updated_at_ms| {
@@ -3816,8 +3880,6 @@ fn directory_catalog_page(
                         && conversation_id.as_slice() >= request.before_id.as_bytes()
             })
         });
-    let live_count_rows = usize::try_from(live_count)
-        .map_err(|_| invalid_data("conversation count exceeds address space"))?;
     if start == entries.len() && entries.len() < live_count_rows {
         return Ok(None);
     }
@@ -3936,6 +3998,9 @@ fn folder_catalog_page(
                 .checked_add(1)
                 .ok_or_else(|| invalid_data("conversation folder scan count overflow"))?;
             if folder.as_deref() != Some(folder_id) {
+                continue;
+            }
+            if request.exclude_workers && is_delegated_worker_id(&conversation_id) {
                 continue;
             }
             total_count = total_count

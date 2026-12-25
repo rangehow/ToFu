@@ -34,7 +34,7 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 
 use serde_json::Value;
 
@@ -68,6 +68,43 @@ struct CacheEntry {
     last_access: AtomicU64,
 }
 
+#[derive(Debug)]
+struct CacheState {
+    entries: HashMap<CacheKey, CacheEntry>,
+    /// In-flight single-flight snapshot loads not yet committed into `entries`.
+    /// Keeps failed query validations/loads from evicting live warm branches or
+    /// leaving empty zombie slots while preserving concurrent first-load dedup.
+    pending: HashMap<CacheKey, Weak<LoadedBranchIndex>>,
+}
+
+struct SnapshotGuard<'a> {
+    cache: &'a HybridReadCache,
+    key: CacheKey,
+    committed: bool,
+}
+
+impl SnapshotGuard<'_> {
+    fn commit(mut self, snapshot: Arc<LoadedBranchIndex>) {
+        if !self.committed {
+            self.cache.commit_snapshot(&self.key, snapshot);
+            self.committed = true;
+        }
+    }
+}
+
+impl Drop for SnapshotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.cache.release_pending(&self.key);
+        }
+    }
+}
+
+struct AcquiredSnapshot<'a> {
+    guard: SnapshotGuard<'a>,
+    snapshot: Arc<LoadedBranchIndex>,
+}
+
 /// Thread-safe, bounded LRU cache of compiled immutable [`LoadedBranchIndex`] snapshots keyed by
 /// `(IndexScope, root_fingerprint: [u8; 32])`.
 #[derive(Debug)]
@@ -76,7 +113,7 @@ pub struct HybridReadCache {
     clock: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
-    entries: RwLock<HashMap<CacheKey, CacheEntry>>,
+    state: RwLock<CacheState>,
 }
 
 impl Default for HybridReadCache {
@@ -100,7 +137,10 @@ impl HybridReadCache {
             clock: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
-            entries: RwLock::new(HashMap::with_capacity(max_entries.min(256))),
+            state: RwLock::new(CacheState {
+                entries: HashMap::with_capacity(max_entries.min(256)),
+                pending: HashMap::new(),
+            }),
         }
     }
 
@@ -112,7 +152,11 @@ impl HybridReadCache {
 
     /// Returns the number of currently cached `(IndexScope, root_fingerprint)` snapshots.
     pub fn len(&self) -> usize {
-        self.entries.read().unwrap_or_else(|e| e.into_inner()).len()
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
     }
 
     /// Returns `true` if no snapshots are currently cached.
@@ -138,9 +182,10 @@ impl HybridReadCache {
             scope: scope.clone(),
             root_fingerprint,
         };
-        self.entries
+        self.state
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .entries
             .contains_key(&key)
     }
 
@@ -150,27 +195,24 @@ impl HybridReadCache {
             scope: scope.clone(),
             root_fingerprint,
         };
-        self.entries
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key)
-            .is_some()
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        guard.pending.remove(&key);
+        guard.entries.remove(&key).is_some()
     }
 
     /// Drops all cached snapshots without resetting cumulative hit/miss counters.
     pub fn clear(&self) {
-        self.entries
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        guard.entries.clear();
+        guard.pending.clear();
     }
 
     fn get_snapshot(&self, key: &CacheKey) -> Option<Arc<LoadedBranchIndex>> {
         if self.max_entries == 0 {
             return None;
         }
-        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(key) {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.entries.get(key) {
             let tick = self.clock.fetch_add(1, AtomicOrdering::Relaxed) + 1;
             entry.last_access.store(tick, AtomicOrdering::Relaxed);
             self.hits.fetch_add(1, AtomicOrdering::Relaxed);
@@ -179,51 +221,119 @@ impl HybridReadCache {
         None
     }
 
-    /// Returns the shared snapshot for `key`, atomically reserving a fresh
-    /// branch under the write lock on first sight. Concurrent first-callers
-    /// therefore share one `LoadedBranchIndex` (and its single-flight
-    /// sub-index loads) instead of each building a private branch, loading
-    /// the full corpus, and discarding all but one copy at insert time.
-    /// Hit/miss accounting matches the previous get-then-insert flow: a
-    /// caller that finds an existing entry (fast path or after waiting on
-    /// the write lock) is a hit; the reserving caller is the single miss.
-    /// With capacity 0 every call gets a fresh, unstored branch.
-    fn get_or_create_snapshot(&self, key: &CacheKey) -> Arc<LoadedBranchIndex> {
+    /// Acquires a warm cached snapshot or reserves an uncommitted single-flight
+    /// snapshot in `pending` without evicting live warm branches. Callers must
+    /// keep `guard` alive longer than `snapshot` (so `snapshot` drops before
+    /// `guard` on error) and call [`SnapshotGuard::commit`] once query
+    /// validation and loading succeed.
+    fn acquire_snapshot(&self, key: CacheKey) -> AcquiredSnapshot<'_> {
         if self.max_entries == 0 {
             self.misses.fetch_add(1, AtomicOrdering::Relaxed);
-            return Arc::new(LoadedBranchIndex::new());
+            return AcquiredSnapshot {
+                guard: SnapshotGuard {
+                    cache: self,
+                    key,
+                    committed: true,
+                },
+                snapshot: Arc::new(LoadedBranchIndex::new()),
+            };
         }
-        if let Some(existing) = self.get_snapshot(key) {
-            return existing;
+        if let Some(existing) = self.get_snapshot(&key) {
+            return AcquiredSnapshot {
+                guard: SnapshotGuard {
+                    cache: self,
+                    key,
+                    committed: true,
+                },
+                snapshot: existing,
+            };
         }
-        let tick = self.clock.fetch_add(1, AtomicOrdering::Relaxed) + 1;
-        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = guard.get(key) {
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.entries.get(&key) {
+            let tick = self.clock.fetch_add(1, AtomicOrdering::Relaxed) + 1;
             existing.last_access.store(tick, AtomicOrdering::Relaxed);
             self.hits.fetch_add(1, AtomicOrdering::Relaxed);
-            return Arc::clone(&existing.snapshot);
+            return AcquiredSnapshot {
+                guard: SnapshotGuard {
+                    cache: self,
+                    key,
+                    committed: true,
+                },
+                snapshot: Arc::clone(&existing.snapshot),
+            };
+        }
+        if let Some(in_flight) = guard.pending.get(&key).and_then(Weak::upgrade) {
+            return AcquiredSnapshot {
+                guard: SnapshotGuard {
+                    cache: self,
+                    key,
+                    committed: false,
+                },
+                snapshot: in_flight,
+            };
+        }
+        let snapshot = Arc::new(LoadedBranchIndex::new());
+        guard.pending.insert(key.clone(), Arc::downgrade(&snapshot));
+        AcquiredSnapshot {
+            guard: SnapshotGuard {
+                cache: self,
+                key,
+                committed: false,
+            },
+            snapshot,
+        }
+    }
+
+    fn commit_snapshot(&self, key: &CacheKey, snapshot: Arc<LoadedBranchIndex>) {
+        if self.max_entries == 0 {
+            return;
+        }
+        let tick = self.clock.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        guard.pending.remove(key);
+        if let Some(existing) = guard.entries.get(key) {
+            existing.last_access.store(tick, AtomicOrdering::Relaxed);
+            self.hits.fetch_add(1, AtomicOrdering::Relaxed);
+            return;
         }
         self.misses.fetch_add(1, AtomicOrdering::Relaxed);
-        while guard.len() >= self.max_entries {
+        while guard.entries.len() >= self.max_entries {
             let lru_key = guard
+                .entries
                 .iter()
                 .min_by_key(|(_, entry)| entry.last_access.load(AtomicOrdering::Relaxed))
                 .map(|(k, _)| k.clone());
             match lru_key {
                 Some(k) => {
-                    guard.remove(&k);
+                    guard.entries.remove(&k);
                 }
                 None => break,
             }
         }
-        let snapshot = Arc::new(LoadedBranchIndex::new());
-        guard.insert(
+        guard.entries.insert(
             key.clone(),
             CacheEntry {
-                snapshot: Arc::clone(&snapshot),
+                snapshot,
                 last_access: AtomicU64::new(tick),
             },
         );
+    }
+
+    fn release_pending(&self, key: &CacheKey) {
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let remove = guard
+            .pending
+            .get(key)
+            .is_some_and(|weak| weak.strong_count() == 0);
+        if remove {
+            guard.pending.remove(key);
+        }
+    }
+
+    #[cfg(test)]
+    fn get_or_create_snapshot(&self, key: &CacheKey) -> Arc<LoadedBranchIndex> {
+        let AcquiredSnapshot { guard, snapshot } = self.acquire_snapshot(key.clone());
+        guard.commit(Arc::clone(&snapshot));
         snapshot
     }
 
@@ -249,9 +359,9 @@ impl HybridReadCache {
             scope: index.scope().clone(),
             root_fingerprint,
         };
-        let snapshot = self.get_or_create_snapshot(&key);
-
+        let AcquiredSnapshot { guard, snapshot } = self.acquire_snapshot(key);
         let bm25_snap = snapshot.get_or_load_bm25(index, kv)?;
+        guard.commit(snapshot);
 
         let ranked = bm25_snap.search_ranked_terms(&query_terms, filter, limit);
         let mut hits = Vec::with_capacity(ranked.len());
@@ -291,10 +401,10 @@ impl HybridReadCache {
             scope: index.scope().clone(),
             root_fingerprint,
         };
-        let snapshot = self.get_or_create_snapshot(&key);
-
+        let AcquiredSnapshot { guard, snapshot } = self.acquire_snapshot(key);
         let meta = snapshot.vector_query_meta(index, kv, query)?;
         let vec_snap = snapshot.get_or_load_vector(index, kv, meta)?;
+        guard.commit(snapshot);
 
         let Some(meta) = vec_snap.meta else {
             return Ok(Vec::new());
@@ -364,7 +474,7 @@ impl HybridReadCache {
             scope: index.scope().clone(),
             root_fingerprint,
         };
-        let snapshot = self.get_or_create_snapshot(&key);
+        let AcquiredSnapshot { guard, snapshot } = self.acquire_snapshot(key);
 
         // A caller may retry incompatible embeddings as text-only. Check the
         // stored shape before either leg scans the corpus or computes ranks.
@@ -395,10 +505,10 @@ impl HybridReadCache {
             Some(_) => Some(snapshot.get_or_load_vector(index.vector(), kv, vector_meta)?),
             None => None,
         };
-
         let vec_to_bm25_opt = vec_snap_opt
             .as_ref()
             .map(|vs| snapshot.get_or_build_vec_to_bm25(&table, vs));
+        guard.commit(snapshot);
 
         let vec_ranked = match (vec_query, &vec_snap_opt, &vec_to_bm25_opt) {
             (Some(emb), Some(vec_snap), Some(vec_to_bm25)) => {
@@ -925,6 +1035,11 @@ impl LoadedBm25 {
                 if let Some(prev_term) = current_term.take() {
                     let len = (postings.len() as u32).saturating_sub(current_offset);
                     if len > 0 {
+                        if terms.contains_key(&prev_term) {
+                            return Err(IndexError::Codec(format!(
+                                "non-contiguous BM25 postings for term '{prev_term}'"
+                            )));
+                        }
                         terms.insert(
                             prev_term,
                             TermEntry {
@@ -934,6 +1049,11 @@ impl LoadedBm25 {
                             },
                         );
                     }
+                }
+                if terms.contains_key(term) {
+                    return Err(IndexError::Codec(format!(
+                        "non-contiguous BM25 postings for term '{term}'"
+                    )));
                 }
                 if let Some(&df) = df_map.get(term) {
                     current_term = Some(term.to_string());
@@ -971,6 +1091,11 @@ impl LoadedBm25 {
         if let Some(prev_term) = current_term.take() {
             let len = (postings.len() as u32).saturating_sub(current_offset);
             if len > 0 {
+                if terms.contains_key(&prev_term) {
+                    return Err(IndexError::Codec(format!(
+                        "non-contiguous BM25 postings for term '{prev_term}'"
+                    )));
+                }
                 terms.insert(
                     prev_term,
                     TermEntry {
@@ -1542,12 +1667,31 @@ impl LoadedVector {
                 "vector node count exceeds u32::MAX".to_string(),
             ));
         }
+        // Guarantee strictly ascending `internal_ids` before binary_search even if a custom
+        // KvRead violates prefix sort order.
+        if !internal_ids.windows(2).all(|w| w[0] < w[1]) {
+            let mut paired: Vec<(u64, String)> = internal_ids.into_iter().zip(doc_ids).collect();
+            paired.sort_by_key(|(id, _)| *id);
+            if paired.windows(2).any(|w| w[0].0 == w[1].0) {
+                return Err(IndexError::Codec(
+                    "duplicate vdoc internal vector id while loading cache snapshot".to_string(),
+                ));
+            }
+            internal_ids = Vec::with_capacity(paired.len());
+            doc_ids = Vec::with_capacity(paired.len());
+            for (id, doc_id) in paired {
+                internal_ids.push(id);
+                doc_ids.push(doc_id);
+            }
+        }
         let num_nodes = internal_ids.len();
 
         // 2. Scan `vvec/<u64_be>` and stream directly into a contiguous `VectorSlab`
         // (Sq8 / Fp32 / Mixed) without materializing an intermediate `Vec<Option<StoredVector>>`.
         let vvec_prefix = index.vvec_prefix();
         let mut slab_builder = VectorSlabBuilder::Uninitialized;
+        let mut seen_slots = vec![false; num_nodes];
+        let mut vec_count = 0usize;
 
         kv.scan_prefix_each(&vvec_prefix, &mut |key, val| {
             if key.len() != vvec_prefix.len() + 8 {
@@ -1563,8 +1707,21 @@ impl LoadedVector {
                     "missing vdoc entry for internal vector id {id}"
                 )));
             };
-            slab_builder.push_raw(slot as usize, val, num_nodes, dim)
+            let slot_idx = slot as usize;
+            if seen_slots[slot_idx] {
+                return Err(IndexError::Codec(format!(
+                    "duplicate vvec entry for internal vector id {id}"
+                )));
+            }
+            seen_slots[slot_idx] = true;
+            vec_count += 1;
+            slab_builder.push_raw(slot_idx, val, num_nodes, dim)
         })?;
+        if vec_count != num_nodes {
+            return Err(IndexError::Codec(format!(
+                "missing vvec entry while loading cache snapshot: loaded {vec_count} of {num_nodes} vectors"
+            )));
+        }
 
         let slab = slab_builder.finish(num_nodes, dim);
 
@@ -1782,11 +1939,22 @@ impl LoadedVector {
         let ef = effective_ef_search(meta.count, limit);
         let raw_hits = self.search_layer(meta.metric, &qv, curr_ep, curr_dist, ef, 0);
 
-        let mut hits: Vec<(f32, u32)> = raw_hits.into_iter().take(limit).collect();
+        let resolve_count = if raw_hits.len() > limit {
+            let cutoff_dist = raw_hits[limit - 1].0;
+            let mut n = limit;
+            while n < raw_hits.len() && raw_hits[n].0.total_cmp(&cutoff_dist) == Ordering::Equal {
+                n += 1;
+            }
+            n
+        } else {
+            raw_hits.len()
+        };
+        let mut hits: Vec<(f32, u32)> = raw_hits.into_iter().take(resolve_count).collect();
         hits.sort_by(|a, b| {
             a.0.total_cmp(&b.0)
                 .then_with(|| self.doc_ids[a.1 as usize].cmp(&self.doc_ids[b.1 as usize]))
         });
+        hits.truncate(limit);
         hits.into_iter().map(|(d, s)| (s, d)).collect()
     }
 
@@ -2127,488 +2295,5 @@ impl Ord for MaxSlotCand {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::hybrid::{HybridDoc, HybridIndex, HybridQuery, TemporalBoost};
-    use crate::kv::MemKv;
-    use crate::vector::VectorQuantization;
-    use serde_json::json;
-
-    #[test]
-    fn cached_bm25_refuses_unrepresentable_document_count_before_allocating() {
-        use crate::kv::KvWrite;
-        let index = Bm25Index::new(IndexScope::for_tenant("acme", "chunks").unwrap());
-        let mut kv = MemKv::new();
-        let stats = [u64::MAX.to_le_bytes(), 0u64.to_le_bytes()].concat();
-        kv.put(index.meta_key(), stats).unwrap();
-        assert!(matches!(
-            DocumentTable::load(&index, &kv),
-            Err(IndexError::Codec(_))
-        ));
-    }
-
-    #[test]
-    fn cached_bm25_checks_each_matching_document_once_even_when_rejected() {
-        let scope = IndexScope::for_tenant("acme", "chunks").unwrap();
-        let index = Bm25Index::new(scope.clone());
-        let mut kv = MemKv::new();
-        let terms: Vec<_> = (0..65).map(|i| format!("term{i}")).collect();
-        let text = terms.join(" ");
-        for i in 0..288 {
-            index
-                .upsert_document(
-                    &mut kv,
-                    &format!("chunk{i:03}"),
-                    if i < 32 { &text } else { "unrelated" },
-                    json!({"scoped": i < 2}),
-                    i,
-                )
-                .unwrap();
-        }
-
-        let cache = HybridReadCache::new();
-        let root = kv.root_fingerprint();
-        let snapshot = cache.get_or_create_snapshot(&CacheKey {
-            scope,
-            root_fingerprint: root,
-        });
-        let bm25 = snapshot.get_or_load_bm25(&index, &kv).unwrap();
-        let mut filter = SearchFilter::default();
-        // The same 32 candidates exercise sparse, dense and >64-term accumulation.
-        let checks = [2, 8, 65].map(|n| {
-            filter.metadata_eq.insert("scoped".into(), json!(true));
-            let mut checks = 0;
-            let ranked = bm25.rank_postings(&terms[..n], 2, |doc| {
-                checks += 1;
-                filter.matches(&doc.namespace, &doc.metadata)
-            });
-            assert_eq!(ranked.len(), 2);
-            let query = terms[..n].join(" ");
-            // Reversing the predicate on the same snapshot must reconsider every ID.
-            for (scoped, ids) in [
-                (true, ["chunk000", "chunk001"]),
-                (false, ["chunk002", "chunk003"]),
-            ] {
-                filter.metadata_eq.insert("scoped".into(), json!(scoped));
-                let hits = index
-                    .search_bm25_cached(&kv, &cache, root, &query, &filter, 2)
-                    .unwrap();
-                assert_eq!(hits, index.search_bm25(&kv, &query, &filter, 2).unwrap());
-                assert_eq!([&hits[0].doc_id, &hits[1].doc_id], ids);
-            }
-            checks
-        });
-        assert_eq!(checks, [32, 32, 32]);
-    }
-
-    #[test]
-    fn lru_eviction_and_hit_miss_accounting() {
-        let cache = HybridReadCache::with_capacity(2);
-        let scope = IndexScope::for_tenant("lru", "mem").unwrap();
-        let idx = HybridIndex::cosine_sq8(scope.clone());
-
-        let mut kv1 = MemKv::new();
-        idx.upsert(
-            &mut kv1,
-            HybridDoc {
-                id: "d1".into(),
-                text: "alpha beta".into(),
-                embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
-                namespace: "ns".into(),
-                metadata: json!({}),
-                created_at_ms: 1,
-            },
-        )
-        .unwrap();
-        let r1 = kv1.root_fingerprint();
-
-        let mut kv2 = kv1.fork();
-        idx.upsert(
-            &mut kv2,
-            HybridDoc {
-                id: "d2".into(),
-                text: "beta gamma".into(),
-                embedding: Some(vec![0.0, 1.0, 0.0, 0.0]),
-                namespace: "ns".into(),
-                metadata: json!({}),
-                created_at_ms: 2,
-            },
-        )
-        .unwrap();
-        let r2 = kv2.root_fingerprint();
-
-        let mut kv3 = kv2.fork();
-        idx.upsert(
-            &mut kv3,
-            HybridDoc {
-                id: "d3".into(),
-                text: "gamma delta".into(),
-                embedding: Some(vec![0.0, 0.0, 1.0, 0.0]),
-                namespace: "ns".into(),
-                metadata: json!({}),
-                created_at_ms: 3,
-            },
-        )
-        .unwrap();
-        let r3 = kv3.root_fingerprint();
-
-        let q = HybridQuery::hybrid("beta", vec![1.0, 0.0, 0.0, 0.0], 5);
-
-        // Miss r1, miss r2 -> cache holds {r1, r2}.
-        let _ = idx.search_cached(&kv1, &cache, r1, &q).unwrap();
-        let _ = idx.search_cached(&kv2, &cache, r2, &q).unwrap();
-        assert_eq!(cache.len(), 2);
-        assert_eq!(cache.misses(), 2);
-        assert_eq!(cache.hits(), 0);
-
-        // Touch r1 so r2 becomes LRU!
-        let _ = idx.search_cached(&kv1, &cache, r1, &q).unwrap();
-        assert_eq!(cache.hits(), 1);
-
-        // Insert r3 -> evicts r2, retains r1 and r3!
-        let _ = idx.search_cached(&kv3, &cache, r3, &q).unwrap();
-        assert_eq!(cache.len(), 2);
-        assert!(cache.contains(&scope, r1));
-        assert!(!cache.contains(&scope, r2));
-        assert!(cache.contains(&scope, r3));
-    }
-
-    #[test]
-    fn concurrent_readers_produce_exact_results_under_shared_cache() {
-        let mut kv = MemKv::new();
-        let idx = HybridIndex::with_quantization(
-            IndexScope::for_tenant("conc", "mem").unwrap(),
-            DistanceMetric::Cosine,
-            VectorQuantization::Sq8,
-        );
-        for i in 0..80usize {
-            let mut emb = vec![0.0_f32; 16];
-            emb[i % 16] = 1.0;
-            emb[(i + 3) % 16] += 0.25;
-            idx.upsert(
-                &mut kv,
-                HybridDoc {
-                    id: format!("doc_{i:03}"),
-                    text: format!("concurrent cow cache benchmark topic_{} item_{i}", i % 8),
-                    embedding: Some(emb),
-                    namespace: format!("ns_{}", i % 2),
-                    metadata: json!({"bucket": i % 4}),
-                    created_at_ms: 10_000 + i as u64,
-                },
-            )
-            .unwrap();
-        }
-
-        let root = kv.root_fingerprint();
-        let cache = Arc::new(HybridReadCache::new());
-        let mut q = HybridQuery::hybrid("cow cache topic_3", vec![0.1; 16], 10);
-        q.temporal_boost = Some(TemporalBoost {
-            reference_time_ms: 20_000,
-            half_life_ms: 5_000,
-            weight: 0.25,
-        });
-        let expected = idx.search(&kv, &q).unwrap();
-
-        std::thread::scope(|s| {
-            for _ in 0..8 {
-                let kv_ref = &kv;
-                let idx_ref = &idx;
-                let cache_ref = Arc::clone(&cache);
-                let q_ref = &q;
-                let exp_ref = &expected;
-                s.spawn(move || {
-                    for _ in 0..25 {
-                        let got = idx_ref
-                            .search_cached(kv_ref, &cache_ref, root, q_ref)
-                            .unwrap();
-                        assert_eq!(&got, exp_ref);
-                    }
-                });
-            }
-        });
-
-        assert_eq!(cache.len(), 1);
-        assert!(cache.hits() >= 190);
-    }
-
-    #[derive(Default)]
-    struct SnapshotKv {
-        inner: MemKv,
-        scanned: std::cell::Cell<usize>,
-        gets: std::cell::Cell<usize>,
-        fail_prefix: Option<Vec<u8>>,
-    }
-
-    impl KvRead for SnapshotKv {
-        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, IndexError> {
-            self.gets.set(self.gets.get() + 1);
-            self.inner.get(key)
-        }
-
-        fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<crate::KvEntry>, IndexError> {
-            if self.fail_prefix.as_deref() == Some(prefix) {
-                return Err(IndexError::Storage("scan failed".into()));
-            }
-            let rows = self.inner.scan_prefix(prefix)?;
-            self.scanned.set(self.scanned.get() + rows.len());
-            Ok(rows)
-        }
-    }
-
-    fn snapshot_fixture() -> (HybridIndex, SnapshotKv) {
-        let mut kv = SnapshotKv::default();
-        let idx = HybridIndex::cosine(IndexScope::for_tenant("lazy", "mem").unwrap());
-        let text = (0..16)
-            .map(|i| format!("term{i}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        for i in (0..64).rev() {
-            idx.upsert(
-                &mut kv.inner,
-                HybridDoc {
-                    id: format!("doc_{i:02}"),
-                    text: text.clone(),
-                    embedding: Some(vec![1.0, i as f32]),
-                    namespace: format!("ns{}", i % 2),
-                    metadata: json!({"visible": i % 3 == 0}),
-                    created_at_ms: i,
-                },
-            )
-            .unwrap();
-        }
-        (idx, kv)
-    }
-
-    #[test]
-    fn cached_vector_validation_precedes_corpus_scans_and_allows_retry() {
-        let (idx, mut kv) = snapshot_fixture();
-        let root = kv.inner.root_fingerprint();
-        let cache = HybridReadCache::new();
-        let mut query = HybridQuery::hybrid("term1 term2", vec![f32::NAN, 0.0], 5);
-        query.namespace = Some("ns0".into());
-        query.metadata_eq.insert("visible".into(), json!(true));
-        assert!(matches!(
-            idx.search_cached(&kv, &cache, root, &query),
-            Err(IndexError::InvalidVector(_))
-        ));
-        assert_eq!((kv.scanned.get(), kv.gets.get()), (0, 0));
-
-        query.embedding = Some(vec![1.0; 3]);
-        let mismatch = IndexError::DimensionMismatch {
-            expected: 2,
-            actual: 3,
-        };
-        assert_eq!(
-            idx.search_cached(&kv, &cache, root, &query),
-            Err(mismatch.clone())
-        );
-        // Another handle on the same snapshot must still check its own metric.
-        let l2 = VectorIndex::new(idx.scope().clone(), DistanceMetric::L2);
-        assert_eq!(
-            l2.search_vectors_cached(&kv, &cache, root, &[1.0, 0.0], 5),
-            Err(IndexError::MetricMismatch {
-                expected: DistanceMetric::Cosine,
-                actual: DistanceMetric::L2,
-            })
-        );
-        assert_eq!((kv.scanned.get(), kv.gets.get()), (0, 1));
-
-        // The caller's text-only retry must not touch any vector rows.
-        kv.fail_prefix = Some(idx.vector().vvec_prefix());
-        query.embedding = None;
-        let text_hits = idx.search(&kv.inner, &query).unwrap();
-        assert_eq!(text_hits.len(), 5);
-        assert_eq!(
-            idx.search_cached(&kv, &cache, root, &query).unwrap(),
-            text_hits
-        );
-        assert_eq!(kv.scanned.replace(0), 64 + 16 + 64 * 16);
-
-        query.embedding = Some(vec![1.0, 0.0]);
-        assert_eq!(
-            idx.search_cached(&kv, &cache, root, &query),
-            Err(IndexError::Storage("scan failed".into()))
-        );
-        assert_eq!(kv.scanned.replace(0), 64); // vdoc before failed vvec
-        kv.fail_prefix = None;
-        assert_eq!(
-            idx.search_cached(&kv, &cache, root, &query).unwrap(),
-            idx.search(&kv.inner, &query).unwrap()
-        );
-        assert_eq!(kv.scanned.replace(0), 2 * 64);
-        assert_eq!(
-            idx.vector()
-                .search_vectors_cached(&kv, &cache, root, &[1.0; 3], 5),
-            Err(mismatch)
-        );
-        assert_eq!((kv.scanned.get(), kv.gets.get()), (0, 2));
-    }
-
-    #[test]
-    fn vector_query_defers_postings_and_reuses_documents_for_text() {
-        let (idx, mut kv) = snapshot_fixture();
-        let root = kv.inner.root_fingerprint();
-        let cache = HybridReadCache::new();
-        let mut q = HybridQuery::vector(vec![1.0, 0.0], 5);
-        q.namespace = Some("ns0".into());
-        q.metadata_eq.insert("visible".into(), json!(true));
-        q.temporal_boost = Some(TemporalBoost {
-            reference_time_ms: 64,
-            half_life_ms: 16,
-            weight: 0.5,
-        });
-        let expected = idx.search(&kv.inner, &q).unwrap();
-        assert_eq!(expected.len(), 5);
-        for rows in [3 * 64, 0] {
-            assert_eq!(idx.search_cached(&kv, &cache, root, &q).unwrap(), expected);
-            assert_eq!(kv.scanned.replace(0), rows); // doc, vdoc and vvec
-            assert_eq!(kv.gets.get(), 2); // meta and vmeta
-        }
-
-        // A failed posting scan must leave the document table usable and BM25 retryable.
-        let mut mixed = q.clone();
-        mixed.text = Some("term1 term2".into());
-        kv.fail_prefix = Some(idx.bm25().post_all_prefix());
-        assert_eq!(
-            idx.search_cached(&kv, &cache, root, &mixed),
-            Err(IndexError::Storage("scan failed".into()))
-        );
-        assert_eq!(idx.search_cached(&kv, &cache, root, &q).unwrap(), expected);
-        assert_eq!(kv.scanned.replace(0), 16); // frequencies before the failed scan
-
-        kv.fail_prefix = None;
-        let expected = idx.search(&kv.inner, &mixed).unwrap();
-        for rows in [16 + 64 * 16, 0] {
-            assert_eq!(
-                idx.search_cached(&kv, &cache, root, &mixed).unwrap(),
-                expected
-            );
-            assert_eq!(kv.scanned.replace(0), rows); // only frequencies and postings
-            assert_eq!(kv.gets.get(), 2);
-        }
-    }
-
-    #[test]
-    fn concurrent_first_search_loads_snapshot_once() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Barrier;
-
-        // Counts full prefix scans. `scan_prefix_each` is deliberately not
-        // overridden, so the trait default routes through `scan_prefix`:
-        // one BM25 snapshot load costs 3 scans (doc/df/post) and one vector
-        // load below the HNSW threshold costs 2 (vdoc/vvec).
-        struct CountingKv {
-            inner: MemKv,
-            scans: Arc<AtomicUsize>,
-            gets: AtomicUsize,
-        }
-        impl KvRead for CountingKv {
-            fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, IndexError> {
-                self.gets.fetch_add(1, Ordering::SeqCst);
-                self.inner.get(key)
-            }
-            fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<crate::KvEntry>, IndexError> {
-                self.scans.fetch_add(1, Ordering::SeqCst);
-                self.inner.scan_prefix(prefix)
-            }
-        }
-
-        let mut kv = MemKv::new();
-        let idx = HybridIndex::cosine(IndexScope::for_tenant("singleflight", "mem").unwrap());
-        for i in 0..40usize {
-            let mut emb = vec![0.0_f32; 8];
-            emb[i % 8] = 1.0;
-            idx.upsert(
-                &mut kv,
-                HybridDoc {
-                    id: format!("doc_{i:02}"),
-                    text: format!("single flight loading topic_{}", i % 5),
-                    embedding: Some(emb),
-                    namespace: "ns".into(),
-                    metadata: json!({}),
-                    created_at_ms: 1_000 + i as u64,
-                },
-            )
-            .unwrap();
-        }
-        let root = kv.root_fingerprint();
-        let scans = Arc::new(AtomicUsize::new(0));
-        let counting = CountingKv {
-            inner: kv,
-            scans: Arc::clone(&scans),
-            gets: AtomicUsize::new(0),
-        };
-        let cache = Arc::new(HybridReadCache::new());
-        let q = HybridQuery::hybrid("single flight", vec![0.5; 8], 5);
-        let barrier = Arc::new(Barrier::new(8));
-
-        std::thread::scope(|s| {
-            for _ in 0..8 {
-                let counting_ref = &counting;
-                let idx_ref = &idx;
-                let cache_ref = Arc::clone(&cache);
-                let q_ref = &q;
-                let barrier_ref = Arc::clone(&barrier);
-                s.spawn(move || {
-                    barrier_ref.wait();
-                    let got = idx_ref
-                        .search_cached(counting_ref, &cache_ref, root, q_ref)
-                        .unwrap();
-                    assert_eq!(got.len(), 5);
-                });
-            }
-        });
-
-        // Exactly one BM25 load (3 scans) + one vector load (2 scans),
-        // however the eight first-callers raced.
-        assert_eq!(scans.load(Ordering::SeqCst), 5);
-        assert_eq!(counting.gets.load(Ordering::SeqCst), 2); // meta and vmeta
-    }
-
-    #[test]
-    fn streaming_vector_slab_builder_handles_uniform_mixed_and_sparse_corpora() {
-        let scope = IndexScope::for_tenant("slab", "parity").unwrap();
-
-        // 1. Uniform Fp32 -> VectorSlab::Fp32
-        let mut kv_fp32 = MemKv::new();
-        let idx_fp32 = VectorIndex::cosine(scope.clone());
-        idx_fp32
-            .upsert_vector(&mut kv_fp32, "a", &[1.0, 0.0, 0.0, 0.0])
-            .unwrap();
-        idx_fp32
-            .upsert_vector(&mut kv_fp32, "b", &[0.0, 1.0, 0.0, 0.0])
-            .unwrap();
-        let loaded_fp32 =
-            LoadedVector::load(&idx_fp32, &kv_fp32, idx_fp32.metadata(&kv_fp32).unwrap()).unwrap();
-        assert!(matches!(loaded_fp32.slab, VectorSlab::Fp32 { .. }));
-
-        // 2. Uniform Sq8 -> VectorSlab::Sq8
-        let mut kv_sq8 = MemKv::new();
-        let idx_sq8 = VectorIndex::cosine_sq8(scope.clone());
-        idx_sq8
-            .upsert_vector(&mut kv_sq8, "a", &[1.0, 0.0, 0.0, 0.0])
-            .unwrap();
-        idx_sq8
-            .upsert_vector(&mut kv_sq8, "b", &[0.0, 1.0, 0.0, 0.0])
-            .unwrap();
-        let loaded_sq8 =
-            LoadedVector::load(&idx_sq8, &kv_sq8, idx_sq8.metadata(&kv_sq8).unwrap()).unwrap();
-        assert!(matches!(loaded_sq8.slab, VectorSlab::Sq8 { .. }));
-
-        // 3. Mixed Fp32 + Sq8 -> VectorSlab::Mixed with bit-for-bit search parity
-        let mut kv_mixed = kv_fp32.fork();
-        idx_sq8
-            .upsert_vector(&mut kv_mixed, "c", &[0.7, 0.7, 0.0, 0.0])
-            .unwrap();
-        let loaded_mixed =
-            LoadedVector::load(&idx_sq8, &kv_mixed, idx_sq8.metadata(&kv_mixed).unwrap()).unwrap();
-        assert!(matches!(loaded_mixed.slab, VectorSlab::Mixed { .. }));
-        let cache = HybridReadCache::new();
-        let q = [0.8, 0.6, 0.0, 0.0];
-        let direct = idx_sq8.search_vectors(&kv_mixed, &q, 3).unwrap();
-        let cached = idx_sq8
-            .search_vectors_cached(&kv_mixed, &cache, kv_mixed.root_fingerprint(), &q, 3)
-            .unwrap();
-        assert_eq!(direct, cached);
-    }
-}
+#[path = "cache_tests.rs"]
+mod tests;

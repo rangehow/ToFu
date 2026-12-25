@@ -99,20 +99,27 @@ impl Template {
         let _clone = crate::fsync_stats::StageTimer::diagnostic(
             crate::fsync_stats::STAGE_PUBLISHED_READ_CLONE,
         );
-        Ok(self.build_with_pin(Some(Arc::new(pin)), false))
+        let overlay = Arc::new(RwLock::new(
+            self.overlay
+                .read()
+                .map_err(|_| io::Error::other("published entity overlay lock is poisoned"))?
+                .clone(),
+        ));
+        Ok(self.build_with_pin(Some(Arc::new(pin)), false, overlay))
     }
 
     /// Builds a zero-pin, non-blocking cache-only view strictly bounded by a
     /// `PublishedEntityReads::state` read guard. Any page miss or block read
     /// returns `WouldBlock` without touching disk or taking blocking locks.
     fn build_cache_only(&self) -> EntityDatabase {
-        self.build_with_pin(None, true)
+        self.build_with_pin(None, true, Arc::clone(&self.overlay))
     }
 
     fn build_with_pin(
         &self,
         replica_pin: Option<Arc<SnapshotPin>>,
         cache_only: bool,
+        overlay: Arc<RwLock<crate::entity_overlay::EntityOverlay>>,
     ) -> EntityDatabase {
         EntityDatabase {
             persona: EntityPersona::Replica(ReplicaCore {
@@ -133,7 +140,7 @@ impl Template {
             tombstone_reclaim_override: self.tombstone_reclaim_override,
             replica_pin,
             query_publisher: None,
-            overlay: Arc::clone(&self.overlay),
+            overlay,
             overlay_trigger_bytes: std::sync::atomic::AtomicUsize::new(self.overlay_trigger_bytes),
             overlay_trigger_entries: std::sync::atomic::AtomicUsize::new(
                 self.overlay_trigger_entries,
@@ -207,25 +214,29 @@ impl PublishedEntityReads {
         if self.disabled.load(Ordering::Acquire) || !self.promote_acknowledged(false) {
             return None;
         }
-        let state = self.state.try_read().ok()?;
-        let template = state.as_ref()?;
-        if template.core.blocks.check_live().is_err()
-            || template.pins.is_poisoned()
-            || template
-                .wal_barrier
-                .as_ref()
-                .is_some_and(|barrier| !barrier.try_healthy())
-        {
-            return None;
-        }
-        Some(use_snapshot(template.core.captured))
+        let snapshot = {
+            let state = self.state.try_read().ok()?;
+            let template = state.as_ref()?;
+            if template.core.blocks.check_live().is_err()
+                || template.pins.is_poisoned()
+                || template
+                    .wal_barrier
+                    .as_ref()
+                    .is_some_and(|barrier| !barrier.try_healthy())
+            {
+                return None;
+            }
+            template.core.captured
+        };
+        Some(use_snapshot(snapshot))
     }
 
     /// Runs `use_db` against a zero-pin, non-blocking cache-only view of the
-    /// healthy current snapshot while holding the publication read guard.
-    /// Returns `None` if disabled, unhealthy, any non-blocking lock contends,
-    /// or `use_db` declines (e.g. cold page miss -> caller falls back to pinned
-    /// read without double-counting `successful_reads`).
+    /// healthy current snapshot after releasing `self.state` read lock so
+    /// speculative cache-only reads can never stall `publish()` under the
+    /// global authority writer mutex. All reads touch only immutable in-memory
+    /// decoded pages (by content-addressed `BlockId`) and this snapshot's own
+    /// cloned `Arc<RwLock<EntityOverlay>>`, never disk.
     pub(crate) fn with_healthy_cache_only<T>(
         &self,
         use_db: impl FnOnce(EntitySnapshot, EntityDatabase) -> Option<T>,
@@ -233,21 +244,21 @@ impl PublishedEntityReads {
         if self.disabled.load(Ordering::Acquire) || !self.promote_acknowledged(false) {
             return None;
         }
-        let state = self.state.try_read().ok()?;
-        let template = state.as_ref()?;
-        if template.core.blocks.check_live().is_err()
-            || template.pins.is_poisoned()
-            || template
-                .wal_barrier
-                .as_ref()
-                .is_some_and(|barrier| !barrier.try_healthy())
-        {
-            return None;
-        }
-        let snapshot = template.core.captured;
-        let db = template.build_cache_only();
+        let (snapshot, db) = {
+            let state = self.state.try_read().ok()?;
+            let template = state.as_ref()?;
+            if template.core.blocks.check_live().is_err()
+                || template.pins.is_poisoned()
+                || template
+                    .wal_barrier
+                    .as_ref()
+                    .is_some_and(|barrier| !barrier.try_healthy())
+            {
+                return None;
+            }
+            (template.core.captured, template.build_cache_only())
+        };
         let out = use_db(snapshot, db);
-        drop(state);
         if out.is_some() {
             self.successful_reads.fetch_add(1, Ordering::Relaxed);
             self.cache_only_reads.fetch_add(1, Ordering::Relaxed);

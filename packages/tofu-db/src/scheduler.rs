@@ -1848,9 +1848,15 @@ pub(crate) fn execute(
             } else {
                 "last_run"
             };
-            let last_claim = document[last_field]
-                .as_str()
-                .ok_or_else(|| invalid_data("stored scheduler claim timestamp is malformed"))?;
+            let last_claim = match document.get(last_field) {
+                None | Some(Value::Null) => "",
+                Some(Value::String(text)) => text.as_str(),
+                Some(_) => {
+                    return Err(invalid_data(
+                        "stored scheduler claim timestamp is malformed",
+                    ))
+                }
+            };
             if !last_claim.is_empty() {
                 let parsed_last = parse_timestamp(last_claim)
                     .ok_or_else(|| invalid_data("stored scheduler claim timestamp is invalid"))?;
@@ -1975,37 +1981,8 @@ pub(crate) fn overwrite_system_key_claim_for_test(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::parse_timestamp;
-
-    #[test]
-    fn timestamp_parser_matches_iso_claim_ordering_and_timezone_rules() {
-        let naive = parse_timestamp("2026-02-28T23:59:59.123456").unwrap();
-        let later = parse_timestamp("2026-03-01 00:00:00").unwrap();
-        assert!(!naive.aware);
-        assert_eq!(later.micros - naive.micros, 876_544);
-
-        let utc = parse_timestamp("2026-09-04T08:00:00Z").unwrap();
-        let offset = parse_timestamp("2026-09-04T16:00:00+08:00").unwrap();
-        assert!(utc.aware && offset.aware);
-        assert_eq!(utc.micros, offset.micros);
-    }
-
-    #[test]
-    fn timestamp_parser_rejects_invalid_calendar_and_timezone_values() {
-        for value in [
-            "2025-02-29T00:00:00",
-            "2026-13-01T00:00:00",
-            "2026-01-01T24:00:00",
-            "2026-01-01T00:00:60",
-            "2026-01-01T00:00:00+24:00",
-            "2026-01-01T00:00:00.",
-        ] {
-            assert!(parse_timestamp(value).is_none(), "accepted {value}");
-        }
-        assert!(parse_timestamp("2024-02-29T00:00:00").is_some());
-    }
-}
+#[path = "scheduler_inline_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "scheduler_demand_tests.rs"]

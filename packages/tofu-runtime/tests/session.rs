@@ -464,3 +464,73 @@ fn panicking_cleanup_does_not_skip_other_resources_or_publish_success() {
     assert_eq!(releases.load(Ordering::SeqCst), 1);
     assert_eq!(receipt.resource_dispositions.len(), 2);
 }
+
+#[test]
+fn settle_unwind_clears_settling_thread_and_wakes_concurrent_settler() {
+    use std::sync::{atomic::AtomicBool, mpsc};
+
+    let should_panic = Arc::new(AtomicBool::new(false));
+    let (enter_tx, enter_rx) = mpsc::channel();
+    let (proceed_tx, proceed_rx) = mpsc::channel();
+
+    let clock_panic = Arc::clone(&should_panic);
+    let clock_ticks = Arc::new(AtomicU64::new(1));
+    let ticks_ref = Arc::clone(&clock_ticks);
+    let registry = Registry::with_clock(Arc::new(move || {
+        let n = ticks_ref.fetch_add(1, Ordering::SeqCst);
+        if clock_panic.load(Ordering::SeqCst) {
+            panic!("synthetic clock panic during settle");
+        }
+        Duration::from_millis(n)
+    }));
+    let session = registry
+        .start("unwind-settle", "task", 7, "", None)
+        .unwrap();
+    let panic_on_finish = Arc::clone(&should_panic);
+    session
+        .hold(
+            Name::Route,
+            0,
+            false,
+            Box::new(move |_| {
+                enter_tx.send(()).unwrap();
+                proceed_rx.recv().unwrap();
+                panic_on_finish.store(true, Ordering::SeqCst);
+                Ok(ReleaseAck::Released)
+            }),
+        )
+        .unwrap();
+
+    let s1 = Arc::clone(&session);
+    let first = std::thread::spawn(move || s1.settle(Phase::Completed, "primary"));
+
+    // Wait until the first settler owns settling_thread and is running resource release.
+    enter_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Launch a concurrent settler that will park on `self.finished.wait(state)`.
+    let s2 = Arc::clone(&session);
+    let (waiter_tx, waiter_rx) = mpsc::channel();
+    let second = std::thread::spawn(move || {
+        let res = s2.settle(Phase::Cancelled, "concurrent");
+        waiter_tx.send(res).unwrap();
+    });
+    // Give thread 2 a moment to enter `self.finished.wait(state)`.
+    std::thread::sleep(Duration::from_millis(20));
+
+    // Unblock thread 1 so it finishes resource release and hits the panicking clock.
+    proceed_tx.send(()).unwrap();
+
+    assert!(
+        first.join().is_err(),
+        "first settler should propagate clock panic"
+    );
+
+    // Thread 2 must wake up promptly (not deadlock) with a Failed receipt.
+    let receipt = waiter_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("concurrent settler must not deadlock after unwind")
+        .expect("concurrent settler should receive terminal failed receipt");
+    assert_eq!(receipt.outcome, Phase::Failed);
+    assert!(!receipt.invariants_satisfied);
+    second.join().unwrap();
+}

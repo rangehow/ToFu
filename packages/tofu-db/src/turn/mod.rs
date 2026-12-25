@@ -5,6 +5,7 @@
 //! the conversation header and command receipt.
 
 mod attempts;
+mod compaction;
 mod events_and_recovery;
 mod keys_and_indexes;
 mod mutations;

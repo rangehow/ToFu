@@ -64,6 +64,10 @@ pub enum SemanticExecutionError {
     ResourceBound(crate::resource_exhaustion::BoundRefusal),
     CapacityBusy,
     PluginStorageIncompatible,
+    /// Internal speculative cache-only read miss; handled silently before wire
+    /// response emission so cold pages/blobs fall back to a pinned replica
+    /// without ever logging `database_conflict`.
+    CacheOnlyMiss,
 }
 
 impl SemanticExecutionError {
@@ -118,6 +122,7 @@ impl SemanticExecutionError {
             Self::ResourceExhausted(_) | Self::ResourceBound(_) => "database_resource_exhausted",
             Self::CapacityBusy => "database_busy",
             Self::PluginStorageIncompatible => "plugin_storage_incompatible",
+            Self::CacheOnlyMiss => "database_unavailable",
         }
     }
 
@@ -128,6 +133,7 @@ impl SemanticExecutionError {
                 | Self::StorageFull
                 | Self::ResourceExhausted(_)
                 | Self::CapacityBusy
+                | Self::CacheOnlyMiss
                 | Self::ToolResultQuery(_, true)
         )
     }
@@ -257,6 +263,9 @@ impl fmt::Display for SemanticExecutionError {
 impl std::error::Error for SemanticExecutionError {}
 
 pub(crate) fn map_storage_error(error: io::Error) -> SemanticExecutionError {
+    if crate::entity::is_cache_only_miss(&error) {
+        return SemanticExecutionError::CacheOnlyMiss;
+    }
     if let Some((code, retryable)) = crate::artifact::query::failure_classification(&error) {
         return SemanticExecutionError::ToolResultQuery(code, retryable);
     }

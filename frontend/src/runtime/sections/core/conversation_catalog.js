@@ -99,6 +99,7 @@ function _mergeCatalogRow(local, row) {
     : count !== previousCount;
 
   local._localOnly = false;
+  local._fromCache = false;
   if (metadataCurrent) {
     local.title = row.title || local.title || 'Untitled';
     local.createdAt = row.createdAt || row.created_at || local.createdAt;
@@ -213,7 +214,7 @@ async function hydrateConversationCatalogFromCache() {
     const known = new Set(conversations.map((conversation) => conversation.id));
     let added = 0;
     for (const row of rows) {
-      if (!row?.id || known.has(row.id)) continue;
+      if (!row?.id || row.id.startsWith('worker-') || known.has(row.id)) continue;
       const shell = _newCatalogShell(row);
       shell._fromCache = true;
       conversations.push(shell);
@@ -257,6 +258,11 @@ function _applyAuthoritativeConversationCatalogRows(rows, totalCount) {
     }
   }
 
+  // Reset global sidebar pagination state from the authoritative server page
+  // so stale IndexedDB rows never skip a gap or inflate the loaded count.
+  if (typeof runtimeScope.resetGlobalConvPageCursor === 'function') {
+    runtimeScope.resetGlobalConvPageCursor(serverRows, totalCount);
+  }
   conversations.sort(_convSorter);
   renderConversationList();
   /* Empty storage shells are intentionally reclaimed after boot, so only
@@ -282,10 +288,24 @@ const _conversationCatalogLoader = createConversationCatalogLoader({
   }),
   applyAuthoritativeRows: _applyAuthoritativeConversationCatalogRows,
   hasEveryAppliedRow: _catalogContainsEveryAppliedRow,
-  writeCache: (rows) => (
-    typeof ConvCache !== 'undefined' && ConvCache.putSidebarList
-      ? ConvCache.putSidebarList(rows) : Promise.resolve(0)
-  ),
+  writeCache: (rows) => {
+    if (typeof ConvCache === 'undefined' || !ConvCache.putSidebarList) return Promise.resolve(0);
+    const total = _conversationCatalogLoader.serverTotalCount();
+    if (Number.isSafeInteger(total) && total > rows.length) {
+      // Partial prefix page (e.g. cold-boot bootstrap limit=50): preserve
+      // older non-worker rows already in memory instead of truncating IndexedDB.
+      const seen = new Set(rows.map((row) => row?.id).filter(Boolean));
+      const merged = [...rows];
+      for (const conv of conversations) {
+        if (!conv?.id || conv._localOnly || seen.has(conv.id)) continue;
+        if (conv.id.startsWith('worker-')) continue;
+        merged.push(conv);
+        seen.add(conv.id);
+      }
+      return ConvCache.putSidebarList(merged);
+    }
+    return ConvCache.putSidebarList(rows);
+  },
   warn: (message) => debugLog(`[conversation-catalog] ${message}`, 'warn'),
   onSettled: (succeeded) => runtimeScope.conversationCatalogAvailability?.settled(succeeded),
 });

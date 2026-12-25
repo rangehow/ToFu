@@ -279,7 +279,10 @@ impl<'a, 's> Policy<'a, 's> {
         store: Arc<dyn Store>,
         delegate: Arc<dyn crate::task::TerminalPersistence>,
     ) -> Result<Arc<dyn crate::task::TerminalPersistence>, Error> {
-        if !std::ptr::eq(self.lease.journal.store, store.as_ref()) {
+        if !std::ptr::eq(
+            self.lease.journal.store as *const dyn Store as *const (),
+            store.as_ref() as *const dyn Store as *const (),
+        ) {
             return Err(Error::Invalid);
         }
         Ok(Arc::new(FencedPersistence {
@@ -1052,13 +1055,32 @@ impl Lease<'_, '_> {
         if unused && self.state.loading.swap(true, Ordering::AcqRel) {
             return Err(self.not_ready());
         }
+        struct CloseLoadGuard<'a> {
+            state: &'a LeaseState,
+            active: bool,
+            completed: bool,
+        }
+        impl Drop for CloseLoadGuard<'_> {
+            fn drop(&mut self) {
+                if !self.completed {
+                    self.state.poisoned.store(true, Ordering::Release);
+                }
+                if self.active {
+                    self.state.loading.store(false, Ordering::Release);
+                }
+            }
+        }
+        let mut guard = CloseLoadGuard {
+            state: &self.state,
+            active: unused,
+            completed: false,
+        };
         let result = self.owned().and_then(|mut record| {
             change(&mut record.value)?;
             self.commit(&record, SnapshotWrite::Keep)
         });
-        if unused {
-            self.state.loading.store(false, Ordering::Release);
-        }
+        guard.completed = true;
+        drop(guard);
         result
     }
     /// Explicit release only after the execution owner has joined all effects.

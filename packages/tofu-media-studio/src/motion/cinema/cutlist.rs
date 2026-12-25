@@ -48,6 +48,16 @@ impl Default for GradeConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TitleInk {
+    /// Choose light or dark ink automatically from the shot's upper-band luminance.
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CurvedTitleSpec {
     pub text: String,
@@ -60,10 +70,22 @@ pub struct CurvedTitleSpec {
     pub max_tilt_slope: f32,
     #[serde(default = "default_title_scale")]
     pub scale: i32,
+    /// Optional ending scale to gently ramp title size from `start_frame` to `end_frame`.
+    #[serde(default)]
+    pub scale_end: Option<i32>,
     #[serde(default = "default_white_rgb")]
     pub color_rgb: [f32; 3],
+    /// Ink color used on bright-sky shots (`TitleInk::Dark` or `TitleInk::Auto` over bright backdrops).
+    #[serde(default)]
+    pub color_rgb_dark: Option<[f32; 3]>,
     #[serde(default = "default_shadow_alpha")]
     pub shadow_alpha: f32,
+    /// Optional CSS font-family override (e.g. serif for editorial titles).
+    #[serde(default)]
+    pub font_family: Option<String>,
+    /// When true, titles switch cleanly on frame boundaries with zero fade ramp (hard-cut style).
+    #[serde(default)]
+    pub hard_cut_alpha: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -113,8 +135,30 @@ pub struct CutShot {
     pub zoom_rate: f64,
     #[serde(default = "default_one_f64")]
     pub zoom_start_scale: f64,
+    /// Optional quadratic ease-in push about the locked anchor vertex (`1.0 + push_ease * t^2`).
+    #[serde(default)]
+    pub push_ease: f64,
     #[serde(default)]
     pub dc_offset: f64,
+    /// Optional per-shot overrides for anchor framing (override cutlist defaults).
+    #[serde(default)]
+    pub sag_target: Option<f64>,
+    #[serde(default)]
+    pub max_scale: Option<f64>,
+    #[serde(default)]
+    pub target_x: Option<f64>,
+    /// Horizontally mirror the framed plate/sequence and mirror its arc vertex.
+    #[serde(default)]
+    pub flip_x: bool,
+    /// Optional per-shot chroma scale multiplier (overrides `cutlist.grade.chroma_scale`).
+    #[serde(default)]
+    pub chroma_scale: Option<f32>,
+    /// Optional vertical pixel offset applied to pre-locked video/frame sequences (`dy`).
+    #[serde(default)]
+    pub dy_offset_px: f64,
+    /// Optional title ink override (`auto` | `light` | `dark`) for curved titles on this shot.
+    #[serde(default)]
+    pub title_ink: Option<TitleInk>,
     #[serde(default)]
     pub moving: bool,
     /// True when the video/frames were generated from a `prepare_first_frame` locked
@@ -156,8 +200,13 @@ pub struct CinemaCutList {
     pub max_scale: f64,
     #[serde(default)]
     pub grade: GradeConfig,
+    /// Single legacy curved title overlay (kept for backward compatibility).
     #[serde(default)]
     pub title_overlay: Option<CurvedTitleSpec>,
+    /// Multi-segment curved title overlays (e.g. `There's` -> `more to` -> `discover` -> `China`),
+    /// each dynamically conforming to every overlapping shot's own anchor curve and ink polarity.
+    #[serde(default)]
+    pub title_overlays: Vec<CurvedTitleSpec>,
     #[serde(default)]
     pub credit_overlay: Option<CreditWatermarkSpec>,
     #[serde(default)]
@@ -275,6 +324,18 @@ impl CinemaCutList {
             .map(|f| (f as f64 / fps * 10000.0).round() / 10000.0)
             .collect()
     }
+
+    /// Return all declared curved title segments (`title_overlay` followed by `title_overlays`).
+    pub fn all_title_overlays(&self) -> Vec<&CurvedTitleSpec> {
+        let mut out = Vec::with_capacity(
+            self.title_overlays.len() + usize::from(self.title_overlay.is_some()),
+        );
+        if let Some(single) = &self.title_overlay {
+            out.push(single);
+        }
+        out.extend(self.title_overlays.iter());
+        out
+    }
 }
 
 /// Validate a cut-list against structural invariants. Returns actionable findings.
@@ -370,6 +431,36 @@ pub fn diff_cutlists(prev: &CinemaCutList, curr: &CinemaCutList) -> Value {
                     changes.push(format!(
                         "zoom_rate:{:.4}->{:.4}",
                         ps.zoom_rate, cs.zoom_rate
+                    ));
+                }
+                if (ps.push_ease - cs.push_ease).abs() > 1e-6 {
+                    changes.push(format!(
+                        "push_ease:{:.4}->{:.4}",
+                        ps.push_ease, cs.push_ease
+                    ));
+                }
+                if ps.sag_target != cs.sag_target {
+                    changes.push(format!(
+                        "sag_target:{:?}->{:?}",
+                        ps.sag_target, cs.sag_target
+                    ));
+                }
+                if ps.max_scale != cs.max_scale {
+                    changes.push(format!("max_scale:{:?}->{:?}", ps.max_scale, cs.max_scale));
+                }
+                if ps.flip_x != cs.flip_x {
+                    changes.push(format!("flip_x:{}->{}", ps.flip_x, cs.flip_x));
+                }
+                if (ps.dy_offset_px - cs.dy_offset_px).abs() > 1e-6 {
+                    changes.push(format!(
+                        "dy_offset_px:{:.1}->{:.1}",
+                        ps.dy_offset_px, cs.dy_offset_px
+                    ));
+                }
+                if ps.chroma_scale != cs.chroma_scale {
+                    changes.push(format!(
+                        "chroma_scale:{:?}->{:?}",
+                        ps.chroma_scale, cs.chroma_scale
                     ));
                 }
                 if ps.moving != cs.moving {
@@ -509,15 +600,11 @@ pub fn prepare_first_frame(
             * 1.004;
         (cover, x0 - cover * px, y0 - cover * py)
     } else {
-        // Rescale framing solution if out_w/out_h differs from locked canvas dimensions.
-        let sx = out_w as f64 / lock_record.width.max(1) as f64;
-        let sy = out_h as f64 / lock_record.height.max(1) as f64;
-        let s = if (sx - sy).abs() < 1e-3 && (sx - 1.0).abs() > 1e-3 {
-            // Keep aspect-locked framing if lock_record was computed on a different canvas
-            lock_record.framing.scale
-        } else {
-            lock_record.framing.scale
-        };
+        // Rescale framing solution accurately when out_w/out_h differs from the
+        // canvas dimensions `lock_record.framing` was solved for (e.g. 1080p lock ->
+        // 720p I2V first frame). Uses stored `canvas_width`/`canvas_height` when
+        // present, or recovers the exact canvas ratio from `cover / cover_scale`
+        // for legacy `lock.json` files.
         let pw = plate.width.max(1) as f64;
         let ph = plate.height.max(1) as f64;
         let px = (lock_record.framing.vertex_x * pw).clamp(1.0, (pw - 1.0).max(1.0));
@@ -529,7 +616,12 @@ pub fn prepare_first_frame(
             .max(target_y * h / py)
             .max((h - target_y * h) / (ph - py).max(1.0))
             * 1.004;
-        let eff_s = s.max(cover);
+        let canvas_ratio = match (lock_record.canvas_width, lock_record.canvas_height) {
+            (Some(cw), Some(ch)) if cw > 0 && ch > 0 => (w / cw as f64).min(h / ch as f64),
+            _ if lock_record.framing.cover_scale > 1e-6 => cover / lock_record.framing.cover_scale,
+            _ => 1.0,
+        };
+        let eff_s = (lock_record.framing.scale * canvas_ratio).max(cover);
         (eff_s, target_x * w - eff_s * px, target_y * h - eff_s * py)
     };
 

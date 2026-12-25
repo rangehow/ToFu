@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 const CONTRACT_PATH: &str = "contracts/experiment_frontier_v1.json";
 const DOC_PATH: &str = "docs/PAPER_QUALITY.md";
-const SNAPSHOT: &str = "2026-12-23";
+const SNAPSHOT: &str = "2026-12-25";
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -43,15 +43,27 @@ fn experiment_frontier_contract_is_complete_and_consistent() {
         assert!((1..=12).contains(&month), "bad release_month for {id}");
         let pats = m["patterns"].as_array().expect("patterns");
         assert!(!pats.is_empty(), "empty patterns for {id}");
+        if let Some(tier) = m.get("scale_tier").and_then(Value::as_str) {
+            assert!(
+                matches!(tier, "small_open" | "large_open" | "frontier_closed"),
+                "unexpected scale_tier '{tier}' for {id}"
+            );
+        }
     }
     for required in [
+        "qwen3.5-large",
         "qwen3.5",
         "qwen2.5",
+        "gemma-4-large",
         "gemma-4",
         "gemma-2",
         "llama-3.1",
         "ministral-3",
+        "olmo-3-large",
         "olmo-3",
+        "gpt-6-frontier",
+        "claude-5-frontier",
+        "gemini-4-frontier",
     ] {
         assert!(model_ids.contains(required), "missing lineage {required}");
     }

@@ -58,14 +58,15 @@ use super::fs_ops::resolve_confined_path;
 use super::media_inspect::load_sheet_as_verified_image;
 use super::paper_panel::{
     call_local_cli_model_json, call_resolved_model_json, is_missing_image_placeholder,
-    parse_string_vec, write_json_atomic, LocalCliCandidate, PaperPanelContext,
+    parse_excluded_model_set, parse_requested_models_with_single, parse_string_vec,
+    write_json_atomic, LocalCliCandidate, PaperPanelContext,
 };
 use super::paper_studio::{
     self, figure_receipt_root_for, now_millis_studio, record_figure_audit_receipt, rel_display,
     render_single_pdf_png, run_paper_subprocess, PaperStudioContext,
 };
 use super::visual_runtime::{
-    call_one_vision_model_json as shared_call_one_vision_model_json, discover_vision_pool,
+    call_one_vision_model_json as shared_call_one_vision_model_json, discover_vision_pool_filtered,
     region_patch_prompt_hint, render_and_qa_html_candidate, resolve_synthesis_html,
 };
 use super::SessionRole;
@@ -375,6 +376,10 @@ pub(super) fn run_paper_figure_export_pptx(
         (raw_svg.to_string(), false, 165.0, 74.0)
     } else if let Some(src_file) = args
         .get("source_path")
+        .or_else(|| args.get("html_path"))
+        .or_else(|| args.get("svg_path"))
+        .or_else(|| args.get("file_path"))
+        .or_else(|| args.get("figure_path"))
         .or_else(|| args.get("path"))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
@@ -614,6 +619,7 @@ pub(super) fn run_dual_channel_visual_audit_for_figure(
     pack: &FigureExemplarPack,
     exemplar_images: &[(String, PathBuf)],
     requested_models: &[String],
+    excluded_models: &HashSet<String>,
     jury_size: usize,
     require_multi_family: bool,
     pptx_rel_path: Option<String>,
@@ -643,7 +649,8 @@ pub(super) fn run_dual_channel_visual_audit_for_figure(
         exemplar_labels.push(lbl.clone());
     }
 
-    let (http_cands, cli_cands) = discover_vision_pool(ctx, requested_models, jury_size.max(3) * 3);
+    let (http_cands, cli_cands) =
+        discover_vision_pool_filtered(ctx, requested_models, excluded_models, jury_size.max(3) * 3);
     if http_cands.is_empty() && cli_cands.is_empty() {
         return Err(
             "no vision-capable HTTP or local_cli model routes available for dual-channel visual figure audit"
@@ -930,7 +937,8 @@ pub(super) fn run_manuscript_visual_figure_audit(
         .get("fetch_exemplars")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let requested_models = parse_string_vec(args.get("models"));
+    let requested_models = parse_requested_models_with_single(args);
+    let excluded_models = parse_excluded_model_set(args);
     let jury_size = args
         .get("jury_size")
         .and_then(Value::as_u64)
@@ -978,6 +986,7 @@ pub(super) fn run_manuscript_visual_figure_audit(
             &pack,
             &exemplar_imgs,
             &requested_models,
+            &excluded_models,
             jury_size,
             require_multi,
             pptx_rel,
@@ -1351,7 +1360,8 @@ pub(super) fn run_autonomous_figure_workshop(
         .get("fetch_exemplars")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let requested_models = parse_string_vec(args.get("models"));
+    let requested_models = parse_requested_models_with_single(args);
+    let excluded_models = parse_excluded_model_set(args);
     let require_multi_family = args
         .get("require_multi_family")
         .and_then(Value::as_bool)
@@ -1443,7 +1453,8 @@ pub(super) fn run_autonomous_figure_workshop(
         _ => FigureWorkshopTrack::HybridVisualAssets,
     };
 
-    let (http_cands, cli_cands) = discover_vision_pool(panel_ctx, &requested_models, 12);
+    let (http_cands, cli_cands) =
+        discover_vision_pool_filtered(panel_ctx, &requested_models, &excluded_models, 12);
     if http_cands.is_empty() && cli_cands.is_empty() {
         return Err(
             "paper_figure(action='workshop') requires at least one authorized vision-capable model route"
@@ -2130,6 +2141,7 @@ pub(super) fn run_autonomous_figure_workshop(
                     &pack,
                     &exemplar_refs,
                     &requested_models,
+                    &excluded_models,
                     2,
                     require_multi_family,
                     None,

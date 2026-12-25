@@ -137,9 +137,9 @@ pub fn divergent_strategies_for_category(category: &str, count: usize) -> Vec<Ca
             },
             CandidateStrategy {
                 id: "s3_shaded_regime_map_and_slice".to_string(),
-                label: "Qiguang-Style Shaded Regime Map + Scaling Slice".to_string(),
-                layout_directive: "Left panel presents a calibrated regime heatmap or shaded theoretical boundary plot (CFRB/PFRB/CIRB style); right panel zooms into the dominant scaling curve with direct labels and zero cluttered callout boxes.".to_string(),
-                storytelling_focus: "Connect theoretical phase boundaries directly to empirical scaling dominance.".to_string(),
+                label: "Qiguang-Style Pure-Vector Regime Map + Scaling Slice".to_string(),
+                layout_directive: "Left panel presents a calibrated pure-vector regime heatmap (drawn with explicit vector SVG <rect> / patches.Rectangle cells — NEVER raster imshow() bitmaps) or shaded theoretical boundary plot (CFRB/PFRB/CIRB style); right panel zooms into the dominant scaling curve with direct labels and zero cluttered callout boxes.".to_string(),
+                storytelling_focus: "Connect theoretical phase boundaries directly to empirical scaling dominance with zero embedded rasters.".to_string(),
             },
             CandidateStrategy {
                 id: "s4_collabllm_small_multiples".to_string(),
@@ -157,9 +157,9 @@ pub fn divergent_strategies_for_category(category: &str, count: usize) -> Vec<Ca
             },
             CandidateStrategy {
                 id: "s2_bento_with_bottom_spine".to_string(),
-                label: "Qiguang-Chen-Style Multi-Zone Bento + Bottom Synthesis Spine".to_string(),
-                layout_directive: "Asymmetric multi-zone bento composition (inspired by 2507.01903 Fig. 1 & 2410.05695 Fig. 1): soft-tinted stage envelopes framing pure-white operator cards and one concrete micro-example, anchored by a full-width bottom timeline/verification spine.".to_string(),
-                storytelling_focus: "Deliver rich architectural clarity and balanced spatial density with zero cookie-cutter 3-column monotony.".to_string(),
+                label: "Asymmetric 2-Over-1 Bento: Worked Traces + 3-Branch Directional Router + Positive-Lift Strip".to_string(),
+                layout_directive: "Asymmetric 2-over-1 composition (inspired by 2507.01903, 2410.05695, and verified 8.2/10 CCF-A winners): top-left (a) 1-2 miniature visual state-transition traces (NOT multi-line text cards); top-right (b) single left-to-right 3-branch router or closed loop with <=2 short lines per pure-white node and {{MATH:...}} branch conditions on arrows into one Output node (NEVER a 2x2 grid of prose cards); bottom (c) pure-white paired bar chart oriented in a consistent positive-lift direction with >=13px vertical label spacing and zero vertical gridlines slicing bar-end percentage text.".to_string(),
+                storytelling_focus: "Deliver instant 15-second architectural clarity and zero-overlap quantitative payoff with restrained academic typography.".to_string(),
             },
             CandidateStrategy {
                 id: "s3_dual_loop_train_infer".to_string(),

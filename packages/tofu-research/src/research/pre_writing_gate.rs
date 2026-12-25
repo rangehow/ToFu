@@ -33,6 +33,8 @@ struct FrontierModelSpec {
     id: String,
     display_name: String,
     family: String,
+    #[serde(default)]
+    scale_tier: String,
     release_year: u32,
     release_month: u32,
     patterns: Vec<String>,
@@ -90,6 +92,8 @@ pub struct DetectedModelGeneration {
     pub id: String,
     pub display_name: String,
     pub family: String,
+    #[serde(default)]
+    pub scale_tier: String,
     pub release_year: u32,
     pub release_month: u32,
     pub superseded: bool,
@@ -125,6 +129,14 @@ pub struct ExperimentCurrencyReport {
     pub reference_year: u32,
     pub current_generation_families: usize,
     pub superseded_model_count: usize,
+    #[serde(default)]
+    pub small_open_count: usize,
+    #[serde(default)]
+    pub large_open_count: usize,
+    #[serde(default)]
+    pub frontier_closed_count: usize,
+    #[serde(default)]
+    pub scale_diversity_advisory: Option<String>,
     pub contemporary_benchmark_count: usize,
     pub legacy_benchmark_count: usize,
     #[serde(default)]
@@ -249,6 +261,17 @@ fn match_and_mask_patterns(buf: &mut [u8], patterns: &[String]) -> bool {
     matched
 }
 
+fn effective_scale_tier(spec: &FrontierModelSpec) -> String {
+    let raw = spec.scale_tier.trim();
+    if !raw.is_empty() {
+        return raw.to_string();
+    }
+    match spec.family.as_str() {
+        "openai" | "anthropic" | "google_gemini" => "frontier_closed".to_string(),
+        _ => "small_open".to_string(),
+    }
+}
+
 /// Deterministically extract model generations and benchmarks from text using
 /// `contracts/experiment_frontier_v1.json`, calibrated against `reference_year`.
 pub fn detect_models_and_benchmarks(
@@ -272,6 +295,7 @@ pub fn detect_models_and_benchmarks(
                 id: spec.id.clone(),
                 display_name: spec.display_name.clone(),
                 family: spec.family.clone(),
+                scale_tier: effective_scale_tier(spec),
                 release_year: spec.release_year,
                 release_month: spec.release_month,
                 superseded,
@@ -409,6 +433,23 @@ fn build_currency_report(
         .map(|m| m.family.as_str())
         .collect();
     let superseded_model_count = detected_models.iter().filter(|m| m.superseded).count();
+    let small_open_count = detected_models
+        .iter()
+        .filter(|m| m.scale_tier == "small_open")
+        .count();
+    let large_open_count = detected_models
+        .iter()
+        .filter(|m| m.scale_tier == "large_open")
+        .count();
+    let frontier_closed_count = detected_models
+        .iter()
+        .filter(|m| m.scale_tier == "frontier_closed")
+        .count();
+    let scale_diversity_advisory =
+        (small_open_count > 0 && large_open_count == 0 && frontier_closed_count == 0).then(|| {
+            "scientific_bar.small_scale_open_only: all detected empirical models are small open-weight backbones (<=14B) with zero large open (>=26B) or frontier closed-source LLM validation; add at least one frontier validation slice (e.g. GPT-6.1 Terra / Gemini 4 Helium via authorized OAuth or a >=26B open model) before drafting so reviewers do not dock experimental_rigor for small-scale homogeneity."
+                .to_string()
+        });
     let peer_bench_ids: BTreeSet<&str> = peer_frontier
         .peer_benchmarks
         .iter()
@@ -451,6 +492,10 @@ fn build_currency_report(
         reference_year,
         current_generation_families: current_fams.len(),
         superseded_model_count,
+        small_open_count,
+        large_open_count,
+        frontier_closed_count,
+        scale_diversity_advisory,
         contemporary_benchmark_count,
         legacy_benchmark_count,
         detected_models,
@@ -854,6 +899,11 @@ pub fn audit_pre_writing_readiness(ev: PreWritingEvidenceInput) -> PreWritingGat
         blocking_gaps.extend(ev.scientific_bar.blocking_gaps.iter().cloned());
     }
     prescriptions.extend(ev.scientific_bar.prescriptions.iter().cloned());
+    if let Some(ref adv) = ev.currency.scale_diversity_advisory {
+        if !prescriptions.iter().any(|p| p == adv) {
+            prescriptions.push(adv.clone());
+        }
+    }
 
     let ready = blocking_gaps.is_empty();
     PreWritingGateVerdict {
@@ -1179,7 +1229,10 @@ pub fn discover_pre_writing_evidence(
         || lower.contains("error taxonomy")
         || lower.contains("boundary");
 
-    let scientific_bar = audit_scientific_bar(&full_corpus, &empirical_corpus);
+    let mut scientific_bar = audit_scientific_bar(&full_corpus, &empirical_corpus);
+    if let Some(ref adv) = currency.scale_diversity_advisory {
+        scientific_bar.warnings.push(adv.clone());
+    }
 
     PreWritingEvidenceInput {
         target_venue: target_venue.to_string(),
@@ -1883,5 +1936,31 @@ For continuity we also report 2024 Qwen2.5-7B and Gemma-2-9B results.
         let sb2 = audit_scientific_bar(&with_cost, &with_cost);
         assert!(sb2.has_execution_cost_metrics);
         assert!(sb2.blocking_gaps.is_empty());
+    }
+
+    #[test]
+    fn scale_tier_detects_frontier_closed_and_advises_on_small_open_only() {
+        let small_only =
+            "We evaluate Qwen3-8B, Qwen3.5-9B, Gemma-4-E4B, and Olmo-3-7B on ToolHop and FRAMES.";
+        let (m_small, b_small) = detect_models_and_benchmarks(small_only, 2026);
+        let rep_small =
+            build_currency_report(2026, m_small, b_small, PeerExperimentalFrontier::default());
+        assert!(rep_small.small_open_count >= 3);
+        assert_eq!(rep_small.large_open_count, 0);
+        assert_eq!(rep_small.frontier_closed_count, 0);
+        assert!(rep_small
+            .scale_diversity_advisory
+            .as_deref()
+            .is_some_and(|s| s.contains("small_scale_open_only")));
+
+        let with_frontier = format!(
+            "{small_only} We add frontier validation on GPT-6.1-Terra and Gemini-4-Helium plus Qwen3.5-32B."
+        );
+        let (m_front, b_front) = detect_models_and_benchmarks(&with_frontier, 2026);
+        let rep_front =
+            build_currency_report(2026, m_front, b_front, PeerExperimentalFrontier::default());
+        assert!(rep_front.frontier_closed_count >= 2);
+        assert!(rep_front.large_open_count >= 1);
+        assert!(rep_front.scale_diversity_advisory.is_none());
     }
 }

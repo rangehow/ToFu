@@ -549,6 +549,40 @@ pub fn audit_bbox_xml_layout_physics(
         }
     }
 
+    // Invariant 1b: No main-body float drifting past `body_end_page` into exempt post-body
+    // sections (e.g. ACL Page-9 Limitations before References). Without `\FloatBarrier` before
+    // `\label{tofu-pipeline-body-end}`, LaTeX can defer a body table/figure onto p.9 above
+    // Limitations even while `body_end_page == 8`.
+    let effective_body_end = body_end_page.or_else(|| {
+        if is_acl {
+            limitations_loc
+                .map(|(lp, _)| lp.saturating_sub(1))
+                .filter(|&p| p >= 1)
+        } else {
+            None
+        }
+    });
+    if let Some(end_p) = effective_body_end {
+        for f in &floats {
+            let in_appendix = detected_appendix_page.is_some_and(|ap| f.page >= ap);
+            if in_appendix {
+                continue;
+            }
+            let already_in_refs = references_start.is_some_and(|(ref_page, ref_y)| {
+                f.page > ref_page || (f.page == ref_page && f.y_min > ref_y)
+            });
+            if already_in_refs {
+                continue;
+            }
+            if f.page > end_p {
+                blocking_errors.push(format!(
+                    "layout.float_past_body_end: {} {} drifted onto p.{} past main-body end p.{} (e.g. deferred above Limitations before References); add \\FloatBarrier before \\label{{tofu-pipeline-body-end}} or move secondary floats to the Appendix",
+                    f.kind, f.number, f.page, end_p
+                ));
+            }
+        }
+    }
+
     // Invariant 2: Cross-page float numbering must be monotonically non-decreasing per kind.
     let mut by_kind: BTreeMap<&str, Vec<&FloatPlacement>> = BTreeMap::new();
     for f in &floats {
@@ -1035,5 +1069,90 @@ mod tests {
         assert_eq!(audit.limitations_page, None);
         assert!(audit.final_body_left_fill.unwrap_or(0.0) > 0.90);
         assert!(audit.final_body_right_fill.unwrap_or(0.0) > 0.70);
+    }
+
+    #[test]
+    fn acl_deferred_body_float_above_limitations_blocks_with_float_past_body_end() {
+        let mut xml = String::from("<doc>");
+        for _p in 1..=7 {
+            xml.push_str(&format!(
+                "<page width=\"600.0\" height=\"800.0\">\n{}\n</page>\n",
+                mk_line(
+                    70.0,
+                    100.0,
+                    260.0,
+                    109.0,
+                    &[("Section", 70.0, 110.0), ("body", 115.0, 145.0)]
+                )
+            ));
+        }
+        // Page 8: full main body ending cleanly on p.8
+        xml.push_str(&format!(
+            "<page width=\"600.0\" height=\"800.0\">\n{}\n{}\n</page>\n",
+            mk_line(
+                70.0,
+                710.0,
+                260.0,
+                720.0,
+                &[("Left", 70.0, 100.0), ("bottom", 105.0, 150.0)]
+            ),
+            mk_line(
+                320.0,
+                700.0,
+                520.0,
+                710.0,
+                &[("Conclusion", 320.0, 380.0), ("end.", 385.0, 410.0)]
+            ),
+        ));
+        // Page 9: Table 3 deferred by LaTeX above Limitations (before References on p.10)
+        xml.push_str(&format!(
+            "<page width=\"600.0\" height=\"800.0\">\n{}\n{}\n</page>\n",
+            mk_line(
+                70.0,
+                90.0,
+                260.0,
+                100.0,
+                &[
+                    ("Table", 70.0, 100.0),
+                    ("3:", 105.0, 118.0),
+                    ("Deferred", 122.0, 175.0)
+                ]
+            ),
+            mk_line(70.0, 220.0, 150.0, 232.0, &[("Limitations", 70.0, 150.0)]),
+        ));
+        // Page 10: References; Page 11: Appendix with Table 4 (must NOT fail)
+        xml.push_str(&format!(
+            "<page width=\"600.0\" height=\"800.0\">\n{}\n</page>\n",
+            mk_line(70.0, 80.0, 150.0, 92.0, &[("References", 70.0, 150.0)]),
+        ));
+        xml.push_str(&format!(
+            "<page width=\"600.0\" height=\"800.0\">\n{}\n{}\n</page></doc>",
+            mk_line(70.0, 80.0, 150.0, 92.0, &[("Appendix", 70.0, 150.0)]),
+            mk_line(
+                70.0,
+                130.0,
+                260.0,
+                140.0,
+                &[
+                    ("Table", 70.0, 100.0),
+                    ("4:", 105.0, 118.0),
+                    ("Appendix", 122.0, 175.0)
+                ]
+            ),
+        ));
+        let audit = audit_bbox_xml_layout_physics(&xml, "ACL 2027", 8, Some(8), Some(11));
+        assert!(!audit.passed);
+        assert!(
+            audit
+                .blocking_errors
+                .iter()
+                .any(|e| e.contains("layout.float_past_body_end") && e.contains("Table 3")),
+            "expected layout.float_past_body_end for Table 3, got {:?}",
+            audit.blocking_errors
+        );
+        assert!(
+            !audit.blocking_errors.iter().any(|e| e.contains("Table 4")),
+            "appendix Table 4 must not trigger float_past_body_end"
+        );
     }
 }

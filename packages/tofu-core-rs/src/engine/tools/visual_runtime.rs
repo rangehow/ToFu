@@ -35,7 +35,8 @@ use crate::engine::types::MessageImage;
 use super::paper_panel::{
     build_resolver, call_local_cli_model_json, call_resolved_model_json,
     discover_local_cli_panel_candidates, filter_vision_capable_candidates,
-    is_missing_image_placeholder, parse_string_vec, LocalCliCandidate, PaperPanelContext,
+    is_missing_image_placeholder, model_is_excluded, parse_string_vec, LocalCliCandidate,
+    PaperPanelContext,
 };
 use super::paper_studio::{
     audit_figure_preview_png, inspect_pdf_raster_coverage, render_single_pdf_png,
@@ -69,7 +70,21 @@ pub(super) fn discover_vision_pool(
     Vec<(String, String, Vec<ResolvedProviderRoute>)>,
     Vec<LocalCliCandidate>,
 ) {
-    let http = build_resolver(ctx)
+    discover_vision_pool_filtered(ctx, requested_models, &HashSet::new(), limit)
+}
+
+/// Exclusion-aware variant of [`discover_vision_pool`] honoring explicit
+/// `exclude_models` across both HTTP OAuth/API routes and `local_cli` routes.
+pub(super) fn discover_vision_pool_filtered(
+    ctx: &PaperPanelContext<'_>,
+    requested_models: &[String],
+    excluded_models: &HashSet<String>,
+    limit: usize,
+) -> (
+    Vec<(String, String, Vec<ResolvedProviderRoute>)>,
+    Vec<LocalCliCandidate>,
+) {
+    let mut http = build_resolver(ctx)
         .ok()
         .and_then(|resolver| {
             resolver
@@ -85,7 +100,9 @@ pub(super) fn discover_vision_pool(
         })
         .map(filter_vision_capable_candidates)
         .unwrap_or_default();
-    let cli = discover_local_cli_panel_candidates(ctx, None, requested_models, limit.max(4));
+    http.retain(|(m_id, _, _)| !model_is_excluded(m_id, excluded_models));
+    let mut cli = discover_local_cli_panel_candidates(ctx, None, requested_models, limit.max(4));
+    cli.retain(|c| !model_is_excluded(&c.model_id, excluded_models));
     (http, cli)
 }
 

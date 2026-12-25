@@ -307,3 +307,37 @@ fn panel_snapshot_diff_tracks_uncommitted_manuscript_revisions() {
     assert!(diff.contains("main.tex | MODIFIED (2 -> 5 lines, delta +3 lines"));
     assert!(diff.contains("figures/fig1.pdf | MODIFIED (binary sha changed"));
 }
+
+#[test]
+fn panel_model_selection_helpers_honor_ac_model_exclude_models_and_singular_model() {
+    let args = json!({
+        "models": ["gpt-6.1-terra", "claude-sonnet-5-5"],
+        "model": "gemini-4-helium",
+        "ac_model": "claude-sonnet-5-5",
+        "exclude_models": ["gemini-3.6-flash", "qwen4-max"],
+        "exclude_model": "gpt-5.6"
+    });
+    let req = parse_requested_models_with_single(&args);
+    assert_eq!(
+        req,
+        vec![
+            "gpt-6.1-terra".to_string(),
+            "claude-sonnet-5-5".to_string(),
+            "gemini-4-helium".to_string(),
+        ]
+    );
+    assert_eq!(
+        parse_explicit_ac_model(&args).as_deref(),
+        Some("claude-sonnet-5-5")
+    );
+    assert_eq!(
+        parse_explicit_ac_model(&json!({"chair_model": "gpt-6.1-terra"})).as_deref(),
+        Some("gpt-6.1-terra")
+    );
+    let excluded = parse_excluded_model_set(&args);
+    assert!(model_is_excluded("gemini-3.6-flash", &excluded));
+    assert!(model_is_excluded("models/gemini-3.6-flash", &excluded));
+    assert!(model_is_excluded("qwen4-max", &excluded));
+    assert!(model_is_excluded("gpt-5.6", &excluded));
+    assert!(!model_is_excluded("gpt-6.1-terra", &excluded));
+}

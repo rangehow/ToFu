@@ -50,7 +50,7 @@ fn egress_agent_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
 
 /// `_write_preference`.
 fn write_preference(session: &Session<'_>, owner_user_id: i64, agent_id: &str, initialize: bool) -> OpResult<Value> {
-    session.lock_key("desktop.egress_agent", &owner_user_id.to_string());
+    session.lock_key("desktop.egress_agent", &owner_user_id.to_string())?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)

@@ -38,12 +38,20 @@ const EXCLUDED_DIR_NAMES = new Set([
   ".git",
 ]);
 
+function isTargetBuildDir(name) {
+  return name === "target" || /^target[-_]/.test(name);
+}
+
+function isExcludedDirName(name) {
+  return EXCLUDED_DIR_NAMES.has(name) || isTargetBuildDir(name);
+}
+
 export function isProductionRustFile(relPosixPath) {
   if (!relPosixPath.endsWith(".rs")) return false;
   if (relPosixPath.startsWith("packages/tofu-engine-e2e/")) return false;
   const segments = relPosixPath.split("/");
   for (let i = 0; i < segments.length - 1; i += 1) {
-    if (EXCLUDED_DIR_NAMES.has(segments[i])) return false;
+    if (isExcludedDirName(segments[i])) return false;
   }
   const base = segments[segments.length - 1];
   if (
@@ -109,14 +117,88 @@ function maskCommentsOnly(source) {
   return out.join("");
 }
 
-function isCfgTestAttributeBody(attrBody) {
+const CFG_FALSE = 0;
+const CFG_TRUE = 1;
+const CFG_UNKNOWN = 2;
+
+function evalCfgExprInProduction(compactExpr) {
+  let pos = 0;
+  const len = compactExpr.length;
+
+  function parseExpr() {
+    if (compactExpr.startsWith("not(", pos)) {
+      pos += 4;
+      const inner = parseExpr();
+      if (inner === null || pos >= len || compactExpr[pos] !== ")") return null;
+      pos += 1;
+      if (inner === CFG_FALSE) return CFG_TRUE;
+      if (inner === CFG_TRUE) return CFG_FALSE;
+      return CFG_UNKNOWN;
+    }
+    if (compactExpr.startsWith("all(", pos) || compactExpr.startsWith("any(", pos)) {
+      const isAll = compactExpr[pos + 1] === "l";
+      pos += 4;
+      const args = [];
+      while (pos < len && compactExpr[pos] !== ")") {
+        const arg = parseExpr();
+        if (arg === null) return null;
+        args.push(arg);
+        if (pos < len && compactExpr[pos] === ",") {
+          pos += 1;
+        } else {
+          break;
+        }
+      }
+      if (pos >= len || compactExpr[pos] !== ")") return null;
+      pos += 1;
+      if (isAll) {
+        if (args.includes(CFG_FALSE)) return CFG_FALSE;
+        if (args.every((v) => v === CFG_TRUE)) return CFG_TRUE;
+        return CFG_UNKNOWN;
+      }
+      if (args.includes(CFG_TRUE)) return CFG_TRUE;
+      if (args.every((v) => v === CFG_FALSE)) return CFG_FALSE;
+      return CFG_UNKNOWN;
+    }
+
+    const start = pos;
+    let inString = false;
+    while (pos < len) {
+      const ch = compactExpr[pos];
+      if (inString) {
+        if (ch === "\\" && pos + 1 < len) {
+          pos += 2;
+          continue;
+        }
+        if (ch === '"') inString = false;
+        pos += 1;
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        pos += 1;
+        continue;
+      }
+      if (ch === "," || ch === ")") break;
+      pos += 1;
+    }
+    if (pos === start) return null;
+    const atom = compactExpr.slice(start, pos);
+    return atom === "test" ? CFG_FALSE : CFG_UNKNOWN;
+  }
+
+  const value = parseExpr();
+  if (value === null || pos !== len) return null;
+  return value;
+}
+
+export function isCfgTestAttributeBody(attrBody) {
   const compact = attrBody.replace(/\s+/g, "");
   if (!compact.startsWith("cfg(") || !compact.endsWith(")")) {
     return false;
   }
   const inner = compact.slice(4, -1);
-  if (inner.includes("not(test)")) return false;
-  return /(^|[(,])test($|[),])/.test(inner);
+  return evalCfgExprInProduction(inner) === CFG_FALSE;
 }
 
 /**
@@ -304,27 +386,24 @@ export function stripNonProductionRust(source) {
       continue;
     }
 
-    // Char literal vs lifetime: `'x'` or `'\n'` or `'\u{...}'`
+    // Char literal vs lifetime: `'x'`, `'\''`, `'\\'`, `'\n'`, `'\x7f'`, `'\u{...}'`
     if (ch === "'") {
-      if (i + 2 < n && source[i + 1] === "\\") {
-        let j = i + 2;
+      if (i + 3 < n && source[i + 1] === "\\" && source[i + 2] !== "\n") {
+        let j = i + 3;
         while (j < n && source[j] !== "'" && source[j] !== "\n") j += 1;
         if (j < n && source[j] === "'") {
           for (let k = i; k <= j; k += 1) masked[k] = " ";
           i = j + 1;
           continue;
         }
-      } else if (
-        i + 2 < n &&
-        source[i + 1] !== "'" &&
-        source[i + 1] !== "\n" &&
-        source[i + 2] === "'"
-      ) {
-        masked[i] = " ";
-        masked[i + 1] = " ";
-        masked[i + 2] = " ";
-        i += 3;
-        continue;
+      } else if (i + 2 < n && source[i + 1] !== "'" && source[i + 1] !== "\n") {
+        const cp = source.codePointAt(i + 1);
+        const charLen = cp !== undefined && cp > 0xffff ? 2 : 1;
+        if (i + 1 + charLen < n && source[i + 1 + charLen] === "'") {
+          for (let k = i; k <= i + 1 + charLen; k += 1) masked[k] = " ";
+          i += 2 + charLen;
+          continue;
+        }
       }
     }
 
@@ -332,8 +411,8 @@ export function stripNonProductionRust(source) {
     i += 1;
   }
 
-  // Pass 2: mask out items annotated with `#[cfg(test)]`, `#[cfg(...test...)]`,
-  // `#[test]`, or `#[tokio::test...]`.
+  // Pass 2: mask out items annotated with test-only `#[cfg(...)]`,
+  // `#![cfg(...)]`, `#[test]`, or `#[tokio::test...]`.
   const code = masked.join("");
   const out = masked.slice();
   const isTestAttr = (attrBody) => {
@@ -341,18 +420,121 @@ export function stripNonProductionRust(source) {
     if (compact === "test" || compact.endsWith("::test") || compact.includes("::test(")) {
       return true;
     }
-    if (compact.startsWith("cfg(") && compact.endsWith(")")) {
-      // Match `test` as a standalone cfg predicate token inside `cfg(...)`,
-      // excluding `not(test)`.
-      const inner = compact.slice(4, -1);
-      if (inner.includes("not(test)")) return false;
-      return /(^|[(,])test($|[),])/.test(inner);
-    }
-    return false;
+    return isCfgTestAttributeBody(attrBody);
   };
+
+  const BLOCK_OR_SEMI_ITEM_KEYWORDS = new Set([
+    "fn",
+    "struct",
+    "enum",
+    "union",
+    "trait",
+    "impl",
+    "mod",
+    "macro_rules",
+  ]);
+  const SEMI_ITEM_KEYWORDS = new Set(["use", "static", "type", "let", "crate"]);
+  const CONTINUATION_PUNCT = new Set([".", "?", "+", "-", "*", "/", "%", "&", "|", "^", "=", "!", ":"]);
+
+  function readIdentAt(pos) {
+    let p = pos;
+    while (p < n && /\s/.test(code[p])) p += 1;
+    const start = p;
+    if (p < n && ((code[p] >= "a" && code[p] <= "z") || (code[p] >= "A" && code[p] <= "Z") || code[p] === "_")) {
+      p += 1;
+      while (p < n && isIdentChar(code[p])) p += 1;
+    }
+    return { word: code.slice(start, p), start, end: p };
+  }
+
+  function classifyAnnotatedConstruct(startPos) {
+    let p = startPos;
+    let sawConst = false;
+    let sawExtern = false;
+    while (p < n) {
+      const tok = readIdentAt(p);
+      if (!tok.word) break;
+      if (tok.word === "pub") {
+        p = tok.end;
+        let q = p;
+        while (q < n && /\s/.test(code[q])) q += 1;
+        if (q < n && code[q] === "(") {
+          let d = 1;
+          q += 1;
+          while (q < n && d > 0) {
+            if (code[q] === "(") d += 1;
+            else if (code[q] === ")") d -= 1;
+            q += 1;
+          }
+          p = q;
+        }
+        continue;
+      }
+      if (tok.word === "default" || tok.word === "async" || tok.word === "unsafe") {
+        p = tok.end;
+        continue;
+      }
+      if (tok.word === "const") {
+        sawConst = true;
+        p = tok.end;
+        continue;
+      }
+      if (tok.word === "extern") {
+        sawExtern = true;
+        p = tok.end;
+        continue;
+      }
+      if (BLOCK_OR_SEMI_ITEM_KEYWORDS.has(tok.word)) {
+        return "block_or_semi_item";
+      }
+      if (SEMI_ITEM_KEYWORDS.has(tok.word) || sawConst) {
+        return "semi_item";
+      }
+      return "comma_or_block_member";
+    }
+    if (sawExtern) {
+      let q = p;
+      while (q < n && /\s/.test(code[q])) q += 1;
+      if (q < n && code[q] === "{") return "block_or_semi_item";
+    }
+    if (sawConst) return "semi_item";
+    return "comma_or_block_member";
+  }
 
   let idx = 0;
   while (idx < n) {
+    // Inner attribute `#![...]` applies to the remainder of its enclosing block (or file).
+    if (code[idx] === "#" && code[idx + 1] === "!" && code[idx + 2] === "[") {
+      const attrStart = idx;
+      let j = idx + 3;
+      let bracketDepth = 1;
+      while (j < n && bracketDepth > 0) {
+        if (code[j] === "[") bracketDepth += 1;
+        else if (code[j] === "]") bracketDepth -= 1;
+        j += 1;
+      }
+      const attrBody = code.slice(attrStart + 3, j - 1);
+      if (isTestAttr(attrBody)) {
+        let end = j;
+        let braceDepth = 0;
+        while (end < n) {
+          if (code[end] === "{") braceDepth += 1;
+          else if (code[end] === "}") {
+            if (braceDepth === 0) break;
+            braceDepth -= 1;
+          }
+          end += 1;
+        }
+        for (let m = attrStart; m < end; m += 1) {
+          if (out[m] !== "\n") out[m] = " ";
+        }
+        idx = end;
+        continue;
+      }
+      idx = j;
+      continue;
+    }
+
     if (code[idx] === "#" && code[idx + 1] === "[") {
       const attrStart = idx;
       let j = idx + 2;
@@ -380,31 +562,136 @@ export function stripNonProductionRust(source) {
             break;
           }
         }
-        // Advance until either `;` (e.g. `mod tests;`) or the matching `{ ... }` block closes.
+        const kind = classifyAnnotatedConstruct(k);
         let parenDepth = 0;
-        let angleOrBracket = 0;
+        let bracketD = 0;
+        let braceDepth = 0;
+        let angleDepth = 0;
         let end = k;
-        while (end < n) {
-          const c = code[end];
-          if (c === "(") parenDepth += 1;
-          else if (c === ")" && parenDepth > 0) parenDepth -= 1;
-          else if (c === "[") angleOrBracket += 1;
-          else if (c === "]" && angleOrBracket > 0) angleOrBracket -= 1;
-          else if (c === ";" && parenDepth === 0 && angleOrBracket === 0) {
-            end += 1;
-            break;
-          } else if (c === "{" && parenDepth === 0 && angleOrBracket === 0) {
-            let braceDepth = 1;
-            end += 1;
-            while (end < n && braceDepth > 0) {
-              if (code[end] === "{") braceDepth += 1;
-              else if (code[end] === "}") braceDepth -= 1;
+
+        if (kind === "block_or_semi_item") {
+          while (end < n) {
+            const c = code[end];
+            if (c === "(") parenDepth += 1;
+            else if (c === ")" && parenDepth > 0) parenDepth -= 1;
+            else if (c === "[") bracketD += 1;
+            else if (c === "]" && bracketD > 0) bracketD -= 1;
+            else if (c === ";" && parenDepth === 0 && bracketD === 0) {
               end += 1;
+              break;
+            } else if (c === "{" && parenDepth === 0 && bracketD === 0) {
+              let bd = 1;
+              end += 1;
+              while (end < n && bd > 0) {
+                if (code[end] === "{") bd += 1;
+                else if (code[end] === "}") bd -= 1;
+                end += 1;
+              }
+              break;
+            } else if (c === "}" && parenDepth === 0 && bracketD === 0) {
+              break;
             }
-            break;
+            end += 1;
           }
-          end += 1;
+        } else if (kind === "semi_item") {
+          while (end < n) {
+            const c = code[end];
+            if (c === "(") parenDepth += 1;
+            else if (c === ")") {
+              if (parenDepth > 0) parenDepth -= 1;
+              else if (bracketD === 0 && braceDepth === 0) break;
+            } else if (c === "[") bracketD += 1;
+            else if (c === "]") {
+              if (bracketD > 0) bracketD -= 1;
+              else if (parenDepth === 0 && braceDepth === 0) break;
+            } else if (c === "{") braceDepth += 1;
+            else if (c === "}") {
+              if (braceDepth > 0) braceDepth -= 1;
+              else if (parenDepth === 0 && bracketD === 0) break;
+            } else if (c === ";" && parenDepth === 0 && bracketD === 0 && braceDepth === 0) {
+              end += 1;
+              break;
+            }
+            end += 1;
+          }
+        } else {
+          // Struct field / initializer / enum variant / match arm / expression.
+          while (end < n) {
+            const c = code[end];
+            if (c === "(") parenDepth += 1;
+            else if (c === ")") {
+              if (parenDepth > 0) parenDepth -= 1;
+              else if (bracketD === 0 && braceDepth === 0) break;
+            } else if (c === "[") bracketD += 1;
+            else if (c === "]") {
+              if (bracketD > 0) bracketD -= 1;
+              else if (parenDepth === 0 && braceDepth === 0) break;
+            } else if (c === "{") {
+              braceDepth += 1;
+            } else if (c === "}") {
+              if (braceDepth > 0) {
+                braceDepth -= 1;
+                if (braceDepth === 0 && parenDepth === 0 && bracketD === 0 && angleDepth === 0) {
+                  let p = end + 1;
+                  while (p < n && /\s/.test(code[p])) p += 1;
+                  if (p < n && (code[p] === "," || code[p] === ";")) {
+                    end = p + 1;
+                    break;
+                  }
+                  const nextTok = readIdentAt(p);
+                  if (nextTok.word === "else") {
+                    end += 1;
+                    continue;
+                  }
+                  if (p < n && CONTINUATION_PUNCT.has(code[p])) {
+                    end += 1;
+                    continue;
+                  }
+                  end += 1;
+                  break;
+                }
+              } else if (parenDepth === 0 && bracketD === 0) {
+                // Enclosing `}` (e.g. final struct field without trailing comma): stop before it.
+                break;
+              }
+            } else if (
+              c === "<" &&
+              parenDepth === 0 &&
+              bracketD === 0 &&
+              braceDepth === 0 &&
+              end > 0 &&
+              (isIdentChar(code[end - 1]) ||
+                (end >= 2 && code[end - 2] === ":" && code[end - 1] === ":")) &&
+              code[end + 1] !== "=" &&
+              code[end + 1] !== "<"
+            ) {
+              angleDepth += 1;
+            } else if (
+              c === ">" &&
+              angleDepth > 0 &&
+              parenDepth === 0 &&
+              bracketD === 0 &&
+              braceDepth === 0 &&
+              (end === 0 || (code[end - 1] !== "-" && code[end - 1] !== "="))
+            ) {
+              angleDepth -= 1;
+            } else if (
+              c === "," &&
+              parenDepth === 0 &&
+              bracketD === 0 &&
+              braceDepth === 0 &&
+              angleDepth === 0
+            ) {
+              end += 1;
+              break;
+            } else if (c === ";" && parenDepth === 0 && bracketD === 0 && braceDepth === 0) {
+              end += 1;
+              break;
+            }
+            end += 1;
+          }
         }
+
         for (let m = attrStart; m < end; m += 1) {
           if (out[m] !== "\n") out[m] = " ";
         }
@@ -430,9 +717,9 @@ function indexToLine(text, index) {
 
 /**
  * Scan one Rust source file's production code for:
- *  - `lockPoison`: `.lock()/.read()/.write()/.wait()/.wait_timeout(...).unwrap()/.expect(`
+ *  - `lockPoison`: `.lock()/.read()/.write()/.wait(...)/.wait_timeout(...)/.wait_while(...)/.wait_timeout_while(...).unwrap()/.expect(`
  *  - `unwraps`: `.unwrap()`
- *  - `panicMacros`: `panic!(` / `unreachable!(` / `todo!(` / `unimplemented!(`
+ *  - `panicMacros`: `panic!` / `unreachable!` / `todo!` / `unimplemented!` with `(`, `[`, or `{`
  */
 export function scanRustSource(source, relPath) {
   const prod = stripNonProductionRust(source);
@@ -440,15 +727,29 @@ export function scanRustSource(source, relPath) {
   const unwraps = [];
   const panicMacros = [];
 
-  const lockRe =
-    /\.(?:(lock|read|write)\s*\(\s*\)|(wait|wait_timeout)\s*\([^;{}()]*\))\s*\.\s*(unwrap|expect)\s*\(/g;
-  for (const match of prod.matchAll(lockRe)) {
+  const lockCallStartRe =
+    /\.\s*(?:(lock|read|write)\s*\(\s*\)|(wait|wait_timeout|wait_while|wait_timeout_while)\s*\()/g;
+  const followPanicRe = /^\s*\.\s*(unwrap|expect)\s*\(/;
+  for (const match of prod.matchAll(lockCallStartRe)) {
+    const method = match[1] ?? match[2];
+    let afterArgs = (match.index ?? 0) + match[0].length;
+    if (match[2] !== undefined) {
+      let depth = 1;
+      while (afterArgs < prod.length && depth > 0) {
+        if (prod[afterArgs] === "(") depth += 1;
+        else if (prod[afterArgs] === ")") depth -= 1;
+        afterArgs += 1;
+      }
+      if (depth !== 0) continue;
+    }
+    const follow = followPanicRe.exec(prod.slice(afterArgs));
+    if (!follow) continue;
     const line = indexToLine(prod, match.index ?? 0);
     lockPoison.push({
       file: relPath,
       line,
-      method: match[1] ?? match[2],
-      panicOp: match[3],
+      method,
+      panicOp: follow[1],
     });
   }
 
@@ -461,7 +762,7 @@ export function scanRustSource(source, relPath) {
     });
   }
 
-  const panicMacroRe = /\b(panic|unreachable|todo|unimplemented)\s*!\s*\(/g;
+  const panicMacroRe = /\b(panic|unreachable|todo|unimplemented)\s*!\s*[(\[{]/g;
   for (const match of prod.matchAll(panicMacroRe)) {
     const line = indexToLine(prod, match.index ?? 0);
     panicMacros.push({
@@ -517,12 +818,80 @@ function walkFiles(dir, root, out = []) {
     if (entry.isSymbolicLink()) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (EXCLUDED_DIR_NAMES.has(entry.name)) continue;
+      if (isExcludedDirName(entry.name)) continue;
       walkFiles(full, root, out);
     } else if (entry.isFile()) {
       out.push(path.relative(root, full).replace(/\\/g, "/"));
     }
   }
+  return out;
+}
+
+function listFilesUnder(root, relDirs) {
+  const normalizedDirs = relDirs
+    .map((d) => d.replace(/\\/g, "/").replace(/\/+$/, ""))
+    .filter((d) => d.length > 0 && fs.existsSync(path.join(root, d)));
+  if (normalizedDirs.length === 0) return [];
+
+  if (fs.existsSync(path.join(root, ".git"))) {
+    try {
+      const stdout = execFileSync(
+        "git",
+        [
+          "-C",
+          root,
+          "ls-files",
+          "-z",
+          "--cached",
+          "--others",
+          "--exclude-standard",
+          "--",
+          ...normalizedDirs,
+        ],
+        {
+          encoding: "utf8",
+          maxBuffer: 64 * 1024 * 1024,
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      const out = [];
+      const seen = new Set();
+      for (const rawPath of stdout.split("\0")) {
+        if (!rawPath) continue;
+        const relPath = rawPath.replace(/\\/g, "/");
+        if (seen.has(relPath)) continue;
+        seen.add(relPath);
+        const segments = relPath.split("/");
+        let excluded = false;
+        for (let i = 0; i < segments.length - 1; i += 1) {
+          if (isExcludedDirName(segments[i])) {
+            excluded = true;
+            break;
+          }
+        }
+        if (excluded) continue;
+        const full = path.join(root, relPath);
+        let st;
+        try {
+          st = fs.lstatSync(full);
+        } catch {
+          continue;
+        }
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        out.push(relPath);
+      }
+      out.sort((a, b) => a.localeCompare(b));
+      return out;
+    } catch {
+      // Fall through to filesystem walk.
+    }
+  }
+
+  const out = [];
+  for (const relDir of normalizedDirs) {
+    walkFiles(path.join(root, relDir), root, out);
+  }
+  out.sort((a, b) => a.localeCompare(b));
   return out;
 }
 
@@ -661,7 +1030,7 @@ export function isHandwrittenSizeTrackedFile(relPosixPath) {
   const segments = relPosixPath.split("/");
   for (const seg of segments) {
     if (
-      seg === "target" ||
+      isTargetBuildDir(seg) ||
       seg === "node_modules" ||
       seg === "vendor" ||
       seg === ".git" ||
@@ -686,21 +1055,17 @@ export function isHandwrittenSizeTrackedFile(relPosixPath) {
 
 export function measureOversizedFiles(root, lineCap = DEFAULT_FILE_LINE_CAP) {
   const oversized = {};
-  for (const relRoot of HANDWRITTEN_SCAN_ROOTS) {
-    const absRoot = path.join(root, relRoot);
-    if (!fs.existsSync(absRoot)) continue;
-    const files = walkFiles(absRoot, root);
-    for (const relPath of files) {
-      if (!isHandwrittenSizeTrackedFile(relPath)) continue;
-      const buf = fs.readFileSync(path.join(root, relPath));
-      let lines = 0;
-      for (let i = 0; i < buf.length; i += 1) {
-        if (buf[i] === 0x0a) lines += 1;
-      }
-      if (buf.length > 0 && buf[buf.length - 1] !== 0x0a) lines += 1;
-      if (lines > lineCap) {
-        oversized[relPath] = lines;
-      }
+  const files = listFilesUnder(root, HANDWRITTEN_SCAN_ROOTS);
+  for (const relPath of files) {
+    if (!isHandwrittenSizeTrackedFile(relPath)) continue;
+    const buf = fs.readFileSync(path.join(root, relPath));
+    let lines = 0;
+    for (let i = 0; i < buf.length; i += 1) {
+      if (buf[i] === 0x0a) lines += 1;
+    }
+    if (buf.length > 0 && buf[buf.length - 1] !== 0x0a) lines += 1;
+    if (lines > lineCap) {
+      oversized[relPath] = lines;
     }
   }
   const sorted = {};
@@ -712,32 +1077,30 @@ export function measureOversizedFiles(root, lineCap = DEFAULT_FILE_LINE_CAP) {
 
 export function validateReadableJsonRegistries(root) {
   const errors = [];
-  for (const relRoot of ["packages", "plugins", "contracts"]) {
-    const absRoot = path.join(root, relRoot);
-    if (!fs.existsSync(absRoot)) continue;
-    const files = walkFiles(absRoot, root);
-    for (const relPath of files) {
-      if (!relPath.endsWith(".json")) continue;
-      const segments = relPath.split("/");
-      if (
-        segments.some((seg) =>
-          ["fixtures", "generated", "target", "node_modules", "vendor", ".git"].includes(seg),
-        )
-      ) {
-        continue;
-      }
-      const stat = fs.statSync(path.join(root, relPath));
-      if (stat.size <= MINIFIED_JSON_BYTE_LIMIT) continue;
-      const buf = fs.readFileSync(path.join(root, relPath));
-      let lines = 1;
-      for (let i = 0; i < buf.length; i += 1) {
-        if (buf[i] === 0x0a) lines += 1;
-      }
-      if (lines < MINIFIED_JSON_MIN_LINES) {
-        errors.push(
-          `[readable-json-registry] ${relPath} is ${stat.size} bytes on ${lines} line(s); pretty-print tracked JSON registries (> ${MINIFIED_JSON_BYTE_LIMIT} bytes) so LLMs can read and diff them cleanly`,
-        );
-      }
+  const files = listFilesUnder(root, ["packages", "plugins", "contracts"]);
+  for (const relPath of files) {
+    if (!relPath.endsWith(".json")) continue;
+    const segments = relPath.split("/");
+    if (
+      segments.some(
+        (seg) =>
+          isTargetBuildDir(seg) ||
+          ["fixtures", "generated", "node_modules", "vendor", ".git"].includes(seg),
+      )
+    ) {
+      continue;
+    }
+    const stat = fs.statSync(path.join(root, relPath));
+    if (stat.size <= MINIFIED_JSON_BYTE_LIMIT) continue;
+    const buf = fs.readFileSync(path.join(root, relPath));
+    let lines = 1;
+    for (let i = 0; i < buf.length; i += 1) {
+      if (buf[i] === 0x0a) lines += 1;
+    }
+    if (lines < MINIFIED_JSON_MIN_LINES) {
+      errors.push(
+        `[readable-json-registry] ${relPath} is ${stat.size} bytes on ${lines} line(s); pretty-print tracked JSON registries (> ${MINIFIED_JSON_BYTE_LIMIT} bytes) so LLMs can read and diff them cleanly`,
+      );
     }
   }
   return errors;
@@ -753,9 +1116,27 @@ export function measureWorkspace(root) {
   const panicMacroLocations = {};
   const panicMacroFileCounts = {};
 
+  const crateSrcRelDirs = crates.map((crate) => path.posix.join(crate.relPath, "src"));
+  const allTrackedCrateSrcFiles = listFilesUnder(root, crateSrcRelDirs);
+  const filesByCrate = new Map(crates.map((crate) => [crate.name, []]));
+  // Match longest prefix first so nested crates (if any) map deterministically.
+  const cratesByPrefix = [...crates]
+    .map((crate) => ({
+      name: crate.name,
+      prefix: `${path.posix.join(crate.relPath, "src")}/`,
+    }))
+    .sort((a, b) => b.prefix.length - a.prefix.length);
+  for (const relPath of allTrackedCrateSrcFiles) {
+    for (const entry of cratesByPrefix) {
+      if (relPath.startsWith(entry.prefix)) {
+        filesByCrate.get(entry.name).push(relPath);
+        break;
+      }
+    }
+  }
+
   for (const crate of crates) {
-    const srcDir = path.join(root, crate.relPath, "src");
-    const allSrcFiles = walkFiles(srcDir, root);
+    const allSrcFiles = filesByCrate.get(crate.name) ?? [];
     const cfgTestOnlyFiles = findCfgTestOnlyModuleFiles(root, allSrcFiles);
     const files = allSrcFiles.filter(
       (relPath) => isProductionRustFile(relPath) && !cfgTestOnlyFiles.has(relPath),

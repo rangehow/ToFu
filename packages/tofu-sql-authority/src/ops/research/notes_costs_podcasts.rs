@@ -47,7 +47,7 @@ pub(super) fn paper_note_create(session: &Session<'_>, payload: &Payload) -> OpR
     let note = required_text(payload, "note", 100_000)?;
     let created_at = integer(payload, "created_at", None, Some(0), None)?;
     let updated_at = integer(payload, "updated_at", None, Some(0), None)?;
-    session.lock_key("paper.note", &format!("{user_id}:{note_id}"));
+    session.lock_key("paper.note", &format!("{user_id}:{note_id}"))?;
     session.execute(
         "INSERT INTO paper_notes(user_id, id, paper_hash, lang, anchor, note, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         &params![user_id, note_id, paper_hash, lang, json_text(&anchor)?, note, created_at, updated_at],
@@ -60,7 +60,7 @@ pub(super) fn paper_note_update(session: &Session<'_>, payload: &Payload) -> OpR
     let note_id = required_text(payload, "id", 256)?;
     let note = required_text(payload, "note", 100_000)?;
     let updated_at = integer(payload, "updated_at", None, Some(0), None)?;
-    session.lock_key("paper.note", &format!("{user_id}:{note_id}"));
+    session.lock_key("paper.note", &format!("{user_id}:{note_id}"))?;
     let changed = session.execute(
         "UPDATE paper_notes SET note = ?, updated_at = ? WHERE user_id = ? AND id = ?",
         &params![note, updated_at, user_id, note_id],
@@ -71,7 +71,7 @@ pub(super) fn paper_note_update(session: &Session<'_>, payload: &Payload) -> OpR
 pub(super) fn paper_note_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let note_id = required_text(payload, "id", 256)?;
-    session.lock_key("paper.note", &format!("{user_id}:{note_id}"));
+    session.lock_key("paper.note", &format!("{user_id}:{note_id}"))?;
     let changed =
         session.execute("DELETE FROM paper_notes WHERE user_id = ? AND id = ?", &params![user_id, note_id])?;
     Ok(json!({"deleted": changed != 0}))
@@ -126,7 +126,7 @@ pub(super) fn daily_cost_upsert(session: &Session<'_>, payload: &Payload) -> OpR
     }
     let cost = number(payload, "cost", 0.0, 1_000_000_000.0)?;
     let computed_at = integer(payload, "computed_at", None, Some(0), None)?;
-    session.lock_key("daily.cost", &format!("{user_id}:{date}"));
+    session.lock_key("daily.cost", &format!("{user_id}:{date}"))?;
     session.execute(
         "INSERT INTO daily_cost_cache(user_id, date, cost, conversations_json, computed_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, date) DO UPDATE SET cost = excluded.cost, conversations_json = excluded.conversations_json, computed_at = excluded.computed_at",
         &params![user_id, date, cost, json_text(&conversations)?, computed_at],
@@ -140,7 +140,7 @@ pub(super) fn daily_cost_delete(session: &Session<'_>, payload: &Payload) -> OpR
         session.execute("DELETE FROM daily_cost_cache WHERE user_id = ?", &params![user_id])?
     } else {
         let date = daily_cost_date(payload, "date")?;
-        session.lock_key("daily.cost", &format!("{user_id}:{date}"));
+        session.lock_key("daily.cost", &format!("{user_id}:{date}"))?;
         session.execute("DELETE FROM daily_cost_cache WHERE user_id = ? AND date = ?", &params![user_id, date])?
     };
     Ok(json!({"deleted": count}))
@@ -226,7 +226,7 @@ pub(super) fn paper_podcast_upsert(session: &Session<'_>, payload: &Payload) -> 
             mode.chars().count(),
             lang.chars().count()
         ),
-    );
+    )?;
     let script_json = json_text(&script)?;
     let file_path = optional_text(payload, "file_path", "", 10_000, "paper podcast")?;
     let duration_sec = number(payload, "duration_sec", 0.0, 10_000_000.0)?;

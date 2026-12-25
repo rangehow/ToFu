@@ -158,8 +158,8 @@ fn delete(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<()> {
     Ok(())
 }
 
-fn lock(session: &Session<'_>) {
-    session.lock_key(LEDGER, "capacity");
+fn lock(session: &Session<'_>) -> OpResult<()> {
+    session.lock_key(LEDGER, "capacity")
 }
 
 /// `_parts(receipt)`: `(name, offset, size)` per retained chunk.
@@ -248,7 +248,7 @@ fn paper_artifact_prepare(session: &Session<'_>, payload: &Payload) -> OpResult<
     if receipt_bytes > limit("retained_receipt_bytes") {
         return fail("database_protocol_error", "Retained paper build exceeds its byte limit");
     }
-    lock(session);
+    lock(session)?;
     if get(session, META, &key)?.is_some() {
         let (_, existing) = upload(session, payload)?;
         if !py_eq(field(&existing, "receipt")?, &receipt) {
@@ -287,7 +287,7 @@ fn paper_artifact_append(session: &Session<'_>, payload: &Payload) -> OpResult<V
     let Some(data) = b64decode_strict(&encoded) else {
         return fail("database_protocol_error", "Invalid paper artifact chunk encoding");
     };
-    lock(session);
+    lock(session)?;
     let (key, mut value) = upload(session, payload)?;
     let parts = parts(field(&value, "receipt")?)?;
     if sequence >= parts.len() as i64 || data.len() as i64 != parts[sequence as usize].2 {
@@ -323,7 +323,7 @@ fn chunk_bytes(session: &Session<'_>, key: &str, sequence: usize) -> OpResult<Ve
 }
 
 fn paper_artifact_seal(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    lock(session);
+    lock(session)?;
     let (key, mut value) = upload(session, payload)?;
     if field(&value, "state")? != "uploading" {
         return Ok(json!({"sealed": true}));
@@ -388,7 +388,7 @@ pub(crate) fn retain_research_build(
     };
     let payload = proof_payload(proof, user_id);
     let (_, document, build, _) = identity(&payload)?;
-    lock(session);
+    lock(session)?;
     let (_, value) = upload(session, &payload)?;
     let receipt = field(&value, "receipt")?;
     let artifacts = receipt["artifacts"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -456,7 +456,7 @@ pub(crate) fn retain_build(session: &Session<'_>, user_id: i64, proof: &Value) -
     let Value::Object(proof) = proof else { return internal("TypeError: proof is not a mapping") };
     let payload = proof_payload(proof, user_id);
     let (owner, document, build, key) = identity(&payload)?;
-    lock(session);
+    lock(session)?;
     let (_, mut value) = upload(session, &payload)?;
     let state = field(&value, "state")?;
     if !(state == "sealed" || state == "pinned") {
@@ -486,7 +486,7 @@ pub(crate) fn retain_build(session: &Session<'_>, user_id: i64, proof: &Value) -
 }
 
 fn paper_artifact_discard(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    lock(session);
+    lock(session)?;
     let (.., key) = identity(payload)?;
     let witness = token(payload, "upload_id")?;
     if let Some(mut value) = get(session, META, &key)? {
@@ -511,7 +511,7 @@ fn paper_artifact_lease(session: &Session<'_>, payload: &Payload) -> OpResult<Va
     {
         return fail("database_protocol_error", "Invalid retained artifact lease operation");
     }
-    lock(session);
+    lock(session)?;
     let Some(mut value) = get(session, META, &key)? else {
         if operation == "release" {
             return Ok(json!({"retained": false}));
@@ -564,7 +564,7 @@ fn paper_artifact_latest(session: &Session<'_>, payload: &Payload) -> OpResult<V
 
 fn paper_artifact_prune(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let owner = integer(payload, "user_id", None, Some(1), None)?;
-    lock(session);
+    lock(session)?;
     let mut ledger = match get(session, LEDGER, "capacity")? {
         Some(ledger) if !ledger.is_empty() => ledger,
         _ => json!({"records": {}}).as_object().cloned().expect("object"),

@@ -8,7 +8,7 @@ public enum ApiV4Contract {
     public static let metaPath = "/api/v4/meta"
 }
 
-public struct ApiMeta: Equatable, Sendable {
+public struct ApiMeta: Equatable, Sendable, Decodable {
     public let apiMajor: Int
     public let schemaVersion: Int
     public let serverBuild: String
@@ -16,12 +16,12 @@ public struct ApiMeta: Equatable, Sendable {
     public let minAndroidBuild: Int
 }
 
-public struct ResponseMeta: Equatable, Sendable {
+public struct ResponseMeta: Equatable, Sendable, Decodable {
     public let requestId: String
     public let serverTimeMs: Int64
 }
 
-public struct ApiMetaResponse: Equatable, Sendable {
+public struct ApiMetaResponse: Equatable, Sendable, Decodable {
     public let data: ApiMeta
     public let meta: ResponseMeta
 }
@@ -30,13 +30,15 @@ public func desktopBuildIsCompatible(
     _ currentBuild: String,
     minimumBuild: String = ApiV4Contract.minDesktopBuild
 ) -> Bool {
-    let current = _numericBuild(currentBuild)
-    let minimum = _numericBuild(minimumBuild)
+    guard let current = _numericBuild(currentBuild),
+          let minimum = _numericBuild(minimumBuild) else {
+        return false
+    }
     let length = max(current.count, minimum.count)
     for index in 0..<length {
-        let difference = (index < current.count ? current[index] : 0)
-            - (index < minimum.count ? minimum[index] : 0)
-        if difference != 0 { return difference > 0 }
+        let lhs = index < current.count ? current[index] : 0
+        let rhs = index < minimum.count ? minimum[index] : 0
+        if lhs != rhs { return lhs > rhs }
     }
     return true
 }
@@ -48,13 +50,20 @@ public func androidBuildIsCompatible(
     currentVersionCode >= minimumVersionCode
 }
 
-private func _numericBuild(_ build: String) -> [Int] {
-    let components = build.split(separator: ".", omittingEmptySubsequences: false)
-    precondition(
-        !components.isEmpty && components.allSatisfy { component in
-            !component.isEmpty && component.allSatisfy(\.isNumber)
-        },
-        "build must contain only dotted numeric components"
-    )
-    return components.map { Int($0)! }
+private func _numericBuild(_ build: String) -> [Int64]? {
+    let withoutMeta = build.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+    let core = withoutMeta.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+    let components = core.split(separator: ".", omittingEmptySubsequences: false)
+    guard !components.isEmpty else { return nil }
+    var parsed: [Int64] = []
+    parsed.reserveCapacity(components.count)
+    for component in components {
+        guard !component.isEmpty,
+              component.allSatisfy({ ch in ch >= "0" && ch <= "9" && ch.isASCII }),
+              let value = Int64(component) else {
+            return nil
+        }
+        parsed.append(value)
+    }
+    return parsed
 }

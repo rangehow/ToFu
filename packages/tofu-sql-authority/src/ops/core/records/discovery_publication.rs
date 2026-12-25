@@ -107,7 +107,7 @@ pub(super) fn transition_review(
     command: DispatchCommand,
 ) -> OpResult<Value> {
     let run_key = format!("{owner}:{task}");
-    session.lock_key("record", &format!("{RUNS}:{run_key}"));
+    session.lock_key("record", &format!("{RUNS}:{run_key}"))?;
     let Some((mut run, version)) = lock(session, RUNS, &run_key)? else {
         return rejected();
     };

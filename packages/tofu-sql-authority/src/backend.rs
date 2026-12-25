@@ -142,14 +142,35 @@ struct WriterGate {
     condition: Condvar,
 }
 
+/// RAII guard releasing the acquired [`WriterGate`] ticket on every exit path,
+/// including stack unwind, so a panic can never deadlock future writes.
+struct WriterGateGuard<'a> {
+    gate: &'a WriterGate,
+    #[cfg_attr(not(test), allow(dead_code))]
+    ticket: u64,
+}
+
+impl WriterGateGuard<'_> {
+    #[cfg(test)]
+    fn ticket(&self) -> u64 {
+        self.ticket
+    }
+}
+
+impl Drop for WriterGateGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.release();
+    }
+}
+
 impl WriterGate {
-    fn acquire(&self, deadline: Instant) -> Result<u64, StorageError> {
+    fn acquire(&self, deadline: Instant) -> Result<WriterGateGuard<'_>, StorageError> {
         let mut state = lock_unpoisoned(&self.state);
         let ticket = state.0;
         state.0 += 1;
         loop {
             if state.1 == ticket {
-                return Ok(ticket);
+                return Ok(WriterGateGuard { gate: self, ticket });
             }
             let now = Instant::now();
             if now >= deadline {
@@ -181,6 +202,22 @@ impl WriterGate {
         state.1 += 1;
         Self::advance(&mut state);
         self.condition.notify_all();
+    }
+}
+
+struct ReadLeaseGuard<'a>(&'a Mutex<Metrics>);
+
+impl<'a> ReadLeaseGuard<'a> {
+    fn enter(metrics: &'a Mutex<Metrics>) -> Self {
+        lock_unpoisoned(metrics).read_active_leases += 1;
+        Self(metrics)
+    }
+}
+
+impl Drop for ReadLeaseGuard<'_> {
+    fn drop(&mut self) {
+        let mut metrics = lock_unpoisoned(self.0);
+        metrics.read_active_leases = metrics.read_active_leases.saturating_sub(1);
     }
 }
 
@@ -220,6 +257,7 @@ impl Backend {
                     let Some(core) = weak.upgrade() else {
                         return Err(StorageError::new("database_unavailable", "Storage writer is stopping").into());
                     };
+                    let _gate = core.gate.acquire(deadline)?;
                     let connection = lock_unpoisoned(&core.writer);
                     core.fastpath.as_ref().expect("selected fastpath").snapshot(&connection, deadline)
                 }))
@@ -491,7 +529,7 @@ impl BackendCore {
         deadline: Instant,
     ) -> Result<T, StorageError> {
         let connection = self.acquire_reader()?;
-        lock_unpoisoned(&self.metrics).read_active_leases += 1;
+        let lease_guard = ReadLeaseGuard::enter(&self.metrics);
         let _search_scope = crate::search::QueryScope::enter(&self.search, deadline);
         arm_deadline(&connection, deadline);
         let result = (|| -> OpResult<T> {
@@ -505,8 +543,8 @@ impl BackendCore {
         if rollback_ok {
             self.release_reader(connection);
         }
+        drop(lease_guard);
         let mut metrics = lock_unpoisoned(&self.metrics);
-        metrics.read_active_leases -= 1;
         match result {
             Ok(value) => {
                 metrics.queries += 1;
@@ -548,6 +586,10 @@ impl BackendCore {
                     )
                     .into());
                 }
+                // Disarm the SQLite progress handler immediately before COMMIT
+                // so WAL autocheckpoint / commit finalization cannot be
+                // interrupted mid-commit by a deadline tick.
+                disarm(&connection);
                 committing = true;
                 connection.execute_batch("COMMIT")?;
                 Ok(value)
@@ -658,12 +700,15 @@ impl BackendCore {
         if *lock_unpoisoned(&self.closed) {
             return Err(StorageError::retryable("database_unavailable", "Storage writer is stopping", 100));
         }
-        if let Err(error) = self.gate.acquire(deadline) {
-            lock_unpoisoned(&self.metrics).cancelled_before_start += 1;
-            return Err(error);
-        }
+        let gate_guard = match self.gate.acquire(deadline) {
+            Ok(guard) => guard,
+            Err(error) => {
+                lock_unpoisoned(&self.metrics).cancelled_before_start += 1;
+                return Err(error);
+            }
+        };
         let result = self.transaction(&transactional, deadline, transaction_timeout_s, receipt_required);
-        self.gate.release();
+        drop(gate_guard);
         if result.is_ok() {
             if let Some(fastpath) = &self.fastpath {
                 fastpath.notify();
@@ -776,6 +821,7 @@ impl BackendCore {
             }
         });
         if let Some(fastpath) = &self.fastpath {
+            let _gate = self.gate.acquire(deadline)?;
             let connection = lock_unpoisoned(&self.writer);
             return fastpath
                 .backup(&connection, &self.config.data_dir, project_root, deadline)
@@ -789,7 +835,9 @@ impl BackendCore {
             project_root,
             deadline,
         );
-        self.release_reader(connection);
+        if connection.is_autocommit() {
+            self.release_reader(connection);
+        }
         result.map_err(|failure| map_failure(failure, Instant::now() >= deadline))
     }
 
@@ -838,12 +886,51 @@ mod writer_gate_tests {
     fn abandoned_tickets_are_private_to_one_authority() {
         let first = gate();
         let second = gate();
-        assert_eq!(first.acquire(Instant::now()).unwrap(), 0);
-        assert_eq!(second.acquire(Instant::now()).unwrap(), 0);
+        let g1 = first.acquire(Instant::now()).unwrap();
+        assert_eq!(g1.ticket(), 0);
+        let g2 = second.acquire(Instant::now()).unwrap();
+        assert_eq!(g2.ticket(), 0);
         assert!(first.acquire(Instant::now()).is_err());
-        second.release();
-        assert_eq!(second.acquire(Instant::now()).unwrap(), 1);
-        first.release();
-        assert_eq!(first.acquire(Instant::now()).unwrap(), 2);
+        drop(g2);
+        let g2_next = second.acquire(Instant::now()).unwrap();
+        assert_eq!(g2_next.ticket(), 1);
+        drop(g2_next);
+        drop(g1);
+        let g1_next = first.acquire(Instant::now()).unwrap();
+        assert_eq!(g1_next.ticket(), 2);
+        drop(g1_next);
+    }
+
+    #[test]
+    fn writer_gate_guard_releases_on_panic_unwind() {
+        let g = gate();
+        let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _guard = g.acquire(Instant::now() + Duration::from_secs(1)).unwrap();
+            panic!("simulated panic while holding WriterGate");
+        }));
+        assert!(res.is_err());
+        let next =
+            g.acquire(Instant::now() + Duration::from_secs(1)).expect("WriterGate must not deadlock after panic");
+        assert_eq!(next.ticket(), 1);
+    }
+
+    #[test]
+    fn read_lease_guard_decrements_on_panic_unwind() {
+        let metrics = Mutex::new(Metrics {
+            queries: 0,
+            query_failures: 0,
+            commands: 0,
+            command_failures: 0,
+            transaction_retries: 0,
+            cancelled_before_start: 0,
+            read_active_leases: 0,
+        });
+        let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _guard = ReadLeaseGuard::enter(&metrics);
+            assert_eq!(lock_unpoisoned(&metrics).read_active_leases, 1);
+            panic!("simulated panic while holding read lease");
+        }));
+        assert!(res.is_err());
+        assert_eq!(lock_unpoisoned(&metrics).read_active_leases, 0);
     }
 }

@@ -91,7 +91,7 @@ fn validated_background_delivery_ids(
     if identities.is_empty() {
         return Ok(vec![]);
     }
-    session.lock_key("queue-conversation", &format!("{user_id}:{conv_id}"));
+    session.lock_key("queue-conversation", &format!("{user_id}:{conv_id}"))?;
     let placeholders = vec!["?"; order.len()].join(",");
     let mut args = vec![conv_id.into(), user_id.into()];
     args.extend(order.iter().map(Into::into));

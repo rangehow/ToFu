@@ -1003,7 +1003,7 @@ fn sql_dialect_translator_and_schema_postgres_rendering() {
     );
     assert_eq!(
         translate_sql_for_postgres("SELECT CAST(raw AS BLOB), json_extract(arr, '$[2]'), json_valid(doc), json_type(doc) FROM t WHERE path GLOB ?"),
-        "SELECT convert_to(CAST(raw AS TEXT), 'UTF8'), ((arr)::jsonb -> 2), ((doc) IS NOT NULL), jsonb_typeof((doc)::jsonb) FROM t WHERE path ~ ('^' || replace(replace(regexp_replace($1, '([.^$+(){}|\\[\\]\\\\])', '\\\\\\1', 'g'), '*', '.*'), '?', '.') || '$')"
+        "SELECT convert_to(CAST(raw AS TEXT), 'UTF8'), ((arr)::jsonb -> 2), ((doc) IS NOT NULL AND CAST((doc) AS TEXT) IS JSON), jsonb_typeof((doc)::jsonb) FROM t WHERE path ~ ('(?s)^' || replace(replace(replace(regexp_replace($1, '([.^$+(){}|\\\\])', '\\\\\\1', 'g'), '[!', '[^'), '*', '.*'), '?', '.') || '$')"
     );
     assert_eq!(
         translate_sql_for_postgres("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"),
@@ -2182,4 +2182,333 @@ fn pg_backend_cross_replica_listen_notify_wakes_peer_immediately_and_recovers_on
     replica_a.close();
     replica_b.close();
     assert!(close_start.elapsed() < Duration::from_secs(1), "PgBackend::close() stalled waiting on LISTEN thread");
+}
+
+#[test]
+fn pg_lock_key_propagates_retryable_lock_errors_into_rollback_and_retry() {
+    let lock_calls = Arc::new(AtomicUsize::new(0));
+    let rollbacks = Arc::new(AtomicUsize::new(0));
+    let commits = Arc::new(AtomicUsize::new(0));
+    let lock_calls_h = Arc::clone(&lock_calls);
+    let rollbacks_h = Arc::clone(&rollbacks);
+    let commits_h = Arc::clone(&commits);
+
+    let srv = MockPgServer::start(
+        MockAuth::Trust,
+        MockTls::Reject,
+        Arc::new(move |sql, _params, tx| {
+            let trimmed = sql.trim();
+            let upper = trimmed.to_ascii_uppercase();
+            if upper == "SELECT 1 AS READY" {
+                return MockReply::single_row(vec![("ready", OID_INT8, 0)], vec![Some(b"1".to_vec())]);
+            }
+            if upper.starts_with("BEGIN") {
+                *tx = b'T';
+                return MockReply::ok_tag("BEGIN");
+            }
+            if upper == "ROLLBACK" {
+                rollbacks_h.fetch_add(1, Ordering::SeqCst);
+                *tx = b'I';
+                return MockReply::ok_tag("ROLLBACK");
+            }
+            if upper == "COMMIT" {
+                commits_h.fetch_add(1, Ordering::SeqCst);
+                *tx = b'I';
+                return MockReply::ok_tag("COMMIT");
+            }
+            if trimmed.contains("current_setting('fsync')") {
+                return MockReply::single_row(
+                    vec![
+                        ("fsync", OID_TEXT, 0),
+                        ("synchronous_commit", OID_TEXT, 0),
+                        ("full_page_writes", OID_TEXT, 0),
+                        ("data_checksums", OID_TEXT, 0),
+                        ("max_connections", OID_INT8, 0),
+                        ("in_recovery", OID_BOOL, 0),
+                    ],
+                    vec![
+                        Some(b"on".to_vec()),
+                        Some(b"on".to_vec()),
+                        Some(b"on".to_vec()),
+                        Some(b"on".to_vec()),
+                        Some(b"100".to_vec()),
+                        Some(b"f".to_vec()),
+                    ],
+                );
+            }
+            if trimmed.contains("FROM storage_meta") && trimmed.contains("meta_key") {
+                return MockReply::single_row(
+                    vec![("meta_value", OID_TEXT, 0)],
+                    vec![Some(schema::contract().version.to_string().into_bytes())],
+                );
+            }
+            if trimmed.contains("set_config(") {
+                return MockReply::single_row(vec![("set_config", OID_TEXT, 0)], vec![Some(b"5000".to_vec())]);
+            }
+            if trimmed.contains("pg_advisory_xact_lock") {
+                let attempt = lock_calls_h.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    // Simulate lock timeout (55P03): transaction enters failed state `E`.
+                    // If `lock_key` swallowed this error, subsequent SQL would hit non-retryable `25P02`!
+                    *tx = b'E';
+                    return MockReply::err("55P03", "canceling statement due to lock timeout");
+                }
+                return MockReply::single_row(vec![("locked", OID_TEXT, 0)], vec![None]);
+            }
+            if *tx == b'E' {
+                return MockReply::err(
+                    "25P02",
+                    "current transaction is aborted, commands ignored until end of transaction block",
+                );
+            }
+            MockReply::single_row(vec![("ok", OID_INT8, 0)], vec![Some(b"1".to_vec())])
+        }),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = PgBackendConfig {
+        data_dir: dir.path().to_path_buf(),
+        dsn: format!("postgres://u@127.0.0.1:{}/db?sslmode=disable", srv.port),
+        allow_schema_migration: false,
+        read_pool_size: 1,
+        write_pool_size: 1,
+        rpc_capacity: 4,
+        transaction_timeout_s: 5.0,
+        turn_projection_cache_mib: 16,
+        max_lifetime_s: 900.0,
+        idle_lifetime_s: 60.0,
+    };
+    let backend = PgBackend::start(cfg).unwrap();
+    let result = backend
+        .command(
+            "test.lock.retry",
+            "digest-lock-retry",
+            None,
+            &|session| {
+                session.lock_key("queue-conversation", "11:conv-lock")?;
+                let row = session.fetch_one("SELECT 1 AS ok", &[])?.expect("row after lock");
+                Ok(json!({"ok": row.int("ok")?}))
+            },
+            Instant::now() + Duration::from_secs(5),
+            false,
+            None,
+        )
+        .expect("lock_key 55P03 must roll back and retry cleanly instead of failing with 25P02");
+    assert_eq!(result, json!({"ok": 1}));
+    assert_eq!(lock_calls.load(Ordering::SeqCst), 2);
+    assert!(rollbacks.load(Ordering::SeqCst) >= 1);
+    assert_eq!(commits.load(Ordering::SeqCst), 1);
+    backend.close();
+}
+
+#[test]
+fn pg_pool_raii_lease_unwind_immediate_surplus_eviction_and_wire_safety() {
+    // 1. `channel_binding=require` and unknown values fail closed.
+    let cb_req = PgConfig::parse_dsn("postgres://u@127.0.0.1:5432/db?channel_binding=require").unwrap_err();
+    assert!(cb_req.message().contains("channel_binding=require"), "{cb_req}");
+    let cb_bad = PgConfig::parse_dsn("postgres://u@127.0.0.1:5432/db?channel_binding=bogus").unwrap_err();
+    assert!(cb_bad.message().contains("channel_binding"), "{cb_bad}");
+    assert!(PgConfig::parse_dsn("postgres://u@127.0.0.1:5432/db?channel_binding=prefer").is_ok());
+
+    // 2. Dialect regressions: E'...' strings with escaped quotes, GLOB with multiline/char classes, json_valid.
+    assert_eq!(
+        translate_sql_for_postgres(r#"SELECT json_extract(doc, '$.a'), E'don\'t ? break' FROM t WHERE x = ?"#),
+        r#"SELECT ((doc)::jsonb #>> '{a}'), E'don\'t ? break' FROM t WHERE x = $1"#
+    );
+    let glob_sql = translate_sql_for_postgres("SELECT 1 FROM t WHERE name GLOB '[0-9][!a-z]*'");
+    assert!(glob_sql.contains("'(?s)^'"), "GLOB must enable dotall (?s): {glob_sql}");
+    assert!(glob_sql.contains("'[!', '[^'"), "GLOB must translate [! to [^: {glob_sql}");
+    assert!(!glob_sql.contains("\\["), "GLOB must preserve bracket character classes: {glob_sql}");
+    assert_eq!(
+        translate_sql_for_postgres("SELECT json_valid(payload) FROM t"),
+        "SELECT ((payload) IS NOT NULL AND CAST((payload) AS TEXT) IS JSON) FROM t"
+    );
+
+    // 3. `PgPool`: RAII `PgLease` `Drop` decrements `active` on panic unwind AND
+    //    `release` immediately retires idle connections above `idle_reuse_hint`.
+    let srv = MockPgServer::start(
+        MockAuth::Trust,
+        MockTls::Reject,
+        Arc::new(|sql, _, _| {
+            if sql.trim().eq_ignore_ascii_case("SELECT 1") {
+                MockReply::single_row(vec![("v", OID_INT8, 0)], vec![Some(b"1".to_vec())])
+            } else {
+                MockReply::ok_tag("OK")
+            }
+        }),
+    );
+    let cfg = PgConfig::parse_dsn(&format!("postgres://u@127.0.0.1:{}/db?sslmode=disable", srv.port)).unwrap();
+    let pool = PgPool::new(cfg, 1, Duration::from_secs(600), Duration::from_secs(60));
+
+    // Acquire 3 concurrent leases (above idle_reuse_hint = 1), then release all 3.
+    let l1 = pool.acquire(Instant::now() + Duration::from_secs(2)).unwrap();
+    let l2 = pool.acquire(Instant::now() + Duration::from_secs(2)).unwrap();
+    let l3 = pool.acquire(Instant::now() + Duration::from_secs(2)).unwrap();
+    assert_eq!(pool.metrics()["active_leases"], 3);
+    drop(l1);
+    drop(l2);
+    drop(l3);
+    let stats = pool.metrics();
+    assert_eq!(stats["active_leases"], 0);
+    assert_eq!(
+        stats["pool_available"], 1,
+        "surplus idle connections above idle_reuse_hint=1 must retire immediately: {stats}"
+    );
+
+    // Panic while holding a `PgLease` must still return `active` to 0 so `close()` never deadlocks.
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _lease = pool.acquire(Instant::now() + Duration::from_secs(2)).unwrap();
+        panic!("simulated panic holding PgLease");
+    }));
+    assert!(panic_res.is_err());
+    assert_eq!(pool.metrics()["active_leases"], 0);
+    let close_start = Instant::now();
+    pool.close();
+    assert!(close_start.elapsed() < Duration::from_secs(1), "PgPool::close() deadlocked after PgLease panic");
+}
+
+#[test]
+fn pg_connection_clears_notices_per_query_and_pg_queue_reap_uses_update_returning() {
+    // 1. Notices emitted during query 1 must be cleared before query 2.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).unwrap();
+        let len = i32::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len - 4];
+        stream.read_exact(&mut body).unwrap();
+        send_pg(&mut stream, b'R', &0i32.to_be_bytes()).unwrap();
+        send_ready(&mut stream, b'I').unwrap();
+
+        // Query 1: emit NoticeResponse ('N') + CommandComplete + ReadyForQuery.
+        let (tag1, _) = read_frontend_msg(&mut stream).unwrap().unwrap();
+        assert_eq!(tag1, b'Q');
+        let mut notice = Vec::new();
+        notice.push(b'M');
+        notice.extend_from_slice(b"first query notice\0");
+        notice.push(0);
+        send_pg(&mut stream, b'N', &notice).unwrap();
+        send_command_complete(&mut stream, "SELECT 0").unwrap();
+        send_ready(&mut stream, b'I').unwrap();
+
+        // Query 2: no notices.
+        let (tag2, _) = read_frontend_msg(&mut stream).unwrap().unwrap();
+        assert_eq!(tag2, b'Q');
+        send_command_complete(&mut stream, "SELECT 0").unwrap();
+        send_ready(&mut stream, b'I').unwrap();
+    });
+
+    let mut conn = PgConnection::connect_dsn(&format!("postgres://u@127.0.0.1:{port}/db?sslmode=disable")).unwrap();
+    conn.simple_query("SELECT 1").unwrap();
+    assert_eq!(conn.notices, vec!["first query notice".to_owned()]);
+    conn.simple_query("SELECT 2").unwrap();
+    assert!(conn.notices.is_empty(), "notices must be cleared at the start of the next query: {:?}", conn.notices);
+    drop(conn);
+    srv.join().unwrap();
+
+    // 2. `queue.reap` on Postgres executes atomic `UPDATE ... RETURNING user_id, conv_id`.
+    let observed_sql = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observed_sql_h = Arc::clone(&observed_sql);
+    let reap_srv = MockPgServer::start(
+        MockAuth::Trust,
+        MockTls::Reject,
+        Arc::new(move |sql, _params, _tx| {
+            observed_sql_h.lock().unwrap().push(sql.to_owned());
+            if sql.contains("UPDATE storage_queue_items") && sql.contains("RETURNING user_id, conv_id") {
+                MockReply {
+                    cols: vec![("user_id".into(), OID_INT8, 0), ("conv_id".into(), OID_TEXT, 0)],
+                    rows: vec![
+                        vec![Some(b"11".to_vec()), Some(b"conv-b".to_vec())],
+                        vec![Some(b"11".to_vec()), Some(b"conv-a".to_vec())],
+                        vec![Some(b"11".to_vec()), Some(b"conv-a".to_vec())],
+                    ],
+                    tag: "UPDATE 3".into(),
+                    error: None,
+                }
+            } else {
+                MockReply::ok_tag("SELECT 0")
+            }
+        }),
+    );
+    let mut reap_conn =
+        PgConnection::connect_dsn(&format!("postgres://u@127.0.0.1:{}/db?sslmode=disable", reap_srv.port)).unwrap();
+    let session = Session::new_postgres(&mut reap_conn, "reap-test", None, true);
+    let reap_op = &tofu_sql_authority::ops::registry()["queue.reap"];
+    let res = (reap_op.handler)(&session, json!({"now_ms": 1000}).as_object().unwrap()).unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["conversations"], json!([{"userId": 11, "convId": "conv-a"}, {"userId": 11, "convId": "conv-b"}]));
+    let sqls = observed_sql.lock().unwrap();
+    assert_eq!(sqls.len(), 1, "PG queue.reap must be a single atomic UPDATE ... RETURNING statement: {sqls:?}");
+    assert!(sqls[0].contains("UPDATE storage_queue_items") && sqls[0].contains("RETURNING user_id, conv_id"));
+}
+
+#[test]
+fn pg_server_stop_unblocks_accept_and_health_omits_sqlite_only_capabilities() {
+    let pg = start_stateful_mock_pg("on", Some(schema::contract().version));
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = PgBackendConfig {
+        data_dir: dir.path().to_path_buf(),
+        dsn: format!("postgres://u@127.0.0.1:{}/db?sslmode=disable", pg.port),
+        allow_schema_migration: false,
+        read_pool_size: 1,
+        write_pool_size: 1,
+        rpc_capacity: 4,
+        transaction_timeout_s: 5.0,
+        turn_projection_cache_mib: 16,
+        max_lifetime_s: 900.0,
+        idle_lifetime_s: 60.0,
+    };
+    let backend = Arc::new(PgBackend::start(cfg).unwrap());
+    let token = "y".repeat(48);
+    let server = Server::new_postgres(Arc::clone(&backend), token.clone(), false);
+    let listener = Server::bind().unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_thread = {
+        let s = Arc::clone(&server);
+        thread::spawn(move || s.serve(listener))
+    };
+
+    // 1. PG `system.health` omits SQLite-only capabilities.
+    let health = rpc_call(port, &token, json!({"request_id": "h1", "kind": "health", "operation": "system.health"}));
+    assert_eq!(health["ok"], true);
+    let health_obj = health["result"].as_object().expect("health result object");
+    for sqlite_only in [
+        tofu_contracts::live_guidance::SQLITE_COORDINATOR_CAPABILITY,
+        tofu_contracts::live_guidance::SQLITE_MANAGED_CAPABILITY,
+        tofu_contracts::pending_guidance::SQLITE_MANAGED_LATE_CAPABILITY,
+        tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY,
+        tofu_contracts::headless_completion_sqlite::CAPABILITY,
+        tofu_contracts::headless_completion_sqlite::EVENTS_CAPABILITY,
+        tofu_contracts::headless_completion_sqlite::STREAM_CAPABILITY,
+        tofu_contracts::headless_completion_sqlite::STOP_CAPABILITY,
+        tofu_contracts::headless_completion_sqlite::FREE_AGENT_CAPABILITY,
+        tofu_contracts::headless_client_sqlite::CAPABILITY,
+    ] {
+        assert!(
+            !health_obj.contains_key(sqlite_only),
+            "PG system.health must not advertise SQLite-only capability {sqlite_only}"
+        );
+    }
+
+    // 2. Invalid account proof / unsupported kind returns `database_protocol_error` (never `"database_invalid"`).
+    let bad_kind = rpc_call(
+        port,
+        &token,
+        json!({"request_id": "h2", "kind": "bogus_kind", "operation": "record.get", "payload": {}}),
+    );
+    assert_eq!(bad_kind["ok"], false);
+    assert_eq!(bad_kind["error"]["code"], "database_protocol_error");
+
+    // 3. `server.stop()` MUST unblock `serve()`'s blocking `accept()` on its own without an external connect!
+    let stop_start = Instant::now();
+    server.stop();
+    srv_thread.join().expect("serve thread joined cleanly");
+    assert!(
+        stop_start.elapsed() < Duration::from_secs(1),
+        "Server::stop() must immediately wake blocking accept(); took {:?}",
+        stop_start.elapsed()
+    );
+    backend.close();
 }

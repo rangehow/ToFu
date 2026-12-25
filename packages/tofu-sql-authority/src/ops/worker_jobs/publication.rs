@@ -62,7 +62,7 @@ impl Publication {
             return fail("database_conflict", "Durable attempt requires a worker claim");
         };
         if self == Self::Record {
-            session.lock_key("worker_job", task_id);
+            session.lock_key("worker_job", task_id)?;
         }
         let row = scoped_job_row(session, task_id, Some(user_id), self != Self::Turn)?;
         let lease = lease_authority(session)?;

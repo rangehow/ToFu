@@ -248,7 +248,7 @@ pub fn turn_compact(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
         let key = format!("{user_id}:{:x}", Sha256::digest(project.as_bytes()));
         // Match record.put's PostgreSQL advisory lock so an absent binding
         // cannot be inserted between the check and the transcript commit.
-        session.lock_key("record", &format!("{namespace}:{key}"));
+        session.lock_key("record", &format!("{namespace}:{key}"))?;
         if session
             .fetch_one(
                 "SELECT 1 AS present FROM storage_records WHERE namespace=? AND record_key=?",
@@ -399,6 +399,7 @@ pub fn turn_compact(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
         }
     }
     prune_turn_tombstones(session, now)?;
+    super::ledger::reset_main_frame_if_present(session, &conv_id, user_id, now)?;
     let summary_row = session
         .fetch_one("SELECT * FROM storage_conversation_turns WHERE turn_id=?", &params![summary_turn_id])?
         .ok_or_else(|| StorageError::new("database_integrity", "Inserted compaction summary turn disappeared"))?;
@@ -432,6 +433,7 @@ pub fn turn_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Value> 
     let now = now_ms();
     let deleted = delete_turn_row_set(session, &conv_id, user_id, &rows, now)?;
     prune_turn_tombstones(session, now)?;
+    super::ledger::reset_main_frame_if_present(session, &conv_id, user_id, now)?;
     session.execute(
         "UPDATE storage_conversations SET rev=rev+1, updated_at_ms=? WHERE id=? AND user_id=?",
         &params![now, conv_id.clone(), user_id],

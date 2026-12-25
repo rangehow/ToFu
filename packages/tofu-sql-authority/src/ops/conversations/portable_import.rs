@@ -550,7 +550,7 @@ fn resolve_documents(
             doc
         } else {
             let (doc_id, stored_name) = &verified[sha];
-            session.lock_key("knowledge.document", &format!("{user_id}:{doc_id}"));
+            session.lock_key("knowledge.document", &format!("{user_id}:{doc_id}"))?;
             let mut query = Map::new();
             query.insert("user_id".into(), Value::from(user_id));
             query.insert("sha256".into(), Value::String(sha.clone()));
@@ -670,7 +670,7 @@ pub(super) fn conversation_portable_import(session: &Session<'_>, payload: &Payl
         chats.push(ParsedChat { conv_id, title, provenance: prov, messages });
     }
     for conv_id in &lock_order {
-        session.lock_key("conversation", &format!("{user_id}:{conv_id}"));
+        session.lock_key("conversation", &format!("{user_id}:{conv_id}"))?;
     }
     let mut inserted_indices: Vec<usize> = Vec::new();
     let mut inserted: Vec<String> = Vec::new();

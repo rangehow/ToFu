@@ -204,7 +204,7 @@ fn worker_job_enqueue_owned(
         "taskKind": task_kind,
         "payload": payload,
     }))?));
-    session.lock_key("worker_job_idempotency", &format!("{user_id}:{task_id}"));
+    session.lock_key("worker_job_idempotency", &format!("{user_id}:{task_id}"))?;
     let existing = session.fetch_one(
         "SELECT request_digest FROM storage_worker_jobs WHERE user_id = ? AND idempotency_key = ?",
         &params![user_id, task_id],

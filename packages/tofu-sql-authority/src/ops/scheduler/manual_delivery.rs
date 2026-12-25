@@ -21,7 +21,7 @@ pub(super) fn deliver(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     };
     let task_id = task_id(payload)?;
     let owner = owner(payload)?;
-    session.lock_key("scheduler_task", &task_id);
+    session.lock_key("scheduler_task", &task_id)?;
     let task = scheduler_get(session, payload)?;
     if task.is_null() {
         return Ok(json!({"outcome":"missing"}));

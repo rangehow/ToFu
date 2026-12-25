@@ -664,16 +664,32 @@ mod tests {
     #[test]
     fn synthetic_gate_snapshot_is_not_a_terminal_settlement() {
         let busy = RestartTriggerObservation::combine(FrontDoorProof::Unknown, Some(3));
-        let deadline = await_restart_quiescence("test", "manager", 0.01, Duration::from_millis(1), || RestartProbe::Observed(busy.clone()));
+        let deadline =
+            await_restart_quiescence("test", "manager", 0.01, Duration::from_millis(1), || {
+                RestartProbe::Observed(busy.clone())
+            });
         assert_eq!(deadline.outcome, "deadline");
         let message = deadline_diagnostic(&deadline);
-        assert!(message.contains("3 live attempt(s) in the last gate snapshot"), "{message}");
+        assert!(
+            message.contains("3 live attempt(s) in the last gate snapshot"),
+            "{message}"
+        );
         assert!(message.contains("not a settlement count"), "{message}");
         assert!(!message.contains("explicitly force-settling"), "{message}");
-        assert_eq!(deadline.to_json()["settlement"], "live_attempts_force_settled");
+        assert_eq!(
+            deadline.to_json()["settlement"],
+            "live_attempts_force_settled"
+        );
 
-        let mut observations = [busy, RestartTriggerObservation::combine(FrontDoorProof::Unknown, Some(0))].into_iter();
-        let quiet = await_restart_quiescence("test", "manager", 1.0, Duration::from_millis(1), || RestartProbe::Observed(observations.next().unwrap()));
+        let mut observations = [
+            busy,
+            RestartTriggerObservation::combine(FrontDoorProof::Unknown, Some(0)),
+        ]
+        .into_iter();
+        let quiet =
+            await_restart_quiescence("test", "manager", 1.0, Duration::from_millis(1), || {
+                RestartProbe::Observed(observations.next().unwrap())
+            });
         assert_eq!(quiet.outcome, "quiet");
         assert_eq!(quiet.in_flight_at_release, Some(0));
         assert_eq!(quiet.to_json()["settlement"], "planned_restart");

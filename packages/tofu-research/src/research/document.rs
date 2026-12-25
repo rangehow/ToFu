@@ -2644,9 +2644,6 @@ pub fn parse_xy_csv(text: &str) -> Vec<(String, f64, f64)> {
 mod tests {
     use super::*;
 
-    /// TeX's default `max_print_line` column width used by real `.log` files.
-    const TEX_MAX_PRINT_LINE: usize = 79;
-
     fn digits_key(len: usize) -> String {
         "0123456789".chars().cycle().take(len).collect()
     }
@@ -2663,14 +2660,14 @@ mod tests {
     }
 
     /// Wrap a logical TeX log line exactly as TeX does at `max_print_line`
-    /// (every 79 columns, without preferring spaces).
-    fn wrap_tex_line(line: &str) -> String {
+    /// (every `width` bytes, without preferring spaces).
+    fn wrap_tex_line(width: usize, line: &str) -> String {
         let mut wrapped = String::new();
         let mut start = 0usize;
-        while start + TEX_MAX_PRINT_LINE < line.len() {
-            wrapped.push_str(&line[start..start + TEX_MAX_PRINT_LINE]);
+        while start + width < line.len() {
+            wrapped.push_str(&line[start..start + width]);
             wrapped.push('\n');
-            start += TEX_MAX_PRINT_LINE;
+            start += width;
         }
         wrapped.push_str(&line[start..]);
         wrapped
@@ -3432,88 +3429,262 @@ Latency is 12.3 ms.
         assert_eq!(parsed["clean"], false);
     }
 
+    fn expected_shape_keys(lengths: &[usize]) -> Vec<String> {
+        let mut keys = Vec::new();
+        for &len in lengths {
+            keys.push(digits_key(len));
+            keys.push(author_year_key(len));
+        }
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn compile_log_parser_rejoins_real_natbib_max_print_line_100_keys() {
+        let log =
+            include_str!("../../tests/fixtures/compile_logs/pdflatex_natbib_max_print_line_100.log.txt");
+        let lengths = [
+            1usize, 13, 36, 45, 46, 53, 54, 60, 62, 66, 67, 74, 75, 80, 95,
+        ];
+        assert!(log.contains(&format!("{}\n", &digits_key(80)[..74])));
+        assert!(log.contains(&format!("{}\n", &digits_key(80)[..66])));
+        for key in [digits_key(62), author_year_key(62)] {
+            assert!(log.contains(&format!(
+                "Package natbib Warning: Citation `{key}' on\n page 1 undefined"
+            )));
+        }
+        let expected = expected_shape_keys(&lengths);
+        for key in [
+            digits_key(60),
+            author_year_key(60),
+            digits_key(80),
+            author_year_key(80),
+            digits_key(95),
+            author_year_key(95),
+        ] {
+            assert!(expected.contains(&key));
+        }
+        let parsed = parse_compile_logs(log, None, None);
+        assert_eq!(string_list(&parsed["undefined_references"]), expected);
+        assert_eq!(string_list(&parsed["undefined_citations"]), expected);
+        assert_eq!(parsed["clean"], false);
+        assert_eq!(parsed["parse_uncertain"], false);
+    }
+
+    #[test]
+    fn compile_log_parser_rejoins_real_natbib_max_print_line_60_keys() {
+        let log =
+            include_str!("../../tests/fixtures/compile_logs/pdflatex_natbib_max_print_line_60.log.txt");
+        let lengths = [1usize, 5, 6, 13, 14, 26, 27, 34, 35, 45, 60, 62, 80, 95];
+        assert!(log.contains(&format!("{}\n", &digits_key(80)[..34])));
+        assert!(log.contains(&format!("{}\n", &digits_key(80)[..26])));
+        let expected = expected_shape_keys(&lengths);
+        let parsed = parse_compile_logs(log, None, None);
+        assert_eq!(string_list(&parsed["undefined_references"]), expected);
+        assert_eq!(string_list(&parsed["undefined_citations"]), expected);
+        assert_eq!(parsed["clean"], false);
+        assert_eq!(parsed["parse_uncertain"], false);
+    }
+
+    #[test]
+    fn compile_log_parser_rejoins_warnings_at_arbitrary_max_print_line_widths() {
+        for width in [60usize, 66, 79, 100, 120, 200] {
+            let mut log = String::from("This is pdfTeX, Version 3.141592653\n");
+            let mut expected_refs = Vec::new();
+            let mut expected_cites = Vec::new();
+            for (is_cite, key) in [
+                (false, digits_key(60)),
+                (false, author_year_key(80)),
+                (false, digits_key(95)),
+                (true, digits_key(60)),
+                (true, author_year_key(80)),
+                (true, digits_key(95)),
+            ] {
+                let msg = if is_cite {
+                    expected_cites.push(key.clone());
+                    format!(
+                        "Package natbib Warning: Citation `{key}' on page 1 undefined on input line 5."
+                    )
+                } else {
+                    expected_refs.push(key.clone());
+                    format!(
+                        "LaTeX Warning: Reference `{key}' on page 1 undefined on input line 4."
+                    )
+                };
+                log.push_str(&wrap_tex_line(width, &msg));
+                log.push('\n');
+            }
+            let duplicate_key = author_year_key(70);
+            log.push_str(&wrap_tex_line(
+                width,
+                &format!("LaTeX Warning: Label `{duplicate_key}' multiply defined."),
+            ));
+            log.push('\n');
+            expected_refs.sort();
+            expected_cites.sort();
+            let parsed = parse_compile_logs(&log, None, None);
+            assert_eq!(
+                string_list(&parsed["undefined_references"]),
+                expected_refs,
+                "refs at width {width}"
+            );
+            assert_eq!(
+                string_list(&parsed["undefined_citations"]),
+                expected_cites,
+                "cites at width {width}"
+            );
+            assert_eq!(
+                string_list(&parsed["duplicate_labels"]),
+                vec![duplicate_key],
+                "duplicate labels at width {width}"
+            );
+            assert_eq!(parsed["parse_uncertain"], false, "width {width}");
+        }
+    }
+
     #[test]
     fn compile_log_parser_reports_only_final_pass_wrapped_warnings() {
-        let log =
-            include_str!("../../tests/fixtures/compile_logs/latexmk_partial_long_keys.log.txt");
-        let resolved_ref = format!("sec:{}", author_year_key(37));
-        let resolved_ref_long = format!("sec:{}", author_year_key(91));
-        let resolved_cite = digits_key(41);
-        let resolved_cite_long = digits_key(95);
-        let missing_ref = format!("miss:{}", author_year_key(55));
-        let missing_cite = format!("ghost{}", digits_key(55));
-        assert_eq!(missing_ref.len(), 60);
-        assert_eq!(missing_cite.len(), 60);
-        let final_pos = log.rfind("This is pdfTeX").expect("final pass banner");
-        let early = &log[..final_pos];
-        let final_pass = &log[final_pos..];
-        for (kind, key) in [
-            ("Reference", &resolved_ref),
-            ("Reference", &resolved_ref_long),
-            ("Citation", &resolved_cite),
-            ("Citation", &resolved_cite_long),
+        for (log, width) in [
+            (
+                include_str!(
+                    "../../tests/fixtures/compile_logs/latexmk_partial_long_keys.log.txt"
+                ),
+                79usize,
+            ),
+            (
+                include_str!(
+                    "../../tests/fixtures/compile_logs/latexmk_max_print_line_100_partial.log.txt"
+                ),
+                100usize,
+            ),
         ] {
-            let marker = format!("{kind} `{}", &key[..20]);
-            assert!(early.contains(&marker), "early pass must warn {kind} {key}");
+            let resolved_ref = format!("sec:{}", author_year_key(37));
+            let resolved_ref_long = format!("sec:{}", author_year_key(91));
+            let resolved_cite = digits_key(41);
+            let resolved_cite_long = digits_key(95);
+            let missing_ref = format!("miss:{}", author_year_key(55));
+            let missing_cite = format!("ghost{}", digits_key(55));
+            assert_eq!(missing_ref.len(), 60);
+            assert_eq!(missing_cite.len(), 60);
+            let final_pos = log.rfind("This is pdfTeX").expect("final pass banner");
+            let early = &log[..final_pos];
+            let final_pass = &log[final_pos..];
+            for (kind, key) in [
+                ("Reference", &resolved_ref),
+                ("Reference", &resolved_ref_long),
+                ("Citation", &resolved_cite),
+                ("Citation", &resolved_cite_long),
+            ] {
+                let marker = format!("{kind} `{}", &key[..20]);
+                assert!(early.contains(&marker), "early pass must warn {kind} {key}");
+                assert!(
+                    !final_pass.contains(&marker),
+                    "final pass must not warn resolved {kind} {key}"
+                );
+            }
             assert!(
-                !final_pass.contains(&marker),
-                "final pass must not warn resolved {kind} {key}"
+                early.lines().any(|line| line.len() == width
+                    && (line.contains("Warning: Reference `")
+                        || line.contains("Warning: Citation `"))),
+                "width {width}: early pass must contain width-wrapped warnings"
             );
+            if width == 79 {
+                assert!(early.contains("' on\n page"));
+            }
+            assert!(final_pass.contains("Warning: Reference `miss:"));
+            assert!(final_pass.contains("Warning: Citation `ghost"));
+            let parsed = parse_compile_logs(log, None, None);
+            assert_eq!(
+                string_list(&parsed["undefined_references"]),
+                vec![missing_ref],
+                "width {width}"
+            );
+            assert_eq!(
+                string_list(&parsed["undefined_citations"]),
+                vec![missing_cite],
+                "width {width}"
+            );
+            assert_eq!(parsed["clean"], false);
+            assert_eq!(parsed["parse_uncertain"], false, "width {width}");
         }
-        assert!(early.contains("' on\n page"));
-        assert!(final_pass.contains("Warning: Reference `miss:"));
-        assert!(final_pass.contains("Warning: Citation `ghost"));
-        let parsed = parse_compile_logs(log, None, None);
-        assert_eq!(
-            string_list(&parsed["undefined_references"]),
-            vec![missing_ref]
-        );
-        assert_eq!(
-            string_list(&parsed["undefined_citations"]),
-            vec![missing_cite]
-        );
-        assert_eq!(parsed["clean"], false);
     }
 
     #[test]
     fn compile_log_parser_clean_final_pass_ignores_early_wrapped_warnings() {
-        let log =
-            include_str!("../../tests/fixtures/compile_logs/latexmk_resolved_long_keys.log.txt");
-        let final_pos = log.rfind("This is pdfTeX").expect("final pass banner");
-        let early = &log[..final_pos];
-        let final_pass = &log[final_pos..];
-        assert!(early.contains("LaTeX Warning: Reference `"));
-        assert!(early.contains("Warning: Citation `"));
-        assert!(early.contains("' on\n page"));
-        assert!(!final_pass.contains("Warning: Reference `"));
-        assert!(!final_pass.contains("Warning: Citation `"));
-        let parsed = parse_compile_logs(log, None, None);
+        for (log, width) in [
+            (
+                include_str!(
+                    "../../tests/fixtures/compile_logs/latexmk_resolved_long_keys.log.txt"
+                ),
+                79usize,
+            ),
+            (
+                include_str!(
+                    "../../tests/fixtures/compile_logs/latexmk_max_print_line_100_resolved.log.txt"
+                ),
+                100usize,
+            ),
+        ] {
+            let final_pos = log.rfind("This is pdfTeX").expect("final pass banner");
+            let early = &log[..final_pos];
+            let final_pass = &log[final_pos..];
+            assert!(early.contains("LaTeX Warning: Reference `"));
+            assert!(early.contains("Warning: Citation `"));
+            if width == 79 {
+                assert!(early.contains("' on\n page"));
+            }
+            assert!(
+                early.lines().any(|line| line.len() == width
+                    && (line.contains("Warning: Reference `")
+                        || line.contains("Warning: Citation `"))),
+                "width {width}: early pass must contain width-wrapped warnings"
+            );
+            assert!(!final_pass.contains("Warning: Reference `"));
+            assert!(!final_pass.contains("Warning: Citation `"));
+            let parsed = parse_compile_logs(log, None, None);
+            assert_eq!(parsed["clean"], true, "width {width}: {parsed}");
+            assert_eq!(parsed["parse_uncertain"], false, "width {width}");
+            assert!(string_list(&parsed["undefined_references"]).is_empty());
+            assert!(string_list(&parsed["undefined_citations"]).is_empty());
+            assert_eq!(parsed["overfull_count"], 0);
+        }
+
+        // An early pass with a truncated warning must not poison a converged
+        // clean final pass.
+        let converged = "This is pdfTeX, Version 3.141592653\n\
+            LaTeX Warning: Reference `truncated-early-warning\n\
+            This is pdfTeX, Version 3.141592653\n\
+            Output written on main.pdf (1 page, 123 bytes).\n";
+        let parsed = parse_compile_logs(converged, None, None);
         assert_eq!(parsed["clean"], true, "{parsed}");
-        assert!(string_list(&parsed["undefined_references"]).is_empty());
-        assert!(string_list(&parsed["undefined_citations"]).is_empty());
-        assert_eq!(parsed["overfull_count"], 0);
+        assert_eq!(parsed["parse_uncertain"], false, "{parsed}");
     }
 
     #[test]
     fn compile_log_parser_does_not_join_unrelated_or_non_wrapped_lines() {
-        // A complete warning whose text happens to be exactly 79 columns long
-        // must not absorb the following line as a continuation.
-        let complete_key = author_year_key(15);
-        let complete = format!(
-            "LaTeX Warning: Reference `{complete_key}' on page 1 undefined on input line 4."
-        );
-        assert_eq!(complete.len(), TEX_MAX_PRINT_LINE);
-        let log = format!(
-            "This is pdfTeX, Version 3.141592653\n{complete}\n' on page 2 undefined on input line 5.\n"
-        );
-        let parsed = parse_compile_logs(&log, None, None);
-        assert_eq!(
-            string_list(&parsed["undefined_references"]),
-            vec![complete_key]
-        );
+        // A complete warning whose text happens to be exactly `width` columns
+        // long must not absorb the following line as a continuation.
+        for width in [79usize, 100] {
+            let complete_key = author_year_key(width - 64);
+            let complete = format!(
+                "LaTeX Warning: Reference `{complete_key}' on page 1 undefined on input line 4."
+            );
+            assert_eq!(complete.len(), width);
+            let log = format!(
+                "This is pdfTeX, Version 3.141592653\n{complete}\n' on page 2 undefined on input line 5.\n"
+            );
+            let parsed = parse_compile_logs(&log, None, None);
+            assert_eq!(
+                string_list(&parsed["undefined_references"]),
+                vec![complete_key],
+                "width {width}"
+            );
+            assert_eq!(parsed["parse_uncertain"], false, "width {width}");
+        }
 
-        // A warning broken before the TeX 79-column boundary is malformed, not
-        // wrapped: never stitch the next line into the key.
+        // A warning broken before it could be a TeX wrap is malformed, not
+        // wrapped: never stitch the next line into the key, and never call the
+        // log clean while a warning line is unresolved.
         let broken = "This is pdfTeX, Version 3.141592653\n\
                       LaTeX Warning: Reference `short\n\
                       key' on page 1 undefined on input line 4.\n";
@@ -3522,36 +3693,113 @@ Latency is 12.3 ms.
             string_list(&parsed["undefined_references"]).is_empty(),
             "{parsed}"
         );
+        assert_eq!(parsed["parse_uncertain"], true, "{parsed}");
+        assert_eq!(parsed["clean"], false, "{parsed}");
 
-        // A 79-column unrelated line ending in a warning prefix must not absorb
+        // A width-long unrelated line ending in a warning prefix must not absorb
         // the line after it into a fabricated key.
-        let filler = format!("{}LaTeX Warning: Reference `fake", "x".repeat(49));
-        assert_eq!(filler.len(), TEX_MAX_PRINT_LINE);
-        let log = format!(
-            "This is pdfTeX, Version 3.141592653\n{filler}\nreal' on page 1 undefined on input line 4.\n"
-        );
-        let parsed = parse_compile_logs(&log, None, None);
-        assert!(
-            string_list(&parsed["undefined_references"]).is_empty(),
-            "{parsed}"
-        );
+        for width in [79usize, 100] {
+            let filler = format!(
+                "{}LaTeX Warning: Reference `fake",
+                "x".repeat(width - 30)
+            );
+            assert_eq!(filler.len(), width);
+            let log = format!(
+                "This is pdfTeX, Version 3.141592653\n{filler}\nreal' on page 1 undefined on input line 4.\n"
+            );
+            let parsed = parse_compile_logs(&log, None, None);
+            assert!(
+                string_list(&parsed["undefined_references"]).is_empty(),
+                "width {width}: {parsed}"
+            );
+        }
 
-        // Adjacent wrapped warnings stay separate and preserve exact keys.
-        let key_a = author_year_key(60);
-        let key_b = digits_key(60);
-        let msg_a =
-            format!("LaTeX Warning: Reference `{key_a}' on page 1 undefined on input line 4.");
-        let msg_b = format!(
-            "Package natbib Warning: Citation `{key_b}' on page 1 undefined on input line 5."
-        );
-        let log = format!(
-            "This is pdfTeX, Version 3.141592653\n{}\n{}\n",
-            wrap_tex_line(&msg_a),
-            wrap_tex_line(&msg_b)
-        );
-        let parsed = parse_compile_logs(&log, None, None);
-        assert_eq!(string_list(&parsed["undefined_references"]), vec![key_a]);
-        assert_eq!(string_list(&parsed["undefined_citations"]), vec![key_b]);
+        // Adjacent wrapped warnings stay separate and preserve exact keys at
+        // every width.
+        for width in [60usize, 79, 100] {
+            let key_a = author_year_key(60);
+            let key_b = digits_key(60);
+            let msg_a =
+                format!("LaTeX Warning: Reference `{key_a}' on page 1 undefined on input line 4.");
+            let msg_b = format!(
+                "Package natbib Warning: Citation `{key_b}' on page 1 undefined on input line 5."
+            );
+            let log = format!(
+                "This is pdfTeX, Version 3.141592653\n{}\n{}\n",
+                wrap_tex_line(width, &msg_a),
+                wrap_tex_line(width, &msg_b)
+            );
+            let parsed = parse_compile_logs(&log, None, None);
+            assert_eq!(
+                string_list(&parsed["undefined_references"]),
+                vec![key_a],
+                "width {width}"
+            );
+            assert_eq!(
+                string_list(&parsed["undefined_citations"]),
+                vec![key_b],
+                "width {width}"
+            );
+            assert_eq!(parsed["parse_uncertain"], false, "width {width}");
+        }
+    }
+
+    #[test]
+    fn compile_log_parser_does_not_let_truncated_warning_swallow_next_warning() {
+        for width in [60usize, 79, 100] {
+            let truncated = format!("LaTeX Warning: Reference `{}", "x".repeat(width - 26));
+            assert_eq!(truncated.len(), width);
+            let next_ref =
+                "LaTeX Warning: Reference `real' on page 1 undefined on input line 4.";
+            let next_cite =
+                "Package natbib Warning: Citation `also' on page 1 undefined on input line 5.";
+            let log = format!(
+                "This is pdfTeX, Version 3.141592653\n{truncated}\n{next_ref}\n{next_cite}\n"
+            );
+            let parsed = parse_compile_logs(&log, None, None);
+            assert_eq!(
+                string_list(&parsed["undefined_references"]),
+                vec!["real".to_string()],
+                "width {width}: {parsed}"
+            );
+            assert_eq!(
+                string_list(&parsed["undefined_citations"]),
+                vec!["also".to_string()],
+                "width {width}: {parsed}"
+            );
+            assert_eq!(parsed["parse_uncertain"], true, "width {width}: {parsed}");
+            assert_eq!(parsed["clean"], false, "width {width}: {parsed}");
+        }
+    }
+
+    #[test]
+    fn compile_log_parser_marks_truncated_warning_uncertain_and_never_clean() {
+        let cases = [
+            "This is pdfTeX, Version 3.141592653\n\
+             LaTeX Warning: Reference `cut-off-reference\n"
+                .to_string(),
+            "This is pdfTeX, Version 3.141592653\n\
+             Package natbib Warning: Citation `cut-off-citation"
+                .to_string(),
+            "This is pdfTeX, Version 3.141592653\n\
+             LaTeX Warning: Label `cut-off-label\n"
+                .to_string(),
+            "This is pdfTeX, Version 3.141592653\n\
+             LaTeX Warning: Reference `short\n\
+             not a continuation\n"
+                .to_string(),
+            format!(
+                "This is pdfTeX, Version 3.141592653\nLaTeX Warning: Reference `{}\n\n",
+                "y".repeat(53)
+            ),
+        ];
+        for log in cases {
+            let parsed = parse_compile_logs(&log, None, None);
+            assert_eq!(parsed["parse_uncertain"], true, "{parsed}");
+            assert_eq!(parsed["clean"], false, "{parsed}");
+            assert!(string_list(&parsed["undefined_references"]).is_empty());
+            assert!(string_list(&parsed["undefined_citations"]).is_empty());
+        }
     }
 
     #[test]

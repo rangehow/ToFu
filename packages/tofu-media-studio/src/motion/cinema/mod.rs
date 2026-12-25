@@ -21,6 +21,7 @@ pub mod cadence;
 pub mod compare;
 pub mod compositor;
 pub mod cutlist;
+pub mod finish;
 pub mod flow;
 pub mod forensics;
 pub mod image_ops;
@@ -1219,15 +1220,11 @@ pub fn dispatch_cinema_op(op: &str, payload: &Value) -> Result<Value, String> {
 
         "cinema_audio_analyze" | "audio_analyze" => {
             let audio_path = PathBuf::from(require_str(payload, "audio_path")?);
-            let mode: AudioAnalyzeMode = payload
+            let mode_str = payload
                 .get("mode")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or(AudioAnalyzeMode::Pick);
+                .and_then(Value::as_str)
+                .unwrap_or("pick");
             let fps = payload.get("fps").and_then(Value::as_f64).unwrap_or(24.0);
-            let title_drop_s = payload.get("title_drop_s").and_then(Value::as_f64);
-            let cut_ts: Option<Vec<f64>> = payload
-                .get("cut_timestamps_s")
-                .and_then(|v| serde_json::from_value(v.clone()).ok());
             let ffmpeg_opt = resolve_binary(
                 payload.get("ffmpeg_path").and_then(Value::as_str),
                 "TOFU_FFMPEG_PATH",
@@ -1235,6 +1232,50 @@ pub fn dispatch_cinema_op(op: &str, payload: &Value) -> Result<Value, String> {
             );
             let buf = load_audio_file(&audio_path, ffmpeg_opt.as_deref(), None)
                 .map_err(|e| format!("cinema_audio_analyze failed to load audio: {e}"))?;
+            if mode_str == "fft_bands" {
+                let bands = payload
+                    .get("bands")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize)
+                    .unwrap_or(28);
+                let total_frames = payload
+                    .get("total_frames")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize);
+                let val = finish::extract_frame_fft_bands(&buf, fps, bands, total_frames);
+                if let Some(out_json) = payload
+                    .get("out_json")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let out_path = PathBuf::from(out_json);
+                    if let Some(parent) = out_path.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed to create out_json dir: {e}"))?;
+                    }
+                    let encoded = serde_json::to_vec(&val)
+                        .map_err(|e| format!("failed to encode fft json: {e}"))?;
+                    std::fs::write(&out_path, encoded)
+                        .map_err(|e| format!("failed to write fft json: {e}"))?;
+                    return Ok(json!({
+                        "ok": true,
+                        "mode": "fft_bands",
+                        "fps": val["fps"],
+                        "bands": val["bands"],
+                        "frames": val["frames"],
+                        "out_json": out_path.to_string_lossy(),
+                    }));
+                }
+                return Ok(val);
+            }
+            let mode: AudioAnalyzeMode = payload
+                .get("mode")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or(AudioAnalyzeMode::Pick);
+            let title_drop_s = payload.get("title_drop_s").and_then(Value::as_f64);
+            let cut_ts: Option<Vec<f64>> = payload
+                .get("cut_timestamps_s")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
             Ok(analyze_audio_buffer(
                 &buf,
                 mode,

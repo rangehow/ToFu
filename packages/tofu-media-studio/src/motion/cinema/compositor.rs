@@ -34,12 +34,13 @@ pub use super::compare::{
 };
 use super::cutlist::{
     validate_cutlist, CinemaCutList, CreditWatermarkSpec, CurvedTitleSpec, CutShot, LowerThirdSpec,
-    ShotModality, ShotTransition, TitleInk,
+    ShotModality, TitleInk,
 };
+use super::finish::blend_cinema_transition;
 use super::image_ops::{
-    apply_print_grade, blend_rgb, compose_grid, draw_label, draw_line, draw_polyline,
-    gaussian_blur_gray, glyph_5x7, load_rgb_f32, resize_rgb, save_rgb_f32, scale_rgb_brightness,
-    warp_scale_offset, zoom_about, GrayF32, RgbF32,
+    apply_print_grade, compose_grid, draw_label, draw_line, draw_polyline, gaussian_blur_gray,
+    glyph_5x7, load_rgb_f32, resize_rgb, save_rgb_f32, warp_scale_offset, zoom_about, GrayF32,
+    RgbF32,
 };
 use super::score::{compute_audio_qa, load_audio_file, mix_narration_with_bgm, srt_to_vtt};
 use super::typography::{
@@ -1089,25 +1090,7 @@ fn apply_shot_transition(
         return frame;
     }
     let alpha = (local_idx + 1) as f32 / (tf + 1) as f32;
-    match shot.transition {
-        ShotTransition::Cut => frame,
-        ShotTransition::Crossfade => match prev_tail {
-            Some(prev) if prev.width == frame.width && prev.height == frame.height => {
-                blend_rgb(prev, &frame, alpha)
-            }
-            _ => scale_rgb_brightness(&frame, alpha),
-        },
-        ShotTransition::FadeBlack => match prev_tail {
-            Some(prev) if prev.width == frame.width && prev.height == frame.height => {
-                if alpha < 0.5 {
-                    scale_rgb_brightness(prev, 1.0 - alpha * 2.0)
-                } else {
-                    scale_rgb_brightness(&frame, (alpha - 0.5) * 2.0)
-                }
-            }
-            _ => scale_rgb_brightness(&frame, alpha),
-        },
-    }
+    blend_cinema_transition(prev_tail, &frame, &shot.transition, alpha)
 }
 
 /// Pure-Rust in-memory cut-list renderer (great for unit tests & preview sheets without FFmpeg).

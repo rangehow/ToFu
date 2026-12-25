@@ -804,4 +804,48 @@ mod tests {
             .expect("head + 1 must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
+
+    #[test]
+    fn redirect_hop_transport_failure_after_dispatch_is_not_pre_send() {
+        use crate::engine::tools::web::{http_fetch, WebToolConfig};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let location = format!("http://{closed_addr}/next");
+        thread::spawn(move || {
+            if let Ok((mut socket, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(response.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+        let config = WebToolConfig {
+            allow_private_ips: true,
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let cancel = CancelToken::new();
+        let err = http_fetch(
+            &config,
+            "POST",
+            &format!("http://{addr}/redirect"),
+            &[("content-type".to_owned(), "application/json".to_owned())],
+            Some(b"{}"),
+            false,
+            &cancel,
+        )
+        .expect_err("redirect hop to a closed port must fail");
+        assert!(
+            !err.is_provably_pre_send(),
+            "a failure after the first request was dispatched must not be classified pre-send: {err:?}"
+        );
+        assert!(matches!(err, HttpFetchError::Network(_)), "{err:?}");
+    }
 }

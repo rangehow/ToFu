@@ -20,7 +20,7 @@ use super::inspect::*;
 use super::planner::*;
 use super::probe::*;
 use super::publish::*;
-use super::tests_planner::{healthy_live, sample_graph};
+use super::tests_planner::{healthy_live, sample_graph, spawn_supervisor_inspect_mock};
 use super::verify_live::verify_live_usage;
 use super::*;
 
@@ -305,30 +305,7 @@ fn loopback_http_probes_inspect_live_and_digest_helpers_work_hermetically() {
     assert_eq!(live_manifest, expected_manifest_sha);
 
     let rev = "b".repeat(40);
-    let (sup_url, sup_handle) = spawn_loopback_http(vec![
-        (
-            "200 OK",
-            json!({
-                "ok": true,
-                "identity": "path-replaced",
-                "executable": {"sha256": "5".repeat(64), "published": false}
-            })
-            .to_string(),
-        ),
-        (
-            "200 OK",
-            json!({
-                "workerRuntime": {"sourceRevision": rev},
-                "pid": 4242,
-                "nativeStorageService": {"state": "ready"},
-                "lastRestart": {
-                    "outcome": "spawned", "workerPid": 4242,
-                    "serverBinarySha256": expected_bin_sha, "storageBinarySha256": "9".repeat(64)
-                }
-            })
-            .to_string(),
-        ),
-    ]);
+    let (sup_url, sup_handle) = spawn_supervisor_inspect_mock(&rev, &expected_bin_sha);
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -360,8 +337,13 @@ fn loopback_http_probes_inspect_live_and_digest_helpers_work_hermetically() {
     let snap = inspect_live(root, &srv_url, &sup_url);
     assert_eq!(srv_handle.join().unwrap().len(), 3);
     let sup_paths = sup_handle.join().unwrap();
-    assert_eq!(sup_paths[0], "/health");
-    assert!(sup_paths[1].starts_with("/status?projectPath="));
+    assert!(sup_paths.iter().any(|p| p == "/health"), "{sup_paths:?}");
+    assert!(
+        sup_paths
+            .iter()
+            .any(|p| p.starts_with("/status?projectPath=")),
+        "{sup_paths:?}"
+    );
     assert!(snap.server_up);
     assert_eq!(snap.server_pid, Some(4242));
     assert_eq!(snap.live_boot_id.as_deref(), Some("boot-fresh-1"));
@@ -4119,12 +4101,13 @@ fn prewarmed_generation_is_reused_only_for_clean_matching_runtime_roles() {
 
     // 1. Clean checkout with matching manifest & hashes stages binaries directly.
     assert!(try_reuse_prewarmed_generation(root, &plan, &head));
+    let ship_release = target_dir(root).join("ship/release");
     assert_eq!(
-        sha256_file(&root.join("target/ship/release/tofu-server")).unwrap(),
+        sha256_file(&ship_release.join("tofu-server")).unwrap(),
         srv_sha
     );
     assert_eq!(
-        sha256_file(&root.join("target/ship/release/tofu-sql-authority")).unwrap(),
+        sha256_file(&ship_release.join("tofu-sql-authority")).unwrap(),
         sql_sha
     );
 

@@ -734,3 +734,117 @@ fn ship_plan_rebuilds_frontend_when_disk_manifest_differs_from_release_slot() {
     assert_eq!(restart_some.mode, ShipMode::ReverifyOnly);
     assert!(!restart_some.build.frontend);
 }
+
+#[test]
+fn ship_plan_recognizes_settings_panels_styles_and_frontend_build_scripts_as_frontend_paths() {
+    let graph = sample_graph();
+    let live = healthy_live();
+
+    for path in [
+        "static/settings_panels/general.html",
+        "static/styles.css",
+        "static/project-integration.css",
+        "scripts/compose_frontend_runtime.mjs",
+        "scripts/compose_frontend_styles.mjs",
+        "scripts/build_frontend.mjs",
+        "scripts/gen_i18n_contract.mjs",
+        "scripts/frontend_vendor_assets.mjs",
+        "scripts/compose_settings_panels.mjs",
+    ] {
+        assert!(
+            is_frontend_path(path),
+            "expected is_frontend_path({path:?}) == true"
+        );
+        let plan = compute_ship_plan(&graph, &[path.to_owned()], &live, false, false, false);
+        assert_eq!(
+            plan.mode,
+            ShipMode::FrontendOnly,
+            "{path} should trigger FrontendOnly ship mode, not {:?}",
+            plan.mode
+        );
+        assert!(
+            plan.build.frontend && !plan.build.any_rust(),
+            "{path} should rebuild frontend only; got {:?}",
+            plan.build
+        );
+    }
+
+    // Non-frontend scripts must NOT trigger a frontend rebuild.
+    assert!(!is_frontend_path("scripts/deploy_local.sh"));
+    assert!(!is_frontend_path("scripts/check_chassis_guardrails.mjs"));
+}
+
+pub(super) fn spawn_routed_loopback_http(
+    expected_requests: usize,
+    routes: Vec<(&'static str, &'static str, String)>,
+) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut seen_paths = Vec::with_capacity(expected_requests);
+        for _ in 0..expected_requests {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let path = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+            let mut header = String::new();
+            loop {
+                header.clear();
+                let n = reader.read_line(&mut header).unwrap();
+                if n == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            let (status_line, body) = routes
+                .iter()
+                .find(|(prefix, _, _)| path.starts_with(prefix))
+                .map(|(_, s, b)| (*s, b.as_str()))
+                .unwrap_or(("404 Not Found", "{}"));
+            seen_paths.push(path);
+            let raw = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(raw.as_bytes()).unwrap();
+        }
+        seen_paths
+    });
+    (format!("http://{addr}"), handle)
+}
+
+pub(super) fn spawn_supervisor_inspect_mock(
+    rev: &str,
+    expected_bin_sha: &str,
+) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    spawn_routed_loopback_http(
+        2,
+        vec![
+            (
+                "/health",
+                "200 OK",
+                json!({
+                    "ok": true,
+                    "identity": "path-replaced",
+                    "executable": {"sha256": "5".repeat(64), "published": false}
+                })
+                .to_string(),
+            ),
+            (
+                "/status",
+                "200 OK",
+                json!({
+                    "workerRuntime": {"sourceRevision": rev},
+                    "pid": 4242,
+                    "nativeStorageService": {"state": "ready"},
+                    "lastRestart": {
+                        "outcome": "spawned", "workerPid": 4242,
+                        "serverBinarySha256": expected_bin_sha, "storageBinarySha256": "9".repeat(64)
+                    }
+                })
+                .to_string(),
+            ),
+        ],
+    )
+}

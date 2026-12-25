@@ -410,7 +410,7 @@
     "packages/tofu-turn-lifecycle/src/domain_batch2_ops.rs": 2317,
     "packages/tofu-turn-lifecycle/src/progress.rs": 4471,
     "packages/tofu-xtask/src/conversation_sync.rs": 2661,
-    "packages/tofu-xtask/src/ship/tests_delivery.rs": 4144,
+    "packages/tofu-xtask/src/ship/tests_delivery.rs": 4127,
     "scripts/bench_headless_vs_pi.mjs": 2973
   }
 }

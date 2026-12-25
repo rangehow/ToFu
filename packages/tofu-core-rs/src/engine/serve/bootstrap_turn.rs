@@ -643,27 +643,12 @@ fn is_provably_unbilled_terminal_error(event: &Value) -> bool {
     let Some(kind) = error.get("kind").and_then(Value::as_str) else {
         return false;
     };
-    if !matches!(
-        kind,
-        "ratelimit"
-            | "quota"
-            | "permission"
-            | "oauth_reauth"
-            | "not_found"
-            | "bad_request"
-            | "context_limit"
-            | "network"
-            | "upstream_error"
-    ) {
-        return false;
-    }
     let detail = error
         .get("detail")
         .or_else(|| error.get("message"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let lower = detail.to_ascii_lowercase();
-    !lower.contains("delivery_unknown") && !lower.contains("deliveryunknown")
+    crate::engine::delivery_fence::is_provably_unbilled_terminal_error(kind, detail)
 }
 
 fn attended_checkpoint_usage_checked(
@@ -3542,6 +3527,7 @@ fn restart_reissue_command_id(
     expected_revision: u64,
 ) -> String {
     successor_reissue_command_id("restart-resume", target, operation, expected_revision)
+        .expect("test successor reissue command envelope must serialize")
 }
 
 fn successor_initial_command_id(prefix: &str, attempt_id: &str) -> String {
@@ -3558,7 +3544,7 @@ fn successor_reissue_command_id(
     target: &RestartSuccessorTarget<'_>,
     operation: &str,
     expected_revision: u64,
-) -> String {
+) -> Result<String, serde_json::Error> {
     let mut envelope = json!({
         "conversation_id": target.conversation_id,
         "turn_id": target.turn_id,
@@ -3568,20 +3554,22 @@ fn successor_reissue_command_id(
         "config": &target.successor_cfg,
     });
     envelope.sort_all_objects();
-    let digest = tofu_bytes_util::sha256_hex(&serde_json::to_vec(&envelope).unwrap_or_default());
+    let digest = tofu_bytes_util::sha256_hex(&serde_json::to_vec(&envelope)?);
     let short_digest = digest.get(..16).unwrap_or(&digest);
     let candidate = format!(
         "{prefix}:{}:r{expected_revision}:{operation}:{short_digest}",
         target.attempt_id
     );
-    if candidate.len() + RESTART_DISPATCH_SUFFIX.len()
-        <= super::execute_job::MAX_RECEIPT_COMMAND_ID_BYTES
-        && !candidate.bytes().any(|b| b.is_ascii_control())
-    {
-        candidate
-    } else {
-        format!("{prefix}:r:{digest}")
-    }
+    Ok(
+        if candidate.len() + RESTART_DISPATCH_SUFFIX.len()
+            <= super::execute_job::MAX_RECEIPT_COMMAND_ID_BYTES
+            && !candidate.bytes().any(|b| b.is_ascii_control())
+        {
+            candidate
+        } else {
+            format!("{prefix}:r:{digest}")
+        },
+    )
 }
 
 fn turn_resume_offerings(turn: &Value) -> (bool, bool, bool, bool) {
@@ -3935,8 +3923,11 @@ fn reconcile_successor_create_conflict(
                         .as_u64()
                         .filter(|r| *r >= req.expected_revision),
                 ) {
-                    let command_id =
-                        successor_reissue_command_id(prefix, target, next_op, next_revision);
+                    let Ok(command_id) =
+                        successor_reissue_command_id(prefix, target, next_op, next_revision)
+                    else {
+                        return ConflictResolution::Done(RestartSuccessorOutcome::NotDispatched);
+                    };
                     eprintln!(
                         "tofu-engine serve: info: restart successor for {} switching from {} to {next_op} after turn_later_turns_unacknowledged (rev={next_revision})",
                         target.attempt_id, req.operation
@@ -3984,8 +3975,11 @@ fn reconcile_successor_create_conflict(
                 );
                 return ConflictResolution::Done(RestartSuccessorOutcome::NotDispatched);
             };
-            let command_id =
-                successor_reissue_command_id(prefix, target, next_operation, next_revision);
+            let Ok(command_id) =
+                successor_reissue_command_id(prefix, target, next_operation, next_revision)
+            else {
+                return ConflictResolution::Done(RestartSuccessorOutcome::NotDispatched);
+            };
             eprintln!(
                 "tofu-engine serve: info: restart successor for {} retrying once after {} on revision {} -> {} (op={next_operation})",
                 target.attempt_id, err.code, req.expected_revision, next_revision
@@ -6427,7 +6421,10 @@ pub(in crate::engine::serve) mod mock_storage_tests {
         let touched_w = Arc::clone(&touched);
         let mock = MockStorage::start("no-pid-live-registry", move |_req, _| {
             touched_w.store(true, Ordering::SeqCst);
-            MockReply::Err("unexpected", "live missing-PID attempt must not touch storage")
+            MockReply::Err(
+                "unexpected",
+                "live missing-PID attempt must not touch storage",
+            )
         });
         let _live_guard = mock
             .ctx()
@@ -6468,7 +6465,8 @@ pub(in crate::engine::serve) mod mock_storage_tests {
     }
 
     #[test]
-    fn recover_crashed_running_attempt_recovers_missing_pid_suspended_orphan_without_live_registry() {
+    fn recover_crashed_running_attempt_recovers_missing_pid_suspended_orphan_without_live_registry()
+    {
         // 缺PID + suspended + attempt running, no live registry, valid claim:
         // dead/orphaned attempt can be recovered (no in-process liveness proof).
         let saw_cause = Arc::new(Mutex::new(Option::<String>::None));

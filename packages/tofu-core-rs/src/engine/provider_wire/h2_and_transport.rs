@@ -602,21 +602,28 @@ pub(in crate::engine) fn send_on_h2(
                     || (err.is_remote()
                         && err.is_reset()
                         && err.reason() == Some(h2::Reason::REFUSED_STREAM));
-                let _ = head_tx.send(Err(if provably_unprocessed {
-                    H2SendError::StaleBeforeSend(format!(
-                        "h2 stream refused before processing: {err}"
-                    ))
-                } else if body_complete {
-                    // The full request body was buffered/sent, but no response
-                    // head or provider output arrived. Delivery is unknown, so
-                    // evict this connection and let the caller classify it as
-                    // `DeliveryUnknown` instead of reissuing the request.
-                    H2SendError::Dropped(format!("h2 response head failed: {err}"))
-                } else {
-                    H2SendError::ClosedBeforeBodyComplete(format!(
-                        "h2 response head failed before request body completed: {err}"
-                    ))
-                }));
+                let _ = head_tx.send(Err(
+                    match crate::engine::delivery_fence::classify_h2_response_head_failure(
+                        provably_unprocessed,
+                        body_complete,
+                    ) {
+                        crate::engine::delivery_fence::DeliveryHeadClassification::NotDelivered
+                            if provably_unprocessed =>
+                        {
+                            H2SendError::StaleBeforeSend(format!(
+                                "h2 stream refused before processing: {err}"
+                            ))
+                        }
+                        crate::engine::delivery_fence::DeliveryHeadClassification::NotDelivered => {
+                            H2SendError::ClosedBeforeBodyComplete(format!(
+                                "h2 response head failed before request body completed: {err}"
+                            ))
+                        }
+                        crate::engine::delivery_fence::DeliveryHeadClassification::DeliveryUnknown => {
+                            H2SendError::Dropped(format!("h2 response head failed: {err}"))
+                        }
+                    },
+                ));
                 return;
             }
         };

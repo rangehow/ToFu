@@ -172,12 +172,7 @@ impl Drop for CommandRoundGuard {
     }
 }
 
-struct SettledTaskEntry {
-    owner_user_id: u64,
-    started_at_ms: u64,
-    task_id: String,
-    snapshot: Value,
-}
+use super::settled_turns::{SettledTaskEntry, SettledTurnsTable};
 
 /// Owner-scoped registry of live Turns and background commands hosted in this
 /// resident process. Holds no capacity cap: every accepted Turn registers freely.
@@ -189,7 +184,7 @@ pub struct ActiveTurnRegistry {
     /// reaching a resumable boundary), so a stop observes quiescence instead of
     /// polling a wall clock (`engine::restart_drain`).
     turns_cv: Condvar,
-    settled_turns: Mutex<HashMap<String, SettledTaskEntry>>,
+    pub(super) settled_turns: Mutex<SettledTurnsTable>,
     /// A planned restart is draining: new attempt admissions are refused so the
     /// successor process owns them (`engine::restart_drain`).
     quiescing: std::sync::atomic::AtomicBool,
@@ -558,16 +553,18 @@ impl ActiveTurnRegistry {
         let Some(entry) = removed else {
             return false;
         };
-        let settled = SettledTaskEntry {
-            owner_user_id: entry.owner_user_id,
-            started_at_ms: entry.started_at_ms,
-            task_id: entry.task_id.clone(),
-            snapshot: Self::project_settled_task_view(&entry),
-        };
+        let finished_at_ms = now_unix_ms();
+        let settled = SettledTaskEntry::new(
+            entry.owner_user_id,
+            entry.started_at_ms,
+            finished_at_ms,
+            entry.task_id.clone(),
+            Self::project_settled_task_view(&entry, finished_at_ms),
+        );
         self.settled_turns
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(entry.task_id, settled);
+            .insert(entry.task_id, settled, finished_at_ms);
         true
     }
 
@@ -1548,7 +1545,8 @@ impl ActiveTurnRegistry {
                 .collect()
         };
         if include_settled {
-            let settled = self.settled_turns.lock().unwrap_or_else(|e| e.into_inner());
+            let mut settled = self.settled_turns.lock().unwrap_or_else(|e| e.into_inner());
+            settled.evict_expired(now_unix_ms());
             for entry in settled.values() {
                 if entry.owner_user_id == owner_user_id && !active_ids.contains(&entry.task_id) {
                     rows.push((
@@ -1586,6 +1584,7 @@ impl ActiveTurnRegistry {
             }
         }
         let mut settled = self.settled_turns.lock().unwrap_or_else(|e| e.into_inner());
+        settled.evict_expired(now_unix_ms());
         let owned = settled
             .get(task_id)
             .is_some_and(|entry| entry.owner_user_id == owner_user_id);
@@ -1613,12 +1612,12 @@ impl ActiveTurnRegistry {
         })
     }
 
-    fn project_settled_task_view(entry: &ActiveTurnEntry) -> Value {
+    fn project_settled_task_view(entry: &ActiveTurnEntry, finished_at_ms: u64) -> Value {
         let mut view = Self::project_task_view(entry);
         if let Some(obj) = view.as_object_mut() {
             obj.insert("active".into(), json!(false));
             obj.insert("settled".into(), json!(true));
-            obj.insert("finishedAtMs".into(), json!(now_unix_ms()));
+            obj.insert("finishedAtMs".into(), json!(finished_at_ms));
             obj.insert(
                 "workUnit".into(),
                 entry.work_unit.clone().unwrap_or(Value::Null),

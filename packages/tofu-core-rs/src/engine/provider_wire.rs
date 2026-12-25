@@ -95,30 +95,11 @@ pub(super) const GEMINI_INLINE_VIDEO_REQUEST_BYTES: u64 = 20_000_000;
 /// mid-stream suffix-repetition detector aborts a degenerate output loop.
 pub const DEGENERATE_REPETITION_PREFIX: &str = "degenerate_stream_repetition";
 
-/// Structured prefix carried in `ProviderOutcome::Dropped::detail` when the
-/// request was already delivered (or its response stream had begun) but the
-/// provider outcome is unknown. Session and fallback policy must treat this
-/// as a terminal non-replayable ambiguity instead of resending the POST.
-pub const DELIVERY_UNKNOWN_PREFIX: &str = "provider_delivery_unknown";
-
-/// Whether a `ProviderOutcome::Dropped` detail carries the structured
-/// delivery-unknown marker (see [`DELIVERY_UNKNOWN_PREFIX`]).
-pub fn is_delivery_unknown_detail(detail: &str) -> bool {
-    detail.trim_start().starts_with(DELIVERY_UNKNOWN_PREFIX)
-}
-
-/// Wrap a delivery-unknown detail with the structured non-replayable marker and
-/// a single canonical message so every layer surfaces identical semantics.
-pub fn delivery_unknown_outcome_detail(detail: impl Into<String>) -> String {
-    let detail = detail.into();
-    let detail = detail.trim();
-    if is_delivery_unknown_detail(detail) {
-        return detail.to_owned();
-    }
-    format!(
-        "{DELIVERY_UNKNOWN_PREFIX}: Provider request delivery is unknown. Automatic replay stopped. {detail}"
-    )
-}
+/// Re-exported from [`super::delivery_fence`] (single authoritative
+/// `delivery_unknown` marker and non-replay fence across the engine).
+pub use super::delivery_fence::{
+    delivery_unknown_outcome_detail, is_delivery_unknown_detail, DELIVERY_UNKNOWN_PREFIX,
+};
 
 /// Exact evidence of a verbatim runaway suffix-repetition loop caught mid-stream.
 #[derive(Debug, Clone, PartialEq, Eq)]

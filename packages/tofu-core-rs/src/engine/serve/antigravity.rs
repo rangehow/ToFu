@@ -1567,17 +1567,19 @@ impl ExternalToolTracker {
             None => true,
             Some(state) => match call_kind {
                 Some("tool_call") => true,
-                Some("tool_call_update") => {
-                    state.terminal
-                        && (!is_terminal || incoming_args.is_some() || incoming_name.is_some())
-                }
                 _ => {
-                    state.terminal
-                        && (!is_terminal
-                            || incoming_args.is_some()
-                            || incoming_name
-                                .as_ref()
-                                .is_some_and(|name| name != &state.tool_name))
+                    // Repeating a terminal update with the same call id, name and
+                    // arguments is the same occurrence, not a new round.
+                    let args_changed = incoming_args.as_deref().is_some_and(|incoming| {
+                        state
+                            .tool_args
+                            .as_deref()
+                            .is_some_and(|previous| !same_serialized_tool_args(previous, incoming))
+                    });
+                    let name_changed = incoming_name
+                        .as_ref()
+                        .is_some_and(|name| name != &state.tool_name);
+                    state.terminal && (!is_terminal || args_changed || name_changed)
                 }
             },
         };
@@ -2489,6 +2491,19 @@ fn raw_tool_args(payload: &Value) -> Option<String> {
         Value::String(text) if text.trim().is_empty() => None,
         Value::String(text) => Some(text.clone()),
         other => Some(other.to_string()),
+    }
+}
+
+fn same_serialized_tool_args(previous: &str, incoming: &str) -> bool {
+    if previous == incoming {
+        return true;
+    }
+    match (
+        serde_json::from_str::<Value>(previous),
+        serde_json::from_str::<Value>(incoming),
+    ) {
+        (Ok(previous), Ok(incoming)) => previous == incoming,
+        _ => false,
     }
 }
 
@@ -3725,5 +3740,160 @@ done
         tracker.clear();
         assert!(tracker.calls.is_empty());
         assert!(tracker.rounds.is_empty());
+    }
+
+    #[test]
+    fn acp_duplicate_terminal_update_with_same_identity_does_not_open_a_spurious_round() {
+        let mut tracker = ExternalToolTracker::default();
+        let start = tracker.apply_event(
+            &acp_tool_event(json!({
+                "session_update": "tool_call",
+                "tool_call_id": "call-dup",
+                "title": "$",
+                "kind": "execute",
+                "status": "in_progress",
+                "raw_input": {"command": "echo dup"},
+            })),
+            1,
+            300.0,
+        );
+        assert_eq!(start[0].0, "tool_start");
+        let round = start[0].1["roundNum"].as_i64().unwrap();
+        let other = tracker.apply_event(
+            &acp_tool_event(json!({
+                "session_update": "tool_call",
+                "tool_call_id": "call-other",
+                "title": "$",
+                "kind": "execute",
+                "status": "in_progress",
+                "raw_input": {"command": "echo other"},
+            })),
+            1,
+            301.0,
+        );
+        assert_eq!(other[0].0, "tool_start");
+        let other_round = other[0].1["roundNum"].as_i64().unwrap();
+        assert_ne!(other_round, round);
+        let complete = tracker.apply_event(
+            &acp_tool_event(json!({
+                "session_update": "tool_call_update",
+                "tool_call_id": "call-dup",
+                "title": "$",
+                "status": "completed",
+                "content": [{"type": "content", "content": {"type": "text", "text": "dup\n"}}],
+                "raw_output": {"output": "dup\n", "isError": false},
+            })),
+            1,
+            302.0,
+        );
+        assert_eq!(complete[0].0, "tool_complete");
+        assert_eq!(complete[0].1["roundNum"], round);
+
+        // The ACP peer repeats the terminal update with the same call ID,
+        // rawInput, kind and name; it is the same occurrence, not a new round.
+        let duplicate = tracker.apply_event(
+            &acp_tool_event(json!({
+                "session_update": "tool_call_update",
+                "tool_call_id": "call-dup",
+                "title": "$",
+                "kind": "execute",
+                "name": "run_command",
+                "status": "completed",
+                "raw_input": {"command": "echo dup"},
+                "content": [{"type": "content", "content": {"type": "text", "text": "dup\n"}}],
+                "raw_output": {"output": "dup\n", "isError": false},
+            })),
+            1,
+            303.0,
+        );
+        assert_eq!(duplicate.len(), 1, "{duplicate:?}");
+        assert_eq!(duplicate[0].0, "tool_complete");
+        assert_eq!(duplicate[0].1["roundNum"], round);
+        assert_eq!(duplicate[0].1["toolName"], "run_command");
+        assert_eq!(duplicate[0].1["query"], "$ echo dup");
+        assert_eq!(args_json(&duplicate[0].1), json!({"command": "echo dup"}));
+        assert_eq!(duplicate[0].1["toolContent"], "dup\n");
+        assert_eq!(tracker.rounds.get("call-dup"), Some(&round));
+        assert_eq!(tracker.rounds.get("call-other"), Some(&other_round));
+        assert_eq!(tracker.calls.len(), 2);
+    }
+
+    #[test]
+    fn acp_legitimate_new_tool_call_with_identical_args_gets_its_own_round() {
+        let mut tracker = ExternalToolTracker::default();
+        let first = tracker.apply_event(
+            &acp_tool_event(json!({
+                "session_update": "tool_call",
+                "tool_call_id": "call-same",
+                "title": "$",
+                "name": "run_command",
+                "status": "in_progress",
+                "raw_input": {"command": "echo same"},
+            })),
+            1,
+            400.0,
+        );
+        assert_eq!(first[0].0, "tool_start");
+        let first_round = first[0].1["roundNum"].as_i64().unwrap();
+        let first_complete = tracker.apply_event(
+            &acp_tool_event(json!({
+                "session_update": "tool_call_update",
+                "tool_call_id": "call-same",
+                "title": "$",
+                "status": "completed",
+                "content": [{"type": "content", "content": {"type": "text", "text": "same-first\n"}}],
+                "raw_output": {"output": "same-first\n", "isError": false},
+            })),
+            1,
+            401.0,
+        );
+        assert_eq!(first_complete[0].1["roundNum"], first_round);
+        assert_eq!(first_complete[0].1["toolContent"], "same-first\n");
+
+        // A new session_update=tool_call announces a fresh occurrence even
+        // though it repeats the same call ID, name and arguments verbatim.
+        let restarted = tracker.apply_event(
+            &acp_tool_event(json!({
+                "session_update": "tool_call",
+                "tool_call_id": "call-same",
+                "title": "$",
+                "name": "run_command",
+                "status": "in_progress",
+                "raw_input": {"command": "echo same"},
+            })),
+            1,
+            402.0,
+        );
+        assert_eq!(restarted.len(), 1, "{restarted:?}");
+        assert_eq!(restarted[0].0, "tool_start");
+        let second_round = restarted[0].1["roundNum"].as_i64().unwrap();
+        assert_ne!(second_round, first_round);
+        assert_eq!(restarted[0].1["toolName"], "run_command");
+        assert_eq!(restarted[0].1["query"], "$ echo same");
+        assert_eq!(args_json(&restarted[0].1), json!({"command": "echo same"}));
+        assert!(!restarted[0].1.to_string().contains("same-first"));
+
+        let second_complete = tracker.apply_event(
+            &acp_tool_event(json!({
+                "session_update": "tool_call_update",
+                "tool_call_id": "call-same",
+                "title": "$",
+                "status": "completed",
+                "content": [{"type": "content", "content": {"type": "text", "text": "same-second\n"}}],
+                "raw_output": {"output": "same-second\n", "isError": false},
+            })),
+            1,
+            403.0,
+        );
+        assert_eq!(second_complete.len(), 1, "{second_complete:?}");
+        assert_eq!(second_complete[0].0, "tool_complete");
+        assert_eq!(second_complete[0].1["roundNum"], second_round);
+        assert_eq!(second_complete[0].1["toolName"], "run_command");
+        assert_eq!(
+            args_json(&second_complete[0].1),
+            json!({"command": "echo same"})
+        );
+        assert_eq!(second_complete[0].1["toolContent"], "same-second\n");
+        assert!(!second_complete[0].1.to_string().contains("same-first"));
     }
 }

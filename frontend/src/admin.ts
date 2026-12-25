@@ -3,6 +3,7 @@ import { apiTransport, observeAuthExpired } from './api/transport';
 import { setLanguage, t } from './i18n';
 import * as relayAdmin from './admin/relay-admin.js';
 import { mountStudioAdminConsole } from './admin/studio-console';
+import './admin/studio-console.css';
 
 const adminActions = relayAdmin as unknown as Record<string, unknown>;
 

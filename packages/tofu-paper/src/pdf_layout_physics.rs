@@ -329,24 +329,31 @@ fn median(values: &mut [f64]) -> Option<f64> {
     }
 }
 
-/// Run `pdftotext -bbox-layout` on a compiled PDF and audit its physical layout physics.
-pub fn audit_pdf_file_layout_physics(
+fn audit_pdf_file_layout_physics_with(
+    program: &str,
     pdf_path: &Path,
     venue: &str,
     page_limit: u32,
     body_end_page: Option<u32>,
     appendix_start_page: Option<u32>,
+    timeout: std::time::Duration,
+    max_bytes: usize,
 ) -> Option<PdfLayoutPhysicsAudit> {
-    if !pdf_path.is_file() {
-        return None;
-    }
-    let out = Command::new("pdftotext")
-        .args(["-bbox-layout"])
+    // Reject symlinks, FIFOs, and non-regular files before spawning `pdftotext`.
+    let _regular = crate::build_runner::open_regular_nofollow(pdf_path).ok()?;
+    let mut cmd = Command::new(program);
+    cmd.args(["-bbox-layout", "--"])
         .arg(pdf_path)
         .arg("-")
-        .output()
-        .ok()?;
-    if !out.status.success() {
+        .stdin(std::process::Stdio::null());
+    let out = crate::build_runner::toolchain::run_command_bounded(
+        &mut cmd,
+        timeout,
+        max_bytes,
+        "pdf_layout_physics_pdftotext",
+    )
+    .ok()?;
+    if !out.status.success() || out.stdout_truncated {
         return None;
     }
     let xml = String::from_utf8_lossy(&out.stdout);
@@ -357,6 +364,26 @@ pub fn audit_pdf_file_layout_physics(
         body_end_page,
         appendix_start_page,
     ))
+}
+
+/// Run `pdftotext -bbox-layout` on a compiled PDF and audit its physical layout physics.
+pub fn audit_pdf_file_layout_physics(
+    pdf_path: &Path,
+    venue: &str,
+    page_limit: u32,
+    body_end_page: Option<u32>,
+    appendix_start_page: Option<u32>,
+) -> Option<PdfLayoutPhysicsAudit> {
+    audit_pdf_file_layout_physics_with(
+        "pdftotext",
+        pdf_path,
+        venue,
+        page_limit,
+        body_end_page,
+        appendix_start_page,
+        crate::build_runner::toolchain::helper_subprocess_timeout(),
+        crate::build_runner::toolchain::bbox_xml_max_bytes(),
+    )
 }
 
 fn is_wrapped_heading_continuation(page: &BboxPage, line_idx: usize, mid_x: f64) -> bool {
@@ -1153,6 +1180,94 @@ mod tests {
         assert!(
             !audit.blocking_errors.iter().any(|e| e.contains("Table 4")),
             "appendix Table 4 must not trigger float_past_body_end"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_pdf_file_layout_physics_rejects_symlinks_passes_double_dash_and_bounds_process() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_pdf = dir.path().join("-weird.pdf");
+        std::fs::write(&real_pdf, b"%PDF-1.4\n%%EOF\n").expect("write pdf");
+        let sym_pdf = dir.path().join("link.pdf");
+        symlink(&real_pdf, &sym_pdf).expect("symlink");
+
+        // Fake pdftotext that verifies `-bbox-layout -- <path> -` and emits minimal valid XML.
+        let fake_ok = dir.path().join("fake-pdftotext-ok");
+        std::fs::write(
+            &fake_ok,
+            "#!/bin/sh\n\
+             if [ \"$1\" != \"-bbox-layout\" ] || [ \"$2\" != \"--\" ] || [ \"$4\" != \"-\" ]; then exit 2; fi\n\
+             printf '<doc><page width=\"600\" height=\"800\"><line><word xMin=\"70\" yMin=\"80\" xMax=\"120\" yMax=\"90\">Hello</word></line></page></doc>'\n",
+        )
+        .expect("write fake ok");
+        std::fs::set_permissions(&fake_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Symlink PDF is rejected without even spawning pdftotext.
+        assert!(
+            audit_pdf_file_layout_physics_with(
+                fake_ok.to_str().unwrap(),
+                &sym_pdf,
+                "ICML 2026",
+                8,
+                None,
+                None,
+                Duration::from_secs(2),
+                64 * 1024,
+            )
+            .is_none(),
+            "symlink PDF must be rejected"
+        );
+
+        // 2. Leading-dash filename succeeds safely via `--` terminator.
+        let ok = audit_pdf_file_layout_physics_with(
+            fake_ok.to_str().unwrap(),
+            &real_pdf,
+            "ICML 2026",
+            8,
+            None,
+            None,
+            Duration::from_secs(2),
+            64 * 1024,
+        );
+        assert!(ok.is_some(), "leading-dash PDF must pass via `--`");
+
+        // 3. Oversized stdout fails closed on truncation.
+        let truncated = audit_pdf_file_layout_physics_with(
+            fake_ok.to_str().unwrap(),
+            &real_pdf,
+            "ICML 2026",
+            8,
+            None,
+            None,
+            Duration::from_secs(2),
+            16,
+        );
+        assert!(truncated.is_none(), "truncated stdout must fail closed");
+
+        // 4. Hung pdftotext times out promptly and kills process group.
+        let fake_slow = dir.path().join("fake-pdftotext-slow");
+        std::fs::write(&fake_slow, "#!/bin/sh\n/bin/sleep 5\n").expect("write slow");
+        std::fs::set_permissions(&fake_slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let start = Instant::now();
+        let slow_res = audit_pdf_file_layout_physics_with(
+            fake_slow.to_str().unwrap(),
+            &real_pdf,
+            "ICML 2026",
+            8,
+            None,
+            None,
+            Duration::from_millis(80),
+            64 * 1024,
+        );
+        assert!(slow_res.is_none());
+        assert!(
+            start.elapsed() < Duration::from_millis(1200),
+            "hung pdftotext must time out promptly: {:?}",
+            start.elapsed()
         );
     }
 }

@@ -631,6 +631,75 @@ fn strip_title_formatting_wrappers(raw: &str) -> String {
     s
 }
 
+/// Find the first unescaped `\appendix` command outside TeX comments.
+/// Requires `\appendix` not to be followed by an ASCII letter so `\appendixname`
+/// or `\appendixpage` never split the document.
+fn find_appendix_command(tex: &str) -> Option<usize> {
+    let bytes = tex.as_bytes();
+    let needle = b"\\appendix";
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'\\' {
+            if bytes[i..].starts_with(needle) {
+                let after = i + needle.len();
+                if after == bytes.len() || !bytes[after].is_ascii_alphabetic() {
+                    return Some(i);
+                }
+            }
+            if i + 1 < bytes.len() && !bytes[i + 1].is_ascii_alphabetic() {
+                i += 2;
+            } else {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Preserve all balanced `{...}` groups (such as `\textsc{...}`, `\emph{...}`, `{LLM}`)
+/// and escaped braces (`\{`, `\}`), dropping only unmatched stray `{` or `}`.
+fn preserve_balanced_braces(raw: &str) -> String {
+    let chars: Vec<char> = raw.trim().chars().collect();
+    let mut keep = vec![true; chars.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            i += 2;
+            continue;
+        }
+        match chars[i] {
+            '{' => stack.push(i),
+            '}' => {
+                if stack.pop().is_none() {
+                    keep[i] = false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    for unmatched in stack {
+        keep[unmatched] = false;
+    }
+    chars
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(ch, k)| k.then_some(ch))
+        .collect()
+}
+
 fn extract_icml_authors(block: &str) -> Option<String> {
     let mut names = Vec::new();
     let mut cursor = 0usize;
@@ -961,7 +1030,7 @@ pub fn parse_existing_manuscript(
 
     // Split off `\appendix` block (if present), preserving any trailing NeurIPS checklist separately
     // so checklist reconciliation can inspect it cleanly.
-    let (body_before_bib, appendix_block) = match working_doc.find("\\appendix") {
+    let (body_before_bib, appendix_block) = match find_appendix_command(&working_doc) {
         Some(pos) => {
             let before = working_doc[..pos].trim().to_string();
             let app = working_doc[pos..].trim().to_string();
@@ -1611,20 +1680,76 @@ fn reconcile_sections_for_target(
 
 // ── Column / Float Geometry Adaptation ───────────────────────────────────
 
-fn count_tabular_columns(block: &str) -> usize {
-    static RE_TAB_SPEC: OnceLock<Regex> = OnceLock::new();
-    let re = RE_TAB_SPEC.get_or_init(|| {
-        Regex::new(r"\\begin\{tabular\*?\}?\s*(?:\{[^}]*\})?\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}|\\begin\{tabularx\}\s*\{[^}]*\}\s*\{([^}]+)\}")
-            .expect("tabular spec regex")
-    });
-    let Some(cap) = re.captures(block) else {
-        return 0;
-    };
-    let spec = cap
-        .get(1)
-        .or_else(|| cap.get(2))
-        .map(|m| m.as_str())
-        .unwrap_or("");
+fn extract_tabular_column_spec(block: &str) -> Option<&str> {
+    let bytes = block.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'\\' {
+            if bytes[i..].starts_with(b"\\begin") {
+                let mut pos = i + b"\\begin".len();
+                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                if pos < bytes.len() && bytes[pos] == b'{' {
+                    if let Some(end_env) = find_matching_delim(bytes, pos, b'{', b'}') {
+                        let env = block[pos + 1..end_env].trim();
+                        let takes_width = matches!(env, "tabular*" | "tabularx");
+                        if env == "tabular" || takes_width {
+                            let mut cur = end_env + 1;
+                            while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                                cur += 1;
+                            }
+                            if takes_width {
+                                if cur >= bytes.len() || bytes[cur] != b'{' {
+                                    i = end_env + 1;
+                                    continue;
+                                }
+                                let Some(end_w) = find_matching_delim(bytes, cur, b'{', b'}')
+                                else {
+                                    return None;
+                                };
+                                cur = end_w + 1;
+                                while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                                    cur += 1;
+                                }
+                            }
+                            if cur < bytes.len() && bytes[cur] == b'[' {
+                                let Some(end_opt) = find_matching_delim(bytes, cur, b'[', b']')
+                                else {
+                                    return None;
+                                };
+                                cur = end_opt + 1;
+                                while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                                    cur += 1;
+                                }
+                            }
+                            if cur < bytes.len() && bytes[cur] == b'{' {
+                                let end_spec = find_matching_delim(bytes, cur, b'{', b'}')?;
+                                return Some(&block[cur + 1..end_spec]);
+                            }
+                        }
+                    }
+                }
+            }
+            if i + 1 < bytes.len() && !bytes[i + 1].is_ascii_alphabetic() {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn count_tabular_spec_columns(spec: &str) -> usize {
     let mut cols = 0usize;
     let bytes = spec.as_bytes();
     let mut i = 0usize;
@@ -1632,6 +1757,9 @@ fn count_tabular_columns(block: &str) -> usize {
         match bytes[i] {
             b'@' | b'>' | b'<' | b'!' => {
                 i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
                 if i < bytes.len() && bytes[i] == b'{' {
                     if let Some(end) = find_matching_delim(bytes, i, b'{', b'}') {
                         i = end + 1;
@@ -1641,6 +1769,9 @@ fn count_tabular_columns(block: &str) -> usize {
             }
             b'*' => {
                 i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
                 if i < bytes.len() && bytes[i] == b'{' {
                     if let Some(end_n) = find_matching_delim(bytes, i, b'{', b'}') {
                         let mult = std::str::from_utf8(&bytes[i + 1..end_n])
@@ -1648,21 +1779,15 @@ fn count_tabular_columns(block: &str) -> usize {
                             .and_then(|s| s.trim().parse::<usize>().ok())
                             .unwrap_or(1);
                         i = end_n + 1;
+                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
                         if i < bytes.len() && bytes[i] == b'{' {
                             if let Some(end_body) = find_matching_delim(bytes, i, b'{', b'}') {
                                 let inner_spec =
                                     std::str::from_utf8(&bytes[i + 1..end_body]).unwrap_or("");
-                                let inner_cols = inner_spec
-                                    .bytes()
-                                    .filter(|b| {
-                                        matches!(
-                                            b,
-                                            b'l' | b'c' | b'r' | b'p' | b'm' | b'b' | b'X' | b'S'
-                                        )
-                                    })
-                                    .count()
-                                    .max(1);
-                                cols += mult * inner_cols;
+                                let inner_cols = count_tabular_spec_columns(inner_spec);
+                                cols = cols.saturating_add(mult.saturating_mul(inner_cols));
                                 i = end_body + 1;
                                 continue;
                             }
@@ -1673,10 +1798,18 @@ fn count_tabular_columns(block: &str) -> usize {
             b'l' | b'c' | b'r' | b'X' | b'S' => {
                 cols += 1;
                 i += 1;
+                if i < bytes.len() && bytes[i] == b'[' {
+                    if let Some(end) = find_matching_delim(bytes, i, b'[', b']') {
+                        i = end + 1;
+                    }
+                }
             }
             b'p' | b'm' | b'b' => {
                 cols += 1;
                 i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
                 if i < bytes.len() && bytes[i] == b'{' {
                     if let Some(end) = find_matching_delim(bytes, i, b'{', b'}') {
                         i = end + 1;
@@ -1688,6 +1821,13 @@ fn count_tabular_columns(block: &str) -> usize {
         }
     }
     cols
+}
+
+fn count_tabular_columns(block: &str) -> usize {
+    let Some(spec) = extract_tabular_column_spec(block) else {
+        return 0;
+    };
+    count_tabular_spec_columns(spec)
 }
 
 fn figure_block_looks_wide(block: &str) -> bool {
@@ -2136,7 +2276,7 @@ pub fn migrate_manuscript(
     } else {
         extracted.bib_files.join(",")
     };
-    let clean_title = extracted.title.replace(['{', '}'], "");
+    let clean_title = preserve_balanced_braces(&extracted.title);
 
     // 5. Frame new `main.tex` using official verified kit when available, else authentic fallback
     let (mut new_main_tex, official_kit_used) = if let Some(ref kit) = opts.official_kit {
@@ -2197,7 +2337,9 @@ pub fn migrate_manuscript(
                 Regex::new(r"(?m)^(?:\\bibliographystyle\{[^}]+\}\n)?\\bibliography\{[^}]+\}")
                     .expect("bib replace regex")
             });
-            new_main_tex = re.replace(&new_main_tex, thebib.as_str()).into_owned();
+            new_main_tex = re
+                .replace(&new_main_tex, regex::NoExpand(thebib.as_str()))
+                .into_owned();
         }
     }
 
@@ -2371,433 +2513,4 @@ pub fn is_stale_venue_style_filename(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const SAMPLE_ICLR_MANUSCRIPT: &str = r#"\documentclass{article}
-\usepackage{iclr2027_conference,times}
-\input{math_commands.tex}
-\usepackage{microtype}
-\usepackage{hyperref}
-\usepackage{booktabs}
-\usepackage{bm}
-\DeclareMathOperator{\SpecFold}{SpecFold}
-\newcommand{\myMethod}{\textsc{SpecFold}}
-\title{Spectral Folding for Long-Context KV Compression}
-\author{Alice Researcher \and Bob Scientist}
-\begin{document}
-\maketitle
-\begin{abstract}
-We present \myMethod{}, reducing KV cache memory by 4x on LongBench.
-\end{abstract}
-\section{Introduction}
-We evaluate \myMethod{} on LongBench \citep{li2024} with 3 random seeds on A100 GPUs.
-\begin{figure}[t]
-\centering
-\includegraphics[width=0.95\textwidth]{figures/fig_overview.pdf}
-\caption{Overview of \myMethod{}.}
-\label{fig:overview}
-\end{figure}
-\section{Method}
-We define $\SpecFold(\bm{K}, \bm{V})$ via rank-$r$ projection.
-\section{Experiments}
-\begin{table}[t]
-\centering
-\begin{tabular}{lccccc}
-\toprule
-Method & M1 & M2 & M3 & M4 & Avg \\
-\midrule
-Ours & 80.1 & 81.2 & 82.3 & 83.4 & 81.8 \\
-\bottomrule
-\end{tabular}
-\caption{Main benchmark results.}
-\label{tab:main}
-\end{table}
-\section{Limitations}
-Our analysis assumes approximate low-rank key energy.
-\section{Conclusion}
-\myMethod{} preserves retrieval accuracy under tight memory budgets.
-\FloatBarrier
-\label{tofu-pipeline-body-end}
-\section*{AI use statement}
-An LLM assisted only with grammar checks; all proofs and experiments are human-verified.
-\bibliographystyle{iclr2027_conference}
-\bibliography{custom_refs}
-\appendix
-\section{Additional Proofs}
-Full derivation of Theorem 1.
-\end{document}
-"#;
-
-    #[test]
-    fn iclr_to_acl_preserves_macros_reorders_limitations_adapts_floats_and_passes_conformance() {
-        let cat = venue::shipped_catalogue();
-        let acl_kit = json!({
-            "stage": "submission",
-            "files": {"acl.sty": "hash", "acl_natbib.bst": "hash"},
-            "main_style_file": "acl.sty"
-        });
-        let opts = MigrationOptions {
-            official_kit: Some(acl_kit),
-            ..MigrationOptions::default()
-        };
-        let out = migrate_manuscript(
-            SAMPLE_ICLR_MANUSCRIPT,
-            &[],
-            None,
-            "ACL 2027",
-            None,
-            &opts,
-            &cat,
-        )
-        .expect("ICLR -> ACL migration succeeds");
-
-        assert_eq!(out.source_family, "iclr");
-        assert!(!out.source_two_column);
-        assert_eq!(out.target_profile.family, "acl");
-        assert!(out.target_profile.geometry.two_column);
-        assert!(out.official_kit_used);
-
-        let tex = &out.new_main_tex;
-        // Official ACL preamble & anonymous review mode
-        assert!(tex.contains("\\documentclass[11pt]{article}"), "{tex}");
-        assert!(tex.contains("\\usepackage[review]{acl}"), "{tex}");
-        assert!(!tex.contains("iclr2027_conference"), "{tex}");
-        // Preserved author macros & custom bib filename
-        assert!(
-            tex.contains("\\DeclareMathOperator{\\SpecFold}{SpecFold}"),
-            "{tex}"
-        );
-        assert!(
-            tex.contains("\\newcommand{\\myMethod}{\\textsc{SpecFold}}"),
-            "{tex}"
-        );
-        assert!(tex.contains("\\usepackage{bm}"), "{tex}");
-        assert!(tex.contains("\\bibliography{custom_refs}"), "{tex}");
-        // Preserved math_commands.tex safely via \IfFileExists
-        assert!(tex.contains("\\IfFileExists{math_commands.tex}"), "{tex}");
-        // Wide 1-col figure & 6-col table promoted to two-column starred floats
-        assert!(tex.contains("\\begin{figure*}[t]"), "{tex}");
-        assert!(tex.contains("\\begin{table*}[t]"), "{tex}");
-        // Limitations moved AFTER Conclusion & AFTER body-end marker, unnumbered!
-        let concl_pos = tex.find("\\section{Conclusion}").unwrap();
-        let body_end_pos = tex.find(BODY_END_LABEL).unwrap();
-        let lim_pos = tex.find("\\section*{Limitations}").unwrap();
-        let bib_pos = tex.find("\\bibliography{custom_refs}").unwrap();
-        let app_pos = tex.find("\\appendix").unwrap();
-        assert!(concl_pos < body_end_pos, "body-end must follow Conclusion");
-        assert!(
-            body_end_pos < lim_pos,
-            "ACL exempt Limitations must follow body-end"
-        );
-        assert!(lim_pos < bib_pos, "Limitations must precede bibliography");
-        assert!(bib_pos < app_pos, "Appendix must remain after bibliography");
-        // Prior ICLR AI use statement archived cleanly (not required by ACL)
-        assert!(!tex.contains("AI use statement"), "{tex}");
-        assert!(out
-            .archived_sections
-            .iter()
-            .any(|(name, _)| name.contains("ai_statement")));
-
-        // Migrated ACL manuscript passes hard venue conformance gate!
-        let conf = venue::audit_venue_conformance(
-            "ACL 2027",
-            "submission",
-            Some("long"),
-            tex,
-            &[],
-            None,
-            None,
-            &cat,
-        );
-        assert_eq!(
-            conf["passed"], true,
-            "migrated ACL tex must pass conformance: {conf}"
-        );
-    }
-
-    #[test]
-    fn iclr_to_icml_maps_ai_disclosure_and_scaffolds_impact_statement() {
-        let cat = venue::shipped_catalogue();
-        let icml_kit = json!({
-            "stage": "submission",
-            "files": {"icml2027.sty": "hash", "icml2027.bst": "hash"},
-            "main_style_file": "icml2027.sty"
-        });
-        let opts = MigrationOptions {
-            official_kit: Some(icml_kit),
-            ..MigrationOptions::default()
-        };
-        let out = migrate_manuscript(
-            SAMPLE_ICLR_MANUSCRIPT,
-            &[],
-            None,
-            "ICML 2027",
-            None,
-            &opts,
-            &cat,
-        )
-        .expect("ICLR -> ICML migration succeeds");
-
-        let tex = &out.new_main_tex;
-        assert!(tex.contains("\\usepackage{icml2027}"), "{tex}");
-        assert!(tex.contains("\\icmltitle{Spectral Folding"), "{tex}");
-        assert!(tex.contains("\\section*{AI Disclosure Statement}"), "{tex}");
-        assert!(
-            tex.contains("grammar checks"),
-            "must keep author AI prose: {tex}"
-        );
-        assert!(tex.contains("\\section*{Impact Statement}"), "{tex}");
-        // Limitations MUST stay BEFORE body-end in ICML (not exempt!)
-        let lim_pos = tex.find("\\section{Limitations}").unwrap();
-        let body_end_pos = tex.find(BODY_END_LABEL).unwrap();
-        let impact_pos = tex.find("\\section*{Impact Statement}").unwrap();
-        assert!(
-            lim_pos < body_end_pos,
-            "ICML Limitations counts toward 8p body"
-        );
-        assert!(body_end_pos < impact_pos, "ICML Impact Statement is exempt");
-
-        let conf = venue::audit_venue_conformance(
-            "ICML 2027",
-            "submission",
-            Some("regular"),
-            tex,
-            &[],
-            None,
-            None,
-            &cat,
-        );
-        assert_eq!(
-            conf["passed"], true,
-            "migrated ICML tex must pass conformance: {conf}"
-        );
-    }
-
-    #[test]
-    fn acl_to_neurips_demotes_starred_floats_moves_limitations_into_body_and_scaffolds_checklist() {
-        let cat = venue::shipped_catalogue();
-        let acl_src = r#"\documentclass[11pt]{article}
-\usepackage[review]{acl}
-\usepackage{booktabs}
-\usepackage{microtype}
-\title{Efficient Folding}
-\author{Anonymous ACL submission}
-\begin{document}
-\maketitle
-\begin{abstract}Short abstract.\end{abstract}
-\section{Introduction}
-Intro with hyperparameter learning rate 1e-4 and 3 random seeds on A100 GPUs \citep{a2024}.
-\begin{figure*}[t]
-\centering
-\includegraphics[width=\columnwidth]{figures/fig1.pdf}
-\caption{Plot.}
-\label{fig:1}
-\end{figure*}
-\section{Conclusion}
-Done.
-\FloatBarrier
-\label{tofu-pipeline-body-end}
-\section*{Limitations}
-Assumes bounded rank.
-\bibliography{refs}
-\end{document}
-"#;
-        let neurips_kit = json!({
-            "stage": "submission",
-            "track_option": "main",
-            "files": {"neurips_2026.sty": "hash"},
-            "main_style_file": "neurips_2026.sty"
-        });
-        let opts = MigrationOptions {
-            official_kit: Some(neurips_kit),
-            ..MigrationOptions::default()
-        };
-        let out = migrate_manuscript(acl_src, &[], None, "NeurIPS 2026", None, &opts, &cat)
-            .expect("ACL -> NeurIPS succeeds");
-
-        let tex = &out.new_main_tex;
-        assert!(tex.contains("\\usepackage[main]{neurips_2026}"), "{tex}");
-        assert!(
-            !tex.contains("\\begin{figure*}"),
-            "2-col -> 1-col must demote figure*: {tex}"
-        );
-        assert!(
-            tex.contains("width=0.78\\textwidth"),
-            "should rescale full columnwidth graphic: {tex}"
-        );
-        let lim_pos = tex.find("\\section{Limitations}").unwrap();
-        let body_end_pos = tex.find(BODY_END_LABEL).unwrap();
-        assert!(
-            lim_pos < body_end_pos,
-            "NeurIPS Limitations must sit inside counted 9p body"
-        );
-        assert!(tex.contains("\\section*{NeurIPS Paper Checklist}"), "{tex}");
-        assert!(out
-            .manual_followups
-            .iter()
-            .any(|m| m.contains("NeurIPS Paper Checklist")));
-    }
-
-    #[test]
-    fn iclr_to_aaai_strips_forbidden_packages_splits_appendix_and_passes_conformance() {
-        let cat = venue::shipped_catalogue();
-        let src_with_forbidden = SAMPLE_ICLR_MANUSCRIPT.replace(
-            "\\usepackage{bm}",
-            "\\usepackage{bm}\n\\usepackage{wrapfig}\n\\usepackage{balance}\n\\usepackage{ulem}",
-        );
-        let aaai_kit = json!({
-            "stage": "submission",
-            "files": {"aaai2027.sty": "hash", "aaai2027.bst": "hash"},
-            "main_style_file": "aaai2027.sty"
-        });
-        let opts = MigrationOptions {
-            official_kit: Some(aaai_kit),
-            ..MigrationOptions::default()
-        };
-        let out = migrate_manuscript(
-            &src_with_forbidden,
-            &[],
-            None,
-            "AAAI 2027",
-            None,
-            &opts,
-            &cat,
-        )
-        .expect("ICLR -> AAAI succeeds");
-
-        let tex = &out.new_main_tex;
-        assert!(tex.contains("\\usepackage[submission]{aaai2027}"), "{tex}");
-        assert!(!tex.contains("{hyperref}"), "AAAI forbids hyperref: {tex}");
-        assert!(!tex.contains("{wrapfig}"), "AAAI forbids wrapfig: {tex}");
-        assert!(!tex.contains("{balance}"), "AAAI forbids balance: {tex}");
-        assert!(!tex.contains("{ulem}"), "AAAI forbids ulem: {tex}");
-        assert!(
-            !tex.contains("\\appendix"),
-            "AAAI forbids inline appendix: {tex}"
-        );
-        assert!(
-            out.supplementary_tex.is_some(),
-            "appendix must be split to supplementary.tex"
-        );
-        assert!(out
-            .supplementary_tex
-            .as_deref()
-            .unwrap()
-            .contains("Additional Proofs"));
-        assert!(out
-            .stripped_forbidden_packages
-            .contains(&"wrapfig".to_string()));
-
-        let conf = venue::audit_venue_conformance(
-            "AAAI 2027",
-            "submission",
-            Some("regular"),
-            tex,
-            &[],
-            None,
-            None,
-            &cat,
-        );
-        assert_eq!(
-            conf["passed"], true,
-            "migrated AAAI tex must pass conformance: {conf}"
-        );
-    }
-
-    #[test]
-    fn neurips_to_ijcai_archives_checklist_shims_natbib_and_splits_appendix() {
-        let cat = venue::shipped_catalogue();
-        let neurips_src = r#"\documentclass{article}
-\usepackage[main]{neurips_2026}
-\usepackage{booktabs}
-\title{Graph Compression}
-\author{Anonymous Author(s)}
-\begin{document}
-\maketitle
-\begin{abstract}We compress graphs.\end{abstract}
-\section{Introduction}
-Uses \citep{g2024} and \citet{h2025} with hyperparameters lr=1e-3, 3 seeds on A100 GPUs.
-\section{Conclusion}
-Done.
-\section*{Contribution Statement}
-Alice led theory.
-\bibliography{refs}
-\appendix
-\section{Proofs}
-Proof details.
-\section*{NeurIPS Paper Checklist}
-\begin{enumerate}\item Test \answerYes{}\end{enumerate}
-\end{document}
-"#;
-        let ijcai_kit = json!({
-            "stage": "submission",
-            "files": {"ijcai27.sty": "hash", "named.bst": "hash"},
-            "main_style_file": "ijcai27.sty"
-        });
-        let opts = MigrationOptions {
-            official_kit: Some(ijcai_kit),
-            ..MigrationOptions::default()
-        };
-        let out = migrate_manuscript(neurips_src, &[], None, "IJCAI 2027", None, &opts, &cat)
-            .expect("NeurIPS -> IJCAI succeeds");
-
-        let tex = &out.new_main_tex;
-        assert!(tex.contains("\\usepackage{ijcai27}"), "{tex}");
-        assert!(tex.contains("\\providecommand{\\citep}"), "{tex}");
-        assert!(!tex.contains("NeurIPS Paper Checklist"), "{tex}");
-        assert!(!tex.contains("Contribution Statement"), "{tex}");
-        assert!(!tex.contains("\\appendix"), "{tex}");
-        assert!(out.supplementary_tex.is_some());
-        assert!(out
-            .archived_sections
-            .iter()
-            .any(|(n, _)| n.contains("neurips_checklist")));
-        assert!(out
-            .archived_sections
-            .iter()
-            .any(|(n, _)| n.contains("contribution_statement")));
-
-        let conf = venue::audit_venue_conformance(
-            "IJCAI 2027",
-            "submission",
-            Some("regular"),
-            tex,
-            &[],
-            None,
-            None,
-            &cat,
-        );
-        assert_eq!(
-            conf["passed"], true,
-            "migrated IJCAI tex must pass conformance: {conf}"
-        );
-    }
-
-    #[test]
-    fn list_supported_venues_enumerates_pinned_catalog() {
-        let cat = venue::shipped_catalogue();
-        let list = list_supported_venues(&cat);
-        assert!(
-            list["pinned_editions"].as_u64().unwrap_or(0) >= 10,
-            "{list}"
-        );
-        let eds = list["editions"].as_array().unwrap();
-        for expected in [
-            "icml-2027",
-            "neurips-2026",
-            "iclr-2027",
-            "colm-2026",
-            "arr-rolling",
-            "acl-2027",
-            "cvpr-2027",
-            "aaai-2027",
-            "ijcai-2027",
-        ] {
-            assert!(
-                eds.iter().any(|e| e["edition_id"] == expected),
-                "missing expected edition {expected}"
-            );
-        }
-    }
-}
+mod tests;

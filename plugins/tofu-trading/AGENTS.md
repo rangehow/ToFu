@@ -3,11 +3,12 @@
 ## Scope
 
 `plugins/tofu-trading/` owns the optional Rust `tofu-trading` plugin crate
-(member of the unified root Cargo workspace) and its packaged frontend assets
-under `tofu_trading/`: historical replay, fee/fill/risk modeling, equity
-metrics, owner-scoped storage (`contracts/trading_storage_v1.json`), and
-browser UI views. HTTP route integration lives in
-`packages/tofu-front-rs/host/src/routes/trading*.rs`.
+(member of the unified root Cargo workspace): historical replay, fee/fill/risk
+modeling, equity metrics, and owner-scoped storage
+(`contracts/trading_storage_v1.json`). The live `/trading.html` browser UI is
+built by Vite from `frontend/src/application-shell/trading-replays.html`
+(`trading-replays.js`, declared in `tofu-plugin.toml`); HTTP route integration
+lives in `packages/tofu-front-rs/host/src/routes/trading*.rs`.
 
 ## Module map
 
@@ -16,7 +17,7 @@ browser UI views. HTTP route integration lives in
 - `src/ledger.rs`, `src/fees.rs`, `src/risk.rs`, `src/market.rs` — fills, fees, deterministic risk checks, and market data.
 - `src/metrics.rs` — shared equity and performance arithmetic (`docs/METRICS.md`).
 - `src/storage.rs`, `src/storage/market_archive.rs` — owner-scoped storage contract (`tofu.trading`).
-- `tofu_trading/static/js/trading/entry.js` & `tofu_trading/templates/trading.html` — packaged browser ES module views.
+- `tofu_trading/static/{theme-bridge.css,trading.css,reconcile.css,js/trading/reconcile.js}` — retained theme-token & reconcile UI assets tested by `frontend/src/trading-reconcile.test.ts`.
 
 ## Editing rules
 

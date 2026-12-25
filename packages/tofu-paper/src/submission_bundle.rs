@@ -165,6 +165,7 @@ pub(crate) fn extract_year_from_str(raw: &str) -> Option<u32> {
     if bytes.len() < 2 {
         return None;
     }
+    let lower = raw.to_ascii_lowercase();
     for i in 0..=bytes.len() - 2 {
         let slice = &bytes[i..i + 2];
         if !slice.iter().all(|b| b.is_ascii_digit()) {
@@ -174,6 +175,31 @@ pub(crate) fn extract_year_from_str(raw: &str) -> Option<u32> {
         let next_is_digit = i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit();
         let next_is_alpha = i + 2 < bytes.len() && bytes[i + 2].is_ascii_alphabetic();
         if prev_is_digit || next_is_digit || next_is_alpha {
+            continue;
+        }
+        // Require explicit apostrophe (`'26` / `’26`) or a known venue token
+        // immediately preceding the two-digit edition (`ICML26`, `AAAI-27`, `ACL 26`)
+        // so unrelated numbers like `v25` or `exp_30` are never misparsed as years.
+        let prefix = &lower[..i];
+        let has_apostrophe_context =
+            prefix.ends_with('\'') || prefix.ends_with('\u{2019}') || prefix.ends_with('`');
+        let has_venue_context = if has_apostrophe_context {
+            true
+        } else {
+            let trimmed_sep = prefix
+                .strip_suffix([' ', '-', '_', '/', '.'])
+                .unwrap_or(prefix);
+            let token_start = trimmed_sep
+                .rfind(|c: char| !c.is_ascii_alphabetic())
+                .map(|idx| idx + 1)
+                .unwrap_or(0);
+            let token = &trimmed_sep[token_start..];
+            !token.is_empty()
+                && KNOWN_VENUE_FAMILIES
+                    .iter()
+                    .any(|&(needle, _, _)| needle == token)
+        };
+        if !has_venue_context {
             continue;
         }
         let Some(text) = std::str::from_utf8(slice).ok() else {
@@ -1459,5 +1485,33 @@ We study progressive tool disclosure and measure token and accuracy tradeoffs.
                     .as_ref()
             )
         );
+    }
+
+    #[test]
+    fn two_digit_numbers_without_venue_or_apostrophe_context_are_not_misparsed_as_years() {
+        for raw in [
+            "paper/v25/main.tex",
+            "exp_30/main.tex",
+            "runs/run-26/main.tex",
+            "draft 24",
+            "26",
+        ] {
+            assert_eq!(
+                extract_year_from_str(raw),
+                None,
+                "standalone 2-digit number in {raw:?} must not be parsed as a year"
+            );
+        }
+        assert_eq!(extract_year_from_str("ICML'26"), Some(2026));
+        assert_eq!(extract_year_from_str("ICML\u{2019}26"), Some(2026));
+        assert_eq!(extract_year_from_str("AAAI-27"), Some(2027));
+        assert_eq!(extract_year_from_str("paper/icml26/main.tex"), Some(2026));
+        assert_eq!(extract_year_from_str("paper/acl_26/main.tex"), Some(2026));
+        assert_eq!(
+            extract_year_from_str("paper/v25/acl2027/main.tex"),
+            Some(2027)
+        );
+        let norm = normalize_venue(Some("ICML"), Some("paper/v25/main.tex")).expect("norm");
+        assert_eq!(norm.year, None);
     }
 }

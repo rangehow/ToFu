@@ -2,7 +2,7 @@
 //! historical input and restores the next open without re-admitting orders.
 
 use super::{
-    Holding, Intent, PendingOrder, Replay, ReplayConfig, ReplayError, StagedDay, State,
+    Holding, Intent, PendingOrder, Replay, ReplayConfig, ReplayError, StagedDay, State, Trigger,
     HISTORICAL_MINIMUM_ORDER,
 };
 use crate::ledger::SimulationLedger;
@@ -52,9 +52,15 @@ impl<'market> Replay<'market> {
         let completed_days = market
             .days_through(replay.config.start_date, checkpoint.settled_through)
             .ok_or(ReplayError::InvalidCheckpoint)?;
+        let next_date = market.next_date(checkpoint.settled_through, replay.config.end_date);
+        if (checkpoint.settled_through == replay.config.end_date || next_date.is_none())
+            && !checkpoint.pending.is_empty()
+        {
+            return Err(ReplayError::InvalidCheckpoint);
+        }
         if checkpoint.holdings.len() > replay.config.max_positions
             || checkpoint.holdings.iter().any(|(symbol, holding)| {
-                holding.bought_on < replay.config.start_date
+                if holding.bought_on < replay.config.start_date
                     || holding.bought_on > checkpoint.settled_through
                     || market
                         .quote(symbol, holding.bought_on)
@@ -64,16 +70,44 @@ impl<'market> Replay<'market> {
                     || holding.last_mark <= 0.0
                     || !holding.shares.is_finite()
                     || holding.shares <= 0.0
+                {
+                    return true;
+                }
+                let expected_last_mark = market
+                    .closes(symbol, holding.bought_on, checkpoint.settled_through)
+                    .last()
+                    .unwrap_or(holding.buy_price);
+                let expected_holding_bars = if holding.bought_on < checkpoint.settled_through {
+                    holding.bought_on.succ_opt().map_or(0usize, |after| {
+                        market
+                            .closes(symbol, after, checkpoint.settled_through)
+                            .count()
+                    })
+                } else {
+                    0
+                };
+                let expected_holding_bars =
+                    u32::try_from(expected_holding_bars).unwrap_or(u32::MAX);
+                holding.last_mark != expected_last_mark
+                    || holding.holding_bars != expected_holding_bars
             })
         {
             return Err(ReplayError::InvalidCheckpoint);
         }
         let mut unresolved = BTreeSet::new();
         for (fill_date, orders) in &checkpoint.pending {
-            if *fill_date <= checkpoint.settled_through || orders.is_empty() {
+            if *fill_date <= checkpoint.settled_through
+                || *fill_date > replay.config.end_date
+                || orders.is_empty()
+            {
                 return Err(ReplayError::InvalidCheckpoint);
             }
             for order in orders {
+                let trigger_valid = match order.trigger {
+                    Trigger::Decision => true,
+                    Trigger::StopLoss | Trigger::TakeProfit => matches!(order.intent, Intent::Sell),
+                    Trigger::FinalLiquidation => false,
+                };
                 let intent_valid = match order.intent {
                     Intent::Buy { amount } => {
                         amount.is_finite()
@@ -82,7 +116,8 @@ impl<'market> Replay<'market> {
                     }
                     Intent::Sell => checkpoint.holdings.contains_key(&order.symbol),
                 };
-                if !intent_valid
+                if !trigger_valid
+                    || !intent_valid
                     || order.decided_on < replay.config.start_date
                     || order.decided_on > checkpoint.settled_through
                     || market.next_bar_date(&order.symbol, order.decided_on, replay.config.end_date)
@@ -100,7 +135,7 @@ impl<'market> Replay<'market> {
             unresolved,
         };
         replay.day_index = completed_days;
-        replay.next_date = market.next_date(checkpoint.settled_through, replay.config.end_date);
+        replay.next_date = next_date;
         Ok(replay)
     }
 }
@@ -348,11 +383,82 @@ mod tests {
                 buy_price: 4.0,
                 bought_on: d(2025, 1, 2),
                 last_mark: 4.1,
-                holding_bars: 1,
+                holding_bars: 0,
             },
         );
         assert_eq!(
-            Replay::resume(&market, config, already_held_buy).err(),
+            Replay::resume(&market, config.clone(), already_held_buy).err(),
+            Some(ReplayError::InvalidCheckpoint)
+        );
+
+        // 9. Trigger::FinalLiquidation in pending is rejected.
+        let mut final_liq_pending: ReplayCheckpoint = serde_json::from_str(&encoded).unwrap();
+        final_liq_pending.pending.get_mut(&d(2025, 1, 3)).unwrap()[0].trigger =
+            Trigger::FinalLiquidation;
+        assert_eq!(
+            Replay::resume(&market, config.clone(), final_liq_pending).err(),
+            Some(ReplayError::InvalidCheckpoint)
+        );
+
+        // 10. Risk triggers (StopLoss/TakeProfit) on Buy intent in pending are rejected.
+        let mut stop_buy_pending: ReplayCheckpoint = serde_json::from_str(&encoded).unwrap();
+        stop_buy_pending.pending.get_mut(&d(2025, 1, 3)).unwrap()[0].trigger = Trigger::StopLoss;
+        assert_eq!(
+            Replay::resume(&market, config.clone(), stop_buy_pending).err(),
+            Some(ReplayError::InvalidCheckpoint)
+        );
+
+        // 11. Non-empty pending when settled_through == end_date is rejected.
+        let mut end_day_pending: ReplayCheckpoint = serde_json::from_str(&encoded).unwrap();
+        end_day_pending.settled_through = d(2025, 1, 6);
+        end_day_pending.pending.clear();
+        end_day_pending.pending.insert(
+            d(2025, 1, 7),
+            vec![PendingOrder {
+                decided_on: d(2025, 1, 6),
+                symbol: "510300".into(),
+                intent: Intent::Buy { amount: 500.0 },
+                trigger: Trigger::Decision,
+                reason: "after end".into(),
+            }],
+        );
+        assert_eq!(
+            Replay::resume(&market, config.clone(), end_day_pending).err(),
+            Some(ReplayError::InvalidCheckpoint)
+        );
+
+        // 12. Forged holding_bars (e.g. u32::MAX) and forged last_mark are rejected.
+        let mut forged_bars: ReplayCheckpoint = serde_json::from_str(&encoded).unwrap();
+        forged_bars.pending.clear();
+        forged_bars.holdings.insert(
+            "510300".into(),
+            Holding {
+                shares: 100.0,
+                buy_price: 4.0,
+                bought_on: d(2025, 1, 2),
+                last_mark: 4.1,
+                holding_bars: u32::MAX,
+            },
+        );
+        assert_eq!(
+            Replay::resume(&market, config.clone(), forged_bars).err(),
+            Some(ReplayError::InvalidCheckpoint)
+        );
+
+        let mut forged_mark: ReplayCheckpoint = serde_json::from_str(&encoded).unwrap();
+        forged_mark.pending.clear();
+        forged_mark.holdings.insert(
+            "510300".into(),
+            Holding {
+                shares: 100.0,
+                buy_price: 4.0,
+                bought_on: d(2025, 1, 2),
+                last_mark: 999.0,
+                holding_bars: 0,
+            },
+        );
+        assert_eq!(
+            Replay::resume(&market, config, forged_mark).err(),
             Some(ReplayError::InvalidCheckpoint)
         );
     }

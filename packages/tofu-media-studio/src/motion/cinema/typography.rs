@@ -502,6 +502,7 @@ impl CdpChildGuard {
             return;
         }
         self.terminated = true;
+        super::process_utils::kill_process_group_if_owned(self.child.id());
         let _ = self.child.kill();
         reap_child_bounded(
             &mut self.child,
@@ -593,7 +594,7 @@ pub fn rasterize_html_batch_with_chromium(
     rasterize_html_batch_with_limits(executable, items, timeout, RAW_VIDEO_CAPTURE_MAX_BYTES)
 }
 
-fn rasterize_html_batch_with_limits(
+pub(super) fn rasterize_html_batch_with_limits(
     executable: &Path,
     items: &[(String, u32, u32, bool)],
     timeout: Duration,
@@ -605,6 +606,7 @@ fn rasterize_html_batch_with_limits(
     let profile_dir = CdpProfileDir::create()?;
 
     let mut cmd = Command::new("/bin/sh");
+    super::process_utils::configure_isolated_process_group(&mut cmd);
     cmd.args([
         "-c",
         "exec \"$@\" 3<&0 4>&1 </dev/null >/dev/null",
@@ -870,9 +872,7 @@ mod typography_tests {
     }
 
     fn write_script(path: &Path, body: &str) {
-        std::fs::write(path, body).expect("write script");
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .expect("chmod script");
+        crate::motion::cinema::bounded_command_tests::write_script(path, body);
     }
 
     fn kill_pidfile(pidfile: &Path) {

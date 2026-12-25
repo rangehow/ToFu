@@ -5,10 +5,13 @@
 use crate::error::{StudioError, StudioResult};
 use crate::knowledge::assets::detect_image_mime_bytes;
 use crate::knowledge::chunking::{py_splitlines, py_trim, py_trim_start};
+use crate::knowledge::indexed_document::MAX_OFFICE_XML_MEMBER_BYTES;
 use crate::knowledge::open_payload_source;
 use crate::knowledge::search::py_casefold;
 use crate::knowledge::tables::render_markdown_table;
 use crate::knowledge::xml_lite::{parse_xml_bytes, XmlElement, XmlNode};
+use crate::skills::installer::DEFAULT_MAX_BYTES;
+use crate::skills::zip_safe::{MAX_ARCHIVE_ENTRIES, MAX_CENTRAL_DIRECTORY_BYTES};
 use crate::util::char_prefix;
 use crate::zip_util::ZipReader;
 use regex::Regex;
@@ -270,7 +273,12 @@ fn safe_package_kind<R: Read + Seek>(src: &mut R) -> StudioResult<&'static str> 
     src.seek(SeekFrom::Start(0)).map_err(|e| {
         StudioError::knowledge_ingest_error(format!("Invalid ZIP/Office container: {e}"))
     })?;
-    let mut zip = ZipReader::open(src, None, None).map_err(|e| {
+    let mut zip = ZipReader::open(
+        src,
+        Some(MAX_ARCHIVE_ENTRIES),
+        Some(MAX_CENTRAL_DIRECTORY_BYTES),
+    )
+    .map_err(|e| {
         StudioError::knowledge_ingest_error(format!("Invalid ZIP/Office container: {e}"))
     })?;
     let names: HashSet<String> = zip.entries.iter().map(|e| e.name.to_lowercase()).collect();
@@ -783,7 +791,12 @@ pub fn extract_word_document_text<R: Read + Seek>(
     let invalid = |detail: &str| {
         StudioError::knowledge_ingest_error(format!("Invalid Word document: {detail}"))
     };
-    let mut zip = ZipReader::open(source, None, None).map_err(|error| invalid(&error))?;
+    let mut zip = ZipReader::open(
+        source,
+        Some(MAX_ARCHIVE_ENTRIES),
+        Some(MAX_CENTRAL_DIRECTORY_BYTES),
+    )
+    .map_err(|error| invalid(&error))?;
     let xml = zip
         .read_member_by_name("word/document.xml", Some(max_xml_bytes))
         .map_err(|error| invalid(&error))?
@@ -856,13 +869,22 @@ pub fn op_open_document_text(payload: &Value) -> StudioResult<Value> {
         .and_then(Value::as_str)
         .unwrap_or(".odt");
     let limit = parse_limit(payload);
+    let max_xml_bytes = payload
+        .get("max_xml_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(MAX_OFFICE_XML_MEMBER_BYTES);
     let mut src = open_payload_source(payload, "path", "bytes_b64")?;
 
     let content_bytes = {
-        let mut zip = ZipReader::open(&mut src, None, None).map_err(|e| {
+        let mut zip = ZipReader::open(
+            &mut src,
+            Some(MAX_ARCHIVE_ENTRIES),
+            Some(MAX_CENTRAL_DIRECTORY_BYTES),
+        )
+        .map_err(|e| {
             StudioError::knowledge_ingest_error(format!("Invalid OpenDocument content: {e}"))
         })?;
-        match zip.read_member_by_name("content.xml", None) {
+        match zip.read_member_by_name("content.xml", Some(max_xml_bytes)) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
                 return Err(StudioError::knowledge_ingest_error(
@@ -884,6 +906,8 @@ pub fn op_open_document_text(payload: &Value) -> StudioResult<Value> {
     let mut parts: Vec<String> = Vec::new();
     let mut total_chars: usize = 0;
     let mut warnings: Vec<String> = Vec::new();
+    let max_xml_usize = usize::try_from(max_xml_bytes).unwrap_or(usize::MAX);
+    let expansion_cap = limit.min(max_xml_usize);
 
     let repeated =
         |elem: &XmlElement, local_name: &str, cap: usize, warnings: &mut Vec<String>| -> usize {
@@ -919,9 +943,9 @@ pub fn op_open_document_text(payload: &Value) -> StudioResult<Value> {
             "boolean-value",
             "value",
         ] {
-            let v = py_trim(cell.attr(fallback));
+            let v = collapse_ws(cell.attr(fallback));
             if !v.is_empty() {
-                return v.to_owned();
+                return v;
             }
         }
         String::new()
@@ -937,18 +961,24 @@ pub fn op_open_document_text(payload: &Value) -> StudioResult<Value> {
 
     // Iterative pre-order walk mirroring Python's `walk(root)`.
     let mut stack: Vec<&XmlElement> = vec![&root];
+    let mut expansion_budget_capped = false;
     while let Some(elem) = stack.pop() {
-        if total_chars >= limit {
+        if total_chars >= limit || expansion_budget_capped {
             break;
         }
         match elem.local_name.as_str() {
             "table" => {
+                let target_budget = expansion_cap.saturating_sub(total_chars).saturating_add(1);
                 let mut rows: Vec<Vec<String>> = Vec::new();
+                let mut table_estimated_chars: usize = 0;
+                let mut table_budget_reached = false;
                 for descendant in elem.iter_elements() {
                     if descendant.local_name != "table-row" {
                         continue;
                     }
                     let mut cells: Vec<String> = Vec::new();
+                    let mut pending_empty_cols: usize = 0;
+                    let mut row_chars: usize = 0;
                     for child_node in &descendant.children {
                         let XmlNode::Element(child) = child_node else {
                             continue;
@@ -963,23 +993,77 @@ pub fn op_open_document_text(payload: &Value) -> StudioResult<Value> {
                         } else {
                             String::new()
                         };
-                        let rem = 256usize.saturating_sub(cells.len());
+                        let col_pos = cells.len().saturating_add(pending_empty_cols);
+                        let rem = 256usize.saturating_sub(col_pos);
+                        if rem == 0 {
+                            break;
+                        }
+                        if cell.is_empty() {
+                            let raw_rep = child
+                                .attr("number-columns-repeated")
+                                .trim()
+                                .parse::<i64>()
+                                .ok()
+                                .map_or(1usize, |v| v.max(1).min(256) as usize);
+                            pending_empty_cols =
+                                pending_empty_cols.saturating_add(raw_rep.min(rem));
+                            if cells.len().saturating_add(pending_empty_cols) >= 256 {
+                                break;
+                            }
+                            continue;
+                        }
+                        if pending_empty_cols > 0 {
+                            cells.resize(cells.len() + pending_empty_cols, String::new());
+                            pending_empty_cols = 0;
+                        }
                         let cell_count =
                             repeated(child, "number-columns-repeated", rem, &mut warnings);
+                        let cell_cost = cell.chars().count().saturating_add(3);
                         for _ in 0..cell_count {
                             cells.push(cell.clone());
+                            row_chars = row_chars.saturating_add(cell_cost);
+                            if table_estimated_chars.saturating_add(row_chars) > target_budget {
+                                table_budget_reached = true;
+                                break;
+                            }
                         }
-                        if cells.len() >= 256 {
+                        if table_budget_reached || cells.len() >= 256 {
                             break;
                         }
                     }
-                    if cells.iter().any(|c| !c.is_empty()) {
-                        let row_count =
-                            repeated(descendant, "number-rows-repeated", 1000, &mut warnings);
-                        let add_count = row_count.min(20_000usize.saturating_sub(rows.len()));
+                    if !cells.is_empty() {
+                        let row_min_chars = row_chars.max(1);
+                        let row_count = if table_budget_reached {
+                            1
+                        } else {
+                            repeated(descendant, "number-rows-repeated", 1000, &mut warnings)
+                        };
+                        let remaining_rows = 20_000usize.saturating_sub(rows.len());
+                        let budget_left = target_budget.saturating_sub(table_estimated_chars);
+                        let rows_for_budget = if budget_left == 0 {
+                            1
+                        } else {
+                            (budget_left / row_min_chars).saturating_add(1)
+                        };
+                        let add_count = row_count.min(remaining_rows).min(rows_for_budget);
                         for _ in 0..add_count {
                             rows.push(cells.clone());
+                            table_estimated_chars =
+                                table_estimated_chars.saturating_add(row_min_chars);
+                            if table_estimated_chars > target_budget {
+                                table_budget_reached = true;
+                                break;
+                            }
                         }
+                    }
+                    if table_budget_reached {
+                        if limit > max_xml_usize {
+                            warnings.push(
+                                "OpenDocument table expansion reached the byte budget".into(),
+                            );
+                            expansion_budget_capped = true;
+                        }
+                        break;
                     }
                     if rows.len() >= 20_000 {
                         warnings
@@ -1554,9 +1638,22 @@ fn posix_join(base: &str, href: &str) -> String {
 /// `KeyboardInterrupt` semantics.
 pub fn op_epub_extract_chapters(payload: &Value) -> StudioResult<Value> {
     let limit = parse_limit(payload);
+    let max_member_bytes = payload
+        .get("max_member_bytes")
+        .or_else(|| payload.get("max_xml_bytes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(MAX_OFFICE_XML_MEMBER_BYTES);
+    let max_total_bytes = payload
+        .get("max_total_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_MAX_BYTES);
     let mut src = open_payload_source(payload, "path", "bytes_b64")?;
-    let mut zip = ZipReader::open(&mut src, None, None)
-        .map_err(|e| StudioError::knowledge_ingest_error(format!("Invalid EPUB package: {e}")))?;
+    let mut zip = ZipReader::open(
+        &mut src,
+        Some(MAX_ARCHIVE_ENTRIES),
+        Some(MAX_CENTRAL_DIRECTORY_BYTES),
+    )
+    .map_err(|e| StudioError::knowledge_ingest_error(format!("Invalid EPUB package: {e}")))?;
 
     let namelist: Vec<String> = zip.entries.iter().map(|e| e.name.clone()).collect();
     let exact_names: HashSet<String> = namelist.iter().cloned().collect();
@@ -1567,14 +1664,17 @@ pub fn op_epub_extract_chapters(payload: &Value) -> StudioResult<Value> {
 
     let mut warnings: Vec<String> = Vec::new();
     let mut chapters: Vec<String> = Vec::new();
+    let mut remaining_bytes: u64 = max_total_bytes;
 
     let spine_result: Result<(), String> = (|| {
         let container_name = lower_to_exact
             .get("meta-inf/container.xml")
             .ok_or_else(|| "missing container.xml".to_string())?;
+        let container_cap = max_member_bytes.min(remaining_bytes);
         let container_bytes = zip
-            .read_member_by_name(container_name, None)?
+            .read_member_by_name(container_name, Some(container_cap))?
             .ok_or_else(|| "missing container.xml".to_string())?;
+        remaining_bytes = remaining_bytes.saturating_sub(container_bytes.len() as u64);
         let container = parse_xml_bytes(&container_bytes)?;
         let rootfile = container
             .iter_elements()
@@ -1582,9 +1682,11 @@ pub fn op_epub_extract_chapters(payload: &Value) -> StudioResult<Value> {
             .find(|e| e.local_name == "rootfile")
             .map(|e| e.attr("full-path").to_owned())
             .ok_or_else(|| "missing rootfile".to_string())?;
+        let package_cap = max_member_bytes.min(remaining_bytes);
         let package_bytes = zip
-            .read_member_by_name(&rootfile, None)?
+            .read_member_by_name(&rootfile, Some(package_cap))?
             .ok_or_else(|| "missing OPF package".to_string())?;
+        remaining_bytes = remaining_bytes.saturating_sub(package_bytes.len() as u64);
         let package = parse_xml_bytes(&package_bytes)?;
         let mut manifest: HashMap<String, String> = HashMap::new();
         for elem in package.iter_elements() {
@@ -1607,7 +1709,12 @@ pub fn op_epub_extract_chapters(payload: &Value) -> StudioResult<Value> {
         Ok(())
     })();
 
-    if spine_result.is_err() {
+    if let Err(err) = spine_result {
+        if err.contains("exceeds byte budget") {
+            return Err(StudioError::knowledge_ingest_error(format!(
+                "Invalid EPUB package: {err}"
+            )));
+        }
         warnings.push("EPUB spine metadata was incomplete; used archive order".into());
     }
     if chapters.is_empty() {
@@ -1620,25 +1727,52 @@ pub fn op_epub_extract_chapters(payload: &Value) -> StudioResult<Value> {
             .cloned()
             .collect();
     }
+    let chapters = dedup_preserve_order(chapters);
 
     let mut out_chapters: Vec<Value> = Vec::new();
+    let mut remaining_chars: usize = limit;
     for (idx0, name) in chapters.into_iter().enumerate() {
         let index = idx0 + 1;
         if !exact_names.contains(&name) {
             continue;
         }
-        let chapter_raw = match zip.read_member_by_name(&name, None) {
+        if remaining_chars == 0 {
+            warnings.push(format!(
+                "EPUB character limit ({}) reached; remaining chapters skipped",
+                format_commas(limit as u64)
+            ));
+            break;
+        }
+        if remaining_bytes == 0 {
+            warnings.push("EPUB cumulative byte budget reached; remaining chapters skipped".into());
+            break;
+        }
+        let chapter_cap = max_member_bytes.min(remaining_bytes);
+        let chapter_raw = match zip.read_member_by_name(&name, Some(chapter_cap)) {
             Ok(Some(raw)) => raw,
             Ok(None) => {
                 warnings.push(format!("EPUB chapter missing from archive: {name}"));
                 continue;
+            }
+            Err(err) if err.contains("exceeds byte budget") => {
+                if remaining_bytes < max_member_bytes {
+                    warnings.push(format!(
+                        "EPUB cumulative byte budget reached before chapter {name}"
+                    ));
+                    break;
+                }
+                return Err(StudioError::knowledge_ingest_error(format!(
+                    "Invalid EPUB package: {err}"
+                )));
             }
             Err(err) => {
                 warnings.push(format!("Skipped unreadable EPUB chapter {name}: {err}"));
                 continue;
             }
         };
-        let (decoded, ch_warnings) = decode_plaintext_bytes(&chapter_raw, limit);
+        remaining_bytes = remaining_bytes.saturating_sub(chapter_raw.len() as u64);
+        let (decoded, ch_warnings) = decode_plaintext_bytes(&chapter_raw, remaining_chars);
+        remaining_chars = remaining_chars.saturating_sub(decoded.chars().count());
         out_chapters.push(json!({
             "index": index,
             "name": name,
@@ -1771,6 +1905,7 @@ pub fn html_fallback_text(html: &str) -> String {
                 continue;
             }
             let is_end = inner.starts_with('/');
+            let is_self_closing = !is_end && inner.ends_with('/');
             let name_part = if is_end {
                 inner[1..].trim_start()
             } else {
@@ -1789,7 +1924,9 @@ pub fn html_fallback_text(html: &str) -> String {
                     parts.push('\n');
                 }
             } else if is_hidden_tag {
-                hidden += 1;
+                if !is_self_closing {
+                    hidden += 1;
+                }
             } else if matches!(
                 tag.as_str(),
                 "p" | "br" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
@@ -1965,634 +2102,5 @@ pub fn op_finalize_doc_parser(payload: &Value) -> StudioResult<Value> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_rtf_unicode_and_paragraph() {
-        let rtf = br"{\rtf1\ansi Policy: submit in \u19971? days.\par Owner: Alice}";
-        let res = extract_rtf_bytes(rtf, 10_000);
-        assert_eq!(res["text"], "Policy: submit in 七 days.\nOwner: Alice");
-        assert_eq!(res["method"], "rtf-local");
-    }
-
-    #[test]
-    fn test_strip_repeated_pdf_margins() {
-        let text = "# Shared onboarding guide\nPage one unique printer setup\nConfidential internal use\n\n---\n\n\
-            # Shared onboarding guide\nPage two unique Zoom setup\nConfidential internal use\n\n---\n\n\
-            # Shared onboarding guide\nPage three unique mailbox setup\nConfidential internal use";
-        let cleaned = strip_repeated_pdf_margins(text);
-        assert!(!cleaned.contains("Shared onboarding guide"));
-        assert!(!cleaned.contains("Confidential internal use"));
-        assert!(cleaned.contains("printer setup"));
-        assert!(cleaned.contains("Zoom setup"));
-        assert!(cleaned.contains("mailbox setup"));
-        assert_eq!(cleaned.matches("---").count(), 2);
-    }
-
-    #[test]
-    fn test_html_fallback_stripper() {
-        let out = html_fallback_text("<p>kept</p><script>hidden</script><p>tail</p>");
-        assert_eq!(out, "kept\n\ntail");
-    }
-
-    #[test]
-    fn test_semicolon_csv_with_preamble() {
-        let csv = "Q3 onboarding inventory;;\nGenerated for Beijing;;\nEmployee;Required software;Owner\nAlice;Zoom;IT Service Desk\nBob;Printer driver;Workplace Support\n";
-        let b64 =
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, csv.as_bytes());
-        let res =
-            op_delimited_text(&json!({"bytes_b64": b64, "kind": ".csv", "limit": 100000})).unwrap();
-        let text = res["text"].as_str().unwrap();
-        assert!(text.contains("Table context: Q3 onboarding inventory"));
-        assert!(text.contains("| Employee | Required software | Owner |"));
-        assert!(text.contains("| Alice | Zoom | IT Service Desk |"));
-    }
-
-    #[test]
-    fn test_pdf_ocr_sections() {
-        let text = "## Page 1\n\nAlpha\n## Page 2\n\nBeta\nLine 2";
-        let res = op_pdf_ocr_sections(&json!({"text": text})).unwrap();
-        assert_eq!(res["1"], "Alpha");
-        assert_eq!(res["2"], "Beta\nLine 2");
-    }
-
-    #[test]
-    fn test_detect_document_kind_formats_and_malformed_rejections() {
-        use crate::zip_util::test_zip::{build_zip, SpecEntry};
-        use std::io::Cursor;
-
-        // PDF & image magic bytes override misleading filenames
-        assert_eq!(
-            detect_document_kind(
-                "report.unknown",
-                &mut Cursor::new(b"%PDF-1.7\n...".to_vec())
-            )
-            .unwrap(),
-            ".pdf"
-        );
-        assert_eq!(
-            detect_document_kind(
-                "blob",
-                &mut Cursor::new(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec())
-            )
-            .unwrap(),
-            ".png"
-        );
-
-        // Office ZIP containers (DOCX, XLSX, PPTX, ODT, EPUB)
-        let docx = build_zip(&[SpecEntry::stored("word/document.xml", b"<w:document/>")]);
-        assert_eq!(
-            detect_document_kind("noext", &mut Cursor::new(docx)).unwrap(),
-            ".docx"
-        );
-        let xlsx = build_zip(&[SpecEntry::stored("xl/workbook.xml", b"<workbook/>")]);
-        assert_eq!(
-            detect_document_kind("sheet", &mut Cursor::new(xlsx)).unwrap(),
-            ".xlsx"
-        );
-        let pptx = build_zip(&[SpecEntry::stored(
-            "ppt/presentation.xml",
-            b"<p:presentation/>",
-        )]);
-        assert_eq!(
-            detect_document_kind("deck", &mut Cursor::new(pptx)).unwrap(),
-            ".pptx"
-        );
-        let odt = build_zip(&[SpecEntry::stored(
-            "mimetype",
-            b"application/vnd.oasis.opendocument.text",
-        )]);
-        assert_eq!(
-            detect_document_kind("doc", &mut Cursor::new(odt)).unwrap(),
-            ".odt"
-        );
-        let epub = build_zip(&[SpecEntry::stored("META-INF/container.xml", b"<container/>")]);
-        assert_eq!(
-            detect_document_kind("book", &mut Cursor::new(epub)).unwrap(),
-            ".epub"
-        );
-
-        // Generic ZIP is rejected as not a knowledge document
-        let plain_zip = build_zip(&[SpecEntry::stored("hello.txt", b"hi")]);
-        let zip_err = detect_document_kind("archive.zip", &mut Cursor::new(plain_zip)).unwrap_err();
-        assert_eq!(zip_err.error_type, "KnowledgeIngestError");
-        assert_eq!(zip_err.message, "ZIP archives are not knowledge documents");
-
-        // Corrupt ZIP (local header magic, no EOCD) rejected
-        let corrupt_zip =
-            detect_document_kind("bad.docx", &mut Cursor::new(b"PK\x03\x04broken".to_vec()))
-                .unwrap_err();
-        assert_eq!(corrupt_zip.error_type, "KnowledgeIngestError");
-        assert!(corrupt_zip.message.contains("Invalid ZIP/Office container"));
-
-        // OLE2 magic with known ext vs unrecognized truncated OLE2
-        let mut ole = Vec::from(OLE_MAGIC);
-        ole.resize(512, 0);
-        assert_eq!(
-            detect_document_kind("legacy.doc", &mut Cursor::new(ole.clone())).unwrap(),
-            ".doc"
-        );
-        let bad_ole = detect_document_kind("mystery.bin", &mut Cursor::new(ole)).unwrap_err();
-        assert_eq!(bad_ole.message, "Unrecognized legacy Office document");
-
-        // BOM + RTF + empty + binary rejection
-        assert_eq!(
-            detect_document_kind(
-                "notes.md",
-                &mut Cursor::new(b"\xef\xbb\xbf# Title".to_vec())
-            )
-            .unwrap(),
-            ".md"
-        );
-        assert_eq!(
-            detect_document_kind("doc.bin", &mut Cursor::new(b"  \n{\\rtf1 hello}".to_vec()))
-                .unwrap(),
-            ".rtf"
-        );
-        assert_eq!(
-            detect_document_kind("empty.bin", &mut Cursor::new(Vec::<u8>::new()))
-                .unwrap_err()
-                .message,
-            "Empty file"
-        );
-        let bin_err =
-            detect_document_kind("blob.exe", &mut Cursor::new(vec![0u8; 64])).unwrap_err();
-        assert_eq!(bin_err.message, "Unsupported or binary file type: .exe");
-    }
-
-    #[test]
-    fn test_extract_word_document_text_valid_and_malformed() {
-        use crate::zip_util::test_zip::{build_zip, SpecEntry};
-        use std::io::Cursor;
-
-        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:body>
-    <w:p>
-      <w:r><w:t>Hello</w:t><w:tab/><w:t>World</w:t></w:r>
-      <w:del><w:r><w:t>DELETED</w:t></w:r></w:del>
-      <w:moveFrom><w:r><w:t>MOVED</w:t></w:r></w:moveFrom>
-    </w:p>
-    <w:p>
-      <w:r><w:t>Line 1</w:t><w:br/><w:t>Line 2</w:t></w:r>
-    </w:p>
-  </w:body>
-</w:document>"#;
-        let docx = build_zip(&[SpecEntry::deflated("word/document.xml", xml)]);
-        let text = extract_word_document_text(Cursor::new(&docx), 64 * 1024).unwrap();
-        assert_eq!(text, "Hello\tWorld\nLine 1\nLine 2");
-
-        // Budget exceeded
-        let budget_err = extract_word_document_text(Cursor::new(&docx), 16).unwrap_err();
-        assert!(budget_err.message.contains("exceeds byte budget"));
-
-        // Missing word/document.xml
-        let no_doc = build_zip(&[SpecEntry::stored("other.xml", b"<a/>")]);
-        assert_eq!(
-            extract_word_document_text(Cursor::new(&no_doc), 4096)
-                .unwrap_err()
-                .message,
-            "Invalid Word document: main document part missing"
-        );
-
-        // Unexpected root element
-        let wrong_root = build_zip(&[SpecEntry::stored("word/document.xml", b"<workbook/>")]);
-        assert_eq!(
-            extract_word_document_text(Cursor::new(&wrong_root), 4096)
-                .unwrap_err()
-                .message,
-            "Invalid Word document: unexpected main document part"
-        );
-
-        // Missing body element
-        let no_body = build_zip(&[SpecEntry::stored("word/document.xml", b"<w:document/>")]);
-        assert_eq!(
-            extract_word_document_text(Cursor::new(&no_body), 4096)
-                .unwrap_err()
-                .message,
-            "Invalid Word document: document body missing"
-        );
-    }
-
-    #[test]
-    fn test_open_document_and_epub_extraction_and_malformed_fallbacks() {
-        use crate::zip_util::test_zip::{build_zip, SpecEntry};
-        use base64::Engine as _;
-
-        // ODT with heading, list item, table with attribute value fallback & column repeat cap
-        let content_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
-<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
-                         xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
-                         xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">
-  <office:body>
-    <office:text>
-      <text:h>Overview</text:h>
-      <text:p>Intro paragraph</text:p>
-      <text:list-item><text:p>Item one</text:p></text:list-item>
-      <table:table table:name="Metrics">
-        <table:table-row>
-          <table:table-cell><text:p>Metric</text:p></table:table-cell>
-          <table:table-cell office:value="42"/>
-        </table:table-row>
-        <table:table-row>
-          <table:table-cell table:number-columns-repeated="500"><text:p>Val</text:p></table:table-cell>
-        </table:table-row>
-      </table:table>
-    </office:text>
-  </office:body>
-</office:document-content>"#;
-        let odt_bytes = build_zip(&[SpecEntry::deflated("content.xml", content_xml)]);
-        let odt_b64 = base64::engine::general_purpose::STANDARD.encode(&odt_bytes);
-        let odt_res = op_open_document_text(&json!({
-            "bytes_b64": odt_b64,
-            "kind": ".odt",
-            "limit": 100_000,
-        }))
-        .unwrap();
-        let odt_text = odt_res["text"].as_str().unwrap();
-        assert!(odt_text.contains("## Overview"));
-        assert!(odt_text.contains("Intro paragraph"));
-        assert!(odt_text.contains("- Item one"));
-        assert!(odt_text.contains("## Table: Metrics"));
-        assert!(odt_text.contains("42"));
-        assert!(odt_res["warnings"].as_array().unwrap().iter().any(|w| w
-            .as_str()
-            .unwrap()
-            .contains("number-columns-repeated was capped")));
-
-        // ODT missing content.xml
-        let empty_odt = build_zip(&[SpecEntry::stored(
-            "mimetype",
-            b"application/vnd.oasis.opendocument.text",
-        )]);
-        let empty_b64 = base64::engine::general_purpose::STANDARD.encode(&empty_odt);
-        let err = op_open_document_text(&json!({"bytes_b64": empty_b64})).unwrap_err();
-        assert!(err.message.contains("no item named content.xml"));
-
-        // EPUB with explicit spine order (ch2 before ch1)
-        let container_xml = br#"<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#;
-        let opf_xml = br#"<package>
-          <manifest>
-            <item id="c1" href="ch1.xhtml"/>
-            <item id="c2" href="sub/../ch2.xhtml"/>
-          </manifest>
-          <spine>
-            <itemref idref="c2"/>
-            <itemref idref="c1"/>
-          </spine>
-        </package>"#;
-        let epub = build_zip(&[
-            SpecEntry::stored("META-INF/container.xml", container_xml),
-            SpecEntry::stored("OEBPS/content.opf", opf_xml),
-            SpecEntry::stored("OEBPS/ch1.xhtml", b"<p>First file</p>"),
-            SpecEntry::stored("OEBPS/ch2.xhtml", b"<p>Spine first</p>"),
-        ]);
-        let epub_b64 = base64::engine::general_purpose::STANDARD.encode(&epub);
-        let epub_res =
-            op_epub_extract_chapters(&json!({"bytes_b64": epub_b64, "limit": 10_000})).unwrap();
-        assert_eq!(epub_res["warnings"].as_array().unwrap().len(), 0);
-        let chs = epub_res["chapters"].as_array().unwrap();
-        assert_eq!(chs.len(), 2);
-        assert_eq!(chs[0]["name"], "OEBPS/ch2.xhtml");
-        assert_eq!(chs[0]["index"], 1);
-        assert_eq!(chs[1]["name"], "OEBPS/ch1.xhtml");
-
-        // EPUB without container.xml falls back to archive HTML order with warning
-        let fallback_epub = build_zip(&[SpecEntry::stored("chap.html", b"<p>Fallback</p>")]);
-        let fb_b64 = base64::engine::general_purpose::STANDARD.encode(&fallback_epub);
-        let fb_res =
-            op_epub_extract_chapters(&json!({"bytes_b64": fb_b64, "limit": 10_000})).unwrap();
-        assert_eq!(
-            fb_res["warnings"][0],
-            "EPUB spine metadata was incomplete; used archive order"
-        );
-        assert_eq!(fb_res["chapters"][0]["name"], "chap.html");
-    }
-
-    #[test]
-    fn test_rtf_encodings_csv_html_pdf_scanned_and_finalize_doc_parser() {
-        // RTF: ignorable destinations, negative \u, cp1252 hex, escaped braces, truncation warning
-        let rtf = br"{\rtf1{\fonttbl{Arial}}{\*\ignoreme secret}Hi\tab\{a\}\~b \'80 \'81 \u-25000? trailing}";
-        let rtf_full = extract_rtf_bytes(rtf, 100);
-        assert_eq!(
-            rtf_full["text"],
-            "Hi\t{a} b \u{20AC} \u{FFFD} \u{9E58} trailing"
-        );
-        assert_eq!(rtf_full["warnings"], json!([]));
-        let rtf_res = extract_rtf_bytes(rtf, 12);
-        assert_eq!(rtf_res["text"].as_str().unwrap().chars().count(), 12);
-        assert_eq!(
-            rtf_res["warnings"][0],
-            "Text was truncated to 12 characters"
-        );
-
-        // BOM multi-encoding decoding (UTF-16LE, UTF-32BE, Latin-1 fallback warning)
-        let utf16le = [0xFFu8, 0xFE, b'A', 0x00, b'B', 0x00];
-        let (dec16, w16) = decode_plaintext_bytes(&utf16le, 100);
-        assert_eq!(dec16, "AB");
-        assert!(w16.is_empty());
-
-        let utf32be = [0x00u8, 0x00, 0xFE, 0xFF, 0x00, 0x00, 0x00, b'Z'];
-        let (dec32, w32) = decode_plaintext_bytes(&utf32be, 100);
-        assert_eq!(dec32, "Z");
-        assert!(w32.is_empty());
-
-        let invalid_utf8_gbk = [0x80u8, 0xFF, 0xFE];
-        let (_, w_latin) = decode_plaintext_bytes(&invalid_utf8_gbk, 100);
-        assert!(w_latin.iter().any(|w| w.contains("decoded as latin-1")));
-
-        // CSV with RFC-4180 quotes, embedded newline, and blank-line multi-block split
-        let csv = "Col1,Col2\n\"a,b\",\"c\"\"d\"\n\nK,V\n1,2\n";
-        let csv_res = delimited_text_bytes(csv.as_bytes(), ".csv", 10_000);
-        let csv_text = csv_res["text"].as_str().unwrap();
-        assert!(csv_text.contains("## Table block 1"));
-        assert!(csv_text.contains("## Table block 2"));
-        assert!(csv_text.contains("a,b"));
-        assert!(csv_text.contains("c\"d"));
-
-        // Uninferrable delimiter produces explicit warning
-        let single_col = delimited_text_bytes(b"onlyonecolumn\nanotherline\n", ".tsv", 10_000);
-        assert!(single_col["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w.as_str().unwrap().contains("parsed as tab")));
-
-        // HTML entities, comments, hidden tags, and quoted '>' in attributes
-        let html = r#"<!-- comment --><div data-x="a>b"><style>.x{color:red}</style><p>A &amp; B &#65; &#x42; &unknown;</p></div>"#;
-        assert_eq!(html_fallback_text(html), "A & B A B &unknown;");
-
-        // PDF scanned detector ignores [error] markers and scales threshold by page count
-        let scanned =
-            op_pdf_is_scanned(&json!({"text": "[OCR error: timeout] short", "pages": 3})).unwrap();
-        assert_eq!(scanned["is_scanned"], true);
-        assert_eq!(scanned["visible_len"], 5);
-        let digital = op_pdf_is_scanned(&json!({"text": "a".repeat(200), "pages": 3})).unwrap();
-        assert_eq!(digital["is_scanned"], false);
-
-        // Finalize doc parser: pre_assets failure vs .pptx empty allowed -> post_assets pptx-visual-local
-        let pre_err = op_finalize_doc_parser(&json!({
-            "kind": ".docx",
-            "text": "   ",
-            "method": "text",
-            "warnings": ["corrupt stream"],
-            "stage": "pre_assets"
-        }))
-        .unwrap_err();
-        assert_eq!(pre_err.message, "corrupt stream");
-
-        let pre_pptx = op_finalize_doc_parser(&json!({
-            "kind": ".pptx",
-            "text": "",
-            "method": "pptx",
-            "stage": "pre_assets"
-        }))
-        .unwrap();
-        assert_eq!(pre_pptx["extract_assets"], true);
-
-        let post_visual = op_finalize_doc_parser(&json!({
-            "kind": ".pptx",
-            "text": "",
-            "method": "pptx",
-            "stage": "post_assets",
-            "has_assets": true,
-            "total_pages": 4,
-            "visual_warnings": ["slide 2 low res"]
-        }))
-        .unwrap();
-        assert_eq!(post_visual["method"], "pptx-visual-local");
-        assert_eq!(post_visual["pages"], 4);
-        assert_eq!(post_visual["warnings"], json!(["slide 2 low res"]));
-
-        let post_empty = op_finalize_doc_parser(&json!({
-            "kind": ".pptx",
-            "text": "",
-            "method": "pptx",
-            "stage": "post_assets",
-            "has_assets": false
-        }))
-        .unwrap_err();
-        assert_eq!(
-            post_empty.message,
-            "No searchable text or visuals could be extracted"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_op_delimited_text_and_op_extract_rtf_read_bounded_with_limit() {
-        use std::io::Write;
-        use std::process::Command;
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        struct DirGuard(std::path::PathBuf);
-        impl Drop for DirGuard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let dir = DirGuard(
-            std::env::temp_dir().join(format!("tofu-ingest-bounded-{}", uuid::Uuid::new_v4())),
-        );
-        std::fs::create_dir_all(&dir.0).unwrap();
-
-        let write_large = |name: &str, prefix: &[u8], fill_byte: u8, total_fill: usize| {
-            let path = dir.0.join(name);
-            let mut f = std::fs::File::create(&path).unwrap();
-            f.write_all(prefix).unwrap();
-            let chunk = vec![fill_byte; 4096];
-            let mut left = total_fill;
-            while left > 0 {
-                let n = left.min(chunk.len());
-                f.write_all(&chunk[..n]).unwrap();
-                left -= n;
-            }
-            path
-        };
-
-        let total_fill = 4 * 1024 * 1024usize;
-
-        // 1. Regular-file reads truncate cleanly with limit (byte-read bounds are
-        //    asserted via CountingReader in test_bounded_delimited_and_rtf_reader_edge_cases).
-        let csv_path = write_large("sample.csv", b"a,b\n1,2\n3,4\n", b'x', total_fill);
-        let csv_res = op_delimited_text(&json!({
-            "path": csv_path.to_str().unwrap(),
-            "kind": ".csv",
-            "limit": 20
-        }))
-        .unwrap();
-        assert!(csv_res["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w.as_str().unwrap_or("").contains("Text truncated")));
-
-        let rtf_path = write_large(
-            "sample.rtf",
-            br"{\rtf1{\fonttbl{Arial}}Hello world ",
-            b'a',
-            total_fill,
-        );
-        let rtf_res = op_extract_rtf(&json!({
-            "path": rtf_path.to_str().unwrap(),
-            "limit": 11
-        }))
-        .unwrap();
-        assert_eq!(rtf_res["text"], "Hello world");
-        assert_eq!(
-            rtf_res["warnings"],
-            json!(["Text was truncated to 11 characters"])
-        );
-
-        // 2. Writerless FIFO paths must be rejected promptly without blocking.
-        let fifo = dir.0.join("stream");
-        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
-        assert!(status.success(), "mkfifo failed");
-
-        let assert_rejects_fifo =
-            |label: &str, f: fn(&Value) -> StudioResult<Value>, body: Value| {
-                let (tx, rx) = mpsc::channel();
-                let handle = std::thread::spawn(move || {
-                    let _ = tx.send(f(&body));
-                });
-                let err = rx
-                    .recv_timeout(Duration::from_secs(2))
-                    .unwrap_or_else(|_| panic!("{label} blocked opening writerless FIFO"))
-                    .expect_err("FIFO payload path must be rejected");
-                let _ = handle.join();
-                assert_eq!(err.error_type, "OSError", "{label}");
-                assert!(
-                    err.message.contains("not a regular file"),
-                    "{label}: {}",
-                    err.message
-                );
-            };
-
-        assert_rejects_fifo(
-            "op_delimited_text",
-            op_delimited_text,
-            json!({"path": fifo.to_str().unwrap(), "kind": ".csv", "limit": 20}),
-        );
-        assert_rejects_fifo(
-            "op_extract_rtf",
-            op_extract_rtf,
-            json!({"path": fifo.to_str().unwrap(), "limit": 11}),
-        );
-    }
-
-    #[test]
-    fn test_bounded_delimited_and_rtf_reader_edge_cases() {
-        struct CountingReader {
-            data: Vec<u8>,
-            pos: usize,
-            max_chunk: usize,
-            bytes_read: usize,
-        }
-        impl Read for CountingReader {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                if self.pos >= self.data.len() {
-                    return Ok(0);
-                }
-                let n = buf
-                    .len()
-                    .min(self.max_chunk)
-                    .min(self.data.len() - self.pos);
-                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
-                self.pos += n;
-                self.bytes_read += n;
-                Ok(n)
-            }
-        }
-
-        // Delimited text: exact byte cap + UTF-8 multi-byte boundary split must NOT fall back to Latin-1.
-        // 2 ASCII bytes + 40 3-byte CJK chars = 122 bytes; limit=10 -> cap=52 -> 2 + 16*3 + 2 split bytes.
-        let mut utf8_csv = b"a,".to_vec();
-        for _ in 0..40 {
-            utf8_csv.extend_from_slice("七".as_bytes());
-        }
-        let mut r = CountingReader {
-            data: utf8_csv,
-            pos: 0,
-            max_chunk: 4096,
-            bytes_read: 0,
-        };
-        let raw = read_bounded_delimited(&mut r, 10).unwrap();
-        assert_eq!(r.bytes_read, 53); // 4 + 4*(10+2) + 1 probe byte
-        let (decoded, warnings) = decode_plaintext_bytes(&raw, 10);
-        assert_eq!(decoded, format!("a,{}", "七".repeat(8)));
-        assert!(
-            !warnings.iter().any(|w| w.contains("latin-1")),
-            "{warnings:?}"
-        );
-        assert!(warnings.iter().any(|w| w.contains("Text truncated")));
-
-        // UTF-16LE surrogate pair split at cap boundary stays valid UTF-16LE.
-        let mut utf16 = vec![0xFFu8, 0xFE, b'A', 0x00, b',', 0x00];
-        for _ in 0..40 {
-            utf16.extend_from_slice(&[0x3D, 0xD8, 0x00, 0xDE]); // U+1F600
-        }
-        let mut r16 = CountingReader {
-            data: utf16,
-            pos: 0,
-            max_chunk: 4096,
-            bytes_read: 0,
-        };
-        let raw16 = read_bounded_delimited(&mut r16, 10).unwrap();
-        assert_eq!(r16.bytes_read, 53);
-        let (dec16, w16) = decode_plaintext_bytes(&raw16, 10);
-        assert_eq!(dec16, format!("A,{}", "😀".repeat(8)));
-        assert!(!w16.iter().any(|w| w.contains("latin-1")), "{w16:?}");
-
-        // RTF streaming matches slice extraction even with 1-byte chunks and trailing whitespace/newlines.
-        let rtf = br"{\rtf1  \par\par\par {\fonttbl{Arial}}a\par\par\par\par b   \u19971?  }";
-        let expected_full = extract_rtf_bytes(rtf, 100);
-        let mut rr = CountingReader {
-            data: rtf.to_vec(),
-            pos: 0,
-            max_chunk: 1,
-            bytes_read: 0,
-        };
-        assert_eq!(extract_rtf_reader(&mut rr, 100).unwrap(), expected_full);
-        assert_eq!(expected_full["text"], "a\n\nb   七");
-        assert_eq!(expected_full["warnings"], json!([]));
-
-        // RTF trailing whitespace alone must not trigger truncation warning.
-        let rtf_ws = br"{\rtf1 Hello          \par\par\par}";
-        let mut rws = CountingReader {
-            data: rtf_ws.to_vec(),
-            pos: 0,
-            max_chunk: 3,
-            bytes_read: 0,
-        };
-        let ws_res = extract_rtf_reader(&mut rws, 5).unwrap();
-        assert_eq!(ws_res["text"], "Hello");
-        assert_eq!(ws_res["warnings"], json!([]));
-
-        // RTF limit=0: whitespace-only is not truncated, non-ws is truncated.
-        assert_eq!(extract_rtf_bytes(br"{\rtf1   }", 0)["warnings"], json!([]));
-        assert_eq!(
-            extract_rtf_bytes(br"{\rtf1  x}", 0)["warnings"],
-            json!(["Text was truncated to 0 characters"])
-        );
-
-        // RTF reader stops after first chunk when limit is exceeded on a large stream.
-        let mut big_rtf = br"{\rtf1 Hello world ".to_vec();
-        big_rtf.resize(128 * 1024, b'z');
-        let mut rbig = CountingReader {
-            data: big_rtf,
-            pos: 0,
-            max_chunk: 4096,
-            bytes_read: 0,
-        };
-        let big_res = extract_rtf_reader(&mut rbig, 5).unwrap();
-        assert_eq!(rbig.bytes_read, 4096);
-        assert_eq!(big_res["text"], "Hello");
-        assert_eq!(
-            big_res["warnings"],
-            json!(["Text was truncated to 5 characters"])
-        );
-    }
-}
+#[path = "ingest_tests.rs"]
+mod tests;

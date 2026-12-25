@@ -94,10 +94,12 @@ pub fn execute_canvas_batch(
     let raw_outputs = tofu_browser::visual_session::execute_visual_batch(chromium_path, &requests)?;
     let mut outcomes = Vec::with_capacity(raw_outputs.len());
     for (job, mut raw) in jobs.iter().zip(raw_outputs) {
-        let dom_audit = job.qa_policy.as_ref().and_then(|policy| {
-            raw.probe_results
+        let dom_audit = job.qa_policy.as_ref().map(|policy| {
+            let probe = raw
+                .probe_results
                 .remove("__tofu_dom_qa")
-                .map(|v| evaluate_dom_qa(&v, policy))
+                .unwrap_or(Value::Null);
+            evaluate_dom_qa(&probe, policy)
         });
         let scene = if job.extract_scene {
             raw.probe_results

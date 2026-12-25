@@ -31,6 +31,7 @@ use super::cutlist::{
     CinemaCutList, CutShot, GradeConfig, LowerThirdSpec, ShotModality, ShotTransition,
     CUTLIST_CONTRACT_VERSION,
 };
+use super::process_utils::{validate_safe_filename_component, UniqueTempFile};
 use super::score::{
     format_vtt_timestamp, mix_narration_with_bgm, stitch_narration_track,
     synthesize_ambient_bgm_wav, write_wav_file, AudioBuffer, NarrationSegmentInput,
@@ -343,23 +344,38 @@ fn is_safe_tts_voice(voice: &str) -> bool {
 }
 
 /// Try zero-cost local CLI TTS engines (`espeak-ng`, `espeak`, macOS `say`) to synthesize
-/// a real spoken WAV with zero API spend.
+/// a real spoken WAV with zero API spend, writing via a unique sibling temp file and
+/// publishing atomically so concurrent renders never observe half-written cache entries.
 fn try_local_cli_tts(text: &str, voice: &str, out_wav: &Path) -> Option<String> {
     if !is_safe_tts_voice(voice) || text.contains('\0') {
         return None;
     }
     let has_cjk = text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    let parent = out_wav.parent().unwrap_or_else(|| Path::new("."));
+    let stem = out_wav
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("tts");
     for bin in ["espeak-ng", "espeak"] {
         if let Some(exe) = super::resolve_binary(None, "", bin) {
-            if synthesize_with_espeak(&exe, text, voice, has_cjk, out_wav, MEDIA_PROBE_TIMEOUT) {
+            let Ok(tmp) = UniqueTempFile::create(parent, stem, "wav") else {
+                continue;
+            };
+            if synthesize_with_espeak(&exe, text, voice, has_cjk, tmp.path(), MEDIA_PROBE_TIMEOUT)
+                && tmp.persist_to(out_wav).is_ok()
+            {
                 return Some(bin.to_owned());
             }
         }
     }
     if cfg!(target_os = "macos") {
         if let Some(exe) = super::resolve_binary(None, "", "say") {
-            if synthesize_with_macos_say(&exe, text, voice, out_wav, MEDIA_PROBE_TIMEOUT) {
-                return Some("macos_say".to_owned());
+            if let Ok(tmp) = UniqueTempFile::create(parent, stem, "wav") {
+                if synthesize_with_macos_say(&exe, text, voice, tmp.path(), MEDIA_PROBE_TIMEOUT)
+                    && tmp.persist_to(out_wav).is_ok()
+                {
+                    return Some("macos_say".to_owned());
+                }
             }
         }
     }
@@ -572,7 +588,8 @@ pub fn render_narrated_deck(
             ));
         }
         for ((_, _, dst_path), bytes) in pending_render.iter().zip(pngs.iter()) {
-            std::fs::write(dst_path, bytes).map_err(|e| e.to_string())?;
+            tofu_bytes_util::fs_safe::write_file_atomic(dst_path, bytes)
+                .map_err(|e| e.to_string())?;
         }
     }
 
@@ -655,12 +672,12 @@ pub fn render_narrated_deck(
 
         let cached_wav = audio_cache_dir.join(format!("{ahash}.wav"));
         let cached_mp3 = audio_cache_dir.join(format!("{ahash}.mp3"));
-        let (audio_path, tier) = if cached_wav.is_file() {
+        let (audio_path, effective_hash, tier) = if cached_wav.is_file() {
             audio_cache_hits += 1;
-            (cached_wav, "cache_hit".to_owned())
+            (cached_wav, ahash.clone(), "cache_hit".to_owned())
         } else if cached_mp3.is_file() {
             audio_cache_hits += 1;
-            (cached_mp3, "cache_hit".to_owned())
+            (cached_mp3, ahash.clone(), "cache_hit".to_owned())
         } else if let Some(synth) =
             tts_provider.filter(|_| req.tts_backend != "local" && req.tts_backend != "paced")
         {
@@ -674,36 +691,52 @@ pub fn render_narrated_deck(
                 &text,
             ) {
                 Ok(clip) => {
-                    let target = audio_cache_dir.join(format!("{ahash}.{}", clip.ext));
-                    std::fs::write(&target, &clip.bytes).map_err(|e| e.to_string())?;
+                    let ext = clip.ext.trim();
+                    if ext.is_empty() || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                        return Err(format!("invalid TTS clip extension: {:?}", clip.ext));
+                    }
+                    let target = audio_cache_dir.join(format!("{ahash}.{ext}"));
+                    tofu_bytes_util::fs_safe::write_file_atomic(&target, &clip.bytes)
+                        .map_err(|e| e.to_string())?;
                     provider_used = Some(format!("{}/{}", clip.provider, clip.model));
-                    (target, clip.tier)
+                    (target, ahash.clone(), clip.tier)
                 }
                 Err(err) if req.tts_backend == "provider" => {
                     return Err(format!("TTS provider failed on slide {pnum}: {err}"));
                 }
                 Err(_) => {
-                    if let Some(cli) = try_local_cli_tts(&text, &voice, &cached_wav) {
-                        (cached_wav, format!("local_cli:{cli}"))
+                    // Never write transient provider fallback output into the
+                    // `"auto_provider"` cache slot — otherwise a momentary API
+                    // error would permanently poison future paid-TTS renders.
+                    let fb_hash = short_hash(&[
+                        b"transient_fallback",
+                        voice.as_bytes(),
+                        speed_tag.as_bytes(),
+                        instr.as_bytes(),
+                        text.as_bytes(),
+                    ]);
+                    let fb_wav = audio_cache_dir.join(format!("{fb_hash}.wav"));
+                    if let Some(cli) = try_local_cli_tts(&text, &voice, &fb_wav) {
+                        (fb_wav, fb_hash, format!("local_cli:{cli}"))
                     } else {
-                        synthesize_paced_narration_fallback_wav(&text, req.speed, idx, &cached_wav)
+                        synthesize_paced_narration_fallback_wav(&text, req.speed, idx, &fb_wav)
                             .map_err(|e| e.to_string())?;
-                        (cached_wav, "paced_fallback".to_owned())
+                        (fb_wav, fb_hash, "paced_fallback".to_owned())
                     }
                 }
             }
         } else if req.tts_backend != "paced" {
             if let Some(cli) = try_local_cli_tts(&text, &voice, &cached_wav) {
-                (cached_wav, format!("local_cli:{cli}"))
+                (cached_wav, ahash.clone(), format!("local_cli:{cli}"))
             } else {
                 synthesize_paced_narration_fallback_wav(&text, req.speed, idx, &cached_wav)
                     .map_err(|e| e.to_string())?;
-                (cached_wav, "paced_fallback".to_owned())
+                (cached_wav, ahash.clone(), "paced_fallback".to_owned())
             }
         } else {
             synthesize_paced_narration_fallback_wav(&text, req.speed, idx, &cached_wav)
                 .map_err(|e| e.to_string())?;
-            (cached_wav, "paced_fallback".to_owned())
+            (cached_wav, ahash.clone(), "paced_fallback".to_owned())
         };
 
         if !tiers_used.contains(&tier) {
@@ -722,7 +755,7 @@ pub fn render_narrated_deck(
             voice,
             text,
             audio_path,
-            audio_hash: ahash,
+            audio_hash: effective_hash,
             pause_after_s: pause,
             tier,
         });
@@ -760,6 +793,7 @@ pub fn render_narrated_deck(
             return Err(format!("bgm_path not found: {}", bgm.display()));
         }
     } else if let Some(ref preset) = req.bgm_preset {
+        validate_safe_filename_component(preset, "bgm_preset").map_err(|e| e.to_string())?;
         let dur_tag = (total_audio_dur.ceil() as usize + 2).max(4);
         let pad_wav = bgm_cache_dir.join(format!("{preset}_{dur_tag}s.wav"));
         if !pad_wav.is_file() {
@@ -1231,7 +1265,7 @@ fn resolve_path(base_dir: &Path, raw: &str) -> PathBuf {
 #[cfg(all(test, unix))]
 mod narrated_deck_tts_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::motion::cinema::bounded_command_tests::write_script;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::thread;
@@ -1247,12 +1281,6 @@ mod narrated_deck_tts_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create test root");
         dir
-    }
-
-    fn write_script(path: &Path, body: &str) {
-        std::fs::write(path, body).expect("write script");
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .expect("chmod script");
     }
 
     #[test]

@@ -614,14 +614,20 @@ pub fn evaluate_dual_channel_visual_consensus(
     for j in &valid_judges {
         for m in &j.factual_mismatches {
             let t = m.trim();
-            if !t.is_empty() && !prioritized_fixes.iter().any(|x| x == t) {
-                prioritized_fixes.push(format!("[FACTUAL] {t}"));
+            if !t.is_empty() {
+                let entry = format!("[FACTUAL] {t}");
+                if !prioritized_fixes.iter().any(|x| x == &entry) {
+                    prioritized_fixes.push(entry);
+                }
             }
         }
         for d in &j.visual_defects {
             let t = d.trim();
-            if !t.is_empty() && !prioritized_fixes.iter().any(|x| x == t) {
-                prioritized_fixes.push(format!("[VISUAL] {t}"));
+            if !t.is_empty() {
+                let entry = format!("[VISUAL] {t}");
+                if !prioritized_fixes.iter().any(|x| x == &entry) {
+                    prioritized_fixes.push(entry);
+                }
             }
         }
         for f in &j.actionable_fixes {
@@ -1225,5 +1231,50 @@ mod tests {
             true,
             Some(&better)
         ));
+    }
+
+    #[test]
+    fn dual_channel_consensus_deduplicates_prefixed_factual_and_visual_fixes() {
+        let mk_judge = |model: &str, family: &str| DualChannelJudgeVerdict {
+            judge_model: model.into(),
+            creator_family: family.into(),
+            vision_inspected: true,
+            blind_comprehension_10: 8.5,
+            aesthetic_craft_10: 8.5,
+            scientific_faithfulness_10: 8.5,
+            exemplar_alignment_10: 8.5,
+            reconstructed_message: "Clear".into(),
+            factual_mismatches: vec!["Number 82.1% mismatches table 81.9%".into()],
+            visual_defects: vec!["Legend overlaps right axis".into()],
+            actionable_fixes: vec!["Increase legend top margin".into()],
+        };
+        let consensus = evaluate_dual_channel_visual_consensus(
+            vec![
+                mk_judge("gpt-5", "openai"),
+                mk_judge("claude-4", "anthropic"),
+            ],
+            true,
+        );
+        assert_eq!(
+            consensus
+                .prioritized_fixes
+                .iter()
+                .filter(|f| f.starts_with("[FACTUAL]"))
+                .count(),
+            1,
+            "duplicate [FACTUAL] fixes must be deduplicated: {:?}",
+            consensus.prioritized_fixes
+        );
+        assert_eq!(
+            consensus
+                .prioritized_fixes
+                .iter()
+                .filter(|f| f.starts_with("[VISUAL]"))
+                .count(),
+            1,
+            "duplicate [VISUAL] fixes must be deduplicated: {:?}",
+            consensus.prioritized_fixes
+        );
+        assert_eq!(consensus.prioritized_fixes.len(), 3);
     }
 }

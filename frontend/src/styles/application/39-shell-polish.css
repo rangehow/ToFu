@@ -35,9 +35,6 @@ html[data-desktop-app="1"] .sidebar-header {
   background: var(--bg-secondary);
   border-bottom: var(--control-edge-inset) solid transparent;
 }
-html[data-desktop-app="1"] .sidebar-header h1 .sidebar-brand {
-  display: none;
-}
 html[data-desktop-app="1"] .sidebar-header .sidebar-tofu-icon {
   width: var(--space-5);
   height: var(--space-5);
@@ -87,13 +84,15 @@ html[data-desktop-app="1"] #knowledgePageContainer {
 html[data-desktop-app="1"][data-desktop-local="1"] #netLatencyBadge {
   display: none;
 }
-/* Compact standalone windows (e.g. 1080p @ 150% DPI): collapse secondary topbar
- * button labels to crisp icon triggers so the title never gets crushed. */
+/* Compact standalone windows (e.g. 1080p @ 150% DPI): keep the labeled topbar
+ * readable like the browser shell, trimming gaps/padding instead of stripping
+ * labels down to cryptic icons. */
 @media (max-width: 1180px) {
-  html[data-desktop-app="1"] .topbar-tools .topbar-tool-btn .topbar-tool-label {
-    display: none;
+  html[data-desktop-app="1"] .topbar-tools {
+    gap: var(--space-0-5);
   }
   html[data-desktop-app="1"] .topbar-tools .topbar-tool-btn {
+    gap: var(--space-1);
     padding: 0 var(--space-1-5);
   }
 }

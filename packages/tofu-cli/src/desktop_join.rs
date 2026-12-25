@@ -1139,6 +1139,7 @@ pub fn run_join_flow(
         profile_dir: dialog_profile.as_ref().map(|d| d.path()),
         icon_path: icon_path.is_file().then_some(icon_path.as_path()),
         frame_style: Some(tofu_manager::win32::WindowFrameStyle::TOFU_LIGHT),
+        geometry: None,
     };
     if let Err(err) = desktop_shell::open_desktop_surface_with_options(
         &url,

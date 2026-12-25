@@ -126,6 +126,7 @@ pub struct DesktopSurfaceOptions<'a> {
     pub profile_dir: Option<&'a Path>,
     pub icon_path: Option<&'a Path>,
     pub frame_style: Option<tofu_manager::win32::WindowFrameStyle>,
+    pub geometry: Option<WindowGeometry>,
 }
 
 /// Compute harmonious, DPI-aware centered window proportions for `kind` given
@@ -267,7 +268,7 @@ pub fn build_chromium_app_args(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenedSurface {
-    AppWindow,
+    AppWindow { pid: u32 },
     BrowserTab,
 }
 
@@ -400,8 +401,8 @@ fn spawn_chromium_app_window(
     url: &str,
     kind: SurfaceKind,
     opts: &DesktopSurfaceOptions<'_>,
-) -> io::Result<()> {
-    let geom = compute_surface_geometry(kind, tofu_manager::win32::primary_work_area_dip());
+) -> io::Result<u32> {
+    let geom = resolved_surface_geometry(kind, opts);
     let launch_url = match kind {
         SurfaceKind::Splash | SurfaceKind::Dialog => url.to_owned(),
         SurfaceKind::Workspace => decorate_desktop_app_url(url),
@@ -424,7 +425,7 @@ fn spawn_chromium_app_window(
             style,
         );
     }
-    Ok(())
+    Ok(child.id())
 }
 
 pub fn open_default_browser_url(url: &str) -> io::Result<()> {
@@ -475,8 +476,8 @@ pub fn open_desktop_surface_with_options(
 ) -> io::Result<OpenedSurface> {
     if mode == WindowMode::App {
         if let Some(browser) = discover_chromium_app_browser() {
-            if spawn_chromium_app_window(&browser, url, kind, opts).is_ok() {
-                return Ok(OpenedSurface::AppWindow);
+            if let Ok(pid) = spawn_chromium_app_window(&browser, url, kind, opts) {
+                return Ok(OpenedSurface::AppWindow { pid });
             }
         }
     }
@@ -492,6 +493,15 @@ pub fn open_desktop_surface(
     mode: WindowMode,
 ) -> io::Result<OpenedSurface> {
     open_desktop_surface_with_options(url, kind, mode, &DesktopSurfaceOptions::default())
+}
+
+fn resolved_surface_geometry(
+    kind: SurfaceKind,
+    opts: &DesktopSurfaceOptions<'_>,
+) -> WindowGeometry {
+    opts.geometry.unwrap_or_else(|| {
+        compute_surface_geometry(kind, tofu_manager::win32::primary_work_area_dip())
+    })
 }
 
 // ── Unified Native Error Dialog (Windows / macOS / Linux) ───────────────────
@@ -671,7 +681,6 @@ pub enum SplashStep {
 pub enum SplashPhase {
     Starting,
     ReadyTab,
-    LaunchedApp,
     Error,
 }
 
@@ -680,7 +689,6 @@ impl SplashPhase {
         match self {
             SplashPhase::Starting => "starting",
             SplashPhase::ReadyTab => "ready",
-            SplashPhase::LaunchedApp => "launched",
             SplashPhase::Error => "error",
         }
     }
@@ -860,15 +868,11 @@ impl DesktopSplashServer {
         guard.port_notice = Some(notice);
     }
 
-    pub fn mark_ready(&self, target_url: &str, opened_as_app_window: bool) {
+    pub fn mark_ready(&self, target_url: &str) {
         let mut guard = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         guard.step = SplashStep::Opening;
         guard.target_url = Some(target_url.to_owned());
-        guard.phase = if opened_as_app_window {
-            SplashPhase::LaunchedApp
-        } else {
-            SplashPhase::ReadyTab
-        };
+        guard.phase = SplashPhase::ReadyTab;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -929,7 +933,7 @@ impl DesktopSplashServer {
                         .unwrap_or_else(|e| e.into_inner())
                         .handoff_observed;
                     if observed {
-                        // Give the client a beat to finish window.close() or navigation.
+                        // Give the client a beat to finish the in-place navigation.
                         std::thread::sleep(Duration::from_millis(900));
                         break;
                     }
@@ -1049,10 +1053,7 @@ fn handle_splash_connection(
         ("GET", "/status.json") => {
             let payload = {
                 let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                if matches!(
-                    state.phase,
-                    SplashPhase::ReadyTab | SplashPhase::LaunchedApp
-                ) {
+                if matches!(state.phase, SplashPhase::ReadyTab) {
                     state.handoff_observed = true;
                 }
                 json!({
@@ -1174,11 +1175,6 @@ pub fn render_splash_html(lang: DesktopLang, version: &str, csrf_token: &str) ->
         "工作台已就绪，正在进入…"
     } else {
         "Workspace ready — opening now…"
-    };
-    let launched_msg = if zh {
-        "工作台窗口已打开"
-    } else {
-        "Workspace window opened"
     };
     let open_now_btn = if zh { "立即打开" } else { "Open Workspace" };
     let retry_btn = if zh { "重试启动" } else { "Retry Startup" };
@@ -1347,7 +1343,7 @@ body.is-ready .logo-wrap svg {{ animation: none; }}
   50% {{ transform: translateY(-2.5px); }}
 }}
 @media (prefers-reduced-motion: reduce) {{
-  .logo-wrap svg, .bar-fill::after {{ animation: none !important; }}
+  .logo-wrap svg, .bar-fill::after, .step.active .dot {{ animation: none !important; }}
 }}
 .subtitle {{
   margin: 0;
@@ -1452,6 +1448,11 @@ body.is-error .bar-fill {{
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent);
+  animation: dotPulse 1.2s ease-in-out infinite;
+}}
+@keyframes dotPulse {{
+  0%, 100% {{ transform: scale(1); opacity: 1; }}
+  50% {{ transform: scale(0.86); opacity: 0.55; }}
 }}
 .step.done {{
   color: var(--muted);
@@ -1469,6 +1470,9 @@ body.is-error .bar-fill {{
   text-align: center;
   font-variant-numeric: tabular-nums;
   word-break: break-word;
+}}
+.detail-elapsed {{
+  color: var(--faint);
 }}
 body.is-ready .detail-line, body.is-error .detail-line {{ display: none; }}
 .ready-panel, .error-panel {{
@@ -1602,7 +1606,7 @@ pre {{
     <li class="step" data-step="2"><span class="dot"></span><span>{step_2}</span></li>
     <li class="step" data-step="3"><span class="dot"></span><span>{step_3}</span></li>
   </ol>
-  <p class="detail-line" id="detail-line"></p>
+  <p class="detail-line" id="detail-line"><span id="detail-text"></span><span class="detail-elapsed" id="detail-elapsed"></span></p>
 
   <section class="ready-panel" id="ready-panel">
     <div class="ready-box">
@@ -1636,20 +1640,21 @@ pre {{
 (function () {{
   const TOKEN = "{safe_token}";
   const READY_MSG = {ready_msg_js};
-  const LAUNCHED_MSG = {launched_msg_js};
   const COPY_LABEL = {copy_diag_js};
   const COPIED_LABEL = {copied_js};
   const SUBTITLE_DEFAULT = {subtitle_js};
-  const params = new URLSearchParams(window.location.search);
-  const mode = params.get("mode") || "tab";
+  const ZH_UI = (document.documentElement.lang || "").toLowerCase().indexOf("zh") === 0;
   const pct = [22, 48, 76, 94];
   let lastDiag = "";
   let navigated = false;
+  let lastPhase = "";
+  let phaseStartedAt = Date.now();
 
   const barFill = document.getElementById("bar-fill");
   const portPill = document.getElementById("port-pill");
   const subtitleEl = document.getElementById("subtitle");
-  const detailLine = document.getElementById("detail-line");
+  const detailText = document.getElementById("detail-text");
+  const detailElapsed = document.getElementById("detail-elapsed");
   const steps = Array.from(document.querySelectorAll(".step"));
   const readyMsg = document.getElementById("ready-msg");
   const openLink = document.getElementById("open-link");
@@ -1703,6 +1708,15 @@ pre {{
     setTimeout(() => {{ btnCopy.textContent = COPY_LABEL; }}, 1800);
   }});
 
+  function updateElapsed() {{
+    if (lastPhase !== "starting") return;
+    const secs = Math.max(0, Math.floor((Date.now() - phaseStartedAt) / 1000));
+    detailElapsed.textContent = secs >= 2
+      ? (ZH_UI ? " · 已等待 " + secs + " 秒" : " · " + secs + "s elapsed")
+      : "";
+  }}
+  setInterval(updateElapsed, 500);
+
   function render(state) {{
     if (state.portNotice) {{
       portPill.textContent = state.portNotice;
@@ -1712,9 +1726,14 @@ pre {{
     }}
 
     if (state.phase === "starting") {{
+      if (lastPhase !== "starting") {{
+        phaseStartedAt = Date.now();
+        lastPhase = "starting";
+      }}
       document.body.classList.remove("is-ready", "is-error");
       subtitleEl.textContent = SUBTITLE_DEFAULT;
-      detailLine.textContent = state.detail || "";
+      detailText.textContent = state.detail || "";
+      updateElapsed();
       const cur = Math.max(0, Math.min(3, Number(state.step || 0)));
       barFill.style.width = pct[cur] + "%";
       steps.forEach((el, idx) => {{
@@ -1726,31 +1745,26 @@ pre {{
       return;
     }}
 
-    if (state.phase === "ready" || state.phase === "launched") {{
+    if (state.phase === "ready") {{
+      lastPhase = "ready";
+      detailElapsed.textContent = "";
       document.body.classList.remove("is-error");
       document.body.classList.add("is-ready");
       if (state.targetUrl) {{
         openLink.href = state.targetUrl;
       }}
-      if (state.phase === "launched" && mode === "app") {{
-        readyMsg.textContent = LAUNCHED_MSG;
-        subtitleEl.textContent = LAUNCHED_MSG;
-        if (!navigated) {{
-          navigated = true;
-          setTimeout(() => {{ window.close(); }}, 450);
-        }}
-      }} else {{
-        readyMsg.textContent = READY_MSG;
-        subtitleEl.textContent = READY_MSG;
-        if (!navigated && state.targetUrl) {{
-          navigated = true;
-          setTimeout(() => {{ window.location.replace(state.targetUrl); }}, 180);
-        }}
+      readyMsg.textContent = READY_MSG;
+      subtitleEl.textContent = READY_MSG;
+      if (!navigated && state.targetUrl) {{
+        navigated = true;
+        setTimeout(() => {{ window.location.replace(state.targetUrl); }}, 180);
       }}
       return;
     }}
 
     if (state.phase === "error") {{
+      lastPhase = "error";
+      detailElapsed.textContent = "";
       document.body.classList.remove("is-ready");
       document.body.classList.add("is-error");
       errTitle.textContent = state.errorTitle || "";
@@ -1774,7 +1788,7 @@ pre {{
       if (res.ok) {{
         const data = await res.json();
         render(data);
-        if (data.phase === "ready" || data.phase === "launched") {{
+        if (data.phase === "ready") {{
           return;
         }}
       }}
@@ -1787,7 +1801,6 @@ pre {{
 </body>
 </html>"##,
         ready_msg_js = serde_json::to_string(ready_msg).unwrap_or_else(|_| "\"\"".into()),
-        launched_msg_js = serde_json::to_string(launched_msg).unwrap_or_else(|_| "\"\"".into()),
         copy_diag_js = serde_json::to_string(copy_diag_btn).unwrap_or_else(|_| "\"\"".into()),
         copied_js = serde_json::to_string(copied_label).unwrap_or_else(|_| "\"\"".into()),
         subtitle_js = serde_json::to_string(subtitle).unwrap_or_else(|_| "\"\"".into()),
@@ -1812,6 +1825,8 @@ mod tests {
         assert!(zh.contains("正在准备本地工作台"));
         assert!(zh.contains("自动切换空闲端口启动"));
         assert!(zh.contains("<svg "));
+        assert!(zh.contains("id=\"detail-elapsed\""));
+        assert!(zh.contains("已等待"));
         assert!(zh.contains("v0.19.4&lt;script&gt;"));
         assert!(!zh.contains("0.19.4<script>"));
         assert!(!zh.contains("<h1>Tofu</h1>"));
@@ -1833,6 +1848,26 @@ mod tests {
         assert_eq!(
             decorate_desktop_app_url("http://127.0.0.1:15001/?desktop=1#/world"),
             "http://127.0.0.1:15001/?desktop=1#/world"
+        );
+
+        // A single persistent app window may start on the splash page at the
+        // workspace geometry; the explicit geometry override must win.
+        let workspace_geometry = compute_surface_geometry(
+            SurfaceKind::Workspace,
+            Some(tofu_manager::win32::WorkArea {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 672,
+            }),
+        );
+        let options = DesktopSurfaceOptions {
+            geometry: Some(workspace_geometry),
+            ..DesktopSurfaceOptions::default()
+        };
+        assert_eq!(
+            resolved_surface_geometry(SurfaceKind::Splash, &options),
+            workspace_geometry
         );
     }
 
@@ -1870,6 +1905,13 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("15001"));
+
+        // Ready handoff targets the same window in place (ready -> navigate).
+        server.mark_ready("http://127.0.0.1:15000/?desktop=1");
+        let ready = crate::http_client::get_json("127.0.0.1", server.port(), "/status.json", 2.0)
+            .expect("GET /status.json ready");
+        assert_eq!(ready.json["phase"], "ready");
+        assert_eq!(ready.json["targetUrl"], "http://127.0.0.1:15000/?desktop=1");
 
         // POST without CSRF token must be rejected with 403.
         let unauth = crate::http_client::post_json(

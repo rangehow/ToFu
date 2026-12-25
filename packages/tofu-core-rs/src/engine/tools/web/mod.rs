@@ -263,6 +263,6 @@ pub(super) use extract::{readable_page, truncate_chars};
 pub use fetch_tool::tool_web_fetch;
 pub(super) use fetch_tool::web_read_result;
 pub(super) use http_fetch::download_to;
-pub use http_fetch::http_fetch;
+pub use http_fetch::{http_fetch, http_fetch_no_redirect};
 pub use http_wire::{HttpFetchError, HttpResponse};
 pub use search_tool::tool_web_search;

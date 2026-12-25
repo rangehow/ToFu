@@ -134,6 +134,7 @@ pub(super) fn fetch_single_url(
             allow_private_override: false,
             download: false,
             fetch_quality_skip,
+            redirect_policy: RedirectPolicy::Follow,
         },
         cancel,
     ) {

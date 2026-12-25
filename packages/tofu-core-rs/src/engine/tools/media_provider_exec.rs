@@ -45,7 +45,7 @@ use crate::engine::provider_routing::{
     ModelRoutingStore, ResolvedProviderRoute, StorageProviderResolver,
 };
 
-use super::web::{http_fetch, WebToolConfig};
+use super::web::{http_fetch, http_fetch_no_redirect, WebToolConfig};
 use super::MediaGenTool;
 
 const TASK_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -207,8 +207,7 @@ fn is_overflowable_http_status(status: u16, body: &[u8]) -> bool {
             lower.contains("quota")
                 || lower.contains("credit")
                 || lower.contains("balance")
-                || lower.contains("rate limit")
-                || lower.contains("insufficient")
+                || lower.contains("billing")
         }
         _ => false,
     }
@@ -281,7 +280,7 @@ fn execute_unified_adapter_single(
      -> Result<(u16, Vec<u8>), MediaSendError> {
         let cfg = cfg_for_media(web_cfg, timeout_s, max_bytes);
         let cancel = CancelToken::new();
-        let resp = http_fetch(
+        let resp = http_fetch_no_redirect(
             &cfg,
             req.method,
             &req.url,
@@ -869,10 +868,19 @@ fn blank_speech_segment_error(idx: usize) -> String {
     ))
 }
 
-/// Whole-batch precheck: every speech segment must carry non-empty text before
-/// any provider request, output write, or job creation.
-fn precheck_speech_segment_texts(args: &Value) -> Result<(), String> {
+fn speech_input_required_error() -> String {
+    media_not_delivered_error("generate_speech requires non-empty 'text' or 'segments'")
+}
+
+/// Whole-batch speech input precheck. Every request shape must be non-empty
+/// (including empty `segments: []`, missing text, and whitespace-only scalar
+/// input) before candidate or OAuth resolution, any provider request, output
+/// write, or job creation.
+fn precheck_speech_request(args: &Value) -> Result<(), String> {
     if let Some(arr) = args.get("segments").and_then(Value::as_array) {
+        if arr.is_empty() {
+            return Err(speech_input_required_error());
+        }
         for (idx, item) in arr.iter().enumerate() {
             let text = item
                 .get("text")
@@ -884,6 +892,17 @@ fn precheck_speech_segment_texts(args: &Value) -> Result<(), String> {
                 return Err(blank_speech_segment_error(idx));
             }
         }
+        return Ok(());
+    }
+    let scalar = args
+        .get("text")
+        .or_else(|| args.get("prompt"))
+        .or_else(|| args.get("input"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if scalar.is_empty() {
+        return Err(speech_input_required_error());
     }
     Ok(())
 }
@@ -896,7 +915,7 @@ fn generate_speech_sync<S: ModelRoutingStore>(
     tenant_id: &str,
     args: &Value,
 ) -> Result<Value, String> {
-    precheck_speech_segment_texts(args)?;
+    precheck_speech_request(args)?;
     let requested_model = args
         .get("model_id")
         .or_else(|| args.get("model"))
@@ -935,8 +954,12 @@ fn generate_speech_with_candidates(
     tenant_id: &str,
     args: &Value,
 ) -> Result<Value, String> {
-    precheck_speech_segment_texts(args)?;
-    let primary = &candidates[0];
+    precheck_speech_request(args)?;
+    let Some(primary) = candidates.first() else {
+        return Err(media_not_delivered_error(
+            "no TTS / speech provider candidates available",
+        ));
+    };
     let conversation_id = args
         .get("conversation_id")
         .and_then(Value::as_str)
@@ -1029,7 +1052,7 @@ fn generate_speech_with_candidates(
     }
 
     if seg_reqs.is_empty() {
-        return Err("generate_speech requires non-empty 'text' or 'segments'".to_string());
+        return Err(speech_input_required_error());
     }
 
     let out_str = args
@@ -2071,6 +2094,58 @@ mod tests {
         assert_eq!(jobs[0].status.as_str(), "ready");
         assert_eq!(jobs[0].actual_cost_usd, Some(0.03));
         assert!(out_path.exists());
+    }
+
+    #[test]
+    fn sync_music_cost_bearing_failures_never_write_ledger_or_output() {
+        for (label, kind, expected_prefix) in [
+            ("429", 0u8, MEDIA_NOT_DELIVERED_PREFIX),
+            ("503", 1u8, DELIVERY_UNKNOWN_PREFIX),
+            ("eof", 2u8, DELIVERY_UNKNOWN_PREFIX),
+        ] {
+            let (primary_url, primary_hits): (String, Arc<AtomicUsize>) = match kind {
+                0 => spawn_mock_http_server(|_, _| {
+                    (429, "application/json", b"rate limited".to_vec())
+                }),
+                1 => spawn_mock_http_server(|_, _| {
+                    (503, "application/json", b"service unavailable".to_vec())
+                }),
+                _ => spawn_post_then_eof_mock_server(),
+            };
+            let (fallback_url, fallback_hits) = spawn_mock_http_server(|_, _| {
+                (200, "text/event-stream", openrouter_sse_response(0.03))
+            });
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join(format!("data_fail_{label}"));
+            let out_path = tmp
+                .path()
+                .join(format!("out_fail_{label}"))
+                .join("music.mp3");
+            let routes = vec![
+                openrouter_test_route("openrouter_media", &primary_url),
+                openrouter_test_route("sub_credit_openrouter", &fallback_url),
+            ];
+            let err = call_music(&routes, &data_dir, &out_path)
+                .expect_err("cost-bearing fallback must not be replayed after provider failure");
+            assert!(
+                err.starts_with(expected_prefix),
+                "case {label}: unexpected error prefix: {err}"
+            );
+            assert_eq!(primary_hits.load(Ordering::SeqCst), 1, "case {label}");
+            assert_eq!(fallback_hits.load(Ordering::SeqCst), 0, "case {label}");
+            assert!(
+                ledger_entries(&data_dir).is_empty(),
+                "case {label}: failure must not write ledger"
+            );
+            assert!(
+                !out_path.exists(),
+                "case {label}: failure must not write output"
+            );
+            assert!(
+                owner_jobs(&data_dir).is_empty(),
+                "case {label}: failure must not create a job"
+            );
+        }
     }
 
     #[test]

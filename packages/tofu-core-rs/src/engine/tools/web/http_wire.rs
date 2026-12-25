@@ -90,6 +90,20 @@ impl HttpFetchError {
             Self::Cancelled | Self::Network(_) | Self::SharedRouteApproval { .. } => false,
         }
     }
+
+    /// Once any hop has dispatched a request, a later failure can no longer
+    /// prove that no provider delivery occurred, even if the failing hop
+    /// itself failed during DNS/connect/policy setup.
+    pub(super) fn after_request_dispatched(self) -> Self {
+        match self {
+            Self::Refused(message) | Self::PreSend(message) => Self::Network(message),
+            Self::FetchQuality { rule, .. } => Self::FetchQuality {
+                rule,
+                redirected: true,
+            },
+            other => other,
+        }
+    }
 }
 
 impl fmt::Display for HttpFetchError {
@@ -847,5 +861,66 @@ mod tests {
             "a failure after the first request was dispatched must not be classified pre-send: {err:?}"
         );
         assert!(matches!(err, HttpFetchError::Network(_)), "{err:?}");
+    }
+
+    #[test]
+    fn no_redirect_policy_is_isolated_from_default_web_redirect_following() {
+        use crate::engine::tools::web::{http_fetch, http_fetch_no_redirect, WebToolConfig};
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_srv = Arc::clone(&target_hits);
+        thread::spawn(move || {
+            for stream in target_listener.incoming() {
+                let Ok(mut socket) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf);
+                target_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = socket.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+                let _ = socket.flush();
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_hits = Arc::new(AtomicUsize::new(0));
+        let redirect_hits_srv = Arc::clone(&redirect_hits);
+        let location = format!("http://{target_addr}/final");
+        thread::spawn(move || {
+            for stream in redirect_listener.incoming() {
+                let Ok(mut socket) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf);
+                redirect_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(response.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+
+        let config = WebToolConfig {
+            allow_private_ips: true,
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let cancel = CancelToken::new();
+        let url = format!("http://{redirect_addr}/start");
+        let err = http_fetch_no_redirect(&config, "GET", &url, &[], None, false, &cancel)
+            .expect_err("media no-redirect policy must not follow 302");
+        assert!(err.to_string().contains("302"), "{err:?}");
+        assert_eq!(redirect_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+        let ok = http_fetch(&config, "GET", &url, &[], None, false, &cancel)
+            .expect("default web fetch still follows 302");
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.body, b"ok");
+        assert_eq!(redirect_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(target_hits.load(Ordering::SeqCst), 1);
     }
 }

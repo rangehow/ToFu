@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "queue_row_scope.rs"]
+mod queue_row_scope;
+
 const TURN_PRINCIPAL_TENANT_ID_KEY: &str = "_turnPrincipalTenantId";
 
 /// Re-exported from `engine::process_recovery` (single `pub(in crate::engine)`
@@ -7483,6 +7486,15 @@ pub(super) fn drain_next_queued_turn(
     else {
         return QueueDrainOutcome::Empty;
     };
+    let row_scope = queue_row_scope::row_scope(&item, conversation_id);
+    let scoped_command_id = |kind: &str, candidate: String| {
+        bounded_receipt_command_id(
+            kind,
+            ctx.owner_user_id,
+            candidate,
+            &[conversation_id, queue_id, row_scope.scope.as_str()],
+        )
+    };
     if super::super::tools::conversation_supervision::queued_watch_wake_suppressed(
         &ctx.client,
         ctx.owner_user_id,
@@ -7490,6 +7502,13 @@ pub(super) fn drain_next_queued_turn(
         &item,
         Some(ctx.data_root.as_path()),
     ) {
+        let finalize_cmd = scoped_command_id(
+            "queue-finalize-watch-suppressed",
+            format!(
+                "queue-finalize-watch-suppressed:{queue_id}:{}",
+                row_scope.scope
+            ),
+        );
         let _ = ctx.client.command(
             "queue.finalize",
             json!({
@@ -7498,7 +7517,7 @@ pub(super) fn drain_next_queued_turn(
                 "queue_id": queue_id,
             })
             .as_object(),
-            Some(&format!("queue-finalize-watch-suppressed:{queue_id}")),
+            Some(&finalize_cmd),
             None,
         );
         return drain_next_queued_turn(ctx, conversation_id, settled_config);
@@ -7522,7 +7541,10 @@ pub(super) fn drain_next_queued_turn(
             None,
         ) {
             Ok(_) => {
-                let dispatch_cmd = format!("queue-activate-dispatch:{queue_id}");
+                let dispatch_cmd = scoped_command_id(
+                    "queue-activate-dispatch",
+                    format!("queue-activate-dispatch:{queue_id}:{}", row_scope.scope),
+                );
                 if let Err(err) = dispatch_attempt_worker(
                     &ctx.client,
                     ctx.owner_user_id,
@@ -7592,6 +7614,10 @@ pub(super) fn drain_next_queued_turn(
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty());
     if text.trim().is_empty() && !has_media {
+        let finalize_cmd = scoped_command_id(
+            "queue-finalize",
+            format!("queue-finalize:{queue_id}:{}", row_scope.scope),
+        );
         let _ = ctx.client.command(
             "queue.finalize",
             json!({
@@ -7600,7 +7626,7 @@ pub(super) fn drain_next_queued_turn(
                 "queue_id": queue_id,
             })
             .as_object(),
-            None,
+            Some(&finalize_cmd),
             None,
         );
         return QueueDrainOutcome::Empty;
@@ -7669,27 +7695,78 @@ pub(super) fn drain_next_queued_turn(
     sanitize_queued_turn_config(&mut next_config, is_human);
     hydrate_queued_turn_config(ctx, conversation_id, &mut next_config);
 
-    let command_id = payload_obj
+    let explicit_command_id = payload_obj
         .get("_msgId")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() && s.chars().count() <= 256)
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("queue-drain:{queue_id}"));
-    let mut input_projection = payload_obj;
-    input_projection.insert("role".into(), json!("user"));
-    input_projection.insert("content".into(), json!(text));
-    input_projection.insert("timestamp".into(), json!(now_ms));
-    input_projection.insert("_msgId".into(), json!(command_id));
-    if !is_human {
-        input_projection.insert("_isVirtualUser".into(), json!(true));
-        if !input_projection.contains_key("origin") {
-            input_projection.insert(
-                "origin".into(),
-                super::super::tools::coordination_runtime::canonical_nonhuman_origin(&text, kind),
+        .map(str::to_owned);
+    let command_id = match explicit_command_id {
+        Some(command_id) => command_id,
+        None => {
+            let scoped = queue_row_scope::scoped_drain_command_id(
+                ctx.owner_user_id,
+                conversation_id,
+                queue_id,
+                &row_scope,
             );
+            if !row_scope.legacy {
+                scoped
+            } else {
+                let legacy_command_id = format!("queue-drain:{queue_id}");
+                match queue_row_scope::resolve_legacy_drain(
+                    &ctx.client,
+                    ctx.owner_user_id,
+                    conversation_id,
+                    queue_id,
+                    &item,
+                    &payload_obj,
+                    &text,
+                    kind,
+                    is_human,
+                    &legacy_command_id,
+                    &scoped,
+                ) {
+                    Ok(queue_row_scope::LegacyDrainResolution::NewScoped(command_id)) => command_id,
+                    Ok(queue_row_scope::LegacyDrainResolution::ReplayLegacy(command_id)) => {
+                        command_id
+                    }
+                    Ok(queue_row_scope::LegacyDrainResolution::Preserve(reason)) => {
+                        eprintln!(
+                            "tofu-engine serve: preserving queue row {queue_id} on {conversation_id} (instance {}): legacy committed attempt ownership is unprovable: {reason}",
+                            row_scope.row_instance_id.as_deref().unwrap_or("")
+                        );
+                        let _ = ctx.client.command(
+                            "queue.lease.release",
+                            json!({"user_id": ctx.owner_user_id, "queue_id": queue_id}).as_object(),
+                            None,
+                            None,
+                        );
+                        return QueueDrainOutcome::Failed;
+                    }
+                    Err(reason) => {
+                        eprintln!(
+                            "tofu-engine serve: preserving queue row {queue_id} on {conversation_id} after legacy ownership probe failure: {reason}"
+                        );
+                        let _ = ctx.client.command(
+                            "queue.lease.release",
+                            json!({"user_id": ctx.owner_user_id, "queue_id": queue_id}).as_object(),
+                            None,
+                            None,
+                        );
+                        return QueueDrainOutcome::Failed;
+                    }
+                }
+            }
         }
-    }
-    tofu_contracts::turn_steer::enforce_turn_projection_wire_contract(&mut input_projection);
+    };
+    let input_projection = queue_row_scope::queued_input_projection(
+        &payload_obj,
+        &text,
+        kind,
+        is_human,
+        &command_id,
+        now_ms as i64,
+    );
 
     let mut pair_payload = Map::new();
     pair_payload.insert("conversation_id".into(), json!(conversation_id));
@@ -7737,7 +7814,13 @@ pub(super) fn drain_next_queued_turn(
     }
     pair_payload.insert("config".into(), Value::Object(next_config));
 
-    let receipt_cmd = format!("queue-drain:{conversation_id}:{queue_id}");
+    let receipt_cmd = scoped_command_id(
+        "queue-drain",
+        format!(
+            "queue-drain:{conversation_id}:{queue_id}:{}",
+            row_scope.scope
+        ),
+    );
     match ctx.client.command(
         "turn.create_pair",
         Some(&pair_payload),
@@ -7745,6 +7828,10 @@ pub(super) fn drain_next_queued_turn(
         None,
     ) {
         Ok(_) => {
+            let finalize_cmd = scoped_command_id(
+                "queue-finalize",
+                format!("queue-finalize:{queue_id}:{}", row_scope.scope),
+            );
             let _ = ctx.client.command(
                 "queue.finalize",
                 json!({
@@ -7753,7 +7840,7 @@ pub(super) fn drain_next_queued_turn(
                     "queue_id": queue_id,
                 })
                 .as_object(),
-                Some(&format!("queue-finalize:{queue_id}")),
+                Some(&finalize_cmd),
                 None,
             );
             if let Some(hook) = &ctx.wake_hook {
@@ -7778,6 +7865,10 @@ pub(super) fn drain_next_queued_turn(
                 "tofu-engine serve: retiring unactivatable queued item {queue_id} on {conversation_id}: {}: {}",
                 err.code, err.message
             );
+            let finalize_cmd = scoped_command_id(
+                "queue-finalize-poison",
+                format!("queue-finalize-poison:{queue_id}:{}", row_scope.scope),
+            );
             let _ = ctx.client.command(
                 "queue.finalize",
                 json!({
@@ -7786,7 +7877,7 @@ pub(super) fn drain_next_queued_turn(
                     "queue_id": queue_id,
                 })
                 .as_object(),
-                Some(&format!("queue-finalize-poison:{queue_id}")),
+                Some(&finalize_cmd),
                 None,
             );
             QueueDrainOutcome::Failed
@@ -12481,3 +12572,7 @@ mod external_runtime_admission_failover_tests {
         assert!(!ok_cancel.is_cancelled());
     }
 }
+
+#[cfg(test)]
+#[path = "queue_row_identity_tests.rs"]
+mod queue_row_identity_tests;

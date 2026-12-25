@@ -2,7 +2,7 @@
  "format": "tofu.sql-authority-schema.v1",
  "generatedBy": "packages/tofu-xtask/src/storage_operations.rs",
  "source": "packages/tofu-sql-authority/src/schema.rs",
- "schemaVersion": 73,
+ "schemaVersion": 74,
  "tables": [
   "\n    CREATE TABLE IF NOT EXISTS storage_meta (\n        meta_key TEXT PRIMARY KEY,\n        meta_value TEXT NOT NULL\n    )\n    ",
   "\n    CREATE TABLE IF NOT EXISTS storage_command_receipts (\n        command_id TEXT PRIMARY KEY,\n        operation TEXT NOT NULL,\n        request_digest TEXT NOT NULL,\n        response_json BLOB NOT NULL,\n        committed_at_ms BIGINT NOT NULL\n    )\n    ",
@@ -16,7 +16,7 @@
   "\n    CREATE INDEX IF NOT EXISTS idx_storage_project_brain_updated\n    ON storage_project_brain_projects(owner_user_id, updated_at_ms, project_key)\n    ",
   "\n    CREATE TABLE IF NOT EXISTS storage_rate_limit_events (\n        event_id TEXT PRIMARY KEY,\n        endpoint TEXT NOT NULL,\n        client_key TEXT NOT NULL,\n        occurred_at_ms BIGINT NOT NULL,\n        expires_at_ms BIGINT NOT NULL\n    )\n    ",
   "\n    CREATE TABLE IF NOT EXISTS storage_autopilot_markers (\n        conv_id TEXT PRIMARY KEY,\n        user_id BIGINT NOT NULL,\n        queue_id TEXT NOT NULL,\n        config_json JSONDOC NOT NULL DEFAULT '{}',\n        created_at_ms BIGINT NOT NULL\n    )\n    ",
-  "\n    CREATE TABLE IF NOT EXISTS storage_queue_items (\n        id TEXT PRIMARY KEY,\n        user_id BIGINT NOT NULL,\n        conv_id TEXT NOT NULL,\n        payload_json JSONDOC NOT NULL DEFAULT '{}',\n        config_json JSONDOC NOT NULL DEFAULT '{}',\n        position BIGINT NOT NULL,\n        kind TEXT NOT NULL DEFAULT 'real',\n        priority BIGINT NOT NULL DEFAULT 100,\n        created_at_ms BIGINT NOT NULL,\n        leased_until_ms BIGINT,\n        lease_task_id TEXT NOT NULL DEFAULT '',\n        input_turn_id TEXT NOT NULL DEFAULT '',\n        output_turn_id TEXT NOT NULL DEFAULT '',\n        attempt_id TEXT NOT NULL DEFAULT ''\n    )\n    ",
+  "\n    CREATE TABLE IF NOT EXISTS storage_queue_items (\n        id TEXT PRIMARY KEY,\n        user_id BIGINT NOT NULL,\n        conv_id TEXT NOT NULL,\n        payload_json JSONDOC NOT NULL DEFAULT '{}',\n        config_json JSONDOC NOT NULL DEFAULT '{}',\n        position BIGINT NOT NULL,\n        kind TEXT NOT NULL DEFAULT 'real',\n        priority BIGINT NOT NULL DEFAULT 100,\n        created_at_ms BIGINT NOT NULL,\n        leased_until_ms BIGINT,\n        lease_task_id TEXT NOT NULL DEFAULT '',\n        input_turn_id TEXT NOT NULL DEFAULT '',\n        output_turn_id TEXT NOT NULL DEFAULT '',\n        attempt_id TEXT NOT NULL DEFAULT '',\n        row_instance_id TEXT NOT NULL DEFAULT ''\n    )\n    ",
   "\n    CREATE INDEX IF NOT EXISTS idx_storage_queue_order\n    ON storage_queue_items(user_id, conv_id, priority, position)\n    ",
   "\n    CREATE TABLE IF NOT EXISTS storage_worker_jobs (\n        task_id TEXT PRIMARY KEY,\n        user_id BIGINT NOT NULL,\n        tenant_id TEXT NOT NULL DEFAULT '',\n        task_kind TEXT NOT NULL,\n        payload_json JSONDOC NOT NULL DEFAULT '{}',\n        idempotency_key TEXT NOT NULL,\n        request_digest TEXT NOT NULL,\n        status TEXT NOT NULL DEFAULT 'queued',\n        priority BIGINT NOT NULL DEFAULT 100,\n        available_at_ms BIGINT NOT NULL,\n        claim_owner TEXT NOT NULL DEFAULT '',\n        lease_deadline_ms BIGINT NOT NULL DEFAULT 0,\n        lease_authority_epoch TEXT NOT NULL DEFAULT '',\n        fencing_token BIGINT NOT NULL DEFAULT 0,\n        attempt_no BIGINT NOT NULL DEFAULT 0,\n        heartbeat_at_ms BIGINT NOT NULL DEFAULT 0,\n        cancel_sequence BIGINT NOT NULL DEFAULT 0,\n        wake_sequence BIGINT NOT NULL DEFAULT 0 CHECK (wake_sequence>=0),\n        cancel_requested_at_ms BIGINT NOT NULL DEFAULT 0,\n        cancel_reason TEXT NOT NULL DEFAULT '',\n        replay_cursor BIGINT NOT NULL DEFAULT 0,\n        result_ref TEXT NOT NULL DEFAULT '',\n        error_json JSONDOC NOT NULL DEFAULT '{}',\n        created_at_ms BIGINT NOT NULL,\n        updated_at_ms BIGINT NOT NULL,\n        terminal_at_ms BIGINT NOT NULL DEFAULT 0,\n        UNIQUE (user_id, idempotency_key)\n    )\n    ",
   "\n    CREATE INDEX IF NOT EXISTS idx_storage_worker_jobs_queued\n    ON storage_worker_jobs(status, available_at_ms, priority,\n                           created_at_ms, task_id)\n    ",
@@ -361,6 +361,9 @@
   ],
   "72": [
    "ALTER TABLE orchestration_runs ADD COLUMN resident_role_cursor TEXT NOT NULL DEFAULT ''"
+  ],
+  "74": [
+   "ALTER TABLE storage_queue_items ADD COLUMN row_instance_id TEXT NOT NULL DEFAULT ''"
   ]
  },
  "chunkSchema": [

@@ -70,6 +70,7 @@ rustix = { version = "1", features = ["event"] }
 
 [dev-dependencies]
 tofu-db = { path = "../tofu-db", default-features = false }
+tofu-sql-authority = { path = "../tofu-sql-authority" }
 
 # Uses unsafe code; intentionally does not inherit the workspace
 # unsafe_code = "forbid" lint.

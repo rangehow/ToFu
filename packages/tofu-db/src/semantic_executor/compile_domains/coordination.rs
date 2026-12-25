@@ -342,6 +342,13 @@ pub(in super::super) fn compile_queue(
         "queue.remove" => crate::queue::Request::Remove {
             conversation_id: conversation_id()?,
             queue_id: queue_id()?,
+            expected_row_instance_id: match payload.get("expected_row_instance_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) if !value.is_empty() && value.chars().count() <= 512 => {
+                    Some(value.clone())
+                }
+                Some(_) => return Err(SemanticExecutionError::InvalidPayload),
+            },
         },
         "queue.clear" => crate::queue::Request::Clear {
             conversation_id: conversation_id()?,

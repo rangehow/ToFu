@@ -2,6 +2,21 @@
 
 use super::*;
 
+fn expected_row_instance_query(query: Option<&str>) -> Result<Option<String>, ()> {
+    let params = parse_query_multi(query);
+    let Some(value) = query_first(&params, "rowInstanceId") else {
+        return Ok(None);
+    };
+    let value = value.trim();
+    if value.is_empty()
+        || value.chars().count() > 512
+        || value.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err(());
+    }
+    Ok(Some(value.to_owned()))
+}
+
 // ── Chat queue read & delete routes (mirrors packages/tofu-front-rs/host/src/routes) ────
 
 fn canonical_source_kind(raw: &str) -> Option<&'static str> {
@@ -235,6 +250,7 @@ pub(super) async fn handle_chat_queue_remove(
     routes: &NativeRoutes,
     conv_id: &str,
     queue_id: &str,
+    query: Option<&str>,
     method: &Method,
     path: &str,
     principal: Option<&AuthContext>,
@@ -242,6 +258,17 @@ pub(super) async fn handle_chat_queue_remove(
 ) -> Option<Response<BoxBody>> {
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
+    };
+    let expected_row_instance = match expected_row_instance_query(query) {
+        Ok(value) => value,
+        Err(()) => {
+            return Some(v4_bad_request(
+                method,
+                "Invalid rowInstanceId query parameter",
+                path,
+                request_id,
+            ))
+        }
     };
     let mut list_payload = Map::new();
     list_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
@@ -261,6 +288,25 @@ pub(super) async fn handle_chat_queue_remove(
     let Some(row) = matching else {
         return Some(v4_not_found(method, "Not found", path, request_id));
     };
+    let inspected_row_instance = row
+        .as_object()
+        .and_then(|object| object.get("rowInstanceId"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Some(expected) = &expected_row_instance {
+        if inspected_row_instance.as_deref() != Some(expected.as_str()) {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "database_conflict",
+                "Queue row identity changed",
+                path,
+                request_id,
+            ));
+        }
+    }
+    let effective_row_instance = expected_row_instance.or(inspected_row_instance);
     let materialized = value_is_truthy_str(row.as_object().and_then(|o| o.get("attemptId")));
     if materialized {
         let mut cancel_payload = Map::new();
@@ -270,11 +316,39 @@ pub(super) async fn handle_chat_queue_remove(
         );
         cancel_payload.insert("queue_id".to_owned(), Value::String(queue_id.to_owned()));
         cancel_payload.insert("user_id".to_owned(), Value::from(owner_id));
+        if let Some(instance) = &effective_row_instance {
+            cancel_payload.insert(
+                "expected_row_instance_id".to_owned(),
+                Value::String(instance.clone()),
+            );
+        }
+        if let Some(attempt_id) = row
+            .as_object()
+            .and_then(|object| object.get("attemptId"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            cancel_payload.insert(
+                "expected_attempt_id".to_owned(),
+                Value::String(attempt_id.to_owned()),
+            );
+        }
+        let (candidate, scope_parts): (String, Vec<&str>) = match effective_row_instance.as_deref()
+        {
+            Some(instance) => (
+                format!("turn-queue-cancel:{conv_id}:{queue_id}:{instance}"),
+                vec![conv_id, queue_id, instance],
+            ),
+            None => (
+                format!("turn-queue-cancel:{conv_id}:{queue_id}"),
+                vec![conv_id, queue_id],
+            ),
+        };
         let cmd_id = Some(crate::routes::wire_helpers::bounded_receipt_command_id(
             "turn-queue-cancel",
             owner_id,
-            format!("turn-queue-cancel:{conv_id}:{queue_id}"),
-            &[conv_id, queue_id],
+            candidate,
+            &scope_parts,
         ));
         match routes
             .command("turn.queue.cancel", cancel_payload, cmd_id)
@@ -317,14 +391,40 @@ pub(super) async fn handle_chat_queue_remove(
     cmd_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     cmd_payload.insert("queue_id".to_owned(), Value::String(queue_id.to_owned()));
     cmd_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    if let Some(instance) = &effective_row_instance {
+        cmd_payload.insert(
+            "expected_row_instance_id".to_owned(),
+            Value::String(instance.clone()),
+        );
+    }
+    let (candidate, scope_parts): (String, Vec<&str>) = match effective_row_instance.as_deref() {
+        Some(instance) => (
+            format!("queue-remove:{conv_id}:{queue_id}:{instance}"),
+            vec![conv_id, queue_id, instance],
+        ),
+        None => (
+            format!("queue-remove:{conv_id}:{queue_id}"),
+            vec![conv_id, queue_id],
+        ),
+    };
     let cmd_id = Some(crate::routes::wire_helpers::bounded_receipt_command_id(
         "queue-remove",
         owner_id,
-        format!("queue-remove:{conv_id}:{queue_id}"),
-        &[conv_id, queue_id],
+        candidate,
+        &scope_parts,
     ));
     let result = match routes.command("queue.remove", cmd_payload, cmd_id).await {
         Ok(val) => val,
+        Err(error) if error.code == "database_conflict" => {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                &error.code,
+                &error.message,
+                path,
+                request_id,
+            ))
+        }
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
     let removed = result
@@ -362,7 +462,7 @@ pub(in crate::routes) async fn clear_pending_queue_items(
         _ => Vec::new(),
     };
     let mut remaining_active_count = 0usize;
-    let mut pending_ids: Vec<String> = Vec::new();
+    let mut pending_ids: Vec<(String, Option<String>)> = Vec::new();
     for row in &rows {
         let Some(obj) = row.as_object() else {
             continue;
@@ -376,20 +476,41 @@ pub(in crate::routes) async fn clear_pending_queue_items(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            pending_ids.push(qid.to_owned());
+            let instance = obj
+                .get("rowInstanceId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            pending_ids.push((qid.to_owned(), instance));
         }
     }
     let mut removed_count = 0usize;
-    for queue_id in &pending_ids {
+    for (queue_id, row_instance) in &pending_ids {
         let mut cmd_payload = Map::new();
         cmd_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
         cmd_payload.insert("queue_id".to_owned(), Value::String(queue_id.clone()));
         cmd_payload.insert("user_id".to_owned(), Value::from(owner_id));
+        if let Some(instance) = row_instance {
+            cmd_payload.insert(
+                "expected_row_instance_id".to_owned(),
+                Value::String(instance.clone()),
+            );
+        }
+        let (candidate, scope_parts): (String, Vec<&str>) = match row_instance.as_deref() {
+            Some(instance) => (
+                format!("queue-remove:{conv_id}:{queue_id}:{instance}"),
+                vec![conv_id, queue_id.as_str(), instance],
+            ),
+            None => (
+                format!("queue-remove:{conv_id}:{queue_id}"),
+                vec![conv_id, queue_id.as_str()],
+            ),
+        };
         let cmd_id = Some(crate::routes::wire_helpers::bounded_receipt_command_id(
             "queue-remove",
             owner_id,
-            format!("queue-remove:{conv_id}:{queue_id}"),
-            &[conv_id, queue_id.as_str()],
+            candidate,
+            &scope_parts,
         ));
         let res = routes.command("queue.remove", cmd_payload, cmd_id).await?;
         if res
@@ -982,6 +1103,7 @@ pub(super) async fn handle_queue_cancel_v3(
     routes: &NativeRoutes,
     conv_id: &str,
     queue_id: &str,
+    query: Option<&str>,
     method: &Method,
     principal: Option<&AuthContext>,
     request_id: &str,
@@ -1004,6 +1126,18 @@ pub(super) async fn handle_queue_cancel_v3(
             request_id,
         ));
     }
+    let expected_row_instance = match expected_row_instance_query(query) {
+        Ok(value) => value,
+        Err(()) => {
+            return Some(native_error_response(
+                method,
+                StatusCode::BAD_REQUEST,
+                "Invalid rowInstanceId query parameter",
+                None,
+                request_id,
+            ))
+        }
+    };
     // Note: Do NOT reject cancellation simply because the conversation has an
     // active worker job on another turn — users specifically enqueue follow-ups
     // while the current turn is running. `turn.queue.cancel` atomically guards
@@ -1015,12 +1149,26 @@ pub(super) async fn handle_queue_cancel_v3(
     );
     payload.insert("queue_id".to_owned(), Value::String(queue_id.to_owned()));
     payload.insert("user_id".to_owned(), Value::from(owner_id));
-    let cmd_id = crate::routes::wire_helpers::bounded_receipt_command_id(
-        "turn-queue-cancel",
-        owner_id,
-        format!("turn-queue-cancel:{conv_id}:{queue_id}"),
-        &[conv_id, queue_id],
-    );
+    if let Some(instance) = &expected_row_instance {
+        payload.insert(
+            "expected_row_instance_id".to_owned(),
+            Value::String(instance.clone()),
+        );
+    }
+    let cmd_id = match expected_row_instance.as_deref() {
+        Some(instance) => crate::routes::wire_helpers::bounded_receipt_command_id(
+            "turn-queue-cancel",
+            owner_id,
+            format!("turn-queue-cancel:{conv_id}:{queue_id}:{instance}"),
+            &[conv_id, queue_id, instance],
+        ),
+        None => crate::routes::wire_helpers::bounded_receipt_command_id(
+            "turn-queue-cancel",
+            owner_id,
+            format!("turn-queue-cancel:{conv_id}:{queue_id}"),
+            &[conv_id, queue_id],
+        ),
+    };
 
     let mut result = match routes
         .command("turn.queue.cancel", payload, Some(cmd_id))
@@ -1159,7 +1307,7 @@ mod tests {
 
     struct QueueBranchStore {
         queue_rows: Value,
-        commands: Mutex<Vec<(String, String)>>,
+        commands: Mutex<Vec<(String, String, Map<String, Value>)>>,
     }
 
     impl ApiStoragePort for QueueBranchStore {
@@ -1177,12 +1325,13 @@ mod tests {
         fn command(
             &self,
             operation: &str,
-            _payload: &Map<String, Value>,
+            payload: &Map<String, Value>,
             command_id: Option<&str>,
         ) -> Result<Value, RouteStorageError> {
             self.commands.lock().unwrap().push((
                 operation.to_owned(),
                 command_id.expect("command_id present").to_owned(),
+                payload.clone(),
             ));
             Ok(match operation {
                 "queue.remove" => json!({"removed": true}),
@@ -1347,6 +1496,7 @@ mod tests {
                 &routes,
                 conv,
                 qid,
+                None,
                 &Method::DELETE,
                 "/api/v4/chat/queue/x/y",
                 Some(&p7),
@@ -1395,10 +1545,17 @@ mod tests {
             (long_id.as_str(), None),
             (ctrl_id, None),
         ] {
-            let resp =
-                handle_queue_cancel_v3(&routes, "conv-1", qid, &Method::DELETE, Some(&p7), "req")
-                    .await
-                    .expect("handled");
+            let resp = handle_queue_cancel_v3(
+                &routes,
+                "conv-1",
+                qid,
+                None,
+                &Method::DELETE,
+                Some(&p7),
+                "req",
+            )
+            .await
+            .expect("handled");
             assert_eq!(resp.status(), StatusCode::OK);
             let cmd = store.commands.lock().unwrap().last().unwrap().1.clone();
             assert_bounded_clean(&cmd);
@@ -1471,8 +1628,8 @@ mod tests {
 
         let cmds = store.commands.lock().unwrap();
         assert_eq!(cmds.len(), 5);
-        assert!(cmds.iter().all(|(op, _)| op == "queue.remove"));
-        assert!(cmds.iter().all(|(_, id)| !id.contains("q-head-live")));
+        assert!(cmds.iter().all(|(op, _, _)| op == "queue.remove"));
+        assert!(cmds.iter().all(|(_, id, _)| !id.contains("q-head-live")));
     }
 
     #[tokio::test]
@@ -1491,6 +1648,7 @@ mod tests {
             &routes,
             "conv-1",
             "q-live",
+            None,
             &Method::DELETE,
             "/api/v4/chat/queue/conv-1/q-live",
             Some(&p7),
@@ -1504,6 +1662,7 @@ mod tests {
             &routes,
             "conv-1",
             "q-pending",
+            None,
             &Method::DELETE,
             "/api/v4/chat/queue/conv-1/q-pending",
             Some(&p7),
@@ -1575,5 +1734,168 @@ mod tests {
         assert_eq!(projected[3]["sourceKind"], json!("report_relay"));
         assert_eq!(projected[4]["sourceKind"], json!("lead_inbox"));
         assert_eq!(projected[5]["sourceKind"], json!("scheduler"));
+    }
+
+    #[tokio::test]
+    async fn queue_remove_and_cancel_fence_expected_instance_and_isolate_receipts() {
+        let store = Arc::new(QueueBranchStore {
+            queue_rows: json!([
+                {"queueId": "q-cancel", "rowInstanceId": "instance-a"},
+                {
+                    "queueId": "q-remove",
+                    "rowInstanceId": "instance-b",
+                    "attemptId": "att-1"
+                },
+                {"queueId": "q-pending", "rowInstanceId": "instance-c"}
+            ]),
+            commands: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let p7 = test_principal(7);
+
+        // The caller-supplied expected identity is forwarded and scopes the
+        // cancel receipt away from the legacy queue-id-only command ID.
+        let resp = handle_queue_cancel_v3(
+            &routes,
+            "conv-1",
+            "q-cancel",
+            Some("rowInstanceId=instance-a"),
+            &Method::DELETE,
+            Some(&p7),
+            "req-1",
+        )
+        .await
+        .expect("handled");
+        assert_eq!(resp.status(), StatusCode::OK);
+        {
+            let cmds = store.commands.lock().unwrap();
+            let (op, cmd_id, payload) = cmds.last().unwrap();
+            assert_eq!(op, "turn.queue.cancel");
+            assert!(cmd_id.contains("instance-a"), "{cmd_id}");
+            assert_bounded_clean(cmd_id);
+            assert_eq!(payload["expected_row_instance_id"], json!("instance-a"));
+        }
+
+        // A legacy caller without the query keeps the legacy receipt identity.
+        let legacy = handle_queue_cancel_v3(
+            &routes,
+            "conv-1",
+            "q-cancel",
+            None,
+            &Method::DELETE,
+            Some(&p7),
+            "req-2",
+        )
+        .await
+        .expect("handled");
+        assert_eq!(legacy.status(), StatusCode::OK);
+        {
+            let cmds = store.commands.lock().unwrap();
+            let (_, cmd_id, payload) = cmds.last().unwrap();
+            assert_eq!(cmd_id, "turn-queue-cancel:conv-1:q-cancel");
+            assert!(payload.get("expected_row_instance_id").is_none());
+        }
+
+        let before_invalid = store.commands.lock().unwrap().len();
+        let invalid = handle_queue_cancel_v3(
+            &routes,
+            "conv-1",
+            "q-cancel",
+            Some("rowInstanceId="),
+            &Method::DELETE,
+            Some(&p7),
+            "req-3",
+        )
+        .await
+        .expect("handled");
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(store.commands.lock().unwrap().len(), before_invalid);
+
+        // Materialized removal forwards both the inspected row instance and
+        // bound attempt, and scopes its receipt to that instance.
+        let matching = handle_chat_queue_remove(
+            &routes,
+            "conv-1",
+            "q-remove",
+            Some("rowInstanceId=instance-b"),
+            &Method::DELETE,
+            "/api/v4/chat/queue/conv-1/q-remove",
+            Some(&p7),
+            "req-4",
+        )
+        .await
+        .expect("handled");
+        assert_eq!(matching.status(), StatusCode::OK);
+        {
+            let cmds = store.commands.lock().unwrap();
+            let (op, cmd_id, payload) = cmds.last().unwrap();
+            assert_eq!(op, "turn.queue.cancel");
+            assert!(cmd_id.contains("instance-b"), "{cmd_id}");
+            assert_bounded_clean(cmd_id);
+            assert_eq!(payload["expected_row_instance_id"], json!("instance-b"));
+            assert_eq!(payload["expected_attempt_id"], json!("att-1"));
+        }
+
+        // A stale expected identity conflicts before any storage command and
+        // never touches the replacement row.
+        let before_stale = store.commands.lock().unwrap().len();
+        let stale = handle_chat_queue_remove(
+            &routes,
+            "conv-1",
+            "q-remove",
+            Some("rowInstanceId=instance-old"),
+            &Method::DELETE,
+            "/api/v4/chat/queue/conv-1/q-remove",
+            Some(&p7),
+            "req-5",
+        )
+        .await
+        .expect("handled");
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        assert_eq!(store.commands.lock().unwrap().len(), before_stale);
+
+        let pending = handle_chat_queue_remove(
+            &routes,
+            "conv-1",
+            "q-pending",
+            Some("rowInstanceId=instance-c"),
+            &Method::DELETE,
+            "/api/v4/chat/queue/conv-1/q-pending",
+            Some(&p7),
+            "req-6",
+        )
+        .await
+        .expect("handled");
+        assert_eq!(pending.status(), StatusCode::OK);
+        {
+            let cmds = store.commands.lock().unwrap();
+            let (op, cmd_id, payload) = cmds.last().unwrap();
+            assert_eq!(op, "queue.remove");
+            assert!(cmd_id.contains("instance-c"), "{cmd_id}");
+            assert_eq!(payload["expected_row_instance_id"], json!("instance-c"));
+        }
+
+        // Pending backlog clear isolates each row-scoped remove receipt.
+        let cleared = handle_chat_queue_clear(
+            &routes,
+            "conv-1",
+            &Method::DELETE,
+            "/api/v4/chat/queue/conv-1",
+            Some("scope=pending"),
+            Some(&p7),
+            "req-7",
+        )
+        .await
+        .expect("handled");
+        assert_eq!(cleared.status(), StatusCode::OK);
+        let cmds = store.commands.lock().unwrap();
+        for (op, cmd_id, payload) in cmds.iter().skip(before_stale) {
+            if op == "queue.remove" {
+                let expected = payload["expected_row_instance_id"]
+                    .as_str()
+                    .expect("pending clear forwards row instance");
+                assert!(cmd_id.contains(expected), "{cmd_id} vs {expected}");
+            }
+        }
     }
 }

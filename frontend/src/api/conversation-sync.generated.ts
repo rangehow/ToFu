@@ -1222,6 +1222,8 @@ export type ConversationQueueItem = {
   "outputTurnId"?: string;
   "attemptId"?: string;
   "steerFallback"?: boolean;
+  "rowInstanceId"?: string;
+  "drainPresentationId"?: string;
   "backgroundCommand"?: BackgroundCommandCompletion;
 };
 
@@ -2296,7 +2298,7 @@ const _h186 = _c("tofu.conversation-sync.invalidation/v1");
 const _h187 = _c("conversation.invalidated");
 const _h188 = _disj([_s, _i]);
 const _v_ConversationInvalidation: ValidatorFn = _o({channel: _h185, contract: _h186, conversationId: _s, cursorHint: _s, taskId: _s, type: _h187, userId: _h188}, ["channel", "taskId", "contract", "type", "conversationId", "cursorHint", "userId"], 1);
-const _v_ConversationQueueItem: ValidatorFn = _o({attemptId: _s, backgroundCommand: _v_BackgroundCommandCompletion, fromConv: _s, hasAttachments: _b, hasImages: _b, hasPdfs: _b, hasQuotes: _b, hasRefs: _b, inputTurnId: _s, isPeerHuman: _b, isPeerMessage: _b, kind: _s, outputTurnId: _s, position: _h70, priority: _h1, queueId: _s, sourceMessageId: _s, steerFallback: _b, text: _s, timestamp: _h1}, ["queueId", "position", "kind", "priority", "timestamp", "text"], 1);
+const _v_ConversationQueueItem: ValidatorFn = _o({attemptId: _s, backgroundCommand: _v_BackgroundCommandCompletion, drainPresentationId: _s, fromConv: _s, hasAttachments: _b, hasImages: _b, hasPdfs: _b, hasQuotes: _b, hasRefs: _b, inputTurnId: _s, isPeerHuman: _b, isPeerMessage: _b, kind: _s, outputTurnId: _s, position: _h70, priority: _h1, queueId: _s, rowInstanceId: _s, sourceMessageId: _s, steerFallback: _b, text: _s, timestamp: _h1}, ["queueId", "position", "kind", "priority", "timestamp", "text"], 1);
 const _h189 = _en(["human", "critic", "virtual_user"]);
 const _v_ConversationRoundEntry: ValidatorFn = _o({actor: _h189, ordinal: _h1, roundNumber: _h70, turnId: _s}, ["turnId", "ordinal", "actor", "roundNumber"], 1);
 const _h190 = _af(_v_ConversationRoundEntry, 100);
@@ -2676,7 +2678,7 @@ export interface ConversationSyncApi {
   createTurn(conversationId: string, body: CreateTurnRequest, options?: RequestOptions): Promise<TurnCommandResponse>;
   usageRecovery(conversationId: string, turnId: string, options?: RequestOptions): Promise<ConversationUsageRecovery>;
   recoverUsage(conversationId: string, turnId: string, body: RecoverUsageRequest, options?: RequestOptions): Promise<TurnCommandResponse>;
-  cancelQueue(conversationId: string, queueId: string, options?: RequestOptions): Promise<QueueCancelResponse>;
+  cancelQueue(conversationId: string, queueId: string, rowInstanceId?: string, options?: RequestOptions): Promise<QueueCancelResponse>;
   turnPage(conversationId: string, laneId: string, syncSeq: number, beforeOrdinal?: number, limit?: number, options?: RequestOptions): Promise<ConversationTurnPage>;
   roundDirectory(conversationId: string, laneId: string, syncSeq: number, offset?: number, limit?: number, anchorTurnId?: string, options?: RequestOptions): Promise<ConversationRoundDirectory>;
   inspectToolEffect(conversationId: string, turnId: string, operationId: string, ownerScope: string, options?: RequestOptions): Promise<ConversationToolEffectInspection>;
@@ -2757,9 +2759,13 @@ export const conversationSyncApi = Object.freeze<ConversationSyncApi>({
     ), command, options);
     return assertConversationSyncSchema<TurnCommandResponse>('TurnCommandResponse', value);
   },
-  async cancelQueue(conversationId, queueId, options = {}) {
+  async cancelQueue(conversationId, queueId, rowInstanceId = undefined, options = {}) {
+    const base = `/api/v4/conversations/${segment(conversationId)}/queue/${segment(queueId)}`;
+    const query = rowInstanceId === undefined
+      ? ''
+      : `rowInstanceId=${encodeURIComponent(rowInstanceId)}`;
     const value = await request<unknown>(
-      `/api/v4/conversations/${segment(conversationId)}/queue/${segment(queueId)}`,
+      query ? `${base}?${query}` : base,
       { ...options, method: 'DELETE' },
     );
     return assertConversationSyncSchema<QueueCancelResponse>('QueueCancelResponse', value);

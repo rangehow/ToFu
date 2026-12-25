@@ -66,6 +66,7 @@ pub mod project_file_write;
 pub mod project_model_settlement;
 pub mod project_responsibility;
 pub mod py_compat;
+pub mod queue_row_identity;
 pub mod research_analysis_resume;
 pub mod research_discovery;
 pub mod research_discovery_birth;

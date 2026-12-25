@@ -221,9 +221,38 @@ pub struct CheckpointInput<'a, M = Message> {
     /// (read-only/idempotent/verifiable, `tool_effect`). Only read for a
     /// pause; the view then ends at the request that produced the batch.
     pub repeatable_cut_call_ids: &'a [String],
+    /// Number of `Role::Tool` messages already present in `messages` from
+    /// prior completed Turns (e.g. hydrated from the compiled L0 context
+    /// ledger at Turn startup). Excluded from `resumeWitness.toolRoundCount`
+    /// so `toolRoundCount` strictly witnesses this Turn's settled tool rounds.
+    pub prior_turn_tool_count: usize,
     /// The Turn's text lanes the resume compares.
     pub content: &'a str,
     pub thinking: &'a str,
+}
+
+fn build_resume_witness(
+    turn_id: &str,
+    total_tool_messages: usize,
+    prior_turn_tool_count: usize,
+    content: &str,
+    thinking: &str,
+) -> Result<Value, NotSaved> {
+    let held_rounds = total_tool_messages
+        .checked_sub(prior_turn_tool_count)
+        .ok_or(NotSaved::NoProtocolBoundary)?;
+    let mut witness = Map::new();
+    witness.insert("version".into(), json!(1));
+    witness.insert("turnId".into(), json!(turn_id));
+    witness.insert("toolRoundCount".into(), json!(held_rounds));
+    if prior_turn_tool_count > 0 {
+        witness.insert("priorTurnToolCount".into(), json!(prior_turn_tool_count));
+    }
+    witness.insert(
+        "executionDigest".into(),
+        json!(resume_execution_digest(content, thinking)),
+    );
+    Ok(Value::Object(witness))
 }
 
 /// `resume_execution_digest`: sha256 over the sorted compact JSON of the
@@ -417,19 +446,21 @@ pub fn build_checkpoint_cached(
     if input.unverified_inbox_delivery || input.turn_id.is_empty() {
         return Err(NotSaved::NoResumeWitness);
     }
-    let held_rounds = view.iter().filter(|m| m.role == Role::Tool).count();
+    let total_tool_messages = view.iter().filter(|m| m.role == Role::Tool).count();
+    let resume_witness = build_resume_witness(
+        input.turn_id,
+        total_tool_messages,
+        input.prior_turn_tool_count,
+        input.content,
+        input.thinking,
+    )?;
     Ok(json!({
         "status": "completed",
         "implementation": CHECKPOINT_IMPLEMENTATION,
         "trigger": "checkpoint",
         "turnId": input.turn_id,
         "attemptId": input.attempt_id,
-        "resumeWitness": {
-            "version": 1,
-            "turnId": input.turn_id,
-            "toolRoundCount": held_rounds,
-            "executionDigest": resume_execution_digest(input.content, input.thinking),
-        },
+        "resumeWitness": resume_witness,
         "postMessages": cache.materialize_post_messages(),
     }))
 }
@@ -477,22 +508,24 @@ pub fn build_checkpoint<M: std::borrow::Borrow<Message>>(
     if input.unverified_inbox_delivery || input.turn_id.is_empty() {
         return Err(NotSaved::NoResumeWitness);
     }
-    let held_rounds = view
+    let total_tool_messages = view
         .iter()
         .filter(|m| m.borrow().role == Role::Tool)
         .count();
+    let resume_witness = build_resume_witness(
+        input.turn_id,
+        total_tool_messages,
+        input.prior_turn_tool_count,
+        input.content,
+        input.thinking,
+    )?;
     Ok(json!({
         "status": "completed",
         "implementation": CHECKPOINT_IMPLEMENTATION,
         "trigger": "checkpoint",
         "turnId": input.turn_id,
         "attemptId": input.attempt_id,
-        "resumeWitness": {
-            "version": 1,
-            "turnId": input.turn_id,
-            "toolRoundCount": held_rounds,
-            "executionDigest": resume_execution_digest(input.content, input.thinking),
-        },
+        "resumeWitness": resume_witness,
         "postMessages": post_messages,
     }))
 }
@@ -670,6 +703,7 @@ mod tests {
             includes_current_run: true,
             unverified_inbox_delivery: false,
             repeatable_cut_call_ids: cut,
+            prior_turn_tool_count: 0,
             content: "",
             thinking: "",
         }
@@ -951,6 +985,7 @@ mod tests {
                 includes_current_run: true,
                 unverified_inbox_delivery: false,
                 repeatable_cut_call_ids: &[],
+                prior_turn_tool_count: 0,
                 content: "partial",
                 thinking: "",
             }
@@ -1034,6 +1069,7 @@ mod tests {
                 includes_current_run: true,
                 unverified_inbox_delivery: false,
                 repeatable_cut_call_ids: &[],
+                prior_turn_tool_count: 0,
                 content: "",
                 thinking: "",
             },
@@ -1044,5 +1080,95 @@ mod tests {
             parse_checkpoint_messages(&ck["postMessages"]).expect("checkpoint must parse cleanly");
         assert_eq!(restored.len(), 3);
         assert_eq!(restored[1].reasoning_blocks, assistant.reasoning_blocks);
+    }
+
+    #[test]
+    fn checkpoint_subtracts_prior_turn_tool_count_and_fails_closed_if_rewound_into_prior_prefix() {
+        // Turn 1 had 2 prior tool calls; Turn 2 starts after a new User turn and settles 1 own tool.
+        let mut messages = vec![
+            Message::text(Role::System, "sys"),
+            Message::text(Role::User, "turn 1"),
+            assistant_calls(&["p1", "p2"]),
+            Message::tool_result("p1", "prior-1"),
+            Message::tool_result("p2", "prior-2"),
+            Message::text(Role::Assistant, "turn 1 complete"),
+            Message::text(Role::User, "turn 2"),
+            assistant_calls(&["own-1"]),
+            Message::tool_result("own-1", "current-1"),
+        ];
+        let input_t2 = CheckpointInput {
+            turn_id: "turn-2",
+            attempt_id: "att-2",
+            messages: &messages,
+            includes_current_run: true,
+            unverified_inbox_delivery: false,
+            repeatable_cut_call_ids: &[],
+            prior_turn_tool_count: 2,
+            content: "",
+            thinking: "",
+        };
+        let payload = build_checkpoint(&input_t2, None).expect("checkpoint must save");
+        assert_eq!(payload["resumeWitness"]["toolRoundCount"], 1);
+        assert_eq!(payload["resumeWitness"]["priorTurnToolCount"], 2);
+
+        let arc_msgs: Vec<std::sync::Arc<Message>> =
+            messages.iter().cloned().map(std::sync::Arc::new).collect();
+        let mut cache = CheckpointMessageCache::new();
+        let cached = build_checkpoint_cached(
+            &CheckpointInput {
+                turn_id: "turn-2",
+                attempt_id: "att-2",
+                messages: &arc_msgs,
+                includes_current_run: true,
+                unverified_inbox_delivery: false,
+                repeatable_cut_call_ids: &[],
+                prior_turn_tool_count: 2,
+                content: "",
+                thinking: "",
+            },
+            None,
+            &mut cache,
+        )
+        .expect("cached checkpoint must save");
+        assert_eq!(cached, payload);
+
+        // Zero own tools yet (e.g., pending_guidance on Turn 2+): toolRoundCount must be 0.
+        messages.truncate(7);
+        let zero_own = build_checkpoint(
+            &CheckpointInput {
+                turn_id: "turn-2",
+                attempt_id: "att-2",
+                messages: &messages,
+                includes_current_run: true,
+                unverified_inbox_delivery: false,
+                repeatable_cut_call_ids: &[],
+                prior_turn_tool_count: 2,
+                content: "",
+                thinking: "",
+            },
+            None,
+        )
+        .expect("zero-own-tool Turn 2 checkpoint must save");
+        assert_eq!(zero_own["resumeWitness"]["toolRoundCount"], 0);
+        assert_eq!(zero_own["resumeWitness"]["priorTurnToolCount"], 2);
+
+        // Claiming prior_turn_tool_count exceeding available Role::Tool messages must fail closed.
+        assert_eq!(
+            build_checkpoint(
+                &CheckpointInput {
+                    turn_id: "turn-2",
+                    attempt_id: "att-2",
+                    messages: &messages,
+                    includes_current_run: true,
+                    unverified_inbox_delivery: false,
+                    repeatable_cut_call_ids: &[],
+                    prior_turn_tool_count: 3,
+                    content: "",
+                    thinking: "",
+                },
+                None,
+            ),
+            Err(NotSaved::NoProtocolBoundary)
+        );
     }
 }

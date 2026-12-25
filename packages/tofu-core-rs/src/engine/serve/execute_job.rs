@@ -4195,6 +4195,7 @@ fn execute_conversation_attempt(
             .as_ref()
             .map_or(0, |handoff| handoff.next_tool_round_num),
         precompiled_ledger_view: None,
+        prior_turn_tool_count: None,
     };
 
     let pause_cancel = cancel.clone();
@@ -4329,7 +4330,7 @@ fn execute_conversation_attempt(
                         let settled = super::super::recovery::settle_interrupted_effects(
                             &store,
                             &adopted.interrupted_effects,
-                            super::super::recovery::interrupted_round(&adopted.checkpoint_receipt),
+                            i64::try_from(adopted.tool_round_count).unwrap_or(i64::MAX - 1) + 1,
                             &mut resumed_messages,
                         );
                         match settled {
@@ -4363,6 +4364,7 @@ fn execute_conversation_attempt(
                                     } else {
                                         adopted.committed_thinking.clone()
                                     },
+                                    prior_turn_tool_count: Some(adopted.prior_turn_tool_count),
                                     ..runtime_opts
                                 };
                                 distill_start_non_system =

@@ -185,6 +185,7 @@ pub fn stream_decode(
 
     if status != 200 {
         let mut body = Vec::new();
+        let mut body_read_err: Option<String> = None;
         loop {
             if cancel.is_cancelled() {
                 return ProviderReport {
@@ -223,25 +224,21 @@ pub fn stream_decode(
                             stream_evidence: None,
                         };
                     }
-                    let detail = err.to_string();
-                    return ProviderReport {
-                        outcome: ProviderOutcome::Dropped {
-                            partial_text: String::new(),
-                            detail: delivery_unknown_outcome_detail(detail.clone()),
-                        },
-                        parsed: None,
-                        response: TransportResponse {
-                            status: Some(status),
-                            body,
-                            failure: Some(TransportFailure::DeliveryUnknown(detail)),
-                        },
-                        stream_evidence: None,
-                    };
+                    // The provider already sent a non-200 HTTP status head
+                    // (e.g. 502/503/429/400): delivery is known, not unknown.
+                    // Classify the received HTTP status with whatever error
+                    // body arrived instead of failing as `delivery_unknown`.
+                    body_read_err = Some(err.to_string());
+                    break;
                 }
             }
         }
         drop(stream);
-        let detail = String::from_utf8_lossy(&body).into_owned();
+        let detail = if body.is_empty() {
+            body_read_err.unwrap_or_default()
+        } else {
+            String::from_utf8_lossy(&body).into_owned()
+        };
         return ProviderReport {
             outcome: classify_http_error_outcome(status, detail),
             parsed: None,
@@ -388,7 +385,7 @@ pub fn stream_decode(
                         response: TransportResponse {
                             status: Some(status),
                             body: Vec::new(),
-                            failure: Some(TransportFailure::DeliveryUnknown(detail)),
+                            failure: Some(TransportFailure::StreamAborted(detail)),
                         },
                         stream_evidence: Some(StreamEvidence {
                             response_id,
@@ -413,9 +410,9 @@ pub fn stream_decode(
                 }
             }
             Err(err) => {
-                let partial_text = parser.partial_text().to_owned();
-                let response_id = parser.response_id().map(str::to_owned);
                 if cancel.is_cancelled() {
+                    let partial_text = parser.partial_text().to_owned();
+                    let response_id = parser.response_id().map(str::to_owned);
                     if let Some(usage) = parser.partial_usage() {
                         on_item(StreamItem::Usage(usage));
                     }
@@ -434,17 +431,32 @@ pub fn stream_decode(
                         }),
                     };
                 }
+                if stream_done {
+                    // The SSE stream already delivered its explicit completion
+                    // frame (`[DONE]`, `response.completed`, or `message_stop`);
+                    // a trailing transport close/EOF (e.g. peer closing without
+                    // TLS close_notify) must not discard the completed reply.
+                    break;
+                }
+                let partial_text = parser.partial_text().to_owned();
+                let response_id = parser.response_id().map(str::to_owned);
+                // HTTP 200 response headers already arrived: delivery is known,
+                // and the stream aborted mid-flight (e.g., H2
+                // `RST_STREAM(INTERNAL_ERROR)` or TLS/TCP reset). Emit a plain
+                // `StreamAborted` drop (never `provider_delivery_unknown`) so
+                // non-metered zero-output drops retry cleanly and partial-output
+                // drops enter `Session` continuation/`premature_close` recovery.
                 let detail = err.to_string();
                 return ProviderReport {
                     outcome: ProviderOutcome::Dropped {
                         partial_text,
-                        detail: delivery_unknown_outcome_detail(detail.clone()),
+                        detail: detail.clone(),
                     },
                     parsed: None,
                     response: TransportResponse {
                         status: Some(status),
                         body: Vec::new(),
-                        failure: Some(TransportFailure::DeliveryUnknown(detail)),
+                        failure: Some(TransportFailure::StreamAborted(detail)),
                     },
                     stream_evidence: Some(StreamEvidence {
                         response_id,
@@ -611,6 +623,10 @@ impl<T: StreamingTransportPort> StreamingWireProvider<'_, T> {
                     TransportFailure::DeliveryUnknown(detail) => ProviderOutcome::Dropped {
                         partial_text: String::new(),
                         detail: delivery_unknown_outcome_detail(detail.clone()),
+                    },
+                    TransportFailure::StreamAborted(detail) => ProviderOutcome::Dropped {
+                        partial_text: String::new(),
+                        detail: detail.clone(),
                     },
                     TransportFailure::Internal(detail) => ProviderOutcome::Internal {
                         detail: detail.clone(),

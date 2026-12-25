@@ -1078,12 +1078,10 @@ fn streaming_tcp_reports_midstream_chunked_disconnect_with_partial_text() {
             outcome,
             ProviderOutcome::Dropped { ref partial_text, ref detail }
                 if partial_text == "partial chunk"
-                    && is_delivery_unknown_detail(detail)
-                    && detail.contains(
-                        "Provider request delivery is unknown. Automatic replay stopped.",
-                    )
+                    && !is_delivery_unknown_detail(detail)
+                    && !detail.is_empty()
         ),
-        "expected delivery-unknown Dropped with partial text, got {outcome:?}"
+        "expected non-delivery-unknown StreamAborted Dropped with partial text, got {outcome:?}"
     );
 }
 
@@ -4654,6 +4652,531 @@ fn sse_embedded_errors_with_future_resets_at_floats_or_status_zero_fail_over_cle
         assert!(
             matches!(outcome, ProviderOutcome::Completed { ref text, .. } if text.starts_with("ok-after-")),
             "case {label} should fail over to backup instead of returning Internal/status-0 error, got: {outcome:?}"
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+enum H2PostHeadScenario {
+    ResetZeroOutputAfter200,
+    ResetPartialOutputAfter200,
+    ResetTrailingAfterDone200,
+    ResetBodyAfter502,
+    RefusedStreamPreHead,
+    GoAwayPreHead,
+}
+
+fn spawn_h2_post_head_scenario_server(
+    scenario: H2PostHeadScenario,
+) -> (
+    std::net::SocketAddr,
+    rustls::RootCertStore,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tokio::sync::oneshot::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    use bytes::Bytes;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let (base_server_cfg, roots) = test_tls_server_and_roots();
+    let mut h2_server_cfg = (*base_server_cfg).clone();
+    h2_server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(h2_server_cfg));
+
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let request_count_srv = Arc::clone(&request_count);
+    let (addr_tx, addr_rx) = std::sync::mpsc::sync_channel(1);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let _ = addr_tx.send(listener.local_addr().unwrap());
+            let mut shutdown_rx = std::pin::pin!(shutdown_rx);
+            loop {
+                let accepted = std::future::poll_fn(|cx| {
+                    if std::future::Future::poll(shutdown_rx.as_mut(), cx).is_ready() {
+                        return std::task::Poll::Ready(None);
+                    }
+                    match listener.poll_accept(cx) {
+                        std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+                        std::task::Poll::Pending => std::task::Poll::Pending,
+                    }
+                })
+                .await;
+                let Some(Ok((tcp, _))) = accepted else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let request_count = Arc::clone(&request_count_srv);
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut h2_conn = match h2::server::handshake(tls).await {
+                        Ok(c) => c,
+                        Err(_) => return,
+                    };
+                    while let Some(Ok((req, mut respond))) = h2_conn.accept().await {
+                        let req_idx = request_count.fetch_add(1, Ordering::SeqCst);
+                        if req_idx == 0 && matches!(scenario, H2PostHeadScenario::GoAwayPreHead) {
+                            h2_conn.graceful_shutdown();
+                            respond.send_reset(h2::Reason::REFUSED_STREAM);
+                            // Keep polling `h2_conn` so GOAWAY + RST_STREAM flush cleanly.
+                            continue;
+                        }
+                        tokio::spawn(async move {
+                            let mut body = req.into_body();
+                            while let Some(Ok(chunk)) = body.data().await {
+                                let _ = body.flow_control().release_capacity(chunk.len());
+                            }
+                            if req_idx == 0 {
+                                match scenario {
+                                    H2PostHeadScenario::ResetZeroOutputAfter200 => {
+                                        let resp = http::Response::builder()
+                                            .status(200)
+                                            .header("content-type", "text/event-stream")
+                                            .body(())
+                                            .unwrap();
+                                        if let Ok(mut send) = respond.send_response(resp, false) {
+                                            tokio::time::sleep(std::time::Duration::from_millis(
+                                                30,
+                                            ))
+                                            .await;
+                                            send.send_reset(h2::Reason::INTERNAL_ERROR);
+                                        }
+                                        return;
+                                    }
+                                    H2PostHeadScenario::ResetPartialOutputAfter200 => {
+                                        let resp = http::Response::builder()
+                                            .status(200)
+                                            .header("content-type", "text/event-stream")
+                                            .body(())
+                                            .unwrap();
+                                        if let Ok(mut send) = respond.send_response(resp, false) {
+                                            let frame = text_frame("partial ");
+                                            let _ = send.send_data(Bytes::from(frame), false);
+                                            tokio::time::sleep(std::time::Duration::from_millis(
+                                                40,
+                                            ))
+                                            .await;
+                                            send.send_reset(h2::Reason::INTERNAL_ERROR);
+                                        }
+                                        return;
+                                    }
+                                    H2PostHeadScenario::ResetTrailingAfterDone200 => {
+                                        let resp = http::Response::builder()
+                                            .status(200)
+                                            .header("content-type", "text/event-stream")
+                                            .body(())
+                                            .unwrap();
+                                        if let Ok(mut send) = respond.send_response(resp, false) {
+                                            let sse = format!(
+                                                "{}{}data: [DONE]\n\n",
+                                                text_frame("complete-before-reset"),
+                                                finish_frame("stop")
+                                            );
+                                            let _ = send.send_data(Bytes::from(sse), false);
+                                            tokio::time::sleep(std::time::Duration::from_millis(
+                                                40,
+                                            ))
+                                            .await;
+                                            send.send_reset(h2::Reason::INTERNAL_ERROR);
+                                        }
+                                        return;
+                                    }
+                                    H2PostHeadScenario::ResetBodyAfter502 => {
+                                        let resp = http::Response::builder()
+                                            .status(502)
+                                            .header("content-type", "text/plain")
+                                            .body(())
+                                            .unwrap();
+                                        if let Ok(mut send) = respond.send_response(resp, false) {
+                                            tokio::time::sleep(std::time::Duration::from_millis(
+                                                30,
+                                            ))
+                                            .await;
+                                            send.send_reset(h2::Reason::INTERNAL_ERROR);
+                                        }
+                                        return;
+                                    }
+                                    H2PostHeadScenario::RefusedStreamPreHead => {
+                                        respond.send_reset(h2::Reason::REFUSED_STREAM);
+                                        return;
+                                    }
+                                    H2PostHeadScenario::GoAwayPreHead => unreachable!(),
+                                }
+                            }
+                            let resp = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "text/event-stream")
+                                .body(())
+                                .unwrap();
+                            if let Ok(mut send) = respond.send_response(resp, false) {
+                                let sse = format!(
+                                    "{}{}data: [DONE]\n\n",
+                                    text_frame("recovered-over-h2"),
+                                    finish_frame("stop")
+                                );
+                                let _ = send.send_data(Bytes::from(sse), true);
+                            }
+                        });
+                    }
+                });
+            }
+        });
+    });
+    let addr = addr_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    (addr, roots, request_count, shutdown_tx, server_thread)
+}
+
+#[test]
+fn https_h2_stream_reset_after_200_headers_zero_output_retries_cleanly_not_delivery_unknown() {
+    use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use tofu_core_rs::engine::ports::ProviderRequest;
+    use tofu_core_rs::engine::provider_wire::{
+        is_delivery_unknown_detail, ResilientStreamingProvider, RetryBackoffConfig,
+        WireEndpointTarget,
+    };
+
+    // 1. Non-metered chat stream: 200 OK headers followed by RST_STREAM(INTERNAL_ERROR)
+    //    before any token MUST retry cleanly and succeed (never terminal delivery_unknown).
+    let (addr, roots, req_count, shutdown_tx, server_thread) =
+        spawn_h2_post_head_scenario_server(H2PostHeadScenario::ResetZeroOutputAfter200);
+    let transport = HttpStreamingTransport::with_root_certificates(roots).unwrap();
+    let provider = ResilientStreamingProvider {
+        routes: HashMap::from([(
+            "h2-reset-model".to_owned(),
+            vec![WireEndpointTarget {
+                wire_model_id: "h2-reset-model".into(),
+                base_url: format!("https://localhost:{}/v1", addr.port()),
+                api_key: "sk-test".into(),
+                protocol: Protocol::OpenAi,
+                max_tokens: 64,
+                ..WireEndpointTarget::default()
+            }],
+        )]),
+        transport,
+        retry: RetryBackoffConfig::default(),
+        temperature: None,
+        tools: None,
+        reasoning: None,
+        lineage: String::new(),
+        working_dir: String::new(),
+        trace_id: "h2-reset-zero".into(),
+        sleep_fn: Some(Arc::new(|_, _| true)),
+        circuit_breaker: None,
+        wire_extras: None,
+        oauth_manager: None,
+        owner_user_id: 0,
+        lazy_fallback_routes: None,
+    };
+    let req = ProviderRequest::new(
+        "h2-reset-model".into(),
+        vec![Message::text(Role::User, "hello")],
+        1,
+        false,
+    );
+    let (outcome, attempts) = provider.stream_with_stats(&req, &mut |_| {}, &CancelToken::new());
+    let _ = shutdown_tx.send(());
+    server_thread.join().unwrap();
+    assert_eq!(
+        attempts, 2,
+        "expected single retry after zero-output H2 reset"
+    );
+    assert_eq!(req_count.load(Ordering::SeqCst), 2);
+    assert!(
+        matches!(outcome, ProviderOutcome::Completed { ref text, .. } if text == "recovered-over-h2"),
+        "expected recovered Completed outcome, got {outcome:?}"
+    );
+
+    // 2. Metered exchange MUST still perform strictly one request (zero replay) and surface
+    //    StreamAborted Dropped without the bogus delivery_unknown marker.
+    let (addr2, roots2, req_count2, shutdown_tx2, server_thread2) =
+        spawn_h2_post_head_scenario_server(H2PostHeadScenario::ResetZeroOutputAfter200);
+    let metered_provider = ResilientStreamingProvider {
+        routes: HashMap::from([(
+            "h2-reset-model".to_owned(),
+            vec![WireEndpointTarget {
+                wire_model_id: "h2-reset-model".into(),
+                base_url: format!("https://localhost:{}/v1", addr2.port()),
+                api_key: "sk-test".into(),
+                protocol: Protocol::OpenAi,
+                max_tokens: 64,
+                ..WireEndpointTarget::default()
+            }],
+        )]),
+        transport: HttpStreamingTransport::with_root_certificates(roots2).unwrap(),
+        retry: RetryBackoffConfig::default(),
+        temperature: None,
+        tools: None,
+        reasoning: None,
+        lineage: String::new(),
+        working_dir: String::new(),
+        trace_id: "h2-reset-metered".into(),
+        sleep_fn: Some(Arc::new(|_, _| true)),
+        circuit_breaker: None,
+        wire_extras: None,
+        oauth_manager: None,
+        owner_user_id: 0,
+        lazy_fallback_routes: None,
+    };
+    let (metered_out, evidence) = metered_provider.stream_metered_chat_with_evidence(
+        &req,
+        &mut |_| {},
+        &CancelToken::new(),
+        64,
+    );
+    let _ = shutdown_tx2.send(());
+    server_thread2.join().unwrap();
+    assert_eq!(
+        req_count2.load(Ordering::SeqCst),
+        1,
+        "metered exchange must never retry"
+    );
+    assert!(evidence.entered_transport);
+    assert!(
+        matches!(
+            metered_out,
+            ProviderOutcome::Dropped { ref partial_text, ref detail }
+                if partial_text.is_empty()
+                    && !is_delivery_unknown_detail(detail)
+                    && detail.contains("h2 body read failed")
+        ),
+        "expected plain Dropped with h2 body read detail, got {metered_out:?}"
+    );
+}
+
+#[test]
+fn https_h2_stream_reset_after_200_partial_output_does_not_replay_in_provider_and_is_not_delivery_unknown(
+) {
+    use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use tofu_core_rs::engine::ports::ProviderRequest;
+    use tofu_core_rs::engine::provider_wire::{
+        is_delivery_unknown_detail, ResilientStreamingProvider, RetryBackoffConfig,
+        WireEndpointTarget,
+    };
+
+    let (addr, roots, req_count, shutdown_tx, server_thread) =
+        spawn_h2_post_head_scenario_server(H2PostHeadScenario::ResetPartialOutputAfter200);
+    let provider = ResilientStreamingProvider {
+        routes: HashMap::from([(
+            "h2-partial-model".to_owned(),
+            vec![WireEndpointTarget {
+                wire_model_id: "h2-partial-model".into(),
+                base_url: format!("https://localhost:{}/v1", addr.port()),
+                api_key: "sk-test".into(),
+                protocol: Protocol::OpenAi,
+                max_tokens: 64,
+                ..WireEndpointTarget::default()
+            }],
+        )]),
+        transport: HttpStreamingTransport::with_root_certificates(roots).unwrap(),
+        retry: RetryBackoffConfig::default(),
+        temperature: None,
+        tools: None,
+        reasoning: None,
+        lineage: String::new(),
+        working_dir: String::new(),
+        trace_id: "h2-reset-partial".into(),
+        sleep_fn: Some(Arc::new(|_, _| true)),
+        circuit_breaker: None,
+        wire_extras: None,
+        oauth_manager: None,
+        owner_user_id: 0,
+        lazy_fallback_routes: None,
+    };
+    let req = ProviderRequest::new(
+        "h2-partial-model".into(),
+        vec![Message::text(Role::User, "hello")],
+        1,
+        false,
+    );
+    let mut items = Vec::new();
+    let (outcome, attempts) =
+        provider.stream_with_stats(&req, &mut |item| items.push(item), &CancelToken::new());
+    let _ = shutdown_tx.send(());
+    server_thread.join().unwrap();
+
+    assert_eq!(
+        attempts, 1,
+        "must never replay inside provider after partial output emitted"
+    );
+    assert_eq!(req_count.load(Ordering::SeqCst), 1);
+    assert_eq!(items, vec![StreamItem::Text("partial ".into())]);
+    assert!(
+        matches!(
+            outcome,
+            ProviderOutcome::Dropped { ref partial_text, ref detail }
+                if partial_text == "partial "
+                    && !is_delivery_unknown_detail(detail)
+                    && detail.contains("h2 body read failed")
+        ),
+        "expected non-delivery-unknown Dropped preserving partial text, got {outcome:?}"
+    );
+}
+
+#[test]
+fn https_h2_trailing_reset_after_sse_done_and_502_body_reset_and_refused_stream_recover_cleanly() {
+    use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use tofu_core_rs::engine::ports::ProviderRequest;
+    use tofu_core_rs::engine::provider_wire::{
+        ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
+    };
+
+    // 1. Trailing H2 reset AFTER `data: [DONE]` completes cleanly on attempt 1 without discarding output.
+    let (addr1, roots1, req_count1, tx1, th1) =
+        spawn_h2_post_head_scenario_server(H2PostHeadScenario::ResetTrailingAfterDone200);
+    let p1 = ResilientStreamingProvider {
+        routes: HashMap::from([(
+            "h2-done".to_owned(),
+            vec![WireEndpointTarget {
+                wire_model_id: "h2-done".into(),
+                base_url: format!("https://localhost:{}/v1", addr1.port()),
+                api_key: "sk-test".into(),
+                protocol: Protocol::OpenAi,
+                max_tokens: 64,
+                ..WireEndpointTarget::default()
+            }],
+        )]),
+        transport: HttpStreamingTransport::with_root_certificates(roots1).unwrap(),
+        retry: RetryBackoffConfig::default(),
+        temperature: None,
+        tools: None,
+        reasoning: None,
+        lineage: String::new(),
+        working_dir: String::new(),
+        trace_id: "h2-trailing-done".into(),
+        sleep_fn: Some(Arc::new(|_, _| true)),
+        circuit_breaker: None,
+        wire_extras: None,
+        oauth_manager: None,
+        owner_user_id: 0,
+        lazy_fallback_routes: None,
+    };
+    let req1 = ProviderRequest::new(
+        "h2-done".into(),
+        vec![Message::text(Role::User, "hi")],
+        1,
+        false,
+    );
+    let (out1, att1) = p1.stream_with_stats(&req1, &mut |_| {}, &CancelToken::new());
+    let _ = tx1.send(());
+    th1.join().unwrap();
+    assert_eq!(att1, 1);
+    assert_eq!(req_count1.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(out1, ProviderOutcome::Completed { ref text, .. } if text == "complete-before-reset"),
+        "expected Completed after [DONE] despite trailing reset, got {out1:?}"
+    );
+
+    // 2. Non-200 HTTP 502 error body reset classifies as retryable HTTP 502 (not delivery_unknown).
+    let (addr2, roots2, req_count2, tx2, th2) =
+        spawn_h2_post_head_scenario_server(H2PostHeadScenario::ResetBodyAfter502);
+    let p2 = ResilientStreamingProvider {
+        routes: HashMap::from([(
+            "h2-502".to_owned(),
+            vec![WireEndpointTarget {
+                wire_model_id: "h2-502".into(),
+                base_url: format!("https://localhost:{}/v1", addr2.port()),
+                api_key: "sk-test".into(),
+                protocol: Protocol::OpenAi,
+                max_tokens: 64,
+                ..WireEndpointTarget::default()
+            }],
+        )]),
+        transport: HttpStreamingTransport::with_root_certificates(roots2).unwrap(),
+        retry: RetryBackoffConfig::default(),
+        temperature: None,
+        tools: None,
+        reasoning: None,
+        lineage: String::new(),
+        working_dir: String::new(),
+        trace_id: "h2-502-reset".into(),
+        sleep_fn: Some(Arc::new(|_, _| true)),
+        circuit_breaker: None,
+        wire_extras: None,
+        oauth_manager: None,
+        owner_user_id: 0,
+        lazy_fallback_routes: None,
+    };
+    let req2 = ProviderRequest::new(
+        "h2-502".into(),
+        vec![Message::text(Role::User, "hi")],
+        1,
+        false,
+    );
+    let (out2, att2) = p2.stream_with_stats(&req2, &mut |_| {}, &CancelToken::new());
+    let _ = tx2.send(());
+    th2.join().unwrap();
+    assert_eq!(att2, 2);
+    assert_eq!(req_count2.load(Ordering::SeqCst), 2);
+    assert!(
+        matches!(out2, ProviderOutcome::Completed { ref text, .. } if text == "recovered-over-h2"),
+        "expected HTTP 502 body reset to retry and recover, got {out2:?}"
+    );
+
+    // 3. RFC 9113 §8.1.4 REFUSED_STREAM & §6.8 GOAWAY pre-head are provably unprocessed -> NotDelivered retry.
+    for (label, scenario) in [
+        ("refused_stream", H2PostHeadScenario::RefusedStreamPreHead),
+        ("goaway", H2PostHeadScenario::GoAwayPreHead),
+    ] {
+        let (addr3, roots3, req_count3, tx3, th3) = spawn_h2_post_head_scenario_server(scenario);
+        let p3 = ResilientStreamingProvider {
+            routes: HashMap::from([(
+                "h2-refused".to_owned(),
+                vec![WireEndpointTarget {
+                    wire_model_id: "h2-refused".into(),
+                    base_url: format!("https://localhost:{}/v1", addr3.port()),
+                    api_key: "sk-test".into(),
+                    protocol: Protocol::OpenAi,
+                    max_tokens: 64,
+                    ..WireEndpointTarget::default()
+                }],
+            )]),
+            transport: HttpStreamingTransport::with_root_certificates(roots3).unwrap(),
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: format!("h2-{label}"),
+            sleep_fn: Some(Arc::new(|_, _| true)),
+            circuit_breaker: None,
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 0,
+            lazy_fallback_routes: None,
+        };
+        let req3 = ProviderRequest::new(
+            "h2-refused".into(),
+            vec![Message::text(Role::User, "hi")],
+            1,
+            false,
+        );
+        let (out3, att3) = p3.stream_with_stats(&req3, &mut |_| {}, &CancelToken::new());
+        let _ = tx3.send(());
+        th3.join().unwrap();
+        assert_eq!(att3, 2, "{label} should retry cleanly on attempt 2");
+        assert_eq!(req_count3.load(Ordering::SeqCst), 2, "{label}");
+        assert!(
+            matches!(out3, ProviderOutcome::Completed { ref text, .. } if text == "recovered-over-h2"),
+            "{label} expected recovered Completed outcome, got {out3:?}"
         );
     }
 }

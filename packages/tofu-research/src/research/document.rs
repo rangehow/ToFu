@@ -3267,7 +3267,7 @@ Latency is 12.3 ms.
     #[test]
     fn compile_log_parser_rejoins_real_natbib_wrapped_keys_for_all_lengths() {
         let log =
-            include_str!("../../tests/fixtures/compile_logs/pdflatex_natbib_keys_1_95.log");
+            include_str!("../../tests/fixtures/compile_logs/pdflatex_natbib_keys_1_95.log.txt");
         // Real pdflatex broke the 41-character natbib citation warning between
         // "on" and "page"; numeric/author-year keys past 53 columns wrap inside
         // the key itself (53 columns for Reference, 45 for natbib Citation).
@@ -3310,7 +3310,7 @@ Latency is 12.3 ms.
     #[test]
     fn compile_log_parser_rejoins_real_duplicate_label_warnings() {
         let log =
-            include_str!("../../tests/fixtures/compile_logs/pdflatex_duplicate_labels_wrapped.log");
+            include_str!("../../tests/fixtures/compile_logs/pdflatex_duplicate_labels_wrapped.log.txt");
         let short = format!("dup:{}", "a".repeat(36));
         let long = format!("dup:{}", "b".repeat(86));
         assert_eq!(short.len(), 40);
@@ -3332,7 +3332,7 @@ Latency is 12.3 ms.
     #[test]
     fn compile_log_parser_rejoins_real_kernel_citation_warnings() {
         let log =
-            include_str!("../../tests/fixtures/compile_logs/pdflatex_kernel_citations_wrapped.log");
+            include_str!("../../tests/fixtures/compile_logs/pdflatex_kernel_citations_wrapped.log.txt");
         let lengths = [
             1, 12, 13, 24, 25, 32, 33, 34, 40, 41, 52, 53, 54, 55, 65, 79, 95,
         ];
@@ -3356,7 +3356,7 @@ Latency is 12.3 ms.
     #[test]
     fn compile_log_parser_reports_only_final_pass_wrapped_warnings() {
         let log =
-            include_str!("../../tests/fixtures/compile_logs/latexmk_partial_long_keys.log");
+            include_str!("../../tests/fixtures/compile_logs/latexmk_partial_long_keys.log.txt");
         let resolved_ref = format!("sec:{}", author_year_key(37));
         let resolved_ref_long = format!("sec:{}", author_year_key(91));
         let resolved_cite = digits_key(41);
@@ -3399,7 +3399,7 @@ Latency is 12.3 ms.
     #[test]
     fn compile_log_parser_clean_final_pass_ignores_early_wrapped_warnings() {
         let log =
-            include_str!("../../tests/fixtures/compile_logs/latexmk_resolved_long_keys.log");
+            include_str!("../../tests/fixtures/compile_logs/latexmk_resolved_long_keys.log.txt");
         let final_pos = log.rfind("This is pdfTeX").expect("final pass banner");
         let early = &log[..final_pos];
         let final_pass = &log[final_pos..];

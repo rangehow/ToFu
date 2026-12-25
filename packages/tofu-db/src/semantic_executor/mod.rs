@@ -603,6 +603,28 @@ pub(crate) fn compile_admitted_command_once(
     Ok(Some((ir, safe)))
 }
 
+/// Compile an admitted query once outside replica / publication locks so the
+/// speculative cache-only path and its pinned fallback execute the exact same
+/// compiled `TransactionIr` without re-parsing JSON on cold misses.
+pub(crate) fn compile_admitted_query_once(
+    admitted: AdmittedRequest<'_>,
+    now_unix_ms: u64,
+) -> Result<TransactionIr, SemanticExecutionError> {
+    if now_unix_ms >= admitted.request.deadline_unix_ms {
+        return Err(SemanticExecutionError::DeadlineElapsed);
+    }
+    if EXECUTABLE_STORAGE_OPERATIONS
+        .binary_search(&admitted.operation.name)
+        .is_err()
+        && !crate::semantic::is_plugin_row_operation(admitted.operation.name)
+    {
+        return Err(SemanticExecutionError::UnsupportedOperation);
+    }
+    let operation = admitted.operation.name;
+    compile_admitted_transaction(admitted, now_unix_ms)
+        .map_err(|error| error.with_operation_context(operation))
+}
+
 fn is_parallel_safe(ir: &TransactionIr) -> bool {
     ir.steps.iter().all(|step| {
         matches!(

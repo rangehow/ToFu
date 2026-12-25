@@ -542,7 +542,12 @@ pub struct StorageV2Session {
 
 #[path = "server_bindings.rs"]
 mod bindings;
+#[path = "server_cache_only.rs"]
+mod cache_only;
+#[path = "server_error.rs"]
+mod error_response;
 pub(crate) use bindings::{OwnedStorageV2Stores, StorageV2Stores};
+use error_response::{error_response, error_response_with_logging, SessionDispatchError};
 
 impl StorageV2Session {
     pub const fn negotiated(&self) -> NegotiatedProtocol {
@@ -631,7 +636,7 @@ impl StorageV2Session {
             authority_gc_budget,
             &mut notices,
         );
-        self.finish_admitted(admitted, result, notices)
+        self.finish_admitted_with_logging(admitted, result, notices, !database.cache_only_missed())
     }
 
     pub(crate) fn dispatch_admitted_compiled(
@@ -649,14 +654,46 @@ impl StorageV2Session {
             now_unix_ms,
             &mut notices,
         );
-        self.finish_admitted(admitted, result, notices)
+        self.finish_admitted_with_logging(admitted, result, notices, !database.cache_only_missed())
     }
 
-    fn finish_admitted(
+    pub(super) fn try_dispatch_compiled_cache_only(
+        &self,
+        database: &mut AuthorityDatabase,
+        admitted: crate::semantic::AdmittedRequest<'_>,
+        ir: &crate::transaction_ir::TransactionIr,
+        now_unix_ms: u64,
+    ) -> Option<DispatchedResponse> {
+        let mut notices = Vec::new();
+        let result = crate::semantic_executor::execute_compiled_ir_with_notices(
+            database,
+            admitted,
+            ir,
+            now_unix_ms,
+            &mut notices,
+        );
+        if database.cache_only_missed() || result.is_err() {
+            return None;
+        }
+        let response = self.finish_admitted(admitted, result, notices);
+        (response.status == 0).then_some(response)
+    }
+
+    pub(super) fn finish_admitted(
         &self,
         admitted: crate::semantic::AdmittedRequest<'_>,
         result: Result<crate::transaction_ir::IrResponse, SemanticExecutionError>,
         notices: Vec<crate::authority::ConversationCommitNotice>,
+    ) -> DispatchedResponse {
+        self.finish_admitted_with_logging(admitted, result, notices, true)
+    }
+
+    fn finish_admitted_with_logging(
+        &self,
+        admitted: crate::semantic::AdmittedRequest<'_>,
+        result: Result<crate::transaction_ir::IrResponse, SemanticExecutionError>,
+        notices: Vec<crate::authority::ConversationCommitNotice>,
+        log_error: bool,
     ) -> DispatchedResponse {
         let request = admitted.request;
         let result = result
@@ -709,7 +746,10 @@ impl StorageV2Session {
             .map_err(SessionDispatchError::Execution);
         match result {
             Ok(payload) => DispatchedResponse::successful(request, payload),
-            Err(error) => error_response(request, self.negotiated.schema_id, error).into(),
+            Err(error) => {
+                error_response_with_logging(request, self.negotiated.schema_id, error, log_error)
+                    .into()
+            }
         }
     }
 
@@ -1993,53 +2033,21 @@ fn dispatch_one_request_inner_mode_with_cancel(
                 // but hydrate history on a pinned replica. Holding the writer
                 // here makes recovery trigger the authority wedge watchdog.
                 // Replicas remain read-only if its IR ever attempts a mutation.
+                let mut compiled_query = None;
                 if request.command_id.is_none()
                     && !stores.authority.is_poisoned()
                     && connection_alive()
-                    && now_unix_ms() < request.deadline_unix_ms
                 {
-                    if let Some(view) = stores.published_queries.as_ref() {
-                        if let Some(cached) = view.try_cached(request.into()) {
-                            return Ok(RequestDispatch::Responded(DispatchedResponse::successful(
-                                request,
-                                cached.into_response(),
-                            )));
-                        }
-                        // LAT-1.4: zero-pin, non-blocking cache-only fast path for
-                        // hot published reads on the wire daemon (falls back
-                        // seamlessly to pinned `build_query_replica_until` on any
-                        // cold page, external blob, contention, or non-ok result).
-                        if matches!(
-                            admitted.operation.name,
-                            "record.get"
-                                | "record.list"
-                                | "conversation.count"
-                                | "conversation.get"
-                                | "conversation.list"
-                                | "turn.get"
-                                | "turn.revision"
-                                | "turn.sync.snapshot"
-                                | "attempt.get"
-                        ) {
-                            let now = now_unix_ms();
-                            if let Some((snapshot, response)) =
-                                view.try_with_cache_only(|snapshot, mut replica| {
-                                    let _probe = crate::request_profile::Probe::new(
-                                        crate::request_profile::QUERY_EXECUTE,
-                                    );
-                                    let response = session.dispatch_admitted(
-                                        &mut replica,
-                                        admitted,
-                                        now,
-                                        stores.authority_gc_budget,
-                                    );
-                                    (!replica.cache_only_missed() && response.status == 0)
-                                        .then_some((snapshot, response))
-                                })
-                            {
-                                view.remember(request, snapshot, &response);
+                    let now = now_unix_ms();
+                    if now < request.deadline_unix_ms {
+                        match cache_only::try_cache_only_query(stores, session, admitted, now) {
+                            Some(cache_only::CacheOnlyFastPathOutcome::Responded(response)) => {
                                 return Ok(RequestDispatch::Responded(response));
                             }
+                            Some(cache_only::CacheOnlyFastPathOutcome::Fallback(ir)) => {
+                                compiled_query = Some(ir);
+                            }
+                            None => {}
                         }
                     }
                 }
@@ -2055,12 +2063,20 @@ fn dispatch_one_request_inner_mode_with_cancel(
                             crate::request_profile::QUERY_EXECUTE,
                         );
                         let snapshot = replica.query_snapshot();
-                        let response = session.dispatch_admitted(
-                            &mut replica,
-                            admitted,
-                            now_unix_ms(),
-                            stores.authority_gc_budget,
-                        );
+                        let response = match compiled_query.as_ref() {
+                            Some(ir) => session.dispatch_admitted_compiled(
+                                &mut replica,
+                                admitted,
+                                ir,
+                                now_unix_ms(),
+                            ),
+                            None => session.dispatch_admitted(
+                                &mut replica,
+                                admitted,
+                                now_unix_ms(),
+                                stores.authority_gc_budget,
+                            ),
+                        };
                         if let Some(view) = &stores.published_queries {
                             view.remember(request, snapshot, &response);
                         }
@@ -2880,125 +2896,6 @@ fn acquire_search_projection_until<'projection>(
                 thread::sleep((wait_budget - elapsed).min(Duration::from_millis(1)));
             }
         }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum SessionDispatchError {
-    Admission(AdmissionError),
-    Execution(SemanticExecutionError),
-}
-
-fn error_response(
-    request: &Request,
-    response_schema_id: u32,
-    error: SessionDispatchError,
-) -> Response {
-    let (status, code, retryable, error_message) = match &error {
-        SessionDispatchError::Admission(admission) => {
-            let status = match admission {
-                AdmissionError::AuthorityScopeMismatch => STATUS_FORBIDDEN,
-                AdmissionError::DeadlineElapsed => STATUS_DEADLINE_ELAPSED,
-                _ => STATUS_BAD_REQUEST,
-            };
-            let code = admission.code();
-            (status, code, admission.retryable(), code.to_owned())
-        }
-        SessionDispatchError::Execution(execution) => {
-            let status = match execution {
-                SemanticExecutionError::InvalidPayload
-                | SemanticExecutionError::InvalidPayloadFence(_)
-                | SemanticExecutionError::ToolResultQuery(_, _)
-                | SemanticExecutionError::DiagnosticInvalidPayload
-                | SemanticExecutionError::SearchCursorInvalidPayload => STATUS_BAD_REQUEST,
-                SemanticExecutionError::DiagnosticUnsupported => STATUS_NOT_IMPLEMENTED,
-                SemanticExecutionError::NotFound => STATUS_BAD_REQUEST,
-                SemanticExecutionError::AuthorityScopeMismatch => STATUS_FORBIDDEN,
-                SemanticExecutionError::DeadlineElapsed => STATUS_DEADLINE_ELAPSED,
-                SemanticExecutionError::UnsupportedOperation => STATUS_NOT_IMPLEMENTED,
-                SemanticExecutionError::Conflict | SemanticExecutionError::ConflictFence(_) => {
-                    STATUS_CONFLICT
-                }
-                // Legacy serves this code as a bare 500 fallthrough; tofu-db
-                // classifies it as the caller-correctable conflict it is.
-                SemanticExecutionError::PluginStorageIncompatible => STATUS_CONFLICT,
-                SemanticExecutionError::TurnInProgress
-                | SemanticExecutionError::TurnLaneAdvanced
-                | SemanticExecutionError::TurnParentInvalid
-                | SemanticExecutionError::TurnProjectionStale
-                | SemanticExecutionError::TurnSupersededByHuman
-                | SemanticExecutionError::TurnLaterTurnsUnacknowledged
-                | SemanticExecutionError::TurnLaterTurnsChanged => STATUS_CONFLICT,
-                SemanticExecutionError::Integrity(_) => STATUS_INTEGRITY_FAILURE,
-                SemanticExecutionError::Internal(_) => STATUS_INTERNAL,
-                SemanticExecutionError::StorageUnavailable
-                | SemanticExecutionError::StorageFull => STATUS_UNAVAILABLE,
-                SemanticExecutionError::PayloadTooLarge
-                | SemanticExecutionError::ResourceExhausted(_)
-                | SemanticExecutionError::ResourceBound(_)
-                | SemanticExecutionError::CapacityBusy => STATUS_RESOURCE_EXHAUSTED,
-            };
-            let code = execution.code();
-            // Integrity and internal failures, literal validation and
-            // conflict fences, deterministic resource bounds and counted
-            // transient refusals carry their exact fixed diagnostic, and a
-            // full volume its fixed cause; every other code keeps echoing the
-            // code as the message.
-            let error_message = match &execution {
-                SemanticExecutionError::Integrity(message)
-                | SemanticExecutionError::Internal(message) => message.clone(),
-                SemanticExecutionError::InvalidPayloadFence(reason) => reason.clone(),
-                SemanticExecutionError::ConflictFence(reason) => (*reason).to_owned(),
-                SemanticExecutionError::SearchCursorInvalidPayload => {
-                    "invalid conversation search cursor".to_owned()
-                }
-                // Defense in depth: execution boundaries wrap payload
-                // refusals with their operation context, but a refusal
-                // reaching this layer unwrapped still names its operation
-                // here instead of echoing the bare code as the message.
-                SemanticExecutionError::InvalidPayload => {
-                    format!("{}: invalid payload", request.operation)
-                }
-                SemanticExecutionError::DiagnosticInvalidPayload => {
-                    format!("{}: invalid diagnostic payload", request.operation)
-                }
-                SemanticExecutionError::StorageFull => "storage_full".to_owned(),
-                SemanticExecutionError::ResourceBound(bound) => bound.message().to_owned(),
-                SemanticExecutionError::ResourceExhausted(refusal) => refusal.message().to_owned(),
-                _ => code.to_owned(),
-            };
-            (status, code, execution.retryable(), error_message)
-        }
-    };
-    // Every refused request leaves a server-side trace naming the operation,
-    // the wire code, the fence/diagnostic message and the correlation id, so
-    // a client-side `database_protocol_error` can be matched to the exact
-    // request and validation fence in the daemon log. A counted resource
-    // refusal also names its fixed reason class (never payload bytes).
-    // Client logs only carry what the wire sends; bare-code refusals would
-    // otherwise be anonymous.
-    let correlation_id = hex::encode(request.correlation_id);
-    let resource_reason = match &error {
-        SessionDispatchError::Execution(SemanticExecutionError::ResourceExhausted(refusal)) => {
-            format!(" resource_exhaustion_reason={}", refusal.reason())
-        }
-        _ => String::new(),
-    };
-    crate::engine_log::error(
-        "request_error",
-        &format!(
-            "operation={} code={} retryable={} correlation_id={} message={}{}",
-            request.operation, code, retryable, correlation_id, error_message, resource_reason
-        ),
-    );
-    Response {
-        correlation_id: request.correlation_id,
-        schema_id: response_schema_id,
-        payload: Vec::new(),
-        status,
-        error_code: Some(code.to_owned()),
-        error_message: Some(error_message),
-        retryable,
     }
 }
 

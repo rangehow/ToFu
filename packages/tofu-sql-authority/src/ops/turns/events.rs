@@ -14,6 +14,7 @@ use super::head::{
 };
 use super::patch::{apply_projection_patch_owned, build_projection_patch, is_text_projection_patch};
 use super::segments::projection_with_stable_segments;
+use super::stale_rebase::{maybe_rebase_stale_batch, rebase_stale_single_patch};
 use super::trace::merge_client_trace_evidence;
 use super::write::preserve_guidance_answers;
 use crate::attempt_event_metrics;
@@ -89,12 +90,12 @@ fn validate_task_carrier(carrier: &Value, owner: i64, task_id: &str, attempt: &s
 /// `turn.event.record` handler.
 pub fn turn_event_record(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let owner_only = get(payload, "_nativeOwnerScope") == &Value::Bool(true);
-    record_with_scope(session, payload, false, owner_only)
+    record_with_scope(session, payload, false, owner_only, true)
 }
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_flow_parent: bool) -> OpResult<Value> {
-    record_with_scope(session, payload, settling_flow_parent, false)
+    record_with_scope(session, payload, settling_flow_parent, false, false)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -103,6 +104,7 @@ fn record_with_scope(
     payload: &Payload,
     settling_flow_parent: bool,
     owner_only: bool,
+    allow_stale_rebase: bool,
 ) -> OpResult<Value> {
     let attempt_id = required_text(payload, "attempt_id", 128)?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
@@ -378,63 +380,15 @@ fn record_with_scope(
         };
         let rebased_patch_value;
         let effective_projection_patch = if base_revision != old_revision {
-            let steer_count = previous
-                .get("_userSteerInjects")
-                .and_then(Value::as_array)
-                .map_or(0_i64, |records| records.len() as i64);
-            let mutates_steers = patch.get("operations").and_then(Value::as_array).is_some_and(|operations| {
-                operations.iter().any(|operation| {
-                    let Some(path) = operation.get("path").and_then(Value::as_array) else {
-                        return false;
-                    };
-                    (path.first().and_then(Value::as_str) == Some("_userSteerInjects"))
-                        || (path.is_empty()
-                            && operation
-                                .get("value")
-                                .and_then(Value::as_object)
-                                .is_some_and(|v| v.contains_key("_userSteerInjects")))
-                })
-            });
-            let can_rebase = base_revision < old_revision
-                && target_revision == base_revision + 1
-                && !mutates_steers
-                && steer_count > 0
-                && old_revision.saturating_sub(base_revision) <= steer_count
-                && !task_event.is_null()
-                && {
-                    let mut all_fresh = true;
-                    let preceding_rows = match get(payload, "preceding_task_events") {
-                        Value::Array(items) => items.as_slice(),
-                        _ => &[],
-                    };
-                    for row in preceding_rows.iter().chain(std::iter::once(task_event)) {
-                        let tid = row.get("task_id").and_then(Value::as_str).unwrap_or("");
-                        let Some(seq) = row.get("sequence").and_then(Value::as_i64) else {
-                            all_fresh = false;
-                            break;
-                        };
-                        if tid.is_empty() {
-                            all_fresh = false;
-                            break;
-                        }
-                        let exists = session.fetch_one(
-                            "SELECT 1 FROM storage_events WHERE task_id = ? AND sequence = ?",
-                            &params![tid, seq],
-                        )?;
-                        if exists.is_some() {
-                            all_fresh = false;
-                            break;
-                        }
-                    }
-                    all_fresh
-                };
-            if !can_rebase {
+            let rebased = if allow_stale_rebase {
+                rebase_stale_single_patch(session, task_event, patch, old_revision, new_revision)?
+            } else {
+                None
+            };
+            let Some(rebased) = rebased else {
                 return fail("turn_projection_stale", "Projection patch base revision is stale");
-            }
-            let mut cloned = patch.clone();
-            cloned.insert("baseRevision".into(), json!(old_revision));
-            cloned.insert("targetRevision".into(), json!(new_revision));
-            rebased_patch_value = Value::Object(cloned);
+            };
+            rebased_patch_value = rebased;
             &rebased_patch_value
         } else {
             if target_revision != new_revision {
@@ -954,7 +908,7 @@ fn record_with_scope(
             child_payload.insert("error".into(), if truthy(error) { error.clone() } else { json!({}) });
             child_payload.insert("event_type".into(), json!("terminal_settlement"));
             child_payload.insert("event_payload".into(), json!({"phase": null}));
-            let child_result = record_with_scope(session, &child_payload, true, owner_only)?;
+            let child_result = record_with_scope(session, &child_payload, true, owner_only, false)?;
             if let Some(Value::Array(child_events)) = child_result.get("_conversationSyncAttemptEvents") {
                 events.extend(child_events.iter().cloned());
             }
@@ -1214,12 +1168,18 @@ pub fn turn_event_record_batch(session: &Session<'_>, payload: &Payload) -> OpRe
     let entries = validate_turn_event_batch(payload)?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let attempt_id = text(&entries[entries.len() - 1]["attempt_id"]);
-    let mut results: Vec<Value> = Vec::with_capacity(entries.len());
+    let effective_entries = maybe_rebase_stale_batch(session, user_id, &attempt_id, entries)?;
+    let mut results: Vec<Value> = Vec::with_capacity(effective_entries.len());
     let owner_only = get(payload, "_nativeOwnerScope") == &Value::Bool(true);
     let outcome = (|| -> OpResult<()> {
-        for entry in entries {
-            let result =
-                record_with_scope(session, entry.as_object().expect("validated batch entry"), false, owner_only)?;
+        for entry in effective_entries.iter() {
+            let result = record_with_scope(
+                session,
+                entry.as_object().expect("validated batch entry"),
+                false,
+                owner_only,
+                false,
+            )?;
             if let Some(first) = results.first() {
                 if truthy(&result["applied"]) != truthy(&first["applied"]) {
                     return fail("database_conflict", "Turn event batch entries diverged inside one transaction");

@@ -83,6 +83,14 @@ projection — process recovery reuses it, never a stripped sibling):
   blocks; external and MCP-bridge events project a serialized `toolArgs` and
   canonical display `query` (never a title-only `$` prompt), and terminal
   events carry recorded output text.
+- Live publication (`engine/ports.rs` `RedactingEventSink`, installed by
+  `engine/session.rs::run_with_runtime`): every event forwarded to a live
+  `EventSink` is redacted against the task owner's known-credential set, so
+  `tool_start`/`tool_result`/`tool_complete`/`tool_progress` `query`,
+  `toolArgs`, and `results` never expose a known credential. Real execution
+  arguments are untouched, and `NullEventSink` skips the scan because it
+  discards events. The `tool_progress` contract carries optional `toolArgs`
+  and `title`, so ACP progress frames are not silently dropped by admission.
 - Frontend: batch shells hide only when classified from preserved
   `toolArgs` (`execution-gateway.ts`, shared by the retained runtime
   sections); unknown/unclassifiable rows stay visible.

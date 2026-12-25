@@ -220,4 +220,30 @@ mod tests {
             refused.reason
         );
     }
+
+    #[test]
+    fn tool_progress_keeps_presentation_fields_instead_of_silently_dropping_them() {
+        let mut emitter = Emitter::new("task-1", "attempt-1");
+        let event = emitter
+            .emit(
+                "tool_progress",
+                json!({
+                    "roundNum": 1,
+                    "toolCallId": "call-progress",
+                    "toolName": "run_command",
+                    "query": "$ echo hi",
+                    "toolArgs": "{\"command\":\"echo hi\"}",
+                    "title": "echo hi",
+                    "status": "searching",
+                    "tStart": 1.5,
+                }),
+            )
+            .unwrap();
+        assert_eq!(event["toolName"], "run_command");
+        assert_eq!(event["query"], "$ echo hi");
+        assert_eq!(event["toolArgs"], "{\"command\":\"echo hi\"}");
+        assert_eq!(event["title"], "echo hi");
+        assert_eq!(event["status"], "searching");
+        assert_eq!(event["tStart"], json!(1.5));
+    }
 }

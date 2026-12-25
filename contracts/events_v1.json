@@ -2832,6 +2832,8 @@
         "query": "(optional) REPAIRED display string — present only on the display-patch frame the dispatcher sends when a late args repair rebuilt the round display (the early announce was built from truncated/unrepaired args). The client patches the live row WITHOUT settling the round (2026-08-06 mid-arguments cut rendered \"$ ?\" for the whole command duration)",
         "_repaired": "(optional) {label, detail, patterns} — rides with query on the display-patch frame so the row gains the auto-fixed badge together with the new text",
         "toolName": "(optional) tool name (stream/batch frames)",
+        "toolArgs": "(optional) serialized tool arguments (producer presentation evidence)",
+        "title": "(optional) display title fallback",
         "elapsed": "(optional) heartbeat-reported elapsed seconds",
         "contractVersion": "(optional) stream-chunk payload contract tag (tool_runtime/progress, e.g. 'tofu.tool-progress/v1')",
         "version": "(optional) stream-chunk format version",
@@ -2943,6 +2945,16 @@
         },
         {
           "name": "toolName",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "toolArgs",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "title",
           "kind": "str",
           "required": false
         },

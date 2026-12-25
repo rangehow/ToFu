@@ -9,6 +9,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::cancel::CancelToken;
+use super::redaction::SettlementRedactor;
 use super::types::{EffectClass, Message, ProviderOutcome, ToolCall, ToolRun};
 
 /// One provider request as the loop issues it. The wire bytes are produced
@@ -778,6 +779,11 @@ pub trait DurableStore: Send + Sync {
 /// Where emitted events go after their durable commit (SSE/push mirrors).
 pub trait EventSink: Send + Sync {
     fn publish(&self, event: &Value);
+    /// Whether this sink discards every published event. A redacting boundary
+    /// can skip scanning payloads that will never be observed.
+    fn discards_events(&self) -> bool {
+        false
+    }
 }
 
 /// No-op [`EventSink`] used when the storage authority itself wakes SSE and
@@ -787,6 +793,43 @@ pub struct NullEventSink;
 
 impl EventSink for NullEventSink {
     fn publish(&self, _event: &Value) {}
+    fn discards_events(&self) -> bool {
+        true
+    }
+}
+
+/// Single live-publication boundary for every engine event: redact known
+/// credentials (task-owner set) from all strings before forwarding the event
+/// to the underlying sink. Durable history is redacted by the storage write
+/// seam; this boundary covers live mirrors that bypass that seam.
+pub struct RedactingEventSink<'a> {
+    inner: &'a dyn EventSink,
+    redactor: &'a dyn SettlementRedactor,
+    owner_user_id: u64,
+}
+
+impl<'a> RedactingEventSink<'a> {
+    pub fn new(
+        inner: &'a dyn EventSink,
+        redactor: &'a dyn SettlementRedactor,
+        owner_user_id: u64,
+    ) -> Self {
+        Self {
+            inner,
+            redactor,
+            owner_user_id,
+        }
+    }
+}
+
+impl EventSink for RedactingEventSink<'_> {
+    fn publish(&self, event: &Value) {
+        if self.inner.discards_events() {
+            return;
+        }
+        let redacted = self.redactor.redact_value(self.owner_user_id, event);
+        self.inner.publish(&redacted);
+    }
 }
 
 /// Outcome of checking an interactive human-approval policy gate before a tool

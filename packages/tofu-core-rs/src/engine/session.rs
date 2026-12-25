@@ -61,8 +61,8 @@ use super::intent_stall::{
 use super::ports::{
     ApprovalDecision, ApprovalGatePort, CompactionWorkerPort, ContextLedgerPort, DurableStore,
     EventSink, HarnessHook, HookDecision, LedgerFrame, LedgerTickets, LedgerViewWatermark,
-    ProviderPort, ProviderRequest, SettleDecision, StoreError, StreamItem, ToolPort,
-    WorkingFactWireInput, FILE_WRITE_PREPARED,
+    ProviderPort, ProviderRequest, RedactingEventSink, SettleDecision, StoreError, StreamItem,
+    ToolPort, WorkingFactWireInput, FILE_WRITE_PREPARED,
 };
 use super::redaction::{
     redact_creation_receipt, redact_tool_content, redact_tool_run, SettlementRedactor,
@@ -538,6 +538,16 @@ pub fn run_with_runtime(
     cancel: &CancelToken,
 ) -> SessionOutcome {
     consolidate_system_messages(&mut messages);
+    let redacting_sink = RedactingEventSink::new(ports.sink, ports.redactor, config.owner_user_id);
+    let wrapped_ports = Ports {
+        provider: ports.provider,
+        tools: ports.tools,
+        store: ports.store,
+        sink: &redacting_sink,
+        redactor: ports.redactor,
+        pause: ports.pause,
+    };
+    let ports = &wrapped_ports;
     let primary = config
         .resumed_accepted_model
         .as_ref()

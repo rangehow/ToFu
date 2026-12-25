@@ -2244,14 +2244,24 @@ fn resident_serve_storage_provider_routing_and_credential_redaction() {
         let has_tool_result = messages.iter().any(|m| m["role"] == "tool");
         socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         if !has_tool_result {
-            let call = sse_tool_call(
+            let call = sse_tool_call_at(
+                0,
                 "call-echo-secret",
                 "run_command",
                 &json!({"command": format!("printf 'tool-saw={secret_api_key}'")}).to_string(),
             );
+            let args_only_call = sse_tool_call_at(
+                1,
+                "call-args-only",
+                "run_command",
+                &json!({
+                    "command": format!("printf 'clean-output' # {secret_api_key}"),
+                })
+                .to_string(),
+            );
             let _ = sse_chunk(
                 &mut socket,
-                &(call + &sse_finish("tool_calls") + "data: [DONE]\n\n"),
+                &(call + &args_only_call + &sse_finish("tool_calls") + "data: [DONE]\n\n"),
             );
         } else {
             let _ = sse_chunk(
@@ -2400,7 +2410,24 @@ fn resident_serve_storage_provider_routing_and_credential_redaction() {
         !events_blob.contains(secret_api_key),
         "raw API key leaked into durable task events: {events_blob}"
     );
-
+    // A known credential that appears only in tool arguments (a shell comment,
+    // never in tool output) must also be absent from stored history.
+    let args_only_events: Vec<&Value> = events
+        .iter()
+        .filter(|row| row["event"]["toolCallId"] == "call-args-only")
+        .collect();
+    assert!(
+        !args_only_events.is_empty(),
+        "args-only call must have stored task events"
+    );
+    for row in &args_only_events {
+        let event = &row["event"];
+        let text = serde_json::to_string(event).unwrap();
+        assert!(
+            !text.contains(secret_api_key),
+            "args-only credential leaked into durable event history: {text}"
+        );
+    }
     // 3. Shut down cleanly via `command_control_v1` `shutdown` RPC!
     let shut = CommandControlClient::call(
         &endpoint,

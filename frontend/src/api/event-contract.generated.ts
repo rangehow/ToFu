@@ -953,6 +953,10 @@ export interface ToolProgressEvent {
   _repaired?: Record<string, unknown>;
   /** (optional) tool name (stream/batch frames) */
   toolName?: string;
+  /** (optional) serialized tool arguments (producer presentation evidence) */
+  toolArgs?: string;
+  /** (optional) display title fallback */
+  title?: string;
   /** (optional) heartbeat-reported elapsed seconds */
   elapsed?: number;
   /** (optional) stream-chunk payload contract tag (tool_runtime/progress, e.g. 'tofu.tool-progress/v1') */

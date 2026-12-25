@@ -1829,7 +1829,7 @@ pub(super) fn run(
                         "searching"
                     };
                     let tool_args = raw_tool_args(&event.payload);
-                    let query = tool_query_from_args(&tool_name, tool_args.as_deref(), title);
+                    let query = tool_query_from_args(tool_name, tool_args.as_deref(), title);
                     let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
                     let cid = raw_cid.map(str::to_owned).unwrap_or_else(|| {
                         format!("ext-r{round_num}-{}", guard.next_tool_round_num)

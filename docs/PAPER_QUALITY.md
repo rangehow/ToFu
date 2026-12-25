@@ -381,7 +381,10 @@ unbiased multi-model CCF-A acceptance or non-linear rollback / restart-from-scra
   compiled figures with Poppler (`pdftotext -bbox-layout`), MuPDF
   (`mutool draw -F svg` graphic overlaps), and pure-Rust PNG edge-clipping QA,
   persisting SHA-256-bound entries to `.tofu/figure_audits.json`
-  (`tofu.paper.figure-audits/v1`). `project_overview::audit_overview_figures_with_receipts`
+  (`tofu.paper.figure-audits/v1`). `inspect` records the declared canonical
+  role (`concept_hero`, `method_diagram`, `result_chart`, `other`) or compatible
+  figure-kind alias instead of coercing hints to `result_chart`; omitted hints
+  keep the legacy `result_chart` default. `project_overview::audit_overview_figures_with_receipts`
   verifies the live on-disk asset's SHA-256 and exact TeX float label before
   trusting any receipt; mutated, unlabeled, or unmeasured assets fail closed as
   `unverified`.

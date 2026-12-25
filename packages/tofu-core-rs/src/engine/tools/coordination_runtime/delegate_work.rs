@@ -292,6 +292,11 @@ pub(in crate::engine::tools) fn tool_delegate_project_work(
         cc.data_root,
     )
     .unwrap_or_else(|| "default".to_owned());
+    // R5 resolves the owner/lead's explicit Worker model. When it names a
+    // concrete native backend model (e.g. a deep-reasoning provider model),
+    // that model is the primary route: the Resource Charter's automatic
+    // free-CLI pool must not demote it to `nativeFallbackModel`.
+    let explicit_native_worker_model = is_native_worker_model_candidate(&native_fallback_model);
     let mut worker_model = native_fallback_model.clone();
 
     // External CLI worker pool:
@@ -351,8 +356,14 @@ pub(in crate::engine::tools) fn tool_delegate_project_work(
         requested_spec.or(settings_runtime_spec)
     };
     let requested_opencode_explicit = requested_spec.is_some_and(|s| s.driver == "opencode_acp");
+    // Static delegation-time admission precheck mirroring `serve::antigravity::admitted`:
+    // unix + owner 1 + personal host. Unadmitted external CLI runtimes are
+    // skipped here instead of being selected and refused at execution time.
+    let route_external_admitted =
+        delegate_external_runtime_admitted(cc.data_root, cc.storage.owner_user_id);
     let charter_prefers_opencode = !force_native
         && effective_pinned_spec.is_none()
+        && !(explicit_native_worker_model && route_external_admitted)
         && charter.prefers_free_external_worker(work_class);
     let mut use_opencode = false;
     let mut external_runtime_driver: Option<&'static str> = None;
@@ -364,11 +375,6 @@ pub(in crate::engine::tools) fn tool_delegate_project_work(
     let mut route_skipped: Vec<Value> = Vec::new();
     let mut route_chosen_provider: Option<String> = None;
     let mut route_chosen_tier: Option<&'static str> = None;
-    // Static delegation-time admission precheck mirroring `serve::antigravity::admitted`:
-    // unix + owner 1 + personal host. Unadmitted external CLI runtimes are
-    // skipped here instead of being selected and refused at execution time.
-    let route_external_admitted =
-        delegate_external_runtime_admitted(cc.data_root, cc.storage.owner_user_id);
 
     let load_verified_antigravity_account = || -> Option<String> {
         cc.storage

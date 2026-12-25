@@ -252,13 +252,28 @@ pub(in crate::engine::tools) fn dispatch_review_loop_rework(
     let workspace = doc["workspace"].as_str().unwrap_or("").to_owned();
     let project_path = doc["project_path"].as_str().unwrap_or("").to_owned();
     let read_only = doc["read_only"].as_bool().unwrap_or(false);
-    let model = doc["model"].as_str().unwrap_or("default").to_owned();
     let parent_conversation_id = doc["parent_conversation_id"]
         .as_str()
         .unwrap_or("")
         .to_owned();
     let role_label = doc["role"].as_str().unwrap_or("implementer");
     let tier = doc["tier"].as_str().unwrap_or("standard");
+    let native_hint = doc
+        .get("native_fallback_model")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            doc.pointer("/pending_launch/native_fallback_model")
+                .and_then(Value::as_str)
+        });
+    let stored_external_runtime = doc
+        .get("external_runtime")
+        .filter(|v| v.is_object())
+        .cloned();
+    let explicit_native_override =
+        explicit_native_model_overriding_auto_cli(doc.get("route_decision"), native_hint);
+    let model = explicit_native_override
+        .clone()
+        .unwrap_or_else(|| doc["model"].as_str().unwrap_or("default").to_owned());
 
     let mut cfg = Map::new();
     cfg.insert("model".into(), json!(model));
@@ -268,8 +283,10 @@ pub(in crate::engine::tools) fn dispatch_review_loop_rework(
     cfg.insert("canonicalProjectPath".into(), json!(project_path));
     cfg.insert("codeExecEnabled".into(), json!(!read_only));
     cfg.insert("workerReadOnly".into(), json!(read_only));
-    if let Some(ext) = doc.get("external_runtime").filter(|v| v.is_object()) {
-        cfg.insert("externalRuntime".into(), ext.clone());
+    if explicit_native_override.is_none() {
+        if let Some(ext) = stored_external_runtime.as_ref() {
+            cfg.insert("externalRuntime".into(), ext.clone());
+        }
     }
     cfg.insert(
         DELEGATED_WORKER_SCOPE_KEY.into(),
@@ -287,23 +304,22 @@ pub(in crate::engine::tools) fn dispatch_review_loop_rework(
             "reviewRound": round_number,
         }),
     );
-    let native_hint = doc
-        .get("native_fallback_model")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            doc.pointer("/pending_launch/native_fallback_model")
-                .and_then(Value::as_str)
-        });
-    let _ = apply_worker_external_runtime_admission(
-        &mut cfg,
-        native_hint,
-        client,
-        owner,
-        &[parent_conversation_id.as_str(), worker_conv.as_str()],
-        role_label,
-        tier,
-        data_root,
-    )?;
+    if let Some(ref native_model) = explicit_native_override {
+        doc["model"] = json!(native_model);
+        doc["external_runtime"] = Value::Null;
+        doc["runtime"] = json!("tofu");
+    } else {
+        let _ = apply_worker_external_runtime_admission(
+            &mut cfg,
+            native_hint,
+            client,
+            owner,
+            &[parent_conversation_id.as_str(), worker_conv.as_str()],
+            role_label,
+            tier,
+            data_root,
+        )?;
+    }
 
     let cmd_id = format!("review-rework:{loop_id}:r{round_number}:{author_aid}");
     let res = enqueue_or_steer_live_turn(

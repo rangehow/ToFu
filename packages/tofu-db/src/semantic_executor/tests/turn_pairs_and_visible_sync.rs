@@ -1644,3 +1644,173 @@ fn turn_visible_sync_completed_import_keeps_live_marked_shells() {
     assert_eq!(turns[2]["actor"], "virtual_user");
     assert_eq!(turns[2]["parentTurnId"], json!(root_turn_id));
 }
+
+#[test]
+fn queue_cancel_expected_instance_is_atomic_and_snapshot_exposes_identity_presentation() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    fn pair(database: &mut AuthorityDatabase, command_id: &str) {
+        execute(
+            database,
+            &request(
+                "turn.create_pair",
+                11,
+                json!({
+                    "conversation_id": "expected-instance-cancel",
+                    "user_id": 11,
+                    "command_id": command_id,
+                    "input_projection": "cancel me",
+                    "queue_binding": {"queueId": "expected-instance-queue"},
+                    "conversation_defaults": {"allowCreate": true},
+                    "now": 2_000
+                }),
+                Some(&format!("create-{command_id}")),
+            ),
+            2_000,
+        )
+        .unwrap();
+    }
+    pair(&mut database, "expected-instance-1");
+    let listed = execute(
+        &mut database,
+        &request(
+            "queue.list",
+            11,
+            json!({"conv_id": "expected-instance-cancel", "user_id": 11}),
+            None,
+        ),
+        2_001,
+    )
+    .unwrap();
+    let first_id = listed[0]["rowInstanceId"].as_str().unwrap().to_owned();
+    let presentation = listed[0]["drainPresentationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(presentation.ends_with(":input"), "{presentation}");
+    let snapshot = execute(
+        &mut database,
+        &request(
+            "turn.sync.snapshot",
+            11,
+            json!({"conversation_id": "expected-instance-cancel", "user_id": 11}),
+            None,
+        ),
+        2_002,
+    )
+    .unwrap();
+    assert_eq!(snapshot["queueItems"][0]["rowInstanceId"], json!(first_id));
+    assert_eq!(
+        snapshot["queueItems"][0]["drainPresentationId"],
+        json!(presentation)
+    );
+
+    let stale = execute(
+        &mut database,
+        &request(
+            "turn.queue.cancel",
+            11,
+            json!({
+                "conversation_id": "expected-instance-cancel",
+                "queue_id": "expected-instance-queue",
+                "user_id": 11,
+                "expected_row_instance_id": "stale-instance"
+            }),
+            Some("cancel-stale-1"),
+        ),
+        2_003,
+    )
+    .unwrap_err();
+    assert_eq!(stale.code(), "database_conflict", "{stale:?}");
+    let still_there = execute(
+        &mut database,
+        &request(
+            "queue.list",
+            11,
+            json!({"conv_id": "expected-instance-cancel", "user_id": 11}),
+            None,
+        ),
+        2_004,
+    )
+    .unwrap();
+    assert_eq!(still_there.as_array().unwrap().len(), 1);
+
+    let cancelled = execute(
+        &mut database,
+        &request(
+            "turn.queue.cancel",
+            11,
+            json!({
+                "conversation_id": "expected-instance-cancel",
+                "queue_id": "expected-instance-queue",
+                "user_id": 11,
+                "expected_row_instance_id": first_id
+            }),
+            Some("cancel-match-1"),
+        ),
+        2_005,
+    )
+    .unwrap();
+    assert_eq!(cancelled["cancelled"], true);
+
+    pair(&mut database, "expected-instance-2");
+    let listed = execute(
+        &mut database,
+        &request(
+            "queue.list",
+            11,
+            json!({"conv_id": "expected-instance-cancel", "user_id": 11}),
+            None,
+        ),
+        2_006,
+    )
+    .unwrap();
+    let second_id = listed[0]["rowInstanceId"].as_str().unwrap().to_owned();
+    assert_ne!(first_id, second_id);
+    let stale = execute(
+        &mut database,
+        &request(
+            "turn.queue.cancel",
+            11,
+            json!({
+                "conversation_id": "expected-instance-cancel",
+                "queue_id": "expected-instance-queue",
+                "user_id": 11,
+                "expected_row_instance_id": first_id
+            }),
+            Some("cancel-stale-2"),
+        ),
+        2_007,
+    )
+    .unwrap_err();
+    assert_eq!(stale.code(), "database_conflict", "{stale:?}");
+    let listed = execute(
+        &mut database,
+        &request(
+            "queue.list",
+            11,
+            json!({"conv_id": "expected-instance-cancel", "user_id": 11}),
+            None,
+        ),
+        2_008,
+    )
+    .unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let cancelled = execute(
+        &mut database,
+        &request(
+            "turn.queue.cancel",
+            11,
+            json!({
+                "conversation_id": "expected-instance-cancel",
+                "queue_id": "expected-instance-queue",
+                "user_id": 11,
+                "expected_row_instance_id": second_id
+            }),
+            Some("cancel-match-2"),
+        ),
+        2_009,
+    )
+    .unwrap();
+    assert_eq!(cancelled["cancelled"], true);
+}

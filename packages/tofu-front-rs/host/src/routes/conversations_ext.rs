@@ -815,12 +815,13 @@ pub(super) async fn abort_attempt(
             ("conversation_id".into(), json!(conversation_id)),
             ("queue_id".into(), json!(queue_id)),
             ("user_id".into(), json!(owner)),
+            ("expected_attempt_id".into(), json!(attempt_id)),
         ]);
         let command_id = crate::routes::wire_helpers::bounded_receipt_command_id(
             "turn-queue-cancel",
             owner,
-            format!("turn-queue-cancel:{conversation_id}:{queue_id}"),
-            &[conversation_id, queue_id],
+            format!("turn-queue-cancel:{conversation_id}:{queue_id}:{attempt_id}"),
+            &[conversation_id, queue_id, attempt_id],
         );
         let result = match routes
             .command("turn.queue.cancel", payload, Some(command_id))

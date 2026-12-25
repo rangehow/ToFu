@@ -783,7 +783,7 @@ fn current_attempts(session: &Session<'_>, conv_id: &str, user_id: i64, turns: &
     session.fetch_all(&sql, &args)
 }
 
-fn queue_snapshot_item(row: &Row) -> OpResult<Value> {
+fn queue_snapshot_item(session: &Session<'_>, row: &Row) -> OpResult<Value> {
     let loaded = load(row.get("payload_json"))?;
     let queue_payload = if truthy(&loaded) { loaded } else { Value::Object(Obj::new()) };
     let Value::Object(queue_payload) = queue_payload else {
@@ -844,6 +844,7 @@ fn queue_snapshot_item(row: &Row) -> OpResult<Value> {
     if truthy(get(&queue_payload, "_steerFallback")) {
         item.insert("steerFallback".into(), Value::Bool(true));
     }
+    item.extend(crate::ops::queue::queue_identity_fields(session, row, &queue_payload, None)?);
     Ok(Value::Object(item))
 }
 
@@ -904,10 +905,10 @@ pub fn turn_sync_snapshot(session: &Session<'_>, payload: &Payload) -> OpResult<
         )?
     };
     let queue_rows = session.fetch_all(
-        "SELECT id,payload_json,position,kind,priority,created_at_ms,input_turn_id,output_turn_id,attempt_id FROM storage_queue_items WHERE conv_id=? AND user_id=? ORDER BY priority,position,id",
+        "SELECT id,user_id,conv_id,payload_json,position,kind,priority,created_at_ms,input_turn_id,output_turn_id,attempt_id,row_instance_id FROM storage_queue_items WHERE conv_id=? AND user_id=? ORDER BY priority,position,id",
         &params![conv_id.clone(), user_id],
     )?;
-    let queue_items = queue_rows.iter().map(queue_snapshot_item).collect::<OpResult<Vec<_>>>()?;
+    let queue_items = queue_rows.iter().map(|row| queue_snapshot_item(session, row)).collect::<OpResult<Vec<_>>>()?;
     let settings = load(conversation.get("settings_json"))?;
     let settings = if truthy(&settings) { settings } else { Value::Object(Obj::new()) };
     let Value::Object(settings) = settings else {

@@ -46,6 +46,7 @@
         "status": "completed",
         "timedOut": true
       },
+      "drainPresentationId": "s",
       "fromConv": "s",
       "hasAttachments": true,
       "hasImages": true,
@@ -60,6 +61,7 @@
       "position": 1,
       "priority": 1,
       "queueId": "s",
+      "rowInstanceId": "s",
       "sourceMessageId": "s",
       "steerFallback": true,
       "text": "s",

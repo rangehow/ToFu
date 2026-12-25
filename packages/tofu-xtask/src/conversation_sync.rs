@@ -1246,6 +1246,37 @@ fn render_typescript_client(document: &Object, api_major: i64) -> Result<String,
                 "  },".to_string(),
             ]);
             continue;
+        } else if name == "cancelQueue" {
+            if operation.path_names != ["conversationId", "queueId"]
+                || operation.query_names != ["rowInstanceId"]
+                || !operation.fixed_query.is_empty()
+                || operation.request_schema.is_some()
+            {
+                return Err(
+                    "cancelQueue requires an optional expected rowInstanceId query fence".into(),
+                );
+            }
+            interface_lines.push(format!(
+                "  {name}(conversationId: string, queueId: string, rowInstanceId?: string, options?: RequestOptions): Promise<{response_schema}>;"
+            ));
+            implementation_lines.extend([
+                format!(
+                    "  async {name}(conversationId, queueId, rowInstanceId = undefined, options = {{}}) {{"
+                ),
+                format!("    const base = {};", typescript_request_route(operation)?),
+                "    const query = rowInstanceId === undefined".to_string(),
+                "      ? ''".to_string(),
+                "      : `rowInstanceId=${encodeURIComponent(rowInstanceId)}`;".to_string(),
+                "    const value = await request<unknown>(".to_string(),
+                "      query ? `${base}?${query}` : base,".to_string(),
+                "      { ...options, method: 'DELETE' },".to_string(),
+                "    );".to_string(),
+                format!(
+                    "    return assertConversationSyncSchema<{response_schema}>('{response_schema}', value);"
+                ),
+                "  },".to_string(),
+            ]);
+            continue;
         } else if !dynamic_query_names.is_empty() {
             return Err(format!(
                 "non-stream client query parameters need an explicit generator policy: {name}"

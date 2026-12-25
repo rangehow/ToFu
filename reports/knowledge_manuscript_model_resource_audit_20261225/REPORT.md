@@ -5,7 +5,7 @@
 - 本报告落盘：ToFu 独立树 `worker/asgn-e4c8365461f2`（已先合并 `main = b0e9a00ff0`），不改动 knowledge-restored、ToFu 数据库、部署或任何其他工作区。
 - 只读约束执行情况：未启动任何实例/训练/渲染/部署；未查询任何数据库；未访问外网或付费接口；未重放历史操作；模型文件只读取目录与 `.safetensors` 字节大小，不加载权重、不下载。
 - 现场沙箱内直接运行 `nvidia-smi --query-gpu=...` 返回 `Failed to initialize NVML: Unknown Error`，因此"在用"GPU 证据取自已落盘的最新探针 `reports/gpu_probe/20261221T100650Z.*`，不是本次实时测量（见 §3.4）。
-- **勘误（2026-12-25，只读复核）**：Know-B 的 244 对 MANIFEST/DONE、196 评估臂、12+12 个 7B 冻结路径计数口径更正与“不混加”说明见文末 §10；该节为增量追加，保留上文历史原文。
+- **勘误（2026-12-25，只读复核；按 f900 独立复核收紧口径）**：Know-B 的 244（DONE+MANIFEST 交集）、98×2 与原文 196 仅数值吻合、12+12 个 7B 冻结路径（本机不可见、原集群未核）、48 摘要与历史时点限定见文末 §10；该节为增量追加，保留上文历史原文。
 
 ---
 
@@ -491,40 +491,49 @@ ls /mnt/dolphinfs        # -> No such file or directory
 ## 10. 勘误（2026-12-25，只读复核；保留上文历史）
 
 - 复核现场：`/mnt/rangehow/github-recovery-2026-11/knowledge-restored`，只读；`HEAD = a870700`（`2026-12-25 11:01:26 +0800`，`Merge 'worker/asgn-89f495e93888' into 'main'`）。复核前后 knowledge-restored 均为原 12 条 untracked、无 tracked 改动；未运行训练/评估/部署、未联网、未调用任何真实供应商或付费接口、未查询数据库。
-- 本节为**增量追加**：上文原文与历史观测保持不变；仅更正 §0.2 / §2.2 / §5 / §6 的 Know-B 三组计数单位，并新增“不混加”边界。
+- 本节为**增量追加**：上文原文与历史观测保持不变；仅更正 §0.2 / §2.2 / §5 / §6 的 Know-B 三组计数单位，并新增“不混加”边界。**2026-12-25 按 f900 独立复核收紧**：244 仅按 `DONE`+`MANIFEST.json` 目录交集定义；246/442 来源拆分属推断；98×2 与原文 196 仅数值吻合；冻结记录与原集群未核实分开；48 仅为摘要与历史时点观测。
 
-### 10.1 244 对 `MANIFEST.json` + `DONE`（排除 1 个语料目录与 4 个空目录）
+### 10.1 244 = 同时含 `DONE` 与 `MANIFEST.json` 的目录（交集定义；不靠减法推导）
 
-- `paper/allocation/data/` 现场：顶层 7 个分组目录 + 14 个文件；目录合计 256 = 7 个分组 + **249** 个二层面目录。
-- 249 个二层面目录 = **244** 个同时含 `MANIFEST.json` 与 `DONE` 的配对运行目录 + **4** 个空目录 + **1** 个语料目录：
-  - 4 个空目录：`gen6_decouple_k3_gemma/gemma2b_ships200_faithful_doremi_ref_s2`、`gen4_remedy_and_1k/ships200_pcgrad_domainavg_s2`、`deconfounded_2x2/gemma2b_ships200_B300_qa_only_s1`、`deconfounded_2x2/gemma2b_ships200_B600_staged_doc_to_qa_s2`；
-  - 1 个语料目录：`gen4_remedy_and_1k/wiki1k_corpus`（仅 `docs.jsonl`、`qa.jsonl`，无 `MANIFEST.json`/`DONE`）。
-- 因此 §2.2 的“244 个 `MANIFEST.json`”应准确表述为 **244 对 `MANIFEST.json`/`DONE` 配对运行目录**（`find` 配对 `comm -12` = 244；不是 249、也不是 256）。分组构成：`deconfounded_2x2` 95、`gen6_decouple_k3_gemma` 33、`gen4_remedy_and_1k` 33、`gen5_faithful_doremi` 32、`gen3_baselines_ships200` 21、`causal_order_probe_wiki` 15、`causal_order_probe` 15（合计 244）。
-- `model_path` 字段：84 个 `/mnt/rangehow/models/Qwen3-0.6B-Base`、11 个 `/mnt/rangehow/models/gemma-2b`、149 个 MANIFEST 无 `model_path` 键（旧 schema；`gen6` 另用 `mode` 值 `decouple`/`k3`/`gemma2b`）。244 个本地配对目录均无 7B 的 `model_path`/运行记录；原文括号内“仅 q06b/gemma2b/decouple/k3/deconfounded”不是完整分组清单，以本段为准。
+- **交并集复算（集合作用于 `paper/allocation/data/` 的目录路径）**：
+  - `|MANIFEST.json 所在目录|` = **244**，`|DONE 所在目录|` = **244**；
+  - **交集** `|MANIFEST 目录 ∩ DONE 目录|` = **244**（`comm -12`）；
+  - **并集** `|MANIFEST 目录 ∪ DONE 目录|` = **244**（`sort -u`）；`仅 DONE` = 0，`仅 MANIFEST` = 0；
+  - 因此 **244 = 同时含 `DONE` 与 `MANIFEST.json` 的目录数**；它不是由目录总数或减法推导出来的。
+- 现场目录旁证（仅作上下文，不用于定义 244）：`paper/allocation/data/` 顶层 7 个分组目录 + 14 个文件；目录合计 256 = 7 个分组 + **249** 个二层面目录；二层面中另有 **4** 个空目录（`gen6_decouple_k3_gemma/gemma2b_ships200_faithful_doremi_ref_s2`、`gen4_remedy_and_1k/ships200_pcgrad_domainavg_s2`、`deconfounded_2x2/gemma2b_ships200_B300_qa_only_s1`、`deconfounded_2x2/gemma2b_ships200_B600_staged_doc_to_qa_s2`）与 **1** 个语料目录 `gen4_remedy_and_1k/wiki1k_corpus`（仅 `docs.jsonl`、`qa.jsonl`，无 `MANIFEST.json`/`DONE`）。原文 §2.2 的“244 个 `MANIFEST.json`”应写为 **244 个 DONE+MANIFEST 交集目录**，不是 249、也不是 256。
+- 分组构成（244 个交集目录）：`deconfounded_2x2` 95、`gen6_decouple_k3_gemma` 33、`gen4_remedy_and_1k` 33、`gen5_faithful_doremi` 32、`gen3_baselines_ships200` 21、`causal_order_probe_wiki` 15、`causal_order_probe` 15（合计 244）。
+- `model_path` 字段：84 个 `/mnt/rangehow/models/Qwen3-0.6B-Base`、11 个 `/mnt/rangehow/models/gemma-2b`、149 个 MANIFEST 无 `model_path` 键（旧 schema；`gen6` 另用 `mode` 值 `decouple`/`k3`/`gemma2b`）。244 个交集目录均无 7B 的 `model_path`/运行记录；原文括号内“仅 q06b/gemma2b/decouple/k3/deconfounded”不是完整分组清单，以本段为准。
 
-### 10.2 196 是评估臂（2 arms × 98 scored pair rows），不是 196 runs
+### 10.2 98×2=196 与原文 196 仅数值吻合；不是 196 runs；246/442 拆分属推断
 
-- `paper/allocation/data/scored_pairs.csv`：98 个数据行（全部 `scope=token_extended_pair`、`model=Qwen2.5-7B`、`corpus=wiki200`），每行同时含 mix 与 QA 两臂的 `recall_mix`/`recall_qa` 及 `run_dir_mix`/`run_dir_qa` ⇒ **98 × 2 = 196 个评估臂（evaluation arms）**。
-- `predictions_preregistered.csv` 108 行、`dispositions.csv` 108 行（94 `scored` + 4 `tie` + 10 `unresolved_budget`）、`scored_pairs.csv` 98 行（94 decisive + 4 tie）、196 臂，是四个不同口径，不能互换或混加。
-- 因此原文 §0.2/§2.2/§5/§6 的“196 未证 / 无 cell 级证据”应更正为：**196 可由冻结 `scored_pairs.csv` 直接复算（98 行 × 2 臂），是评估臂计数，不是 196 次训练运行**；真正缺少/不可核实的是这些行背后的原集群 raw run（仅有冻结路径，见 10.3）。论文 `main.tex`（e1b87bb 第 369 行；a870700 第 367 行）的“`442 = 231 + 15 + 196 cross-scale macro cells`”把 run 数与评估臂数相加：231 + 15 = 246 runs，196 为评估臂，故 442 是**混单位口径**，需标为待核/措辞问题，不能读成 442 个训练 run。
+- `paper/allocation/data/scored_pairs.csv`：98 个数据行（全部 `scope=token_extended_pair`、`model=Qwen2.5-7B`、`corpus=wiki200`），每行同时含 mix 与 QA 两臂的 `recall_mix`/`recall_qa` 及 `run_dir_mix`/`run_dir_qa`；本地按 **98 行 × 2 臂 = 196 条评估臂记录** 计算。
+- **仅数值吻合**：本地 `98×2=196` 与论文 `main.tex`（e1b87bb 第 369 行；a870700 第 367 行）的 `196 cross-scale macro cells` 只是**数值相同**；冻结数据未记录原文 196 的生成式、定义，也未记录它与 `scored_pairs.csv` 98 行两臂的对应关系。因此不能断言“原文 196 = 98×2 个评估臂”，也不能把本地 98×2 当作原文 196 的证明；可核实的事实只有：本地 `scored_pairs.csv` 98 行且每行两臂，按此计得 196 条臂级评估记录。
+- `predictions_preregistered.csv` 108 行、`dispositions.csv` 108 行（94 `scored` + 4 `tie` + 10 `unresolved_budget`）、`scored_pairs.csv` 98 行（94 decisive + 4 tie）与本地 98×2=196 臂，是各自独立的冻结记录口径，不能互换或混加。
+- **246/442 来源拆分属推断**：论文同句自述 “$442$ controlled runs（$231$ Qwen3-0.6B-Base … $+15$ Gemma-2B $+196$ cross-scale macro cells）”；由此得到 `231+15=246` 并把 442 解读为“246 runs + 196 arms”只是**基于论文文字的推断**，本机冻结数据没有 231/15/442 的独立计数或来源记录，无法复算核实。若按论文文字确为并列相加，则存在 run 数与评估臂数混加的单位疑点；但该拆分与 442 口径本身仍标为“论文自述/待核推断”，不能当作 442 个训练 run 的已证事实。
+- 因此原文 §0.2/§2.2/§5/§6 的“196 未证 / 无 cell 级证据”应精确化为：原文 196 的定义/来源未在冻结数据中记录；本地可由冻结 CSV 计得的是 98×2=196 条评估臂记录（与原文 196 仅数值吻合，不是 196 runs，也不能等同为原文 196 的证据）。
 
-### 10.3 7B 的 12（+12）个运行目录：仅有冻结路径，未在原集群核实
+### 10.3 7B 冻结路径：冻结记录可读 vs 原集群未核实（12 + 12；交集 0、并集 24）
 
-- **主测试层（30-epoch primary）**：`paper/allocation/data/primary30_dispositions.csv` 108 行 = 4 `scored` + 24 `missing_pair` + 80 `unresolved_budget`；其 `run_dir_qa_cover`/`run_dir_mix`/`run_dir_qa` 引用的唯一 run 目录 = **12** 个（12 个唯一 app id；对应 `directions/B_supervision/RUN_LEDGER_7B_20261115.md` 的 “12 primary cells”）。12/12 位于 `/mnt/dolphinfs/ssd_pool/docker/user/hadoop-nlp-sh02/hadoop-aipnlp/FMG/ruanjunhao04/knowledge_runs/B/sup/alloc7b/...`，本机 **12/12 不存在**。
-- **扩展配对层（token-extended exploratory）**：`paper/allocation/data/scored_pairs.csv` 的 `run_dir_mix`/`run_dir_qa` 引用的唯一 run 目录 = **12** 个（6 个唯一 app id = 6 pair × 2 臂；对应 `status_report.md` 的 6 对扩展运行）。12/12 位于 `/mnt/dolphinfs/.../knowledge_runs/B/sup/alloc7b_crossover/...`，本机 **12/12 不存在**。
-- 两层路径互不重叠，合计 **24 个唯一 7B 路径记录，0 个存在**；`/mnt/dolphinfs` 本身不存在（`ls /mnt/dolphinfs` → No such file or directory）。本次仅检查冻结 CSV 中的路径与数值结构，**未访问原集群，未在原集群核实任何 7B 运行或指标**。`status_report.md:56-57` 的 `full 8×H200 nodes`（`root.shxs_training_cluster.hadoop-aipnlp.h800_elastic`）仅是该 extended 层的来源记录；原集群不可达，本机不能重算 raw 指标。`7B×c200` 未跑。
+- **冻结记录（本次只读可复核）**：
+  - **主测试层（30-epoch primary）**：`paper/allocation/data/primary30_dispositions.csv` 108 行 = 4 `scored` + 24 `missing_pair` + 80 `unresolved_budget`；`run_dir_qa_cover`/`run_dir_mix`/`run_dir_qa` 中唯一路径 = **12** 个（12 个唯一 app id；对应 `directions/B_supervision/RUN_LEDGER_7B_20261115.md` 的 “12 primary cells”）；路径前缀 `/mnt/dolphinfs/ssd_pool/docker/user/hadoop-nlp-sh02/hadoop-aipnlp/FMG/ruanjunhao04/knowledge_runs/B/sup/alloc7b/...`。
+  - **扩展配对层（token-extended exploratory）**：`paper/allocation/data/scored_pairs.csv` 的 `run_dir_mix`/`run_dir_qa` 中唯一路径 = **12** 个（6 个唯一 app id = 6 pair × 2 臂；对应 `status_report.md` 的 6 对扩展运行）；路径前缀 `/mnt/dolphinfs/.../knowledge_runs/B/sup/alloc7b_crossover/...`。
+  - **交并集复算**：`|primary| = 12`、`|extended| = 12`、`|交集| = 0`（两层路径互不重叠）、`|并集| = 24` 个唯一 7B 路径字符串。
+- **本机路径存在性 ≠ 原集群核实**：
+  - 本次仅对冻结 CSV 中的绝对路径做本机 `[ -e ]` 检查：primary **0/12** 存在、extended **0/12** 存在；这只说明这些 `/mnt/dolphinfs/...` 路径在本机不可达（`ls /mnt/dolphinfs` → No such file or directory），**不能证明原集群是否曾存在这些运行/指标/DONE**，也不构成任何原集群核实。
+  - **未在原集群核实**：本次未访问原集群；没有对任何 7B raw run 的目录、metrics、generations 或 DONE 做复查。`status_report.md:56-57` 的 `full 8×H200 nodes`（`root.shxs_training_cluster.hadoop-aipnlp.h800_elastic`）只是冻结文字里的来源记录，不是本次核实；本机不能重算 raw 指标。`7B×c200` 在冻结 `matrix_cells.csv` 中记录为 not run（原集群未核）。
+  - 结论边界：只能说“冻结路径记录存在（12+12，交集 0、并集 24），本机路径不可达，原集群未核实”；不要写成“原集群未运行/数据缺失”，也不要把路径并集 24 当作已核实 run。
 
 ### 10.4 不混加：并列计数表（禁止相加）
 
-| 口径 | 数值 | 单位/定义 | 本机可复核性 |
+| 口径 | 数值 | 单位/定义 | 本机可复核性 / 边界 |
 |---|---:|---|---|
-| 本地配对运行目录 | 244 | 同时有 `MANIFEST.json` + `DONE` 的 run dir（249 二层目录 − 4 空 − 1 语料） | 244/244 在本地；逐目录可查 |
-| 7B primary 冻结路径 | 12 | `primary30_dispositions.csv` 唯一 run dir（12 primary cells） | 0/12 存在；仅冻结路径记录 |
-| 7B extended 冻结路径 | 12 | `scored_pairs.csv` 唯一 run dir（6 pair × 2 臂） | 0/12 存在；仅冻结路径记录 |
-| 7B extended 评估臂 | 196 | `scored_pairs.csv` 98 scored/tie 行 × 2 臂 | 可由冻结 CSV 复算；非 runs |
+| 本地 DONE+MANIFEST 目录 | 244 | `paper/allocation/data/` 中同时含 `DONE` 与 `MANIFEST.json` 的目录交集（并集亦 244；非减法推导） | 244/244 本地存在；仅本地冻结记录 |
+| 7B primary 冻结路径 | 12 | `primary30_dispositions.csv` 唯一 run_dir 路径字符串（12 primary cells） | 本机 0/12 可达；原集群未核实 |
+| 7B extended 冻结路径 | 12 | `scored_pairs.csv` 唯一 run_dir 路径字符串（6 pair × 2 臂） | 本机 0/12 可达；原集群未核实 |
+| 本地 98×2 臂级评估记录 | 196 | `scored_pairs.csv` 98 scored/tie 行 × 2 臂；与原文 196 仅数值吻合 | 可由冻结 CSV 计得；非 runs；不等同原文 196 定义 |
 
-- **禁止相加**：`244 + 12 + 12 = 268`、`244 + 196 = 440`、`196 + 12 = 208`、`231 + 15 + 196 = 442 runs`、`12 + 12 = 24 runs` 都不是可用的运行数口径；其中只有“24 个唯一 7B 路径记录（0 存在）”是路径并集，不是 24 个已核实 run。244、196、12、12 分别属于不同单位/层次/来源，报告正文并列提及但不能合并计数。
-- 同样不要混淆：`249`（二层目录）− `4`（空）− `1`（语料）= `244`；`108` 预注册行 ≠ `98` scored/tie 对 ≠ `196` 臂；primary 的 `4/108 scored` ≠ extended 的 `98/108 resolved`。
+- **禁止相加**：`244 + 12 + 12 = 268`、`244 + 196 = 440`、`196 + 12 = 208`、`231 + 15 + 196 = 442 runs`、`12 + 12 = 24 runs` 都不是可用的运行数口径；其中 `24 = |primary ∪ extended|` 只是唯一路径并集（交集 0、本机 0 存在、原集群未核），不是 24 个已核实 run；`231+15=246` 与 `442` 的来源拆分只是论文文字推断（见 10.2）。244、196、12、12 分别属于不同单位/层次/来源，报告正文并列提及但不能合并计数。
+- 同样不要混淆：`244` 由 `|DONE 目录 ∩ MANIFEST 目录|` 直接定义（并集同为 244；`仅 DONE=0`、`仅 MANIFEST=0`）；`249`（二层目录）− `4` 空 − `1` 语料只是现场旁证，不用于定义 244。`108` 预注册行 ≠ `98` scored/tie 行 ≠ 本地 98×2=196 臂级记录；primary 的 `4/108 scored` ≠ extended 的 `98/108 resolved`（均为冻结记录口径）。
 
 ### 10.5 只读复算命令与实测输出（bash/coreutils + jq；无新增 Python）
 
@@ -532,14 +541,24 @@ ls /mnt/dolphinfs        # -> No such file or directory
 cd /mnt/rangehow/github-recovery-2026-11/knowledge-restored
 git log -1 --format='%h %ci %s'  # a870700 2026-12-25 11:01:26 +0800 Merge 'worker/asgn-89f495e93888' into 'main'
 
-# 244 对 MANIFEST/DONE（排除 1 语料 + 4 空目录）
+# 244：DONE 目录 ∩ MANIFEST 目录 = 244；并集 = 244；仅 DONE / 仅 MANIFEST = 0（直接集合运算，不做减法）
+echo "man=$(find paper/allocation/data -name MANIFEST.json -printf '%h\n' | sort -u | wc -l)"
+echo "done=$(find paper/allocation/data -name DONE -printf '%h\n' | sort -u | wc -l)"
+echo "inter=$(comm -12 <(find paper/allocation/data -name MANIFEST.json -printf '%h\n' | sort -u) \
+                  <(find paper/allocation/data -name DONE -printf '%h\n' | sort -u) | wc -l)"
+echo "union=$(sort -u <(find paper/allocation/data -name MANIFEST.json -printf '%h\n' | sort -u) \
+                  <(find paper/allocation/data -name DONE -printf '%h\n' | sort -u) | wc -l)"
+echo "done_only=$(comm -13 <(find paper/allocation/data -name MANIFEST.json -printf '%h\n' | sort -u) \
+                       <(find paper/allocation/data -name DONE -printf '%h\n' | sort -u) | wc -l)"
+echo "man_only=$(comm -23 <(find paper/allocation/data -name MANIFEST.json -printf '%h\n' | sort -u) \
+                      <(find paper/allocation/data -name DONE -printf '%h\n' | sort -u) | wc -l)"
+# -> man=244 done=244 inter=244 union=244 done_only=0 man_only=0
+# 旁证（不用于定义 244）：
 find paper/allocation/data -mindepth 1 -type d | wc -l                       # 256
 find paper/allocation/data -mindepth 2 -maxdepth 2 -type d | wc -l           # 249
 find paper/allocation/data -mindepth 2 -maxdepth 2 -type d -empty | wc -l    # 4
 find paper/allocation/data -mindepth 2 -maxdepth 2 -type d ! -empty -exec test ! -f '{}/MANIFEST.json' ';' -print
-# -> paper/allocation/data/gen4_remedy_and_1k/wiki1k_corpus (1 语料目录)
-comm -12 <(find paper/allocation/data -name MANIFEST.json -printf '%h\n' | sort) \
-         <(find paper/allocation/data -name DONE -printf '%h\n' | sort) | wc -l   # 244
+# -> paper/allocation/data/gen4_remedy_and_1k/wiki1k_corpus
 comm -12 <(find paper/allocation/data -name MANIFEST.json -printf '%h\n' | sort) \
          <(find paper/allocation/data -name DONE -printf '%h\n' | sort) |
   sed 's#paper/allocation/data/##' | cut -d/ -f1 | sort | uniq -c
@@ -550,7 +569,7 @@ comm -12 <(find paper/allocation/data -name MANIFEST.json -printf '%h\n' | sort)
   while read -r h; do jq -r '.model_path // "NONE"' "$h/MANIFEST.json"; done | sort | uniq -c
 # -> 11 gemma-2b / 84 Qwen3-0.6B-Base / 149 NONE
 
-# 196 arms = 2 * 98 scored pair rows
+# 本地 scored_pairs 98 行 × 2 臂 = 196 条臂级记录（与原文 196 仅数值吻合）
 awk 'END{print NR-1, (NR-1)*2}' paper/allocation/data/scored_pairs.csv     # 98 196
 awk -F, 'NR>1{print $17}' paper/allocation/data/dispositions.csv | sort | uniq -c
 # -> 4 tie / 94 scored / 10 unresolved_budget
@@ -559,20 +578,45 @@ awk 'END{print NR-1}' paper/allocation/data/primary30_dispositions.csv     # 108
 awk -F, 'NR>1{print $16}' paper/allocation/data/primary30_dispositions.csv | sort | uniq -c
 # -> 24 missing_pair / 4 scored / 80 unresolved_budget
 
-# 12 primary / 12 extended 唯一 7B run dir（0 存在）
+# 7B 冻结路径：|primary|=12, |extended|=12, |交集|=0, |并集|=24；本机存在性 0/12、0/12
 run_dirs() { awk -F, 'NR==1{for(i=1;i<=NF;i++) c[$i]=i; next}
   {for(k in c) if(k ~ /^run_dir_/ && $(c[k])!="") print $(c[k])}' "$1" | sort -u; }
-run_dirs paper/allocation/data/primary30_dispositions.csv | wc -l          # 12
-run_dirs paper/allocation/data/primary30_dispositions.csv | while read -r p; do [ -e "$p" ] && echo EXISTS; done | wc -l  # 0
-run_dirs paper/allocation/data/scored_pairs.csv | wc -l                    # 12
-run_dirs paper/allocation/data/scored_pairs.csv | while read -r p; do [ -e "$p" ] && echo EXISTS; done | wc -l            # 0
-comm -3 <(run_dirs paper/allocation/data/primary30_dispositions.csv) \
-        <(run_dirs paper/allocation/data/scored_pairs.csv) | wc -l         # 24（两层无重叠，合计 24 唯一路径）
+echo "primary=$(run_dirs paper/allocation/data/primary30_dispositions.csv | wc -l)"
+echo "extended=$(run_dirs paper/allocation/data/scored_pairs.csv | wc -l)"
+echo "inter=$(comm -12 <(run_dirs paper/allocation/data/primary30_dispositions.csv) \
+                  <(run_dirs paper/allocation/data/scored_pairs.csv) | wc -l)"
+echo "union=$(sort -u <(run_dirs paper/allocation/data/primary30_dispositions.csv) \
+                  <(run_dirs paper/allocation/data/scored_pairs.csv) | wc -l)"
+echo "exists_primary=$(run_dirs paper/allocation/data/primary30_dispositions.csv | while read -r p; do [ -e "$p" ] && echo EXISTS; done | wc -l)"
+echo "exists_extended=$(run_dirs paper/allocation/data/scored_pairs.csv | while read -r p; do [ -e "$p" ] && echo EXISTS; done | wc -l)"
+# -> primary=12 extended=12 inter=0 union=24 exists_primary=0 exists_extended=0
+
+# 48 摘要（仅 manifest_sha256；config_sha256 仅 18 个条目；历史时点）
+jq -c '[.families[][]] | {n:length, complete:(map(select(.complete==true))|length),
+       manifest_digest:(map(select(.manifest_sha256!=null))|length),
+       config_digest:(map(select(.config_sha256!=null))|length)}' paper/mechanism/data/ccfa_ext.json
+# -> {"n":48,"complete":48,"manifest_digest":48,"config_digest":18}
+jq -r '.families | to_entries[] | .key as $fam | .value[] |
+       [$fam,.tag,(.manifest_sha256//"NULL"),(.config_sha256//"NULL")] | @tsv' paper/mechanism/data/ccfa_ext.json |
+  while IFS=$'\t' read -r fam tag msha csha; do
+    d="experiments/results/ccfa_ext_${fam}/${tag}"
+    mm=$([ -f "$d/MANIFEST.json" ] && sha256sum "$d/MANIFEST.json" | cut -d' ' -f1 || echo NULL)
+    [ "$msha" = "NULL" ] || [ "$mm" = "$msha" ] || echo "MANIFEST_MISMATCH $fam/$tag"
+    if [ "$csha" != "NULL" ]; then
+      cc=$([ -f "$d/config.json" ] && sha256sum "$d/config.json" | cut -d' ' -f1 || echo NULL)
+      [ "$cc" = "$csha" ] || echo "CONFIG_MISMATCH $fam/$tag"
+    fi
+  done   # expected: 无 MISMATCH（48/48 manifest；18/18 已列 config；其余 30 个 config_sha256=null）
 ```
 
 以上命令在 `knowledge-restored` 根目录只读执行（用 bash 进程替换做集合比较），未写盘；复核前后 `git status --short` 均为 12 条 untracked、无 tracked 改动。
 
-### 10.6 同日现场 delta（与上述计数勘误分开；保留历史正文）
+### 10.6 同日现场 delta（48 仅为摘要时点观测；与上述计数勘误分开）
 
 - `knowledge-restored` 在本次复核时 `HEAD = a870700`（`2026-12-25 11:01:26 +0800`），较上文 §1.1 的 `e46d2b9`（`09:00:39`）新增了 `9763afe`（`10:14:26`，`refresh ccfa_ext snapshot: include all 48 completed cells + q06b_ulpscope family`）。
-- 当前 `paper/mechanism/data/ccfa_ext.json`（`9763afe`）为 **48** 个 complete cells = `gemma2b` 20 + `q06b` 10 + `q06b_ulpscope` 18，另有 **1** 个 excluded（`q06b_ships200_remat50_s1`，`no MANIFEST.json (unfinished cell)`）；48/48 `manifest_sha256` 复核 match。故上文 §2.3.1 / §6 P2 中“原快照 14 cells + 2 个陈旧 excluded”“若现在重跑会得 30 complete”是 `e46d2b9` 当时（10:14 之前）的历史事实，现已被 `9763afe` 的新快照取代；原文保留不改，只在此标记现场 delta。
+- **历史时点限定**：以下只是本次复核在 `a870700` / `9763afe` 时点的只读观测，不是对更晚现场或长期状态的断言；`paper/mechanism/data/ccfa_ext.json` 当前工作区 mtime 为 `2026-12-25 11:01:26 +0800`。上文 §1.1 / §2.3.1 / §6 P2 的旧记录保留不改。
+- **48 摘要范围限定**：`ccfa_ext.json` 在该时点包含 **48** 个 `complete` cell 记录（`gemma2b` 20 + `q06b` 10 + `q06b_ulpscope` 18）和 **1** 个 `excluded`（`q06b_ships200_remat50_s1`，`no MANIFEST.json (unfinished cell)`）。本次只复核了**摘要字段**：
+  - `manifest_sha256`：48/48 个条目均有记录，且与本地 `experiments/results/ccfa_ext_<family>/<tag>/MANIFEST.json` 的 sha256 一致；
+  - `config_sha256`：仅 18 个条目有记录（18/18 match），其余 30 个为 null；不是 48/48 config 核实；
+  - 未重算 48 个 cell 的 metrics/generations，也未核实它们与原集群 raw run 的一致性；因此 “48 complete” 仅是该时点快照的记录字段与本地目录摘要的一致性观测，不是对 48 个 cell 结果或原集群的全面核实。
+- 故上文 §2.3.1 / §6 P2 中“原快照 14 cells + 2 个陈旧 excluded”“若现在重跑会得 30 complete”是 `e46d2b9` 当时（10:14 之前）的历史记录，现已被 `9763afe` 的 48-cell 快照取代（上述时点与摘要范围限定内）；原文保留不改，只在此标记现场 delta。

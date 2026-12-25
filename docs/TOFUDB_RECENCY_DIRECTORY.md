@@ -221,10 +221,34 @@ owner; rekeying a folder-sorted index on every turn adds write amplification
 the compact candidate join avoids.
 
 Verification: `folder_catalog_page_uses_membership_index_and_falls_back_on_disagreement`,
-`folder_index_backfills_lazily_and_tracks_moves_delete_and_restore`, and the
-existing semantic `conversation.list` folder-page differential cover the exact
-projection, stale-row fallback, lazy backfill, folder moves, delete/restore and
-index/build state transitions.
+`folder_index_backfills_lazily_and_tracks_moves_delete_and_restore`,
+`catalog_page_exclude_workers_matches_exact_plan_across_directory_candidate_and_folder_paths`,
+and the existing semantic `conversation.list` folder-page differential cover
+the exact projection, stale-row fallback, lazy backfill, folder moves,
+delete/restore and index/build state transitions.
+
+## Delegated worker exclusion on catalog pages (2026-12-26)
+
+Problem: hundreds of delegated `worker-*` conversations updated in a single day
+filled the 128-entry recency directory and 50/500-row sidebar catalog pages,
+pushing human conversations out of the sidebar (`GET /api/v4/conversations?meta=1`
+and `/api/v4/bootstrap`) even though Coordinator groups already paginate worker
+inventories via their own project endpoint.
+
+Decision: `conversation.list` (`catalog_page: true`) accepts an optional
+`exclude_workers: true` boolean on both TofuDB and SQL authority (wired from
+`excludeWorkers=1` on `GET /api/v4/conversations`). Small owners whose recency
+directory holds every live conversation filter `!id.starts_with(b"worker-")`
+in memory; truncated directories fall through to the compact activity-candidate
+and folder-membership indexes, which skip `worker-*` IDs without hydrating
+worker headers and report the exact non-worker `total_count` and cursor page.
+`document_catalog_page` and SQL (`substr(id, 1, 7) != 'worker-'`) enforce the
+exact same predicate.
+
+Alternatives rejected: maintaining a second recency directory for non-workers
+adds per-commit write amplification when the compact candidate scan already
+avoids header hydration; filtering only in the browser still lets worker bursts
+exhaust the 50/500-row HTTP page before any human conversation is returned.
 
 ## Invariants (certification surface)
 

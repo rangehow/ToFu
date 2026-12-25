@@ -18,6 +18,7 @@
 pub mod anchor_lock;
 pub mod budget;
 pub mod cadence;
+pub mod compare;
 pub mod compositor;
 pub mod cutlist;
 pub mod flow;
@@ -26,11 +27,14 @@ pub mod image_ops;
 pub mod narrated_deck;
 pub mod retime;
 pub mod score;
+pub mod showcase;
 pub mod typography;
 pub mod vfx;
 
 #[cfg(test)]
 mod cinema_tests;
+#[cfg(test)]
+mod cinema_upgrade_tests;
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -46,7 +50,9 @@ use anchor_lock::{lock_plates_batch, AnchorHint, AnchorMode, PlateLockRecord};
 use budget::{build_cost_quote, CostQuoteRequest};
 use cadence::check_clip_full;
 use compositor::{
-    mux_av_video, render_ab_comparison_video, render_cutlist_preview, render_cutlist_video,
+    mux_av_video, render_ab_comparison_video_with_options, render_cutlist_preview,
+    render_cutlist_video, ComparisonAudioSource, ComparisonFitMode, ComparisonLayout,
+    ComparisonOptions,
 };
 use cutlist::{
     prepare_first_frame, save_versioned_cutlist, summarize_taste_ratings, CandidateRating,
@@ -57,6 +63,7 @@ use retime::{retime_clip_to_dir, RetimeConfig, RetimeMode};
 use score::{
     analyze_audio_buffer, load_audio_file, render_score_to_file, AudioAnalyzeMode, ScoreSpec,
 };
+use showcase::{render_showcase_video, ShowcaseSpec};
 
 /// Matches `tofu_server::motion_subtitles::FRAME_DEADLINE` (120 s) and
 /// `tofu_core_rs`'s `AUTO_BACKGROUND_AFTER_S` for `ffprobe` / frame-decode runs.
@@ -626,11 +633,22 @@ pub fn resolve_binary(explicit: Option<&str>, env_var: &str, name: &str) -> Opti
             }
         }
     }
-    if let Ok(data_dir) = std::env::var("TOFU_DATA_DIR") {
-        let cand = PathBuf::from(data_dir.trim())
-            .join("motion_video")
-            .join("bin")
-            .join(name);
+    for env_key in ["TOFU_DATA_DIR", "TOFU_DATA_ROOT"] {
+        if let Ok(data_dir) = std::env::var(env_key) {
+            let trimmed = data_dir.trim();
+            if !trimmed.is_empty() {
+                let cand = PathBuf::from(trimmed)
+                    .join("motion_video")
+                    .join("bin")
+                    .join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let cand = cwd.join("data").join("motion_video").join("bin").join(name);
         if cand.is_file() {
             return Some(cand);
         }
@@ -1072,6 +1090,7 @@ pub fn dispatch_cinema_op(op: &str, payload: &Value) -> Result<Value, String> {
 
         "cinema_compare_versions" | "compare_versions" => {
             let ffmpeg = require_ffmpeg(payload)?;
+            let ffprobe = optional_ffprobe(payload);
             let prev = PathBuf::from(require_str(payload, "prev_video")?);
             let curr = PathBuf::from(require_str(payload, "curr_video")?);
             let out_mp4 = PathBuf::from(require_str(payload, "out_mp4")?);
@@ -1083,16 +1102,119 @@ pub fn dispatch_cinema_op(op: &str, payload: &Value) -> Result<Value, String> {
                 .get("curr_label")
                 .and_then(Value::as_str)
                 .unwrap_or("CURR");
-            let width = payload.get("width").and_then(Value::as_u64).unwrap_or(960) as usize;
+            let layout: ComparisonLayout = payload
+                .get("layout")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or(ComparisonLayout::Stacked);
+            let default_w = match layout {
+                ComparisonLayout::SideBySide => 1920u64,
+                ComparisonLayout::Stacked => 960u64,
+            };
+            let width = payload
+                .get("width")
+                .and_then(Value::as_u64)
+                .unwrap_or(default_w) as usize;
             let height = payload
                 .get("height")
                 .and_then(Value::as_u64)
                 .unwrap_or(1080) as usize;
             let fps = payload.get("fps").and_then(Value::as_f64).unwrap_or(24.0);
-            render_ab_comparison_video(
-                &ffmpeg, &prev, &curr, prev_label, curr_label, &out_mp4, width, height, fps,
+            let default_fit = match layout {
+                ComparisonLayout::SideBySide => ComparisonFitMode::Contain,
+                ComparisonLayout::Stacked => ComparisonFitMode::Stretch,
+            };
+            let fit_mode: ComparisonFitMode = payload
+                .get("fit_mode")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or(default_fit);
+            let audio_from: ComparisonAudioSource = payload
+                .get("audio_from")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or(ComparisonAudioSource::None);
+            let audio_path = payload
+                .get("audio_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from);
+            let bg_rgb: [f32; 3] = payload
+                .get("bg_rgb")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or([0.04, 0.05, 0.08]);
+            let opts = ComparisonOptions {
+                layout,
+                split_ratio: payload
+                    .get("split_ratio")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.5),
+                fit_mode,
+                show_motion_bars: payload
+                    .get("show_motion_bars")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                show_labels: payload
+                    .get("show_labels")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                divider_px: payload
+                    .get("divider_px")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(2) as usize,
+                bg_rgb,
+                audio_path,
+                audio_from,
+                crf: payload.get("crf").and_then(Value::as_u64).unwrap_or(18) as u8,
+            };
+            render_ab_comparison_video_with_options(
+                &ffmpeg,
+                ffprobe.as_deref(),
+                &prev,
+                &curr,
+                prev_label,
+                curr_label,
+                &out_mp4,
+                width,
+                height,
+                fps,
+                &opts,
             )
             .map_err(|e| format!("cinema_compare_versions failed: {e}"))
+        }
+
+        "cinema_compose_showcase" | "compose_showcase" => {
+            let ffmpeg = require_ffmpeg(payload)?;
+            let ffprobe = optional_ffprobe(payload);
+            let spec: ShowcaseSpec =
+                if let Some(path) = payload.get("spec_path").and_then(Value::as_str) {
+                    let bytes = std::fs::read(path)
+                        .map_err(|e| format!("failed to read spec_path: {e}"))?;
+                    serde_json::from_slice(&bytes)
+                        .map_err(|e| format!("invalid ShowcaseSpec JSON: {e}"))?
+                } else if let Some(obj) = payload.get("spec") {
+                    serde_json::from_value(obj.clone())
+                        .map_err(|e| format!("invalid ShowcaseSpec payload: {e}"))?
+                } else {
+                    return Err("missing required 'spec_path' or inline 'spec'".to_string());
+                };
+            let out_mp4 = PathBuf::from(require_str(payload, "out_mp4")?);
+            let base_dir = payload
+                .get("base_dir")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let sheet_out = payload
+                .get("sheet_out")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from);
+            render_showcase_video(
+                &ffmpeg,
+                ffprobe.as_deref(),
+                &spec,
+                &base_dir,
+                &out_mp4,
+                sheet_out.as_deref(),
+            )
+            .map_err(|e| format!("cinema_compose_showcase failed: {e}"))
         }
 
         "cinema_audio_analyze" | "audio_analyze" => {

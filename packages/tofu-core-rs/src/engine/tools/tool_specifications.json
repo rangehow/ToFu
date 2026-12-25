@@ -469,7 +469,7 @@
     "type": "function",
     "function": {
       "name": "cinema_compare_versions",
-      "description": "Render a stacked vertical A/B comparison MP4 (prev top vs curr bottom) with live orange/gray motion activity bars and white cut markers.",
+      "description": "Render an A/B comparison MP4 (stacked vertical OR side_by_side split-screen) from two videos or frame directories, with optional aspect-preserving contain/cover fit, live motion/cut bars, and audio passthrough (audio_path or audio_from='curr'|'prev').",
       "parameters": {
         "type": "object",
         "required": [
@@ -493,6 +493,44 @@
           "curr_label": {
             "type": "string"
           },
+          "layout": {
+            "type": "string",
+            "enum": [
+              "stacked",
+              "side_by_side"
+            ]
+          },
+          "split_ratio": {
+            "type": "number"
+          },
+          "fit_mode": {
+            "type": "string",
+            "enum": [
+              "stretch",
+              "contain",
+              "cover"
+            ]
+          },
+          "show_motion_bars": {
+            "type": "boolean"
+          },
+          "show_labels": {
+            "type": "boolean"
+          },
+          "divider_px": {
+            "type": "integer"
+          },
+          "audio_path": {
+            "type": "string"
+          },
+          "audio_from": {
+            "type": "string",
+            "enum": [
+              "none",
+              "prev",
+              "curr"
+            ]
+          },
           "width": {
             "type": "integer"
           },
@@ -501,6 +539,42 @@
           },
           "fps": {
             "type": "number"
+          },
+          "crf": {
+            "type": "integer"
+          }
+        }
+      }
+    }
+  },
+  "cinema_compose_showcase": {
+    "type": "function",
+    "function": {
+      "name": "cinema_compose_showcase",
+      "description": "Compose a Process-vs-Output split-screen showcase MP4 (supporting both static left HTML/image panels and streaming animated left_segments video/frames synchronized with right evolving video/still/frame segments, optional fullscreen cutaways, live anchor-lock overlays, transparent HUDs, audio passthrough, and optional EBU R128 loudness normalization via audio_normalize_lufs) via streaming FFmpeg + headless Chromium.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "out_mp4"
+        ],
+        "properties": {
+          "spec_path": {
+            "type": "string"
+          },
+          "spec": {
+            "type": "object"
+          },
+          "out_mp4": {
+            "type": "string"
+          },
+          "sheet_out": {
+            "type": "string"
+          },
+          "base_dir": {
+            "type": "string"
+          },
+          "attach_sheet": {
+            "type": "boolean"
           }
         }
       }
@@ -510,7 +584,7 @@
     "type": "function",
     "function": {
       "name": "cinema_cost_quote",
-      "description": "Compute an itemised pre-spend cost quote, retry ceiling, cheaper verified model options, and quote_hash from official media_model_facts.json before invoking paid generation.",
+      "description": "Compute an itemised pre-spend cost quote (currency-aware for USD and CNY catalog rates, optional cny_per_usd conversion), retry ceiling, cheaper verified model options, and quote_hash from official media_model_facts.json before invoking paid generation.",
       "parameters": {
         "type": "object",
         "required": [
@@ -527,6 +601,9 @@
             "type": "number"
           },
           "budget_cap_usd": {
+            "type": "number"
+          },
+          "cny_per_usd": {
             "type": "number"
           },
           "project_dir": {
@@ -3532,10 +3609,15 @@
               "review",
               "blind_figure_check",
               "status",
+              "triage_ledger",
               "study_exemplars",
               "pivot",
               "restart_from_scratch"
             ]
+          },
+          "force": {
+            "type": "boolean",
+            "description": "Force a fresh panel review even if main.pdf bytes are identical to the existing verified panel receipt."
           },
           "responses": {
             "type": "object",

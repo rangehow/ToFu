@@ -311,6 +311,7 @@ pub fn dag_worker_tool(name: &str, can_write: bool) -> bool {
                 | "cinema_render_cutlist"
                 | "cinema_mux_av"
                 | "cinema_compare_versions"
+                | "cinema_compose_showcase"
                 | "cinema_score_render"
                 | "cinema_blender_render"
                 | "generate_image"

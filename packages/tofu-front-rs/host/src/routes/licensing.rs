@@ -882,19 +882,28 @@ fn require_admin_gate(
             request_id,
         ));
     }
-    // A real credential on an open host still leaves other local callers
-    // privileged. Require both a private deployment and a human administrator.
-    if ctx.via_open_mode
-        || !ctx.is_authenticated()
-        || ctx.is_process_agent()
-        || ctx.owner_user_id.is_none_or(|id| id <= 0)
-        || routes.auth_mode_state().mode != crate::auth_mode::AuthMode::Private
-    {
+    // Personal local open-mode installations and dedicated private hosts may
+    // operate the commercial issuer console for the local owner; multi-user
+    // hosts, synthetic credentials on a private host, and process agents remain
+    // denied before touching any ledger or signing key.
+    let mode = routes.auth_mode_state().mode;
+    let mode_allows_issuer = match mode {
+        crate::auth_mode::AuthMode::Private => !ctx.via_open_mode && ctx.is_authenticated(),
+        crate::auth_mode::AuthMode::Open => {
+            ctx.is_authenticated()
+                && ctx
+                    .tenant_id
+                    .as_deref()
+                    .is_none_or(|tenant| tenant.trim().is_empty())
+        }
+        crate::auth_mode::AuthMode::MultiUser => false,
+    };
+    if !mode_allows_issuer || ctx.is_process_agent() || ctx.owner_user_id.is_none_or(|id| id <= 0) {
         return Some(v4_problem_with_code(
             method,
             StatusCode::FORBIDDEN,
             "license_private_issuer_required",
-            "Use a dedicated private signing host with authenticated administrator access.",
+            "Use a personal open or private signing host with owner administrator access.",
             path,
             request_id,
         ));
@@ -957,8 +966,9 @@ async fn admin_overview_response(
     let (merchant, sku) = afdian::configuration(routes).await;
     let (issuer, expected) = overview.verification_check();
     payload["afdian_configured"] = json!(merchant && sku);
+    let auth_mode = routes.auth_mode_state().mode.as_str();
     payload["preflight"] = json!({
-        "auth_mode":"private","issuer":issuer,"expected_verification":expected,
+        "auth_mode":auth_mode,"issuer":issuer,"expected_verification":expected,
         "merchant_configured":merchant,"sku_configured":sku
     });
     v4_json_response(method, StatusCode::OK, &payload, request_id)
@@ -1230,14 +1240,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preflight_rejects_open_or_synthetic_issuers_before_any_data_access() {
-        use crate::auth_mode::AuthMode::{Open, Private};
-        for (mode, synthetic) in [
-            (Open, true),
-            (Open, false),
-            (Private, true),
-            (crate::auth_mode::AuthMode::MultiUser, false),
-        ] {
+    async fn preflight_allows_personal_open_mode_and_rejects_multi_user_or_synthetic_private() {
+        use crate::auth_mode::AuthMode::{MultiUser, Open, Private};
+        // Personal open mode allows both local open-mode owner and explicit admin credentials.
+        for synthetic in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let routes = issuer_fixture(dir.path(), Open);
+            let mut caller = owner_ctx(1);
+            caller.via_open_mode = synthetic;
+            let res = routes
+                .handle(
+                    &Method::GET,
+                    "/api/v4/licensing/admin/overview",
+                    None,
+                    &HeaderMap::new(),
+                    Bytes::new(),
+                    Some(&caller),
+                    "open-ok",
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "open synthetic={synthetic}");
+            assert_eq!(res.headers()["cache-control"], "private, no-store");
+            let body = read_json(res).await;
+            assert_eq!(body["data"]["preflight"]["auth_mode"], "open");
+        }
+
+        // Private mode rejects synthetic open identities; multi-user mode is always denied.
+        for (mode, synthetic) in [(Private, true), (MultiUser, false), (MultiUser, true)] {
             let dir = tempfile::tempdir().unwrap();
             let routes = issuer_fixture(dir.path(), mode);
             let mut caller = owner_ctx(1);

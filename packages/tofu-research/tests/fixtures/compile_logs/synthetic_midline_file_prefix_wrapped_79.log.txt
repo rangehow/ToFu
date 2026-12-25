@@ -1,0 +1,3 @@
+This is pdfTeX, Version 3.141592653
+(./main.tex                    LaTeX Warning: Reference `foo' on page 1 undefin
+ed on input line 4.

@@ -61,7 +61,7 @@ fn put(session: &Session<'_>, namespace: &str, key: &str, value: &Value) -> OpRe
     record_key(key)?;
     let encoded = dump_param(value)?;
     let now = now_ms();
-    session.lock_key("record", &format!("{namespace}:{key}"));
+    session.lock_key("record", &format!("{namespace}:{key}"))?;
     let current = session.fetch_one(
         "SELECT version FROM storage_records WHERE namespace = ? AND record_key = ?",
         &params![namespace, key],
@@ -143,7 +143,7 @@ fn document(
 ) -> OpResult<(String, Map<String, Value>)> {
     let key = document_key(owner, document_id)?;
     if lock {
-        session.lock_key(DOCUMENT, &key);
+        session.lock_key(DOCUMENT, &key)?;
     }
     match get(session, DOCUMENT, &key)? {
         Value::Object(row) => Ok((key, row)),
@@ -188,7 +188,7 @@ fn paper_document_register(session: &Session<'_>, payload: &Payload) -> OpResult
     let supplied = source.shift_remove("document_id").unwrap_or(Value::Null);
     let binding = binding_key(&Value::Object(source.clone()))?;
     let source_key = format!("{owner}:{binding}");
-    session.lock_key(BUDGET, "capacity");
+    session.lock_key(BUDGET, "capacity")?;
     let existing = get(session, SOURCE, &source_key)?;
     if truthy(&existing) {
         let existing_id = item(&existing, "document_id")?;
@@ -301,7 +301,7 @@ fn paper_document_request(session: &Session<'_>, payload: &Payload) -> OpResult<
     let owner = owner(payload)?;
     let conversation_id = required_text(payload, "conversation_id", 160)?;
     let request_key = required_text(payload, "request_key", 64)?;
-    session.lock_key(BUDGET, "capacity");
+    session.lock_key(BUDGET, "capacity")?;
     let current_key = format!("{owner}:{conversation_id}");
     if get(session, CURRENT, &current_key)?.is_null() {
         let mut budget = match get(session, BUDGET, "capacity")? {

@@ -101,7 +101,7 @@ fn is_dollar_tag_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
-/// Skip a SQL literal (`'...'`, `"..."`, `$tag$...$tag$`) or comment
+/// Skip a SQL literal (`'...'`, `E'...'`, `"..."`, `$tag$...$tag$`) or comment
 /// (`--...\n`, `/*...*/`) starting at byte index `i`. Returns the byte index
 /// immediately after the skipped span, or `None` if `sql[i..]` is SQL code.
 fn skip_non_code_span(sql: &str, i: usize) -> Option<usize> {
@@ -109,6 +109,27 @@ fn skip_non_code_span(sql: &str, i: usize) -> Option<usize> {
     let len = bytes.len();
     if i >= len {
         return None;
+    }
+    if (bytes[i] == b'E' || bytes[i] == b'e')
+        && i + 1 < len
+        && bytes[i + 1] == b'\''
+        && (i == 0 || !is_ident_continue(bytes[i - 1]))
+    {
+        let mut j = i + 2;
+        while j < len {
+            if bytes[j] == b'\\' && j + 1 < len {
+                j += 2;
+            } else if bytes[j] == b'\'' {
+                if j + 1 < len && bytes[j + 1] == b'\'' {
+                    j += 2;
+                } else {
+                    return Some(j + 1);
+                }
+            } else {
+                j += 1;
+            }
+        }
+        return Some(len);
     }
     match bytes[i] {
         b'\'' => {
@@ -365,34 +386,10 @@ fn translate_sql_inner<'a>(sql: &'a str, param_idx: &mut usize, top_level: bool)
     }
 
     while i < len {
-        // PostgreSQL escape string `E'...'` / `e'...'`: skip verbatim without
-        // letting `E` enter the identifier branch.
-        if (bytes[i] == b'E' || bytes[i] == b'e')
-            && i + 1 < len
-            && bytes[i + 1] == b'\''
-            && (i == 0 || !is_ident_continue(bytes[i - 1]))
-        {
-            let mut j = i + 2;
-            while j < len {
-                if bytes[j] == b'\\' && j + 1 < len {
-                    j += 2;
-                } else if bytes[j] == b'\'' {
-                    if j + 1 < len && bytes[j + 1] == b'\'' {
-                        j += 2;
-                    } else {
-                        j += 1;
-                        break;
-                    }
-                } else {
-                    j += 1;
-                }
-            }
-            i = j;
-            at_statement_start = false;
-            continue;
-        }
-
         if let Some(next) = skip_non_code_span(sql, i) {
+            if bytes[i] == b'E' || bytes[i] == b'e' {
+                at_statement_start = false;
+            }
             i = next;
             continue;
         }
@@ -612,7 +609,10 @@ fn translate_sql_inner<'a>(sql: &'a str, param_idx: &mut usize, top_level: bool)
                     if !expr.is_empty() {
                         let translated_expr = translate_sql_inner(expr, param_idx, false);
                         push_rewrite!(ident_start, close + 1, |buf: &mut String| {
-                            let _ = write!(buf, "(({translated_expr}) IS NOT NULL)");
+                            let _ = write!(
+                                buf,
+                                "(({translated_expr}) IS NOT NULL AND CAST(({translated_expr}) AS TEXT) IS JSON)"
+                            );
                         });
                         at_statement_start = false;
                         continue;
@@ -728,7 +728,7 @@ fn translate_sql_inner<'a>(sql: &'a str, param_idx: &mut usize, top_level: bool)
                 }
             }
 
-            // 9. `<col_ident> GLOB ?` (including dotted `table.col GLOB ?`)
+            // 9. `<col_ident> GLOB ?` or `<col_ident> GLOB '...'` (including dotted `table.col`)
             let mut col_end = ident_end;
             while col_end < len && (is_ident_continue(bytes[col_end]) || bytes[col_end] == b'.') {
                 col_end += 1;
@@ -742,14 +742,29 @@ fn translate_sql_inner<'a>(sql: &'a str, param_idx: &mut usize, top_level: bool)
                             let col = &sql[ident_start..col_end];
                             push_rewrite!(ident_start, ws2 + 1, |buf: &mut String| {
                                 buf.push_str(col);
-                                buf.push_str(" ~ ('^' || replace(replace(regexp_replace($");
+                                buf.push_str(" ~ ('(?s)^' || replace(replace(replace(regexp_replace($");
                                 let _ = write!(buf, "{p}");
                                 buf.push_str(
-                                    ", '([.^$+(){}|\\[\\]\\\\])', '\\\\\\1', 'g'), '*', '.*'), '?', '.') || '$')",
+                                    ", '([.^$+(){}|\\\\])', '\\\\\\1', 'g'), '[!', '[^'), '*', '.*'), '?', '.') || '$')",
                                 );
                             });
                             at_statement_start = false;
                             continue;
+                        } else if bytes.get(ws2) == Some(&b'\'') {
+                            if let Some(lit_end) = skip_non_code_span(sql, ws2) {
+                                let col = &sql[ident_start..col_end];
+                                let pat_lit = &sql[ws2..lit_end];
+                                push_rewrite!(ident_start, lit_end, |buf: &mut String| {
+                                    buf.push_str(col);
+                                    buf.push_str(" ~ ('(?s)^' || replace(replace(replace(regexp_replace(");
+                                    buf.push_str(pat_lit);
+                                    buf.push_str(
+                                        ", '([.^$+(){}|\\\\])', '\\\\\\1', 'g'), '[!', '[^'), '*', '.*'), '?', '.') || '$')",
+                                    );
+                                });
+                                at_statement_start = false;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -1008,6 +1023,7 @@ impl PgNotifyListener {
                             continue;
                         }
                     };
+                    let _ = conn.enable_tcp_keepalive();
                     if let Ok(handle) = conn.interrupt_handle() {
                         let mut slot = lock_unpoisoned(&t_interrupt);
                         if *lock_unpoisoned(&t_stop.0) {
@@ -1047,7 +1063,20 @@ impl PgNotifyListener {
                                     }
                                 }
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                if *lock_unpoisoned(&t_stop.0) {
+                                    break;
+                                }
+                                // Probe half-open sockets after an idle keepalive window
+                                // so dead/firewalled TCP sessions reconnect immediately.
+                                let _ = conn.set_io_timeout(Some(Duration::from_secs(5)));
+                                if conn.simple_query("SELECT 1").is_err() {
+                                    if !*lock_unpoisoned(&t_stop.0) {
+                                        t_metrics.errors.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    break;
+                                }
+                            }
                             Err(_) => {
                                 if !*lock_unpoisoned(&t_stop.0) {
                                     t_metrics.errors.fetch_add(1, Ordering::Relaxed);
@@ -1687,7 +1716,7 @@ pub fn migrate_external_postgres(dsn: &str) -> Result<i64, StorageError> {
         conn.begin().map_err(|e| e.to_storage_error())?;
         {
             let session = Session::new_postgres(&mut conn, "", None, true);
-            session.lock_key("tofu.storage", "schema-migration");
+            session.lock_key("tofu.storage", "schema-migration").map_err(|f| map_failure(f, false))?;
             schema::initialize_schema(&session).map_err(|f| map_failure(f, false))?;
             for statement in schema::deferred_index_statements_postgres() {
                 session.execute(&statement, &[]).map_err(|f| map_failure(f, false))?;

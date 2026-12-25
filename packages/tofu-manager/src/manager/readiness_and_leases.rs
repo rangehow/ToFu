@@ -53,7 +53,13 @@ impl LifecycleManager {
         (age > threshold).then_some(age)
     }
 
-    pub(super) fn http_probe(&self, s: &Inner, pid: i64) -> Object {
+    pub(super) fn http_probe(
+        &self,
+        s: &mut Inner,
+        pid: i64,
+        start_ticks: Option<i64>,
+        force_surface: bool,
+    ) -> Object {
         let mode =
             std::fs::read_to_string(self.data_dir.join(".last_serve_mode")).unwrap_or_default();
         let preferred = if mode.trim() == "https" {
@@ -61,7 +67,23 @@ impl LifecycleManager {
         } else {
             "http"
         };
-        probe::probe_application_readiness(self.port(s), Some(pid), preferred, 2.0)
+        let worker_key = (pid, start_ticks);
+        let verify_surface = force_surface || s.certified_surface_worker != Some(worker_key);
+        let result = probe::probe_application_readiness_with_surface(
+            self.port(s),
+            Some(pid),
+            preferred,
+            2.0,
+            verify_surface,
+        );
+        if result.truthy("liveness") && result.truthy("ready") {
+            if verify_surface {
+                s.certified_surface_worker = Some(worker_key);
+            }
+        } else {
+            s.certified_surface_worker = None;
+        }
+        result
     }
 
     pub(super) fn native_storage_verdict(&self) -> String {
@@ -132,48 +154,57 @@ impl LifecycleManager {
         let Some(pid) = pid.filter(|pid| *pid > 0) else {
             return Value::Null;
         };
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+            return Value::Null;
+        }
+        #[cfg(target_os = "linux")]
         let Ok(raw) = std::fs::read(format!("/proc/{pid}/environ")) else {
             return Value::Null;
         };
-        let mut found = std::collections::BTreeMap::new();
-        for item in raw.split(|byte| *byte == 0) {
-            let Some(at) = item.iter().position(|byte| *byte == b'=') else {
-                continue;
-            };
-            let key = String::from_utf8_lossy(&item[..at]).into_owned();
-            if WORKER_BUDGET_STATUS_KEYS.contains(&key.as_str())
-                || key == RESOURCE_BUDGET_POLICY_ENV
-                || key == RESOURCE_BUDGET_AUTOMATIC_ENV
-            {
-                found.insert(key, String::from_utf8_lossy(&item[at + 1..]).into_owned());
+        #[cfg(target_os = "linux")]
+        {
+            let mut found = std::collections::BTreeMap::new();
+            for item in raw.split(|byte| *byte == 0) {
+                let Some(at) = item.iter().position(|byte| *byte == b'=') else {
+                    continue;
+                };
+                let key = String::from_utf8_lossy(&item[..at]).into_owned();
+                if WORKER_BUDGET_STATUS_KEYS.contains(&key.as_str())
+                    || key == RESOURCE_BUDGET_POLICY_ENV
+                    || key == RESOURCE_BUDGET_AUTOMATIC_ENV
+                {
+                    found.insert(key, String::from_utf8_lossy(&item[at + 1..]).into_owned());
+                }
             }
-        }
-        let automatic: BTreeSet<&str> = found
-            .get(RESOURCE_BUDGET_AUTOMATIC_ENV)
-            .map(String::as_str)
-            .unwrap_or("")
-            .split(',')
-            .filter(|name| self.resource_budget_keys.contains(*name))
-            .collect();
-        let policy = found
-            .get(RESOURCE_BUDGET_POLICY_ENV)
-            .cloned()
-            .unwrap_or_default();
-        let values: Object = WORKER_BUDGET_STATUS_KEYS
-            .iter()
-            .filter_map(|name| {
-                found
-                    .get(*name)
-                    .map(|value| (name.to_string(), json!(value)))
+            let automatic: BTreeSet<&str> = found
+                .get(RESOURCE_BUDGET_AUTOMATIC_ENV)
+                .map(String::as_str)
+                .unwrap_or("")
+                .split(',')
+                .filter(|name| self.resource_budget_keys.contains(*name))
+                .collect();
+            let policy = found
+                .get(RESOURCE_BUDGET_POLICY_ENV)
+                .cloned()
+                .unwrap_or_default();
+            let values: Object = WORKER_BUDGET_STATUS_KEYS
+                .iter()
+                .filter_map(|name| {
+                    found
+                        .get(*name)
+                        .map(|value| (name.to_string(), json!(value)))
+                })
+                .collect();
+            json!({
+                "policyVersion": if policy.is_empty() { Value::Null } else { json!(policy) },
+                "currentPolicyVersion": self.resource_budget_policy_version,
+                "policyCurrent": policy == self.resource_budget_policy_version,
+                "automatic": automatic.into_iter().collect::<Vec<_>>(),
+                "values": values,
             })
-            .collect();
-        json!({
-            "policyVersion": if policy.is_empty() { Value::Null } else { json!(policy) },
-            "currentPolicyVersion": self.resource_budget_policy_version,
-            "policyCurrent": policy == self.resource_budget_policy_version,
-            "automatic": automatic.into_iter().collect::<Vec<_>>(),
-            "values": values,
-        })
+        }
     }
 
     // ── storage lease ──────────────────────────────────────────────────
@@ -240,6 +271,9 @@ impl LifecycleManager {
             mlog!(Warning, "storage lease holder pid={pid} no longer matches a sidecar identity; refusing to reap");
             return lease;
         }
+        let expected_ticks = lease
+            .i64_of("processStartTime")
+            .or_else(|| procfs::start_ticks(pid));
         mlog!(
             Warning,
             "reaping orphaned storage sidecar pid={pid} that survived its worker"
@@ -249,6 +283,30 @@ impl LifecycleManager {
             (libc::SIGTERM, DEFAULT_ORPHAN_SIDECAR_REAP_WAIT, "SIGTERM"),
             (libc::SIGKILL, 3.0, "SIGKILL"),
         ] {
+            let before = lockstatus::read_storage_lease_status(data_dir);
+            if !before.truthy("held") || before.i64_of("pid") != Some(pid) {
+                return before;
+            }
+            if let Some(expected) = expected_ticks {
+                if procfs::start_ticks(pid) != Some(expected) {
+                    mlog!(
+                        Warning,
+                        "orphaned storage sidecar pid={pid} start ticks changed before {name}; refusing to signal recycled PID"
+                    );
+                    return lockstatus::read_storage_lease_status(data_dir);
+                }
+            } else {
+                let (recheck_kind, _) = lockstatus::legacy_storage_lease_owner(
+                    &procfs::cmdline(pid).unwrap_or_default(),
+                );
+                if recheck_kind != "storage_authority_sql" {
+                    mlog!(
+                        Warning,
+                        "orphaned storage sidecar pid={pid} identity changed before {name}; refusing to signal"
+                    );
+                    return lockstatus::read_storage_lease_status(data_dir);
+                }
+            }
             if unsafe { libc::kill(pid as i32, signal) } != 0 {
                 let error = std::io::Error::last_os_error();
                 if error.raw_os_error() == Some(libc::ESRCH) {
@@ -263,7 +321,7 @@ impl LifecycleManager {
             let deadline = Deadline::after(wait);
             while !deadline.expired() {
                 let current = lockstatus::read_storage_lease_status(data_dir);
-                if !current.truthy("held") {
+                if !current.truthy("held") || current.i64_of("pid") != Some(pid) {
                     mlog!(
                         Info,
                         "orphaned storage sidecar pid={pid} released its lease after {name}"
@@ -275,11 +333,20 @@ impl LifecycleManager {
         }
         #[cfg(windows)]
         {
+            if let Some(expected) = expected_ticks {
+                if procfs::start_ticks(pid) != Some(expected) {
+                    mlog!(
+                        Warning,
+                        "orphaned storage sidecar pid={pid} start ticks changed before TerminateProcess; refusing to terminate recycled PID"
+                    );
+                    return lockstatus::read_storage_lease_status(data_dir);
+                }
+            }
             let _ = crate::win32::terminate_pid(pid as u32, 1);
             let deadline = Deadline::after(DEFAULT_ORPHAN_SIDECAR_REAP_WAIT);
             while !deadline.expired() {
                 let current = lockstatus::read_storage_lease_status(data_dir);
-                if !current.truthy("held") {
+                if !current.truthy("held") || current.i64_of("pid") != Some(pid) {
                     mlog!(
                         Info,
                         "orphaned storage sidecar pid={pid} released its lease after TerminateProcess"
@@ -636,5 +703,91 @@ mod tests {
         );
         assert!(self_snap["automatic"].is_array());
         assert!(self_snap["values"].is_object());
+    }
+
+    #[test]
+    fn http_probe_certifies_surface_once_per_worker_generation() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock worker");
+        let port = listener.local_addr().expect("mock addr").port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_server = Arc::clone(&seen);
+        let server = std::thread::spawn(move || {
+            // 1st probe (gen 1): 5 requests (/api/ready, /, /api/v4/server-config, /api/v4/model-routing, /api/v4/auth/mode)
+            // 2nd probe (gen 1 steady state): 1 request (/api/ready)
+            // 3rd probe (gen 2 new start ticks): 5 requests (re-certifies surface!)
+            for _ in 0..11 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let first = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                let path = first.split_whitespace().nth(1).unwrap_or("").to_owned();
+                seen_server
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(path.clone());
+                let body = match path.as_str() {
+                    "/api/ready" => r#"{"ok":true,"ready":true,"pid":4242,"state":"ready"}"#,
+                    "/" => r#"<script type="module" src="static/vite/assets/main.js"></script>"#,
+                    "/api/v4/auth/mode" => r#"{"mode":"open"}"#,
+                    _ => r#"{"data":{}}"#,
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let fx = ScratchManager::new("surface-cert-once");
+        let mut s = fx.mgr.lock();
+        s.state.insert("port".into(), json!(port));
+
+        // 1st probe for generation (4242, Some(100)) runs full surface certification.
+        let p1 = fx.mgr.http_probe(&mut s, 4242, Some(100), false);
+        assert_eq!(p1["ready"], json!(true));
+        assert_eq!(s.certified_surface_worker, Some((4242, Some(100))));
+
+        // 2nd probe for the SAME generation skips surface routes (no 401 polling storm).
+        let p2 = fx.mgr.http_probe(&mut s, 4242, Some(100), false);
+        assert_eq!(p2["ready"], json!(true));
+        assert_eq!(
+            seen.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            6,
+            "second steady-state tick must issue only /api/ready"
+        );
+
+        // 3rd probe for a NEW generation (start_ticks=200) re-certifies the surface once.
+        let p3 = fx.mgr.http_probe(&mut s, 4242, Some(200), false);
+        assert_eq!(p3["ready"], json!(true));
+        assert_eq!(s.certified_surface_worker, Some((4242, Some(200))));
+        server.join().expect("mock worker thread");
+
+        let paths = seen.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(paths.len(), 11, "observed paths: {paths:?}");
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|p| p.as_str() == "/api/v4/server-config")
+                .count(),
+            2
+        );
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|p| p.as_str() == "/api/v4/model-routing")
+                .count(),
+            2
+        );
     }
 }

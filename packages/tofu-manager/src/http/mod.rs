@@ -35,8 +35,8 @@ use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use config::*;
 use quiescence_policy::*;
@@ -82,8 +82,50 @@ pub struct Server {
     /// a re-exec) what the image being replaced wrote down before it exec'd.
     reload_journal: Mutex<ReloadJournal>,
     deferred: Mutex<BTreeSet<String>>,
+    /// Active HTTP request and deferred-restart worker threads; `serve()`
+    /// drains this count to zero before returning so `execve` never kills an
+    /// in-flight handler or truncates the `202` reload reply.
+    active_workers: AtomicUsize,
+    drain_sync: (Mutex<()>, Condvar),
     shutdown: AtomicBool,
     pub shutdown_signal: AtomicI32,
+}
+
+struct ActiveWorkerGuard {
+    server: Arc<Server>,
+}
+
+impl ActiveWorkerGuard {
+    fn enter(server: Arc<Server>) -> Self {
+        server.active_workers.fetch_add(1, Ordering::SeqCst);
+        Self { server }
+    }
+}
+
+impl Drop for ActiveWorkerGuard {
+    fn drop(&mut self) {
+        let prev = self.server.active_workers.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 {
+            let (lock, cv) = &self.server.drain_sync;
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            cv.notify_all();
+        }
+    }
+}
+
+struct DeferredGuard {
+    server: Arc<Server>,
+    project: String,
+}
+
+impl Drop for DeferredGuard {
+    fn drop(&mut self) {
+        self.server
+            .deferred
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.project);
+    }
 }
 
 impl Server {
@@ -116,6 +158,8 @@ impl Server {
             reload_request: Mutex::new(None),
             reload_journal: Mutex::new(reload_journal),
             deferred: Mutex::new(BTreeSet::new()),
+            active_workers: AtomicUsize::new(0),
+            drain_sync: (Mutex::new(()), Condvar::new()),
             shutdown: AtomicBool::new(false),
             shutdown_signal: AtomicI32::new(0),
         }))
@@ -123,6 +167,17 @@ impl Server {
 
     pub fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    /// Wait until every in-flight HTTP request and deferred-restart worker
+    /// thread has finished so `execve` never kills a live mutation or drops
+    /// an unflushed `202` reload reply.
+    pub(crate) fn drain_active_workers(&self) {
+        let (lock, cv) = &self.drain_sync;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.active_workers.load(Ordering::SeqCst) > 0 {
+            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     /// A foreground deployment owns this source project through final process exit.
@@ -482,7 +537,14 @@ impl Server {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default()
         );
+        let worker_guard = ActiveWorkerGuard::enter(self.clone());
+        let deferred_guard = DeferredGuard {
+            server: self.clone(),
+            project: project_key,
+        };
         let spawned = std::thread::Builder::new().name(name).spawn(move || {
+            let _worker_guard = worker_guard;
+            let _deferred_guard = deferred_guard;
             // The caller can be the worker being replaced: let its client read the 202.
             sleep(0.35);
             let started = std::time::Instant::now();
@@ -551,20 +613,8 @@ impl Server {
                     }
                 }
             }
-            server
-                .deferred
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&project);
         });
-        if spawned.is_err() {
-            self.deferred
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&project_key);
-            return false;
-        }
-        true
+        spawned.is_ok()
     }
 
     /// Release process/port budget exactly once on ownership loss.
@@ -642,9 +692,13 @@ impl Server {
                         // A reply is two sends (headers, then body); never hold the body for an ACK.
                         let _ = stream.set_nodelay(true);
                         let server = self.clone();
+                        let worker_guard = ActiveWorkerGuard::enter(self.clone());
                         let _ = std::thread::Builder::new()
                             .name("tofu-manager-request".into())
-                            .spawn(move || server.handle(stream));
+                            .spawn(move || {
+                                let _worker_guard = worker_guard;
+                                server.handle(stream);
+                            });
                     }
                 }
             }
@@ -655,9 +709,13 @@ impl Server {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_nodelay(true);
                         let server = self.clone();
+                        let worker_guard = ActiveWorkerGuard::enter(self.clone());
                         let _ = std::thread::Builder::new()
                             .name("tofu-manager-request".into())
-                            .spawn(move || server.handle(stream));
+                            .spawn(move || {
+                                let _worker_guard = worker_guard;
+                                server.handle(stream);
+                            });
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         sleep(0.05);
@@ -677,8 +735,12 @@ impl Server {
                 }
             }
         }
-        // Let an in-flight reload response flush before the image is replaced.
-        sleep(0.1);
+        // Stop accepting new requests and drain every in-flight HTTP handler
+        // (including flushing the `202` reload reply and completing any active
+        // `/restart`, `/start`, `/stop`, or deferred-restart worker) before
+        // closing managers and re-executing.
+        drop(listener);
+        self.drain_active_workers();
         for manager in self.managers.values() {
             manager.close();
         }

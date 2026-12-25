@@ -393,8 +393,8 @@ fun desktopBuildIsCompatible(
     val minimum = numericBuild(minimumBuild)
     val length = maxOf(current.size, minimum.size)
     for (index in 0 until length) {{
-        val difference = current.getOrElse(index) {{ 0 }} - minimum.getOrElse(index) {{ 0 }}
-        if (difference != 0) return difference > 0
+        val comparison = current.getOrElse(index) {{ 0L }}.compareTo(minimum.getOrElse(index) {{ 0L }})
+        if (comparison != 0) return comparison > 0
     }}
     return true
 }}
@@ -427,12 +427,17 @@ fun requireAndroidApiCompatibility(
     return meta
 }}
 
-private fun numericBuild(build: String): List<Int> {{
-    val components = build.split('.')
+private fun numericBuild(build: String): List<Long> {{
+    val core = build.substringBefore('+').substringBefore('-')
+    val components = core.split('.')
     require(components.isNotEmpty() && components.all {{ component ->
-        component.isNotEmpty() && component.all(Char::isDigit)
+        component.isNotEmpty() && component.all {{ ch -> ch in '0'..'9' }}
     }}) {{ "build must contain only dotted numeric components" }}
-    return components.map {{ component -> component.toInt() }}
+    return components.map {{ component ->
+        requireNotNull(component.toLongOrNull()) {{
+            "build contains a numeric component out of range"
+        }}
+    }}
 }}
 "#
     ))
@@ -455,7 +460,7 @@ public enum ApiV4Contract {{
     public static let metaPath = "/api/v4/meta"
 }}
 
-public struct ApiMeta: Equatable, Sendable {{
+public struct ApiMeta: Equatable, Sendable, Decodable {{
     public let apiMajor: Int
     public let schemaVersion: Int
     public let serverBuild: String
@@ -463,12 +468,12 @@ public struct ApiMeta: Equatable, Sendable {{
     public let minAndroidBuild: Int
 }}
 
-public struct ResponseMeta: Equatable, Sendable {{
+public struct ResponseMeta: Equatable, Sendable, Decodable {{
     public let requestId: String
     public let serverTimeMs: Int64
 }}
 
-public struct ApiMetaResponse: Equatable, Sendable {{
+public struct ApiMetaResponse: Equatable, Sendable, Decodable {{
     public let data: ApiMeta
     public let meta: ResponseMeta
 }}
@@ -477,13 +482,15 @@ public func desktopBuildIsCompatible(
     _ currentBuild: String,
     minimumBuild: String = ApiV4Contract.minDesktopBuild
 ) -> Bool {{
-    let current = _numericBuild(currentBuild)
-    let minimum = _numericBuild(minimumBuild)
+    guard let current = _numericBuild(currentBuild),
+          let minimum = _numericBuild(minimumBuild) else {{
+        return false
+    }}
     let length = max(current.count, minimum.count)
     for index in 0..<length {{
-        let difference = (index < current.count ? current[index] : 0)
-            - (index < minimum.count ? minimum[index] : 0)
-        if difference != 0 {{ return difference > 0 }}
+        let lhs = index < current.count ? current[index] : 0
+        let rhs = index < minimum.count ? minimum[index] : 0
+        if lhs != rhs {{ return lhs > rhs }}
     }}
     return true
 }}
@@ -495,15 +502,22 @@ public func androidBuildIsCompatible(
     currentVersionCode >= minimumVersionCode
 }}
 
-private func _numericBuild(_ build: String) -> [Int] {{
-    let components = build.split(separator: ".", omittingEmptySubsequences: false)
-    precondition(
-        !components.isEmpty && components.allSatisfy {{ component in
-            !component.isEmpty && component.allSatisfy(\.isNumber)
-        }},
-        "build must contain only dotted numeric components"
-    )
-    return components.map {{ Int($0)! }}
+private func _numericBuild(_ build: String) -> [Int64]? {{
+    let withoutMeta = build.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+    let core = withoutMeta.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+    let components = core.split(separator: ".", omittingEmptySubsequences: false)
+    guard !components.isEmpty else {{ return nil }}
+    var parsed: [Int64] = []
+    parsed.reserveCapacity(components.count)
+    for component in components {{
+        guard !component.isEmpty,
+              component.allSatisfy({{ ch in ch >= "0" && ch <= "9" && ch.isASCII }}),
+              let value = Int64(component) else {{
+            return nil
+        }}
+        parsed.append(value)
+    }}
+    return parsed
 }}
 "#
     ))
@@ -601,5 +615,44 @@ mod tests {
             .remove("Problem");
         let err = load(&serde_json::to_string(&missing_schema).unwrap()).unwrap_err();
         assert_eq!(err, "API v4 contract is missing required schemas");
+    }
+
+    #[test]
+    fn generated_swift_and_kotlin_clients_enforce_ascii_digits_and_safe_parsing() {
+        let root = repo_root();
+        let text = fs::read_to_string(root.join(CONTRACT)).expect("read api_v4.yaml");
+        let document = load(&text).expect("load api_v4.yaml");
+
+        let kotlin = render_kotlin_client(&document).unwrap();
+        assert!(
+            kotlin.contains("in '0'..'9'"),
+            "Kotlin build parser must enforce ASCII digits '0'..'9'"
+        );
+        assert!(
+            !kotlin.contains("Char::isDigit") && !kotlin.contains(".toInt()"),
+            "Kotlin build parser must not use Unicode Char::isDigit or unchecked toInt()"
+        );
+        assert!(
+            kotlin.contains("substringBefore('-')") && kotlin.contains("toLongOrNull()"),
+            "Kotlin build parser must strip pre-release suffixes and parse safely via toLongOrNull()"
+        );
+
+        let swift = render_swift_client(&document).unwrap();
+        assert!(
+            swift.contains("ch >= \"0\" && ch <= \"9\" && ch.isASCII"),
+            "Swift build parser must enforce ASCII digits"
+        );
+        assert!(
+            !swift.contains("Int($0)!")
+                && !swift.contains("precondition(")
+                && !swift.contains("\\.isNumber"),
+            "Swift client must not force-unwrap Int($0)!, crash via precondition(), or accept Unicode \\.isNumber"
+        );
+        assert!(
+            swift.contains("public struct ApiMeta: Equatable, Sendable, Decodable")
+                && swift.contains("public struct ResponseMeta: Equatable, Sendable, Decodable")
+                && swift.contains("public struct ApiMetaResponse: Equatable, Sendable, Decodable"),
+            "Swift meta DTOs must conform to Decodable"
+        );
     }
 }

@@ -238,8 +238,8 @@ fn tool_result_artifact_put(session: &Session<'_>, payload: &Payload) -> OpResul
     if media == media_type() {
         validate_manifest(&content)?;
     }
-    session.lock_key("tool_result_artifact", &format!("{user_id}:{digest}"));
-    session.lock_key("tool_result_artifact_quota", "global");
+    session.lock_key("tool_result_artifact", &format!("{user_id}:{digest}"))?;
+    session.lock_key("tool_result_artifact_quota", "global")?;
     session.execute(
         "INSERT INTO storage_records(namespace, record_key, value_json, version, updated_at_ms) VALUES (?, ?, ?, ?, ?) ON CONFLICT(namespace, record_key) DO NOTHING",
         &params!["tool_result_private", "cursor-key-v1", format!("\"{}\"", random_cursor_key()), 1i64, created],
@@ -394,8 +394,8 @@ pub(crate) fn artifact_create(session: &Session<'_>, payload: &Payload) -> OpRes
     let owner_marker = artifact_owner_marker(owner);
     meta.insert(ARTIFACT_OWNER_META_KEY.into(), Value::String(owner_marker.clone()));
 
-    session.lock_key("conversation", &format!("{owner}:{conv_id}"));
-    session.lock_key("artifact.conv", &conv_id);
+    session.lock_key("conversation", &format!("{owner}:{conv_id}"))?;
+    session.lock_key("artifact.conv", &conv_id)?;
     if session
         .fetch_one(
             "SELECT 1 AS present FROM storage_conversations WHERE id=? AND user_id=?",

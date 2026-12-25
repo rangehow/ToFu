@@ -24,7 +24,7 @@ pub(super) fn origin(
     if payload.get("workspace_witness").is_none() || task != format!("conversation-attempt:{}", proof.attempt_id) {
         return Err(conflict("File completion requires its exact workspace and task"));
     }
-    session.lock_key("turn_conversation", &format!("{owner}:{}", proof.conversation_id));
+    session.lock_key("turn_conversation", &format!("{owner}:{}", proof.conversation_id))?;
     let job = worker_jobs::claimed_job(session, task, owner, &json!(proof.worker_claim))?;
     if job["taskKind"] != "conversation-attempt"
         || job["payload"]["attemptId"] != proof.attempt_id

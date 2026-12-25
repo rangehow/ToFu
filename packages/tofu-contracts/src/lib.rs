@@ -101,6 +101,7 @@ pub mod utc;
 pub mod video_attachments;
 pub mod wire;
 pub mod worker_assignment;
+pub mod worker_job;
 pub mod working_facts_records;
 
 /// Absolute manager-owned execution service record passed to its API worker.

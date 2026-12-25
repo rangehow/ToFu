@@ -1594,3 +1594,112 @@ fn every_task_result_blob_commit_fault_recovers_one_atomic_checkpoint() {
         assert_task_result_checkpoint_replay_converges(vfs, &command);
     }
 }
+
+#[test]
+fn turn_compact_and_turn_delete_reset_context_ledger_frame_zero_atomically() {
+    use crate::turn::ledger_ops::{LedgerOp, LedgerOwner, TofuDbLedgerOpExt};
+    use crate::turn::reconcile_watermarks::POLICY_CODING_REACT;
+    use crate::turn::span_ledger::{FrameId, SpanRole};
+    use tofu_compaction::context_ledger::context_compiler::CompileMode;
+    use tofu_compaction::context_ledger::ops::{
+        AppendGroupRequest, CompileViewRequest, IncomingSpan,
+    };
+
+    let vfs = prepared_vfs();
+    let database = seeded_turn_compaction_database(vfs.clone());
+    // Reopen without installing the optional logical outbox so direct ledger
+    // fixture seeding transactions can commit without an outbox capture.
+    drop(database);
+    let mut database =
+        AuthorityDatabase::open_with_vfs(std::path::Path::new("/data"), vfs).unwrap();
+    let owner = LedgerOwner {
+        owner_user_id: 11,
+        conversation_id: "fault-compact-conversation".to_owned(),
+        frame_id: FrameId(0),
+    };
+    let seed_ledger = |db: &mut AuthorityDatabase, text: &str| {
+        let mut tx = db.begin_with_identity_claim_scopes(7, 11).unwrap();
+        let op = LedgerOp::AppendGroup(AppendGroupRequest {
+            owner: owner.clone(),
+            turn_group_id: None,
+            created_at_ms: 1_500,
+            spans: vec![IncomingSpan {
+                role: SpanRole::User,
+                content_text: text.to_owned(),
+                is_meta: false,
+                images: Vec::new(),
+                videos: Vec::new(),
+                reasoning_blocks: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_arguments_json: None,
+                l0_recalled_attachment: None,
+            }],
+            b_hist_tokens: 4_000,
+            policy: POLICY_CODING_REACT,
+        });
+        op.execute(db, &mut tx).unwrap();
+        db.commit(tx).unwrap();
+    };
+    let compile_ledger = |db: &mut AuthorityDatabase| -> Value {
+        let mut tx = db.begin(7, 11).unwrap();
+        let op = LedgerOp::CompileView(CompileViewRequest {
+            owner: owner.clone(),
+            mode: CompileMode::Normal,
+            system_prompt: "SYS".to_owned(),
+        });
+        op.execute(db, &mut tx).unwrap()
+    };
+
+    // 1. Seed context ledger frame 0 before manual `turn.compact`.
+    seed_ledger(&mut database, "stale-pre-compaction-span");
+    let before_compact = compile_ledger(&mut database);
+    assert!(
+        before_compact
+            .to_string()
+            .contains("stale-pre-compaction-span"),
+        "expected seeded ledger span before compaction: {before_compact}"
+    );
+
+    // Execute `turn.compact`; frame 0 must be atomically reset so pre-compaction spans vanish.
+    let compacted = execute(&mut database, &turn_compaction_fault_request(), 2_000).unwrap();
+    assert_eq!(compacted["applied"], true);
+    let after_compact = compile_ledger(&mut database);
+    assert!(
+        !after_compact
+            .to_string()
+            .contains("stale-pre-compaction-span"),
+        "turn.compact must atomically reset context ledger frame 0: {after_compact}"
+    );
+
+    // 2. Seed context ledger frame 0 again, then execute `turn.delete`.
+    seed_ledger(&mut database, "stale-pre-delete-span");
+    let before_delete = compile_ledger(&mut database);
+    assert!(before_delete.to_string().contains("stale-pre-delete-span"));
+
+    let deleted = execute(
+        &mut database,
+        &request(
+            "turn.delete",
+            11,
+            json!({
+                "conversation_id": "fault-compact-conversation",
+                "user_id": 11,
+                "turn_ids": ["fault-compact-t2"]
+            }),
+            Some("delete-turn-reset-ledger"),
+        ),
+        2_100,
+    )
+    .unwrap();
+    assert!(
+        deleted["deletedTurnIds"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty()),
+        "expected turn.delete to delete turn: {deleted}"
+    );
+    let after_delete = compile_ledger(&mut database);
+    assert!(
+        !after_delete.to_string().contains("stale-pre-delete-span"),
+        "turn.delete must atomically reset context ledger frame 0: {after_delete}"
+    );
+}

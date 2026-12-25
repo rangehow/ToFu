@@ -147,6 +147,17 @@ PREVIOUS="$(readlink -f "$ROOT/current" 2>/dev/null || true)"
 if [ -n "$PREVIOUS" ] && [ ! -d "$PREVIOUS" ]; then
     PREVIOUS=""
 fi
+PREVIOUS_MANAGER="$(readlink -f "$ROOT/manager-current" 2>/dev/null || true)"
+if [ -n "$PREVIOUS_MANAGER" ] && [ ! -d "$PREVIOUS_MANAGER" ]; then
+    PREVIOUS_MANAGER=""
+fi
+atomic_symlink() {
+    local target="$1" link="$2" tmp
+    tmp="${link}.tmp.$$"
+    rm -f "$tmp"
+    ln -s "$target" "$tmp"
+    mv -Tf "$tmp" "$link"
+}
 receipt begin \
     --release-dir "$REL" \
     --revision "$SOURCE_REVISION" \
@@ -242,7 +253,9 @@ const document = {
 const sorted = Object.fromEntries(
   Object.keys(document).sort().map((key) => [key, document[key]]),
 );
-fs.writeFileSync(manifest, `${JSON.stringify(sorted, null, 2)}\n`, "utf8");
+const manifestTmp = `${manifest}.tmp.${process.pid}`;
+fs.writeFileSync(manifestTmp, `${JSON.stringify(sorted, null, 2)}\n`, "utf8");
+fs.renameSync(manifestTmp, manifest);
 NODE
 
 if [ -n "$MANAGER_BIN" ]; then
@@ -253,11 +266,11 @@ if [ -n "$MANAGER_BIN" ]; then
         chmod 0755 "$MANAGER_REL/tofu-manager.new"
         mv -f "$MANAGER_REL/tofu-manager.new" "$MANAGER_REL/tofu-manager"
     fi
-    ln -sfn "$MANAGER_REL" "$ROOT/manager-current"
+    atomic_symlink "$MANAGER_REL" "$ROOT/manager-current"
     say "published manager $MANAGER_SHA"
 fi
 
-ln -sfn "$REL" "$ROOT/current"
+atomic_symlink "$REL" "$ROOT/current"
 say "published $SHA (previous ${PREVIOUS:-none})"
 receipt stage --release-dir "$REL" --state published \
     --detail "current -> $REL (previous ${PREVIOUS:-none})"
@@ -323,8 +336,11 @@ rollback() {
         --detail "$reason; current restored to ${PREVIOUS:-none}" >/dev/null; then
         say "could not record the rolled-back receipt for $REL"
     fi
+    if [ -n "$MANAGER_BIN" ] && [ -n "$PREVIOUS_MANAGER" ] && [ -d "$PREVIOUS_MANAGER" ]; then
+        atomic_symlink "$PREVIOUS_MANAGER" "$ROOT/manager-current"
+    fi
     if [ -n "$PREVIOUS" ] && [ -d "$PREVIOUS" ]; then
-        ln -sfn "$PREVIOUS" "$ROOT/current"
+        atomic_symlink "$PREVIOUS" "$ROOT/current"
         if ! restart_manager; then
             say "rollback restart request failed"
             return

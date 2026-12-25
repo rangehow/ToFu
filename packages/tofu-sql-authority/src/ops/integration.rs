@@ -346,7 +346,7 @@ fn append_event(
     detail: &str,
     now: f64,
 ) -> OpResult<()> {
-    session.lock_key("integration.events", &format!("{user_id}|{project_root}"));
+    session.lock_key("integration.events", &format!("{user_id}|{project_root}"))?;
     let event_id = next_id(session, "integration_events")?;
     session.execute(
         "INSERT INTO integration_events(\
@@ -384,8 +384,8 @@ fn register_workspace(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     };
     let managed = *managed;
     let now = number(payload, "now")?;
-    session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
-    session.lock_key("integration.checkout", &workspace_path);
+    session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"))?;
+    session.lock_key("integration.checkout", &workspace_path)?;
     let claimed = session.fetch_one(
         "SELECT id FROM integration_workspaces WHERE workspace_path = ? \
          AND NOT (user_id = ? AND project_root = ? AND task_id = ?) \
@@ -416,7 +416,7 @@ fn register_workspace(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     }
     match &existing {
         None => {
-            session.lock_key("integration.workspace_ids", "global");
+            session.lock_key("integration.workspace_ids", "global")?;
             let id = next_id(session, "integration_workspaces")?;
             session.execute(
                 "INSERT INTO integration_workspaces(\
@@ -484,7 +484,7 @@ fn upsert_meta(
     origin_json: &str,
     now: f64,
 ) -> OpResult<()> {
-    session.lock_key("integration.workspace_meta", &format!("{user_id}|{project_root}|{task_id}"));
+    session.lock_key("integration.workspace_meta", &format!("{user_id}|{project_root}|{task_id}"))?;
     let changed = session.execute(
         "UPDATE integration_workspace_meta SET origin_json = ?, updated_at = ? \
          WHERE user_id = ? AND project_root = ? AND task_id = ?",
@@ -524,7 +524,7 @@ fn save_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> 
     let checkpoint_sha = text(payload, "checkpoint_sha", 200, true)?;
     let base_sha = text(payload, "base_sha", 200, false)?;
     let now = number(payload, "now")?;
-    session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
+    session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"))?;
     let row = required_workspace(session, user_id, &project_root, &task_id)?;
     require_unpinned_workspace(&row)?;
     if let Some(witness) = payload.get("workspace_witness") {
@@ -582,7 +582,7 @@ fn submit_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     let project_root = text(payload, "project_root", 4096, true)?;
     let task_id = text(payload, "task_id", 512, true)?;
     let now = number(payload, "now")?;
-    session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
+    session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"))?;
     let row = required_workspace(session, user_id, &project_root, &task_id)?;
     require_unpinned_workspace(&row)?;
     if origin_document(row.get("origin_json")).get("_projectDispatchAdmission").is_some_and(Value::is_object) {
@@ -630,7 +630,7 @@ fn retry_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     let project_root = text(payload, "project_root", 4096, true)?;
     let task_id = text(payload, "task_id", 512, true)?;
     let now = number(payload, "now")?;
-    session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
+    session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"))?;
     let row = required_workspace(session, user_id, &project_root, &task_id)?;
     require_unpinned_workspace(&row)?;
     if origin_document(row.get("origin_json")).get("_projectDispatchAdmission").is_some_and(Value::is_object) {
@@ -765,7 +765,7 @@ fn claim_next(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         return advance_owned(session, payload, advance);
     }
     let now = number(payload, "now")?;
-    session.lock_key("integration.claim", "global");
+    session.lock_key("integration.claim", "global")?;
     session.execute(
         "UPDATE integration_workspaces SET state = ?, error = ?, updated_at = ? \
          WHERE state = ? AND updated_at < ? AND NOT EXISTS (SELECT 1 FROM integration_workspace_meta m \
@@ -832,8 +832,8 @@ fn advance_owned(session: &Session<'_>, payload: &Payload, advance: &Value) -> O
     }
     let project = &execution.project_path;
     let work = &execution.work_id;
-    session.lock_key("integration.claim", "global");
-    session.lock_key("integration.workspace", &format!("{owner}|{project}|{work}"));
+    session.lock_key("integration.claim", "global")?;
+    session.lock_key("integration.workspace", &format!("{owner}|{project}|{work}"))?;
     let row = required_workspace(session, owner, project, work)?;
     let current = row_document(&row)?;
     if matches!(advance.progress, IntegrationProgress::Begin) && !execution.matches_workspace(&current, owner as u64) {
@@ -1023,7 +1023,7 @@ fn discard(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let project_root = text(payload, "project_root", 4096, true)?;
     let task_id = text(payload, "task_id", 512, true)?;
     let now = number(payload, "now")?;
-    session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
+    session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"))?;
     let row = required_workspace(session, user_id, &project_root, &task_id)?;
     require_unpinned_workspace(&row)?;
     if let Some(witness) = payload.get("workspace_witness") {
@@ -1082,7 +1082,7 @@ fn set_meta(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     if patch.contains_key(EXECUTION_FIELD) || patch.contains_key(publication) {
         return Err(protocol("Integration execution metadata is reserved"));
     }
-    session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
+    session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"))?;
     let row = required_workspace(session, user_id, &project_root, &task_id)?;
     let mut merged = origin_document(row.get("origin_json"));
     if patch.contains_key("delivery") && merged.get(publication).is_some_and(|value| value["phase"] == "applying") {

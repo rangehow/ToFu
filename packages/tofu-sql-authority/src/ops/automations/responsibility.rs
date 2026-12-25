@@ -157,7 +157,7 @@ fn unavailable(
     project: &str,
     key: &str,
 ) -> OpResult<Option<&'static str>> {
-    session.lock_key("record", &format!("{COORDINATION_BINDING_NAMESPACE}:{key}"));
+    session.lock_key("record", &format!("{COORDINATION_BINDING_NAMESPACE}:{key}"))?;
     let binding = record_get(session, COORDINATION_BINDING_NAMESPACE, key)?.map(Value::Object).unwrap_or(Value::Null);
     if !matches_binding(row, &binding, owner as u64, project) {
         return Ok(Some("paused"));

@@ -221,9 +221,54 @@ pub struct LinkOptions {
 }
 
 fn is_tofu_error_envelope(body: &Value) -> bool {
-    body.get("error").and_then(Value::as_str) == Some("bridge_auth_required")
-        || (body.get("ok") == Some(&Value::Bool(false))
-            && body.get("error").is_some_and(Value::is_object))
+    let error_str = body.get("error").and_then(Value::as_str);
+    matches!(
+        error_str,
+        Some("bridge_auth_required" | "Authentication required")
+    ) || (body.get("ok") == Some(&Value::Bool(false))
+        && body.get("error").is_some_and(Value::is_object))
+}
+
+/// Decide whether a received WebSocket poll frame authorizes acknowledging
+/// the outbox prefix carried on `expected_seq`.
+///
+/// - When the server echoes `ack_seq`, only an exact match authorizes ACK;
+///   any mismatch signals protocol desync (`Err`) so the caller closes the
+///   socket and falls back to HTTP without dropping outbox items.
+/// - When a legacy server omits `ack_seq`, an explicit `results_acked` count
+///   authorizes ACK, an explicit `push: true` frame never acknowledges the
+///   outbox, and while outbox items are pending any frame carrying commands or
+///   `manifest_resync_required` is treated as a potentially racing async push
+///   (commands are still executed, outbox items are retained for confirmation).
+fn ws_should_ack_outbox(
+    body: &Value,
+    expected_seq: u64,
+    has_outbox: bool,
+) -> Result<bool, &'static str> {
+    if let Some(ack_val) = body.get("ack_seq").filter(|v| !v.is_null()) {
+        return match ack_val.as_u64() {
+            Some(got) if got == expected_seq => Ok(true),
+            _ => Err("ws_ack_seq_mismatch"),
+        };
+    }
+    if body.get("results_acked").and_then(Value::as_u64).is_some() {
+        return Ok(true);
+    }
+    if body.get("push").and_then(Value::as_bool) == Some(true) {
+        return Ok(false);
+    }
+    if !has_outbox {
+        return Ok(true);
+    }
+    let looks_like_async_push = body
+        .get("commands")
+        .and_then(Value::as_array)
+        .is_some_and(|cmds| !cmds.is_empty())
+        || body
+            .get("manifest_resync_required")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    Ok(!looks_like_async_push)
 }
 
 fn is_route_url(url: &str) -> bool {
@@ -570,6 +615,7 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
     let mut negotiated = false;
     let mut rtt_ms: Option<u64> = None;
     let mut ws_conn: Option<crate::ws::DesktopWsClient> = None;
+    let mut ws_seq: u64 = 0;
     let mut ws_advertised = false;
     let mut ws_disabled_until: Option<Instant> = None;
     log::info(&format!(
@@ -670,10 +716,12 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
                 c.close();
             }
         }
+        let mut ack_outbox = true;
         let sent = match relayed {
             Some(response) => Ok(response),
             None => {
                 let payload = payload_for("direct");
+                let has_outbox = !out_results.is_empty() || !out_streams.is_empty();
                 let mut ws_response: Option<http::Response> = None;
                 let ws_allowed = ws_advertised
                     && !secret.is_empty()
@@ -689,6 +737,7 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
                                 client.set_read_timeout(Some(Duration::from_millis(500)));
                                 client.set_write_timeout(Some(Duration::from_secs(5)));
                                 ws_conn = Some(client);
+                                ws_seq = 0;
                             }
                             Err(_) => {
                                 // Proxy/server does not support /api/desktop/ws — back off and use HTTP poll.
@@ -697,41 +746,42 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
                         }
                     }
                     if let Some(client) = ws_conn.as_mut() {
-                        if client.send_json(&payload).is_ok() {
+                        ws_seq = ws_seq.wrapping_add(1).max(1);
+                        let mut ws_payload = payload.clone();
+                        if let Some(obj) = ws_payload.as_object_mut() {
+                            obj.insert("seq".into(), json!(ws_seq));
+                        }
+                        if client.send_json(&ws_payload).is_ok() {
                             match client.recv_json() {
                                 Ok(Some(body_val)) => {
-                                    let resp = ws_reply_to_http_response(body_val);
+                                    let resp = ws_reply_to_http_response(body_val.clone());
                                     if resp.status != 200 {
+                                        ack_outbox = false;
                                         if let Some(mut c) = ws_conn.take() {
                                             c.close();
                                         }
-                                    }
-                                    ws_response = Some(resp);
-                                }
-                                Ok(None) => {
-                                    if out_results.is_empty() && out_streams.is_empty() {
-                                        // Idle read slice expired with no server push and nothing
-                                        // pending to acknowledge; synthesize empty idle poll reply.
-                                        ws_response = Some(http::Response {
-                                            status: 200,
-                                            body: json!({
-                                                "protocol_version": protocol_version(),
-                                                "server_time": crate::util::unix_now(),
-                                                "commands": [],
-                                            })
-                                            .to_string()
-                                            .into_bytes(),
-                                        });
+                                        ws_response = Some(resp);
                                     } else {
-                                        // Pending outbox items were NOT acknowledged by the server:
-                                        // drop the stalled WS and fall back to HTTP POST without
-                                        // synthesizing a 200 ACK.
-                                        if let Some(mut c) = ws_conn.take() {
-                                            c.close();
+                                        match ws_should_ack_outbox(&body_val, ws_seq, has_outbox) {
+                                            Ok(should_ack) => {
+                                                ack_outbox = should_ack;
+                                                ws_response = Some(resp);
+                                            }
+                                            Err(_) => {
+                                                // Out-of-phase WS frame: close on desync and fall
+                                                // back to HTTP POST without acknowledging outbox.
+                                                if let Some(mut c) = ws_conn.take() {
+                                                    c.close();
+                                                }
+                                            }
                                         }
                                     }
                                 }
-                                Err(_) => {
+                                Ok(None) | Err(_) => {
+                                    // Never synthesize a fake 200 after sending a frame on the
+                                    // socket: a delayed server reply would stay buffered and
+                                    // phase-shift all subsequent WS frames. Close on timeout/error
+                                    // and fall back cleanly to HTTP POST.
                                     if let Some(mut c) = ws_conn.take() {
                                         c.close();
                                     }
@@ -745,6 +795,7 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
                 match ws_response {
                     Some(resp) => Ok(resp),
                     None => {
+                        ack_outbox = true;
                         let headers: Vec<(&str, &str)> = if secret.is_empty() {
                             vec![]
                         } else {
@@ -854,8 +905,8 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
                 started.elapsed().as_secs_f64(),
             );
         }
-        // Only a 200 acknowledges the exact prefix this poll carried.
-        {
+        // Only a confirmed 200 reply acknowledges the exact prefix this poll carried.
+        if ack_outbox {
             let mut inner = runtime.lock();
             inner.results.acknowledge(out_results.len());
             inner.streams.acknowledge(out_streams.len());
@@ -997,7 +1048,10 @@ fn ws_reply_to_http_response(body_val: Value) -> http::Response {
         .get("error")
         .and_then(|e| e.as_str().or_else(|| e.get("code").and_then(Value::as_str)));
     let explicit_false = body_val.get("ok").and_then(Value::as_bool) == Some(false);
-    let status = if err_code == Some("bridge_auth_required") {
+    let status = if matches!(
+        err_code,
+        Some("bridge_auth_required" | "Authentication required")
+    ) {
         401
     } else if err_code.is_some_and(|code| TERMINAL_REFUSALS.contains(&code)) {
         409
@@ -1076,6 +1130,12 @@ mod tests {
             &json!({"error": "bridge_auth_required"})
         ));
         assert!(is_tofu_error_envelope(
+            &json!({"error": "Authentication required"})
+        ));
+        assert!(is_tofu_error_envelope(
+            &json!({"ok": false, "error": {"code": "bridge_auth_required"}})
+        ));
+        assert!(is_tofu_error_envelope(
             &json!({"ok": false, "error": {"code": "x"}})
         ));
         assert!(!is_tofu_error_envelope(&json!({"error": "Unauthorized"})));
@@ -1085,6 +1145,46 @@ mod tests {
         assert!(!is_tofu_error_envelope(&json!({"ok": true})));
         assert!(!is_tofu_error_envelope(&json!("not a dict")));
         assert!(!is_tofu_error_envelope(&Value::Null));
+    }
+
+    #[test]
+    fn ws_ack_correlation_handles_seq_match_mismatch_and_legacy_push_races() {
+        // Explicit matching ack_seq authorizes outbox ACK.
+        assert_eq!(
+            ws_should_ack_outbox(&json!({"ack_seq": 7, "commands": [{"id": "c1"}]}), 7, true),
+            Ok(true)
+        );
+        // Mismatched ack_seq signals protocol desync so caller closes WS without ACKing.
+        assert!(ws_should_ack_outbox(&json!({"ack_seq": 6, "commands": []}), 7, true).is_err());
+        assert!(ws_should_ack_outbox(&json!({"ack_seq": 8, "commands": []}), 7, false).is_err());
+        // Legacy server with explicit results_acked authorizes ACK.
+        assert_eq!(
+            ws_should_ack_outbox(
+                &json!({"results_acked": 1, "commands": [{"id": "c1"}]}),
+                3,
+                true
+            ),
+            Ok(true)
+        );
+        // Explicit async push never acknowledges pending outbox items.
+        assert_eq!(
+            ws_should_ack_outbox(&json!({"push": true, "commands": []}), 3, true),
+            Ok(false)
+        );
+        // Legacy server without ack_seq or results_acked: empty reply acks outbox,
+        // while a command-bearing frame that could be an unsolicited 25ms push preserves outbox.
+        assert_eq!(
+            ws_should_ack_outbox(&json!({"commands": []}), 3, true),
+            Ok(true)
+        );
+        assert_eq!(
+            ws_should_ack_outbox(&json!({"commands": [{"id": "c1"}]}), 3, true),
+            Ok(false)
+        );
+        assert_eq!(
+            ws_should_ack_outbox(&json!({"commands": [{"id": "c1"}]}), 3, false),
+            Ok(true)
+        );
     }
 
     #[test]

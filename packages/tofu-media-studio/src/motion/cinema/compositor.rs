@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -42,6 +42,7 @@ use super::image_ops::{
     glyph_5x7, load_rgb_f32, resize_rgb, save_rgb_f32, warp_scale_offset, zoom_about, GrayF32,
     RgbF32,
 };
+use super::process_utils::UniqueTempFile;
 use super::score::{compute_audio_qa, load_audio_file, mix_narration_with_bgm, srt_to_vtt};
 use super::typography::{
     build_credit_watermark_html, build_curved_title_html_styled, build_lower_third_html,
@@ -53,20 +54,6 @@ use super::{
     format_bounded_stderr, run_command_bounded, run_command_with_stdin_bounded,
     MEDIA_PROBE_TIMEOUT, MEDIA_RENDER_TIMEOUT, PIPE_CAPTURE_MAX_BYTES,
 };
-
-struct TempFileGuard(PathBuf);
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self(path)
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 
 struct ShotArcModel {
     anchor: DetectedAnchor,
@@ -425,23 +412,58 @@ pub(super) struct FrameRate {
 
 impl FrameRate {
     /// Pick the closest rate accepted unchanged by FFmpeg's av_parse_video_rate.
-    /// Validated cutlists are at least 1 fps, so bounding the numerator also
-    /// bounds the denominator. Keep the full input precision for rates like 30000/1001.
+    /// Bounds both numerator and denominator to `AV_PARSE_VIDEO_RATE_MAX`, handles
+    /// sub-1fps positive rates cleanly without division by zero, and defaults
+    /// non-finite or non-positive inputs safely to `1/1`.
     pub(super) fn from_fps(fps: f64) -> Self {
         const AV_PARSE_VIDEO_RATE_MAX: u64 = 1_001_000;
+        if !fps.is_finite() || fps <= 0.0 {
+            return Self { num: 1, den: 1 };
+        }
+        if fps >= AV_PARSE_VIDEO_RATE_MAX as f64 {
+            return Self {
+                num: AV_PARSE_VIDEO_RATE_MAX,
+                den: 1,
+            };
+        }
+        if fps <= 1.0 / AV_PARSE_VIDEO_RATE_MAX as f64 {
+            return Self {
+                num: 1,
+                den: AV_PARSE_VIDEO_RATE_MAX,
+            };
+        }
         let mut prev = Self { num: 0, den: 1 };
         let mut rate = Self { num: 1, den: 0 };
         let mut remaining = fps;
         loop {
-            // Continued fractions. At the limit compare the last convergent
-            // with the largest intermediate fraction that still fits.
+            // Continued fractions. Guard zero num/den on the first convergent
+            // (where rate = 1/0 or 0/1 for sub-1fps rates) and bound both terms.
             let whole = remaining.floor() as u64;
-            let step = whole.min((AV_PARSE_VIDEO_RATE_MAX - prev.num) / rate.num);
+            let max_by_num = AV_PARSE_VIDEO_RATE_MAX
+                .saturating_sub(prev.num)
+                .checked_div(rate.num)
+                .unwrap_or(u64::MAX);
+            let max_by_den = AV_PARSE_VIDEO_RATE_MAX
+                .saturating_sub(prev.den)
+                .checked_div(rate.den)
+                .unwrap_or(u64::MAX);
+            let step = whole.min(max_by_num).min(max_by_den);
             let next = Self {
-                num: prev.num + step * rate.num,
-                den: prev.den + step * rate.den,
+                num: prev.num.saturating_add(step.saturating_mul(rate.num)),
+                den: prev.den.saturating_add(step.saturating_mul(rate.den)),
             };
             if step < whole {
+                let rate_valid = rate.num > 0 && rate.den > 0;
+                let next_valid = next.num > 0 && next.den > 0;
+                if !rate_valid && next_valid {
+                    return next;
+                }
+                if rate_valid && !next_valid {
+                    return rate;
+                }
+                if !rate_valid && !next_valid {
+                    return Self { num: 1, den: 1 };
+                }
                 let error = |r: Self| (r.num as f64 / r.den as f64 - fps).abs();
                 return if error(rate) <= error(next) {
                     rate
@@ -449,12 +471,19 @@ impl FrameRate {
                     next
                 };
             }
-            if remaining.fract() == 0.0 {
-                return next;
+            let frac = remaining.fract();
+            if frac == 0.0 || !frac.recip().is_finite() {
+                return if next.num > 0 && next.den > 0 {
+                    next
+                } else if rate.num > 0 && rate.den > 0 {
+                    rate
+                } else {
+                    Self { num: 1, den: 1 }
+                };
             }
             prev = rate;
             rate = next;
-            remaining = remaining.fract().recip();
+            remaining = frac.recip();
         }
     }
 
@@ -1261,11 +1290,39 @@ fn publish_companion_vtt(subtitle_src: &Path, out_mp4: &Path) -> io::Result<std:
     Ok(vtt_path)
 }
 
-fn escape_ffmpeg_filter_path(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('\\', "/")
-        .replace(':', "\\:")
-        .replace('\'', "\\'")
+/// Escape a filesystem path for FFmpeg's two-level filtergraph parser (`av_get_token`)
+/// without outer single quotes (which `av_get_token` breaks on `\'`, enabling filtergraph
+/// injection). Level 1 escapes `av_opt_set_from_string` delimiters (`\`, `'`, `:`, `=`,
+/// whitespace); Level 2 escapes `avfilter_graph_parse2` delimiters (`\`, `'`, `,`, `;`,
+/// `[`, `]`, whitespace).
+fn escape_ffmpeg_filter_path(path: &Path) -> io::Result<String> {
+    let raw = path.to_string_lossy();
+    if raw.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "subtitle path contains control characters forbidden in FFmpeg filtergraph",
+        ));
+    }
+    #[cfg(windows)]
+    let normalized = raw.replace('\\', "/");
+    #[cfg(not(windows))]
+    let normalized = raw.as_ref();
+
+    let mut lvl1 = String::with_capacity(normalized.len() + 8);
+    for ch in normalized.chars() {
+        if matches!(ch, '\\' | '\'' | ':' | '=') || ch.is_ascii_whitespace() {
+            lvl1.push('\\');
+        }
+        lvl1.push(ch);
+    }
+    let mut lvl2 = String::with_capacity(lvl1.len() + 8);
+    for ch in lvl1.chars() {
+        if matches!(ch, '\\' | '\'' | ',' | ';' | '[' | ']') || ch.is_ascii_whitespace() {
+            lvl2.push('\\');
+        }
+        lvl2.push(ch);
+    }
+    Ok(lvl2)
 }
 
 /// Probe a rendered MP4 with `ffprobe` to verify video + audio stream presence,
@@ -1461,7 +1518,7 @@ pub fn render_cutlist_video_with_rasterizer(
     }
 
     let expected_duration_s = cutlist.total_frames() as f64 / cutlist.fps.max(1.0);
-    let mut temp_mix_wav: Option<TempFileGuard> = None;
+    let mut temp_mix_wav: Option<UniqueTempFile> = None;
     let mut audio_qa: Option<Value> = None;
 
     let resolved_audio = if let Some(a) = cutlist
@@ -1486,8 +1543,14 @@ pub fn render_cutlist_video_with_rasterizer(
             .filter(|s| !s.trim().is_empty())
             .map(|p| resolve_rel(base_dir, p));
         if narr.is_some() || bgm.is_some() {
-            let mix_path = out_mp4.with_extension("mix.tmp.wav");
-            temp_mix_wav = Some(TempFileGuard::new(mix_path.clone()));
+            let parent = out_mp4.parent().unwrap_or_else(|| Path::new("."));
+            let stem = out_mp4
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("cinema");
+            let temp = UniqueTempFile::create(parent, &format!("{stem}_mix"), "wav")?;
+            let mix_path = temp.path().to_path_buf();
+            temp_mix_wav = Some(temp);
             let mix_receipt = mix_narration_with_bgm(
                 narr.as_deref(),
                 bgm.as_deref(),
@@ -1537,8 +1600,8 @@ pub fn render_cutlist_video_with_rasterizer(
     if cutlist.burn_subtitles && !overlays.has_vector_subtitles() {
         if let Some(sub) = &resolved_sub {
             if sub.is_file() {
-                let escaped = escape_ffmpeg_filter_path(sub);
-                cmd.args(["-vf", &format!("subtitles='{escaped}'")]);
+                let escaped = escape_ffmpeg_filter_path(sub)?;
+                cmd.args(["-vf", &format!("subtitles=filename={escaped}")]);
             }
         }
     }
@@ -1639,7 +1702,12 @@ pub fn render_cutlist_video_with_rasterizer(
         save_rgb_f32(&grid, sheet_path, 90)?;
     }
 
-    let ffprobe = super::resolve_binary(None, "TOFU_FFPROBE_PATH", "ffprobe")
+    let sibling_ffprobe = ffmpeg
+        .parent()
+        .map(|d| d.join("ffprobe"))
+        .filter(|p| p.is_file());
+    let ffprobe = sibling_ffprobe
+        .or_else(|| super::resolve_binary(None, "TOFU_FFPROBE_PATH", "ffprobe"))
         .or_else(|| super::resolve_binary(None, "TOFU_FFPROBE", "ffprobe"));
     let av_qa = probe_av_qa(
         ffprobe.as_deref(),
@@ -1707,7 +1775,7 @@ pub fn mux_av_video(
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
 
-    let mut temp_mix: Option<TempFileGuard> = None;
+    let mut temp_mix: Option<UniqueTempFile> = None;
     let mut audio_qa: Option<Value> = None;
 
     let effective_audio = if let Some(ap) = audio_path {
@@ -1716,8 +1784,14 @@ pub fn mux_av_video(
         }
         Some(ap.to_path_buf())
     } else if narration_path.is_some() || bgm_path.is_some() {
-        let mix_path = out_mp4.with_extension("mux_mix.tmp.wav");
-        temp_mix = Some(TempFileGuard::new(mix_path.clone()));
+        let parent = out_mp4.parent().unwrap_or_else(|| Path::new("."));
+        let stem = out_mp4
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("cinema");
+        let temp = UniqueTempFile::create(parent, &format!("{stem}_mux_mix"), "wav")?;
+        let mix_path = temp.path().to_path_buf();
+        temp_mix = Some(temp);
         let mix_receipt = mix_narration_with_bgm(
             narration_path,
             bgm_path,
@@ -1746,10 +1820,10 @@ pub fn mux_av_video(
     }
     if burn_subtitles {
         if let Some(sp) = subtitle_path.filter(|p| p.is_file()) {
-            let escaped = escape_ffmpeg_filter_path(sp);
+            let escaped = escape_ffmpeg_filter_path(sp)?;
             cmd.args([
                 "-vf",
-                &format!("subtitles='{escaped}'"),
+                &format!("subtitles=filename={escaped}"),
                 "-c:v",
                 "libx264",
                 "-crf",
@@ -1815,560 +1889,5 @@ pub fn mux_av_video(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn directory_preview_retains_only_the_requested_source_frame() {
-        let dir = std::env::temp_dir().join(format!("cinema-sequence-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        for (name, value) in [("02.png", 230), ("00.jpg", 10), ("01.PNG", 120)] {
-            image::RgbImage::from_pixel(16, 8, image::Rgb([value; 3]))
-                .save(dir.join(name))
-                .unwrap();
-        }
-        let cutlist: CinemaCutList = serde_json::from_value(json!({
-            "version": 1, "shots": [{"id": "a", "modality": "frames", "source_path": ".", "frames": 3}]
-        }))
-        .unwrap();
-        let load = |selection| {
-            let source =
-                load_shot_source(&cutlist.shots[0], &dir, None, &cutlist, selection).unwrap();
-            let LoadedShotSource::Sequence(frames) = source else {
-                panic!("expected frame sequence");
-            };
-            frames
-        };
-        let all = load(VideoFrames::All);
-        assert_eq!(all.len(), 3);
-        assert_eq!(all[1].to_raw_rgb24()[0], 120);
-        assert_eq!(all[2].to_raw_rgb24()[0], 230);
-        for index in [0, 1, usize::MAX] {
-            let selected = load(VideoFrames::One(index));
-            assert_eq!(selected.len(), 1);
-            assert_eq!(selected[0].data, all[index.min(2)].data);
-        }
-        assert!(load(VideoFrames::ValidateOnly).is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn dense_and_rescaled_overlays_keep_the_full_raster() {
-        let mut layer = RgbaLayer {
-            width: 64,
-            height: 64,
-            data: vec![255; 64 * 64 * 4],
-        };
-        assert!(matches!(
-            layer.clone().prepare(64, 64),
-            PreparedLayer::Full(_)
-        ));
-        layer.data[4..].fill(0);
-        let scaled = layer.prepare(128, 128);
-        let mut frame = RgbF32::zeros(128, 128);
-        scaled.composite_onto(&mut frame, 1.0);
-        assert_eq!(frame.get(1, 1), [1.0; 3]);
-        assert_eq!(frame.get(2, 1), [0.0; 3]);
-    }
-
-    #[test]
-    fn prepared_typography_keeps_only_the_painted_span_of_each_row() {
-        let cutlist: CinemaCutList = serde_json::from_value(json!({
-            "version": 1, "width": 64, "height": 64,
-            "shots": [{"id": "a", "modality": "still", "source_path": "a.png", "frames": 24}],
-            "lower_thirds": [{"title": "Test", "start_frame": 0, "end_frame": 24}]
-        }))
-        .unwrap();
-        let mut image = image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 255, 255, 0]));
-        image.put_pixel(37, 48, image::Rgba([0, 255, 0, 1]));
-        image.put_pixel(38, 48, image::Rgba([255, 0, 0, 255]));
-        image.put_pixel(63, 63, image::Rgba([0, 0, 255, 128]));
-        let mut png = std::io::Cursor::new(Vec::new());
-        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let overlays = prebuild_typography_overlays(
-            &cutlist,
-            FrameRate::from_fps(cutlist.fps),
-            &BTreeMap::new(),
-            None,
-            Some(&|_| Ok(vec![png.get_ref().clone()])),
-        );
-        let layer = &overlays.lower_thirds[0].1;
-        let mut frame = RgbF32::zeros(64, 64);
-        layer.composite_onto(&mut frame, 0.5);
-        let mut expected = RgbF32::zeros(64, 64);
-        expected.set(37, 48, [0.0, 0.5 / 255.0, 0.0]);
-        expected.set(38, 48, [0.5, 0.0, 0.0]);
-        expected.set(63, 63, [0.0, 0.0, 64.0 / 255.0]);
-        assert_eq!(frame.data, expected.data);
-        let PreparedLayer::Rows { spans, rgba } = layer else {
-            panic!("sparse overlay should use painted rows");
-        };
-        assert_eq!(spans.len(), 2);
-        assert_eq!(rgba.len(), 3 * 4);
-    }
-
-    #[test]
-    fn webvtt_and_ffmpeg_distinguish_ntsc_from_its_six_decimal_approximation() {
-        let ntsc = FrameRate::from_fps(30_000.0 / 1001.0);
-        let decimal = FrameRate::from_fps(29.970030);
-        assert_eq!(ntsc.ffmpeg_arg(), "30000/1001");
-        assert_eq!(decimal.ffmpeg_arg(), "979001/32666");
-
-        let cue = "WEBVTT\n\n00:00:01.001 --> 00:00:02.002\nCaption";
-        assert_eq!(parse_subtitle_cues(cue, ntsc)[0].0, 30..60);
-        assert_eq!(parse_subtitle_cues(cue, decimal)[0].0, 31..61);
-    }
-
-    #[test]
-    fn burned_subtitles_switch_on_the_cue_boundary_during_a_crossfade() {
-        assert_cue_switch(25.0, 41, "00:00:01,640", "00:00:01,720");
-        assert_cue_switch(23.6, 354, "00:00:15,000", "00:00:15,080");
-        assert_cue_switch(23.6, 355, "00:00:15,001", "00:00:15,085");
-        assert_cue_switch(30_000.0 / 1001.0, 30, "00:00:01,001", "00:00:01,060");
-        // FFmpeg can represent 23.123456 exactly but reduces 23.600001 to 118/5.
-        assert_cue_switch(23.123456, 361_304, "04:20:25,000", "04:20:25,080");
-        assert_cue_switch(23.600001, 354, "00:00:15,000", "00:00:15,080");
-    }
-
-    fn assert_cue_switch(fps: f64, cut: usize, boundary: &str, end: &str) {
-        let cutlist: CinemaCutList = serde_json::from_value(json!({
-            "version": 1, "fps": fps, "width": 2, "height": 2, "grade": {"enabled": false},
-            "burn_subtitles": true,
-            "shots": [
-                {"id": "a", "modality": "still", "source_path": "a.png", "frames": cut},
-                {"id": "b", "modality": "still", "source_path": "b.png", "frames": 4,
-                 "transition": "crossfade", "transition_frames": 2}
-            ]
-        }))
-        .unwrap();
-        let source = LoadedShotSource::SinglePlate(RgbF32::zeros(2, 2));
-        // The adjacent cues paint different pixels across the cut.
-        let cues = parse_subtitle_cues(
-            &format!("1\n00:00:00,000 --> {boundary}\nLeft\n\n2\n{boundary} --> {end}\nRight"),
-            FrameRate::from_fps(cutlist.fps),
-        );
-        assert_eq!(cues.len(), 2);
-        let pixel = |index: usize, rgba: [u8; 4]| {
-            let mut data = vec![0; 16];
-            data[index * 4..index * 4 + 4].copy_from_slice(&rgba);
-            RgbaLayer {
-                width: 2,
-                height: 2,
-                data,
-            }
-            .prepare(2, 2)
-        };
-        let mut overlays = PreRenderedOverlays::empty();
-        overlays.subtitle_cues = vec![
-            (cues[0].0.clone(), pixel(0, [255, 0, 0, 255])),
-            (cues[1].0.clone(), pixel(1, [0, 255, 0, 255])),
-        ];
-        overlays.lower_thirds.push((
-            LowerThirdSpec {
-                title: "Outgoing".into(),
-                subtitle: None,
-                start_frame: cut - 1,
-                end_frame: cut,
-                accent_hex: None,
-            },
-            pixel(2, [0, 0, 255, 255]),
-        ));
-        let mut transition_tail = None;
-        let mut render = |shot: &CutShot, shot_idx, local, global| {
-            let arc = ShotArcModel::from_lock(None, &cutlist, shot);
-            render_single_shot_frame(
-                &source,
-                shot,
-                shot_idx,
-                local,
-                global,
-                &cutlist,
-                &arc,
-                false,
-                &overlays,
-                &mut transition_tail,
-            )
-            .into_owned()
-        };
-        let tail = render(&cutlist.shots[0], 0, cut - 1, cut - 1);
-        assert_eq!(tail.get(0, 0), [1.0, 0.0, 0.0]);
-        assert_eq!(tail.get(0, 1), [0.0, 0.0, 1.0]);
-        for local in 0..=2 {
-            let frame = render(&cutlist.shots[1], 1, local, cut + local);
-            assert_eq!(
-                frame.get(0, 0),
-                [0.0; 3],
-                "expired cue at frame {} ({fps} fps)",
-                cut + local
-            );
-            assert_eq!(frame.get(1, 0)[1], if local < 2 { 1.0 } else { 0.0 });
-            assert_eq!(frame.get(0, 1), [0.0; 3], "expired lower third");
-        }
-    }
-
-    #[test]
-    fn temp_file_guard_removes_file_on_early_error_and_drop() {
-        let dir = std::env::temp_dir().join(format!(
-            "tofu-cinema-temp-file-guard-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let path = dir.join("scratch.tmp.wav");
-        let result: io::Result<()> = (|| {
-            let _guard = TempFileGuard::new(path.clone());
-            std::fs::write(&path, b"tmp")?;
-            assert!(path.exists());
-            Err(io::Error::other("early failure"))
-        })();
-        assert!(result.is_err());
-        assert!(
-            !path.exists(),
-            "TempFileGuard must remove file on early return"
-        );
-        // Dropping a guard for an already-absent file must be a harmless no-op.
-        drop(TempFileGuard::new(path));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-#[cfg(all(test, unix))]
-mod bounded_exec_tests {
-    use super::*;
-    use crate::motion::cinema::bounded_command_tests::{make_temp_dir, write_script};
-    use std::time::Duration;
-
-    fn write_solid_png(path: &Path, width: u32, height: u32) {
-        let img = image::RgbImage::from_pixel(width, height, image::Rgb([12, 34, 56]));
-        img.save(path).expect("save png");
-    }
-
-    fn write_silent_wav(path: &Path, samples: u32) {
-        let data_bytes = samples * 2;
-        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
-        wav.extend_from_slice(b"WAVE");
-        wav.extend_from_slice(b"fmt ");
-        wav.extend_from_slice(&16u32.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes());
-        wav.extend_from_slice(&48_000u32.to_le_bytes());
-        wav.extend_from_slice(&96_000u32.to_le_bytes());
-        wav.extend_from_slice(&2u16.to_le_bytes());
-        wav.extend_from_slice(&16u16.to_le_bytes());
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&data_bytes.to_le_bytes());
-        wav.resize(44 + data_bytes as usize, 0);
-        std::fs::write(path, wav).expect("write wav");
-    }
-
-    fn kill_pidfile(pidfile: &Path) {
-        if let Ok(raw) = std::fs::read_to_string(pidfile) {
-            let pid = raw.trim();
-            if !pid.is_empty() {
-                let _ = Command::new("kill").args(["-9", pid]).status();
-            }
-        }
-    }
-
-    fn pidfile_alive(pidfile: &Path) -> Option<(String, bool)> {
-        let raw = std::fs::read_to_string(pidfile).ok()?;
-        let pid = raw.trim().to_string();
-        if pid.is_empty() {
-            return None;
-        }
-        let alive = Command::new("kill")
-            .args(["-0", &pid])
-            .status()
-            .is_ok_and(|s| s.success());
-        Some((pid, alive))
-    }
-
-    #[test]
-    fn probe_av_qa_times_out_hung_stub_ffprobe() {
-        let dir = make_temp_dir("compositor-probe-timeout");
-        let script = dir.join("ffprobe");
-        let pidfile = dir.join("probe.pid");
-        let mp4 = dir.join("sample.mp4");
-        std::fs::write(&mp4, b"mp4!").expect("write dummy mp4");
-        write_script(
-            &script,
-            &format!(
-                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec sleep 5\n",
-                pidfile.display()
-            ),
-        );
-        let script_c = script.clone();
-        let mp4_c = mp4.clone();
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let handle = std::thread::spawn(move || {
-            let _ = tx.send(probe_av_qa_bounded(
-                Some(&script_c),
-                &mp4_c,
-                1.0,
-                false,
-                Duration::from_millis(80),
-            ));
-        });
-        let val = match rx.recv_timeout(Duration::from_millis(1200)) {
-            Ok(val) => {
-                let _ = handle.join();
-                val
-            }
-            Err(_) => {
-                kill_pidfile(&pidfile);
-                let _ = handle.join();
-                let _ = std::fs::remove_dir_all(&dir);
-                panic!("probe_av_qa did not time out hung stub ffprobe promptly");
-            }
-        };
-        assert_eq!(val["ok"], json!(false), "val={val}");
-        assert_eq!(val["probed"], json!(false), "val={val}");
-        assert_eq!(val["timed_out"], json!(true), "val={val}");
-        if let Some((pid, alive)) = pidfile_alive(&pidfile) {
-            if alive {
-                kill_pidfile(&pidfile);
-            }
-            assert!(!alive, "hung ffprobe pid {pid} survived timeout");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn render_cutlist_video_handles_simultaneous_stdin_and_stderr_without_deadlock() {
-        let dir = make_temp_dir("compositor-cutlist-deadlock");
-        let plate = dir.join("plate.png");
-        let script = dir.join("ffmpeg");
-        let pidfile = dir.join("ffmpeg.pid");
-        let lenfile = dir.join("stdin.len");
-        let out_mp4 = dir.join("out.mp4");
-        write_solid_png(&plate, 160, 160);
-        write_script(
-            &script,
-            &format!(
-                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\n(dd if=/dev/zero bs=4096 count=72 2>/dev/null) >&2\nwc -c > '{}'\nprintf 'fake' > '{}'\n",
-                pidfile.display(),
-                lenfile.display(),
-                out_mp4.display()
-            ),
-        );
-        let cutlist: CinemaCutList = serde_json::from_value(json!({
-            "version": 1,
-            "width": 160,
-            "height": 160,
-            "fps": 24.0,
-            "grade": {"enabled": false},
-            "shots": [{"id": "s1", "modality": "still", "source_path": "plate.png", "frames": 4}]
-        }))
-        .expect("cutlist");
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let script_c = script.clone();
-        let dir_c = dir.clone();
-        let out_c = out_mp4.clone();
-        let handle = std::thread::spawn(move || {
-            let _ = tx.send(render_cutlist_video(
-                &script_c,
-                &cutlist,
-                &BTreeMap::new(),
-                &dir_c,
-                &out_c,
-                None,
-                18,
-            ));
-        });
-        let res = match rx.recv_timeout(Duration::from_millis(4000)) {
-            Ok(res) => {
-                let _ = handle.join();
-                res
-            }
-            Err(_) => {
-                kill_pidfile(&pidfile);
-                let _ = handle.join();
-                let _ = std::fs::remove_dir_all(&dir);
-                panic!("render_cutlist_video deadlocked on simultaneous stdin and stderr");
-            }
-        };
-        if let Err(ref err) = res {
-            assert!(
-                err.to_string().contains("post-render av_qa failed"),
-                "unexpected render_cutlist_video error: {err}"
-            );
-        }
-        let received = std::fs::read_to_string(&lenfile)
-            .expect("stdin len file")
-            .trim()
-            .parse::<usize>()
-            .expect("parse stdin len");
-        assert_eq!(received, 160 * 160 * 3 * 4);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn render_cutlist_video_broken_pipe_includes_ffmpeg_stderr() {
-        let dir = make_temp_dir("compositor-cutlist-broken-pipe");
-        let plate = dir.join("plate.png");
-        let script = dir.join("ffmpeg");
-        let out_mp4 = dir.join("out.mp4");
-        write_solid_png(&plate, 160, 160);
-        write_script(
-            &script,
-            "#!/bin/sh\necho 'synthetic-codec-failure' >&2\nexit 1\n",
-        );
-        let cutlist: CinemaCutList = serde_json::from_value(json!({
-            "version": 1,
-            "width": 160,
-            "height": 160,
-            "fps": 24.0,
-            "grade": {"enabled": false},
-            "shots": [{"id": "s1", "modality": "still", "source_path": "plate.png", "frames": 4}]
-        }))
-        .expect("cutlist");
-        let err = render_cutlist_video(
-            &script,
-            &cutlist,
-            &BTreeMap::new(),
-            &dir,
-            &out_mp4,
-            None,
-            18,
-        )
-        .expect_err("early-exiting ffmpeg must fail");
-        assert!(
-            err.to_string().contains("synthetic-codec-failure"),
-            "expected stderr in error, got: {err}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn render_cutlist_video_early_error_cleans_up_temp_mix_and_child() {
-        let dir = make_temp_dir("compositor-cutlist-early-err");
-        let plate = dir.join("plate.png");
-        let wav = dir.join("narr.wav");
-        let script = dir.join("ffmpeg");
-        let pidfile = dir.join("ffmpeg.pid");
-        let out_mp4 = dir.join("out.mp4");
-        let mix_path = out_mp4.with_extension("mix.tmp.wav");
-        write_solid_png(&plate, 2, 2);
-        write_silent_wav(&wav, 4800);
-        write_script(
-            &script,
-            &format!(
-                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec sleep 5\n",
-                pidfile.display()
-            ),
-        );
-        let cutlist: CinemaCutList = serde_json::from_value(json!({
-            "version": 1,
-            "width": 2,
-            "height": 2,
-            "fps": 24.0,
-            "grade": {"enabled": false},
-            "narration_path": "narr.wav",
-            "shots": [
-                {"id": "s1", "modality": "still", "source_path": "plate.png", "frames": 1},
-                {"id": "s2", "modality": "still", "source_path": "missing.png", "frames": 1}
-            ]
-        }))
-        .expect("cutlist");
-        let err = render_cutlist_video(
-            &script,
-            &cutlist,
-            &BTreeMap::new(),
-            &dir,
-            &out_mp4,
-            None,
-            18,
-        )
-        .expect_err("missing second shot must fail");
-        let err_msg = err.to_string();
-        assert!(
-            err_msg.contains("cannot open image")
-                || err_msg.contains("No such file")
-                || err_msg.contains("missing.png")
-                || err.kind() == io::ErrorKind::NotFound,
-            "unexpected error: {err}"
-        );
-        let mix_exists = mix_path.exists();
-        let child_status = pidfile_alive(&pidfile);
-        if matches!(child_status, Some((_, true))) {
-            kill_pidfile(&pidfile);
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(!mix_exists, "temp mix wav leaked on early error");
-        if let Some((pid, alive)) = child_status {
-            assert!(!alive, "ffmpeg child pid {pid} leaked on early error");
-        }
-    }
-
-    #[test]
-    fn mux_av_video_spawn_error_removes_temp_mix() {
-        let dir = make_temp_dir("compositor-mux-spawn-err");
-        let video = dir.join("in.mp4");
-        let wav = dir.join("narr.wav");
-        let out_mp4 = dir.join("out.mp4");
-        let mix_path = out_mp4.with_extension("mux_mix.tmp.wav");
-        let missing_ffmpeg = dir.join("no-such-ffmpeg");
-        std::fs::write(&video, b"mp4!").expect("write dummy video");
-        write_silent_wav(&wav, 4800);
-        let err = mux_av_video(
-            &missing_ffmpeg,
-            None,
-            &video,
-            None,
-            Some(&wav),
-            None,
-            -12.0,
-            -10.0,
-            None,
-            false,
-            &out_mp4,
-            &dir,
-        )
-        .expect_err("missing ffmpeg must fail");
-        assert_eq!(err.kind(), io::ErrorKind::NotFound, "err={err}");
-        let mix_exists = mix_path.exists();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(!mix_exists, "mux temp mix wav leaked on spawn error");
-    }
-
-    #[test]
-    fn probe_av_qa_caps_oversized_stdout_and_stderr() {
-        let dir = make_temp_dir("compositor-probe-caps");
-        let mp4 = dir.join("sample.mp4");
-        std::fs::write(&mp4, b"mp4!").expect("write dummy mp4");
-
-        let big_stdout = dir.join("ffprobe-stdout");
-        write_script(
-            &big_stdout,
-            "#!/bin/sh\ndd if=/dev/zero bs=4096 count=140 2>/dev/null\n",
-        );
-        let out_val =
-            probe_av_qa_bounded(Some(&big_stdout), &mp4, 1.0, false, Duration::from_secs(5));
-        assert_eq!(out_val["ok"], json!(false), "out_val={out_val}");
-        assert!(
-            out_val["error"]
-                .as_str()
-                .is_some_and(|msg| msg.contains("byte limit")),
-            "out_val={out_val}"
-        );
-
-        let big_stderr = dir.join("ffprobe-stderr");
-        write_script(
-            &big_stderr,
-            "#!/bin/sh\n(dd if=/dev/zero bs=4096 count=140 2>/dev/null) >&2\nexit 1\n",
-        );
-        let err_val =
-            probe_av_qa_bounded(Some(&big_stderr), &mp4, 1.0, false, Duration::from_secs(5));
-        assert_eq!(err_val["ok"], json!(false), "err_val={err_val}");
-        assert!(
-            err_val["error"]
-                .as_str()
-                .is_some_and(|msg| msg.ends_with("[truncated]")),
-            "err_val={err_val}"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "compositor_tests.rs"]
+mod tests;

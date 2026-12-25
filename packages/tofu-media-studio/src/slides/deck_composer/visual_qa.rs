@@ -16,6 +16,7 @@ use super::primitives::inline_local_page_images;
 use crate::common::{py_str_or_empty, RpcError, RpcResult};
 use crate::slides::author::visible_text_values;
 use crate::slides::figure_pptx::{embed_pptd_figure_into_slide, scene_to_pptd_elements};
+use crate::slides::html_sanitize::sanitize_hex_color_strict;
 use crate::slides::layout_qa::{
     analyze_page_measurement, apply_relayout, heading_ids, line_break_repairs, relayout_repairs,
     MEASURE_JS,
@@ -46,9 +47,8 @@ fn prepare_slide_diagram_html(
     let color_of = |k: &str, def: &str| -> String {
         cols.and_then(|m| m.get(k))
             .and_then(Value::as_str)
-            .filter(|s| s.starts_with('#'))
-            .unwrap_or(def)
-            .to_string()
+            .map(|s| sanitize_hex_color_strict(s, def))
+            .unwrap_or_else(|| sanitize_hex_color_strict(def, "#000000"))
     };
     let bg = color_of("bg", "#FFFFFF");
     let ink = color_of("ink", "#1E293B");
@@ -89,9 +89,8 @@ fn theme_to_palette_tokens(theme: &Value) -> PaletteTokens {
     let get = |k: &str, def: &str| {
         cols.and_then(|m| m.get(k))
             .and_then(Value::as_str)
-            .filter(|s| s.starts_with('#'))
-            .unwrap_or(def)
-            .to_string()
+            .map(|s| sanitize_hex_color_strict(s, def))
+            .unwrap_or_else(|| sanitize_hex_color_strict(def, "#000000"))
     };
     PaletteTokens {
         bg: get("bg", "#FFFFFF"),
@@ -246,9 +245,36 @@ pub fn run_deck_cdp_layout_qa_and_repair(
             "pages": [],
         });
     };
+    run_deck_cdp_layout_qa_with_chromium(&chromium, deck, deck_root, auto_repair, source_evidence)
+}
 
-    let width = deck["width"].as_i64().unwrap_or(1280).max(320) as u32;
-    let height = deck["height"].as_i64().unwrap_or(720).max(240) as u32;
+fn run_deck_cdp_layout_qa_with_chromium(
+    chromium: &Path,
+    deck: &mut Value,
+    deck_root: &str,
+    auto_repair: bool,
+    source_evidence: Option<&str>,
+) -> Value {
+    let width = deck["width"]
+        .as_i64()
+        .or_else(|| {
+            deck.get("size")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_i64)
+        })
+        .unwrap_or(1280)
+        .max(320) as u32;
+    let height = deck["height"]
+        .as_i64()
+        .or_else(|| {
+            deck.get("size")
+                .and_then(Value::as_array)
+                .and_then(|a| a.get(1))
+                .and_then(Value::as_i64)
+        })
+        .unwrap_or(720)
+        .max(240) as u32;
     let theme = deck.get("theme").cloned().unwrap_or_else(|| json!({}));
     let pages_len = deck
         .get("pages")
@@ -306,16 +332,20 @@ pub fn run_deck_cdp_layout_qa_and_repair(
 
     let all_indices: Vec<usize> = (0..pages_len).collect();
     let initial_jobs = build_jobs(deck, &all_indices);
-    let Ok(mut outcomes) = execute_canvas_batch(&chromium, &initial_jobs) else {
-        return json!({
-            "active": false,
-            "ok": true,
-            "skipped_reason": "cdp_execution_failed",
-            "pages_measured": 0,
-            "total_findings": 0,
-            "auto_repaired_pages": [],
-            "pages": [],
-        });
+    let mut outcomes = match execute_canvas_batch(chromium, &initial_jobs) {
+        Ok(outcomes) => outcomes,
+        Err(err) => {
+            return json!({
+                "active": false,
+                "ok": false,
+                "skipped_reason": "cdp_execution_failed",
+                "error": err.to_string(),
+                "pages_measured": 0,
+                "total_findings": 0,
+                "auto_repaired_pages": [],
+                "pages": [],
+            });
+        }
     };
 
     let analyze_one =
@@ -389,7 +419,7 @@ pub fn run_deck_cdp_layout_qa_and_repair(
                     }
                 }
                 // 2. Apply deterministic relayout geometry repairs (overflow / collision nudging).
-                let relayout = relayout_repairs(&cand, &findings, i64::from(height), "down");
+                let relayout = relayout_repairs(&cand, &findings, i64::from(height), "lower");
                 if !relayout.is_empty() {
                     let next_p = apply_relayout(&cand, &Value::Object(relayout));
                     if next_p != cand {
@@ -419,7 +449,7 @@ pub fn run_deck_cdp_layout_qa_and_repair(
             }
         }
         let retry_jobs = build_jobs(&scratch_deck, &retry_indices);
-        if let Ok(retry_outcomes) = execute_canvas_batch(&chromium, &retry_jobs) {
+        if let Ok(retry_outcomes) = execute_canvas_batch(chromium, &retry_jobs) {
             for ((idx, cand_page), retry_out) in repair_candidates.into_iter().zip(retry_outcomes) {
                 let (next_f, next_lb, next_ws, next_dom) = analyze_one(&cand_page, idx, &retry_out);
                 let prev_score = page_reports[idx].0.len() * 2 + page_reports[idx].1.len();
@@ -512,4 +542,109 @@ pub fn run_deck_cdp_layout_qa_and_repair(
         "numeric_grounding": grounding,
         "pages": pages_json,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_slide_diagram_html_rejects_css_injection_in_theme_colors() {
+        let evil_theme = json!({
+            "colors": {
+                "bg": "#FFF; } </style><script>alert(1)</script>",
+                "ink": "#111\" onload=\"alert(2)",
+                "primary": "#1D4E6E",
+                "accent": "#A83E30; background:url(javascript:alert(3))",
+                "muted": "#64748B",
+                "hairline": "#CBD5E1"
+            }
+        });
+        let html = prepare_slide_diagram_html("<div>Safe</div>", &evil_theme, 800, 450);
+        assert!(!html.contains("<script>"), "{html}");
+        assert!(!html.contains("onload="), "{html}");
+        assert!(!html.contains("javascript:"), "{html}");
+        assert!(html.contains("--slide-bg: #FFFFFF;"), "{html}");
+        assert!(html.contains("--slide-ink: #1E293B;"), "{html}");
+        assert!(html.contains("--slide-primary: #1D4E6E;"), "{html}");
+        assert!(html.contains("--slide-accent: #A83E30;"), "{html}");
+
+        let tokens = theme_to_palette_tokens(&evil_theme);
+        assert_eq!(tokens.bg, "#FFFFFF");
+        assert_eq!(tokens.ink, "#1E293B");
+        assert_eq!(tokens.primary, "#1D4E6E");
+        assert_eq!(tokens.accent, "#A83E30");
+    }
+
+    #[test]
+    fn cdp_execution_failure_fails_closed_with_ok_false() {
+        let mut deck = json!({
+            "width": 1280,
+            "height": 720,
+            "theme": {"colors": {"bg": "#FFFFFF", "ink": "#111111"}},
+            "pages": [{
+                "title": "Slide 1",
+                "elements": [{
+                    "elementId": "t1",
+                    "elementType": "text",
+                    "bounds": [40, 40, 400, 60],
+                    "content": {"text": "Hello"}
+                }]
+            }]
+        });
+        let bogus_chromium = Path::new("/nonexistent/tofu-missing-chromium-binary");
+        let report =
+            run_deck_cdp_layout_qa_with_chromium(bogus_chromium, &mut deck, "", true, None);
+        assert_eq!(report["active"], false);
+        assert_eq!(
+            report["ok"], false,
+            "CDP failure must fail closed: {report}"
+        );
+        assert_eq!(report["skipped_reason"], "cdp_execution_failed");
+        assert!(
+            report["error"]
+                .as_str()
+                .is_some_and(|msg| !msg.trim().is_empty()),
+            "expected diagnostic error message: {report}"
+        );
+    }
+
+    #[test]
+    fn relayout_repairs_lower_direction_nudges_lower_element_downward() {
+        let page = json!({
+            "elements": [
+                {
+                    "elementId": "upper",
+                    "elementType": "text",
+                    "bounds": [80.0, 60.0, 500.0, 40.0],
+                    "content": {"text": "Heading", "align": ["left", "top"]}
+                },
+                {
+                    "elementId": "lower",
+                    "elementType": "text",
+                    "bounds": [80.0, 90.0, 500.0, 60.0],
+                    "content": {"text": "Body", "align": ["left", "top"]}
+                }
+            ]
+        });
+        let findings = vec![json!({
+            "type": "text_collision",
+            "elements": ["upper", "lower"],
+            "measured": {
+                "upper": {"lines": {"top": 60.0, "bottom": 100.0}, "reserve": 8.0},
+                "lower": {"lines": {"top": 90.0, "bottom": 130.0}, "reserve": 0.0}
+            }
+        })];
+        let repairs = relayout_repairs(&page, &findings, 720, "lower");
+        assert!(
+            repairs.contains_key("lower"),
+            "expected 'lower' element to be nudged down, got {repairs:?}"
+        );
+        assert!(
+            !repairs.contains_key("upper"),
+            "upper element must stay put when moving lower: {repairs:?}"
+        );
+        let new_y = repairs["lower"]["bounds"][1].as_f64().unwrap();
+        assert!(new_y > 90.0, "expected lower y > 90.0, got {new_y}");
+    }
 }

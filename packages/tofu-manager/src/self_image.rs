@@ -176,11 +176,11 @@ fn running_handle() -> Option<&'static File> {
     static HANDLE: OnceLock<Option<File>> = OnceLock::new();
     HANDLE
         .get_or_init(|| {
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             {
                 File::open(EXE_LINK).ok()
             }
-            #[cfg(not(unix))]
+            #[cfg(not(target_os = "linux"))]
             {
                 std::env::current_exe()
                     .ok()
@@ -226,6 +226,31 @@ fn stat_of(metadata: &std::fs::Metadata) -> (i64, i64, u64, u64, u64) {
             .unwrap_or(0);
         (mtime_ns, metadata.len() as i64, 0, 0, 1)
     }
+}
+
+/// Measure `(mtime_ns, size, dev, ino, nlink)` for an open file handle. On
+/// Windows this queries `GetFileInformationByHandle` so `dev`/`ino`/`nlink`
+/// reflect NTFS volume serial + file index instead of zero.
+fn stat_of_file(file: &File, metadata: &std::fs::Metadata) -> (i64, i64, u64, u64, u64) {
+    let (mtime_ns, size, dev, ino, nlink) = stat_of(metadata);
+    #[cfg(windows)]
+    if let Some((win_dev, win_ino, win_nlink)) = crate::win32::file_identity(file) {
+        return (mtime_ns, size, win_dev, win_ino, win_nlink);
+    }
+    #[cfg(not(windows))]
+    let _ = file;
+    (mtime_ns, size, dev, ino, nlink)
+}
+
+/// Measure `(mtime_ns, size, dev, ino, nlink)` for a path on disk.
+fn stat_of_path(path: &Path, metadata: &std::fs::Metadata) -> (i64, i64, u64, u64, u64) {
+    #[cfg(windows)]
+    if let Ok(file) = File::open(path) {
+        return stat_of_file(&file, metadata);
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    stat_of(metadata)
 }
 
 /// One process's own image, as it answers for itself.
@@ -301,7 +326,7 @@ impl SelfImage {
     pub fn of_path(path: &Path) -> SelfImage {
         let metadata = std::fs::metadata(path).ok();
         let (mtime_ns, size, dev, ino, nlink) = match metadata {
-            Some(ref metadata) => stat_of(metadata),
+            Some(ref metadata) => stat_of_path(path, metadata),
             None => (0, 0, 0, 0, 0),
         };
         let resolved = crate::win32::canonical_path(path)
@@ -334,7 +359,7 @@ impl SelfImage {
     /// link text (it may carry ` (deleted)`), kept as evidence.
     pub fn of_descriptor(file: &File, path: &Path, exe_link: &str) -> SelfImage {
         let (mtime_ns, size, dev, ino, nlink) = match file.metadata() {
-            Ok(ref metadata) => stat_of(metadata),
+            Ok(ref metadata) => stat_of_file(file, metadata),
             Err(_) => (0, 0, 0, 0, 0),
         };
         let named = path.to_string_lossy();
@@ -381,11 +406,11 @@ impl SelfImage {
     /// (a sandbox that refuses the link), the digest falls back to the path and
     /// says so instead of claiming the mapped inode.
     pub fn from_proc_exe() -> SelfImage {
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         let exe_link = std::fs::read_link(EXE_LINK)
             .map(|target| target.to_string_lossy().into_owned())
             .unwrap_or_default();
-        #[cfg(not(unix))]
+        #[cfg(not(target_os = "linux"))]
         let exe_link = std::env::current_exe()
             .map(crate::win32::normalize_path)
             .map(|target| target.to_string_lossy().into_owned())
@@ -398,7 +423,14 @@ impl SelfImage {
             Some(file) => SelfImage::of_descriptor(file, Path::new(&named), &exe_link),
             None => {
                 let mut image = if named.is_empty() {
-                    SelfImage::of_path(Path::new(EXE_LINK))
+                    #[cfg(target_os = "linux")]
+                    {
+                        SelfImage::of_path(Path::new(EXE_LINK))
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        SelfImage::of_path(Path::new(""))
+                    }
                 } else {
                     SelfImage::of_path(Path::new(&named))
                 };
@@ -439,7 +471,7 @@ impl SelfImage {
             return image;
         };
         if let Ok(metadata) = file.metadata() {
-            let (mtime_ns, size, dev, ino, nlink) = stat_of(&metadata);
+            let (mtime_ns, size, dev, ino, nlink) = stat_of_file(file, &metadata);
             image.mtime_ns = mtime_ns;
             image.size = size;
             image.dev = dev;
@@ -447,6 +479,7 @@ impl SelfImage {
             image.nlink = nlink;
             image.deleted = nlink == 0;
         }
+        #[cfg(target_os = "linux")]
         if let Ok(link) = std::fs::read_link(EXE_LINK) {
             image.exe_link = link.to_string_lossy().into_owned();
             image.deleted |= image.exe_link.ends_with(DELETED_SUFFIX);
@@ -686,7 +719,7 @@ impl PathImage {
         let Ok(metadata) = std::fs::metadata(path) else {
             return path_image;
         };
-        let (mtime_ns, size, dev, ino, _nlink) = stat_of(&metadata);
+        let (mtime_ns, size, dev, ino, _nlink) = stat_of_path(Path::new(path), &metadata);
         path_image.present = true;
         path_image.dev = dev;
         path_image.ino = ino;
@@ -702,7 +735,9 @@ impl PathImage {
             path_image.sha256 = cached_path_digest(dev, ino, mtime_ns, size, Path::new(path));
             path_image.same_bytes =
                 !path_image.sha256.is_empty() && path_image.sha256 == image.sha256;
-            path_image.replaced_at_ms = Some(note_path_replacement());
+            if !path_image.same_bytes || (image.ino != 0 && ino != 0) {
+                path_image.replaced_at_ms = Some(note_path_replacement());
+            }
         }
         path_image
     }
@@ -731,25 +766,29 @@ impl PathImage {
 /// identity (`dev`, `ino`, `mtime_ns`, `size`): an inode whose metadata has not
 /// changed has the same bytes, so a poll loop costs one `stat`, not one read.
 fn cached_path_digest(dev: u64, ino: u64, mtime_ns: i64, size: i64, path: &Path) -> String {
-    type Entry = (u64, u64, i64, i64, String);
+    type Entry = (u64, u64, i64, i64, String, String);
     static CACHE: OnceLock<Mutex<Option<Entry>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
-    {
+    let path_key = path.to_string_lossy().into_owned();
+    if dev != 0 || ino != 0 {
         let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some((cached_dev, cached_ino, cached_mtime, cached_size, digest)) = guard.as_ref() {
+        if let Some((cached_dev, cached_ino, cached_mtime, cached_size, cached_path, digest)) =
+            guard.as_ref()
+        {
             if *cached_dev == dev
                 && *cached_ino == ino
                 && *cached_mtime == mtime_ns
                 && *cached_size == size
+                && *cached_path == path_key
             {
                 return digest.clone();
             }
         }
     }
     let digest = crate::certification::sha256_file(path).unwrap_or_default();
-    if !digest.is_empty() {
+    if !digest.is_empty() && (dev != 0 || ino != 0) {
         let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
-        *guard = Some((dev, ino, mtime_ns, size, digest.clone()));
+        *guard = Some((dev, ino, mtime_ns, size, path_key, digest.clone()));
     }
     digest
 }

@@ -133,7 +133,7 @@ pub fn run_approve(session: &Session<'_>, payload: &Payload) -> OpResult<Value> 
     if !key.starts_with(&prefix) || clock_ahead(&payload["now_ms"], 86_400_000) {
         return protocol("Automation approval identity or clock is invalid");
     }
-    session.lock_key("automation_run", &key);
+    session.lock_key("automation_run", &key)?;
     let Some(current) = record(session, "run", &key)? else {
         return fail("database_not_found", "Automation run does not exist");
     };

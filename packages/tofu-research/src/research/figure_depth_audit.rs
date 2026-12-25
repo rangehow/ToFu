@@ -352,12 +352,12 @@ pub fn audit_figure_depth_with_style(
     }
     if style.forbid_narrow_panels {
         if let Some(frac) = input.panel_width_fraction {
-            if frac < style.min_panel_width_fraction {
+            if !frac.is_finite() || frac < style.min_panel_width_fraction || frac > 1.0 {
                 audit.findings.push(finding(
                     CODE_NARROW_PANEL,
                     Severity::Error,
                     format!(
-                        "panel width fraction {frac} is below the {role:?} house minimum {}",
+                        "panel width fraction {frac} is invalid or below the {role:?} house minimum {}",
                         style.min_panel_width_fraction,
                         role = input.role
                     ),
@@ -376,12 +376,15 @@ pub fn audit_figure_depth_with_style(
     }
     if style.forbid_cramped_panels {
         if let Some(gutter) = input.panel_gutter_cm {
-            if gutter > 0.0 && gutter < style.min_panel_gutter_cm {
+            if !gutter.is_finite()
+                || gutter < 0.0
+                || (gutter > 0.0 && gutter < style.min_panel_gutter_cm)
+            {
                 audit.findings.push(finding(
                     CODE_CRAMPED_PANEL,
                     Severity::Error,
                     format!(
-                        "panel gutter {gutter}cm is below the house minimum {}cm",
+                        "panel gutter {gutter}cm is invalid or below the house minimum {}cm",
                         style.min_panel_gutter_cm
                     ),
                 ));
@@ -389,12 +392,12 @@ pub fn audit_figure_depth_with_style(
         }
     }
     if let Some(pt) = input.font_size_pt {
-        if pt < style.min_font_pt {
+        if !pt.is_finite() || pt < style.min_font_pt {
             audit.findings.push(finding(
                 CODE_FONT_TOO_SMALL,
                 Severity::Error,
                 format!(
-                    "font size {pt}pt is below the house floor of {}pt ({} is preferred)",
+                    "font size {pt}pt is invalid or below the house floor of {}pt ({} is preferred)",
                     style.min_font_pt, style.font_command
                 ),
             ));
@@ -900,6 +903,30 @@ mod style_tests {
         cramped.panel_gutter_cm = Some(0.02);
         let audit = audit_figure_style(&cramped);
         assert!(audit.findings.iter().any(|f| f.code == CODE_CRAMPED_PANEL));
+
+        // Negative and non-finite gutters/widths/fonts must fail closed, never pass silently.
+        for bad_gutter in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad = styled(FigureRole::ResultChart);
+            bad.panel_gutter_cm = Some(bad_gutter);
+            let audit = audit_figure_style(&bad);
+            assert!(
+                audit.findings.iter().any(|f| f.code == CODE_CRAMPED_PANEL),
+                "bad gutter {bad_gutter:?} must be rejected: {:?}",
+                audit.findings
+            );
+        }
+        let mut nan_font = styled(FigureRole::ResultChart);
+        nan_font.font_size_pt = Some(f64::NAN);
+        assert!(audit_figure_style(&nan_font)
+            .findings
+            .iter()
+            .any(|f| f.code == CODE_FONT_TOO_SMALL));
+        let mut nan_frac = styled(FigureRole::ResultChart);
+        nan_frac.panel_width_fraction = Some(f64::NAN);
+        assert!(audit_figure_style(&nan_frac)
+            .findings
+            .iter()
+            .any(|f| f.code == CODE_NARROW_PANEL));
     }
 
     #[test]

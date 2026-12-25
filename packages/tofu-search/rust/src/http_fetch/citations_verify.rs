@@ -35,7 +35,7 @@ impl SearchRuntime {
                 .as_deref()
                 .unwrap_or("https://api.crossref.org/works")
                 .trim_end_matches('/');
-            let url = format!("{base}/{}", cit.doi);
+            let url = format!("{base}/{}", super::verticals::encode_path_segment(&cit.doi));
             if let Ok(resp) = self
                 .fetch_raw(
                     Method::GET,

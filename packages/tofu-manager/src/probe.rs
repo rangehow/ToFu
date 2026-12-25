@@ -560,6 +560,7 @@ fn settle(
     status: u16,
     payload: &Object,
     timeout: f64,
+    verify_surface: bool,
 ) {
     let ready = (200..300).contains(&status)
         && payload.get("ok") == Some(&json!(true))
@@ -571,6 +572,10 @@ fn settle(
     );
     project_storage_health(result, payload);
     if ready {
+        if !verify_surface {
+            result.insert("url".into(), json!(format!("{scheme}://localhost:{port}")));
+            return;
+        }
         match probe_application_surface(port, scheme, timeout) {
             Ok(()) => {
                 result.insert("url".into(), json!(format!("{scheme}://localhost:{port}")));
@@ -597,6 +602,21 @@ pub fn probe_application_readiness(
     expected_pid: Option<i64>,
     preferred_scheme: &str,
     timeout: f64,
+) -> Object {
+    probe_application_readiness_with_surface(port, expected_pid, preferred_scheme, timeout, true)
+}
+
+/// Probe loopback worker liveness/readiness via `/api/ready` (with `/api/health`
+/// identity fallback). When `verify_surface` is `true`, also runs the full
+/// route/HTML surface verification (`probe_application_surface`); steady-state
+/// monitor ticks pass `false` after certifying each worker generation once,
+/// preventing periodic unauthenticated HTTP 401 WARN noise on auth-gated routes.
+pub fn probe_application_readiness_with_surface(
+    port: u16,
+    expected_pid: Option<i64>,
+    preferred_scheme: &str,
+    timeout: f64,
+    verify_surface: bool,
 ) -> Object {
     let mut result = Object::new();
     result.insert("health".into(), Value::Bool(false));
@@ -666,7 +686,15 @@ pub fn probe_application_readiness(
                     continue;
                 }
                 live(&mut result, pid);
-                settle(&mut result, scheme, port, *status, payload, timeout);
+                settle(
+                    &mut result,
+                    scheme,
+                    port,
+                    *status,
+                    payload,
+                    timeout,
+                    verify_surface,
+                );
                 return result;
             }
         }
@@ -709,7 +737,15 @@ pub fn probe_application_readiness(
                 result.insert("readinessError".into(), json!(detail));
                 result.insert("error".into(), json!(detail));
             }
-            Some((status, payload)) => settle(&mut result, scheme, port, *status, payload, timeout),
+            Some((status, payload)) => settle(
+                &mut result,
+                scheme,
+                port,
+                *status,
+                payload,
+                timeout,
+                verify_surface,
+            ),
         }
         project_storage_health(&mut result, &health);
         return result;
@@ -1035,5 +1071,46 @@ mod tests {
             "{detail}"
         );
         hold.join().unwrap();
+    }
+
+    #[test]
+    fn lightweight_readiness_probe_skips_auth_gated_surface_routes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_for_server = Arc::clone(&seen_paths);
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0u8; 1024];
+                let n = stream.read(&mut buffer).unwrap_or(0);
+                let first_line = String::from_utf8_lossy(&buffer[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                seen_for_server
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(first_line);
+                let body = r#"{"ok":true,"ready":true,"pid":42,"state":"ready"}"#;
+                let _ = stream.write_all(reply(body).as_bytes());
+            }
+        });
+        let result = probe_application_readiness_with_surface(port, Some(42), "http", 2.0, false);
+        server.join().unwrap();
+        assert_eq!(result["liveness"], json!(true));
+        assert_eq!(result["ready"], json!(true));
+        assert_eq!(result["url"], json!(format!("http://localhost:{port}")));
+        let paths = seen_paths.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            paths.len(),
+            1,
+            "expected only /api/ready request: {paths:?}"
+        );
+        assert!(
+            paths[0].starts_with("GET /api/ready "),
+            "unexpected probe request: {:?}",
+            paths[0]
+        );
     }
 }

@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::io::{self, Cursor};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -139,11 +139,7 @@ async fn read_async_frame_or_eof<R: AsyncRead + Unpin>(
     while read < 4 {
         match reader.read(&mut header[read..]).await {
             Ok(0) if read == 0 => return Ok(None),
-            Ok(0) => {
-                return Err(TransportError::Protocol(
-                    "storage.v2 frame header truncated at EOF".to_owned(),
-                ))
-            }
+            Ok(0) => return Err(TransportError::ConnectionClosed),
             Ok(n) => read += n,
             Err(_) => return Err(TransportError::Io),
         }
@@ -160,9 +156,7 @@ async fn read_async_frame_or_eof<R: AsyncRead + Unpin>(
         .read_exact(&mut frame[4..])
         .await
         .map_err(|err| match err.kind() {
-            io::ErrorKind::UnexpectedEof => {
-                TransportError::Protocol("storage.v2 frame truncated at EOF".to_owned())
-            }
+            io::ErrorKind::UnexpectedEof => TransportError::ConnectionClosed,
             _ => TransportError::Io,
         })?;
     let mut cursor = Cursor::new(frame.as_slice());
@@ -289,21 +283,21 @@ async fn connect_split_and_handshake(
     let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
     #[cfg(unix)]
     let stream = if let Some(ref sock_path) = config.unix_socket {
-        if sock_path.exists() {
-            match tokio::time::timeout(remaining(), UnixStream::connect(sock_path)).await {
-                Ok(Ok(unix)) => MuxStream::Unix(unix),
-                Ok(Err(_)) | Err(_) => MuxStream::Tcp(
+        match tokio::time::timeout(remaining(), UnixStream::connect(sock_path)).await {
+            Ok(Ok(unix)) => MuxStream::Unix(unix),
+            Ok(Err(err))
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                MuxStream::Tcp(
                     connect_tcp_loopback(&config.host, config.port, remaining())
                         .await
                         .map_err(|_| TransportError::Io)?,
-                ),
+                )
             }
-        } else {
-            MuxStream::Tcp(
-                connect_tcp_loopback(&config.host, config.port, remaining())
-                    .await
-                    .map_err(|_| TransportError::Io)?,
-            )
+            Ok(Err(_)) | Err(_) => return Err(TransportError::Io),
         }
     } else {
         MuxStream::Tcp(
@@ -511,16 +505,46 @@ impl Drop for PendingResponse {
     }
 }
 
+#[derive(Clone)]
+enum HandshakeFailure {
+    Wire {
+        code: String,
+        message: String,
+        retryable: bool,
+    },
+    Protocol(String),
+}
+
+impl HandshakeFailure {
+    fn into_transport_error(self) -> TransportError {
+        match self {
+            Self::Wire {
+                code,
+                message,
+                retryable,
+            } => TransportError::Wire {
+                code,
+                message,
+                retryable,
+            },
+            Self::Protocol(detail) => TransportError::Protocol(detail),
+        }
+    }
+}
+
+type HandshakeWatch = Option<Result<Arc<MuxConnection>, HandshakeFailure>>;
+
 enum SlotState {
     Idle,
     Connected(Arc<MuxConnection>),
-    Connecting(watch::Receiver<Option<Arc<MuxConnection>>>),
+    Connecting(u64, watch::Receiver<HandshakeWatch>),
     Closed,
 }
 
 pub(crate) struct AsyncMuxClient {
     config: AsyncMuxConfig,
     slot: Arc<StdMutex<SlotState>>,
+    connecting_gen: AtomicU64,
 }
 
 impl AsyncMuxClient {
@@ -528,6 +552,7 @@ impl AsyncMuxClient {
         Arc::new(Self {
             config,
             slot: Arc::new(StdMutex::new(SlotState::Idle)),
+            connecting_gen: AtomicU64::new(0),
         })
     }
 
@@ -556,8 +581,8 @@ impl AsyncMuxClient {
     async fn get_connection(&self, timeout: Duration) -> TransportResult<Arc<MuxConnection>> {
         enum Action {
             Ready(Arc<MuxConnection>),
-            Wait(watch::Receiver<Option<Arc<MuxConnection>>>),
-            Connect(watch::Sender<Option<Arc<MuxConnection>>>),
+            Wait(watch::Receiver<HandshakeWatch>),
+            Connect(u64, watch::Sender<HandshakeWatch>),
             Closed,
         }
         let action = {
@@ -570,24 +595,33 @@ impl AsyncMuxClient {
                 SlotState::Connected(conn) if !conn.is_closed() => Action::Ready(Arc::clone(conn)),
                 // A cancelled leader drops its sender. The next caller takes
                 // over instead of waiting on a permanently closed channel.
-                SlotState::Connecting(rx) if rx.has_changed().is_ok() => Action::Wait(rx.clone()),
-                SlotState::Idle | SlotState::Connected(_) | SlotState::Connecting(_) => {
+                SlotState::Connecting(_, rx) if rx.has_changed().is_ok() => {
+                    Action::Wait(rx.clone())
+                }
+                SlotState::Idle | SlotState::Connected(_) | SlotState::Connecting(_, _) => {
+                    let gen_id = self.connecting_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     let (tx, rx) = watch::channel(None);
-                    *guard = SlotState::Connecting(rx);
-                    Action::Connect(tx)
+                    *guard = SlotState::Connecting(gen_id, rx);
+                    Action::Connect(gen_id, tx)
                 }
             }
         };
         match action {
             Action::Closed => Err(TransportError::NotDispatched),
             Action::Ready(conn) => Ok(conn),
-            Action::Wait(mut rx) => tokio::time::timeout(timeout, rx.changed())
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .and_then(|()| rx.borrow().clone())
-                .ok_or(TransportError::NotDispatched),
-            Action::Connect(tx) => {
+            Action::Wait(mut rx) => {
+                if let Some(outcome) = rx.borrow().clone() {
+                    return outcome.map_err(HandshakeFailure::into_transport_error);
+                }
+                match tokio::time::timeout(timeout, rx.changed()).await {
+                    Ok(Ok(())) => match rx.borrow().clone() {
+                        Some(outcome) => outcome.map_err(HandshakeFailure::into_transport_error),
+                        None => Err(TransportError::NotDispatched),
+                    },
+                    _ => Err(TransportError::NotDispatched),
+                }
+            }
+            Action::Connect(gen_id, tx) => {
                 let (reader, writer, schema_id) = match tokio::time::timeout(
                     timeout,
                     connect_split_and_handshake(&self.config, timeout),
@@ -596,9 +630,37 @@ impl AsyncMuxClient {
                 {
                     Ok(Ok(connected)) => connected,
                     Ok(Err(err @ (TransportError::Wire { .. } | TransportError::Protocol(_)))) => {
-                        return Err(err)
+                        let failure = match &err {
+                            TransportError::Wire {
+                                code,
+                                message,
+                                retryable,
+                            } => HandshakeFailure::Wire {
+                                code: code.clone(),
+                                message: message.clone(),
+                                retryable: *retryable,
+                            },
+                            TransportError::Protocol(detail) => {
+                                HandshakeFailure::Protocol(detail.clone())
+                            }
+                            _ => HandshakeFailure::Protocol(String::new()),
+                        };
+                        {
+                            let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+                            if matches!(*slot, SlotState::Connecting(g, _) if g == gen_id) {
+                                *slot = SlotState::Idle;
+                            }
+                        }
+                        let _ = tx.send(Some(Err(failure)));
+                        return Err(err);
                     }
-                    _ => return Err(TransportError::NotDispatched),
+                    _ => {
+                        let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+                        if matches!(*slot, SlotState::Connecting(g, _) if g == gen_id) {
+                            *slot = SlotState::Idle;
+                        }
+                        return Err(TransportError::NotDispatched);
+                    }
                 };
                 let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
                 if matches!(*slot, SlotState::Closed) {
@@ -606,7 +668,7 @@ impl AsyncMuxClient {
                 }
                 let conn = self.spawn_connection(reader, writer, schema_id);
                 *slot = SlotState::Connected(Arc::clone(&conn));
-                let _ = tx.send(Some(Arc::clone(&conn)));
+                let _ = tx.send(Some(Ok(Arc::clone(&conn))));
                 Ok(conn)
             }
         }
@@ -985,5 +1047,114 @@ mod tests {
         .expect("run_before_deadline must time out promptly");
         let err = outcome.expect_err("stalled connect must fail with TimedOut");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn mid_header_and_mid_frame_eof_classify_as_connection_closed() {
+        let mut partial_header = Cursor::new(&[0u8, 1u8][..]);
+        assert!(matches!(
+            read_async_frame_or_eof(&mut partial_header).await,
+            Err(TransportError::ConnectionClosed)
+        ));
+
+        let mut partial_body = Vec::new();
+        partial_body.extend_from_slice(&32u32.to_be_bytes());
+        partial_body.extend_from_slice(&[0xAA; 10]);
+        let mut cursor = Cursor::new(partial_body.as_slice());
+        assert!(matches!(
+            read_async_frame_or_eof(&mut cursor).await,
+            Err(TransportError::ConnectionClosed)
+        ));
+
+        // Intact invalid length frame still classifies as Protocol.
+        let mut zero_len = Cursor::new(&[0u8, 0, 0, 0][..]);
+        assert!(matches!(
+            read_async_frame_or_eof(&mut zero_len).await,
+            Err(TransportError::Protocol(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn handshake_waiters_receive_deterministic_wire_refusal() {
+        let (listener, mux) = peer().await;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let Some(Message::Hello(hello)) = read_async_frame_or_eof(&mut socket).await.unwrap()
+            else {
+                panic!("expected Hello");
+            };
+            let reply = Message::Response(tofu_contracts::storage_protocol::Response {
+                correlation_id: hello.correlation_id,
+                schema_id: contract().storage_schema_version,
+                status: 1,
+                payload: Vec::new(),
+                error_code: Some("database_forbidden".to_owned()),
+                error_message: Some("invalid auth token".to_owned()),
+                retryable: false,
+            });
+            write_single_frame(&mut socket, &reply).await.unwrap();
+        });
+
+        let mux1 = Arc::clone(&mux);
+        let mux2 = Arc::clone(&mux);
+        let (r1, r2) = tokio::join!(
+            mux1.get_connection(Duration::from_secs(5)),
+            mux2.get_connection(Duration::from_secs(5)),
+        );
+        server.await.unwrap();
+
+        for res in [r1, r2] {
+            match res {
+                Err(TransportError::Wire {
+                    code,
+                    message,
+                    retryable,
+                }) => {
+                    assert_eq!(code, "database_forbidden");
+                    assert_eq!(message, "invalid auth token");
+                    assert!(!retryable);
+                }
+                Ok(_) => panic!("expected handshake refusal"),
+                Err(other) => panic!("expected TransportError::Wire, got {other:?}"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_unix_socket_falls_back_directly_to_tcp_without_stat() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let missing_path =
+            std::env::temp_dir().join(format!("tofu-amux-missing-{}.sock", uuid::Uuid::new_v4()));
+        let mux = AsyncMuxClient::new(AsyncMuxConfig {
+            host: "127.0.0.1".into(),
+            port,
+            unix_socket: Some(missing_path),
+            secret: vec![b'x'; 32],
+            owner_id: 1,
+            tenant_id: None,
+        });
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let Some(Message::Hello(hello)) = read_async_frame_or_eof(&mut socket).await.unwrap()
+            else {
+                panic!("expected Hello");
+            };
+            let reply = Message::Response(tofu_contracts::storage_protocol::Response {
+                correlation_id: hello.correlation_id,
+                schema_id: contract().storage_schema_version,
+                status: 0,
+                payload: Vec::new(),
+                error_code: None,
+                error_message: None,
+                retryable: false,
+            });
+            write_single_frame(&mut socket, &reply).await.unwrap();
+            socket
+        });
+        let conn = mux.get_connection(Duration::from_secs(5)).await.unwrap();
+        let _server_socket = server.await.unwrap();
+        conn.shutdown();
     }
 }

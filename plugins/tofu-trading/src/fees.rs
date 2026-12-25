@@ -53,6 +53,38 @@ pub struct Fee {
     pub confidence: FeeConfidence,
 }
 
+impl Fee {
+    /// Cap total fees at gross proceeds so closing or force-liquidating a
+    /// crashed position never yields negative net proceeds (`net_amount >= 0.0`).
+    pub(crate) fn capped_to_proceeds(mut self, gross: f64) -> Self {
+        if !gross.is_finite() || gross <= 0.0 {
+            self.fee_amount = 0.0;
+            self.fee_rate = 0.0;
+            self.net_amount = 0.0;
+            self.commission = 0.0;
+            self.stamp_tax = 0.0;
+            self.transfer_fee = 0.0;
+            return self;
+        }
+        if self.fee_amount <= gross {
+            return self;
+        }
+        let statutory = self.stamp_tax + self.transfer_fee;
+        if self.commission > 0.0 && statutory <= gross {
+            self.commission = (gross - statutory).max(0.0);
+        } else if statutory > gross {
+            let scale = gross / statutory;
+            self.commission = 0.0;
+            self.stamp_tax *= scale;
+            self.transfer_fee *= scale;
+        }
+        self.fee_amount = gross;
+        self.fee_rate = 1.0;
+        self.net_amount = 0.0;
+        self
+    }
+}
+
 impl FeeSchedule {
     /// Frozen v1 defaults. Deployments can load product-specific schedules before a run.
     pub fn historical_default(symbol: &str) -> Self {
@@ -418,6 +450,28 @@ mod tests {
         assert_eq!(
             free.fee_for("600519", f64::NAN, Side::Buy, 0),
             Err(SimulationError::InvalidAmount)
+        );
+    }
+
+    #[test]
+    fn capped_to_proceeds_bounds_shortfall_without_altering_normal_sells() {
+        let stock = FeeSchedule::historical_default("600519");
+
+        // Normal sell (fee <= gross) is unchanged bit-for-bit.
+        let normal = stock.fee(1_000.0, Side::Sell, 5).expect("normal sell");
+        assert_eq!(normal.clone().capped_to_proceeds(1_000.0), normal);
+
+        // Crashed stock sell (gross 1.0 < min_commission 5.0) caps fee at gross so net_amount == 0.0.
+        let crashed = stock
+            .fee(1.0, Side::Sell, 5)
+            .expect("crashed sell")
+            .capped_to_proceeds(1.0);
+        approx(crashed.fee_amount, 1.0);
+        approx(crashed.net_amount, 0.0);
+        approx(crashed.fee_rate, 1.0);
+        approx(
+            crashed.commission + crashed.stamp_tax + crashed.transfer_fee,
+            1.0,
         );
     }
 }

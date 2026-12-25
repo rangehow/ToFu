@@ -163,6 +163,8 @@ pub fn build_dom_qa_js(viewport_width: u32, viewport_height: u32) -> String {
 
   const canvasCtx = document.createElement('canvas').getContext('2d');
   const nodes = [];
+  const svgPaintedShapes = [];
+  let checkedTextNodes = 0;
   const clipped = [];
   const overflows = [];
   const lowContrast = [];
@@ -228,39 +230,79 @@ pub fn build_dom_qa_js(viewport_width: u32, viewport_height: u32) -> String {
       if (!isFullCanvas) markOccupied(r.left, r.top, r.right, r.bottom);
     }}
 
+    if (el.namespaceURI === 'http://www.w3.org/2000/svg' && (tag === 'rect' || tag === 'circle' || tag === 'ellipse' || tag === 'polygon' || tag === 'path')) {{
+      const sFill = parseRgba(cs.fill);
+      if (sFill) {{
+        const fo = parseFloat(cs.fillOpacity);
+        const op = parseFloat(cs.opacity);
+        const effAlpha = sFill[3] * (isFinite(fo) ? fo : 1) * (isFinite(op) ? op : 1);
+        if (effAlpha >= 0.05) {{
+          svgPaintedShapes.push({{
+            svg: el.ownerSVGElement,
+            x0: r.left,
+            y0: r.top,
+            x1: r.right,
+            y1: r.bottom,
+            rgba: [sFill[0], sFill[1], sFill[2], Math.min(1, effAlpha)]
+          }});
+        }}
+      }}
+    }}
+
     const isSvgText = tag === 'text' || tag === 'tspan';
     const hasDirectText = Array.from(el.childNodes).some(n => n.nodeType === 3 && n.textContent.trim().length > 0);
     if (isSvgText || hasDirectText) {{
       const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
       if (text) {{
+        checkedTextNodes++;
         if (visibleTexts.length < 400) visibleTexts.push(text.slice(0, 180));
         const fsPx = parseFloat(cs.fontSize);
         const fsPt = isFinite(fsPx) && fsPx > 0 ? fsPx * pxToPt : 0;
         if (fsPt > 0) fontPts.push(fsPt);
 
-        // Compute tighter ink box when canvas font metrics are available.
-        let x0 = r.left, y0 = r.top, x1 = r.right, y1 = r.bottom;
+        // Use per-line client rects for wrapped inline elements so a multi-line
+        // `<span>` flowing after an inline label does not inflate into a union
+        // bounding box that falsely overlaps the preceding sibling on line 1.
+        const rawRects = (!isSvgText && cs.display === 'inline')
+          ? Array.from(el.getClientRects()).filter(rc => rc.width > 0.5 && rc.height > 0.5)
+          : [];
+        const lineRects = rawRects.length > 0 ? rawRects : [r];
+        let ascentDelta = null;
+        let descentDelta = null;
         if (!isSvgText && canvasCtx) {{
           try {{
             canvasCtx.font = `${{cs.fontStyle}} ${{cs.fontWeight}} ${{cs.fontSize}} ${{cs.fontFamily}}`;
             const m = canvasCtx.measureText(text.slice(0, 48));
             if (isFinite(m.actualBoundingBoxAscent) && isFinite(m.actualBoundingBoxDescent) && isFinite(m.fontBoundingBoxAscent)) {{
-              const singleLine = r.height <= (fsPx || 12) * 1.65;
-              if (singleLine) {{
-                const baseline = r.top + m.fontBoundingBoxAscent;
-                y0 = Math.max(r.top, baseline - m.actualBoundingBoxAscent);
-                y1 = Math.min(r.bottom, baseline + m.actualBoundingBoxDescent);
-              }}
+              ascentDelta = m.fontBoundingBoxAscent - m.actualBoundingBoxAscent;
+              descentDelta = m.fontBoundingBoxAscent + m.actualBoundingBoxDescent;
             }}
           }} catch (_e) {{}}
         }}
-        markOccupied(x0, y0, x1, y1);
-        nodes.push({{ el, tag, text: text.slice(0, 32), x0, y0, x1, y1 }});
+        for (const lr of lineRects) {{
+          let x0 = lr.left, y0 = lr.top, x1 = lr.right, y1 = lr.bottom;
+          if (ascentDelta !== null && lr.height <= (fsPx || 12) * 1.65) {{
+            y0 = Math.max(lr.top, lr.top + ascentDelta);
+            y1 = Math.min(lr.bottom, lr.top + descentDelta);
+          }}
+          markOccupied(x0, y0, x1, y1);
+          nodes.push({{ el, tag, text: text.slice(0, 32), x0, y0, x1, y1 }});
+        }}
 
-        // WCAG 2.1 contrast check against actual painted backdrop.
+        // WCAG 2.1 contrast check against actual painted backdrop (including
+        // earlier SVG shapes painted behind `<text>` in painter's order).
         const fg = isSvgText ? parseRgba(cs.fill) : parseRgba(cs.color);
         if (fg && lowContrast.length < 12) {{
-          const bg = effectiveBg(el);
+          let bg = effectiveBg(el);
+          if (isSvgText && el.ownerSVGElement) {{
+            const cx = (r.left + r.right) / 2;
+            const cy = (r.top + r.bottom) / 2;
+            for (const sh of svgPaintedShapes) {{
+              if (sh.svg === el.ownerSVGElement && sh.x0 <= cx && cx <= sh.x1 && sh.y0 <= cy && cy <= sh.y1) {{
+                bg = blendRgba(sh.rgba, bg);
+              }}
+            }}
+          }}
           const ratio = contrastRatio(fg, bg);
           const fw = parseInt(cs.fontWeight, 10) || 400;
           const isLarge = fsPx >= 24.0 || (fsPx >= 18.67 && fw >= 700);
@@ -288,7 +330,7 @@ pub fn build_dom_qa_js(viewport_width: u32, viewport_height: u32) -> String {
   for (let i = 0; i < nodes.length && overlaps.length < 12; i++) {{
     for (let j = i + 1; j < nodes.length && overlaps.length < 12; j++) {{
       const a = nodes[i], b = nodes[j];
-      if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
+      if (a.el === b.el || a.el.contains(b.el) || b.el.contains(a.el)) continue;
       const ox = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
       const oy = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
       if (ox > 1.5 && oy > 1.5 && ox * oy > 4.0) {{
@@ -362,7 +404,7 @@ pub fn build_dom_qa_js(viewport_width: u32, viewport_height: u32) -> String {
 
   return {{
     viewportPx: [vw, vh],
-    checked: nodes.length,
+    checked: checkedTextNodes,
     panelCount,
     regionIds,
     whitespaceRatio,
@@ -384,54 +426,164 @@ pub fn build_dom_qa_js(viewport_width: u32, viewport_height: u32) -> String {
     )
 }
 
-fn str_vec(v: &Value) -> Vec<String> {
-    v.as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+fn extract_required_str_vec(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    findings: &mut Vec<String>,
+) -> Vec<String> {
+    let Some(arr) = obj.get(key).and_then(Value::as_array) else {
+        findings.push(format!(
+            "dom.probe_malformed: missing or non-array required field `{key}`"
+        ));
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            out.push(s.to_string());
+        } else {
+            findings.push(format!(
+                "dom.probe_malformed: non-string element inside required field `{key}`"
+            ));
+        }
+    }
+    out
+}
+
+fn extract_required_u64(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    findings: &mut Vec<String>,
+) -> usize {
+    match obj.get(key).and_then(Value::as_u64) {
+        Some(v) => v as usize,
+        None => {
+            findings.push(format!(
+                "dom.probe_malformed: missing or non-integer required field `{key}`"
+            ));
+            0
+        }
+    }
+}
+
+fn extract_required_bool(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    findings: &mut Vec<String>,
+) -> bool {
+    match obj.get(key).and_then(Value::as_bool) {
+        Some(v) => v,
+        None => {
+            findings.push(format!(
+                "dom.probe_malformed: missing or non-boolean required field `{key}`"
+            ));
+            false
+        }
+    }
+}
+
+fn extract_optional_font_pt(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    findings: &mut Vec<String>,
+) -> Option<f64> {
+    match obj.get(key) {
+        None => {
+            findings.push(format!(
+                "dom.probe_malformed: missing required field `{key}`"
+            ));
+            None
+        }
+        Some(Value::Null) => None,
+        Some(v) => match v.as_f64().filter(|n| n.is_finite() && *n > 0.0) {
+            Some(n) => Some(n),
+            None => {
+                findings.push(format!(
+                    "dom.probe_malformed: invalid numeric value for `{key}`"
+                ));
+                None
+            }
+        },
+    }
 }
 
 /// Evaluate raw probe JSON returned by [`build_dom_qa_js`] under an explicit [`DomQaPolicy`].
+///
+/// Fails closed (`passed: false`) whenever the probe payload is empty, non-object,
+/// or missing required schema fields.
 pub fn evaluate_dom_qa(raw: &Value, policy: &DomQaPolicy) -> UnifiedDomAudit {
-    let vp_arr = raw["viewportPx"].as_array();
-    let vp_w = vp_arr
-        .and_then(|a| a.first())
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32;
-    let vp_h = vp_arr
-        .and_then(|a| a.get(1))
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32;
+    let mut findings = Vec::new();
+    let Some(obj) = raw.as_object() else {
+        findings.push(
+            "dom.probe_malformed: DOM QA probe returned empty or non-object JSON".to_string(),
+        );
+        return UnifiedDomAudit {
+            active: true,
+            passed: false,
+            domain: policy.domain.clone(),
+            telemetry: MeasuredLayoutTelemetry::default(),
+            findings,
+            ..UnifiedDomAudit::default()
+        };
+    };
 
-    let checked_text_nodes = raw["checked"].as_u64().unwrap_or(0) as usize;
-    let panel_count = raw["panelCount"].as_u64().unwrap_or(0) as usize;
-    let region_ids = str_vec(&raw["regionIds"]);
-    let whitespace_ratio = raw["whitespaceRatio"]
-        .as_f64()
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.35)
-        .clamp(0.0, 1.0);
-    let min_font_pt = raw["minFontPt"].as_f64().filter(|v| v.is_finite());
-    let median_font_pt = raw["medianFontPt"].as_f64().filter(|v| v.is_finite());
+    let (vp_w, vp_h) = match obj.get("viewportPx").and_then(Value::as_array) {
+        Some(arr) if arr.len() == 2 => {
+            let w = arr.first().and_then(Value::as_u64).unwrap_or(0) as u32;
+            let h = arr.get(1).and_then(Value::as_u64).unwrap_or(0) as u32;
+            if w == 0 || h == 0 {
+                findings.push(
+                    "dom.probe_malformed: `viewportPx` must contain positive [width, height]"
+                        .to_string(),
+                );
+            }
+            (w, h)
+        }
+        _ => {
+            findings.push(
+                "dom.probe_malformed: missing or invalid required field `viewportPx`".to_string(),
+            );
+            (0, 0)
+        }
+    };
+
+    let checked_text_nodes = extract_required_u64(obj, "checked", &mut findings);
+    let panel_count = extract_required_u64(obj, "panelCount", &mut findings);
+    let region_ids = extract_required_str_vec(obj, "regionIds", &mut findings);
+    let whitespace_ratio = match obj
+        .get("whitespaceRatio")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+    {
+        Some(v) => v,
+        None => {
+            findings.push(
+                "dom.probe_malformed: missing or out-of-range required field `whitespaceRatio`"
+                    .to_string(),
+            );
+            0.0
+        }
+    };
+    let min_font_pt = extract_optional_font_pt(obj, "minFontPt", &mut findings);
+    let median_font_pt = extract_optional_font_pt(obj, "medianFontPt", &mut findings);
     let font_scale_ratio = match (min_font_pt, median_font_pt) {
         (Some(mn), Some(med)) if mn > 0.1 => ((med / mn) * 100.0).round() / 100.0,
         _ => 1.0,
     };
 
-    let clipped = str_vec(&raw["clipped"]);
-    let overlaps = str_vec(&raw["overlaps"]);
-    let overflows = str_vec(&raw["overflows"]);
-    let low_contrast = str_vec(&raw["lowContrast"]);
-    let arrow_issues = str_vec(&raw["arrowIssues"]);
-    let visible_texts = str_vec(&raw["visibleTexts"]);
-    let pastel_card_count = raw["pastelCards"].as_u64().unwrap_or(0) as usize;
-    let chromatic_hue_families = raw["chromaticHues"].as_u64().unwrap_or(0) as usize;
+    let has_table = extract_required_bool(obj, "hasTable", &mut findings);
+    let has_math_svg = extract_required_bool(obj, "hasMathSvg", &mut findings);
+    let has_icons = extract_required_bool(obj, "hasIcons", &mut findings);
 
-    let mut findings = Vec::new();
+    let clipped = extract_required_str_vec(obj, "clipped", &mut findings);
+    let overlaps = extract_required_str_vec(obj, "overlaps", &mut findings);
+    let overflows = extract_required_str_vec(obj, "overflows", &mut findings);
+    let low_contrast = extract_required_str_vec(obj, "lowContrast", &mut findings);
+    let arrow_issues = extract_required_str_vec(obj, "arrowIssues", &mut findings);
+    let visible_texts = extract_required_str_vec(obj, "visibleTexts", &mut findings);
+    let pastel_card_count = extract_required_u64(obj, "pastelCards", &mut findings);
+    let chromatic_hue_families = extract_required_u64(obj, "chromaticHues", &mut findings);
+
     for c in &clipped {
         findings.push(format!("dom.text_clipped: {c}"));
     }
@@ -485,9 +637,9 @@ pub fn evaluate_dom_qa(raw: &Value, policy: &DomQaPolicy) -> UnifiedDomAudit {
             min_font_pt,
             median_font_pt,
             font_scale_ratio,
-            has_table: raw["hasTable"].as_bool().unwrap_or(false),
-            has_math_svg: raw["hasMathSvg"].as_bool().unwrap_or(false),
-            has_icons: raw["hasIcons"].as_bool().unwrap_or(false),
+            has_table,
+            has_math_svg,
+            has_icons,
         },
         clipped_count: clipped.len(),
         overlap_pair_count: overlaps.len(),
@@ -555,5 +707,101 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.contains("dom.font_below_floor")));
+    }
+
+    #[test]
+    fn fails_closed_on_empty_or_malformed_probe_json() {
+        let policy = DomQaPolicy::paper_figure(6.0);
+
+        for malformed in [
+            json!({}),
+            json!(null),
+            json!("probe crashed"),
+            json!([]),
+            json!({"viewportPx": [640, 320], "checked": 1}),
+            json!({
+                "viewportPx": [0, 320],
+                "checked": 0,
+                "panelCount": 0,
+                "regionIds": [],
+                "whitespaceRatio": 0.5,
+                "minFontPt": null,
+                "medianFontPt": null,
+                "hasTable": false,
+                "hasMathSvg": false,
+                "hasIcons": false,
+                "clipped": [],
+                "overlaps": [],
+                "overflows": [],
+                "lowContrast": [],
+                "arrowIssues": [],
+                "pastelCards": 0,
+                "chromaticHues": 0,
+                "visibleTexts": []
+            }),
+            json!({
+                "viewportPx": [640, 320],
+                "checked": 1,
+                "panelCount": 1,
+                "regionIds": [],
+                "whitespaceRatio": 0.5,
+                "minFontPt": 8.0,
+                "medianFontPt": 9.0,
+                "hasTable": false,
+                "hasMathSvg": false,
+                "hasIcons": false,
+                "clipped": [{"unexpected": true}],
+                "overlaps": [],
+                "overflows": [],
+                "lowContrast": [],
+                "arrowIssues": [],
+                "pastelCards": 0,
+                "chromaticHues": 0,
+                "visibleTexts": []
+            }),
+        ] {
+            let audit = evaluate_dom_qa(&malformed, &policy);
+            assert!(audit.active);
+            assert!(
+                !audit.passed,
+                "malformed probe must fail closed: {malformed}"
+            );
+            assert!(
+                audit
+                    .findings
+                    .iter()
+                    .any(|f| f.starts_with("dom.probe_malformed:")),
+                "expected dom.probe_malformed finding for {malformed}, got {:?}",
+                audit.findings
+            );
+        }
+
+        // Complete valid payload with zero text nodes (`minFontPt: null`) passes cleanly.
+        let valid_empty_text = json!({
+            "viewportPx": [640, 320],
+            "checked": 0,
+            "panelCount": 1,
+            "regionIds": [],
+            "whitespaceRatio": 0.6,
+            "minFontPt": null,
+            "medianFontPt": null,
+            "hasTable": false,
+            "hasMathSvg": false,
+            "hasIcons": false,
+            "clipped": [],
+            "overlaps": [],
+            "overflows": [],
+            "lowContrast": [],
+            "arrowIssues": [],
+            "pastelCards": 0,
+            "chromaticHues": 0,
+            "visibleTexts": []
+        });
+        let ok_audit = evaluate_dom_qa(&valid_empty_text, &policy);
+        assert!(
+            ok_audit.passed,
+            "unexpected findings: {:?}",
+            ok_audit.findings
+        );
     }
 }

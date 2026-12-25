@@ -81,12 +81,12 @@ fn owner_boundary(payload: &Payload) -> OpResult<(i64, String)> {
     Ok((integer(payload, "owner_user_id", None, Some(1), None)?, optional_text(payload, "tenant_id", 256)?))
 }
 
-fn lock_owner(session: &Session<'_>, owner_user_id: i64, tenant_id: &str) {
-    session.lock_key("model_routing.owner", &format!("{tenant_id}:{owner_user_id}"));
+fn lock_owner(session: &Session<'_>, owner_user_id: i64, tenant_id: &str) -> OpResult<()> {
+    session.lock_key("model_routing.owner", &format!("{tenant_id}:{owner_user_id}"))
 }
 
-fn lock_secret(session: &Session<'_>, owner_user_id: i64, tenant_id: &str, secret_reference: &str) {
-    session.lock_key("model_routing.secrets", &format!("{tenant_id}:{owner_user_id}:{secret_reference}"));
+fn lock_secret(session: &Session<'_>, owner_user_id: i64, tenant_id: &str, secret_reference: &str) -> OpResult<()> {
+    session.lock_key("model_routing.secrets", &format!("{tenant_id}:{owner_user_id}:{secret_reference}"))
 }
 
 fn document_payload<'p>(payload: &'p Payload, key: &str) -> OpResult<(&'p Value, String)> {
@@ -203,7 +203,7 @@ fn model_routing_commit(session: &Session<'_>, payload: &Payload) -> OpResult<Va
         return protocol("migration_receipt must be an object");
     }
 
-    lock_owner(session, owner_user_id, &tenant_id);
+    lock_owner(session, owner_user_id, &tenant_id)?;
     let current = session.fetch_one(
         "SELECT revision, document_json FROM storage_model_routing_authorities \
 WHERE owner_user_id = ? AND tenant_id = ?",
@@ -355,7 +355,7 @@ fn model_routing_migration_receipt_put(session: &Session<'_>, payload: &Payload)
     }
     let encoded_receipt = json_text(receipt)?;
     let updated_at = number(payload, "updated_at", 0.0, MAX_TIMESTAMP)?;
-    lock_owner(session, owner_user_id, &tenant_id);
+    lock_owner(session, owner_user_id, &tenant_id)?;
     let current = session.fetch_one(
         "SELECT revision FROM storage_model_routing_authorities \
 WHERE owner_user_id = ? AND tenant_id = ?",
@@ -404,7 +404,7 @@ fn model_routing_secret_put(session: &Session<'_>, payload: &Payload) -> OpResul
     let ciphertext = required_text(payload, "ciphertext", MAX_CIPHERTEXT_LENGTH)?;
     let key_hint = optional_text(payload, "key_hint", 64)?;
     let updated_at = number(payload, "updated_at", 0.0, MAX_TIMESTAMP)?;
-    lock_secret(session, owner_user_id, &tenant_id, &secret_reference);
+    lock_secret(session, owner_user_id, &tenant_id, &secret_reference)?;
     let current = session.fetch_one(
         "SELECT created_at FROM storage_model_routing_secrets WHERE \
 owner_user_id = ? AND tenant_id = ? AND secret_reference = ?",
@@ -474,11 +474,11 @@ AND tenant_id = ? ORDER BY secret_reference",
 fn model_routing_secret_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (owner_user_id, tenant_id) = owner_boundary(payload)?;
     let secret_reference = required_text(payload, "secret_reference", 256)?;
-    lock_owner(session, owner_user_id, &tenant_id);
+    lock_owner(session, owner_user_id, &tenant_id)?;
     if current_secret_references(session, owner_user_id, &tenant_id)?.contains(&secret_reference) {
         return Ok(json!({"deleted": false, "secret_reference": secret_reference}));
     }
-    lock_secret(session, owner_user_id, &tenant_id, &secret_reference);
+    lock_secret(session, owner_user_id, &tenant_id, &secret_reference)?;
     let deleted = session.execute(
         "DELETE FROM storage_model_routing_secrets WHERE \
 owner_user_id = ? AND tenant_id = ? AND secret_reference = ?",
@@ -495,7 +495,7 @@ fn model_routing_secret_prune(session: &Session<'_>, payload: &Payload) -> OpRes
     let mut active: HashSet<String> =
         active_raw.iter().filter_map(Value::as_str).map(py_strip).filter(|value| !value.is_empty()).collect();
     let before = number(payload, "updated_before", 0.0, MAX_TIMESTAMP)?;
-    lock_owner(session, owner_user_id, &tenant_id);
+    lock_owner(session, owner_user_id, &tenant_id)?;
     active.extend(current_secret_references(session, owner_user_id, &tenant_id)?);
     let mut removed: Vec<String> = Vec::new();
     let mut cursor: Option<(f64, String)> = None;
@@ -522,7 +522,7 @@ owner_user_id = ? AND tenant_id = ? AND updated_at < ?{cursor_sql} ORDER BY upda
             if active.contains(&secret_reference) {
                 continue;
             }
-            lock_secret(session, owner_user_id, &tenant_id, &secret_reference);
+            lock_secret(session, owner_user_id, &tenant_id, &secret_reference)?;
             let deleted = session.execute(
                 "DELETE FROM storage_model_routing_secrets WHERE owner_user_id = ? \
 AND tenant_id = ? AND secret_reference = ? AND updated_at < ?",

@@ -96,7 +96,7 @@ pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<V
         };
         let identity =
             crate::ops::automations::control_flow::authorize(session, &admission, user_id, &tenant_id, payload)?;
-        session.lock_key("orchestration.definition", &identity.definition_id);
+        session.lock_key("orchestration.definition", &identity.definition_id)?;
         let selector = json!({"user_id":user_id,"tenant_id":tenant_id,"orchestration_id":identity.definition_id});
         let source = super::definitions::get(session, selector.as_object().expect("definition lookup"))?;
         if !source["definition"].is_object()

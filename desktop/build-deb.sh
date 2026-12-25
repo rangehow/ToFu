@@ -38,6 +38,7 @@ set -euo pipefail
 # package is produced. The application bundle is copied as data and is never
 # executed here, so host tools must resolve against host libraries.
 unset LD_LIBRARY_PATH
+umask 022
 
 usage() {
   cat <<'EOF'
@@ -101,7 +102,6 @@ ROOTFS="$WORKDIR/rootfs"
 # ── Payload ──
 mkdir -p "$ROOTFS/opt/Tofu"
 cp -a "$BUNDLE/." "$ROOTFS/opt/Tofu/"
-chmod 755 "$ROOTFS/opt/Tofu/Tofu"
 
 # ── Desktop integration (system-wide; the tarball's install.sh is the
 #    per-user counterpart for the no-sudo case) ──
@@ -110,6 +110,16 @@ sed "s|__INSTALL_DIR__|/opt/Tofu|g" "$SCRIPT_DIR/tofu.desktop" \
   > "$ROOTFS/usr/share/applications/tofu.desktop"
 mkdir -p "$ROOTFS/usr/share/icons/hicolor/512x512/apps"
 cp "$BUNDLE/static/icons/logo.png" \
+  "$ROOTFS/usr/share/icons/hicolor/512x512/apps/tofu.png"
+
+# Normalize payload permissions explicitly so a restrictive builder umask (e.g.
+# 077) or private staged bundle can never package /opt/Tofu or /usr/share as
+# 0700/0600 root:root and block non-root desktop launches.
+find "$ROOTFS/opt" "$ROOTFS/usr" -type d -exec chmod 0755 {} +
+find "$ROOTFS/opt" "$ROOTFS/usr" -type f ! -perm -u=x -exec chmod 0644 {} +
+find "$ROOTFS/opt" "$ROOTFS/usr" -type f -perm -u=x -exec chmod 0755 {} +
+chmod 0755 "$ROOTFS/opt/Tofu/Tofu"
+chmod 0644 "$ROOTFS/usr/share/applications/tofu.desktop" \
   "$ROOTFS/usr/share/icons/hicolor/512x512/apps/tofu.png"
 
 # ── DEBIAN metadata ──

@@ -407,7 +407,7 @@ pub fn dispatch(core: &ControllerCore, request: &Value, deadline: Instant) -> Re
                 None
             };
             let compare_exchange = |session: &Session<'_>| -> OpResult<Value> {
-                session.lock_key(HEADERS_NS, &key);
+                session.lock_key(HEADERS_NS, &key)?;
                 let actual = read_header(core, session, task, &key, header_bytes)?;
                 let actual_version = actual.as_ref().and_then(|v| v["version"].as_i64()).unwrap_or(0);
                 if actual_version != expected {
@@ -547,7 +547,7 @@ fn execute_handoff(
     let enc_target_snapshot = pyjson::dumps(&envelope(core.config.tenant_id, owner, target, &map["snapshot"]));
 
     let transfer = |session: &Session<'_>| -> OpResult<Value> {
-        session.lock_key("turn_conversation", &format!("{owner}:{conversation}"));
+        session.lock_key("turn_conversation", &format!("{owner}:{conversation}"))?;
         let mut attempt_ids = BTreeSet::new();
         attempt_ids.insert(source_attempt_id);
         attempt_ids.insert(target_attempt_id);
@@ -578,7 +578,7 @@ fn execute_handoff(
         let mut locked_keys = [source_key.as_str(), target_key];
         locked_keys.sort_unstable();
         for k in locked_keys {
-            session.lock_key(HEADERS_NS, k);
+            session.lock_key(HEADERS_NS, k)?;
         }
         if session
             .fetch_one(
@@ -899,14 +899,14 @@ impl<'a, 'c> GoalTransaction<'a, 'c> {
             .session
             .fetch_one_for_update("SELECT id FROM tenant_users WHERE owner_user_id=?", &params![self.owner_sql])?;
         if row.is_none() {
-            self.session.lock_key("identity.owner.allocate", "owner_user_id");
+            self.session.lock_key("identity.owner.allocate", "owner_user_id")?;
             row = self
                 .session
                 .fetch_one_for_update("SELECT id FROM tenant_users WHERE owner_user_id=?", &params![self.owner_sql])?;
         }
         if let Some(row) = row {
             let id = row.require("id")?.text_or_empty();
-            self.session.lock_key("billing.wallet", &id);
+            self.session.lock_key("billing.wallet", &id)?;
             return Ok(Some(id));
         }
         Ok(None)
@@ -949,7 +949,7 @@ impl<'a, 'c> GoalTransaction<'a, 'c> {
 
     fn read_goal_header(&self, task: &str) -> OpResult<Option<Value>> {
         let key = task_key(self.core.config.tenant_id, self.core.config.owner_user_id, task);
-        self.session.lock_key(HEADERS_NS, &key);
+        self.session.lock_key(HEADERS_NS, &key)?;
         let value = read_header(self.core, self.session, task, &key, self.header_bytes)?;
         Ok(value.map(|v| json!({"value": v["value"], "version": v["version"]})))
     }
@@ -1009,7 +1009,7 @@ impl<'a, 'c> GoalTransaction<'a, 'c> {
         };
         validate_value(self.core.config.owner_user_id, value, task, maximum)?;
         let key = task_key(self.core.config.tenant_id, self.core.config.owner_user_id, task);
-        self.session.lock_key(HEADERS_NS, &key);
+        self.session.lock_key(HEADERS_NS, &key)?;
         let row = self.session.fetch_one(
             "SELECT version FROM storage_records WHERE namespace=? AND record_key=?",
             &params![private, key.as_str()],
@@ -1029,7 +1029,7 @@ impl<'a, 'c> GoalTransaction<'a, 'c> {
         }
         let task = payload.get("task").and_then(Value::as_str).ok_or_else(refuse_protocol)?;
         let key = task_key(self.core.config.tenant_id, self.core.config.owner_user_id, task);
-        self.session.lock_key(HEADERS_NS, &key);
+        self.session.lock_key(HEADERS_NS, &key)?;
         delete_snapshot(self.core, self.session, &key)?;
         Ok(Value::Bool(true))
     }
@@ -1169,7 +1169,7 @@ fn execute_goal(
         )?;
         if let Some(row) = row {
             let conv = row.require("conversation_id")?.text_or_empty();
-            session.lock_key("turn_conversation", &format!("{}:{conv}", core.config.owner_user_id));
+            session.lock_key("turn_conversation", &format!("{}:{conv}", core.config.owner_user_id))?;
         }
         let mut goal_tx = GoalTransaction::new(core, session, header_bytes, snapshot_bytes, evidence_bytes, owner_sql);
         match core.goal_transaction(request, &mut goal_tx, deadline) {

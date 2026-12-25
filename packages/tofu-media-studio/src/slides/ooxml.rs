@@ -149,22 +149,31 @@ impl ZipEntry {
 }
 
 fn read_u16_le(buf: &[u8], off: usize) -> Result<u16, String> {
+    let end = off
+        .checked_add(2)
+        .ok_or_else(|| "truncated zip archive".to_string())?;
     let slice = buf
-        .get(off..off + 2)
+        .get(off..end)
         .ok_or_else(|| "truncated zip archive".to_string())?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, String> {
+    let end = off
+        .checked_add(4)
+        .ok_or_else(|| "truncated zip archive".to_string())?;
     let slice = buf
-        .get(off..off + 4)
+        .get(off..end)
         .ok_or_else(|| "truncated zip archive".to_string())?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 fn read_u64_le(buf: &[u8], off: usize) -> Result<u64, String> {
+    let end = off
+        .checked_add(8)
+        .ok_or_else(|| "truncated zip archive".to_string())?;
     let slice = buf
-        .get(off..off + 8)
+        .get(off..end)
         .ok_or_else(|| "truncated zip archive".to_string())?;
     Ok(u64::from_le_bytes([
         slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
@@ -180,7 +189,7 @@ pub fn parse_zip_directory(data: &[u8]) -> Result<Vec<ZipEntry>, String> {
     for pos in (min_off..=data.len() - 22).rev() {
         if &data[pos..pos + 4] == b"PK\x05\x06" {
             let comment_len = read_u16_le(data, pos + 20)? as usize;
-            if pos + 22 + comment_len == data.len() {
+            if pos.checked_add(22).and_then(|v| v.checked_add(comment_len)) == Some(data.len()) {
                 eocd_off = Some(pos);
                 break;
             }
@@ -195,29 +204,40 @@ pub fn parse_zip_directory(data: &[u8]) -> Result<Vec<ZipEntry>, String> {
         && eocd >= 20
         && &data[eocd - 20..eocd - 16] == b"PK\x06\x07"
     {
-        let z64_off = read_u64_le(data, eocd - 12)? as usize;
-        if z64_off + 56 <= data.len() && &data[z64_off..z64_off + 4] == b"PK\x06\x06" {
-            total_entries = read_u64_le(data, z64_off + 32)?;
-            cd_size = read_u64_le(data, z64_off + 40)?;
-            cd_offset = read_u64_le(data, z64_off + 48)?;
+        let z64_off_u64 = read_u64_le(data, eocd - 12)?;
+        if let Ok(z64_off) = usize::try_from(z64_off_u64) {
+            if z64_off.checked_add(56).is_some_and(|end| end <= data.len())
+                && &data[z64_off..z64_off + 4] == b"PK\x06\x06"
+            {
+                total_entries = read_u64_le(data, z64_off + 32)?;
+                cd_size = read_u64_le(data, z64_off + 40)?;
+                cd_offset = read_u64_le(data, z64_off + 48)?;
+            }
         }
     }
 
-    if total_entries as usize > MAX_PARTS {
+    let total_entries_usize = usize::try_from(total_entries)
+        .map_err(|_| "package part count exceeds limit".to_string())?;
+    if total_entries_usize > MAX_PARTS {
         return Err("package part count exceeds limit".to_string());
     }
-    let cd_start = cd_offset as usize;
+    let cd_start =
+        usize::try_from(cd_offset).map_err(|_| "invalid zip central directory".to_string())?;
+    let cd_size_usize =
+        usize::try_from(cd_size).map_err(|_| "invalid zip central directory".to_string())?;
     let cd_end = cd_start
-        .checked_add(cd_size as usize)
+        .checked_add(cd_size_usize)
         .ok_or_else(|| "invalid zip central directory".to_string())?;
     if cd_end > data.len() {
         return Err("invalid zip central directory".to_string());
     }
 
-    let mut entries = Vec::with_capacity(total_entries as usize);
+    let mut entries = Vec::with_capacity(total_entries_usize);
     let mut pos = cd_start;
-    for _ in 0..total_entries {
-        if pos + 46 > cd_end || &data[pos..pos + 4] != b"PK\x01\x02" {
+    for _ in 0..total_entries_usize {
+        if pos.checked_add(46).is_none_or(|end| end > cd_end)
+            || &data[pos..pos + 4] != b"PK\x01\x02"
+        {
             return Err("corrupt zip central directory header".to_string());
         }
         let flags = read_u16_le(data, pos + 8)?;
@@ -231,10 +251,18 @@ pub fn parse_zip_directory(data: &[u8]) -> Result<Vec<ZipEntry>, String> {
         let external_attr = read_u32_le(data, pos + 38)?;
         let mut local_off = read_u32_le(data, pos + 42)? as u64;
 
-        let name_start = pos + 46;
-        let name_end = name_start + name_len;
-        let extra_end = name_end + extra_len;
-        let next_pos = extra_end + comment_len;
+        let name_start = pos
+            .checked_add(46)
+            .ok_or_else(|| "corrupt zip entry lengths".to_string())?;
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| "corrupt zip entry lengths".to_string())?;
+        let extra_end = name_end
+            .checked_add(extra_len)
+            .ok_or_else(|| "corrupt zip entry lengths".to_string())?;
+        let next_pos = extra_end
+            .checked_add(comment_len)
+            .ok_or_else(|| "corrupt zip entry lengths".to_string())?;
         if next_pos > cd_end {
             return Err("corrupt zip entry lengths".to_string());
         }
@@ -248,25 +276,31 @@ pub fn parse_zip_directory(data: &[u8]) -> Result<Vec<ZipEntry>, String> {
 
         if comp_size == 0xFFFFFFFF || uncomp_size == 0xFFFFFFFF || local_off == 0xFFFFFFFF {
             let mut ep = name_end;
-            while ep + 4 <= extra_end {
+            while ep
+                .checked_add(4)
+                .is_some_and(|hdr_end| hdr_end <= extra_end)
+            {
                 let hid = read_u16_le(data, ep)?;
                 let hsz = read_u16_le(data, ep + 2)? as usize;
                 let fstart = ep + 4;
-                let fend = fstart + hsz;
+                let Some(fend) = fstart.checked_add(hsz) else {
+                    break;
+                };
                 if fend > extra_end {
                     break;
                 }
                 if hid == 0x0001 {
                     let mut p = fstart;
-                    if uncomp_size == 0xFFFFFFFF && p + 8 <= fend {
+                    if uncomp_size == 0xFFFFFFFF && p.checked_add(8).is_some_and(|end| end <= fend)
+                    {
                         uncomp_size = read_u64_le(data, p)?;
                         p += 8;
                     }
-                    if comp_size == 0xFFFFFFFF && p + 8 <= fend {
+                    if comp_size == 0xFFFFFFFF && p.checked_add(8).is_some_and(|end| end <= fend) {
                         comp_size = read_u64_le(data, p)?;
                         p += 8;
                     }
-                    if local_off == 0xFFFFFFFF && p + 8 <= fend {
+                    if local_off == 0xFFFFFFFF && p.checked_add(8).is_some_and(|end| end <= fend) {
                         local_off = read_u64_le(data, p)?;
                     }
                     break;
@@ -290,15 +324,22 @@ pub fn parse_zip_directory(data: &[u8]) -> Result<Vec<ZipEntry>, String> {
 }
 
 pub fn read_zip_entry(data: &[u8], entry: &ZipEntry, cap: u64) -> Result<Vec<u8>, String> {
-    let lo = entry.local_header_offset as usize;
-    if lo + 30 > data.len() || &data[lo..lo + 4] != b"PK\x03\x04" {
+    let lo = usize::try_from(entry.local_header_offset)
+        .map_err(|_| format!("corrupt local header: {}", entry.name))?;
+    if lo.checked_add(30).is_none_or(|end| end > data.len()) || &data[lo..lo + 4] != b"PK\x03\x04" {
         return Err(format!("corrupt local header: {}", entry.name));
     }
     let name_len = read_u16_le(data, lo + 26)? as usize;
     let extra_len = read_u16_le(data, lo + 28)? as usize;
-    let payload_start = lo + 30 + name_len + extra_len;
+    let payload_start = lo
+        .checked_add(30)
+        .and_then(|v| v.checked_add(name_len))
+        .and_then(|v| v.checked_add(extra_len))
+        .ok_or_else(|| format!("corrupt payload bounds: {}", entry.name))?;
+    let comp_size = usize::try_from(entry.compressed_size)
+        .map_err(|_| format!("corrupt payload bounds: {}", entry.name))?;
     let payload_end = payload_start
-        .checked_add(entry.compressed_size as usize)
+        .checked_add(comp_size)
         .ok_or_else(|| format!("corrupt payload bounds: {}", entry.name))?;
     if payload_end > data.len() {
         return Err(format!("truncated payload: {}", entry.name));
@@ -313,7 +354,7 @@ pub fn read_zip_entry(data: &[u8], entry: &ZipEntry, cap: u64) -> Result<Vec<u8>
             raw.to_vec()
         }
         8 => {
-            let mut decoder = DeflateDecoder::new(raw).take(cap + 1);
+            let mut decoder = DeflateDecoder::new(raw).take(cap.saturating_add(1));
             let mut buf = Vec::new();
             decoder
                 .read_to_end(&mut buf)
@@ -465,12 +506,76 @@ impl ZipWriter {
 
 // ── Strict defused namespace-aware XML DOM parser ─────────
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct XmlNode {
     pub tag: String,
     pub attrs: Vec<(String, String)>,
     pub text: String,
     pub children: Vec<XmlNode>,
+}
+
+impl Drop for XmlNode {
+    fn drop(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.append(&mut node.children);
+        }
+    }
+}
+
+impl Clone for XmlNode {
+    fn clone(&self) -> Self {
+        enum Frame<'a> {
+            Enter(&'a XmlNode),
+            Finish {
+                tag: String,
+                attrs: Vec<(String, String)>,
+                text: String,
+                child_count: usize,
+            },
+        }
+        let mut work = vec![Frame::Enter(self)];
+        let mut built: Vec<XmlNode> = Vec::new();
+        while let Some(frame) = work.pop() {
+            match frame {
+                Frame::Enter(node) => {
+                    work.push(Frame::Finish {
+                        tag: node.tag.clone(),
+                        attrs: node.attrs.clone(),
+                        text: node.text.clone(),
+                        child_count: node.children.len(),
+                    });
+                    for child in node.children.iter().rev() {
+                        work.push(Frame::Enter(child));
+                    }
+                }
+                Frame::Finish {
+                    tag,
+                    attrs,
+                    text,
+                    child_count,
+                } => {
+                    let split = built.len().saturating_sub(child_count);
+                    let children = built.split_off(split);
+                    built.push(XmlNode {
+                        tag,
+                        attrs,
+                        text,
+                        children,
+                    });
+                }
+            }
+        }
+        built.pop().unwrap_or_else(|| XmlNode {
+            tag: self.tag.clone(),
+            attrs: self.attrs.clone(),
+            text: self.text.clone(),
+            children: Vec::new(),
+        })
+    }
 }
 
 impl XmlNode {
@@ -514,57 +619,65 @@ impl XmlNode {
     }
 
     pub fn find_descendant(&self, tag: &str) -> Option<&XmlNode> {
-        for child in &self.children {
-            if child.tag == tag {
-                return Some(child);
+        let mut stack: Vec<&XmlNode> = self.children.iter().rev().collect();
+        while let Some(node) = stack.pop() {
+            if node.tag == tag {
+                return Some(node);
             }
-            if let Some(found) = child.find_descendant(tag) {
-                return Some(found);
+            for child in node.children.iter().rev() {
+                stack.push(child);
             }
         }
         None
     }
 
     pub fn iter_all<'a>(&'a self, out: &mut Vec<&'a XmlNode>) {
-        out.push(self);
-        for child in &self.children {
-            child.iter_all(out);
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            out.push(node);
+            for child in node.children.iter().rev() {
+                stack.push(child);
+            }
         }
     }
 
     pub fn iter_tag<'a>(&'a self, tag: &str, out: &mut Vec<&'a XmlNode>) {
-        if self.tag == tag {
-            out.push(self);
-        }
-        for child in &self.children {
-            child.iter_tag(tag, out);
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            if node.tag == tag {
+                out.push(node);
+            }
+            for child in node.children.iter().rev() {
+                stack.push(child);
+            }
         }
     }
 
     pub fn has_descendant_tag(&self, tag: &str) -> bool {
-        for child in &self.children {
-            if child.tag == tag || child.has_descendant_tag(tag) {
-                return true;
-            }
-        }
-        false
+        self.find_descendant(tag).is_some()
     }
 
     pub fn count_parent_child(&self, parent_tag: &str, child_tag: &str) -> usize {
         let mut count = 0;
-        if self.tag == parent_tag {
-            count += self.children.iter().filter(|c| c.tag == child_tag).count();
-        }
-        for child in &self.children {
-            count += child.count_parent_child(parent_tag, child_tag);
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            if node.tag == parent_tag {
+                count += node.children.iter().filter(|c| c.tag == child_tag).count();
+            }
+            for child in node.children.iter().rev() {
+                stack.push(child);
+            }
         }
         count
     }
 
     pub fn collect_text(&self, out: &mut String) {
-        out.push_str(&self.text);
-        for child in &self.children {
-            child.collect_text(out);
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            out.push_str(&node.text);
+            for child in node.children.iter().rev() {
+                stack.push(child);
+            }
         }
     }
 }
@@ -659,7 +772,7 @@ pub fn parse_xml_strict(raw_bytes: &[u8]) -> Result<XmlNode, String> {
     let bytes = text.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
-    let mut stack: Vec<(String, XmlNode, HashMap<String, String>)> = Vec::new();
+    let mut stack: Vec<(String, XmlNode, bool)> = Vec::new();
     let mut ns_stack: Vec<HashMap<String, String>> = Vec::new();
     let mut root: Option<XmlNode> = None;
 
@@ -727,10 +840,12 @@ pub fn parse_xml_strict(raw_bytes: &[u8]) -> Result<XmlNode, String> {
                 return Err("malformed XML closing tag".to_string());
             }
             i += 1;
-            let (open_raw, node, _scope) = stack
+            let (open_raw, node, pushed_ns) = stack
                 .pop()
                 .ok_or_else(|| format!("unexpected closing tag </{raw_name}>"))?;
-            ns_stack.pop();
+            if pushed_ns {
+                ns_stack.pop();
+            }
             if open_raw != raw_name {
                 return Err(format!(
                     "mismatched XML tags: <{open_raw}> vs </{raw_name}>"
@@ -821,7 +936,10 @@ pub fn parse_xml_strict(raw_bytes: &[u8]) -> Result<XmlNode, String> {
                 scope.insert(prefix.to_string(), v.clone());
             }
         }
-        ns_stack.push(scope.clone());
+        let pushed_ns = !scope.is_empty();
+        if pushed_ns {
+            ns_stack.push(scope);
+        }
         let resolved_tag = resolve_qname(&raw_tag, &ns_stack, false)?;
         let mut attrs = Vec::new();
         for (k, v) in raw_attrs {
@@ -838,14 +956,16 @@ pub fn parse_xml_strict(raw_bytes: &[u8]) -> Result<XmlNode, String> {
             children: Vec::new(),
         };
         if self_closing {
-            ns_stack.pop();
+            if pushed_ns {
+                ns_stack.pop();
+            }
             if let Some(parent) = stack.last_mut() {
                 parent.1.children.push(node);
             } else {
                 root = Some(node);
             }
         } else {
-            stack.push((raw_tag, node, scope));
+            stack.push((raw_tag, node, pushed_ns));
         }
     }
 
@@ -1283,5 +1403,66 @@ mod tests {
             final_text.starts_with('w'),
             "unexpected final content: {final_text}"
         );
+    }
+
+    #[test]
+    fn deeply_nested_xml_parses_traverses_clones_and_drops_without_stack_overflow() {
+        const DEPTH: usize = 25_000;
+        let mut xml = String::with_capacity(DEPTH * 7 + 8);
+        for _ in 0..DEPTH {
+            xml.push_str("<a>");
+        }
+        xml.push_str("leaf");
+        for _ in 0..DEPTH {
+            xml.push_str("</a>");
+        }
+        let root = parse_xml_strict(xml.as_bytes()).expect("parse deep xml");
+        let mut all = Vec::new();
+        root.iter_all(&mut all);
+        assert_eq!(all.len(), DEPTH);
+        let mut text = String::new();
+        root.collect_text(&mut text);
+        assert_eq!(text, "leaf");
+        assert!(root.has_descendant_tag("a"));
+        assert_eq!(root.count_parent_child("a", "a"), DEPTH - 1);
+        let cloned = root.clone();
+        assert_eq!(cloned.count_parent_child("a", "a"), DEPTH - 1);
+        drop(cloned);
+        drop(root);
+    }
+
+    #[test]
+    fn zip_readers_reject_overflowing_offsets_and_u64_max_cap_cleanly() {
+        let mut zw = ZipWriter::new();
+        zw.add_file("ok.txt", b"hello world").unwrap();
+        let archive = zw.finish().unwrap();
+
+        // u64::MAX cap must not overflow `cap + 1` in deflate reader.
+        let entries = parse_zip_directory(&archive).unwrap();
+        assert_eq!(
+            read_zip_entry(&archive, &entries[0], u64::MAX).unwrap(),
+            b"hello world"
+        );
+
+        // Overflowing local_header_offset and compressed_size return Err instead of panicking.
+        let mut bad_lo = entries[0].clone();
+        bad_lo.local_header_offset = u64::MAX - 5;
+        assert!(read_zip_entry(&archive, &bad_lo, 1024).is_err());
+
+        let mut bad_comp = entries[0].clone();
+        bad_comp.compressed_size = u64::MAX - 5;
+        assert!(read_zip_entry(&archive, &bad_comp, 1024).is_err());
+
+        // Malformed ZIP64 locator with overflowing z64_off = u64::MAX - 4 must return Err cleanly.
+        let mut crafted = vec![0u8; 42];
+        // Zip64 EOCD locator at offset 0 (20 bytes)
+        crafted[0..4].copy_from_slice(b"PK\x06\x07");
+        crafted[8..16].copy_from_slice(&(u64::MAX - 4).to_le_bytes());
+        // EOCD at offset 20 (22 bytes) with sentinels triggering Zip64 branch
+        crafted[20..24].copy_from_slice(b"PK\x05\x06");
+        crafted[30..32].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        crafted[32..36].copy_from_slice(&0xFFFFFFFFu32.to_le_bytes());
+        crafted[36..40].copy_from_slice(&0xFFFFFFFFu32.to_le_bytes());
+        assert!(parse_zip_directory(&crafted).is_err());
     }
 }

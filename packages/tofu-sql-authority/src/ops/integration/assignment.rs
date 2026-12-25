@@ -22,7 +22,7 @@ fn document(session: &Session<'_>, execution: &AssignmentPublication) -> OpResul
     let direct = format!("{project}:assignments:{}", execution.assignment_id);
     let segmented = format!("{project}:assignments:{hashed}");
     for key in [&direct, &segmented] {
-        session.lock_key("record", &format!("{DOCUMENTS}:{key}"));
+        session.lock_key("record", &format!("{DOCUMENTS}:{key}"))?;
     }
     let doc = DispatchDocument::resolve_envelopes(
         &execution.assignment_id,
@@ -71,7 +71,7 @@ fn workspace(session: &Session<'_>, execution: &AssignmentPublication) -> OpResu
     let owner = execution.owner as i64;
     let project = &execution.project_path;
     let work = &execution.work_id;
-    session.lock_key("integration.workspace", &format!("{owner}|{project}|{work}"));
+    session.lock_key("integration.workspace", &format!("{owner}|{project}|{work}"))?;
     required_workspace(session, owner, project, work)
 }
 

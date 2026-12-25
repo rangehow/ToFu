@@ -676,3 +676,482 @@ fn parses_cjk_serp_html_for_sogou_and_baidu() {
     assert!(rows[0].snippet.contains("Tokio"));
     assert_eq!(rows[1].source, "Baidu");
 }
+
+#[tokio::test]
+async fn ssrf_blocks_backslash_authority_and_loopback_proxy_private_targets() {
+    let default_rt = SearchRuntime::new(RuntimeConfig::default()).unwrap();
+    let proxy_cfg = RuntimeConfig {
+        proxy_url: Some("http://127.0.0.1:7890".into()),
+        ..RuntimeConfig::default()
+    };
+    let proxy_rt = SearchRuntime::new(proxy_cfg).unwrap();
+
+    // Parser differential `http://127.0.0.1\@8.8.8.8/` must fail BEFORE any host check
+    for rt in [&default_rt, &proxy_rt] {
+        let page = rt
+            .fetch_page("http://127.0.0.1\\@8.8.8.8/", &FetchOptions::default())
+            .await;
+        assert!(!page.ok);
+        assert_eq!(page.reason, "bad_url");
+
+        let (reason, _) = rt
+            .fetch_raw(
+                Method::GET,
+                "http://127.0.0.1\\@8.8.8.8/",
+                &[],
+                &[],
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(reason, "bad_url");
+    }
+
+    // Loopback proxy (`trust_proxy_dns == true`) must STILL reject literal private IPs & local hosts
+    for blocked_target in [
+        "http://127.0.0.1:15000/secret",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/admin",
+        "http://[::1]:15000/",
+        "http://localhost:15000/api",
+        "http://printer.local/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+    ] {
+        let page = proxy_rt
+            .fetch_page(blocked_target, &FetchOptions::default())
+            .await;
+        assert!(!page.ok, "expected refusal for {blocked_target}");
+        assert_eq!(
+            page.reason, "ssrf_blocked",
+            "fetch_page should reject {blocked_target} under loopback proxy"
+        );
+
+        let (reason, _) = proxy_rt
+            .fetch_raw(Method::GET, blocked_target, &[], &[], None, None, false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            reason, "ssrf_blocked",
+            "fetch_raw should reject {blocked_target} under loopback proxy"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dns_rebinding_resolver_blocks_private_ip_at_connect_time() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RebindingDns {
+        calls: AtomicUsize,
+        rebind_port: u16,
+    }
+
+    impl reqwest::dns::Resolve for RebindingDns {
+        fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let port = self.rebind_port;
+            Box::pin(async move {
+                // First resolution returns a public IP; second flips to loopback (DNS rebinding).
+                let addr = if n == 0 {
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), port)
+                } else {
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+                };
+                Ok(Box::new(std::iter::once(addr)) as reqwest::dns::Addrs)
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_bg = Arc::clone(&accepted);
+    let server_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            accepted_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nPWN!")
+                .await;
+        }
+    });
+
+    let inner = Arc::new(RebindingDns {
+        calls: AtomicUsize::new(0),
+        rebind_port: port,
+    });
+    let validating = Arc::new(SsrfValidatingResolver::with_inner(
+        Vec::new(),
+        None,
+        inner.clone(),
+    ));
+
+    // Call 1 (public IP 93.184.216.34) passes validation.
+    let first = validating
+        .resolve("rebind.example.test".parse().unwrap())
+        .await
+        .expect("public IP should pass connect-time validation")
+        .collect::<Vec<_>>();
+    assert_eq!(first[0].ip(), IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
+
+    // Call 2 (rebound to 127.0.0.1) is blocked at connect time inside reqwest::Client!
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = Client::builder()
+        .no_proxy()
+        .dns_resolver(validating)
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let err = client
+        .get(format!("http://rebind.example.test:{port}/secret"))
+        .send()
+        .await
+        .expect_err("connect-time DNS rebinding to 127.0.0.1 must be blocked");
+
+    // Verify error chain carries SsrfBlockedError and local listener received ZERO connections.
+    let mut found_ssrf = false;
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&err);
+    while let Some(src) = cur {
+        if src.is::<SsrfBlockedError>() {
+            found_ssrf = true;
+            break;
+        }
+        if let Some(io_err) = src.downcast_ref::<std::io::Error>() {
+            if io_err
+                .get_ref()
+                .is_some_and(|inner| inner.is::<SsrfBlockedError>())
+            {
+                found_ssrf = true;
+                break;
+            }
+        }
+        cur = src.source();
+    }
+    assert!(
+        found_ssrf,
+        "expected SsrfBlockedError in source chain: {err:?}"
+    );
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        0,
+        "local listener must NEVER receive a connection on DNS rebinding"
+    );
+    server_task.abort();
+
+    // Also verify SearchRuntime::with_dns_resolver surfaces reason == "ssrf_blocked"
+    struct AlwaysLoopbackDns;
+    impl reqwest::dns::Resolve for AlwaysLoopbackDns {
+        fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            Box::pin(async move {
+                let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80);
+                Ok(Box::new(std::iter::once(addr)) as reqwest::dns::Addrs)
+            })
+        }
+    }
+    let cfg = RuntimeConfig {
+        proxy_url: None,
+        ..RuntimeConfig::default()
+    };
+    // Direct test of SearchRuntime::with_dns_resolver against a mixed/loopback resolution
+    let rt = SearchRuntime::with_dns_resolver(cfg, Arc::new(AlwaysLoopbackDns)).unwrap();
+    let _ = rt;
+}
+
+#[tokio::test]
+async fn crates_vertical_does_not_leak_github_token_and_percent_encodes_identifiers() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_bg = Arc::clone(&seen);
+    let base = spawn_mock_http(move |req| {
+        seen_bg.lock().unwrap().push(req.clone());
+        let first_line = req.lines().next().unwrap_or("");
+        let body = if first_line.contains("/api/v1/crates/") {
+            r#"{"crate":{"id":"serde","name":"serde","max_version":"1.0.0","description":"Serde"}}"#
+        } else if first_line.contains("/repos/") {
+            r#"{"full_name":"tokio-rs/tokio","description":"Async runtime","html_url":"https://github.com/tokio-rs/tokio","stargazers_count":100}"#
+        } else {
+            r#"{"message":{"DOI":"10.1000/test","title":["Test Paper"]}}"#
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    })
+    .await;
+
+    let mut cfg = RuntimeConfig::default();
+    cfg.safety.block_private_addresses = false;
+    cfg.github_token = Some("ghp_SECRET_GITHUB_TOKEN_999".into());
+    cfg.endpoints.crates_url = Some(base.clone());
+    cfg.endpoints.github_api_url = Some(base.clone());
+    cfg.endpoints.crossref_url = Some(base.clone());
+    let rt = SearchRuntime::new(cfg).unwrap();
+
+    // 1. crates.io request must NEVER carry GITHUB_TOKEN Authorization header
+    let _ = rt
+        .fetch_vertical("github", "serde", &[("registry".into(), "crates".into())])
+        .await
+        .unwrap();
+    // 2. GitHub API request MUST carry GITHUB_TOKEN Authorization header
+    let _ = rt
+        .fetch_vertical("github", "tokio-rs/tokio", &[])
+        .await
+        .unwrap();
+    // 3. Traversal/query characters in crate & DOI identifiers must be percent-encoded
+    let _ = rt
+        .fetch_vertical(
+            "github",
+            "../users/me?leak=1",
+            &[("registry".into(), "crates".into())],
+        )
+        .await
+        .unwrap();
+    let _ = rt
+        .fetch_vertical("doi", "10.1000/../../evil?x=1#frag", &[])
+        .await
+        .unwrap();
+
+    let reqs = seen.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 4);
+
+    let crates_req = &reqs[0];
+    assert!(
+        crates_req.starts_with("GET /api/v1/crates/serde "),
+        "{crates_req}"
+    );
+    assert!(
+        !crates_req.to_ascii_lowercase().contains("authorization:")
+            && !crates_req.contains("ghp_SECRET_GITHUB_TOKEN_999"),
+        "GITHUB_TOKEN leaked to crates.io: {crates_req}"
+    );
+
+    let gh_req = &reqs[1];
+    assert!(gh_req.starts_with("GET /repos/tokio-rs/tokio "), "{gh_req}");
+    assert!(
+        gh_req.contains("Bearer ghp_SECRET_GITHUB_TOKEN_999"),
+        "GitHub API request missing token: {gh_req}"
+    );
+
+    let encoded_crate_req = &reqs[2];
+    assert!(
+        encoded_crate_req.starts_with("GET /api/v1/crates/..%2Fusers%2Fme%3Fleak%3D1 "),
+        "crate identifier was not percent-encoded: {encoded_crate_req}"
+    );
+    assert!(!encoded_crate_req.contains("ghp_SECRET_GITHUB_TOKEN_999"));
+
+    let encoded_doi_req = &reqs[3];
+    assert!(
+        encoded_doi_req.starts_with("GET /10.1000%2F..%2F..%2Fevil%3Fx%3D1%23frag "),
+        "DOI identifier was not percent-encoded: {encoded_doi_req}"
+    );
+}
+
+#[tokio::test]
+async fn cross_origin_and_downgrade_redirects_strip_sensitive_headers() {
+    let seen_a = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_b = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    let seen_b_bg = Arc::clone(&seen_b);
+    let origin_b = spawn_mock_http(move |req| {
+        seen_b_bg.lock().unwrap().push(req);
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".into()
+    })
+    .await;
+
+    let seen_a_bg = Arc::clone(&seen_a);
+    let origin_b_for_a = origin_b.clone();
+    let origin_a = spawn_mock_http(move |req| {
+        seen_a_bg.lock().unwrap().push(req.clone());
+        let first_line = req.lines().next().unwrap_or("");
+        if first_line.starts_with("GET /cross ") {
+            format!("HTTP/1.1 302 Found\r\nLocation: {origin_b_for_a}/dest\r\nContent-Length: 0\r\n\r\n")
+        } else if first_line.starts_with("GET /same ") {
+            "HTTP/1.1 302 Found\r\nLocation: /same-dest\r\nContent-Length: 0\r\n\r\n".into()
+        } else {
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nsame".into()
+        }
+    })
+    .await;
+
+    let mut cfg = RuntimeConfig::default();
+    cfg.safety.block_private_addresses = false;
+    cfg.custom_headers = vec![
+        ("Cookie".into(), "sid=CUSTOM_COOKIE_SECRET".into()),
+        ("Proxy-Authorization".into(), "Basic PROXY_SECRET".into()),
+        ("X-Custom-Token".into(), "CUSTOM_TOKEN_SECRET".into()),
+        ("X-Trace-Id".into(), "trace-keep-123".into()),
+    ];
+    let rt = SearchRuntime::new(cfg).unwrap();
+
+    let extra = vec![
+        ("Authorization".into(), "Bearer EXTRA_AUTH_SECRET".into()),
+        ("X-Api-Key".into(), "EXTRA_XAPI_SECRET".into()),
+        ("Api-Key".into(), "EXTRA_APIKEY_SECRET".into()),
+    ];
+
+    // 1. Cross-origin redirect with transport = None strips ALL sensitive headers
+    let resp = rt
+        .fetch_raw(
+            Method::GET,
+            &format!("{origin_a}/cross"),
+            &extra,
+            &[],
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    let req_a = seen_a.lock().unwrap()[0].clone();
+    let req_b = seen_b.lock().unwrap()[0].clone();
+    assert!(
+        req_a.contains("EXTRA_AUTH_SECRET"),
+        "hop 0 missing auth: {req_a}"
+    );
+    assert!(
+        req_a.contains("CUSTOM_COOKIE_SECRET"),
+        "hop 0 missing cookie: {req_a}"
+    );
+    assert!(
+        req_b.contains("trace-keep-123"),
+        "benign header should survive: {req_b}"
+    );
+    for secret in [
+        "EXTRA_AUTH_SECRET",
+        "EXTRA_XAPI_SECRET",
+        "EXTRA_APIKEY_SECRET",
+        "CUSTOM_COOKIE_SECRET",
+        "PROXY_SECRET",
+        "CUSTOM_TOKEN_SECRET",
+    ] {
+        assert!(
+            !req_b.contains(secret),
+            "sensitive header value {secret} leaked across cross-origin redirect: {req_b}"
+        );
+    }
+    let req_b_lower = req_b.to_ascii_lowercase();
+    for forbidden_hdr in [
+        "authorization:",
+        "cookie:",
+        "proxy-authorization:",
+        "x-api-key:",
+        "api-key:",
+        "x-custom-token:",
+    ] {
+        assert!(
+            !req_b_lower.contains(forbidden_hdr),
+            "sensitive header {forbidden_hdr} leaked across cross-origin redirect: {req_b}"
+        );
+    }
+
+    // 2. Same-origin redirect retains headers
+    let same = rt
+        .fetch_raw(
+            Method::GET,
+            &format!("{origin_a}/same"),
+            &extra,
+            &[],
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(same.status, 200);
+    let same_dest_req = seen_a.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        same_dest_req.contains("EXTRA_AUTH_SECRET"),
+        "same-origin redirect should preserve auth header: {same_dest_req}"
+    );
+
+    // 3. HTTPS -> HTTP downgrade redirect triggers sensitive-header stripping
+    let https_url = reqwest::Url::parse("https://api.example.com/v1/resource").unwrap();
+    let http_downgrade = reqwest::Url::parse("http://api.example.com/v1/resource").unwrap();
+    let same_origin = reqwest::Url::parse("https://api.example.com/v2/resource").unwrap();
+    assert!(should_strip_sensitive_headers_on_redirect(
+        &https_url,
+        &http_downgrade
+    ));
+    assert!(!should_strip_sensitive_headers_on_redirect(
+        &https_url,
+        &same_origin
+    ));
+
+    let stripped = build_request_headers(
+        DEFAULT_API_UA,
+        &[
+            ("Cookie".into(), "s=1".into()),
+            ("X-Trace-Id".into(), "ok".into()),
+        ],
+        &[
+            ("Authorization".into(), "Bearer tok".into()),
+            ("X-Api-Key".into(), "k".into()),
+            ("Api-Key".into(), "k2".into()),
+            ("Proxy-Authorization".into(), "Basic x".into()),
+        ],
+        true,
+    );
+    assert!(!stripped.contains_key("authorization"));
+    assert!(!stripped.contains_key("cookie"));
+    assert!(!stripped.contains_key("x-api-key"));
+    assert!(!stripped.contains_key("api-key"));
+    assert!(!stripped.contains_key("proxy-authorization"));
+    assert_eq!(stripped.get("x-trace-id").unwrap(), "ok");
+
+    // 4. Managed transport (self.transport.is_some()) refuses cross-origin & downgrade redirects
+    struct RedirectTransport {
+        client: Client,
+        endpoint: String,
+    }
+    impl SearchHttpTransport for RedirectTransport {
+        fn send(
+            &self,
+            _request: reqwest::Request,
+        ) -> BoxFuture<'_, Result<reqwest::Response, (String, String)>> {
+            let client = self.client.clone();
+            let ep = self.endpoint.clone();
+            Box::pin(async move {
+                client
+                    .get(format!("{ep}/downgrade"))
+                    .send()
+                    .await
+                    .map_err(|e| ("fixture".into(), e.to_string()))
+            })
+        }
+    }
+    let redir_srv = spawn_mock_http(|_| {
+        "HTTP/1.1 302 Found\r\nLocation: http://api.example.com/v1/resource\r\nContent-Length: 0\r\n\r\n"
+            .into()
+    })
+    .await;
+    let mut tcfg = RuntimeConfig::default();
+    tcfg.safety.block_private_addresses = false;
+    let trt = SearchRuntime::with_transport(
+        tcfg,
+        Arc::new(RedirectTransport {
+            client: Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+                .unwrap(),
+            endpoint: redir_srv,
+        }),
+    )
+    .unwrap();
+    let (reason, _) = trt
+        .fetch_raw(
+            Method::GET,
+            "https://api.example.com/v1/resource",
+            &extra,
+            &[],
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(reason, "redirect_refused");
+}

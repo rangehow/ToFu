@@ -97,7 +97,7 @@ pub(super) fn paper_report_upsert(session: &Session<'_>, payload: &Payload) -> O
     if !meta.is_object() {
         return fail("database_protocol_error", "Invalid paper report metadata");
     }
-    session.lock_key("paper.report", &report_key(user_id, &paper_hash, &lang));
+    session.lock_key("paper.report", &report_key(user_id, &paper_hash, &lang))?;
     let report = optional_text(payload, "report", "", 10_000_000, "paper report")?;
     let model = optional_text(payload, "model", "", 512, "paper report")?;
     let meta = json_text(&meta)?;
@@ -352,7 +352,7 @@ fn locked_meta(
     paper_hash: &str,
     lang: &str,
 ) -> OpResult<Option<Map<String, Value>>> {
-    session.lock_key("paper.report.meta", &report_key(user_id, paper_hash, lang));
+    session.lock_key("paper.report.meta", &report_key(user_id, paper_hash, lang))?;
     let row = session.fetch_one(
         "SELECT meta FROM paper_reports WHERE user_id = ? AND paper_hash = ? AND lang = ?",
         &params![user_id, paper_hash, lang],
@@ -469,7 +469,7 @@ pub(super) fn paper_translation_upsert(session: &Session<'_>, payload: &Payload)
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let paper_hash = required_text(payload, "paper_hash", 128)?;
     let lang = required_text(payload, "lang", 128)?;
-    session.lock_key("paper.translation", &report_key(user_id, &paper_hash, &lang));
+    session.lock_key("paper.translation", &report_key(user_id, &paper_hash, &lang))?;
     let text = paper_translation_text(payload)?;
     let model = optional_text(payload, "model", "", 512, "paper translation")?;
     let created_at = integer(payload, "created_at", None, Some(0), None)?;

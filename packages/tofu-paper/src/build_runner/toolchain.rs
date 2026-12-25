@@ -662,6 +662,116 @@ pub fn run_command_bounded_with_grace(
     }
 }
 
+/// Execute `command` with optional piped `stdin_bytes`, concurrent bounded
+/// stdout/stderr draining, a hard wall-clock `timeout`, process-group kill +
+/// bounded reap on timeout, and bounded pipe-reader/writer joins (detaching
+/// wedged threads past `reap_grace`).
+pub(crate) fn run_command_bounded_with_stdin(
+    command: &mut Command,
+    stdin_bytes: Vec<u8>,
+    timeout: Duration,
+    max_stream_bytes: usize,
+    reap_grace: Duration,
+    context: &str,
+) -> std::io::Result<(BoundedOutput, bool)> {
+    use std::io::Write as _;
+
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    let stdin_task = child.stdin.take().map(|mut pipe| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            let ok = pipe.write_all(&stdin_bytes).is_ok();
+            drop(pipe);
+            let _ = tx.send(ok);
+        });
+        (handle, rx)
+    });
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|pipe| PipeReaderTask::spawn(pipe, max_stream_bytes));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|pipe| PipeReaderTask::spawn(pipe, max_stream_bytes));
+
+    let deadline = Instant::now() + timeout;
+    let status = wait_until_exit(&mut child, deadline).and_then(|status| {
+        status.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("{context} timed out after {}ms", timeout.as_millis()),
+            )
+        })
+    });
+    if status.is_err() {
+        terminate_and_reap(&mut child, reap_grace, context);
+    } else {
+        kill_process_group_if_unix(child.id());
+    }
+
+    let drain_deadline = Instant::now() + reap_grace;
+    let stdin_ok = match stdin_task {
+        Some((handle, rx)) => {
+            let remaining = drain_deadline.saturating_duration_since(Instant::now());
+            let res = if remaining.is_zero() {
+                rx.try_recv().ok()
+            } else {
+                rx.recv_timeout(remaining).ok()
+            };
+            match res {
+                Some(ok) => {
+                    let _ = handle.join();
+                    ok
+                }
+                None => {
+                    drop(handle);
+                    false
+                }
+            }
+        }
+        None => true,
+    };
+    match status {
+        Ok(status) => {
+            let (stdout, stdout_truncated) = stdout_task
+                .map(|task| task.join_until(drain_deadline, context, "stdout"))
+                .unwrap_or((Vec::new(), false));
+            let (stderr, stderr_truncated) = stderr_task
+                .map(|task| task.join_until(drain_deadline, context, "stderr"))
+                .unwrap_or((Vec::new(), false));
+            Ok((
+                BoundedOutput {
+                    status,
+                    stdout,
+                    stderr,
+                    stdout_truncated,
+                    stderr_truncated,
+                },
+                stdin_ok,
+            ))
+        }
+        Err(err) => {
+            if let Some(task) = stdout_task {
+                let _ = task.join_until(drain_deadline, context, "stdout");
+            }
+            if let Some(task) = stderr_task {
+                let _ = task.join_until(drain_deadline, context, "stderr");
+            }
+            Err(err)
+        }
+    }
+}
+
 /// Convenience wrapper over [`run_command_bounded_with_grace`] using
 /// [`SUBPROCESS_REAP_GRACE`].
 pub fn run_command_bounded(

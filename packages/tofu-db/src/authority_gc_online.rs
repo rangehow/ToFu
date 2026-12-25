@@ -18,7 +18,12 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
+mod mark_persistence;
 mod subtree_cache;
+#[cfg(test)]
+use mark_persistence::dead_set_digest;
+pub(crate) use mark_persistence::wipe_work_directories;
+use mark_persistence::{dead_set_digest_from_live_bits, CachedSegmentScan};
 use subtree_cache::{
     ActiveSubtreeRead, EpochMarks, PendingInternalNode, PendingSubtreeWrite, SubtreeCacheKey,
     SubtreeMarkStore, SUBTREE_CACHE_DIRECTORY,
@@ -31,7 +36,7 @@ use crate::authority_gc::{
     AuthorityGarbageCollectionBudget, MIN_AUTHORITY_GC_PAYLOAD_COMPACTION_BLOCKS,
 };
 use crate::backup::visit_semantic_value_references_deferring_blob;
-use crate::backup_gc::{is_spill_entry_name, SpillMarkSet};
+use crate::backup_gc::SpillMarkSet;
 use crate::blob::BlobReference;
 use crate::block::{
     BlockId, BlockRemovalMetrics, BlockStore, BlockTemporaryFileCandidate, LooseRemoval,
@@ -58,39 +63,6 @@ const WORK_DIRECTORY: &str = "authority-gc/online";
 const MARKS_DIRECTORY: &str = "marks";
 const PREVIOUS_MARKS_DIRECTORY: &str = "marks-prev";
 const SUSPECTS_DIRECTORIES: [&str; 2] = ["suspects-0", "suspects-1"];
-
-/// Digest of a segment's dead set: its sorted block IDs absent from the sorted
-/// retained ones. Two marks confirm a segment's dead blocks when their digests
-/// agree; 32 bytes per segment replace the sets themselves, so confirmation
-/// tracks every catalogued segment without a count.
-#[cfg(test)]
-fn dead_set_digest(block_ids: &[BlockId], retained_ids: &[BlockId]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"tofu-db:online-gc:segment-dead-set:v1\0");
-    for block_id in block_ids {
-        if retained_ids.binary_search(block_id).is_err() {
-            hasher.update(&block_id.0);
-        }
-    }
-    *hasher.finalize().as_bytes()
-}
-
-/// Bitset-driven equivalent of `dead_set_digest`: computes the identical BLAKE3
-/// digest directly from a packed 1-bit-per-position `live_bits` slice without
-/// cloning or allocating a `retained_ids` vector.
-fn dead_set_digest_from_live_bits(block_ids: &[BlockId], live_bits: &[u8]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"tofu-db:online-gc:segment-dead-set:v1\0");
-    for (pos, block_id) in block_ids.iter().enumerate() {
-        let is_live = live_bits
-            .get(pos >> 3)
-            .is_some_and(|byte| (byte & (1_u8 << (pos & 7))) != 0);
-        if !is_live {
-            hasher.update(&block_id.0);
-        }
-    }
-    *hasher.finalize().as_bytes()
-}
 
 fn would_block(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, message)
@@ -305,6 +277,7 @@ struct IncrementalMarkOutcome {
 /// inside their own authority hold use this (checkpoint window liveness,
 /// R5-SP stage 2). Readers answer staged payloads first, so a root whose
 /// pages are still staged walks correctly.
+#[cfg(test)]
 pub(crate) fn visit_live_graph_blocks(
     roots: &[Option<BlockId>],
     reader: &crate::block::TraversalReader<'_>,
@@ -727,24 +700,6 @@ struct Epoch {
     planned_confirmed_dead_bits: BTreeMap<Uuid, Vec<u8>>,
 }
 
-/// Cached immutable-segment liveness summary from the previous epoch's mark
-/// set, keyed by `(segment_id, reference witnesses)` and valid whenever
-/// `mark_fingerprint` is unchanged.
-#[derive(Clone, Debug)]
-struct CachedSegmentScan {
-    file_bytes: u64,
-    block_count: u32,
-    first_block_id: BlockId,
-    last_block_id: BlockId,
-    digest: [u8; 32],
-    dead_bits: Vec<u8>,
-    dead_blocks: usize,
-    live_blocks: usize,
-    total_dead_bytes: u64,
-    total_live_bytes: u64,
-    contains_protected_manifest: bool,
-}
-
 /// What one completed mark walked and recorded; logged once per mark
 /// (`online_gc` `step=mark_built`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1088,6 +1043,9 @@ pub struct OnlineGarbageCollector {
     epoch_active: Arc<AtomicBool>,
     catalog_wake_blocks: Option<std::sync::Weak<BlockStore>>,
     previous: PreviousEpoch,
+    /// Ensures persisted mark-1 confirmation state is hydrated at most once
+    /// when a fresh collector starts after a daemon restart.
+    persisted_mark_loaded: bool,
     /// Persistent, BLAKE3-verified cross-epoch Merkle subtree mark cache.
     subtree_store: Arc<Mutex<Option<SubtreeMarkStore>>>,
     #[cfg(test)]
@@ -1204,6 +1162,7 @@ impl OnlineGarbageCollector {
                 delta_marks: None,
                 subtree_state: None,
             },
+            persisted_mark_loaded: false,
             subtree_store: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             use_subtree_cache: true,
@@ -1724,6 +1683,30 @@ impl OnlineGarbageCollector {
             planned_confirmed_dead_bits: BTreeMap::new(),
         };
 
+        // Hydrate persisted mark-1 confirmation state once on a fresh collector
+        // so daemon restarts never erase completed multi-minute mark passes.
+        if !self.persisted_mark_loaded {
+            self.persisted_mark_loaded = true;
+            if self.previous.segment_dead_bits.is_empty()
+                && self.previous.mark_fingerprint.is_none()
+                && self.previous.payload_manifest_block_id.is_none()
+            {
+                if let Some(restored) = mark_persistence::load(
+                    &epoch.capture.data_dir,
+                    epoch.capture.vfs.as_ref(),
+                    &epoch.capture.blocks,
+                    epoch.capture.snapshot.payload_manifest_block_id,
+                ) {
+                    self.previous.payload_manifest_block_id =
+                        Some(restored.payload_manifest_block_id);
+                    self.previous.mark_fingerprint = Some(restored.mark_fingerprint);
+                    self.previous.segment_dead = restored.segment_dead;
+                    self.previous.segment_dead_bits = restored.segment_dead_bits;
+                    self.previous.segment_scan_cache = restored.segment_scan_cache;
+                }
+            }
+        }
+
         // Phase 1b: superseded segment files. Their proof is the catalog,
         // the protected sets and CONTROL, never a block mark, so this runs
         // before (and regardless of) the mark build. Only a stop or another
@@ -1801,6 +1784,34 @@ impl OnlineGarbageCollector {
         self.previous.payload_manifest_block_id = epoch.capture.snapshot.payload_manifest_block_id;
         self.previous.segment_scan_cache = std::mem::take(&mut epoch.segment_scan_cache_next);
         self.previous.subtree_state = epoch.subtree_state_next;
+        // Persist mark-1 confirmation state across restarts bound to the
+        // immutable manifest block ID and mark fingerprint; if Phase 4
+        // published a new catalog, capture the post-epoch manifest block ID.
+        let persisted_manifest_id = if epoch.segments_rewritten == 0
+            && epoch.segments_retired == 0
+            && epoch.consolidations == 0
+            && epoch.compaction_segments == 0
+        {
+            self.previous.payload_manifest_block_id
+        } else {
+            database
+                .try_lock()
+                .ok()
+                .and_then(|guard| guard.gc_database().ok()?.online_gc_state_fingerprint().ok())
+                .and_then(|(fp, _, _)| fp.payload_manifest_block_id)
+        };
+        if let Err(error) = mark_persistence::save(
+            &epoch.capture.data_dir,
+            epoch.capture.vfs.as_ref(),
+            persisted_manifest_id,
+            self.previous.mark_fingerprint,
+            &self.previous.segment_scan_cache,
+        ) {
+            crate::engine_log::warn(
+                "online_gc",
+                &format!("step=persist_mark_confirmation failed error={error}"),
+            );
+        }
         if let Some(marks) = epoch.marks.take() {
             let mut curr_delta = marks.into_delta();
             let work_directory = epoch.capture.data_dir.join(WORK_DIRECTORY);
@@ -3700,36 +3711,6 @@ impl OnlineGarbageCollector {
         if let Ok(store) = blocks.payload_segment_store() {
             let _ = store.remove_orphan_file(&candidate);
         }
-    }
-}
-
-/// Best-effort removal of the online collector's ephemeral per-epoch spill
-/// runs. Only files the collector itself names are touched; anything else is
-/// left in place. The BLAKE3-verified `subtree-cache` is preserved across
-/// clean restarts so epoch 1 skips unchanged Merkle subtrees instead of
-/// cold-walking the full tree.
-pub(crate) fn wipe_work_directories(data_dir: &Path, vfs: &dyn Vfs) {
-    let work = data_dir.join(WORK_DIRECTORY);
-    for leaf in [
-        MARKS_DIRECTORY,
-        PREVIOUS_MARKS_DIRECTORY,
-        SUSPECTS_DIRECTORIES[0],
-        SUSPECTS_DIRECTORIES[1],
-    ] {
-        let runs = work.join(leaf).join("gc-runs");
-        let Ok(entries) = vfs.read_directory(&runs) else {
-            continue;
-        };
-        for path in entries {
-            let removable = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(is_spill_entry_name);
-            if removable {
-                let _ = vfs.remove_file(&path);
-            }
-        }
-        let _ = sync_directory_barrier(vfs, &runs);
     }
 }
 

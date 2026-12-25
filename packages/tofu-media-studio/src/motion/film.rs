@@ -544,10 +544,18 @@ fn film_result(directory: &Path, manifest: &Value) -> io::Result<Value> {
 }
 
 pub fn write_manifest(directory: &Path, manifest: &Value) -> io::Result<()> {
-    let candidate = directory.join(".job.json.tmp");
-    write_file(&candidate, &serde_json::to_vec(manifest)?)?;
-    fs::rename(candidate, directory.join("job.json"))?;
-    sync_directory(directory)
+    let bytes = serde_json::to_vec(manifest)?;
+    let opts = tofu_bytes_util::fs_safe::AtomicWriteOptions {
+        create_parents: false,
+        sync_file: true,
+        sync_parent_dir: true,
+        ..tofu_bytes_util::fs_safe::AtomicWriteOptions::default()
+    };
+    tofu_bytes_util::fs_safe::write_file_atomic_with_options(
+        &directory.join("job.json"),
+        &bytes,
+        opts,
+    )
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {

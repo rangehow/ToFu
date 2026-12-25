@@ -53,6 +53,35 @@ const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 /// Raw bytes per body frame (design §4.2).
 const FRAME_BYTES: usize = 64 * 1024;
 
+/// Normalize a URL path by resolving `.` and `..` segments while rejecting
+/// backslashes, percent-encoded slashes/dots (`%2e`, `%2f`, `%5c`), and any
+/// `..` segment that would traverse above `/`.
+fn normalize_url_path(raw: &str) -> Option<String> {
+    let path_only = raw.split(['?', '#']).next().unwrap_or(raw);
+    if path_only.contains('\\') {
+        return None;
+    }
+    let lower = path_only.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return None;
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in path_only.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop()?;
+            }
+            other => segments.push(other),
+        }
+    }
+    if segments.is_empty() {
+        Some("/".to_owned())
+    } else {
+        Some(format!("/{}", segments.join("/")))
+    }
+}
+
 pub fn host_allowed(url: &str, target: &str) -> bool {
     let Ok(parsed) = wire::parse_url(url) else {
         return false;
@@ -65,6 +94,9 @@ pub fn host_allowed(url: &str, target: &str) -> bool {
         return port != 0 && parsed.explicit_port == Some(port);
     }
     if target == "node_service" {
+        let Some(parsed_path) = normalize_url_path(&parsed.target) else {
+            return false;
+        };
         // Only forward to explicitly declared local model services in node config;
         // never act as an arbitrary HTTP forwarder.
         return crate::inventory::resources::allowed_declared_model_endpoints()
@@ -73,21 +105,21 @@ pub fn host_allowed(url: &str, target: &str) -> bool {
                 let Ok(declared) = wire::parse_url(endpoint) else {
                     return false;
                 };
-                let parsed_path = parsed.target.split('?').next().unwrap_or(&parsed.target);
-                let declared_path = declared
-                    .target
-                    .split('?')
-                    .next()
-                    .unwrap_or(&declared.target);
+                let Some(declared_path) = normalize_url_path(&declared.target) else {
+                    return false;
+                };
+                let prefix = if declared_path == "/" {
+                    "/".to_owned()
+                } else {
+                    format!("{declared_path}/")
+                };
                 declared.scheme == parsed.scheme
                     && declared.host == parsed.host
                     && declared.port() == parsed.port()
-                    && (parsed_path == declared_path
-                        || parsed_path
-                            .starts_with(&format!("{}/", declared_path.trim_end_matches('/'))))
+                    && (parsed_path == declared_path || parsed_path.starts_with(&prefix))
             });
     }
-    ALLOWED_HOSTS.contains(&parsed.host.as_str())
+    parsed.scheme == "https" && ALLOWED_HOSTS.contains(&parsed.host.as_str())
 }
 
 fn host_of(url: &str) -> String {
@@ -1051,6 +1083,8 @@ mod tests {
         }
         assert!(host_allowed("https://API.OPENAI.COM/x", "subscription"));
         for url in [
+            "http://api.openai.com/v1/responses",
+            "http://api.anthropic.com/v1/messages",
             "https://evil.example/",
             "https://api.openai.com.evil.example/",
             "https://api.openai.com@evil.example/",
@@ -1060,6 +1094,19 @@ mod tests {
         ] {
             assert!(!host_allowed(url, "subscription"), "{url}");
         }
+        // Dot-segment and encoded traversal normalization must prevent prefix escape.
+        assert_eq!(
+            normalize_url_path("/v1/chat/completions").as_deref(),
+            Some("/v1/chat/completions")
+        );
+        assert_eq!(
+            normalize_url_path("/v1/../admin").as_deref(),
+            Some("/admin")
+        );
+        assert_eq!(normalize_url_path("/v1/../../etc/passwd"), None);
+        assert_eq!(normalize_url_path("/v1/%2e%2e/admin"), None);
+        assert_eq!(normalize_url_path("/v1/%2fadmin"), None);
+        assert_eq!(normalize_url_path("/v1\\..\\admin"), None);
         // The loopback class never accepts a provider host, nor the reverse.
         assert!(!host_allowed("https://api.openai.com/", "loopback"));
         assert!(!host_allowed("http://127.0.0.1:8317/", "subscription"));

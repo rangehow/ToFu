@@ -38,12 +38,20 @@ const EXCLUDED_DIR_NAMES = new Set([
   ".git",
 ]);
 
+export function isTargetDirName(name) {
+  return name === "target" || name.startsWith("target-");
+}
+
+function isExcludedDirName(name) {
+  return EXCLUDED_DIR_NAMES.has(name) || isTargetDirName(name);
+}
+
 export function isProductionRustFile(relPosixPath) {
   if (!relPosixPath.endsWith(".rs")) return false;
   if (relPosixPath.startsWith("packages/tofu-engine-e2e/")) return false;
   const segments = relPosixPath.split("/");
   for (let i = 0; i < segments.length - 1; i += 1) {
-    if (EXCLUDED_DIR_NAMES.has(segments[i])) return false;
+    if (isExcludedDirName(segments[i])) return false;
   }
   const base = segments[segments.length - 1];
   if (
@@ -517,7 +525,7 @@ function walkFiles(dir, root, out = []) {
     if (entry.isSymbolicLink()) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (EXCLUDED_DIR_NAMES.has(entry.name)) continue;
+      if (isExcludedDirName(entry.name)) continue;
       walkFiles(full, root, out);
     } else if (entry.isFile()) {
       out.push(path.relative(root, full).replace(/\\/g, "/"));
@@ -555,7 +563,7 @@ function findPythonFiles(root) {
         if (
           entry.name === ".git" ||
           entry.name === "node_modules" ||
-          entry.name === "target" ||
+          isTargetDirName(entry.name) ||
           entry.name === "data" ||
           entry.name === "promo" ||
           entry.name === "codex"
@@ -659,9 +667,10 @@ export function isHandwrittenSizeTrackedFile(relPosixPath) {
     return false;
   }
   const segments = relPosixPath.split("/");
-  for (const seg of segments) {
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const seg = segments[i];
     if (
-      seg === "target" ||
+      isTargetDirName(seg) ||
       seg === "node_modules" ||
       seg === "vendor" ||
       seg === ".git" ||
@@ -720,8 +729,10 @@ export function validateReadableJsonRegistries(root) {
       if (!relPath.endsWith(".json")) continue;
       const segments = relPath.split("/");
       if (
-        segments.some((seg) =>
-          ["fixtures", "generated", "target", "node_modules", "vendor", ".git"].includes(seg),
+        segments.slice(0, -1).some(
+          (seg) =>
+            isTargetDirName(seg) ||
+            ["fixtures", "generated", "node_modules", "vendor", ".git"].includes(seg),
         )
       ) {
         continue;
@@ -847,7 +858,7 @@ export function evaluateGuardrails(root, baselinePath) {
             .map((loc) => `  - ${loc.file}:${loc.line} (.${loc.method}().${loc.panicOp}())`)
             .join("\n");
           errors.push(
-            `[lock-poison regression] crate \`${crateName}\` has ${curLock} production lock/condvar unwrap/expect(s) (baseline ceiling: ${maxLock}). Use \`.unwrap_or_else(|p| p.into_inner())\` or return a typed error:\n${sample}`,
+            `[lock-poison regression] crate \`${crateName}\` has ${curLock} production lock/condvar unwrap/expect(s) (baseline ceiling: ${maxLock}). Return a typed error / propagate lock poisoning on mutable state machines (only recover via \`.unwrap_or_else(|p| p.into_inner())\` when invariants are demonstrably preserved after a panic):\n${sample}`,
           );
         } else if (curLock < maxLock) {
           tightenHints.push(

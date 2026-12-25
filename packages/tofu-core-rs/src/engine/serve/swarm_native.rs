@@ -1373,41 +1373,25 @@ impl LaunchPort {
         for (idx, spec) in specs.into_iter().enumerate() {
             let (selected_model, selected_targets) =
                 Self::select_route(resolved_routes, &spec.model_tier);
+            let mut external_fallback_models: Vec<String> = Vec::new();
             let effective_model = if spec.runtime == "native" {
                 selected_model.clone()
             } else {
                 spec.external_model.clone().unwrap_or_else(|| {
-                    let now_i64 = now as i64;
-                    match spec.runtime.as_str() {
-                        "opencode_acp" => {
-                            super::super::tools::resource_brief::select_healthy_opencode_models(
-                                &self.data_root,
-                                &self.client,
-                                self.owner_user_id,
-                                None,
-                                now_i64,
-                            )
-                            .0
-                            .into_iter()
-                            .next()
-                            .unwrap_or_default()
-                        }
-                        "acp" => {
-                            super::super::tools::resource_brief::select_healthy_antigravity_models(
-                                &self.data_root,
-                                &self.client,
-                                self.owner_user_id,
-                                None,
-                                now_i64,
-                            )
-                            .0
-                            .into_iter()
-                            .next()
-                            .unwrap_or_default()
-                        }
-                        other => tofu_agent_runtime::registry::find_spec_by_driver(other)
-                            .map(|s| s.default_worker_model.to_owned())
-                            .unwrap_or_default(),
+                    let mut candidates =
+                        super::super::tools::resource_brief::select_external_runtime_default_models(
+                            Some(&self.data_root),
+                            &self.client,
+                            self.owner_user_id,
+                            &spec.runtime,
+                            now as i64,
+                        );
+                    if candidates.is_empty() {
+                        String::new()
+                    } else {
+                        let first = candidates.remove(0);
+                        external_fallback_models = candidates;
+                        first
                     }
                 })
             };
@@ -1487,6 +1471,7 @@ impl LaunchPort {
             agent_plans.push((
                 spec,
                 effective_model,
+                external_fallback_models,
                 selected_targets,
                 target_proj,
                 child_frame_id,
@@ -1544,6 +1529,7 @@ impl LaunchPort {
                     |(
                         spec,
                         model,
+                        external_fallback_models,
                         targets,
                         target_proj,
                         child_frame_id,
@@ -1835,7 +1821,7 @@ impl LaunchPort {
                             let mut effective_model_label = model.clone();
                             let mut external_failover_note: Option<String> = None;
                             let exec = if spec.runtime != "native" {
-                                let ext_outcome = run_external_subagent_session(
+                                let (external_model_used, ext_outcome) = run_external_subagent_session(
                                     &spec.runtime,
                                     &client,
                                     &cb_for_external,
@@ -1844,6 +1830,7 @@ impl LaunchPort {
                                     &agent_task_id,
                                     &ws_str,
                                     &model,
+                                    &external_fallback_models,
                                     &spec.role,
                                     &objective,
                                     writable,
@@ -1889,6 +1876,7 @@ impl LaunchPort {
                                         }),
                                     })
                                 } else {
+                                    effective_model_label = external_model_used;
                                     ext_outcome.outcome
                                 }
                             } else {
@@ -2320,6 +2308,68 @@ struct ExternalSubagentOutcome {
 
 #[allow(clippy::too_many_arguments)]
 fn run_external_subagent_session(
+    runtime: &str,
+    client: &StorageV2Client,
+    circuit_breaker: &ProviderCircuitBreaker,
+    owner_user_id: u64,
+    conversation_id: &str,
+    task_id: &str,
+    workspace: &str,
+    model: &str,
+    fallback_models: &[String],
+    role: &str,
+    objective: &str,
+    writable: bool,
+    verification_command: Option<&str>,
+    cancel: &CancelToken,
+) -> (String, ExternalSubagentOutcome) {
+    let candidates = external_subagent_candidates(model, fallback_models);
+    let mut last: Option<(String, ExternalSubagentOutcome)> = None;
+    for candidate in candidates {
+        let outcome = run_external_subagent_session_once(
+            runtime,
+            client,
+            circuit_breaker,
+            owner_user_id,
+            conversation_id,
+            task_id,
+            workspace,
+            &candidate,
+            role,
+            objective,
+            writable,
+            verification_command,
+            cancel,
+        );
+        let terminal = outcome.outcome.status != "failed" || !outcome.allows_native_failover;
+        if terminal {
+            return (candidate, outcome);
+        }
+        last = Some((candidate, outcome));
+    }
+    last.expect("at least one candidate is always attempted")
+}
+
+/// Build the ordered, trimmed, deduplicated external model rotation for one
+/// Swarm sub-agent. The explicit model stays first; OpenCode fallback entries
+/// come only from its authoritative `free: true` catalog, while explicit
+/// non-free runtimes rotate only through their own authorized defaults.
+fn external_subagent_candidates(model: &str, fallback_models: &[String]) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    for candidate in std::iter::once(model).chain(fallback_models.iter().map(String::as_str)) {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && !candidates.iter().any(|existing| existing == trimmed) {
+            candidates.push(trimmed.to_owned());
+        }
+    }
+    if candidates.is_empty() {
+        candidates.push(model.trim().to_owned());
+    }
+    candidates
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_external_subagent_session_once(
     runtime: &str,
     client: &StorageV2Client,
     circuit_breaker: &ProviderCircuitBreaker,
@@ -4130,5 +4180,29 @@ mod tests {
             "the bound witness stays first"
         );
         assert!(bound.iter().any(|t| t.provider_id == "beta"));
+    }
+
+    #[test]
+    fn external_subagent_candidates_preserve_explicit_model_and_dedup_tail() {
+        assert_eq!(
+            external_subagent_candidates(
+                "opencode/explicit-free",
+                &[
+                    "opencode/explicit-free".into(),
+                    " opencode/second-free ".into(),
+                    "opencode/second-free".into(),
+                    "".into(),
+                ],
+            ),
+            vec![
+                "opencode/explicit-free".to_owned(),
+                "opencode/second-free".to_owned()
+            ]
+        );
+        assert_eq!(
+            external_subagent_candidates("gemini-4-neon-high", &[]),
+            vec!["gemini-4-neon-high".to_owned()],
+            "explicit non-free CLI model stays first when no fallback is supplied"
+        );
     }
 }

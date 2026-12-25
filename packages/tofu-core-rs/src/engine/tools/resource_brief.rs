@@ -375,6 +375,10 @@ pub fn read_opencode_free_models(data_root: &Path, owner_user_id: u64) -> Vec<St
 }
 
 /// Read all cached Antigravity CLI model IDs for `owner_user_id`.
+///
+/// These models belong to an independently authorized non-free CLI path; they
+/// are never classified as free supply even when the CLI is installed, healthy,
+/// or has an existing vendor quota.
 pub fn read_antigravity_models(data_root: &Path, owner_user_id: u64) -> Vec<String> {
     let path = data_root
         .join("runtime-catalog-cache")
@@ -578,6 +582,78 @@ pub fn select_healthy_antigravity_models(
     )
 }
 
+/// Select the ordered candidate models for an explicit external CLI runtime.
+/// OpenCode rotates only through models carrying its authoritative `free: true`
+/// marker; Antigravity remains available only as an explicit authorized
+/// non-free CLI path; other CLIs defer to their registry default model.
+pub fn select_external_runtime_default_models(
+    data_root: Option<&Path>,
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    runtime: &str,
+    now_ms: i64,
+) -> Vec<String> {
+    match runtime {
+        "opencode_acp" => {
+            data_root
+                .map(|root| {
+                    select_healthy_opencode_models(root, client, owner_user_id, None, now_ms)
+                })
+                .unwrap_or_default()
+                .0
+        }
+        "acp" => {
+            data_root
+                .map(|root| {
+                    select_healthy_antigravity_models(root, client, owner_user_id, None, now_ms)
+                })
+                .unwrap_or_default()
+                .0
+        }
+        other => tofu_agent_runtime::registry::find_spec_by_driver(other)
+            .map(|spec| spec.default_worker_model.to_owned())
+            .filter(|model| !model.trim().is_empty())
+            .into_iter()
+            .collect(),
+    }
+}
+
+fn extend_antigravity_supply_units(
+    units: &mut Vec<SupplyUnit>,
+    seen_ids: &mut BTreeSet<String>,
+    data_root: &Path,
+    owner_user_id: u64,
+    ag_cli_present: bool,
+    ag_verified: bool,
+) {
+    if !ag_cli_present || !ag_verified {
+        return;
+    }
+    for model_id in read_antigravity_models(data_root, owner_user_id) {
+        let sid = format!("antigravity:{model_id}");
+        if seen_ids.insert(sid.clone()) {
+            units.push(SupplyUnit {
+                id: sid,
+                label: format!("Antigravity CLI · {model_id}"),
+                provider: "Antigravity (CLI)".into(),
+                // Antigravity is an independently authorized non-free CLI
+                // path. Only OpenCode's authoritative per-model `free` marker
+                // may create free CLI supply units.
+                tier: SupplyTier::Subscription,
+                runtime: Some("acp".into()),
+                model_id: Some(model_id),
+                family: Some("google".into()),
+                local_only: false,
+                enabled: true,
+                resets_at_ms: None,
+                expires_at_ms: None,
+                used_percent: None,
+                unit_cost_usd_per_mtok: None,
+            });
+        }
+    }
+}
+
 /// Collect normalized intelligence supply units across OpenCode free CLI,
 /// Antigravity CLI, OAuth subscriptions, companion API credits, zero-cost API
 /// offerings, local-hosted models, and paid BYO providers, reusing a Turn's
@@ -654,28 +730,14 @@ pub(super) fn collect_owner_supply_and_credentials_with_authority(
         let ag_verified = authority_opt
             .and_then(tofu_oauth::antigravity::verified_account)
             .is_some();
-        if ag_cli_present && ag_verified {
-            for model_id in read_antigravity_models(root, owner_user_id) {
-                let sid = format!("antigravity:{model_id}");
-                if seen_ids.insert(sid.clone()) {
-                    units.push(SupplyUnit {
-                        id: sid,
-                        label: format!("Antigravity CLI · {model_id}"),
-                        provider: "Antigravity (CLI)".into(),
-                        tier: SupplyTier::Free,
-                        runtime: Some("acp".into()),
-                        model_id: Some(model_id),
-                        family: Some("google".into()),
-                        local_only: false,
-                        enabled: true,
-                        resets_at_ms: None,
-                        expires_at_ms: None,
-                        used_percent: None,
-                        unit_cost_usd_per_mtok: Some(0.0),
-                    });
-                }
-            }
-        }
+        extend_antigravity_supply_units(
+            &mut units,
+            &mut seen_ids,
+            root,
+            owner_user_id,
+            ag_cli_present,
+            ag_verified,
+        );
     }
     for cli in &installed_clis {
         if matches!(cli.driver.as_str(), "opencode_acp" | "acp") {
@@ -687,11 +749,10 @@ pub(super) fn collect_owner_supply_and_credentials_with_authority(
                 id: sid,
                 label: cli.display_name.clone(),
                 provider: cli.display_name.clone(),
-                tier: if cli.has_free_or_cli_quota {
-                    SupplyTier::Free
-                } else {
-                    SupplyTier::Subscription
-                },
+                // Installed/healthy CLIs with an existing vendor allowance are
+                // independently authorized non-free routes; no CLI other than
+                // OpenCode's explicit `free: true` catalog can be free.
+                tier: SupplyTier::Subscription,
                 runtime: Some(cli.driver.clone()),
                 model_id: None,
                 family: Some(cli.subscription.clone()),
@@ -700,7 +761,7 @@ pub(super) fn collect_owner_supply_and_credentials_with_authority(
                 resets_at_ms: None,
                 expires_at_ms: None,
                 used_percent: None,
-                unit_cost_usd_per_mtok: cli.has_free_or_cli_quota.then_some(0.0),
+                unit_cost_usd_per_mtok: None,
             });
         }
     }
@@ -917,6 +978,7 @@ pub fn execute(
                 "installed": true,
                 "ready": ready,
                 "has_free_or_cli_quota": cli.has_free_or_cli_quota,
+                "authoritative_free_models": tofu_agent_runtime::registry::driver_has_authoritative_free_models(&cli.driver),
                 "requires_verified_account": cli.requires_verified_account,
                 "healthy_models": healthy_models,
                 "cooled_models": cooled_models,
@@ -942,34 +1004,6 @@ pub fn execute(
             kind: "unconfigured_free".into(),
             title: "OpenCode Free CLI not installed".into(),
             detail: "Owner can install OpenCode in Settings -> Subscription Login -> OpenCode for free coding worker quotas.".into(),
-            tone: "info".into(),
-            action_kind: Some("open_settings_tab".into()),
-            action_target: Some("subscriptions".into()),
-        });
-    }
-    if ag_verified && !antigravity_healthy.is_empty() {
-        opportunities.push(ResourceOpportunity {
-            id: "free:antigravity_ready".into(),
-            kind: "free_ready".into(),
-            title: format!(
-                "{} Antigravity CLI model(s) ready (personal quota)",
-                antigravity_healthy.len()
-            ),
-            detail: "Pass runtime='acp' on delegate_project_work or spawn_agents (or let FreeFirst auto-route when OpenCode free models cool).".into(),
-            tone: "accent".into(),
-            action_kind: None,
-            action_target: None,
-        });
-    }
-    if !installed_clis
-        .iter()
-        .any(|c| c.driver == "command_code_acp")
-    {
-        opportunities.push(ResourceOpportunity {
-            id: "free:command_code_cli".into(),
-            kind: "unconfigured_free".into(),
-            title: "Command Code CLI (`cmd acp`) available for $1/mo Go & GOAT plans".into(),
-            detail: "Install Command Code CLI (`cmd`) to use its CLI-only $1 Go allowance over ACP (`runtime='command_code_acp'`), or configure Command Code API in Settings -> Subscription Login.".into(),
             tone: "info".into(),
             action_kind: Some("open_settings_tab".into()),
             action_target: Some("subscriptions".into()),
@@ -1023,12 +1057,13 @@ pub fn execute(
             "antigravity_cli": {
                 "cli_installed": tofu_oauth::antigravity::find_cli().is_some(),
                 "account_verified": ag_verified,
+                "free": false,
                 "healthy_models": antigravity_healthy,
                 "cooled_models": antigravity_cooled,
             },
             "known_free_api_providers": FREE_TIER_PROVIDER_IDS,
             "active_cooldowns": active_incidents,
-            "auto_failover_policy": "Free/CLI pool rotates through healthy candidates (OpenCode Free -> Antigravity CLI -> sibling models); if all external candidates fail or cool, delegated workers and Swarm sub-agents automatically fail over to owner subscription -> companion API credit -> BYO native route without dropping worktree state.",
+            "auto_failover_policy": "Only OpenCode models explicitly marked free:true by its authoritative vendor catalog enter the free pool and rotate through healthy candidates; other installed CLIs (Antigravity, Command Code, Kiro, Copilot, Gemini, Codex, Claude, Qwen, custom ACP) remain explicit authorized non-free paths and are never auto-selected as free. If OpenCode free candidates fail or cool, delegated workers and Swarm sub-agents automatically fail over to owner subscription -> companion API credit -> BYO native route without dropping worktree state.",
         });
         if let Some(wc) = requested_class {
             let plan = plan_supply_with_credentials(
@@ -1170,6 +1205,9 @@ mod tests {
                 "models": [
                     {"id": "opencode/minimax-m2.5-free", "free": true},
                     {"id": "opencode/paid-pro", "free": false},
+                    {"id": "opencode/unmarked-free-name", "name": "Unmarked"},
+                    {"id": "opencode/unknown-flag", "free": "true"},
+                    {"id": "opencode/null-flag", "free": null},
                     {"id": "opencode/minimax-m2.5-free", "free": true},
                     {"id": "opencode/nemotron-3-super-free", "free": true},
                     {"id": "  ", "free": true}
@@ -1290,6 +1328,144 @@ mod tests {
     }
 
     #[test]
+    fn cached_antigravity_models_are_subscription_supply_never_free() {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu_ag_tier_test_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let cache_dir = dir.join("runtime-catalog-cache");
+        std::fs::create_dir_all(&cache_dir).expect("mkdir");
+        std::fs::write(
+            cache_dir.join("antigravity_u1.json"),
+            serde_json::to_vec(&json!({
+                "runtime": "acp",
+                "subscription": "antigravity",
+                "models": [
+                    {"id": "gemini-4-neon-high", "name": "Neon High"},
+                    {"id": "gemini-4-carbon-high", "name": "Carbon High"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .expect("write");
+
+        let mut units = Vec::new();
+        let mut seen = BTreeSet::new();
+        extend_antigravity_supply_units(&mut units, &mut seen, &dir, 1, true, true);
+        assert_eq!(units.len(), 2, "cached Antigravity models stay visible");
+        assert!(
+            units
+                .iter()
+                .all(|unit| unit.tier == SupplyTier::Subscription
+                    && unit.unit_cost_usd_per_mtok.is_none()),
+            "Antigravity models are authorized non-free supply: {units:?}"
+        );
+        let waterfall =
+            build_waterfall_with_credentials(&units, &SupplyHealthLedger::default(), None, 1_000);
+        let free = waterfall
+            .iter()
+            .find(|tier| tier.tier == SupplyTier::Free)
+            .unwrap();
+        assert_eq!(free.total, 0, "no Antigravity model may enter Free tier");
+        let subscription = waterfall
+            .iter()
+            .find(|tier| tier.tier == SupplyTier::Subscription)
+            .unwrap();
+        assert_eq!(subscription.total, 2);
+        assert_eq!(subscription.sources, vec!["Antigravity (CLI)".to_owned()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn authoritative_free_model_marker_is_opencode_only() {
+        let free = vec!["opencode/minimax-free".to_owned()];
+        assert!(
+            tofu_resource_fabric::supply::is_authoritative_free_cli_model(
+                "opencode_acp",
+                "opencode/minimax-free",
+                &free
+            )
+        );
+        assert!(
+            !tofu_resource_fabric::supply::is_authoritative_free_cli_model(
+                "opencode_acp",
+                "opencode/unmarked-free",
+                &free
+            )
+        );
+        assert!(
+            !tofu_resource_fabric::supply::is_authoritative_free_cli_model(
+                "acp",
+                "gemini-4-neon-high",
+                &["gemini-4-neon-high".to_owned()]
+            )
+        );
+        assert!(
+            !tofu_resource_fabric::supply::is_authoritative_free_cli_model(
+                "command_code_acp",
+                "recorded-free-name",
+                &["recorded-free-name".to_owned()]
+            )
+        );
+    }
+
+    #[test]
+    fn swarm_external_runtime_default_model_rotates_only_opencode_authoritative_free() {
+        use tofu_storage_client::ClientConfig;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tofu_swarm_free_pool_test_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let cache_dir = dir.join("runtime-catalog-cache");
+        std::fs::create_dir_all(&cache_dir).expect("mkdir");
+        std::fs::write(
+            cache_dir.join("opencode_u1.json"),
+            serde_json::to_vec(&json!({
+                "models": [
+                    {"id": "opencode/unmarked-paid", "free": false},
+                    {"id": "opencode/marked-free", "free": true},
+                    {"id": "opencode/unmarked-free-name"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .expect("write opencode cache");
+        std::fs::write(
+            cache_dir.join("antigravity_u1.json"),
+            serde_json::to_vec(&json!({
+                "runtime": "acp",
+                "subscription": "antigravity",
+                "models": [{"id": "gemini-4-neon-high"}]
+            }))
+            .unwrap(),
+        )
+        .expect("write antigravity cache");
+        let client = StorageV2Client::new(ClientConfig::new(
+            "127.0.0.1",
+            1,
+            b"swarm-free-pool-test-secret-01234567",
+            1,
+            Some(1),
+        ))
+        .expect("client");
+
+        assert_eq!(
+            select_external_runtime_default_models(Some(&dir), &client, 1, "opencode_acp", 1_000),
+            vec!["opencode/marked-free".to_owned()],
+            "only explicitly free-marked OpenCode models enter free rotation"
+        );
+        // Authorized explicit Antigravity path remains available as non-free supply.
+        assert_eq!(
+            select_external_runtime_default_models(Some(&dir), &client, 1, "acp", 1_000),
+            vec!["gemini-4-neon-high".to_owned()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn supply_health_command_ids_are_unique_within_same_millisecond() {
         let payload = json!({"entries": {"openai:gpt-5": {"consecutiveFailures": 1}}});
         let a = supply_health_command_id("fail", 1, "openai:gpt-5", 1_700_000_000_000, 3, &payload);
@@ -1336,6 +1512,27 @@ mod tests {
                 "model": {"model_id": "qwen2.5-7b-instruct"},
             }),
             json!({
+                "offering_id": "off-oc-marked-free",
+                "provider_access_id": "pa-oc",
+                "enabled": true,
+                "service_tier": "free",
+                "free_tier": true,
+                "model": {"model_id": "big-pickle"},
+            }),
+            json!({
+                "offering_id": "off-oc-unmarked-suffix",
+                "provider_access_id": "pa-oc",
+                "enabled": true,
+                "model": {"model_id": "opencode/unmarked-free"},
+            }),
+            json!({
+                "offering_id": "off-oc-subscription",
+                "provider_access_id": "pa-oc",
+                "enabled": true,
+                "service_tier": "subscription",
+                "model": {"model_id": "opencode/paid:free"},
+            }),
+            json!({
                 "offering_id": "off-or-disabled-flag",
                 "provider_access_id": "pa-or",
                 "enabled": false,
@@ -1368,17 +1565,20 @@ mod tests {
             "document": {
                 "providers": [
                     {"provider_id": "local_cli:antigravity", "name": "Antigravity CLI", "enabled": true},
+                    {"provider_id": "local_cli:opencode", "name": "OpenCode CLI", "enabled": true},
                     {"provider_id": "custom_vllm", "name": "Local vLLM", "enabled": true},
                     {"provider_id": "openrouter", "name": "OpenRouter", "enabled": true},
                 ],
                 "provider_accesses": [
                     {"provider_access_id": "pa-ag", "provider_id": "local_cli:antigravity", "enabled": true},
+                    {"provider_access_id": "pa-oc", "provider_id": "local_cli:opencode", "enabled": true},
                     {"provider_access_id": "pa-vllm", "provider_id": "custom_vllm", "enabled": true},
                     {"provider_access_id": "pa-or", "provider_id": "openrouter", "enabled": true},
                     {"provider_access_id": "pa-or-disabled", "provider_id": "openrouter", "enabled": false},
                 ],
                 "connections": [
                     {"connection_id": "c-ag", "provider_access_id": "pa-ag", "base_url": "http://127.0.0.1:9999", "enabled": true},
+                    {"connection_id": "c-oc", "provider_access_id": "pa-oc", "base_url": "local-cli://opencode", "enabled": true},
                     {"connection_id": "c-vllm", "provider_access_id": "pa-vllm", "base_url": "http://127.0.0.1:8000", "enabled": true},
                     {"connection_id": "c-or", "provider_access_id": "pa-or", "base_url": "https://openrouter.ai/api/v1", "enabled": true},
                 ],
@@ -1398,12 +1598,37 @@ mod tests {
         assert!(!ag_provider.local_only);
         assert_eq!(ag_provider.model_id, None);
 
-        let ag_free = units
+        assert!(
+            !units.iter().any(|u| {
+                u.tier == SupplyTier::Free
+                    && (u.label.contains("Antigravity") || u.id.contains("local_cli:antigravity"))
+            }),
+            "Antigravity must never be classified free: {units:?}"
+        );
+        assert!(
+            !units
+                .iter()
+                .any(|u| u.id == "free_api:local_cli:antigravity:gemini-2.5-flash:free"),
+            "Antigravity offering name heuristics must not create a free unit"
+        );
+
+        let opencode_provider = units
             .iter()
-            .find(|u| u.id == "free_api:local_cli:antigravity:gemini-2.5-flash:free")
-            .expect("antigravity free unit");
-        assert_eq!(ag_free.runtime.as_deref(), Some("local_cli"));
-        assert_ne!(ag_free.tier, SupplyTier::LocalHosted);
+            .find(|u| u.id == "provider:local_cli:opencode")
+            .expect("opencode provider unit");
+        assert_eq!(opencode_provider.tier, SupplyTier::Subscription);
+        let opencode_free: Vec<&SupplyUnit> = units
+            .iter()
+            .filter(|u| u.id.starts_with("free_api:local_cli:opencode:"))
+            .collect();
+        assert_eq!(
+            opencode_free.len(),
+            1,
+            "only the explicitly free-marked OpenCode offering is free: {opencode_free:?}"
+        );
+        assert_eq!(opencode_free[0].model_id.as_deref(), Some("big-pickle"));
+        assert_eq!(opencode_free[0].runtime.as_deref(), Some("local_cli"));
+        assert_eq!(opencode_free[0].tier, SupplyTier::Free);
 
         let vllm = units
             .iter()

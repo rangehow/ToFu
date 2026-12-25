@@ -1277,7 +1277,48 @@ pub struct ResourceOpportunity {
 /// without introducing a `tofu-model-routing` dependency).
 pub const LOCAL_CLI_PROVIDER_PREFIX: &str = "local_cli:";
 
-/// Detect whether a model offering is zero-marginal-cost (`:free`, `$0`, or known free tier).
+/// Authoritative CLI driver whose vendor catalog supplies a per-model `free`
+/// flag (OpenCode). No other CLI is classified free from installation, health,
+/// vendor CLI quota, model-name suffixes, or zero pricing.
+pub const AUTHORITATIVE_FREE_CLI_DRIVER: &str = "opencode_acp";
+pub const AUTHORITATIVE_FREE_CLI_SUBSCRIPTION: &str = "opencode";
+
+/// True only for OpenCode's `local_cli:opencode` provider projection.
+pub fn is_authoritative_free_cli_provider(provider_id: &str) -> bool {
+    provider_id
+        .trim()
+        .to_ascii_lowercase()
+        .strip_prefix(LOCAL_CLI_PROVIDER_PREFIX)
+        == Some(AUTHORITATIVE_FREE_CLI_SUBSCRIPTION)
+}
+
+/// True only when `driver` has an authoritative per-model free marker (OpenCode).
+pub fn driver_has_authoritative_free_models(driver: &str) -> bool {
+    driver
+        .trim()
+        .eq_ignore_ascii_case(AUTHORITATIVE_FREE_CLI_DRIVER)
+}
+
+/// True only when `model_id` appears in OpenCode's authoritative free-model
+/// list recorded from vendor cost evidence. Unmarked, unknown, subscription,
+/// or non-OpenCode models are never free.
+pub fn is_authoritative_free_cli_model(
+    driver: &str,
+    model_id: &str,
+    authoritative_free_models: &[String],
+) -> bool {
+    let trimmed = model_id.trim();
+    driver_has_authoritative_free_models(driver)
+        && !trimmed.is_empty()
+        && authoritative_free_models
+            .iter()
+            .any(|candidate| candidate.trim() == trimmed)
+}
+
+/// Detect whether a non-CLI model offering is zero-marginal-cost (`:free`,
+/// `$0`, or known free tier). External CLI providers (`local_cli:*`) are
+/// deliberately excluded: only OpenCode's explicit per-model free marker can
+/// classify a CLI model as free (see [`is_authoritative_free_cli_model`]).
 pub fn is_zero_cost_offering(
     provider_id: &str,
     model_id: &str,
@@ -1286,11 +1327,11 @@ pub fn is_zero_cost_offering(
 ) -> bool {
     let pid = provider_id.trim().to_ascii_lowercase();
     let mid = model_id.trim().to_ascii_lowercase();
+    if pid.starts_with(LOCAL_CLI_PROVIDER_PREFIX) {
+        return false;
+    }
     if mid.ends_with(":free") || mid.ends_with("-free") || mid.contains("/free:") {
         return true;
-    }
-    if pid.strip_prefix(LOCAL_CLI_PROVIDER_PREFIX) == Some("opencode") || pid == "opencode" {
-        return mid.contains("free");
     }
     if pid == "glm"
         && matches!(
@@ -1488,7 +1529,15 @@ pub fn project_routing_provider_supply(
             let out = off
                 .get("pricing")
                 .and_then(|p| p.get("output_per_million").and_then(Value::as_f64));
-            if is_zero_cost_offering(pid, mid, inp, out)
+            let pid_lower = pid.to_ascii_lowercase();
+            let explicitly_free = off.get("free_tier").and_then(Value::as_bool) == Some(true)
+                || off.get("service_tier").and_then(Value::as_str) == Some("free");
+            let free = if pid_lower.starts_with(LOCAL_CLI_PROVIDER_PREFIX) {
+                is_authoritative_free_cli_provider(pid) && explicitly_free
+            } else {
+                is_zero_cost_offering(pid, mid, inp, out)
+            };
+            if free
                 && seen_free_by_provider
                     .entry(pid.to_owned())
                     .or_default()
@@ -2336,5 +2385,106 @@ mod tests {
             vec!["qwen2.5-7b-instruct".to_owned(), "llama-3.1-8b".to_owned()]
         );
         assert_eq!(vllm.total_model_count, 3);
+    }
+
+    #[test]
+    fn cli_free_supply_requires_opencode_authoritative_marker_not_names_or_quota() {
+        let doc = serde_json::json!({
+            "providers": [
+                {"provider_id": "local_cli:opencode", "name": "OpenCode CLI", "enabled": true},
+                {"provider_id": "local_cli:antigravity", "name": "Antigravity CLI", "enabled": true},
+                {"provider_id": "openrouter", "name": "OpenRouter", "enabled": true}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa-oc", "provider_id": "local_cli:opencode", "enabled": true},
+                {"provider_access_id": "pa-ag", "provider_id": "local_cli:antigravity", "enabled": true},
+                {"provider_access_id": "pa-or", "provider_id": "openrouter", "enabled": true}
+            ],
+            "connections": [
+                {"connection_id": "c-oc", "provider_access_id": "pa-oc", "base_url": "local-cli://opencode", "enabled": true},
+                {"connection_id": "c-ag", "provider_access_id": "pa-ag", "base_url": "local-cli://antigravity", "enabled": true},
+                {"connection_id": "c-or", "provider_access_id": "pa-or", "base_url": "https://openrouter.ai/api/v1", "enabled": true}
+            ],
+            "offerings": [
+                {
+                    "offering_id": "oc-marked-free",
+                    "provider_access_id": "pa-oc",
+                    "enabled": true,
+                    "service_tier": "free",
+                    "free_tier": true,
+                    "model": {"model_id": "big-pickle"}
+                },
+                {
+                    "offering_id": "oc-unmarked-suffix",
+                    "provider_access_id": "pa-oc",
+                    "enabled": true,
+                    "model": {"model_id": "opencode/big-pickle-free"}
+                },
+                {
+                    "offering_id": "oc-subscription",
+                    "provider_access_id": "pa-oc",
+                    "enabled": true,
+                    "service_tier": "subscription",
+                    "model": {"model_id": "opencode/paid:free"}
+                },
+                {
+                    "offering_id": "ag-neon",
+                    "provider_access_id": "pa-ag",
+                    "enabled": true,
+                    "model": {"model_id": "gemini-4-neon-high"}
+                },
+                {
+                    "offering_id": "ag-suffix-free",
+                    "provider_access_id": "pa-ag",
+                    "enabled": true,
+                    "model": {"model_id": "gemini-2.5-flash:free"}
+                },
+                {
+                    "offering_id": "or-free",
+                    "provider_access_id": "pa-or",
+                    "enabled": true,
+                    "model": {"model_id": "open-model:free"}
+                }
+            ]
+        });
+        let projected =
+            project_routing_provider_supply(&doc, |_| (RoutingProviderKind::Standalone, None));
+        let opencode = projected
+            .iter()
+            .find(|p| p.provider_id == "local_cli:opencode")
+            .expect("opencode projected");
+        assert_eq!(
+            opencode.free_models,
+            vec!["big-pickle".to_owned()],
+            "only the explicitly free-marked OpenCode model is free"
+        );
+        let antigravity = projected
+            .iter()
+            .find(|p| p.provider_id == "local_cli:antigravity")
+            .expect("antigravity projected");
+        assert!(
+            antigravity.free_models.is_empty(),
+            "Antigravity models must never be labeled free: {:?}",
+            antigravity.free_models
+        );
+        let openrouter = projected
+            .iter()
+            .find(|p| p.provider_id == "openrouter")
+            .expect("openrouter projected");
+        assert_eq!(openrouter.free_models, vec!["open-model:free".to_owned()]);
+
+        // CLI model-name heuristics never establish free supply.
+        assert!(!is_zero_cost_offering(
+            "local_cli:opencode",
+            "opencode/big-pickle-free",
+            None,
+            None
+        ));
+        assert!(!is_zero_cost_offering(
+            "local_cli:antigravity",
+            "gemini-2.5-flash:free",
+            None,
+            None
+        ));
     }
 }

@@ -1980,3 +1980,46 @@ Summary credential rotation reads its selected model from declared dispatch
 options. Standalone/manual summaries can have no pinned model; an unassigned
 live-task local must never prevent their first request. Streaming, nonstreaming,
 completion verification and credential-rotation tests cover both entry shapes.
+
+### Dynamic post-failover context budget and no-flagship sealing (2026-12-26)
+
+**Problem:** Two defects caused 252/385 Codex workers to enter a 15K-token
+context-amnesia loop after failing over from a dead 32K local endpoint
+(`auto_vllm_8000 | qwen2.5-7b-instruct`) to a 1M cloud fallback:
+1. `bootstrap_turn.rs` eagerly clamped `context.window` to `min(primary, fallback)`
+   at startup, shrinking 1M primaries when a smaller explicit fallback existed.
+2. `session.rs` held an immutable `runtime.context_budget` and `StorageLedgerPort`
+   / `ScopedCompactionHandle` kept the primary model's static `b_hist_tokens`
+   (~14K for a 32K local model), so failing over on Round 1 to a 200K/1M model
+   never expanded the working-history budget and triggered continuous premature
+   L1/L2 compaction and cache invalidation.
+3. When every cheaper compaction model was unavailable, `LazyCompactionSummarizer`
+   and `execution_host/storage/compaction_summarizer.rs` fell back to the main
+   flagship model (`gpt-6.3-astra`), burning flagship quota on background seals
+   even though `ledger_runtime.rs` already provides zero-cost deterministic
+   sealing (`fallback_deterministic: true`).
+
+**Decision:**
+- Removed startup `min(primary, fallback)` clamping on `context.window` in
+  `packages/tofu-core-rs/src/engine/serve/bootstrap_turn.rs`; each model's exact
+  window stays keyed in `model_context_windows`.
+- Added `ContextLedgerPort::reconfigure_for_model` (`packages/tofu-core-rs/src/engine/ports.rs`),
+  shared `Arc<RwLock<LedgerStorageConfig>>` between `StorageLedgerPort` and
+  `ScopedCompactionHandle` (`packages/tofu-core-rs/src/engine/ledger_runtime.rs`,
+  `execute_job.rs`, `packages/tofu-server/src/execution_host/storage.rs`), and
+  mutable `active_context_budget` in `session::Loop` (`packages/tofu-core-rs/src/engine/session.rs`).
+  On `publish_fallback_with_providers`, both `active_context_budget` and the
+  bound ledger/compaction config recompute immediately for the fallback model's
+  window and pricing cliff (`LedgerStorageConfig::select_for_model`), preserving
+  policy and dispatch-coordinator caps and invalidating the cached compiled view.
+- `LazyCompactionSummarizer` and `CompactionSummarizer` refuse non-cheap
+  flagship self-summarization (returning `None` -> deterministic sealing) and
+  `resolve_cheap_compaction_candidates_vs_main_with_health` omits `auto_admitted`
+  local endpoints whenever a healthy owner-enabled cheap route exists.
+
+**Alternatives considered:** Pre-clamping to the smallest fallback window
+(rejected: penalizes healthy large-window primaries); adding a hardcoded minimum
+`b_hist_tokens` floor (rejected: violates Standing Principle 5 and risks
+overflowing genuine small-window models); keeping flagship self-compaction as
+last resort (rejected: `fallback_deterministic: true` already guarantees
+lossless forward progress at zero token cost).

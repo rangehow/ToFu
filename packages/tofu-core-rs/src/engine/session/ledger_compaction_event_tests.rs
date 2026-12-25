@@ -210,6 +210,7 @@ fn emit_refused_event_probe() {
         cancel: &cancel,
         emitter: Emitter::new("t", "a"),
         fallback: FallbackState::new("m", ""),
+        active_context_budget: runtime.context_budget.clone(),
         ledger: SteerLedger::default(),
         settlement: TurnSettlement::new(),
         pending_events: Vec::new(),

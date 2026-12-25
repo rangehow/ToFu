@@ -1631,3 +1631,222 @@ fn intelligence_fallbacks_demote_superseded_and_pareto_dominated_gemini_35_flash
         .collect();
     assert_eq!(last_ids, vec!["gemini-3.5-flash"]);
 }
+
+#[test]
+fn subscription_zero_actual_pricing_resolves_list_pricing_under_value_first_failover() {
+    let authority = CompiledAuthority::from_normalized(json!({
+        "contract_version": "tofu.model-routing/v2",
+        "revision": 1,
+        "creators": [
+            {"creator_id": "deepseek", "name": "DeepSeek"},
+            {"creator_id": "openai", "name": "OpenAI"},
+            {"creator_id": "google", "name": "Google"},
+        ],
+        "models": [
+            {
+                "creator_id": "deepseek",
+                "model_id": "deepseek-v4.1-flash-1214",
+                "display_name": "DeepSeek V4.1 Flash",
+                "capabilities": ["text", "thinking", "cheap"],
+                "context_window": 1_048_576,
+                "list_pricing": {"input": 0.15, "output": 0.60, "currency": "USD"},
+            },
+            {
+                "creator_id": "openai",
+                "model_id": "gpt-6.3-astra",
+                "display_name": "GPT-6.3 Astra",
+                "capabilities": ["text", "thinking"],
+                "context_window": 1_050_000,
+                "list_pricing": {"input": 10.0, "output": 30.0, "currency": "USD"},
+            },
+            {
+                "creator_id": "google",
+                "model_id": "gemini-3.8-flash",
+                "display_name": "Gemini 3.8 Flash",
+                "capabilities": ["text", "thinking", "cheap"],
+                "context_window": 1_048_576,
+                "list_pricing": {"input": 0.30, "output": 2.50, "currency": "USD"},
+            },
+        ],
+        "providers": [
+            {"provider_id": "opencode_go", "name": "OpenCode Go", "scope": "public"},
+            {"provider_id": "oauth_codex", "name": "Codex", "scope": "owner"},
+            {"provider_id": "google_byo", "name": "Google API", "scope": "public"},
+        ],
+        "provider_accesses": [
+            {"provider_access_id": "pa-oc", "provider_id": "opencode_go", "enabled": true, "quota_policy": {}},
+            {"provider_access_id": "pa-cx", "provider_id": "oauth_codex", "enabled": true, "quota_policy": {}},
+            {"provider_access_id": "pa-g", "provider_id": "google_byo", "enabled": true, "quota_policy": {}},
+        ],
+        "connections": [
+            {"connection_id": "c-oc", "provider_access_id": "pa-oc", "protocol": "openai_chat", "base_url": "https://opencode.ai/v1", "enabled": true, "priority": 100},
+            {"connection_id": "c-cx", "provider_access_id": "pa-cx", "protocol": "openai_responses", "base_url": "https://chatgpt.com/backend-api/codex", "enabled": true, "priority": 100},
+            {"connection_id": "c-g", "provider_access_id": "pa-g", "protocol": "openai_chat", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "enabled": true, "priority": 100},
+        ],
+        "credentials": [
+            {
+                "credential_id": "k-oc",
+                "provider_access_id": "pa-oc",
+                "kind": "local_identity",
+                "enabled": true,
+                "authorization": {
+                    "connection_ids": ["c-oc"],
+                    "models": [{"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"}],
+                },
+            },
+            {
+                "credential_id": "k-cx",
+                "provider_access_id": "pa-cx",
+                "kind": "local_identity",
+                "enabled": true,
+                "authorization": {
+                    "connection_ids": ["c-cx"],
+                    "models": [{"creator_id": "openai", "model_id": "gpt-6.3-astra"}],
+                },
+            },
+            {
+                "credential_id": "k-g",
+                "provider_access_id": "pa-g",
+                "kind": "local_identity",
+                "enabled": true,
+                "authorization": {
+                    "connection_ids": ["c-g"],
+                    "models": [{"creator_id": "google", "model_id": "gemini-3.8-flash"}],
+                },
+            },
+        ],
+        "offerings": [
+            {
+                "offering_id": "o-ds",
+                "provider_access_id": "pa-oc",
+                "identity_state": "confirmed",
+                "model": {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"},
+                "capabilities": ["text", "thinking", "cheap"],
+                "context_window": 1_048_576,
+                "enabled": true,
+                "stale": false,
+                "priority": 100,
+                "actual_pricing": {"input": 0.0, "output": 0.0, "currency": "USD"},
+            },
+            {
+                "offering_id": "o-astra",
+                "provider_access_id": "pa-cx",
+                "identity_state": "confirmed",
+                "model": {"creator_id": "openai", "model_id": "gpt-6.3-astra"},
+                "capabilities": ["text", "thinking"],
+                "context_window": 1_050_000,
+                "enabled": true,
+                "stale": false,
+                "priority": 100,
+                "actual_pricing": {"input": 0.0, "output": 0.0, "currency": "USD"},
+            },
+            {
+                "offering_id": "o-flash",
+                "provider_access_id": "pa-g",
+                "identity_state": "confirmed",
+                "model": {"creator_id": "google", "model_id": "gemini-3.8-flash"},
+                "capabilities": ["text", "thinking", "cheap"],
+                "context_window": 1_048_576,
+                "enabled": true,
+                "stale": false,
+                "priority": 100,
+                "actual_pricing": {"input": 0.30, "output": 2.50, "currency": "USD"},
+            },
+        ],
+        "deployments": [
+            {"deployment_id": "d-ds", "offering_id": "o-ds", "connection_id": "c-oc", "wire_model_id": "deepseek-v4.1-flash", "priority": 100, "identity_confidence": "high", "probe_status": "passed"},
+            {"deployment_id": "d-astra", "offering_id": "o-astra", "connection_id": "c-cx", "wire_model_id": "gpt-6.3-astra", "priority": 100, "identity_confidence": "high", "probe_status": "passed"},
+            {"deployment_id": "d-flash", "offering_id": "o-flash", "connection_id": "c-g", "wire_model_id": "gemini-3.8-flash", "priority": 100, "identity_confidence": "high", "probe_status": "passed"},
+        ],
+    }))
+    .unwrap();
+
+    // Direct helper checks: paid subscription `$0` actual_pricing must resolve list_pricing ($40 sum / $13 weighted),
+    // while explicit `free_tier: true` keeps `$0.0`.
+    let astra_off = authority
+        .offerings_by_model
+        .get(&ModelRef {
+            creator_id: "openai".into(),
+            model_id: "gpt-6.3-astra".into(),
+        })
+        .unwrap()[0]
+        .as_object()
+        .unwrap();
+    let astra_model = authority
+        .models
+        .get(&ModelRef {
+            creator_id: "openai".into(),
+            model_id: "gpt-6.3-astra".into(),
+        })
+        .unwrap();
+    assert!(
+        effective_candidate_price(astra_off, Some(astra_model)).unwrap() > 10.0,
+        "subscription $0 actual_pricing must not hide positive list_pricing"
+    );
+    assert!(
+        crate::capability_rank::extract_weighted_usd_price(
+            Some(astra_off),
+            astra_model.as_object()
+        )
+        .unwrap()
+            > 10.0,
+        "weighted subscription price must resolve positive list_pricing"
+    );
+    let mut free_off = astra_off.clone();
+    free_off.insert("free_tier".into(), json!(true));
+    assert_eq!(
+        effective_candidate_price(&free_off, Some(astra_model)).unwrap(),
+        0.0
+    );
+    assert_eq!(
+        crate::capability_rank::extract_weighted_usd_price(
+            Some(&free_off),
+            astra_model.as_object()
+        ),
+        Some(0.0)
+    );
+
+    // Under ValueFirst (`prefer_cheap_fast = true`, used by Watchdog / bulk_free / compaction),
+    // genuinely cheap `gemini-3.8-flash` must rank strictly ahead of `$0`-subscription `gpt-6.3-astra`
+    // even when `gpt-6.3-astra` has higher AA intelligence!
+    let now = 1_800_000_000.0;
+    let aa = crate::capability_rank::AaCapabilitySnapshot::from_rows(
+        vec![
+            json!({"id": "aa-1", "slug": "gpt-6-3-astra", "name": "GPT-6.3 Astra", "creator": "OpenAI", "evaluations": {"artificial_analysis_intelligence_index": 92.0}}),
+            json!({"id": "aa-2", "slug": "gemini-3-8-flash", "name": "Gemini 3.8 Flash", "creator": "Google", "evaluations": {"artificial_analysis_intelligence_index": 74.0}}),
+        ],
+        now - 60.0,
+    );
+    let failed = NativeModelSelection {
+        model: Some(ModelRef {
+            creator_id: "deepseek".into(),
+            model_id: "deepseek-v4.1-flash-1214".into(),
+        }),
+        provider_offering: None,
+        preferred_provider_id: "opencode_go".into(),
+    };
+    let opts = CompileOptions {
+        required_capabilities: vec!["text".into()],
+        now,
+        ..Default::default()
+    };
+    let value_ranked = compile_cost_optimal_fallbacks_with_intelligence(
+        &authority,
+        &failed,
+        &opts,
+        None,
+        &[],
+        true,
+        Some(&aa),
+    )
+    .unwrap();
+    let value_ids: Vec<&str> = value_ranked
+        .iter()
+        .filter_map(|c| c.model.as_ref()?.get("model_id")?.as_str())
+        .collect();
+    assert_eq!(
+        value_ids,
+        vec!["gemini-3.8-flash", "gpt-6.3-astra"],
+        "ValueFirst must rank cheap flash ahead of $0-override subscription flagship: {value_ids:?}"
+    );
+}

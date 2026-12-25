@@ -327,9 +327,48 @@ pub(in crate::engine) struct EndpointCircuit {
 /// `SupplyHealthLedger`.
 pub type QuotaExhaustedObserver = Arc<dyn Fn(u64, &WireEndpointTarget, u64, &str) + Send + Sync>;
 
-/// Host observer invoked when a previously quota-exhausted target recovers via
-/// a real upstream HTTP 200 so durable `SupplyHealthLedger` clears in lockstep.
+/// Host observer invoked when a previously unhealthy/exhausted target recovers
+/// via a real upstream HTTP 200 so durable `SupplyHealthLedger` clears in lockstep.
 pub type SupplyRecoveryObserver = Arc<dyn Fn(u64, &WireEndpointTarget) + Send + Sync>;
+
+/// Host observer invoked when a target records a persistent or dead-loopback
+/// supply failure (`AuthInvalid`, `PermissionOrRegion`, `ModelUnsupported`, or
+/// unreachable loopback `TransportOrUpstream`) so durable `SupplyHealthLedger`
+/// immediately reflects it for `plan_supply` and cross-process callers.
+pub type SupplyFailureObserver = Arc<
+    dyn Fn(u64, &WireEndpointTarget, &tofu_model_routing::resilience::FailureVerdict) + Send + Sync,
+>;
+
+/// True when `base_url` points at a local loopback interface (`127.0.0.0/8`,
+/// `::1`, `localhost`, or `0.0.0.0`) such as an auto-discovered local vLLM/Ollama
+/// server (`auto_vllm_8000`). Uses standard RFC loopback definitions with zero
+/// tuning heuristics.
+pub fn is_loopback_base_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if authority.is_empty() {
+        return false;
+    }
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.eq_ignore_ascii_case("localhost") || host == "0.0.0.0" {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
 
 /// Thread-safe per-endpoint circuit breaker, exact-reset quota pool, and per-lineage
 /// sticky affinity coordinator shared across Turns in `tofu-engine serve`.
@@ -353,6 +392,7 @@ pub struct ProviderCircuitBreaker {
     clock_ms: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
     quota_observer: Mutex<Option<QuotaExhaustedObserver>>,
     recovery_observer: Mutex<Option<SupplyRecoveryObserver>>,
+    failure_observer: Mutex<Option<SupplyFailureObserver>>,
     authority: Arc<tofu_model_routing::resilience::SupplyHealthAuthority>,
 }
 
@@ -367,6 +407,7 @@ impl ProviderCircuitBreaker {
             clock_ms: None,
             quota_observer: Mutex::new(None),
             recovery_observer: Mutex::new(None),
+            failure_observer: Mutex::new(None),
             authority: Arc::new(tofu_model_routing::resilience::SupplyHealthAuthority::new()),
         })
     }
@@ -390,6 +431,7 @@ impl ProviderCircuitBreaker {
             clock_ms: Some(clock_ms),
             quota_observer: Mutex::new(None),
             recovery_observer: Mutex::new(None),
+            failure_observer: Mutex::new(None),
             authority,
         })
     }
@@ -508,6 +550,135 @@ impl ProviderCircuitBreaker {
             .recovery_observer
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = observer;
+    }
+
+    /// Attach or replace a host observer notified when a target records a
+    /// persistent (`AuthInvalid`, `PermissionOrRegion`, `ModelUnsupported`) or
+    /// dead-loopback `TransportOrUpstream` failure so durable `SupplyHealthLedger`
+    /// stays synchronized with [`SupplyHealthAuthority`].
+    pub fn set_failure_observer(&self, observer: Option<SupplyFailureObserver>) {
+        *self
+            .failure_observer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = observer;
+    }
+
+    /// Classify and record a non-quota supply failure (`401`/`403`/`404`/`410`,
+    /// geo-block, or tripped dead-loopback transport error) into the unified
+    /// [`SupplyHealthAuthority`] and notify any attached durable failure observer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_supply_failure_for_owner(
+        &self,
+        owner_user_id: u64,
+        target: &WireEndpointTarget,
+        logical_model_id: &str,
+        http_status: Option<u16>,
+        error_code: Option<&str>,
+        detail: &str,
+        oauth_refresh_exhausted: bool,
+    ) -> tofu_model_routing::resilience::FailureVerdict {
+        use tofu_model_routing::resilience::{
+            classify_supply_signal, FailureClass, ObservationSource, RawFailureSignal,
+        };
+        let now = self.now_ms();
+        let route = target.to_route_identity(logical_model_id, 0);
+        let verdict = classify_supply_signal(&RawFailureSignal {
+            source: ObservationSource::LiveHttp,
+            http_status,
+            headers: &[],
+            error_code,
+            body_or_detail: detail,
+            route: &route,
+            now_ms: now,
+            oauth_refresh_exhausted,
+        });
+        if verdict.class.marks_supply_unhealthy() {
+            self.authority.record_verdict(
+                "",
+                owner_user_id,
+                &verdict,
+                ObservationSource::LiveHttp,
+                now,
+            );
+            let should_notify = verdict.persist_durable
+                || (verdict.class == FailureClass::TransportOrUpstream
+                    && is_loopback_base_url(&target.base_url));
+            if should_notify && verdict.class != FailureClass::QuotaExhausted {
+                let observer = self
+                    .failure_observer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(obs) = observer {
+                    obs(owner_user_id, target, &verdict);
+                }
+            }
+        }
+        verdict
+    }
+
+    /// True when `target` must NOT be force-probed even if every sibling is
+    /// unavailable: covers quota exhaustion with future reset, persistent
+    /// auth/permission/model-unsupported (`NeedsAttention` / `UntilConfigChange`),
+    /// and dead loopback endpoints actively cooling down along the backoff ladder.
+    pub fn is_target_hard_blocked_for_owner(
+        &self,
+        owner_user_id: u64,
+        target: &WireEndpointTarget,
+    ) -> bool {
+        let now = self.now_ms();
+        let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        let cred_key = target.credential_scope_key();
+        let legacy_exhausted = [target.endpoint_key(), cred_key].into_iter().any(|k| {
+            !k.is_empty()
+                && map.get(&(owner_user_id, k)).is_some_and(|e| {
+                    e.quota_exhausted && e.exact_reset_until_ms.is_some_and(|reset| reset > now)
+                })
+        });
+        drop(map);
+        if legacy_exhausted {
+            return true;
+        }
+        let route = target.to_route_identity("", 0);
+        match self
+            .authority
+            .evaluate_route("", owner_user_id, &route, 0, now)
+        {
+            tofu_model_routing::resilience::RouteAvailability::Unavailable {
+                status,
+                failure_class,
+                earliest_wake_at_ms,
+                ..
+            } => {
+                use tofu_model_routing::resilience::{FailureClass, ScopeHealthStatus};
+                matches!(
+                    status,
+                    ScopeHealthStatus::Exhausted | ScopeHealthStatus::NeedsAttention
+                ) || matches!(
+                    failure_class,
+                    Some(
+                        FailureClass::QuotaExhausted
+                            | FailureClass::AuthInvalid
+                            | FailureClass::PermissionOrRegion
+                            | FailureClass::ModelUnsupported
+                    )
+                ) || (is_loopback_base_url(&target.base_url)
+                    && earliest_wake_at_ms.is_some_and(|wake| wake > now))
+            }
+            _ => false,
+        }
+    }
+
+    /// True when EVERY target in `targets` is hard-blocked for `owner_user_id`.
+    pub fn all_targets_hard_blocked_for_owner(
+        &self,
+        owner_user_id: u64,
+        targets: &[WireEndpointTarget],
+    ) -> bool {
+        !targets.is_empty()
+            && targets
+                .iter()
+                .all(|t| self.is_target_hard_blocked_for_owner(owner_user_id, t))
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -946,10 +1117,8 @@ impl ProviderCircuitBreaker {
         } || matches!(
             self.authority
                 .evaluate_route("", owner_user_id, &route, 0, now),
-            tofu_model_routing::resilience::RouteAvailability::Unavailable {
-                status: tofu_model_routing::resilience::ScopeHealthStatus::Exhausted,
-                ..
-            } | tofu_model_routing::resilience::RouteAvailability::HalfOpenReady { .. }
+            tofu_model_routing::resilience::RouteAvailability::Unavailable { .. }
+                | tofu_model_routing::resilience::RouteAvailability::HalfOpenReady { .. }
         );
         self.authority.record_route_success(
             "",
@@ -1013,10 +1182,8 @@ impl ProviderCircuitBreaker {
         } || matches!(
             self.authority
                 .evaluate_route("", owner_user_id, &route, 0, now),
-            tofu_model_routing::resilience::RouteAvailability::Unavailable {
-                status: tofu_model_routing::resilience::ScopeHealthStatus::Exhausted,
-                ..
-            } | tofu_model_routing::resilience::RouteAvailability::HalfOpenReady { .. }
+            tofu_model_routing::resilience::RouteAvailability::Unavailable { .. }
+                | tofu_model_routing::resilience::RouteAvailability::HalfOpenReady { .. }
         );
         let projected_quota = self.record_success_with_telemetry_for_owner(
             owner_user_id,
@@ -1303,24 +1470,64 @@ impl ProviderCircuitBreaker {
             })
             .collect();
         if available.is_empty() {
-            let now = self.now_ms();
             let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
-            let is_hard_exhausted = |t: &WireEndpointTarget| -> bool {
-                let cred_key = t.credential_scope_key();
-                [t.endpoint_key(), cred_key].into_iter().any(|k| {
-                    !k.is_empty()
-                        && map.get(&(owner_user_id, k)).is_some_and(|e| {
-                            e.quota_exhausted
-                                && e.exact_reset_until_ms.is_some_and(|reset| reset > now)
-                        })
-                })
-            };
             // Never dispatch into endpoints whose upstream explicitly declared
-            // quota exhaustion with a future reset timestamp: fail fast so
-            // cross-model failover engages immediately with zero wasted wire calls.
-            return targets
+            // quota exhaustion with a future reset timestamp, persistent
+            // auth/permission/model-unsupported failures (`NeedsAttention`), or
+            // dead loopback endpoints still cooling down: fail fast so
+            // cross-model failover engages immediately with zero wasted calls.
+            let candidates: Vec<&'a WireEndpointTarget> = targets
                 .iter()
-                .filter(|t| !is_hard_exhausted(t))
+                .filter(|t| {
+                    let cred_key = t.credential_scope_key();
+                    let now = self.now_ms();
+                    let legacy_exhausted = [t.endpoint_key(), cred_key].into_iter().any(|k| {
+                        !k.is_empty()
+                            && map.get(&(owner_user_id, k)).is_some_and(|e| {
+                                e.quota_exhausted
+                                    && e.exact_reset_until_ms.is_some_and(|reset| reset > now)
+                            })
+                    });
+                    if legacy_exhausted {
+                        return false;
+                    }
+                    let route = t.to_route_identity("", 0);
+                    let authority_blocked =
+                        match self
+                            .authority
+                            .evaluate_route("", owner_user_id, &route, 0, now)
+                        {
+                            tofu_model_routing::resilience::RouteAvailability::Unavailable {
+                                status,
+                                failure_class,
+                                earliest_wake_at_ms,
+                                ..
+                            } => {
+                                use tofu_model_routing::resilience::{
+                                    FailureClass, ScopeHealthStatus,
+                                };
+                                matches!(
+                                    status,
+                                    ScopeHealthStatus::Exhausted
+                                        | ScopeHealthStatus::NeedsAttention
+                                ) || matches!(
+                                    failure_class,
+                                    Some(
+                                        FailureClass::QuotaExhausted
+                                            | FailureClass::AuthInvalid
+                                            | FailureClass::PermissionOrRegion
+                                            | FailureClass::ModelUnsupported
+                                    )
+                                ) || (is_loopback_base_url(&t.base_url)
+                                    && earliest_wake_at_ms.is_some_and(|wake| wake > now))
+                            }
+                            _ => false,
+                        };
+                    !authority_blocked
+                })
+                .collect();
+            return candidates
+                .into_iter()
                 .min_by_key(|t| {
                     let entry = map.get(&(owner_user_id, t.endpoint_key()));
                     let reset = entry

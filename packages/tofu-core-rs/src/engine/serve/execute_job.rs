@@ -7447,6 +7447,58 @@ pub(super) fn ensure_or_recreate_worker_workspace(
     }
 }
 
+/// Scoped identity of one durable queue-row instance for drain command receipts.
+///
+/// Deterministic queue IDs (`lead-inbox-wake:{target}`, `q:<hash>`) are
+/// intentionally reused after a row is finalized, and two rows can share the
+/// queue ID in the same millisecond with byte-identical fields. Storage
+/// therefore persists an opaque `rowInstanceId` per enqueued row and returns
+/// it from `queue.dequeue`; using it isolates every row instance while keeping
+/// retries of one row byte-stable. Rows enqueued before that identity existed
+/// omit the field and fall back to a deterministic digest of their immutable
+/// enqueue fields (second value `false`), which marks them for legacy
+/// committed-attempt recovery.
+fn queue_row_instance_scope(item: &Value, conversation_id: &str) -> (String, bool) {
+    if let Some(row_instance_id) = item
+        .get("rowInstanceId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        return (format!("row:{row_instance_id}"), true);
+    }
+    let mut identity = json!({
+        "ownerUserId": item.get("userId"),
+        "conversationId": conversation_id,
+        "queueId": item.get("queueId"),
+        "timestamp": item.get("timestamp"),
+        "kind": item.get("kind"),
+        "priority": item.get("priority"),
+        "payload": item.get("payload"),
+        "config": item.get("config"),
+    });
+    identity.sort_all_objects();
+    let digest = tofu_bytes_util::sha256_hex(&serde_json::to_vec(&identity).unwrap_or_default());
+    (format!("legacy:{}", &digest[..16]), false)
+}
+
+/// Deterministic `turn.create_pair` command ID for a queued item without a
+/// caller-supplied `_msgId` (e.g. a coalesced Lead Inbox wake). Scoped by the
+/// row instance so one row's retries replay one Turn while a later row reusing
+/// the same deterministic `queue_id` gets a fresh Turn.
+fn queue_row_drain_command_id(
+    owner_user_id: u64,
+    conversation_id: &str,
+    queue_id: &str,
+    row_scope: &str,
+) -> String {
+    bounded_receipt_command_id(
+        "queue-drain",
+        owner_user_id,
+        format!("queue-drain:{queue_id}:{row_scope}"),
+        &[conversation_id, queue_id, row_scope],
+    )
+}
+
 /// Drain the next queued Turn/message for `conversation_id` after terminal
 /// settlement or idle-queue sweep so queued human, channel, and coordinator
 /// turns always execute automatically once the lane becomes idle.
@@ -7483,6 +7535,15 @@ pub(super) fn drain_next_queued_turn(
     else {
         return QueueDrainOutcome::Empty;
     };
+    let (row_scope, has_row_identity) = queue_row_instance_scope(&item, conversation_id);
+    let scoped_command_id = |kind: &str, candidate: String| {
+        bounded_receipt_command_id(
+            kind,
+            ctx.owner_user_id,
+            candidate,
+            &[conversation_id, queue_id, &row_scope],
+        )
+    };
     if super::super::tools::conversation_supervision::queued_watch_wake_suppressed(
         &ctx.client,
         ctx.owner_user_id,
@@ -7490,6 +7551,10 @@ pub(super) fn drain_next_queued_turn(
         &item,
         Some(ctx.data_root.as_path()),
     ) {
+        let finalize_cmd = scoped_command_id(
+            "queue-finalize-watch-suppressed",
+            format!("queue-finalize-watch-suppressed:{queue_id}:{row_scope}"),
+        );
         let _ = ctx.client.command(
             "queue.finalize",
             json!({
@@ -7498,7 +7563,7 @@ pub(super) fn drain_next_queued_turn(
                 "queue_id": queue_id,
             })
             .as_object(),
-            Some(&format!("queue-finalize-watch-suppressed:{queue_id}")),
+            Some(&finalize_cmd),
             None,
         );
         return drain_next_queued_turn(ctx, conversation_id, settled_config);
@@ -7522,7 +7587,10 @@ pub(super) fn drain_next_queued_turn(
             None,
         ) {
             Ok(_) => {
-                let dispatch_cmd = format!("queue-activate-dispatch:{queue_id}");
+                let dispatch_cmd = scoped_command_id(
+                    "queue-activate-dispatch",
+                    format!("queue-activate-dispatch:{queue_id}:{row_scope}"),
+                );
                 if let Err(err) = dispatch_attempt_worker(
                     &ctx.client,
                     ctx.owner_user_id,
@@ -7592,6 +7660,10 @@ pub(super) fn drain_next_queued_turn(
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty());
     if text.trim().is_empty() && !has_media {
+        let finalize_cmd = scoped_command_id(
+            "queue-finalize",
+            format!("queue-finalize:{queue_id}:{row_scope}"),
+        );
         let _ = ctx.client.command(
             "queue.finalize",
             json!({
@@ -7600,7 +7672,7 @@ pub(super) fn drain_next_queued_turn(
                 "queue_id": queue_id,
             })
             .as_object(),
-            None,
+            Some(&finalize_cmd),
             None,
         );
         return QueueDrainOutcome::Empty;
@@ -7669,12 +7741,57 @@ pub(super) fn drain_next_queued_turn(
     sanitize_queued_turn_config(&mut next_config, is_human);
     hydrate_queued_turn_config(ctx, conversation_id, &mut next_config);
 
-    let command_id = payload_obj
+    let explicit_command_id = payload_obj
         .get("_msgId")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() && s.chars().count() <= 256)
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("queue-drain:{queue_id}"));
+        .map(str::to_owned);
+    let command_id = match explicit_command_id {
+        Some(command_id) => command_id,
+        None if has_row_identity => {
+            queue_row_drain_command_id(ctx.owner_user_id, conversation_id, queue_id, &row_scope)
+        }
+        None => {
+            // Pre-upgrade rows have no persisted row identity. Old drain code
+            // keyed `turn.create_pair` by `queue-drain:{queue_id}`; if that
+            // attempt committed and its response was lost before finalize, the
+            // retry must replay that exact command instead of creating a
+            // second Turn. Probe only this legacy command ID, never blindly
+            // replay a later row's attempt when no persisted identity exists.
+            let legacy_command_id = format!("queue-drain:{queue_id}");
+            let legacy_committed = match ctx.client.query(
+                "turn.attempt.get",
+                json!({
+                    "user_id": ctx.owner_user_id,
+                    "conversation_id": conversation_id,
+                    "command_id": legacy_command_id,
+                })
+                .as_object(),
+                None,
+                None,
+            ) {
+                Ok(attempt) => attempt.is_object(),
+                Err(err) => {
+                    eprintln!(
+                        "tofu-engine serve: failed probing legacy queue drain command for {queue_id} on {conversation_id}: {}",
+                        err.message
+                    );
+                    let _ = ctx.client.command(
+                        "queue.lease.release",
+                        json!({"user_id": ctx.owner_user_id, "queue_id": queue_id}).as_object(),
+                        None,
+                        None,
+                    );
+                    return QueueDrainOutcome::Failed;
+                }
+            };
+            if legacy_committed {
+                legacy_command_id
+            } else {
+                queue_row_drain_command_id(ctx.owner_user_id, conversation_id, queue_id, &row_scope)
+            }
+        }
+    };
     let mut input_projection = payload_obj;
     input_projection.insert("role".into(), json!("user"));
     input_projection.insert("content".into(), json!(text));
@@ -7737,7 +7854,10 @@ pub(super) fn drain_next_queued_turn(
     }
     pair_payload.insert("config".into(), Value::Object(next_config));
 
-    let receipt_cmd = format!("queue-drain:{conversation_id}:{queue_id}");
+    let receipt_cmd = scoped_command_id(
+        "queue-drain",
+        format!("queue-drain:{conversation_id}:{queue_id}:{row_scope}"),
+    );
     match ctx.client.command(
         "turn.create_pair",
         Some(&pair_payload),
@@ -7745,6 +7865,10 @@ pub(super) fn drain_next_queued_turn(
         None,
     ) {
         Ok(_) => {
+            let finalize_cmd = scoped_command_id(
+                "queue-finalize",
+                format!("queue-finalize:{queue_id}:{row_scope}"),
+            );
             let _ = ctx.client.command(
                 "queue.finalize",
                 json!({
@@ -7753,7 +7877,7 @@ pub(super) fn drain_next_queued_turn(
                     "queue_id": queue_id,
                 })
                 .as_object(),
-                Some(&format!("queue-finalize:{queue_id}")),
+                Some(&finalize_cmd),
                 None,
             );
             if let Some(hook) = &ctx.wake_hook {
@@ -7778,6 +7902,10 @@ pub(super) fn drain_next_queued_turn(
                 "tofu-engine serve: retiring unactivatable queued item {queue_id} on {conversation_id}: {}: {}",
                 err.code, err.message
             );
+            let finalize_cmd = scoped_command_id(
+                "queue-finalize-poison",
+                format!("queue-finalize-poison:{queue_id}:{row_scope}"),
+            );
             let _ = ctx.client.command(
                 "queue.finalize",
                 json!({
@@ -7786,7 +7914,7 @@ pub(super) fn drain_next_queued_turn(
                     "queue_id": queue_id,
                 })
                 .as_object(),
-                Some(&format!("queue-finalize-poison:{queue_id}")),
+                Some(&finalize_cmd),
                 None,
             );
             QueueDrainOutcome::Failed
@@ -12481,3 +12609,7 @@ mod external_runtime_admission_failover_tests {
         assert!(!ok_cancel.is_cancelled());
     }
 }
+
+#[cfg(test)]
+#[path = "queue_row_identity_tests.rs"]
+mod queue_row_identity_tests;

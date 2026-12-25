@@ -731,7 +731,7 @@ fn create_pair_owned(
         let priority = integer(&binding, "priority", Some(100), Some(0), Some(1000))?;
         let created_at = integer(&binding, "createdAt", Some(now), Some(0), None)?;
         session.execute(
-            "INSERT INTO storage_queue_items (id,user_id,conv_id,payload_json,config_json,position,kind,priority,created_at_ms,input_turn_id,output_turn_id,attempt_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO storage_queue_items (id,user_id,conv_id,payload_json,config_json,position,kind,priority,created_at_ms,input_turn_id,output_turn_id,attempt_id,row_instance_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             &params![
                 queue_id.clone(),
                 user_id,
@@ -744,7 +744,7 @@ fn create_pair_owned(
                 created_at,
                 input_turn_id.clone(),
                 output_turn_id.clone(),
-                attempt_id.clone()
+                attempt_id.clone(), crate::ops::queue::new_row_instance_id()
             ],
         )?;
         queue_row = session.fetch_one(

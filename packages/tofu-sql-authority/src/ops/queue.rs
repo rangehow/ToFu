@@ -283,6 +283,13 @@ fn queue_priority(payload: &Payload) -> OpResult<i64> {
     integer(payload, "priority", Some(100), Some(0), Some(1000))
 }
 
+/// Persisted identity of one queue-row instance. Deterministic queue IDs are
+/// reused across wake cycles, so this opaque token distinguishes rows that
+/// share a queue ID even in the same millisecond with identical fields.
+pub(super) fn new_row_instance_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
 /// `packages/tofu-core-rs/src/engine/tools/command_background_wake.rs`
 /// (with `bounded_completion_preview`).
 fn background_command_completion(payload: &Map<String, Value>) -> Option<Value> {
@@ -383,7 +390,7 @@ fn queue_rows(session: &Session<'_>, conv_id: &str, user_id: i64) -> OpResult<Ve
     session.fetch_all(
         "SELECT id, user_id, conv_id, payload_json, config_json, position, kind, \
          priority, created_at_ms, leased_until_ms, lease_task_id, \
-         input_turn_id, output_turn_id, attempt_id \
+         input_turn_id, output_turn_id, attempt_id, row_instance_id \
          FROM storage_queue_items WHERE conv_id = ? AND user_id = ? \
          ORDER BY priority, position",
         &params![conv_id, user_id],
@@ -433,10 +440,11 @@ fn queue_enqueue(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     }
     let position = rows.len() as i64 + 1;
     let created_at = integer(payload, "created_at_ms", Some(wall_ms()), Some(0), None)?;
+    let row_instance_id = new_row_instance_id();
     session.execute(
         "INSERT INTO storage_queue_items \
          (id, user_id, conv_id, payload_json, config_json, position, kind, \
-         priority, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         priority, created_at_ms, row_instance_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         &[
             (&queue_id).into(),
             user_id.into(),
@@ -447,12 +455,13 @@ fn queue_enqueue(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
             (&kind).into(),
             priority.into(),
             created_at.into(),
+            (&row_instance_id).into(),
         ],
     )?;
     let inserted = session.fetch_one(
         "SELECT id, user_id, conv_id, payload_json, config_json, position, kind, \
          priority, created_at_ms, leased_until_ms, lease_task_id, \
-         input_turn_id, output_turn_id, attempt_id \
+         input_turn_id, output_turn_id, attempt_id, row_instance_id \
          FROM storage_queue_items WHERE id=? AND user_id=?",
         &params![&queue_id, user_id],
     )?;
@@ -872,7 +881,12 @@ fn queue_dequeue(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
          WHERE id = ? AND user_id = ?",
         &params![now_ms + lease_ms, "", row.get("id"), user_id],
     )?;
-    Ok(Value::Object(queue_item(row)?))
+    let mut item = queue_item(row)?;
+    let row_instance_id = row.get("row_instance_id").text_or_empty();
+    if !row_instance_id.is_empty() {
+        item.insert("rowInstanceId".into(), Value::String(row_instance_id));
+    }
+    Ok(Value::Object(item))
 }
 
 fn queue_lease_release(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {

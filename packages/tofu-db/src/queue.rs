@@ -162,6 +162,12 @@ struct IndexIdentity {
     priority: u64,
     created_at_ms: u64,
     position: u64,
+    /// Persisted identity of this queue-row instance. Deterministic queue IDs
+    /// are reused across wake cycles, so this distinguishes rows that share a
+    /// queue ID even in the same millisecond with identical fields. Empty on
+    /// rows written before the field existed.
+    #[serde(default)]
+    row_instance_id: String,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct State {
@@ -789,6 +795,7 @@ pub(crate) fn enqueue_item(
         priority: request.priority,
         created_at_ms: request.created_at_ms,
         position,
+        row_instance_id: uuid::Uuid::new_v4().simple().to_string(),
     };
     database.entity_put(
         tx,
@@ -1691,7 +1698,15 @@ pub(crate) fn execute(
             let Some((identity, mut state)) = selected else {
                 return encode_response(&Value::Null);
             };
-            let value = public_item(database, tx, &identity, true)?;
+            let mut value = public_item(database, tx, &identity, true)?;
+            if !identity.row_instance_id.is_empty() {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        "rowInstanceId".into(),
+                        json!(identity.row_instance_id.as_str()),
+                    );
+                }
+            }
             if let Some(old) = state.leased_until_ms {
                 database.entity_delete(tx, lease_key(tx, old, identity.owner, &identity.id)?)?;
             }
@@ -2680,3 +2695,7 @@ mod completion_outcome_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "queue_row_identity_tests.rs"]
+mod queue_row_identity_tests;

@@ -5541,7 +5541,10 @@ mod tenant_id_tests {
         let ToolRun::Finished { output, .. } = port.run(&call, &CancelToken::new()) else {
             panic!("expected program result");
         };
-        assert!(output.contains("Dispatch-only") && output.contains("paper_compile"), "{output}");
+        assert!(
+            output.contains("Dispatch-only") && output.contains("paper_compile"),
+            "{output}"
+        );
         assert!(!output.contains("figure asset not found"));
     }
 

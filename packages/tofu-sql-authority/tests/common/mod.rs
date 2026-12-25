@@ -24,6 +24,7 @@ pub struct Harness {
 }
 
 impl Harness {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         let dir = tempfile::tempdir().expect("tempdir for SQL authority test");
         let backend =
@@ -95,6 +96,7 @@ impl Harness {
         )
     }
 
+    #[allow(dead_code)]
     pub fn command(&self, operation: &str, payload: Value) -> Value {
         let seq = self.next_cmd.fetch_add(1, Ordering::Relaxed);
         let generated_id = format!("cmd-{operation}-{seq}");

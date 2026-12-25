@@ -1125,3 +1125,101 @@ fn four_contract_operations_execute_cleanly_on_both_sqlite_and_postgres() {
         "expected translated strpos(...) query on PostgreSQL wire"
     );
 }
+
+fn run_queue_row_identity(session: &Session<'_>) -> Value {
+    call_op(session, "conversation.create", json!({"conv_id": "pg-row-identity", "user_id": 7}))
+        .expect("create queue conversation");
+    let enqueue = |created_at_ms: i64| {
+        call_op(
+            session,
+            "queue.enqueue",
+            json!({
+                "conv_id": "pg-row-identity",
+                "user_id": 7,
+                "queue_id": "reused-row-id",
+                "kind": "peer_msg",
+                "priority": 90,
+                "message": {
+                    "text": "[Lead Inbox Wake] Review pending items",
+                    "timestamp": 1_700_000_000_000_i64,
+                },
+                "config": {},
+                "created_at_ms": created_at_ms,
+            }),
+        )
+        .expect("enqueue queue row");
+    };
+    let dequeue = |now_ms: i64| {
+        call_op(
+            session,
+            "queue.dequeue",
+            json!({
+                "conv_id": "pg-row-identity",
+                "user_id": 7,
+                "now_ms": now_ms,
+                "lease_ms": 60_000,
+            }),
+        )
+        .expect("dequeue queue row")
+    };
+    enqueue(1_000);
+    let first = dequeue(2_000);
+    assert_eq!(
+        call_op(
+            session,
+            "queue.finalize",
+            json!({"conv_id": "pg-row-identity", "user_id": 7, "queue_id": "reused-row-id"}),
+        )
+        .expect("finalize first row")["finalized"],
+        true
+    );
+    enqueue(1_000);
+    let second = dequeue(3_000);
+    let first_id = first["rowInstanceId"].as_str().map(str::to_owned);
+    let second_id = second["rowInstanceId"].as_str().map(str::to_owned);
+    let id_shape = |id: &Option<String>| {
+        id.as_deref().is_some_and(|value| value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    call_op(session, "queue.lease.release", json!({"user_id": 7, "queue_id": "reused-row-id"}))
+        .expect("release queue lease");
+    let repeated = dequeue(4_000);
+    let listed =
+        call_op(session, "queue.list", json!({"conv_id": "pg-row-identity", "user_id": 7})).expect("list queue rows");
+    json!({
+        "first_shape": id_shape(&first_id),
+        "second_shape": id_shape(&second_id),
+        "distinct": first_id != second_id,
+        "stable_after_release": repeated["rowInstanceId"].as_str() == second_id.as_deref(),
+        "list_omits_identity": listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item.get("rowInstanceId").is_none()),
+    })
+}
+
+#[test]
+fn queue_row_instance_identity_matches_on_sqlite_and_postgres() {
+    let lease_clock = WorkerLeaseClock::default();
+    let sqlite_conn = Connection::open_in_memory().unwrap();
+    let sqlite_session = Session::new(&sqlite_conn, "0123456789abcdef0123456789abcdef", Some(&lease_clock), true);
+    schema::initialize_schema(&sqlite_session).unwrap();
+    let sqlite_outcome = run_queue_row_identity(&sqlite_session);
+
+    let pg_server = LoopbackPgServer::start();
+    let mut pg_conn = pg_server.connect();
+    let pg_session = Session::new_postgres(&mut pg_conn, "0123456789abcdef0123456789abcdef", Some(&lease_clock), true);
+    let pg_outcome = run_queue_row_identity(&pg_session);
+
+    assert_eq!(sqlite_outcome, pg_outcome, "SQLite and PostgreSQL queue row identity outcomes must match identically");
+    assert_eq!(
+        pg_outcome,
+        json!({
+            "first_shape": true,
+            "second_shape": true,
+            "distinct": true,
+            "stable_after_release": true,
+            "list_omits_identity": true,
+        })
+    );
+}

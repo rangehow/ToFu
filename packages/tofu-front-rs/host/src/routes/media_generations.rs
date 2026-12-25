@@ -6765,4 +6765,78 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].status.as_str(), "ready");
     }
+
+    #[tokio::test]
+    async fn empty_or_missing_speech_input_fails_with_not_delivered_prefix_before_side_effects()
+    {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let base_url = spawn_mock_http_server(move |_m, _p| {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            (
+                200,
+                "application/json",
+                br#"{"candidates":[]}"#.to_vec(),
+            )
+        })
+        .await;
+
+        for (label, mut args) in [
+            ("empty_segments", json!({ "segments": [] })),
+            ("missing_input", json!({})),
+            ("empty_text", json!({ "text": "" })),
+            ("blank_text_only", json!({ "text": " \n\t " })),
+            ("empty_prompt", json!({ "prompt": "" })),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join(format!("data_{label}"));
+            let routes = NativeRoutes::with_store(Arc::new(FakeRoutingStore {
+                doc: sample_v2_doc(&base_url, None),
+            }))
+            .with_data_dir(&data_dir);
+            let speech_out = tmp
+                .path()
+                .join(format!("out_{label}"))
+                .join("narration.wav");
+            args["output_path"] = json!(speech_out.to_string_lossy());
+            let err = execute_tool_media_generation(
+                &routes,
+                1,
+                "default",
+                "generate_speech",
+                &args,
+            )
+            .await
+            .expect_err("empty or missing speech input must fail before any provider send");
+            assert!(
+                err.starts_with("media_provider_not_delivered:"),
+                "case {label}: speech input validation must use inner-error prefix: {err}"
+            );
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                0,
+                "case {label}: invalid speech input must send ZERO provider requests"
+            );
+            assert!(
+                !speech_out.exists(),
+                "case {label}: must not write output wav"
+            );
+            assert!(!speech_out.with_extension("srt").exists());
+            assert!(!speech_out.with_extension("vtt").exists());
+            assert!(
+                !data_dir
+                    .join("media_generations/owner_1/ledger.jsonl")
+                    .exists(),
+                "case {label}: invalid speech input must not write ledger"
+            );
+            let jobs = GenerationStore::open(&data_dir)
+                .list_jobs(1, None, None, None, 20)
+                .unwrap()
+                .0;
+            assert!(
+                jobs.is_empty(),
+                "case {label}: invalid speech input must not create a generation job"
+            );
+        }
+    }
 }

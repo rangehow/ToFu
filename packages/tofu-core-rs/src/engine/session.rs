@@ -61,8 +61,8 @@ use super::intent_stall::{
 use super::ports::{
     ApprovalDecision, ApprovalGatePort, CompactionWorkerPort, ContextLedgerPort, DurableStore,
     EventSink, HarnessHook, HookDecision, LedgerFrame, LedgerTickets, LedgerViewWatermark,
-    ProviderPort, ProviderRequest, SettleDecision, StoreError, StreamItem, ToolPort,
-    WorkingFactWireInput, FILE_WRITE_PREPARED,
+    ProviderPort, ProviderRequest, RedactingEventSink, SettleDecision, StoreError, StreamItem,
+    ToolPort, WorkingFactWireInput, FILE_WRITE_PREPARED,
 };
 use super::redaction::{
     redact_creation_receipt, redact_tool_content, redact_tool_run, SettlementRedactor,
@@ -538,6 +538,16 @@ pub fn run_with_runtime(
     cancel: &CancelToken,
 ) -> SessionOutcome {
     consolidate_system_messages(&mut messages);
+    let redacting_sink = RedactingEventSink::new(ports.sink, ports.redactor, config.owner_user_id);
+    let wrapped_ports = Ports {
+        provider: ports.provider,
+        tools: ports.tools,
+        store: ports.store,
+        sink: &redacting_sink,
+        redactor: ports.redactor,
+        pause: ports.pause,
+    };
+    let ports = &wrapped_ports;
     let primary = config
         .resumed_accepted_model
         .as_ref()
@@ -4544,6 +4554,7 @@ impl Loop<'_> {
             result_obj.insert("llmRound".into(), json!(llm_round));
             result_obj.insert("toolCallId".into(), json!(call.id));
             result_obj.insert("toolName".into(), json!(call.name));
+            result_obj.insert("toolArgs".into(), json!(call.arguments));
             result_obj.insert("query".into(), json!(effective_query));
             result_obj.insert(
                 "results".into(),
@@ -4572,6 +4583,8 @@ impl Loop<'_> {
         complete_obj.insert("llmRound".into(), json!(llm_round));
         complete_obj.insert("toolCallId".into(), json!(call.id));
         complete_obj.insert("toolName".into(), json!(call.name));
+        complete_obj.insert("toolArgs".into(), json!(call.arguments));
+        complete_obj.insert("query".into(), json!(effective_query));
         complete_obj.insert("toolContent".into(), json!(result));
         complete_obj.insert("isError".into(), json!(is_error));
         complete_obj.insert("status".into(), json!(status));
@@ -13418,6 +13431,12 @@ mod session_shape_guard_tests {
             .iter()
             .find(|e| e["type"] == "tool_complete" && e["toolCallId"] == "call_slow")
             .expect("call_slow tool_complete");
+        assert_eq!(fast_complete["toolArgs"], json!(r#"{"path":"a.rs"}"#));
+        assert_eq!(slow_complete["toolArgs"], json!(r#"{"query":"x"}"#));
+        for complete in [fast_complete, slow_complete] {
+            let query = complete["query"].as_str().expect("tool_complete query");
+            assert!(!query.trim().is_empty() && query != "$", "query={query:?}");
+        }
         let fast_dur =
             fast_complete["tEnd"].as_f64().unwrap() - fast_complete["tStart"].as_f64().unwrap();
         let slow_dur =

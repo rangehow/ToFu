@@ -242,6 +242,87 @@ fn a_known_credential_is_redacted_before_settlement_and_publication() {
     assert!(!outcome.tools[0].result.contains(SECRET));
 }
 
+/// A known credential typed into tool arguments (not output) must never reach
+/// live sink publication (`tool_start`/`tool_result`/`tool_complete`'s query,
+/// toolArgs and results), while the real execution input keeps its exact raw
+/// arguments.
+#[test]
+fn known_credential_in_tool_arguments_is_redacted_from_live_publication() {
+    const SECRET: &str = "sk-args-only-0123456789abcdef";
+    struct Capture(Arc<Mutex<Vec<String>>>);
+    impl ToolPort for Capture {
+        fn effect_class(&self, _: &str) -> EffectClass {
+            EffectClass::ReadOnly
+        }
+        fn run(&self, call: &ToolCall, _: &CancelToken) -> ToolRun {
+            self.0.lock().unwrap().push(call.arguments.clone());
+            ToolRun::Finished {
+                output: "clean output".into(),
+                is_error: false,
+            }
+        }
+    }
+    let arguments = json!({
+        "command": format!("printf '{SECRET}'"),
+        "description": format!("use credential {SECRET}"),
+    })
+    .to_string();
+    let provider = Script(Mutex::new(vec![
+        ProviderOutcome::Completed {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "c-args".into(),
+                name: "run_command".into(),
+                arguments: arguments.clone(),
+            }],
+            finish_reason: "tool_calls".into(),
+            usage: json!({}),
+            reasoning_blocks: Vec::new(),
+        },
+        answer("ok"),
+    ]));
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let tools = Capture(Arc::clone(&captured));
+    let store = MemoryStore::new();
+    let redactor = ExactValueRedactor::new([("api_key", SECRET)]);
+    let (outcome, published) = drive(&provider, &tools, &store, &redactor);
+
+    // The real tool execution receives the exact raw arguments.
+    assert_eq!(captured.lock().unwrap().as_slice(), [arguments]);
+    let event = |kind: &str| -> &Value {
+        published
+            .iter()
+            .find(|event| event["type"] == kind)
+            .unwrap_or_else(|| panic!("missing {kind} event: {published:?}"))
+    };
+    let start = event("tool_start");
+    let result = event("tool_result");
+    let complete = event("tool_complete");
+    for (kind, event) in [
+        ("tool_start", start),
+        ("tool_result", result),
+        ("tool_complete", complete),
+    ] {
+        let encoded = serde_json::to_string(event).unwrap();
+        assert!(!encoded.contains(SECRET), "{kind} leaked: {encoded}");
+    }
+    assert!(start["toolArgs"]
+        .as_str()
+        .unwrap()
+        .contains("[redacted credential: api_key]"));
+    assert!(!start["query"].as_str().unwrap().contains(SECRET));
+    assert!(result["results"]
+        .to_string()
+        .contains("[redacted credential: api_key]"));
+    assert!(!result["query"].as_str().unwrap().contains(SECRET));
+    assert!(complete["toolArgs"]
+        .as_str()
+        .unwrap()
+        .contains("[redacted credential: api_key]"));
+    assert!(!complete["query"].as_str().unwrap().contains(SECRET));
+    assert!(!outcome.tools[0].result.contains(SECRET));
+}
+
 /// Row "Settlement: terminal state is monotonic; settlement and terminal
 /// projection commit together; nothing reaches the browser before commit".
 #[test]

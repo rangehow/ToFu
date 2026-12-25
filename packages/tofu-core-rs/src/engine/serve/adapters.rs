@@ -1842,8 +1842,53 @@ impl LiveProjection {
                 let rn = event.get("roundNum").and_then(Value::as_i64);
                 let (idx, inserted) = guard.find_or_insert_tool_round_idx(cid, rn, None);
                 let mut changed = Vec::new();
+                let mut cleared: Vec<&'static str> = Vec::new();
                 {
                     let row = round_row_mut(&mut guard.tool_rounds, idx, "toolRounds")?;
+                    let restarted = !inserted
+                        && (row
+                            .get("roundNum")
+                            .and_then(Value::as_i64)
+                            .zip(rn)
+                            .is_some_and(|(previous, next)| previous != next)
+                            || row
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .is_some_and(|status| {
+                                    matches!(
+                                        status,
+                                        "done"
+                                            | "error"
+                                            | "failed"
+                                            | "aborted"
+                                            | "cancelled"
+                                            | "rejected"
+                                            | "interrupted"
+                                    )
+                                }));
+                    if restarted {
+                        for key in [
+                            "toolContent",
+                            "results",
+                            "tEnd",
+                            "isError",
+                            "toolTokens",
+                            "rawToolTokens",
+                            "compactionLayer",
+                            "compactedFromChars",
+                            "compactedToChars",
+                            "toolSearchTotal",
+                            "toolSearchFailOpen",
+                            "toolSearchNextCursor",
+                            "rejection",
+                            "_rejected",
+                            "evidenceLedger",
+                        ] {
+                            if row.remove(key).is_some() {
+                                cleared.push(key);
+                            }
+                        }
+                    }
                     copy_non_null_fields_tracked(
                         row,
                         event,
@@ -1872,6 +1917,17 @@ impl LiveProjection {
                     if inserted {
                         ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [&guard.tool_rounds[idx]]}));
                     } else {
+                        for key in cleared {
+                            if !guard.tool_rounds[idx]
+                                .as_object()
+                                .is_some_and(|row| row.contains_key(key))
+                            {
+                                ops.push(json!({
+                                    "op": "remove",
+                                    "path": ["toolRounds", idx, key],
+                                }));
+                            }
+                        }
                         push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
                     }
                 }
@@ -1995,6 +2051,7 @@ impl LiveProjection {
                                 "llmRound",
                                 "toolCallId",
                                 "toolName",
+                                "toolArgs",
                                 "results",
                                 "query",
                                 "status",

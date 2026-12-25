@@ -77,6 +77,27 @@ projection — process recovery reuses it, never a stripped sibling):
   instead of whole-document replacements. Storage authorities wake
   `conversation_watch` atomically inside `turn.event.record`, so the resident
   engine binds `NullEventSink` rather than writing duplicate wake records.
+- ACP / external-runtime ingress (`tofu-agent-runtime/src/acp.rs`,
+  `engine/serve/antigravity.rs`, `engine/serve/external_mcp_bridge.rs`):
+  `tool_call`/`tool_call_update` forward the update kind, `rawInput`,
+  `rawOutput`, and content blocks. `antigravity.rs` merges sparse updates by
+  `toolCallId`, so interleaved calls and missing fields/content keep the real
+  tool name, serialized `toolArgs`, canonical display `query` (never a
+  title-only `$` prompt), and recorded result; a reused call ID starts a fresh
+  occurrence with a new round and clears prior state, and completed state is
+  cleared at round boundaries. The live projection removes stale result
+  fields when a reused `toolCallId` restarts. External and MCP-bridge events
+  project serialized `toolArgs` and canonical display `query`, and terminal
+  events carry recorded output text (including an explicit empty result when
+  content is missing).
+- Live publication (`engine/ports.rs` `RedactingEventSink`, installed by
+  `engine/session.rs::run_with_runtime`): every event forwarded to a live
+  `EventSink` is redacted against the task owner's known-credential set, so
+  `tool_start`/`tool_result`/`tool_complete`/`tool_progress` `query`,
+  `toolArgs`, and `results` never expose a known credential. Real execution
+  arguments are untouched, and `NullEventSink` skips the scan because it
+  discards events. The `tool_progress` contract carries optional `toolArgs`
+  and `title`, so ACP progress frames are not silently dropped by admission.
 - Frontend: batch shells hide only when classified from preserved
   `toolArgs` (`execution-gateway.ts`, shared by the retained runtime
   sections); unknown/unclassifiable rows stay visible.

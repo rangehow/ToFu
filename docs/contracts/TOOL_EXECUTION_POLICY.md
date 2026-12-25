@@ -1419,7 +1419,12 @@ unsafe without a native-checkpoint change: journal state is bound by
 (`native_file_recovery`, `NativeCheckpointPolicy.reconcile`), and the
 restored state must reproduce the paid prefix exactly; rewriting it in the
 transport would make recovery refuse or diverge from what the provider was
-billed for. Also not covered: live progress streamed before storage, and
+billed for. Native engine live publication is redacted separately at the
+`EventSink` boundary (`RedactingEventSink`, task-owner known set), so
+`tool_start`/`tool_result`/`tool_complete`/`tool_progress` never expose a
+known credential in `query`, `toolArgs`, or `results`; real execution
+arguments and the model-visible history are unchanged. Still not covered:
+live progress emitted by producers outside that boundary before storage, and
 model-routing header-only credentials (`extra_headers` values carry no key
 label to tell a token from an ordinary header value).
 Verification: the owning crate's test suite.

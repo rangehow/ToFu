@@ -765,12 +765,16 @@ fn unresolved_post_edit_diagnostic_triggers_targeted_self_correction_nudge() {
 
     // Premature prose-only stop after a diagnostic-error edit triggers diagnostic self-correction.
     assert_eq!(
-        verdict(&[diag_edit.clone()], "Done! Updated src/lib.rs."),
+        verdict(
+            std::slice::from_ref(&diag_edit),
+            "Done! Updated src/lib.rs."
+        ),
         (true, REASON_DIAGNOSTIC_STALL)
     );
-    let StallDecision::Nudge(nudged) =
-        stall_decision(&inputs(&[diag_edit.clone()], "Done! Updated src/lib.rs."))
-    else {
+    let StallDecision::Nudge(nudged) = stall_decision(&inputs(
+        std::slice::from_ref(&diag_edit),
+        "Done! Updated src/lib.rs.",
+    )) else {
         panic!("expected targeted diagnostic self-correction nudge");
     };
     assert_eq!(
@@ -787,7 +791,7 @@ fn unresolved_post_edit_diagnostic_triggers_targeted_self_correction_nudge() {
     for reason in ["done", "blocked", "awaiting_human"] {
         assert_eq!(
             verdict(
-                &[diag_edit.clone()],
+                std::slice::from_ref(&diag_edit),
                 &format!("Status.\n[END_TURN: {reason}]")
             ),
             (false, REASON_AWAITING_HUMAN)

@@ -12,7 +12,7 @@ use super::*;
 use crate::engine::events::Emitter;
 use crate::engine::provider_routing::ModelRoutingStore;
 use crate::engine::settlement::{self, TerminalCandidate, TurnSettlement};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use tofu_agent_runtime::acp::{AcpRuntime, ACP_CONNECT_LIVENESS_DEADLINE};
@@ -1469,6 +1469,275 @@ fn worktree_porcelain_status_with(program: &str, cwd: &str, timeout: Duration) -
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+#[derive(Debug, Clone)]
+struct ExternalToolCallState {
+    round_num: i64,
+    tool_name: String,
+    tool_args: Option<String>,
+    title: String,
+    query: String,
+    result_text: String,
+    terminal: bool,
+}
+
+#[derive(Debug)]
+struct ExternalToolTracker {
+    next_tool_round_num: i64,
+    rounds: HashMap<String, i64>,
+    calls: HashMap<String, ExternalToolCallState>,
+}
+
+impl Default for ExternalToolTracker {
+    fn default() -> Self {
+        Self {
+            next_tool_round_num: 1,
+            rounds: HashMap::new(),
+            calls: HashMap::new(),
+        }
+    }
+}
+
+impl ExternalToolTracker {
+    fn allocate_tool_round(&mut self, cid: &str) -> i64 {
+        let n = self.next_tool_round_num;
+        self.next_tool_round_num += 1;
+        self.rounds.insert(cid.to_owned(), n);
+        n
+    }
+
+    fn tool_round_for(&mut self, cid: &str) -> i64 {
+        if let Some(&existing) = self.rounds.get(cid) {
+            return existing;
+        }
+        self.allocate_tool_round(cid)
+    }
+
+    fn clear(&mut self) {
+        self.rounds.clear();
+        self.calls.clear();
+    }
+
+    fn apply_event(
+        &mut self,
+        event: &RuntimeEvent,
+        round_num: u32,
+        now_ts: f64,
+    ) -> Vec<(&'static str, Value)> {
+        let payload = &event.payload;
+        let raw_cid = payload["tool_call_id"]
+            .as_str()
+            .or_else(|| payload["id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let incoming_title = payload["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let incoming_name = payload["name"]
+            .as_str()
+            .or_else(|| payload["tool_name"].as_str())
+            .or_else(|| inferred_acp_tool_name(payload))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let raw_status = payload["status"]
+            .as_str()
+            .unwrap_or("running")
+            .to_ascii_lowercase();
+        let is_terminal = matches!(
+            raw_status.as_str(),
+            "done" | "completed" | "success" | "ok" | "failed" | "error" | "cancelled" | "aborted"
+        );
+        let is_error = matches!(raw_status.as_str(), "failed" | "error");
+        let ui_status = if is_error {
+            "error"
+        } else if is_terminal {
+            "done"
+        } else {
+            "searching"
+        };
+        let incoming_args = raw_tool_args(payload);
+        let incoming_result = external_tool_result_text(payload);
+        let call_kind = payload["session_update"].as_str();
+        let cid = raw_cid
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("ext-r{round_num}-{}", self.next_tool_round_num));
+
+        let starts_new = match self.calls.get(&cid) {
+            None => true,
+            Some(state) => match call_kind {
+                Some("tool_call") => true,
+                Some("tool_call_update") => {
+                    state.terminal
+                        && (!is_terminal || incoming_args.is_some() || incoming_name.is_some())
+                }
+                _ => {
+                    state.terminal
+                        && (!is_terminal
+                            || incoming_args.is_some()
+                            || incoming_name
+                                .as_ref()
+                                .is_some_and(|name| name != &state.tool_name))
+                }
+            },
+        };
+
+        if starts_new {
+            let tool_round = if self.calls.contains_key(&cid) {
+                self.rounds.remove(&cid);
+                self.allocate_tool_round(&cid)
+            } else {
+                self.tool_round_for(&cid)
+            };
+            let tool_name = incoming_name.unwrap_or_else(|| {
+                if event.kind == EventKind::Plan {
+                    "plan".to_owned()
+                } else {
+                    "external_tool".to_owned()
+                }
+            });
+            let title = incoming_title.unwrap_or("plan").to_owned();
+            let mut state = ExternalToolCallState {
+                round_num: tool_round,
+                tool_name,
+                tool_args: incoming_args,
+                title,
+                query: String::new(),
+                result_text: incoming_result,
+                terminal: is_terminal,
+            };
+            refresh_external_tool_query(&mut state);
+            let mut updates = vec![(
+                "tool_start",
+                external_tool_start_fields(&cid, &state, round_num, now_ts, ui_status),
+            )];
+            if is_terminal {
+                updates.push((
+                    "tool_complete",
+                    external_tool_complete_fields(
+                        &cid, &state, round_num, now_ts, ui_status, is_error,
+                    ),
+                ));
+            }
+            self.calls.insert(cid, state);
+            updates
+        } else {
+            let state = self
+                .calls
+                .get_mut(&cid)
+                .expect("tool call state exists for update");
+            if let Some(name) = incoming_name {
+                state.tool_name = name;
+            }
+            if let Some(args) = incoming_args {
+                state.tool_args = Some(args);
+            }
+            if let Some(title) = incoming_title {
+                state.title = title.to_owned();
+            }
+            if !incoming_result.is_empty() {
+                state.result_text = incoming_result;
+            }
+            state.terminal = is_terminal;
+            refresh_external_tool_query(state);
+            if is_terminal {
+                vec![(
+                    "tool_complete",
+                    external_tool_complete_fields(
+                        &cid, state, round_num, now_ts, ui_status, is_error,
+                    ),
+                )]
+            } else {
+                vec![(
+                    "tool_progress",
+                    external_tool_progress_fields(&cid, state, round_num, now_ts, ui_status),
+                )]
+            }
+        }
+    }
+}
+
+fn refresh_external_tool_query(state: &mut ExternalToolCallState) {
+    let fallback = if state.title.trim().is_empty() {
+        state.tool_name.as_str()
+    } else {
+        state.title.as_str()
+    };
+    state.query = tool_query_from_args(&state.tool_name, state.tool_args.as_deref(), fallback);
+}
+
+fn external_tool_start_fields(
+    cid: &str,
+    state: &ExternalToolCallState,
+    llm_round: u32,
+    now_ts: f64,
+    status: &str,
+) -> Value {
+    let mut fields = json!({
+        "origin": "external_cli",
+        "roundNum": state.round_num,
+        "llmRound": i64::from(llm_round.saturating_sub(1)),
+        "toolCallId": cid,
+        "toolName": state.tool_name,
+        "query": state.query,
+        "status": status,
+        "tStart": now_ts,
+    });
+    if let Some(args) = state.tool_args.as_deref() {
+        fields["toolArgs"] = json!(args);
+    }
+    fields
+}
+
+fn external_tool_progress_fields(
+    cid: &str,
+    state: &ExternalToolCallState,
+    llm_round: u32,
+    now_ts: f64,
+    status: &str,
+) -> Value {
+    let _ = (llm_round, now_ts);
+    let mut fields = json!({
+        "origin": "external_cli",
+        "roundNum": state.round_num,
+        "toolCallId": cid,
+        "toolName": state.tool_name,
+        "query": state.query,
+        "title": state.title,
+        "status": status,
+    });
+    if let Some(args) = state.tool_args.as_deref() {
+        fields["toolArgs"] = json!(args);
+    }
+    fields
+}
+
+fn external_tool_complete_fields(
+    cid: &str,
+    state: &ExternalToolCallState,
+    llm_round: u32,
+    now_ts: f64,
+    status: &str,
+    is_error: bool,
+) -> Value {
+    let mut fields = json!({
+        "origin": "external_cli",
+        "roundNum": state.round_num,
+        "llmRound": i64::from(llm_round.saturating_sub(1)),
+        "toolCallId": cid,
+        "toolName": state.tool_name,
+        "query": state.query,
+        "status": status,
+        "toolContent": state.result_text,
+        "isError": is_error,
+        "tEnd": now_ts,
+    });
+    if let Some(args) = state.tool_args.as_deref() {
+        fields["toolArgs"] = json!(args);
+    }
+    fields
+}
+
 pub(super) fn run(
     ctx: &ServeContext,
     identity: &StorageIdentity,
@@ -1554,25 +1823,12 @@ pub(super) fn run(
     );
     struct SharedEventSink {
         emitter: Emitter,
-        active_tool_rounds: std::collections::HashMap<String, i64>,
-        next_tool_round_num: i64,
+        tools: ExternalToolTracker,
         event_error: Option<StoreError>,
-    }
-    impl SharedEventSink {
-        fn tool_round_for(&mut self, cid: &str) -> i64 {
-            if let Some(&existing) = self.active_tool_rounds.get(cid) {
-                return existing;
-            }
-            let n = self.next_tool_round_num;
-            self.next_tool_round_num += 1;
-            self.active_tool_rounds.insert(cid.to_owned(), n);
-            n
-        }
     }
     let sink = Arc::new(Mutex::new(SharedEventSink {
         emitter: Emitter::new(&identity.task_id, &identity.attempt_id),
-        active_tool_rounds: std::collections::HashMap::new(),
-        next_tool_round_num: 1,
+        tools: ExternalToolTracker::default(),
         event_error: None,
     }));
     let emit_shared = |sink: &Arc<Mutex<SharedEventSink>>,
@@ -1679,7 +1935,7 @@ pub(super) fn run(
 
         {
             let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
-            guard.active_tool_rounds.clear();
+            guard.tools.clear();
             guard.event_error = None;
         }
         let mut emitted_thinking = false;
@@ -1700,16 +1956,23 @@ pub(super) fn run(
                 ExternalMcpToolEvent::Started {
                     tool_call_id,
                     tool_name,
+                    arguments,
                     arguments_preview,
                 } => {
-                    let tool_rn = guard.tool_round_for(&tool_call_id);
+                    let tool_rn = guard.tools.tool_round_for(&tool_call_id);
+                    let query = tool_query_from_args(
+                        &tool_name,
+                        Some(arguments.as_str()),
+                        &arguments_preview,
+                    );
                     let start_fields = json!({
                         "origin": "tofu_tool",
                         "roundNum": tool_rn,
                         "llmRound": i64::from(bridge_round_num.saturating_sub(1)),
                         "toolCallId": tool_call_id,
                         "toolName": tool_name,
-                        "query": arguments_preview,
+                        "toolArgs": arguments,
+                        "query": query,
                         "status": "searching",
                         "tStart": now_ts,
                     });
@@ -1724,18 +1987,25 @@ pub(super) fn run(
                 ExternalMcpToolEvent::Completed {
                     tool_call_id,
                     tool_name,
+                    arguments,
                     arguments_preview,
                     output,
                     is_error,
                 } => {
-                    let tool_rn = guard.tool_round_for(&tool_call_id);
+                    let tool_rn = guard.tools.tool_round_for(&tool_call_id);
+                    let query = tool_query_from_args(
+                        &tool_name,
+                        Some(arguments.as_str()),
+                        &arguments_preview,
+                    );
                     let complete_fields = json!({
                         "origin": "tofu_tool",
                         "roundNum": tool_rn,
                         "llmRound": i64::from(bridge_round_num.saturating_sub(1)),
                         "toolCallId": tool_call_id,
                         "toolName": tool_name,
-                        "query": arguments_preview,
+                        "toolArgs": arguments,
+                        "query": query,
                         "status": if is_error { "error" } else { "done" },
                         "toolContent": output,
                         "isError": is_error,
@@ -1773,66 +2043,11 @@ pub(super) fn run(
                     return;
                 }
                 if matches!(event.kind, EventKind::ToolCall | EventKind::Plan) {
-                    let raw_cid = event.payload["tool_call_id"]
-                        .as_str()
-                        .or_else(|| event.payload["id"].as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    let title = event.payload["title"]
-                        .as_str()
-                        .or_else(|| event.payload["name"].as_str())
-                        .unwrap_or("plan");
-                    let tool_name = event.payload["name"]
-                        .as_str()
-                        .or_else(|| event.payload["tool_name"].as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or(if event.kind == EventKind::Plan {
-                            "plan"
-                        } else {
-                            "external_tool"
-                        });
-                    let raw_status = event.payload["status"]
-                        .as_str()
-                        .unwrap_or("running")
-                        .to_ascii_lowercase();
-                    let is_terminal = matches!(
-                        raw_status.as_str(),
-                        "done"
-                            | "completed"
-                            | "success"
-                            | "ok"
-                            | "failed"
-                            | "error"
-                            | "cancelled"
-                            | "aborted"
-                    );
-                    let is_error = matches!(raw_status.as_str(), "failed" | "error");
-                    let ui_status = if is_error {
-                        "error"
-                    } else if is_terminal {
-                        "done"
-                    } else {
-                        "searching"
-                    };
-                    let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
-                    let cid = raw_cid.map(str::to_owned).unwrap_or_else(|| {
-                        format!("ext-r{round_num}-{}", guard.next_tool_round_num)
-                    });
-                    let is_new = !guard.active_tool_rounds.contains_key(&cid);
-                    let tool_rn = guard.tool_round_for(&cid);
                     let now_ts = now_unix_ms() as f64;
-                    if is_new {
-                        let start_fields = json!({
-                            "origin": "external_cli",
-                            "roundNum": tool_rn,
-                            "llmRound": i64::from(round_num.saturating_sub(1)),
-                            "toolCallId": cid,
-                            "toolName": tool_name,
-                            "query": title,
-                            "status": ui_status,
-                            "tStart": now_ts,
-                        });
-                        match guard.emitter.emit("tool_start", start_fields) {
+                    let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                    let updates = guard.tools.apply_event(event, round_num, now_ts);
+                    for (kind, fields) in updates {
+                        match guard.emitter.emit(kind, fields) {
                             Ok(ev) => {
                                 if let Err(error) = store.record_events(std::slice::from_ref(&ev)) {
                                     guard.event_error = Some(error);
@@ -1847,67 +2062,6 @@ pub(super) fn run(
                                 ));
                                 cancel.cancel("storage_failed");
                                 return;
-                            }
-                        }
-                    } else if !is_terminal {
-                        let progress_fields = json!({
-                            "origin": "external_cli",
-                            "roundNum": tool_rn,
-                            "toolCallId": cid,
-                            "toolName": tool_name,
-                            "query": title,
-                            "title": title,
-                            "status": ui_status,
-                        });
-                        match guard.emitter.emit("tool_progress", progress_fields) {
-                            Ok(ev) => {
-                                if let Err(error) = store.record_events(std::slice::from_ref(&ev)) {
-                                    guard.event_error = Some(error);
-                                    cancel.cancel("storage_failed");
-                                    return;
-                                }
-                            }
-                            Err(_) => {
-                                guard.event_error = Some(failure(
-                                    "external_runtime_protocol_error",
-                                    "Invalid Antigravity Turn event",
-                                ));
-                                cancel.cancel("storage_failed");
-                                return;
-                            }
-                        }
-                    }
-                    if is_terminal {
-                        let result_text = event.payload["output"]
-                            .as_str()
-                            .or_else(|| event.payload["result"].as_str())
-                            .or_else(|| event.payload["content"].as_str())
-                            .unwrap_or("");
-                        let complete_fields = json!({
-                            "origin": "external_cli",
-                            "roundNum": tool_rn,
-                            "llmRound": i64::from(round_num.saturating_sub(1)),
-                            "toolCallId": cid,
-                            "toolName": tool_name,
-                            "query": title,
-                            "status": ui_status,
-                            "toolContent": result_text,
-                            "isError": is_error,
-                            "tEnd": now_ts,
-                        });
-                        match guard.emitter.emit("tool_complete", complete_fields) {
-                            Ok(ev) => {
-                                if let Err(error) = store.record_events(std::slice::from_ref(&ev)) {
-                                    guard.event_error = Some(error);
-                                    cancel.cancel("storage_failed");
-                                }
-                            }
-                            Err(_) => {
-                                guard.event_error = Some(failure(
-                                    "external_runtime_protocol_error",
-                                    "Invalid Antigravity Turn event",
-                                ));
-                                cancel.cancel("storage_failed");
                             }
                         }
                     }
@@ -2141,6 +2295,7 @@ pub(super) fn run(
                 let sink_next_tool_round = sink
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
+                    .tools
                     .next_tool_round_num;
                 let handoff = ExternalFailoverHandoff {
                     projection: Arc::clone(&projection),
@@ -2320,6 +2475,112 @@ pub(super) fn run(
         }
     }
     Ok(ExternalRunOutcome::Settled(status, error, content))
+}
+
+fn raw_tool_args(payload: &Value) -> Option<String> {
+    let raw = payload
+        .get("raw_input")
+        .or_else(|| payload.get("rawInput"))
+        .or_else(|| payload.get("arguments"))
+        .or_else(|| payload.get("input"))
+        .or_else(|| payload.get("toolArgs"))?;
+    match raw {
+        Value::Null => None,
+        Value::String(text) if text.trim().is_empty() => None,
+        Value::String(text) => Some(text.clone()),
+        other => Some(other.to_string()),
+    }
+}
+
+fn inferred_acp_tool_name(payload: &Value) -> Option<&'static str> {
+    let arguments =
+        raw_tool_args(payload).and_then(|args| serde_json::from_str::<Value>(&args).ok());
+    let has_arg = |key: &str| {
+        arguments
+            .as_ref()
+            .and_then(|args| args.get(key))
+            .is_some_and(|value| !value.is_null())
+    };
+    match payload["kind"].as_str().map(str::trim) {
+        Some("execute") => Some(if has_arg("code") {
+            "code_exec"
+        } else {
+            "run_command"
+        }),
+        Some("read") => Some("read_file"),
+        Some("edit") => Some("edit_file"),
+        Some("delete") => Some("delete_file"),
+        Some("move") => Some("move_file"),
+        Some(_) => None,
+        None if has_arg("command") => Some("run_command"),
+        None if has_arg("code") => Some("code_exec"),
+        None => None,
+    }
+}
+
+fn tool_query_from_args(tool_name: &str, tool_args: Option<&str>, fallback: &str) -> String {
+    let Some(args) = tool_args else {
+        return fallback.to_owned();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(args) else {
+        return fallback.to_owned();
+    };
+    if !parsed.is_object() {
+        return fallback.to_owned();
+    }
+    let display = tofu_tasks::tool_display::format_tool_start(tool_name, &parsed);
+    if display.query.trim().is_empty() {
+        fallback.to_owned()
+    } else {
+        display.query
+    }
+}
+
+fn external_tool_result_text(payload: &Value) -> String {
+    for key in ["output", "result"] {
+        if let Some(text) = payload
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+        {
+            return text.to_owned();
+        }
+    }
+    if let Some(raw) = payload
+        .get("raw_output")
+        .or_else(|| payload.get("rawOutput"))
+    {
+        if let Some(text) = raw
+            .get("output")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+        {
+            return text.to_owned();
+        }
+        if let Some(text) = raw.as_str().filter(|text| !text.is_empty()) {
+            return text.to_owned();
+        }
+    }
+    match payload.get("content") {
+        Some(Value::String(text)) if !text.is_empty() => text.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| {
+                item.get("text")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                    .or_else(|| {
+                        item.get("content")
+                            .and_then(|inner| inner.get("text"))
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.is_empty())
+                    })
+                    .map(str::to_owned)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -3216,5 +3477,253 @@ done
         assert!(rpc_err.message.contains("code -32601"));
         assert_eq!(rpc_err.rpc_code, Some(-32601));
         assert!(!rpc_err.retryable);
+    }
+    #[test]
+    fn acp_tool_payload_projects_recorded_arguments_query_and_output() {
+        let payload = json!({
+            "tool_call_id": "tc-1",
+            "title": "$",
+            "name": "run_command",
+            "status": "completed",
+            "raw_input": {"command": "echo hi"},
+            "content": [{"type": "content", "content": {"type": "text", "text": "hi\n"}}],
+            "raw_output": {"output": "hi\n", "isError": false}
+        });
+        let args = raw_tool_args(&payload).expect("rawInput serializes");
+        assert_eq!(args, "{\"command\":\"echo hi\"}");
+        assert_eq!(
+            tool_query_from_args("run_command", Some(&args), "$"),
+            "$ echo hi"
+        );
+        assert_eq!(external_tool_result_text(&payload), "hi\n");
+        // ACP title-only prompt never replaces a recoverable native command.
+        assert_eq!(tool_query_from_args("external_tool", None, "$"), "$");
+    }
+
+    fn acp_tool_event(payload: Value) -> RuntimeEvent {
+        RuntimeEvent::new(EventKind::ToolCall, "turn-1", 1).with_payload(payload)
+    }
+
+    fn args_json(fields: &Value) -> Value {
+        serde_json::from_str(fields["toolArgs"].as_str().expect("toolArgs string"))
+            .expect("toolArgs JSON")
+    }
+
+    #[test]
+    fn acp_sparse_tool_updates_merge_by_call_identity_and_preserve_missing_content() {
+        let mut tracker = ExternalToolTracker::default();
+        let a_start = tracker.apply_event(
+            &acp_tool_event(json!({
+                "session_update": "tool_call",
+                "tool_call_id": "call-a",
+                "title": "$",
+                "name": "run_command",
+                "status": "in_progress",
+                "raw_input": {"command": "echo hi"},
+            })),
+            1,
+            100.0,
+        );
+        assert_eq!(a_start.len(), 1);
+        assert_eq!(a_start[0].0, "tool_start");
+        assert_eq!(a_start[0].1["roundNum"], 1);
+        assert_eq!(a_start[0].1["toolName"], "run_command");
+        assert_eq!(a_start[0].1["query"], "$ echo hi");
+        assert_eq!(args_json(&a_start[0].1), json!({"command": "echo hi"}));
+
+        // A later ACP tool_call without `name` infers its command name from
+        // `kind` + rawInput instead of falling back to external_tool.
+        let b_start = tracker.apply_event(
+            &acp_tool_event(json!({
+                "session_update": "tool_call",
+                "tool_call_id": "call-b",
+                "title": "$",
+                "kind": "execute",
+                "status": "in_progress",
+                "raw_input": {"command": "true"},
+            })),
+            1,
+            101.0,
+        );
+        assert_eq!(b_start[0].0, "tool_start");
+        assert_eq!(b_start[0].1["roundNum"], 2);
+        assert_eq!(b_start[0].1["toolName"], "run_command");
+        assert_eq!(b_start[0].1["query"], "$ true");
+
+        let a_progress = tracker.apply_event(
+            &acp_tool_event(json!({
+                "session_update": "tool_call_update",
+                "tool_call_id": "call-a",
+                "title": "$",
+                "status": "in_progress",
+            })),
+            1,
+            102.0,
+        );
+        assert_eq!(a_progress[0].0, "tool_progress");
+        assert_eq!(a_progress[0].1["roundNum"], 1);
+        assert_eq!(a_progress[0].1["toolName"], "run_command");
+        assert_eq!(a_progress[0].1["query"], "$ echo hi");
+        assert_eq!(args_json(&a_progress[0].1), json!({"command": "echo hi"}));
+        assert_eq!(a_progress[0].1["status"], "searching");
+
+        let b_complete = tracker.apply_event(
+            &acp_tool_event(json!({
+                "session_update": "tool_call_update",
+                "tool_call_id": "call-b",
+                "title": "$",
+                "status": "completed",
+            })),
+            1,
+            103.0,
+        );
+        assert_eq!(b_complete[0].0, "tool_complete");
+        assert_eq!(b_complete[0].1["roundNum"], 2);
+        assert_eq!(b_complete[0].1["toolName"], "run_command");
+        assert_eq!(b_complete[0].1["query"], "$ true");
+        assert_eq!(args_json(&b_complete[0].1), json!({"command": "true"}));
+        assert_eq!(b_complete[0].1["toolContent"], "");
+        assert_eq!(b_complete[0].1["status"], "done");
+
+        let a_complete = tracker.apply_event(
+            &acp_tool_event(json!({
+                "session_update": "tool_call_update",
+                "tool_call_id": "call-a",
+                "title": "$",
+                "status": "completed",
+                "content": [{"type": "content", "content": {"type": "text", "text": "hi\n"}}],
+                "raw_output": {"output": "hi\n", "isError": false},
+            })),
+            1,
+            104.0,
+        );
+        assert_eq!(a_complete[0].0, "tool_complete");
+        assert_eq!(a_complete[0].1["roundNum"], 1);
+        assert_eq!(a_complete[0].1["toolName"], "run_command");
+        assert_eq!(a_complete[0].1["query"], "$ echo hi");
+        assert_eq!(args_json(&a_complete[0].1), json!({"command": "echo hi"}));
+        assert_eq!(a_complete[0].1["toolContent"], "hi\n");
+
+        let minimal_start = tracker.apply_event(
+            &acp_tool_event(json!({
+                "session_update": "tool_call",
+                "tool_call_id": "call-minimal",
+                "title": "$",
+                "status": "in_progress",
+                "raw_input": {"command": "echo minimal"},
+            })),
+            1,
+            105.0,
+        );
+        assert_eq!(minimal_start[0].0, "tool_start");
+        assert_eq!(minimal_start[0].1["toolName"], "run_command");
+        assert_eq!(minimal_start[0].1["query"], "$ echo minimal");
+        assert_eq!(tracker.calls.len(), 3);
+    }
+
+    #[test]
+    fn acp_sparse_tool_updates_preserve_earlier_content_and_clean_reused_call_ids() {
+        let mut tracker = ExternalToolTracker::default();
+        let partial_start = tracker.apply_event(
+            &acp_tool_event(json!({
+                "session_update": "tool_call",
+                "tool_call_id": "call-reuse",
+                "title": "$",
+                "name": "run_command",
+                "status": "in_progress",
+                "raw_input": {"command": "echo partial"},
+            })),
+            1,
+            200.0,
+        );
+        let first_round = partial_start[0].1["roundNum"].as_i64().unwrap();
+        let partial = tracker.apply_event(
+            &acp_tool_event(json!({
+                "session_update": "tool_call_update",
+                "tool_call_id": "call-reuse",
+                "title": "$",
+                "status": "in_progress",
+                "content": [{"type": "content", "content": {"type": "text", "text": "partial\n"}}],
+            })),
+            1,
+            201.0,
+        );
+        assert_eq!(partial[0].0, "tool_progress");
+        let complete = tracker.apply_event(
+            &acp_tool_event(json!({
+                "session_update": "tool_call_update",
+                "tool_call_id": "call-reuse",
+                "title": "$",
+                "status": "completed",
+            })),
+            1,
+            202.0,
+        );
+        assert_eq!(complete[0].1["toolName"], "run_command");
+        assert_eq!(complete[0].1["toolContent"], "partial\n");
+
+        // Reusing the same toolCallId starts a fresh occurrence with its own
+        // round, name, arguments and result; stale state is replaced.
+        let reused = tracker.apply_event(
+            &acp_tool_event(json!({
+                "session_update": "tool_call",
+                "tool_call_id": "call-reuse",
+                "title": "$",
+                "name": "read_file",
+                "status": "in_progress",
+                "raw_input": {"path": "AGENTS.md"},
+            })),
+            1,
+            203.0,
+        );
+        assert_eq!(reused[0].0, "tool_start");
+        let second_round = reused[0].1["roundNum"].as_i64().unwrap();
+        assert_ne!(second_round, first_round);
+        assert_eq!(reused[0].1["toolName"], "read_file");
+        assert!(reused[0].1["query"].as_str().unwrap().contains("AGENTS.md"));
+        assert_eq!(args_json(&reused[0].1), json!({"path": "AGENTS.md"}));
+        assert!(!reused[0].1.to_string().contains("partial"));
+
+        let sparse_progress = tracker.apply_event(
+            &acp_tool_event(json!({
+                "session_update": "tool_call_update",
+                "tool_call_id": "call-reuse",
+                "title": "$",
+                "status": "in_progress",
+            })),
+            1,
+            204.0,
+        );
+        assert_eq!(sparse_progress[0].0, "tool_progress");
+        assert_eq!(sparse_progress[0].1["roundNum"], second_round);
+        assert_eq!(sparse_progress[0].1["toolName"], "read_file");
+        assert!(sparse_progress[0].1["query"]
+            .as_str()
+            .unwrap()
+            .contains("AGENTS.md"));
+
+        let reused_complete = tracker.apply_event(
+            &acp_tool_event(json!({
+                "session_update": "tool_call_update",
+                "tool_call_id": "call-reuse",
+                "title": "$",
+                "status": "completed",
+                "content": [{"type": "content", "content": {"type": "text", "text": "second\n"}}],
+            })),
+            1,
+            205.0,
+        );
+        assert_eq!(reused_complete[0].0, "tool_complete");
+        assert_eq!(reused_complete[0].1["toolName"], "read_file");
+        assert_eq!(reused_complete[0].1["toolContent"], "second\n");
+        assert_eq!(
+            args_json(&reused_complete[0].1),
+            json!({"path": "AGENTS.md"})
+        );
+        assert!(!reused_complete[0].1.to_string().contains("partial"));
+
+        tracker.clear();
+        assert!(tracker.calls.is_empty());
+        assert!(tracker.rounds.is_empty());
     }
 }

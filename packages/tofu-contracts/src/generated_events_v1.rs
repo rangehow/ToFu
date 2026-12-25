@@ -3303,6 +3303,12 @@ pub struct ToolProgressEvent {
     /// (optional) tool name (stream/batch frames)
     #[serde(rename = "toolName", default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    /// (optional) serialized tool arguments (producer presentation evidence)
+    #[serde(rename = "toolArgs", default, skip_serializing_if = "Option::is_none")]
+    pub tool_args: Option<String>,
+    /// (optional) display title fallback
+    #[serde(rename = "title", default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// (optional) heartbeat-reported elapsed seconds
     #[serde(rename = "elapsed", default, skip_serializing_if = "Option::is_none")]
     pub elapsed: Option<i64>,
@@ -3599,6 +3605,9 @@ pub struct ToolResultEvent {
     /// canonical tool name
     #[serde(rename = "toolName", default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    /// serialized tool arguments (producer presentation evidence)
+    #[serde(rename = "toolArgs", default, skip_serializing_if = "Option::is_none")]
+    pub tool_args: Option<String>,
     /// list of {toolName,title,snippet,source}
     #[serde(rename = "results")]
     pub results: Vec<serde_json::Value>,
@@ -3811,6 +3820,12 @@ pub struct ToolCompleteEvent {
     /// canonical tool name
     #[serde(rename = "toolName")]
     pub tool_name: String,
+    /// serialized tool arguments (producer presentation evidence)
+    #[serde(rename = "toolArgs", default, skip_serializing_if = "Option::is_none")]
+    pub tool_args: Option<String>,
+    /// bounded display query
+    #[serde(rename = "query", default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
     /// final model-visible tool result
     #[serde(rename = "toolContent")]
     pub tool_content: String,

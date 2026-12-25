@@ -37,6 +37,8 @@
   "tStart": 1.5,
   "taskId": "s",
   "terminalReason": "s",
+  "title": "s",
+  "toolArgs": "s",
   "toolCallId": "s",
   "toolName": "s",
   "truncated": true,

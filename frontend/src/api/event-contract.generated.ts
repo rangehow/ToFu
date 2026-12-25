@@ -953,6 +953,10 @@ export interface ToolProgressEvent {
   _repaired?: Record<string, unknown>;
   /** (optional) tool name (stream/batch frames) */
   toolName?: string;
+  /** (optional) serialized tool arguments (producer presentation evidence) */
+  toolArgs?: string;
+  /** (optional) display title fallback */
+  title?: string;
   /** (optional) heartbeat-reported elapsed seconds */
   elapsed?: number;
   /** (optional) stream-chunk payload contract tag (tool_runtime/progress, e.g. 'tofu.tool-progress/v1') */
@@ -1087,6 +1091,8 @@ export interface ToolResultEvent {
   toolCallId?: string;
   /** canonical tool name */
   toolName?: string;
+  /** serialized tool arguments (producer presentation evidence) */
+  toolArgs?: string;
   /** list of {toolName,title,snippet,source} */
   results: unknown[];
   /** (optional) Turn-scoped grounded evidence snapshot {version:1, sources:[...], media:[...]} emitted by dual-channel tools */
@@ -1176,6 +1182,10 @@ export interface ToolCompleteEvent {
   toolCallId: string;
   /** canonical tool name */
   toolName: string;
+  /** serialized tool arguments (producer presentation evidence) */
+  toolArgs?: string;
+  /** bounded display query */
+  query?: string;
   /** final model-visible tool result */
   toolContent: string;
   /** (optional) exact {taskId, roundNum, turn} persisted evidence address */

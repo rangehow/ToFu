@@ -21,6 +21,8 @@
 //! Assistant (model) output is not rewritten in the loop; its durable copies
 //! are redacted by the storage write seam (`StorageV2Client::command`), which
 //! the production `DurableStore` adapter goes through.
+//! Live event mirrors bypass that storage seam and are redacted by
+//! `ports::RedactingEventSink` at the `EventSink` publication boundary.
 //!
 //! Owner model-routing keys join the known set through
 //! `tofu_storage_client::ModelRoutingKnownSecrets` (the storage client's
@@ -258,5 +260,38 @@ mod tests {
             "[redacted credential: B] [redacted credential: A]"
         );
         assert_eq!(ExactValueRedactor::default().redact("abcdefgh"), "abcdefgh");
+    }
+
+    #[test]
+    fn redacting_event_sink_scrubs_tool_progress_and_tool_event_fields() {
+        use super::super::ports::{EventSink, RedactingEventSink};
+        use std::sync::Mutex;
+
+        struct Capture(Mutex<Vec<Value>>);
+        impl EventSink for Capture {
+            fn publish(&self, event: &Value) {
+                self.0.lock().unwrap().push(event.clone());
+            }
+        }
+
+        const SECRET: &str = "sk-progress-0123456789abcdef";
+        let redactor = ExactValueRedactor::new([("api_key", SECRET)]);
+        let sink = Capture(Mutex::new(Vec::new()));
+        let boundary = RedactingEventSink::new(&sink, &redactor, 7);
+        boundary.publish(&json!({
+            "type": "tool_progress",
+            "roundNum": 1,
+            "toolCallId": "call-progress",
+            "toolName": "run_command",
+            "query": format!("$ echo {SECRET}"),
+            "toolArgs": format!(r#"{{"command":"echo {SECRET}"}}"#),
+            "title": format!("use {SECRET}"),
+            "results": [{"command": format!("echo {SECRET}")}],
+        }));
+        let published = sink.0.into_inner().unwrap();
+        assert_eq!(published.len(), 1);
+        let text = published[0].to_string();
+        assert!(!text.contains(SECRET), "live event leaked: {text}");
+        assert!(text.contains("[redacted credential: api_key]"), "{text}");
     }
 }

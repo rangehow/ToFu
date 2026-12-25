@@ -4,6 +4,7 @@ import { featureRegistry as runtimeScope } from '../feature-registry';
 import { _i18nLang, t } from '../i18n/index';
 import { escapeHtml, raw, safeHtml } from '../html-safety';
 import { providerIdentityLabel, resolveProviderIdentity } from '../core/provider-identity';
+import { providerMayCarryFreeTier } from '../core/model-free-policy';
 import { createMcpCommands } from '../features/settings/mcp-commands';
 import { createMcpToolSelection } from '../features/settings/mcp-tool-selection';
 import { captureMcpSettingsReads, refreshMcpSettingsAfterWrite } from '../features/settings/mcp-settings-reads';
@@ -2298,9 +2299,16 @@ function _mxFilterChip(providerId, active, value, label, count) {
 }
 
 /** 待确认 / 免费 / 已下线 state chips for a root row. */
-function _mxStateChips(entry) {
+function _mxStateChips(entry, providerId) {
   var out = '';
-  if (entry.offering && entry.offering.free_tier) {
+  var localCli = String(providerId || '').indexOf('local_cli:') === 0;
+  var mayCarryFree = typeof providerMayCarryFreeTier === 'function'
+    ? providerMayCarryFreeTier(providerId, localCli)
+    : (!localCli || providerId === 'local_cli:opencode');
+  var isFree = mayCarryFree && (entry.serviceTier
+    ? entry.serviceTier === 'free'
+    : Boolean(entry.offering && entry.offering.free_tier));
+  if (entry.offering && isFree) {
     out += '<span class="stg-mx-chip free">' + escapeHtml(t('modelPicker.freeBadge')) + '</span>';
   }
   if (entry.pending) {
@@ -2633,7 +2641,7 @@ function _renderMatrixRow(providerId, entry, id, rowPos, rowCount, credentials, 
         escapeHtml(id || '(unnamed)') + '</span>' +
       '</div>' +
       '<div class="stg-mx-badges">' +
-      _mxStateChips(entry) +
+      _mxStateChips(entry, providerId) +
       presetBadge +
       countBadge +
       '</div>' +

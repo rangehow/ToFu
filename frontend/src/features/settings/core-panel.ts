@@ -10,6 +10,7 @@
    ═══════════════════════════════════════════════════════════════════ */
 
 import { safeDeepClone } from '../../core/value-guards';
+import { providerMayCarryFreeTier } from '../../core/model-free-policy';
 import { featureRegistry } from '../../feature-registry';
 import {activateIndependentSettingsTab} from './tab-activation';
 import {syncAntigravityAccountTab} from './antigravity-card';
@@ -145,7 +146,9 @@ function getAllModels(): ProjectedModelEntry[] {
         offering.enabled === false || !suppliedOfferingIds.has(offering.offering_id)) return;
     const isLocalCli = localCliAccessIds.has(access.provider_access_id)
       || provider.provider_id.startsWith('local_cli:');
-    const isFree = Boolean(offering.free_tier) || freeDeploymentOfferingIds.has(offering.offering_id);
+    const isFree = providerMayCarryFreeTier(provider.provider_id, isLocalCli)
+      && (Boolean(offering.free_tier || offering.service_tier === 'free')
+        || freeDeploymentOfferingIds.has(offering.offering_id));
     const ref = offering.model || {};
     const official = offering.identity_state !== 'pending_identity'
       ? models.get((ref.creator_id || '') + '\0' + (ref.model_id || ''))

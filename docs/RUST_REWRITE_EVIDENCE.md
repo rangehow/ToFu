@@ -77,6 +77,12 @@ projection — process recovery reuses it, never a stripped sibling):
   instead of whole-document replacements. Storage authorities wake
   `conversation_watch` atomically inside `turn.event.record`, so the resident
   engine binds `NullEventSink` rather than writing duplicate wake records.
+- ACP / external-runtime ingress (`tofu-agent-runtime/src/acp.rs`,
+  `engine/serve/antigravity.rs`, `engine/serve/external_mcp_bridge.rs`):
+  `tool_call`/`tool_call_update` forward `rawInput`, `rawOutput`, and content
+  blocks; external and MCP-bridge events project a serialized `toolArgs` and
+  canonical display `query` (never a title-only `$` prompt), and terminal
+  events carry recorded output text.
 - Frontend: batch shells hide only when classified from preserved
   `toolArgs` (`execution-gateway.ts`, shared by the retained runtime
   sections); unknown/unclassifiable rows stay visible.

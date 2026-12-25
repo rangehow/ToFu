@@ -3295,6 +3295,7 @@
         "agentId": "(optional, swarm emissions) owning sub-agent id (see tool_start)",
         "toolCallId": "tool-call id",
         "toolName": "canonical tool name",
+        "toolArgs": "serialized tool arguments (producer presentation evidence)",
         "results": "list of {toolName,title,snippet,source}",
         "evidenceLedger": "(optional) Turn-scoped grounded evidence snapshot {version:1, sources:[...], media:[...]} emitted by dual-channel tools",
         "query": "display string",
@@ -3353,6 +3354,11 @@
         },
         {
           "name": "toolName",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "toolArgs",
           "kind": "str",
           "required": false
         },
@@ -3565,6 +3571,8 @@
         "roundNum": "round index",
         "toolCallId": "tool-call id",
         "toolName": "canonical tool name",
+        "toolArgs": "serialized tool arguments (producer presentation evidence)",
+        "query": "bounded display query",
         "toolContent": "final model-visible tool result",
         "inspectorRef": "(optional) exact {taskId, roundNum, turn} persisted evidence address",
         "toolModelContent": "(optional) bounded multimodal model receipt, separate from display text",
@@ -3613,6 +3621,16 @@
           "name": "toolName",
           "kind": "str",
           "required": true
+        },
+        {
+          "name": "toolArgs",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "query",
+          "kind": "str",
+          "required": false
         },
         {
           "name": "toolContent",

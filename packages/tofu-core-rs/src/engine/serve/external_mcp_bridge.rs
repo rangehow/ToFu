@@ -108,11 +108,13 @@ pub(super) enum ExternalMcpToolEvent {
     Started {
         tool_call_id: String,
         tool_name: String,
+        arguments: String,
         arguments_preview: String,
     },
     Completed {
         tool_call_id: String,
         tool_name: String,
+        arguments: String,
         arguments_preview: String,
         output: String,
         is_error: bool,
@@ -761,6 +763,7 @@ fn handle_tools_call(id: Value, params: &Value, state: &BridgeState) -> Value {
         cb(ExternalMcpToolEvent::Started {
             tool_call_id: tool_call_id.clone(),
             tool_name: name.to_owned(),
+            arguments: arguments_str.clone(),
             arguments_preview: arguments_preview.clone(),
         });
     }
@@ -768,7 +771,7 @@ fn handle_tools_call(id: Value, params: &Value, state: &BridgeState) -> Value {
     let call = ToolCall {
         id: tool_call_id.clone(),
         name: name.to_owned(),
-        arguments: arguments_str,
+        arguments: arguments_str.clone(),
     };
     let run = state.tool_port.run_in_round(&call, seq, &state.cancel);
     let (output, is_error) = match run {
@@ -785,6 +788,7 @@ fn handle_tools_call(id: Value, params: &Value, state: &BridgeState) -> Value {
         cb(ExternalMcpToolEvent::Completed {
             tool_call_id,
             tool_name: name.to_owned(),
+            arguments: arguments_str,
             arguments_preview,
             output: output.clone(),
             is_error,
@@ -1001,14 +1005,23 @@ mod tests {
         assert_eq!(tool_port.seen_calls.lock().unwrap().len(), 1);
         let evs = events.lock().unwrap();
         assert_eq!(evs.len(), 2);
-        assert!(matches!(evs[0], ExternalMcpToolEvent::Started { .. }));
-        assert!(matches!(
-            evs[1],
-            ExternalMcpToolEvent::Completed {
-                is_error: false,
-                ..
+        match &evs[0] {
+            ExternalMcpToolEvent::Started { arguments, .. } => {
+                assert_eq!(arguments, "{\"task\":\"verify bridge\"}");
             }
-        ));
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match &evs[1] {
+            ExternalMcpToolEvent::Completed {
+                arguments,
+                is_error,
+                ..
+            } => {
+                assert_eq!(arguments, "{\"task\":\"verify bridge\"}");
+                assert!(!is_error);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 
     #[test]

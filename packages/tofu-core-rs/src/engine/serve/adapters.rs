@@ -1995,6 +1995,7 @@ impl LiveProjection {
                                 "llmRound",
                                 "toolCallId",
                                 "toolName",
+                                "toolArgs",
                                 "results",
                                 "query",
                                 "status",

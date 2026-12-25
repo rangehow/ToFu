@@ -1700,16 +1700,23 @@ pub(super) fn run(
                 ExternalMcpToolEvent::Started {
                     tool_call_id,
                     tool_name,
+                    arguments,
                     arguments_preview,
                 } => {
                     let tool_rn = guard.tool_round_for(&tool_call_id);
+                    let query = tool_query_from_args(
+                        &tool_name,
+                        Some(arguments.as_str()),
+                        &arguments_preview,
+                    );
                     let start_fields = json!({
                         "origin": "tofu_tool",
                         "roundNum": tool_rn,
                         "llmRound": i64::from(bridge_round_num.saturating_sub(1)),
                         "toolCallId": tool_call_id,
                         "toolName": tool_name,
-                        "query": arguments_preview,
+                        "toolArgs": arguments,
+                        "query": query,
                         "status": "searching",
                         "tStart": now_ts,
                     });
@@ -1724,18 +1731,25 @@ pub(super) fn run(
                 ExternalMcpToolEvent::Completed {
                     tool_call_id,
                     tool_name,
+                    arguments,
                     arguments_preview,
                     output,
                     is_error,
                 } => {
                     let tool_rn = guard.tool_round_for(&tool_call_id);
+                    let query = tool_query_from_args(
+                        &tool_name,
+                        Some(arguments.as_str()),
+                        &arguments_preview,
+                    );
                     let complete_fields = json!({
                         "origin": "tofu_tool",
                         "roundNum": tool_rn,
                         "llmRound": i64::from(bridge_round_num.saturating_sub(1)),
                         "toolCallId": tool_call_id,
                         "toolName": tool_name,
-                        "query": arguments_preview,
+                        "toolArgs": arguments,
+                        "query": query,
                         "status": if is_error { "error" } else { "done" },
                         "toolContent": output,
                         "isError": is_error,
@@ -1814,6 +1828,8 @@ pub(super) fn run(
                     } else {
                         "searching"
                     };
+                    let tool_args = raw_tool_args(&event.payload);
+                    let query = tool_query_from_args(&tool_name, tool_args.as_deref(), title);
                     let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
                     let cid = raw_cid.map(str::to_owned).unwrap_or_else(|| {
                         format!("ext-r{round_num}-{}", guard.next_tool_round_num)
@@ -1822,16 +1838,19 @@ pub(super) fn run(
                     let tool_rn = guard.tool_round_for(&cid);
                     let now_ts = now_unix_ms() as f64;
                     if is_new {
-                        let start_fields = json!({
+                        let mut start_fields = json!({
                             "origin": "external_cli",
                             "roundNum": tool_rn,
                             "llmRound": i64::from(round_num.saturating_sub(1)),
                             "toolCallId": cid,
                             "toolName": tool_name,
-                            "query": title,
+                            "query": query,
                             "status": ui_status,
                             "tStart": now_ts,
                         });
+                        if let Some(args) = tool_args.as_deref() {
+                            start_fields["toolArgs"] = json!(args);
+                        }
                         match guard.emitter.emit("tool_start", start_fields) {
                             Ok(ev) => {
                                 if let Err(error) = store.record_events(std::slice::from_ref(&ev)) {
@@ -1850,15 +1869,18 @@ pub(super) fn run(
                             }
                         }
                     } else if !is_terminal {
-                        let progress_fields = json!({
+                        let mut progress_fields = json!({
                             "origin": "external_cli",
                             "roundNum": tool_rn,
                             "toolCallId": cid,
                             "toolName": tool_name,
-                            "query": title,
+                            "query": query,
                             "title": title,
                             "status": ui_status,
                         });
+                        if let Some(args) = tool_args.as_deref() {
+                            progress_fields["toolArgs"] = json!(args);
+                        }
                         match guard.emitter.emit("tool_progress", progress_fields) {
                             Ok(ev) => {
                                 if let Err(error) = store.record_events(std::slice::from_ref(&ev)) {
@@ -1878,23 +1900,22 @@ pub(super) fn run(
                         }
                     }
                     if is_terminal {
-                        let result_text = event.payload["output"]
-                            .as_str()
-                            .or_else(|| event.payload["result"].as_str())
-                            .or_else(|| event.payload["content"].as_str())
-                            .unwrap_or("");
-                        let complete_fields = json!({
+                        let result_text = external_tool_result_text(&event.payload);
+                        let mut complete_fields = json!({
                             "origin": "external_cli",
                             "roundNum": tool_rn,
                             "llmRound": i64::from(round_num.saturating_sub(1)),
                             "toolCallId": cid,
                             "toolName": tool_name,
-                            "query": title,
+                            "query": query,
                             "status": ui_status,
                             "toolContent": result_text,
                             "isError": is_error,
                             "tEnd": now_ts,
                         });
+                        if let Some(args) = tool_args.as_deref() {
+                            complete_fields["toolArgs"] = json!(args);
+                        }
                         match guard.emitter.emit("tool_complete", complete_fields) {
                             Ok(ev) => {
                                 if let Err(error) = store.record_events(std::slice::from_ref(&ev)) {
@@ -2320,6 +2341,86 @@ pub(super) fn run(
         }
     }
     Ok(ExternalRunOutcome::Settled(status, error, content))
+}
+
+fn raw_tool_args(payload: &Value) -> Option<String> {
+    let raw = payload
+        .get("raw_input")
+        .or_else(|| payload.get("rawInput"))
+        .or_else(|| payload.get("arguments"))
+        .or_else(|| payload.get("input"))
+        .or_else(|| payload.get("toolArgs"))?;
+    match raw {
+        Value::Null => None,
+        Value::String(text) if text.trim().is_empty() => None,
+        Value::String(text) => Some(text.clone()),
+        other => Some(other.to_string()),
+    }
+}
+
+fn tool_query_from_args(tool_name: &str, tool_args: Option<&str>, fallback: &str) -> String {
+    let Some(args) = tool_args else {
+        return fallback.to_owned();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(args) else {
+        return fallback.to_owned();
+    };
+    if !parsed.is_object() {
+        return fallback.to_owned();
+    }
+    let display = tofu_tasks::tool_display::format_tool_start(tool_name, &parsed);
+    if display.query.trim().is_empty() {
+        fallback.to_owned()
+    } else {
+        display.query
+    }
+}
+
+fn external_tool_result_text(payload: &Value) -> String {
+    for key in ["output", "result"] {
+        if let Some(text) = payload
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+        {
+            return text.to_owned();
+        }
+    }
+    if let Some(raw) = payload
+        .get("raw_output")
+        .or_else(|| payload.get("rawOutput"))
+    {
+        if let Some(text) = raw
+            .get("output")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+        {
+            return text.to_owned();
+        }
+        if let Some(text) = raw.as_str().filter(|text| !text.is_empty()) {
+            return text.to_owned();
+        }
+    }
+    match payload.get("content") {
+        Some(Value::String(text)) if !text.is_empty() => text.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| {
+                item.get("text")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                    .or_else(|| {
+                        item.get("content")
+                            .and_then(|inner| inner.get("text"))
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.is_empty())
+                    })
+                    .map(str::to_owned)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -3216,5 +3317,26 @@ done
         assert!(rpc_err.message.contains("code -32601"));
         assert_eq!(rpc_err.rpc_code, Some(-32601));
         assert!(!rpc_err.retryable);
+    }
+    #[test]
+    fn acp_tool_payload_projects_recorded_arguments_query_and_output() {
+        let payload = json!({
+            "tool_call_id": "tc-1",
+            "title": "$",
+            "name": "run_command",
+            "status": "completed",
+            "raw_input": {"command": "echo hi"},
+            "content": [{"type": "content", "content": {"type": "text", "text": "hi\n"}}],
+            "raw_output": {"output": "hi\n", "isError": false}
+        });
+        let args = raw_tool_args(&payload).expect("rawInput serializes");
+        assert_eq!(args, "{\"command\":\"echo hi\"}");
+        assert_eq!(
+            tool_query_from_args("run_command", Some(&args), "$"),
+            "$ echo hi"
+        );
+        assert_eq!(external_tool_result_text(&payload), "hi\n");
+        // ACP title-only prompt never replaces a recoverable native command.
+        assert_eq!(tool_query_from_args("external_tool", None, "$"), "$");
     }
 }

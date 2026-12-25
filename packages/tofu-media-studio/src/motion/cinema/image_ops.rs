@@ -1298,3 +1298,36 @@ pub fn transform_for_inspection(
     });
     Ok((bytes, meta))
 }
+
+/// Linearly blend two RGB images of matching size (`alpha = 0` → `a`, `1` → `b`).
+pub(super) fn blend_rgb(a: &RgbF32, b: &RgbF32, alpha: f32) -> RgbF32 {
+    let t = alpha.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    let mut out = RgbF32::zeros(b.width, b.height);
+    let len = a.data.len().min(b.data.len());
+    for i in 0..len {
+        out.data[i] = a.data[i] * inv + b.data[i] * t;
+    }
+    out
+}
+
+/// Uniformly scale RGB brightness in `[0, 1]` (used for fade-to-black transitions).
+pub(super) fn scale_rgb_brightness(src: &RgbF32, factor: f32) -> RgbF32 {
+    let f = factor.clamp(0.0, 1.0);
+    let mut out = src.clone();
+    for v in &mut out.data {
+        *v *= f;
+    }
+    out
+}
+
+/// Copy `src` onto `dst` at top-left offset `(ox, oy)`, clipping at canvas bounds.
+pub(super) fn blit_rgb(dst: &mut RgbF32, src: &RgbF32, ox: usize, oy: usize) {
+    let w = src.width.min(dst.width.saturating_sub(ox));
+    let h = src.height.min(dst.height.saturating_sub(oy));
+    for y in 0..h {
+        for x in 0..w {
+            dst.set(ox + x, oy + y, src.get(x, y));
+        }
+    }
+}

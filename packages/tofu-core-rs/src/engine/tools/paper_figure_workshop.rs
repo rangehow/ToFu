@@ -604,13 +604,11 @@ fn parse_dual_channel_verdict(
     })
 }
 
-/// Run the Dual-Channel Independent Multi-Model Visual Audit on ONE figure asset,
-/// returning its verified `DualChannelVisualConsensus` and persisting a tamper-proof
-/// SHA-256 receipt in `<receipt_root>/.tofu/figure_visual_audits.json`.
+/// Pure read-only Dual-Channel Independent Multi-Model Visual Evaluation for ONE figure
+/// asset (no receipt file mutation, safe to run concurrently across multiple figures).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_dual_channel_visual_audit_for_figure(
+fn evaluate_dual_channel_visual_audit_for_figure(
     ctx: &PaperPanelContext<'_>,
-    project_dir: &Path,
     asset_path: &Path,
     figure_label: Option<String>,
     category: &str,
@@ -895,6 +893,45 @@ pub(super) fn run_dual_channel_visual_audit_for_figure(
         pptx_rel_path,
         now_millis_studio(),
     );
+    Ok((consensus, entry))
+}
+
+/// Run the Dual-Channel Independent Multi-Model Visual Audit on ONE figure asset,
+/// returning its verified `DualChannelVisualConsensus` and persisting a tamper-proof
+/// SHA-256 receipt in `<receipt_root>/.tofu/figure_visual_audits.json`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_dual_channel_visual_audit_for_figure(
+    ctx: &PaperPanelContext<'_>,
+    project_dir: &Path,
+    asset_path: &Path,
+    figure_label: Option<String>,
+    category: &str,
+    caption_text: &str,
+    manuscript_excerpt: &str,
+    pack: &FigureExemplarPack,
+    exemplar_images: &[(String, PathBuf)],
+    requested_models: &[String],
+    excluded_models: &HashSet<String>,
+    jury_size: usize,
+    require_multi_family: bool,
+    pptx_rel_path: Option<String>,
+) -> Result<(DualChannelVisualConsensus, FigureVisualAuditReceiptEntry), String> {
+    let (consensus, entry) = evaluate_dual_channel_visual_audit_for_figure(
+        ctx,
+        asset_path,
+        figure_label,
+        category,
+        caption_text,
+        manuscript_excerpt,
+        pack,
+        exemplar_images,
+        requested_models,
+        excluded_models,
+        jury_size,
+        require_multi_family,
+        pptx_rel_path,
+    )?;
+    let receipt_root = figure_receipt_root_for(ctx.workspace, asset_path);
     persist_reviewed_figure(&receipt_root, asset_path, entry.clone())?;
     if project_dir != receipt_root && asset_path.starts_with(project_dir) {
         let mut proj_entry = entry.clone();
@@ -960,38 +997,71 @@ pub(super) fn run_manuscript_visual_figure_audit(
         2,
     );
 
+    // Evaluate all figures in parallel (pure read-only vision judge calls) and then
+    // persist SHA-256 receipts sequentially in deterministic figure order so shared
+    // `.tofu/figure_visual_audits.json` writes never race.
+    let audit_inputs: Vec<(PathBuf, String, String, &'static str, Option<String>)> = fig_paths
+        .iter()
+        .take(8)
+        .map(|fig_path| {
+            let rel_fig = rel_display(ctx.workspace, fig_path);
+            let stem = fig_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("fig");
+            let caption = extract_caption_near_graphic(&assembled_tex, stem);
+            let category = infer_category_from_name_and_caption(stem, &caption);
+            let pptx_cand = fig_path.with_extension("pptx");
+            let pptx_rel = pptx_cand
+                .is_file()
+                .then(|| rel_display(project_dir, &pptx_cand));
+            (fig_path.clone(), rel_fig, caption, category, pptx_rel)
+        })
+        .collect();
+
+    let eval_outcomes: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = audit_inputs
+            .iter()
+            .map(|(fig_path, rel_fig, caption, category, pptx_rel)| {
+                let pack_ref = &pack;
+                let ex_ref = &exemplar_imgs;
+                let req_ref = &requested_models;
+                let exc_ref = &excluded_models;
+                scope.spawn(move || {
+                    let res = evaluate_dual_channel_visual_audit_for_figure(
+                        ctx,
+                        fig_path,
+                        None,
+                        category,
+                        caption,
+                        manuscript_excerpt,
+                        pack_ref,
+                        ex_ref,
+                        req_ref,
+                        exc_ref,
+                        jury_size,
+                        require_multi,
+                        pptx_rel.clone(),
+                    );
+                    (fig_path.clone(), rel_fig.clone(), *category, res)
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+
     let mut results = Vec::new();
     let mut failed_figures = Vec::new();
-    for fig_path in fig_paths.iter().take(8) {
-        let rel_fig = rel_display(ctx.workspace, fig_path);
-        let stem = fig_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("fig");
-        let caption = extract_caption_near_graphic(&assembled_tex, stem);
-        let category = infer_category_from_name_and_caption(stem, &caption);
-        let pptx_cand = fig_path.with_extension("pptx");
-        let pptx_rel = pptx_cand
-            .is_file()
-            .then(|| rel_display(project_dir, &pptx_cand));
-
-        match run_dual_channel_visual_audit_for_figure(
-            ctx,
-            project_dir,
-            fig_path,
-            None,
-            category,
-            &caption,
-            manuscript_excerpt,
-            &pack,
-            &exemplar_imgs,
-            &requested_models,
-            &excluded_models,
-            jury_size,
-            require_multi,
-            pptx_rel,
-        ) {
-            Ok((consensus, _entry)) => {
+    for (fig_path, rel_fig, category, outcome) in eval_outcomes {
+        match outcome {
+            Ok((consensus, entry)) => {
+                let receipt_root = figure_receipt_root_for(ctx.workspace, &fig_path);
+                let _ = persist_reviewed_figure(&receipt_root, &fig_path, entry.clone());
+                if project_dir != receipt_root && fig_path.starts_with(project_dir) {
+                    let mut proj_entry = entry;
+                    proj_entry.asset_rel_path = rel_display(project_dir, &fig_path);
+                    let _ = upsert_visual_receipt_entry(project_dir, proj_entry);
+                }
                 if !consensus.passed {
                     failed_figures.push(format!(
                         "{rel_fig} (blind={:.1}, aesthetic={:.1}, faithful={:.1}, exemplar={:.1})",
@@ -1402,7 +1472,7 @@ pub(super) fn run_autonomous_figure_workshop(
             .unwrap_or_else(|| receipt_root.join("main.tex"));
         if target_tex.is_file() {
             let expanded = paper_studio::assemble_expanded_tex(&receipt_root, &target_tex);
-            manuscript_excerpt = expanded.chars().take(14_000).collect();
+            manuscript_excerpt = paper_studio::build_figure_grounded_excerpt(&expanded);
         }
     }
     if manuscript_excerpt.is_empty() {

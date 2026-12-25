@@ -1921,9 +1921,8 @@ impl Engine {
     /// prepared commit or a foreign raw writer always materializes; engine
     /// metadata roots (payload/history manifests and their segments) are never
     /// candidates; and a walk failure drops nothing. Dropped bytes stay carried
-    /// by the WAL frame of the transaction that staged them and by the history
-    /// segment that retires it, exactly like the superseded pages the online
-    /// collector reclaims after publication.
+    /// by the WAL frame and retiring history segment, matching online GC.
+    #[cfg(test)]
     pub(crate) fn drop_superseded_staged_payloads(&mut self) -> io::Result<usize> {
         let Some(Some(authority_state_root)) = self.state.authority_state_root else {
             return Ok(0);

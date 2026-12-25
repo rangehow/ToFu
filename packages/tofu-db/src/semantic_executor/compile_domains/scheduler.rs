@@ -165,7 +165,13 @@ fn scheduler_updates(
             continue;
         }
         if let Some(value) = payload.get(*field) {
-            if !value.is_string() && !value.is_null() {
+            if matches!(*field, "last_run" | "last_poll_at") {
+                if !value.is_string() {
+                    return Err(SemanticExecutionError::InvalidPayloadFence(format!(
+                        "scheduler.task.update: field {field} must be a string"
+                    )));
+                }
+            } else if !value.is_string() && !value.is_null() {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
             updates.insert((*field).to_owned(), value.clone());

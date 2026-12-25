@@ -26,7 +26,8 @@ const CINEMA_META_ROWS: Readonly<Record<string, readonly [string, string, string
   cinema_retime_clip: ["Retimed clip via dense optical flow", "Rebuilds even 24fps frames and self-verifies cadence.", "Cinema"],
   cinema_render_cutlist: ["Rendered versioned cinema cut-list", "Composites shots, ducked narration+BGM, subtitles, and A/V QA.", "Cinema"],
   cinema_mux_av: ["Muxed audio & subtitles onto video", "Attaches narration, ducked BGM, and captions onto MP4.", "Cinema"],
-  cinema_compare_versions: ["Rendered A/B version comparison", "Stacks previous vs current cuts with live motion bars.", "Cinema"],
+  cinema_compare_versions: ["Rendered A/B version comparison", "Composites previous vs current cuts (stacked or side-by-side) with optional audio and motion bars.", "Cinema"],
+  cinema_compose_showcase: ["Composed split-screen showcase video", "Streams Process-vs-Output split-screen panels, live video segments, HUD overlays, and audio.", "Cinema"],
   cinema_audio_analyze: ["Analyzed audio stem / cut sync", "Pure-Rust FFT/YIN analysis for key, BPM, and cut-to-onset sync.", "Audio"],
   cinema_score_render: ["Rendered cut-synced multi-bus score", "Assembles motion-audio-v2 stems with EQ, reverb, and loudnorm.", "Audio"],
   cinema_cost_quote: ["Quoted media generation cost", "Computes itemised USD cost, retry ceiling, and quote_hash.", "Budget"],
@@ -318,8 +319,21 @@ export function renderCinemaReceipt(
   }
 
   if (toolName === "cinema_cost_quote") {
-    rows.push(detailRow("Base estimate", `$${numStr(raw.base_total_usd, 4)} USD`, true));
-    rows.push(detailRow("Retry ceiling", `$${numStr(raw.retry_ceiling_usd, 4)} USD (${raw.retry_multiplier ?? 1.5}×)`, true));
+    const totalsByCur = asObj(raw.totals_by_currency);
+    const ceilingsByCur = asObj(raw.retry_ceilings_by_currency);
+    const hasCny = typeof totalsByCur.CNY === "number" && Number.isFinite(totalsByCur.CNY);
+    if (raw.usd_equivalent_known === false && hasCny) {
+      rows.push(detailRow("Base estimate", `¥${numStr(totalsByCur.CNY, 2)} CNY`, true));
+      if (typeof ceilingsByCur.CNY === "number") {
+        rows.push(detailRow("Retry ceiling", `¥${numStr(ceilingsByCur.CNY, 2)} CNY (${raw.retry_multiplier ?? 1.5}×)`, true));
+      }
+    } else {
+      rows.push(detailRow("Base estimate", `$${numStr(raw.base_total_usd, 4)} USD`, true));
+      rows.push(detailRow("Retry ceiling", `$${numStr(raw.retry_ceiling_usd, 4)} USD (${raw.retry_multiplier ?? 1.5}×)`, true));
+      if (hasCny) {
+        rows.push(detailRow("Native CNY", `¥${numStr(totalsByCur.CNY, 2)} CNY`, true));
+      }
+    }
     if (raw.budget_cap_usd != null) rows.push(detailRow("Budget cap", `$${numStr(raw.budget_cap_usd, 2)} USD`, true));
     if (raw.exceeds_budget_cap === true) rows.push(detailRow("Cap warning", "exceeds budget_cap_usd"));
     if (raw.pricing_known === false) rows.push(detailRow("Pricing", "unverified model — confirm provider rate"));
@@ -327,7 +341,11 @@ export function renderCinemaReceipt(
     const items = Array.isArray(raw.items)
       ? raw.items.map((it) => {
           const obj = asObj(it);
-          const sub = obj.subtotal_usd != null ? `$${numStr(obj.subtotal_usd, 4)}` : "待确认";
+          const sub = obj.subtotal_usd != null
+            ? `$${numStr(obj.subtotal_usd, 4)}`
+            : (obj.native_subtotal != null
+              ? `${obj.native_currency === "CNY" ? "¥" : ""}${numStr(obj.native_subtotal, 2)} ${obj.native_currency ?? ""}`.trim()
+              : "待确认");
           const dur = obj.duration_s != null ? ` · ${obj.duration_s}s` : "";
           return `${obj.creator_id ?? ""}/${obj.model_id ?? ""} ×${obj.count ?? 1}${dur} → ${sub}`;
         })
@@ -336,7 +354,10 @@ export function renderCinemaReceipt(
       ? raw.cheaper_alternatives.map((a) => {
           const obj = asObj(a);
           const alt = asObj(obj.alternative);
-          return `${obj.for_model ?? ""} → ${alt.creator_id ?? ""}/${alt.model_id ?? ""} ($${alt.unit_price_usd ?? "?"}/${alt.unit ?? "unit"})`;
+          const priceStr = alt.unit_price_usd != null
+            ? `$${alt.unit_price_usd}`
+            : (alt.unit_price != null ? `${alt.currency === "CNY" ? "¥" : ""}${alt.unit_price} ${alt.currency ?? ""}`.trim() : "?");
+          return `${obj.for_model ?? ""} → ${alt.creator_id ?? ""}/${alt.model_id ?? ""} (${priceStr}/${alt.unit ?? "unit"})`;
         })
       : [];
     return rows.join("")
@@ -439,9 +460,10 @@ export function renderCinemaReceipt(
     return video + qaStrip + sheet + rows.join("") + dlBar;
   }
 
-  if (toolName === "cinema_render_cutlist" || toolName === "cinema_compare_versions" || toolName === "cinema_mux_av") {
+  if (toolName === "cinema_render_cutlist" || toolName === "cinema_compare_versions" || toolName === "cinema_compose_showcase" || toolName === "cinema_mux_av") {
     if (raw.version != null) rows.push(detailRow("Cut version", `v${raw.version}`, true));
     if (raw.shots != null) rows.push(detailRow("Shots", raw.shots, true));
+    if (raw.segments != null) rows.push(detailRow("Segments", raw.segments, true));
     if (raw.total_frames != null) rows.push(detailRow("Duration", `${raw.total_frames}f (${numStr(raw.duration_s, 2, "s")})`, true));
     if (raw.output_path) rows.push(detailRow("Output", raw.output_path, true));
     if (raw.subtitle_vtt_path) rows.push(detailRow("Subtitles", raw.subtitle_vtt_path, true));
@@ -449,7 +471,9 @@ export function renderCinemaReceipt(
     const avQa = asObj(raw.av_qa);
     const caption = toolName === "cinema_compare_versions"
       ? "A/B Version Comparison"
-      : (toolName === "cinema_mux_av" ? `A/V Master: ${baseName(strVal(raw.output_path))}` : `Cut v${raw.version ?? 1}`);
+      : (toolName === "cinema_compose_showcase"
+        ? `Showcase: ${baseName(strVal(raw.output_path))}`
+        : (toolName === "cinema_mux_av" ? `A/V Master: ${baseName(strVal(raw.output_path))}` : `Cut v${raw.version ?? 1}`));
     const video = renderMediaPreview(
       ports,
       raw.output_path,

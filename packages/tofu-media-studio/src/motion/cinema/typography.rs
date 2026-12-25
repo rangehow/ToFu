@@ -208,6 +208,20 @@ pub fn build_curved_title_html(
     spec: &CurvedTitleSpec,
     arc_y: &dyn Fn(f64) -> f64,
 ) -> String {
+    build_curved_title_html_styled(width, height, spec, arc_y, None, None, None)
+}
+
+/// Styled variant of [`build_curved_title_html`] allowing per-shot ink color,
+/// shadow alpha, and interpolated scale overrides across multi-shot title spans.
+pub fn build_curved_title_html_styled(
+    width: usize,
+    height: usize,
+    spec: &CurvedTitleSpec,
+    arc_y: &dyn Fn(f64) -> f64,
+    color_override: Option<[f32; 3]>,
+    shadow_alpha_override: Option<f32>,
+    scale_override: Option<f64>,
+) -> String {
     let max_slope = spec.max_tilt_slope.clamp(0.0, 0.5) as f64;
     let x_pad = (width as f64 * 0.08).round() as usize;
     let x_start = x_pad.min(width.saturating_sub(2));
@@ -245,10 +259,19 @@ pub fn build_curved_title_html(
         x = (x + step).min(x_end - 1);
     }
 
-    let font_px = ((spec.scale.max(2) as f64) * 9.5).clamp(26.0, 128.0);
-    let fill = rgb_f32_to_css(spec.color_rgb);
-    let shadow_a = spec.shadow_alpha.clamp(0.0, 1.0);
+    let eff_scale = scale_override.unwrap_or_else(|| spec.scale.max(2) as f64);
+    let font_px = (eff_scale * 9.5).clamp(26.0, 128.0);
+    let fill = rgb_f32_to_css(color_override.unwrap_or(spec.color_rgb));
+    let shadow_a = shadow_alpha_override
+        .unwrap_or(spec.shadow_alpha)
+        .clamp(0.0, 1.0);
     let safe_text = html_escape(spec.text.trim(), true);
+    let font_family = spec
+        .font_family
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(CJK_LATIN_FONT_STACK);
 
     format!(
         r##"<!doctype html><html><head><meta charset="utf-8"><style>
@@ -262,7 +285,7 @@ html,body{{width:{width}px;height:{height}px;background:transparent;overflow:hid
       <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="rgba(0,0,0,{shadow_a:.2})"/>
     </filter>
   </defs>
-  <text fill="{fill}" font-family="{CJK_LATIN_FONT_STACK}" font-size="{font_px:.1}px" font-weight="700" letter-spacing="0.04em" filter="url(#tofuTitleShadow)">
+  <text fill="{fill}" font-family="{font_family}" font-size="{font_px:.1}px" font-weight="700" letter-spacing="0.04em" filter="url(#tofuTitleShadow)">
     <textPath href="#tofuTitleArc" startOffset="50%" text-anchor="middle">{safe_text}</textPath>
   </text>
 </svg>

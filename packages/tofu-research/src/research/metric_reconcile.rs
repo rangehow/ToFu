@@ -106,6 +106,8 @@ pub struct FourWayReconciliationAudit {
     pub ungrounded_abstract_metrics: Vec<String>,
     #[serde(default)]
     pub figure_drift_findings: Vec<FigureDriftFinding>,
+    #[serde(default)]
+    pub cross_table_contradictions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_lock: Option<MetricsLockVerification>,
     #[serde(default)]
@@ -649,12 +651,184 @@ fn extract_block_ranges(tex: &str, env: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
+fn is_high_precision_empirical(tok: &DecimalToken) -> bool {
+    if tok.is_signed_delta || is_axis_tick_value(tok.value, tok.decimals) {
+        return false;
+    }
+    // Check both >=3-decimal ratios/scores (0.6367, 0.944) AND >=2-decimal percentages (53.64%, 54.91%).
+    tok.decimals >= 3 || (tok.is_percent && tok.decimals >= 2)
+}
+
+fn strip_cell_tex_formatting(cell: &str) -> String {
+    static RE_CMD: OnceLock<Regex> = OnceLock::new();
+    let re = RE_CMD.get_or_init(|| {
+        Regex::new(r"\\(?:textbf|textit|emph|texttt|textsc|mathrm|mathbf|color|rowcolor)\*?(?:\[[^\]]*\])?\{([^{}]*)\}")
+            .expect("cell fmt regex")
+    });
+    let mut s = cell.to_string();
+    for _ in 0..3 {
+        let next = re.replace_all(&s, "$1").into_owned();
+        if next == s {
+            break;
+        }
+        s = next;
+    }
+    s.replace(['$', '{', '}', '\\', '~'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn normalize_arm_label(raw: &str) -> String {
+    let cleaned = strip_cell_tex_formatting(raw).to_ascii_lowercase();
+    let trimmed = cleaned
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_string();
+    // Require a specific named method/arm key (>= 6 chars and containing a hyphen,
+    // digit, or multi-word identifier) so generic row labels like "Ours", "Mean",
+    // "Baseline", or "Total" never cross-match across distinct benchmarks.
+    let has_specific_marker = trimmed.contains('-')
+        || trimmed.contains('_')
+        || trimmed.chars().any(|c| c.is_ascii_digit())
+        || trimmed.split_whitespace().count() >= 2;
+    if trimmed.len() >= 6 && has_specific_marker {
+        trimmed
+    } else {
+        String::new()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ParsedTableRow {
+    arm_key: String,
+    header_sig: Vec<String>,
+    pct_values: Vec<DecimalToken>,
+}
+
+fn extract_table_rows_with_headers(tex_segment: &str) -> Vec<ParsedTableRow> {
+    let mut tab_ranges = extract_block_ranges(tex_segment, "tabular");
+    tab_ranges.extend(extract_block_ranges(tex_segment, "tabularx"));
+    tab_ranges.extend(extract_block_ranges(tex_segment, "tabular*"));
+    tab_ranges.sort_by_key(|r| r.0);
+
+    let mut out = Vec::new();
+    for (s, e) in tab_ranges {
+        let block = &tex_segment[s..e];
+        let mut header_tokens: Vec<String> = Vec::new();
+        let mut seen_midrule = false;
+        for raw_row in block.split(r"\\") {
+            let trimmed = raw_row.trim();
+            if trimmed.contains("\\midrule") {
+                seen_midrule = true;
+            }
+            if !trimmed.contains('&') {
+                continue;
+            }
+            let cells: Vec<&str> = trimmed.split('&').collect();
+            if !seen_midrule {
+                let hdr: Vec<String> = cells
+                    .iter()
+                    .skip(1)
+                    .map(|c| {
+                        strip_cell_tex_formatting(c)
+                            .to_ascii_lowercase()
+                            .chars()
+                            .filter(|ch| ch.is_ascii_alphanumeric())
+                            .collect::<String>()
+                    })
+                    .filter(|t| t.len() >= 3)
+                    .collect();
+                if !hdr.is_empty() {
+                    header_tokens = hdr;
+                }
+                continue;
+            }
+            let arm_key = normalize_arm_label(cells[0]);
+            if arm_key.is_empty() || header_tokens.len() < 2 {
+                continue;
+            }
+            let mut pct_values = Vec::new();
+            for cell in cells.iter().skip(1) {
+                let toks = extract_empirical_decimals(cell, 2);
+                if let Some(tok) = toks
+                    .into_iter()
+                    .find(|t| t.is_percent && !t.is_signed_delta)
+                {
+                    pct_values.push(tok);
+                }
+            }
+            if pct_values.len() >= 2 {
+                out.push(ParsedTableRow {
+                    arm_key,
+                    header_sig: header_tokens.clone(),
+                    pct_values,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Detect direct contradictions between a main-body table and an appendix table reporting
+/// the exact same specific method-arm key under the exact same column-header schema
+/// (e.g. Table 1 vs Table A10 reporting conflicting 2-decimal percentages for `CS-b512`).
+fn detect_main_vs_appendix_table_contradictions(cleaned_tex: &str) -> Vec<String> {
+    let Some(app_idx) = cleaned_tex
+        .find("\\appendix")
+        .or_else(|| cleaned_tex.find("\\begin{appendix}"))
+    else {
+        return Vec::new();
+    };
+    let main_rows = extract_table_rows_with_headers(&cleaned_tex[..app_idx]);
+    let app_rows = extract_table_rows_with_headers(&cleaned_tex[app_idx..]);
+    if main_rows.is_empty() || app_rows.is_empty() {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    for mr in &main_rows {
+        for ar in &app_rows {
+            if mr.arm_key != ar.arm_key || mr.header_sig != ar.header_sig {
+                continue;
+            }
+            if mr.pct_values.len() != ar.pct_values.len() {
+                continue;
+            }
+            let mut diffs = Vec::new();
+            for (idx, (m_tok, a_tok)) in mr.pct_values.iter().zip(ar.pct_values.iter()).enumerate()
+            {
+                let tol = m_tok.rounding_eps().max(a_tok.rounding_eps()) * 2.0;
+                if (m_tok.value - a_tok.value).abs() > tol {
+                    diffs.push(format!("col{}: {} vs {}", idx + 1, m_tok.raw, a_tok.raw));
+                }
+            }
+            if !diffs.is_empty() {
+                let msg = format!(
+                    "reconcile.cross_table_contradiction: arm '{}' has identical table schema in Main Body and Appendix but conflicting values ({})",
+                    mr.arm_key,
+                    diffs.join(", ")
+                );
+                if !findings.contains(&msg) {
+                    findings.push(msg);
+                }
+            }
+        }
+    }
+    findings
+}
+
 fn is_axis_tick_value(v: f64, decimals: u32) -> bool {
     // Standard uniform axis ticks like 0.0, 0.00, 0.2, 0.25, 0.5, 0.50, 0.75, 1.0, 1.00, 0.1..0.9
     if decimals <= 2 {
         let scaled_100 = (v.abs() * 100.0).round();
         if (v.abs() * 100.0 - scaled_100).abs() < 1e-6 {
             let n = scaled_100 as i64;
+            if n <= 100 && (n % 5 == 0) {
+                return true;
+            }
+        }
+        // Standard integer percentage ticks like 0.00%, 25.00%, 50.00%, 75.00%, 100.00%
+        if (v.abs() - v.abs().round()).abs() < 1e-6 {
+            let n = v.abs().round() as i64;
             if n <= 100 && (n % 5 == 0) {
                 return true;
             }
@@ -750,11 +924,11 @@ pub fn reconcile_manuscript_four_way(
     let mut blocking_errors = Vec::new();
     let mut warnings = Vec::new();
 
-    // Check A: Every high-precision (>=3 decimals, e.g. 0.6367, 0.9444, 0.1639) non-delta metric in Abstract
+    // Check A: Every high-precision empirical metric in Abstract (>=3 decimals OR >=2-decimal %)
     // must be grounded in Body prose, Tables, or source JSONs.
     let mut ungrounded_abstract = Vec::new();
     for tok in &abstract_metrics {
-        if tok.decimals < 3 || tok.is_signed_delta || is_axis_tick_value(tok.value, tok.decimals) {
+        if !is_high_precision_empirical(tok) {
             continue;
         }
         let found = grounding_pool.iter().any(|&v| tok.matches_value(v));
@@ -777,11 +951,11 @@ pub fn reconcile_manuscript_four_way(
     }
     let mut figure_drift_findings = Vec::new();
     for (fig_path, fig_text) in figure_pdf_texts {
-        // High-precision figure annotations (>= 3 decimals, e.g. 0.637, 0.944, 0.164) must match manuscript/source
-        let fig_toks = extract_empirical_decimals(fig_text, 3);
+        // High-precision figure annotations (>=3 decimals OR >=2-decimal %) must match manuscript/source
+        let fig_toks = extract_empirical_decimals(fig_text, 2);
         let mut ungrounded = Vec::new();
         for tok in &fig_toks {
-            if tok.is_signed_delta || is_axis_tick_value(tok.value, tok.decimals) {
+            if !is_high_precision_empirical(tok) {
                 continue;
             }
             let found = fig_grounding.iter().any(|&v| tok.matches_value(v));
@@ -802,7 +976,13 @@ pub fn reconcile_manuscript_four_way(
         }
     }
 
-    // Check C: Metrics lock freshness (blocking when `.tofu/metrics_lock.json` is present & stale).
+    // Check C: Main-Body vs Appendix exact-schema table contradiction check (blocks silent drift).
+    let cross_table_contradictions = detect_main_vs_appendix_table_contradictions(&cleaned);
+    for contradiction in &cross_table_contradictions {
+        blocking_errors.push(contradiction.clone());
+    }
+
+    // Check D: Metrics lock freshness (blocking when `.tofu/metrics_lock.json` is present & stale).
     if let Some(ref lock) = metrics_lock {
         if lock.present && !lock.fresh {
             blocking_errors.push(format!(
@@ -823,6 +1003,7 @@ pub fn reconcile_manuscript_four_way(
         source_value_count: source_values.len(),
         ungrounded_abstract_metrics: ungrounded_abstract,
         figure_drift_findings,
+        cross_table_contradictions,
         metrics_lock,
         blocking_errors,
         warnings,
@@ -1050,5 +1231,37 @@ Our method reaches 0.6367 EM on HotpotQA-2k.
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn catches_two_decimal_percent_drift_and_main_vs_appendix_table_contradiction() {
+        let tex = r#"
+\begin{abstract}
+ConvergeStop-b512 reaches 53.64\% pooled accuracy and 59.12\% on stale split.
+\end{abstract}
+\section{Experiments}
+\begin{tabular}{lccc}
+Method & Qwen3-8B & Qwen3.5-9B & Gemma4-E4B \\
+\midrule
+CS-b512 & 53.64\% & 56.36\% & 54.55\% \\
+\end{tabular}
+\appendix
+\section{Shared Horizon-Closed Audit}
+\begin{tabular}{lccc}
+Method & Qwen3-8B & Qwen3.5-9B & Gemma4-E4B \\
+\midrule
+CS-b512 & 54.55\% & 57.82\% & 54.91\% \\
+\end{tabular}
+"#;
+        let audit = reconcile_manuscript_four_way(tex, &[], &[], None);
+        assert!(!audit.passed);
+        assert!(audit
+            .ungrounded_abstract_metrics
+            .iter()
+            .any(|v| v.starts_with("59.12")));
+        assert_eq!(audit.cross_table_contradictions.len(), 1);
+        assert!(audit.cross_table_contradictions[0].contains("cs-b512"));
+        assert!(audit.cross_table_contradictions[0].contains("53.64"));
+        assert!(audit.cross_table_contradictions[0].contains("54.55"));
     }
 }

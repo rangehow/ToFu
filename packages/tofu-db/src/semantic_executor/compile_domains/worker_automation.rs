@@ -352,16 +352,53 @@ pub(in super::super) fn compile_worker_job(
         }
         Ok(user_id)
     };
+    let optional_user_id = || -> Result<Option<u64>, SemanticExecutionError> {
+        match payload.get("user_id") {
+            None => Ok(None),
+            Some(_) => {
+                let uid = positive_identity(&payload, "user_id")?;
+                if admitted.request.owner_id != 0 && uid != admitted.request.owner_id {
+                    return Err(SemanticExecutionError::AuthorityScopeMismatch);
+                }
+                Ok(Some(uid))
+            }
+        }
+    };
     let (steps, result) = match admitted.operation.name {
         "worker_job.active.list" => {
             let owner = match payload.get("user_id") {
-                Some(Value::Null) => None,
-                Some(_) => Some(positive_identity(&payload, "user_id")?),
-                None => return Err(SemanticExecutionError::InvalidPayload),
+                Some(Value::Null) => {
+                    if admitted.request.owner_id != 0 {
+                        Some(admitted.request.owner_id)
+                    } else {
+                        None
+                    }
+                }
+                Some(_) => {
+                    let uid = positive_identity(&payload, "user_id").map_err(|_| {
+                        SemanticExecutionError::InvalidPayloadFence(
+                            "worker_job.active.list: invalid field user_id".to_owned(),
+                        )
+                    })?;
+                    if admitted.request.owner_id != 0 && uid != admitted.request.owner_id {
+                        return Err(SemanticExecutionError::AuthorityScopeMismatch);
+                    }
+                    Some(uid)
+                }
+                None => {
+                    return Err(SemanticExecutionError::InvalidPayloadFence(
+                        "worker_job.active.list: missing required field user_id".to_owned(),
+                    ))
+                }
             };
+            let task_kinds = worker_job_claim_kinds(&payload).map_err(|_| {
+                SemanticExecutionError::InvalidPayloadFence(
+                    "worker_job.active.list: invalid or missing field task_kinds".to_owned(),
+                )
+            })?;
             (
                 vec![TransactionIrStep::WorkerJobActiveList {
-                    task_kinds: worker_job_claim_kinds(&payload)?,
+                    task_kinds,
                     user_id: owner,
                     slot: 0,
                 }],
@@ -392,8 +429,11 @@ pub(in super::super) fn compile_worker_job(
                 || task_kind == tofu_contracts::integration_execution::JOB_KIND
                 || task_kind == tofu_contracts::assignment_publication::JOB_KIND
                 || task_kind == tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND
+                || task_id.starts_with(tofu_contracts::swarm_native_dispatch::WORKER_TASK_PREFIX)
                 || task_kind == tofu_contracts::router_report_notice::JOB_KIND
                 || task_id.starts_with(tofu_contracts::router_report_notice::RELAY_PREFIX)
+                || task_kind == crate::orchestration::text_role::TASK_KIND
+                || crate::orchestration::text_role::is_task_id(&task_id)
             {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
@@ -442,6 +482,7 @@ pub(in super::super) fn compile_worker_job(
         "worker_job.claim_horizon" => (
             vec![TransactionIrStep::WorkerJobClaimHorizon {
                 task_kinds: worker_job_claim_kinds(&payload)?,
+                user_id: optional_user_id()?,
                 slot: 0,
             }],
             TransactionIrResult::SlotOrLiteral {
@@ -461,6 +502,7 @@ pub(in super::super) fn compile_worker_job(
                     now_ms: now_ms()?,
                     lease_ms,
                     task_kinds,
+                    user_id: optional_user_id()?,
                     slot: 0,
                 }],
                 TransactionIrResult::SlotOrLiteral {
@@ -488,6 +530,7 @@ pub(in super::super) fn compile_worker_job(
                 != fields.len()
                     + usize::from(payload.contains_key("observed_wake_sequence"))
                     + usize::from(automation_clock)
+                    + usize::from(payload.contains_key("user_id"))
                 || fields.iter().any(|f| !payload.contains_key(*f))
             {
                 return Err(SemanticExecutionError::InvalidPayload);
@@ -525,6 +568,7 @@ pub(in super::super) fn compile_worker_job(
                         "observed_wake_sequence",
                         0,
                     )?,
+                    user_id: optional_user_id()?,
                     slot: 0,
                 }],
                 TransactionIrResult::SlotOrLiteral {
@@ -546,6 +590,7 @@ pub(in super::super) fn compile_worker_job(
                     now_ms: now_ms()?,
                     lease_ms,
                     replay_cursor: optional_nonnegative_integer(&payload, "replay_cursor", 0)?,
+                    user_id: optional_user_id()?,
                     slot: 0,
                 }],
                 TransactionIrResult::SlotOrLiteral {
@@ -560,6 +605,7 @@ pub(in super::super) fn compile_worker_job(
                 worker_id: worker_id()?,
                 fencing_token: positive_identity(&payload, "fencing_token")?,
                 now_ms: now_ms()?,
+                user_id: optional_user_id()?,
                 slot: 0,
             }],
             TransactionIrResult::SlotOrLiteral {
@@ -607,6 +653,7 @@ pub(in super::super) fn compile_worker_job(
                     result_ref: worker_job_optional_text(&payload, "result_ref", 1024)?,
                     replay_cursor: optional_nonnegative_integer(&payload, "replay_cursor", 0)?,
                     error_json,
+                    user_id: optional_user_id()?,
                     slot: 0,
                 }],
                 TransactionIrResult::SlotOrLiteral {

@@ -26,22 +26,25 @@ use serde_json::{json, Value};
 use super::anchor_lock::{
     screen_arc_y, solve_framing, AnchorMode, DetectedAnchor, FramingSolution, PlateLockRecord,
 };
-use super::cadence::{
-    decode_selected_video_frames, decode_video_frames, load_selected_frame_sequence, VideoFrames,
+use super::cadence::{decode_selected_video_frames, load_selected_frame_sequence, VideoFrames};
+pub use super::compare::{
+    compose_ab_comparison_frames, compose_ab_comparison_frames_with_options,
+    render_ab_comparison_video, render_ab_comparison_video_with_options, ComparisonAudioSource,
+    ComparisonFitMode, ComparisonLayout, ComparisonOptions,
 };
 use super::cutlist::{
     validate_cutlist, CinemaCutList, CreditWatermarkSpec, CurvedTitleSpec, CutShot, LowerThirdSpec,
-    ShotModality, ShotTransition,
+    ShotModality, ShotTransition, TitleInk,
 };
 use super::image_ops::{
-    apply_print_grade, compose_grid, draw_label, draw_line, draw_polyline, gaussian_blur_gray,
-    glyph_5x7, load_rgb_f32, resize_rgb, save_rgb_f32, warp_scale_offset, zoom_about, GrayF32,
-    RgbF32,
+    apply_print_grade, blend_rgb, compose_grid, draw_label, draw_line, draw_polyline,
+    gaussian_blur_gray, glyph_5x7, load_rgb_f32, resize_rgb, save_rgb_f32, scale_rgb_brightness,
+    warp_scale_offset, zoom_about, GrayF32, RgbF32,
 };
 use super::process_utils::UniqueTempFile;
 use super::score::{compute_audio_qa, load_audio_file, mix_narration_with_bgm, srt_to_vtt};
 use super::typography::{
-    build_credit_watermark_html, build_curved_title_html, build_lower_third_html,
+    build_credit_watermark_html, build_curved_title_html_styled, build_lower_third_html,
     build_subtitle_cue_html, rasterize_html_batch_default, HtmlBatchRasterizer, PreparedLayer,
     RgbaLayer,
 };
@@ -57,12 +60,17 @@ struct ShotArcModel {
     plate_h: usize,
     framing: FramingSolution,
     dc_offset: f64,
+    canvas_w: usize,
     canvas_h: usize,
     target_y: f64,
+    flip_x: bool,
 }
 
 impl ShotArcModel {
     fn from_lock(lock: Option<&PlateLockRecord>, cutlist: &CinemaCutList, shot: &CutShot) -> Self {
+        let eff_target_x = shot.target_x.unwrap_or(cutlist.target_x);
+        let eff_sag = shot.sag_target.unwrap_or(cutlist.sag_target);
+        let eff_max_scale = shot.max_scale.unwrap_or(cutlist.max_scale);
         if let Some(rec) = lock {
             let framing = solve_framing(
                 &rec.anchor,
@@ -70,10 +78,10 @@ impl ShotArcModel {
                 rec.height,
                 cutlist.width,
                 cutlist.height,
-                cutlist.target_x,
+                eff_target_x,
                 cutlist.target_y,
-                cutlist.sag_target,
-                cutlist.max_scale,
+                eff_sag,
+                eff_max_scale,
                 shot.dc_offset,
             );
             Self {
@@ -82,8 +90,10 @@ impl ShotArcModel {
                 plate_h: rec.height,
                 framing,
                 dc_offset: shot.dc_offset,
+                canvas_w: cutlist.width,
                 canvas_h: cutlist.height,
                 target_y: cutlist.target_y,
+                flip_x: shot.flip_x,
             }
         } else {
             let flat = DetectedAnchor {
@@ -91,7 +101,7 @@ impl ShotArcModel {
                 c: cutlist.target_y,
                 t: 0.0,
                 s: 0.0,
-                vertex_x: cutlist.target_x,
+                vertex_x: eff_target_x,
                 vertex_y: cutlist.target_y,
                 score: 1.0,
                 inliers: 1,
@@ -103,7 +113,7 @@ impl ShotArcModel {
                 offset_y: 0.0,
                 sag_screen: 0.0,
                 cover_scale: 1.0,
-                vertex_x: cutlist.target_x,
+                vertex_x: eff_target_x,
                 vertex_y: cutlist.target_y,
             };
             Self {
@@ -112,21 +122,26 @@ impl ShotArcModel {
                 plate_h: cutlist.height,
                 framing,
                 dc_offset: shot.dc_offset,
+                canvas_w: cutlist.width,
                 canvas_h: cutlist.height,
                 target_y: cutlist.target_y,
+                flip_x: shot.flip_x,
             }
         }
     }
 
-    fn y_at(&self, screen_x: f64, zoom_scale: f64, target_x: f64) -> f64 {
-        let ax = target_x * self.plate_w.max(1) as f64;
-        let _ = ax;
+    fn y_at(&self, screen_x: f64, zoom_scale: f64, _target_x: f64) -> f64 {
+        let sx = if self.flip_x {
+            self.canvas_w.saturating_sub(1) as f64 - screen_x
+        } else {
+            screen_x
+        };
         let base_y = screen_arc_y(
             &self.anchor,
             self.plate_w,
             self.plate_h,
             &self.framing,
-            screen_x,
+            sx,
             self.dc_offset,
         );
         let ay = self.target_y * self.canvas_h as f64;
@@ -483,14 +498,23 @@ impl FrameRate {
             .div_ceil(u128::from(ticks_per_second) * u128::from(self.den)) as usize
     }
 
-    fn ffmpeg_arg(self) -> String {
+    pub(super) fn ffmpeg_arg(self) -> String {
         format!("{}/{}", self.num, self.den)
     }
 }
 
+enum TitleLayerChoice {
+    Single(PreparedLayer),
+    AutoPair {
+        light: PreparedLayer,
+        dark: PreparedLayer,
+    },
+}
+
 struct PreRenderedOverlays {
     engine: &'static str,
-    title_layer: Option<PreparedLayer>,
+    /// Keyed by `(title_idx, shot_idx)` so multi-shot titles conform to each shot's real arc & ink.
+    title_layers: BTreeMap<(usize, usize), TitleLayerChoice>,
     credit_layer: Option<PreparedLayer>,
     lower_thirds: Vec<(LowerThirdSpec, PreparedLayer)>,
     subtitle_cues: Vec<(Range<usize>, PreparedLayer)>,
@@ -500,7 +524,7 @@ impl PreRenderedOverlays {
     fn empty() -> Self {
         Self {
             engine: "none",
-            title_layer: None,
+            title_layers: BTreeMap::new(),
             credit_layer: None,
             lower_thirds: Vec::new(),
             subtitle_cues: Vec::new(),
@@ -510,6 +534,58 @@ impl PreRenderedOverlays {
     fn has_vector_subtitles(&self) -> bool {
         !self.subtitle_cues.is_empty()
     }
+}
+
+const DEFAULT_DARK_INK_RGB: [f32; 3] = [0.10, 0.09, 0.08];
+
+fn sample_crest_band_luma(img: &RgbF32, target_y: f64) -> f32 {
+    if img.width == 0 || img.height == 0 {
+        return 0.0;
+    }
+    let cy = (target_y * img.height as f64).round() as usize;
+    let y0 = cy.saturating_sub((img.height as f64 * 0.14).round() as usize);
+    let y1 = cy
+        .saturating_sub((img.height as f64 * 0.02).round() as usize)
+        .max(y0 + 1)
+        .min(img.height);
+    let x0 = ((img.width as f64 * 0.30).round() as usize).min(img.width.saturating_sub(1));
+    let x1 = ((img.width as f64 * 0.70).round() as usize)
+        .max(x0 + 1)
+        .min(img.width);
+    let step_x = ((x1 - x0) / 32).max(1);
+    let step_y = ((y1 - y0) / 12).max(1);
+    let mut sum = 0.0f64;
+    let mut cnt = 0usize;
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            let p = img.get(x, y);
+            sum += 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64;
+            cnt += 1;
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if cnt == 0 {
+        0.0
+    } else {
+        (sum / cnt as f64) as f32
+    }
+}
+
+fn title_interpolated_scale(spec: &CurvedTitleSpec, frame_idx: usize) -> f64 {
+    let s0 = spec.scale.max(1) as f64;
+    let Some(end_sc) = spec.scale_end else {
+        return s0;
+    };
+    let span = spec
+        .end_frame
+        .saturating_sub(spec.start_frame)
+        .saturating_sub(1)
+        .max(1) as f64;
+    let p = (frame_idx.saturating_sub(spec.start_frame) as f64 / span).clamp(0.0, 1.0);
+    s0 + (end_sc.max(1) as f64 - s0) * p
 }
 
 fn parse_subtitle_cues(raw: &str, rate: FrameRate) -> Vec<(Range<usize>, String)> {
@@ -543,10 +619,10 @@ fn prebuild_typography_overlays(
     subtitle_path: Option<&Path>,
     rasterizer: Option<HtmlBatchRasterizer<'_>>,
 ) -> PreRenderedOverlays {
-    let want_title = cutlist
-        .title_overlay
-        .as_ref()
-        .is_some_and(|t| !t.text.trim().is_empty());
+    let titles = cutlist.all_title_overlays();
+    let want_titles = titles
+        .iter()
+        .any(|t| !t.text.trim().is_empty() && t.end_frame > t.start_frame);
     let want_credit = cutlist
         .credit_overlay
         .as_ref()
@@ -562,46 +638,119 @@ fn prebuild_typography_overlays(
         Vec::new()
     };
     let want_subs = !sub_cues.is_empty();
-    if !want_title && !want_credit && !want_lt && !want_subs {
+    if !want_titles && !want_credit && !want_lt && !want_subs {
         return PreRenderedOverlays::empty();
     }
 
     let w = cutlist.width.max(64);
     let h = cutlist.height.max(64);
     let mut batch: Vec<(String, u32, u32, bool)> = Vec::new();
-    let mut title_idx: Option<usize> = None;
+    enum PendingTitleSlot {
+        Single(usize),
+        AutoPair(usize, usize),
+    }
+    let mut title_slots: Vec<((usize, usize), PendingTitleSlot)> = Vec::new();
     let mut credit_idx: Option<usize> = None;
     let mut lt_indices: Vec<(usize, LowerThirdSpec)> = Vec::new();
     let mut sub_indices = Vec::new();
 
-    if let Some(title) = cutlist.title_overlay.as_ref().filter(|_| want_title) {
-        let mut cursor = 0usize;
-        let mut active_shot = cutlist.shots.first();
-        for s in &cutlist.shots {
-            if title.start_frame >= cursor && title.start_frame < cursor + s.frames {
-                active_shot = Some(s);
-                break;
-            }
-            cursor += s.frames;
+    // Build per-(title, shot) curved SVG layers conforming to every overlapping shot's real arc.
+    for (title_idx, title) in titles.iter().enumerate() {
+        if title.text.trim().is_empty() || title.end_frame <= title.start_frame {
+            continue;
         }
-        let arc_model = active_shot.map(|s| {
-            let lock = s
+        let mut cursor = 0usize;
+        for (shot_idx, shot) in cutlist.shots.iter().enumerate() {
+            let shot_start = cursor;
+            let shot_end = cursor.saturating_add(shot.frames);
+            cursor = shot_end;
+            let overlap_start = title.start_frame.max(shot_start);
+            let overlap_end = title.end_frame.min(shot_end);
+            if overlap_start >= overlap_end {
+                continue;
+            }
+            let lock = shot
                 .plate_name
                 .as_deref()
                 .and_then(|n| locks.get(n))
-                .or_else(|| locks.get(&s.id));
-            ShotArcModel::from_lock(lock, cutlist, s)
-        });
-        let html = if let Some(am) = &arc_model {
-            let z = active_shot.map(|s| s.zoom_start_scale).unwrap_or(1.0);
-            let arc_fn = |x: f64| am.y_at(x, z, cutlist.target_x);
-            build_curved_title_html(w, h, title, &arc_fn)
-        } else {
-            let flat = |_x: f64| cutlist.target_y * h as f64;
-            build_curved_title_html(w, h, title, &flat)
-        };
-        title_idx = Some(batch.len());
-        batch.push((html, w as u32, h as u32, true));
+                .or_else(|| locks.get(&shot.id));
+            let am = ShotArcModel::from_lock(lock, cutlist, shot);
+            let mid_global = (overlap_start + overlap_end) / 2;
+            let local_mid = mid_global.saturating_sub(shot_start);
+            let t_mid = local_mid as f64 / shot.frames.saturating_sub(1).max(1) as f64;
+            let z_mid = (shot.zoom_start_scale
+                + shot.zoom_rate * local_mid as f64
+                + shot.push_ease * t_mid * t_mid)
+                .max(0.5);
+            let eff_tx = shot.target_x.unwrap_or(cutlist.target_x);
+            let arc_fn = |x: f64| am.y_at(x, z_mid, eff_tx);
+            let sc = title_interpolated_scale(title, mid_global);
+            let dark_rgb = title.color_rgb_dark.unwrap_or(DEFAULT_DARK_INK_RGB);
+
+            match shot.title_ink {
+                Some(TitleInk::Dark) => {
+                    let html = build_curved_title_html_styled(
+                        w,
+                        h,
+                        title,
+                        &arc_fn,
+                        Some(dark_rgb),
+                        Some((title.shadow_alpha * 0.25).min(0.18)),
+                        Some(sc),
+                    );
+                    let idx = batch.len();
+                    batch.push((html, w as u32, h as u32, true));
+                    title_slots.push(((title_idx, shot_idx), PendingTitleSlot::Single(idx)));
+                }
+                Some(TitleInk::Light) => {
+                    let html = build_curved_title_html_styled(
+                        w,
+                        h,
+                        title,
+                        &arc_fn,
+                        Some(title.color_rgb),
+                        None,
+                        Some(sc),
+                    );
+                    let idx = batch.len();
+                    batch.push((html, w as u32, h as u32, true));
+                    title_slots.push(((title_idx, shot_idx), PendingTitleSlot::Single(idx)));
+                }
+                None | Some(TitleInk::Auto) => {
+                    let html_light = build_curved_title_html_styled(
+                        w,
+                        h,
+                        title,
+                        &arc_fn,
+                        Some(title.color_rgb),
+                        None,
+                        Some(sc),
+                    );
+                    let light_idx = batch.len();
+                    batch.push((html_light, w as u32, h as u32, true));
+                    if title.color_rgb_dark.is_some() || shot.title_ink == Some(TitleInk::Auto) {
+                        let html_dark = build_curved_title_html_styled(
+                            w,
+                            h,
+                            title,
+                            &arc_fn,
+                            Some(dark_rgb),
+                            Some((title.shadow_alpha * 0.25).min(0.18)),
+                            Some(sc),
+                        );
+                        let dark_idx = batch.len();
+                        batch.push((html_dark, w as u32, h as u32, true));
+                        title_slots.push((
+                            (title_idx, shot_idx),
+                            PendingTitleSlot::AutoPair(light_idx, dark_idx),
+                        ));
+                    } else {
+                        title_slots
+                            .push(((title_idx, shot_idx), PendingTitleSlot::Single(light_idx)));
+                    }
+                }
+            }
+        }
     }
 
     if let Some(credit) = cutlist.credit_overlay.as_ref().filter(|_| want_credit) {
@@ -632,7 +781,7 @@ fn prebuild_typography_overlays(
     let Ok(pngs) = rendered else {
         return PreRenderedOverlays {
             engine: "fallback_ascii_bitmap",
-            title_layer: None,
+            title_layers: BTreeMap::new(),
             credit_layer: None,
             lower_thirds: Vec::new(),
             subtitle_cues: Vec::new(),
@@ -644,7 +793,23 @@ fn prebuild_typography_overlays(
             .ok()
             .map(|layer| layer.prepare(cutlist.width, cutlist.height))
     };
-    let title_layer = title_idx.and_then(prepare);
+    let mut title_layers = BTreeMap::new();
+    for (key, slot) in title_slots {
+        match slot {
+            PendingTitleSlot::Single(i) => {
+                if let Some(layer) = prepare(i) {
+                    title_layers.insert(key, TitleLayerChoice::Single(layer));
+                }
+            }
+            PendingTitleSlot::AutoPair(li, di) => {
+                if let (Some(light), Some(dark)) = (prepare(li), prepare(di)) {
+                    title_layers.insert(key, TitleLayerChoice::AutoPair { light, dark });
+                } else if let Some(light) = prepare(li) {
+                    title_layers.insert(key, TitleLayerChoice::Single(light));
+                }
+            }
+        }
+    }
     let credit_layer = credit_idx.and_then(prepare);
     let mut lower_thirds = Vec::new();
     for (i, spec) in lt_indices {
@@ -661,7 +826,7 @@ fn prebuild_typography_overlays(
 
     PreRenderedOverlays {
         engine: "chromium_truetype_vector",
-        title_layer,
+        title_layers,
         credit_layer,
         lower_thirds,
         subtitle_cues,
@@ -671,14 +836,19 @@ fn prebuild_typography_overlays(
 fn apply_prerendered_overlays(
     frame: &mut Cow<'_, RgbF32>,
     cutlist: &CinemaCutList,
+    shot: &CutShot,
+    shot_idx: usize,
     arc_model: &ShotArcModel,
     zoom_scale: f64,
     global_idx: usize,
     overlays: &PreRenderedOverlays,
 ) {
-    if let Some(title) = &cutlist.title_overlay {
+    let titles = cutlist.all_title_overlays();
+    for (title_idx, title) in titles.iter().enumerate() {
         if global_idx >= title.start_frame && global_idx < title.end_frame {
-            if let Some(layer) = &overlays.title_layer {
+            let alpha = if title.hard_cut_alpha {
+                1.0
+            } else {
                 let fade_frames = 6usize.min((title.end_frame - title.start_frame) / 4);
                 let in_a = if fade_frames > 0 && global_idx - title.start_frame < fade_frames {
                     (global_idx - title.start_frame + 1) as f32 / (fade_frames + 1) as f32
@@ -690,10 +860,38 @@ fn apply_prerendered_overlays(
                 } else {
                     1.0
                 };
-                layer.composite_onto(frame.to_mut(), in_a.min(out_a));
+                in_a.min(out_a)
+            };
+            if let Some(choice) = overlays.title_layers.get(&(title_idx, shot_idx)) {
+                match choice {
+                    TitleLayerChoice::Single(layer) => {
+                        layer.composite_onto(frame.to_mut(), alpha);
+                    }
+                    TitleLayerChoice::AutoPair { light, dark } => {
+                        let use_dark = sample_crest_band_luma(frame, cutlist.target_y) > 0.62;
+                        let chosen = if use_dark { dark } else { light };
+                        chosen.composite_onto(frame.to_mut(), alpha);
+                    }
+                }
             } else {
-                let arc_fn = |x: f64| arc_model.y_at(x, zoom_scale, cutlist.target_x);
-                overlay_curved_title(frame.to_mut(), title, &arc_fn);
+                let mut eff = (*title).clone();
+                eff.scale = title_interpolated_scale(title, global_idx).round() as i32;
+                let use_dark = match shot.title_ink {
+                    Some(TitleInk::Dark) => true,
+                    Some(TitleInk::Light) => false,
+                    Some(TitleInk::Auto) => sample_crest_band_luma(frame, cutlist.target_y) > 0.62,
+                    None => {
+                        title.color_rgb_dark.is_some()
+                            && sample_crest_band_luma(frame, cutlist.target_y) > 0.62
+                    }
+                };
+                if use_dark {
+                    eff.color_rgb = title.color_rgb_dark.unwrap_or(DEFAULT_DARK_INK_RGB);
+                    eff.shadow_alpha = (title.shadow_alpha * 0.25).min(0.18);
+                }
+                let eff_tx = shot.target_x.unwrap_or(cutlist.target_x);
+                let arc_fn = |x: f64| arc_model.y_at(x, zoom_scale, eff_tx);
+                overlay_curved_title(frame.to_mut(), &eff, &arc_fn);
             }
         }
     }
@@ -740,6 +938,7 @@ fn apply_prerendered_overlays(
 fn render_single_shot_frame<'a>(
     source: &LoadedShotSource,
     shot: &CutShot,
+    shot_idx: usize,
     local_idx: usize,
     global_idx: usize,
     cutlist: &CinemaCutList,
@@ -750,13 +949,17 @@ fn render_single_shot_frame<'a>(
 ) -> Cow<'a, RgbF32> {
     let w = cutlist.width;
     let h = cutlist.height;
-    let zoom_scale = (shot.zoom_start_scale + shot.zoom_rate * local_idx as f64).max(0.5);
-    let ax = (cutlist.target_x * w as f64) as f32;
+    let t = local_idx as f64 / shot.frames.saturating_sub(1).max(1) as f64;
+    let zoom_scale =
+        (shot.zoom_start_scale + shot.zoom_rate * local_idx as f64 + shot.push_ease * t * t)
+            .max(0.5);
+    let eff_tx = shot.target_x.unwrap_or(cutlist.target_x);
+    let ax = (eff_tx * w as f64) as f32;
     let ay = (cutlist.target_y * h as f64) as f32;
 
     let mut frame = match source {
         LoadedShotSource::SinglePlate(plate) => {
-            let framed = if has_lock {
+            let mut framed = if has_lock {
                 warp_scale_offset(
                     plate,
                     w,
@@ -770,6 +973,12 @@ fn render_single_shot_frame<'a>(
             } else {
                 resize_rgb(plate, w, h)
             };
+            if shot.flip_x {
+                framed = framed.flip_horizontal();
+            }
+            if shot.dy_offset_px.abs() > 1e-3 {
+                framed = warp_scale_offset(&framed, w, h, 1.0, 0.0, shot.dy_offset_px as f32);
+            }
             if (zoom_scale - 1.0).abs() > 1e-6 {
                 zoom_about(&framed, zoom_scale as f32, ax, ay)
             } else {
@@ -785,7 +994,7 @@ fn render_single_shot_frame<'a>(
                     .saturating_add(local_idx)
                     .min(seq.len() - 1);
                 let src = &seq[src_idx];
-                let framed = if !shot.is_locked_first_frame && has_lock {
+                let mut framed = if !shot.is_locked_first_frame && has_lock {
                     warp_scale_offset(
                         src,
                         w,
@@ -799,6 +1008,12 @@ fn render_single_shot_frame<'a>(
                 } else {
                     resize_rgb(src, w, h)
                 };
+                if shot.flip_x {
+                    framed = framed.flip_horizontal();
+                }
+                if shot.dy_offset_px.abs() > 1e-3 {
+                    framed = warp_scale_offset(&framed, w, h, 1.0, 0.0, shot.dy_offset_px as f32);
+                }
                 if (zoom_scale - 1.0).abs() > 1e-6 {
                     zoom_about(&framed, zoom_scale as f32, ax, ay)
                 } else {
@@ -809,14 +1024,15 @@ fn render_single_shot_frame<'a>(
     };
 
     if !shot.vfx.is_empty() {
-        let arc_fn = |x: f32| arc_model.y_at(x as f64, zoom_scale, cutlist.target_x) as f32;
+        let arc_fn = |x: f32| arc_model.y_at(x as f64, zoom_scale, eff_tx) as f32;
         for fx in &shot.vfx {
             frame = apply_vfx(&frame, fx, local_idx, shot.frames, &arc_fn);
         }
     }
 
     if cutlist.grade.enabled {
-        frame = apply_print_grade(&frame, cutlist.grade.soften, cutlist.grade.chroma_scale);
+        let chroma = shot.chroma_scale.unwrap_or(cutlist.grade.chroma_scale);
+        frame = apply_print_grade(&frame, cutlist.grade.soften, chroma);
     }
 
     let frame = apply_shot_transition(frame, transition_tail.as_ref(), shot, local_idx);
@@ -830,6 +1046,8 @@ fn render_single_shot_frame<'a>(
     apply_prerendered_overlays(
         &mut output,
         cutlist,
+        shot,
+        shot_idx,
         arc_model,
         zoom_scale,
         global_idx,
@@ -887,26 +1105,6 @@ fn annotate_sheet_tile(
     );
     draw_label(&mut tile, 8, 8, &label, 1, [1.0, 1.0, 1.0]);
     tile
-}
-
-fn blend_rgb(a: &RgbF32, b: &RgbF32, alpha: f32) -> RgbF32 {
-    let t = alpha.clamp(0.0, 1.0);
-    let inv = 1.0 - t;
-    let mut out = RgbF32::zeros(b.width, b.height);
-    let len = a.data.len().min(b.data.len());
-    for i in 0..len {
-        out.data[i] = a.data[i] * inv + b.data[i] * t;
-    }
-    out
-}
-
-fn scale_rgb_brightness(src: &RgbF32, factor: f32) -> RgbF32 {
-    let f = factor.clamp(0.0, 1.0);
-    let mut out = src.clone();
-    for v in &mut out.data {
-        *v *= f;
-    }
-    out
 }
 
 fn apply_shot_transition(
@@ -1025,6 +1223,7 @@ pub(super) fn render_cutlist_preview(
             let frame = render_single_shot_frame(
                 &source,
                 shot,
+                shot_idx,
                 local_idx,
                 global_idx,
                 cutlist,
@@ -1478,6 +1677,7 @@ pub fn render_cutlist_video_with_rasterizer(
                     let frame = render_single_shot_frame(
                         &source,
                         shot,
+                        shot_idx,
                         local_idx,
                         global_idx,
                         cutlist,
@@ -1702,225 +1902,6 @@ pub fn mux_av_video(
         "av_qa": av_qa,
         "subtitle_vtt_path": companion_vtt.map(|p| p.to_string_lossy().into_owned()),
         "subtitles_burned": burn_subtitles && subtitle_path.is_some(),
-    }))
-}
-
-/// Pure-Rust A/B vertical comparison compositor: stacks `prev` (top) vs `curr` (bottom)
-/// with live orange/gray motion activity bars and white cut-boundary markers.
-pub fn compose_ab_comparison_frames(
-    prev_frames: &[RgbF32],
-    curr_frames: &[RgbF32],
-    prev_label: &str,
-    curr_label: &str,
-    out_w: usize,
-    out_h: usize,
-) -> Vec<RgbF32> {
-    let n = prev_frames.len().max(curr_frames.len());
-    if n == 0 {
-        return Vec::new();
-    }
-    let half_h = (out_h / 2).max(64);
-    let total_h = half_h * 2;
-    let bar_h = 10usize;
-    let img_h = half_h.saturating_sub(bar_h);
-
-    let prev_motion = compute_frame_diffs(prev_frames);
-    let curr_motion = compute_frame_diffs(curr_frames);
-    let prev_cuts = detect_simple_cuts(&prev_motion);
-    let curr_cuts = detect_simple_cuts(&curr_motion);
-
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let mut canvas = RgbF32::zeros(out_w, total_h);
-
-        if !prev_frames.is_empty() {
-            let p = resize_rgb(&prev_frames[i.min(prev_frames.len() - 1)], out_w, img_h);
-            blit_rgb(&mut canvas, &p, 0, 0);
-            draw_label(&mut canvas, 10, 8, prev_label, 2, [1.0, 0.85, 0.35]);
-            draw_motion_bar(
-                &mut canvas,
-                img_h,
-                bar_h,
-                &prev_motion,
-                &prev_cuts,
-                i.min(prev_motion.len().saturating_sub(1)),
-            );
-        }
-        if !curr_frames.is_empty() {
-            let c = resize_rgb(&curr_frames[i.min(curr_frames.len() - 1)], out_w, img_h);
-            blit_rgb(&mut canvas, &c, 0, half_h);
-            draw_label(
-                &mut canvas,
-                10,
-                half_h as i32 + 8,
-                curr_label,
-                2,
-                [0.45, 0.95, 1.0],
-            );
-            draw_motion_bar(
-                &mut canvas,
-                half_h + img_h,
-                bar_h,
-                &curr_motion,
-                &curr_cuts,
-                i.min(curr_motion.len().saturating_sub(1)),
-            );
-        }
-        out.push(canvas);
-    }
-    out
-}
-
-fn compute_frame_diffs(frames: &[RgbF32]) -> Vec<f32> {
-    if frames.is_empty() {
-        return Vec::new();
-    }
-    let mut diffs = vec![0.0f32; frames.len()];
-    for i in 1..frames.len() {
-        let a = &frames[i - 1];
-        let b = &frames[i];
-        let len = a.data.len().min(b.data.len()).max(1);
-        let step = (len / 2400).max(1);
-        let mut acc = 0.0f64;
-        let mut cnt = 0usize;
-        for idx in (0..len).step_by(step) {
-            acc += (a.data[idx] - b.data[idx]).abs() as f64;
-            cnt += 1;
-        }
-        diffs[i] = (acc / cnt.max(1) as f64) as f32;
-    }
-    diffs
-}
-
-fn detect_simple_cuts(diffs: &[f32]) -> Vec<bool> {
-    diffs.iter().map(|&d| d > 0.14).collect()
-}
-
-fn blit_rgb(dst: &mut RgbF32, src: &RgbF32, ox: usize, oy: usize) {
-    let w = src.width.min(dst.width.saturating_sub(ox));
-    let h = src.height.min(dst.height.saturating_sub(oy));
-    for y in 0..h {
-        for x in 0..w {
-            dst.set(ox + x, oy + y, src.get(x, y));
-        }
-    }
-}
-
-fn draw_motion_bar(
-    canvas: &mut RgbF32,
-    y0: usize,
-    bar_h: usize,
-    motion: &[f32],
-    cuts: &[bool],
-    cur_idx: usize,
-) {
-    if motion.is_empty() || canvas.width == 0 {
-        return;
-    }
-    let n = motion.len();
-    for x in 0..canvas.width {
-        let fi = (x * n / canvas.width).min(n - 1);
-        let is_cut = cuts.get(fi).copied().unwrap_or(false);
-        let active = motion[fi] > 0.012;
-        let color = if fi == cur_idx {
-            [1.0, 0.25, 0.25]
-        } else if is_cut {
-            [1.0, 1.0, 1.0]
-        } else if active {
-            [0.95, 0.52, 0.12]
-        } else {
-            [0.24, 0.25, 0.28]
-        };
-        for dy in 0..bar_h {
-            if y0 + dy < canvas.height {
-                canvas.set(x, y0 + dy, color);
-            }
-        }
-    }
-}
-
-/// Render a stacked vertical A/B comparison MP4 with live motion/cut bars.
-pub fn render_ab_comparison_video(
-    ffmpeg: &Path,
-    prev_video: &Path,
-    curr_video: &Path,
-    prev_label: &str,
-    curr_label: &str,
-    out_mp4: &Path,
-    width: usize,
-    height: usize,
-    fps: f64,
-) -> io::Result<Value> {
-    let half_h = (height / 2).max(64);
-    let prev = decode_video_frames(ffmpeg, prev_video, Some((width, half_h)))?;
-    let curr = decode_video_frames(ffmpeg, curr_video, Some((width, half_h)))?;
-    let frames = compose_ab_comparison_frames(&prev, &curr, prev_label, curr_label, width, height);
-    if frames.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "comparison inputs contain zero frames",
-        ));
-    }
-    if let Some(parent) = out_mp4.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let w = frames[0].width;
-    let h = frames[0].height;
-    let mut cmd = Command::new(ffmpeg);
-    cmd.args([
-        "-y",
-        "-v",
-        "error",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-s",
-        &format!("{w}x{h}"),
-        "-r",
-        &format!("{fps:.6}"),
-        "-i",
-        "pipe:0",
-        "-c:v",
-        "libx264",
-        "-crf",
-        "18",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-    ])
-    .arg(out_mp4);
-
-    let out = run_command_with_stdin_bounded(
-        &mut cmd,
-        MEDIA_RENDER_TIMEOUT,
-        PIPE_CAPTURE_MAX_BYTES,
-        "cinema::render_ab_comparison_video",
-        |stdin| {
-            for f in &frames {
-                stdin.write_all(&f.to_raw_rgb24())?;
-            }
-            Ok(())
-        },
-    )?;
-    if !out.status.success() {
-        return Err(io::Error::other(format!(
-            "ffmpeg comparison encode failed: {}",
-            format_bounded_stderr(&out.stderr, out.stderr_truncated)
-        )));
-    }
-
-    Ok(json!({
-        "ok": true,
-        "output_path": out_mp4.to_string_lossy(),
-        "frames": frames.len(),
-        "prev_frames": prev.len(),
-        "curr_frames": curr.len(),
-        "width": w,
-        "height": h,
-        "fps": fps,
     }))
 }
 

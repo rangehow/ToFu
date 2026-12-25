@@ -898,6 +898,7 @@ mod tests {
             before_id: cursor.map_or_else(String::new, |(_, id)| id.to_owned()),
             limit,
             settings_keys,
+            exclude_workers: false,
         }
     }
 

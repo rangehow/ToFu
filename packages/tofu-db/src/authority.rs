@@ -3520,9 +3520,9 @@ impl AuthorityDatabase {
     /// checkpoint materializes, so retiring a window costs what its final
     /// roots reach rather than every version the window staged. A live pin or
     /// anchor can still read an older tree the final root no longer reaches,
-    /// so their presence subtracts nothing — correctness first. The drop is
-    /// advisory: a refused or failed walk leaves every staged payload for the
-    /// normal materialization.
+    /// so their presence subtracts nothing — correctness first. Advisory: any
+    /// refused or failed walk leaves staged payloads for normal materialization.
+    #[cfg(test)]
     pub(crate) fn checkpoint_wal_window(&mut self) -> io::Result<u64> {
         let has_live_pins = !self.entities.pinned_snapshots()?.is_empty()
             || !self

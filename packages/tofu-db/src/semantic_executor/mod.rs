@@ -51,6 +51,7 @@ pub(crate) mod search_backfill_global;
 mod compile_conversation;
 mod compile_domains;
 mod compile_turn;
+mod compile_turn_events;
 mod error;
 mod search;
 mod validate;

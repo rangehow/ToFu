@@ -1,52 +1,25 @@
 /* ═══════════════════════════════════════════════════════════════════
    ToFu Studio Commercial Command Center — Executive Design System
    Warm Obsidian Walnut + Burnished Brass Studio Aesthetic
+   Tokens live in ./studio-console-tokens.css (imported first by admin.ts).
    ═══════════════════════════════════════════════════════════════════ */
-
-:root {
-  --sc-bg: #0b0e14;
-  --sc-surface: #121621;
-  --sc-surface-2: #171d2b;
-  --sc-surface-hover: #1d2436;
-  --sc-inset: #0c1018;
-  --sc-border: rgba(255, 255, 255, 0.08);
-  --sc-border-strong: rgba(255, 255, 255, 0.14);
-  --sc-text: #e6e9f0;
-  --sc-heading: #f6f0e4;
-  --sc-muted: #8e98ab;
-  --sc-brass: #dca858;
-  --sc-brass-bright: #f0c67c;
-  --sc-brass-tint: rgba(220, 168, 88, 0.13);
-  --sc-brass-border: rgba(220, 168, 88, 0.36);
-  --sc-ok: #45c493;
-  --sc-ok-tint: rgba(69, 196, 147, 0.14);
-  --sc-info: #6ea8fe;
-  --sc-info-tint: rgba(110, 168, 254, 0.14);
-  --sc-warn: #f0b44c;
-  --sc-warn-tint: rgba(240, 180, 76, 0.14);
-  --sc-danger: #f25f7c;
-  --sc-danger-tint: rgba(242, 95, 124, 0.15);
-  --sc-radius: 14px;
-  --sc-radius-sm: 9px;
-  --sc-shadow: 0 10px 30px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.04);
-}
 
 html, body {
   background-color: var(--sc-bg);
-  background-image: radial-gradient(ellipse 75% 42% at 50% -12%, rgba(220, 168, 88, 0.11), transparent 72%);
+  background-image: var(--sc-bg-glow);
   background-attachment: fixed;
   color: var(--sc-text);
 }
 
 header {
-  background: rgba(14, 18, 28, 0.82) !important;
+  background: var(--sc-header-bg) !important;
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--sc-border) !important;
   position: sticky;
   top: 0;
   z-index: 30;
-  padding: 12px 28px !important;
+  padding: var(--sc-space-12) var(--sc-space-28) !important;
 }
 
 header h1 {
@@ -55,16 +28,16 @@ header h1 {
   color: var(--sc-heading);
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: var(--sc-space-9);
 }
 
 header .nav {
-  gap: 10px !important;
+  gap: var(--sc-space-10) !important;
   align-items: center;
 }
 
 header .nav a {
-  padding: 5px 11px;
+  padding: var(--sc-space-5) var(--sc-space-11);
   border-radius: 7px;
   font-size: 12.5px;
   color: var(--sc-muted) !important;
@@ -75,20 +48,20 @@ header .nav a {
 header .nav a:hover {
   text-decoration: none !important;
   color: var(--sc-heading) !important;
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--sc-hover-tint);
   border-color: var(--sc-border);
 }
 
 #studioOwnerConsole {
   max-width: 1340px !important;
-  margin: 22px auto 72px !important;
-  padding: 0 28px !important;
+  margin: var(--sc-space-22) auto var(--sc-space-72) !important;
+  padding: 0 var(--sc-space-28) !important;
 }
 
 .sc-root {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: var(--sc-space-18);
 }
 
 /* ── Top Command Bar ────────────────────────────────────────────── */
@@ -97,21 +70,21 @@ header .nav a:hover {
   align-items: flex-end;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 14px;
-  padding-bottom: 16px;
+  gap: var(--sc-space-14);
+  padding-bottom: var(--sc-space-16);
   border-bottom: 1px solid var(--sc-border);
 }
 
 .sc-title-block {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--sc-space-4);
 }
 
 .sc-eyebrow {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--sc-space-8);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px;
   font-weight: 700;
@@ -129,7 +102,7 @@ header .nav a:hover {
 }
 
 .sc-subtitle {
-  margin: 2px 0 0;
+  margin: var(--sc-space-2) 0 0;
   font-size: 13px;
   color: var(--sc-muted);
 }
@@ -138,19 +111,19 @@ header .nav a:hover {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: var(--sc-space-10);
 }
 
 /* ── Segmented Workspace Navigation ────────────────────────────── */
 .sc-subtabs {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 4px;
+  gap: var(--sc-space-4);
+  padding: var(--sc-space-4);
   border-radius: 11px;
   background: var(--sc-surface);
   border: 1px solid var(--sc-border);
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.25);
+  box-shadow: var(--sc-subtabs-shadow);
 }
 
 .sc-subtabs .btn {
@@ -158,26 +131,26 @@ header .nav a:hover {
   border: 1px solid transparent;
   color: var(--sc-muted);
   border-radius: 8px;
-  padding: 7px 13px;
+  padding: var(--sc-space-7) var(--sc-space-13);
   font-size: 12.5px;
   font-weight: 600;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--sc-space-6);
   transition: all 0.16s ease;
 }
 
 .sc-subtabs .btn:hover {
   color: var(--sc-heading);
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--sc-hover-subtle);
   filter: none;
 }
 
 .sc-subtabs .btn[data-active="true"] {
-  background: linear-gradient(180deg, #e3b264 0%, #cf9844 100%);
-  color: #161108;
-  border-color: rgba(255, 232, 185, 0.35);
-  box-shadow: 0 3px 12px rgba(220, 168, 88, 0.28);
+  background: var(--sc-subtab-active-bg);
+  color: var(--sc-ink-on-brass);
+  border-color: var(--sc-brass-highlight-border);
+  box-shadow: var(--sc-subtab-active-shadow);
   font-weight: 700;
 }
 
@@ -187,23 +160,23 @@ header .nav a:hover {
   justify-content: center;
   min-width: 18px;
   height: 18px;
-  padding: 0 5px;
+  padding: 0 var(--sc-space-5);
   border-radius: 999px;
   font-size: 10.5px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
-  background: rgba(255, 255, 255, 0.1);
+  background: var(--sc-pill-bg);
   color: inherit;
 }
 
 .sc-subtabs .btn[data-active="true"] .sc-tab-pill {
-  background: rgba(22, 17, 8, 0.22);
-  color: #161108;
+  background: var(--sc-pill-active-bg);
+  color: var(--sc-ink-on-brass);
 }
 
 .sc-tab-pill--urgent {
   background: var(--sc-danger-tint) !important;
-  color: #ff99b0 !important;
+  color: var(--sc-danger-ink) !important;
 }
 
 /* ── Buttons & Inputs ───────────────────────────────────────────── */
@@ -213,14 +186,14 @@ header .nav a:hover {
   color: var(--sc-text);
   border: 1px solid var(--sc-border-strong);
   border-radius: 8px;
-  padding: 7px 13px;
+  padding: var(--sc-space-7) var(--sc-space-13);
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: var(--sc-space-6);
   transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s ease, box-shadow 0.14s ease;
   text-decoration: none;
   white-space: nowrap;
@@ -229,7 +202,7 @@ header .nav a:hover {
 .sc-root .btn:hover:not(:disabled),
 #studioOwnerConsole .btn:hover:not(:disabled) {
   background: var(--sc-surface-hover);
-  border-color: rgba(255, 255, 255, 0.22);
+  border-color: var(--sc-border-hover);
   filter: none;
   text-decoration: none;
 }
@@ -247,41 +220,41 @@ header .nav a:hover {
 
 .sc-root .btn-primary,
 #studioOwnerConsole .btn-primary {
-  background: linear-gradient(180deg, #e5b669 0%, #cf9844 100%);
-  color: #140f08;
-  border-color: rgba(255, 232, 185, 0.35);
-  box-shadow: 0 4px 14px rgba(220, 168, 88, 0.22);
+  background: var(--sc-btn-primary-bg);
+  color: var(--sc-ink-on-primary);
+  border-color: var(--sc-brass-highlight-border);
+  box-shadow: var(--sc-btn-primary-shadow);
   font-weight: 700;
 }
 
 .sc-root .btn-primary:hover:not(:disabled),
 #studioOwnerConsole .btn-primary:hover:not(:disabled) {
-  background: linear-gradient(180deg, #eec177 0%, #d9a14b 100%);
-  border-color: rgba(255, 235, 195, 0.5);
-  box-shadow: 0 6px 18px rgba(220, 168, 88, 0.32);
+  background: var(--sc-btn-primary-hover-bg);
+  border-color: var(--sc-brass-highlight-border-hover);
+  box-shadow: var(--sc-btn-primary-hover-shadow);
 }
 
 .sc-root .btn-emerald {
-  background: linear-gradient(180deg, #4fd19f 0%, #38b082 100%);
-  color: #061811;
-  border-color: rgba(155, 240, 206, 0.35);
+  background: var(--sc-btn-emerald-bg);
+  color: var(--sc-ink-on-emerald);
+  border-color: var(--sc-emerald-highlight-border);
   font-weight: 700;
 }
 
 .sc-root .btn-danger-ghost {
   background: transparent;
-  color: #ff99b0;
-  border-color: rgba(242, 95, 124, 0.35);
+  color: var(--sc-danger-ink);
+  border-color: var(--sc-danger-border);
 }
 
 .sc-root .btn-danger-ghost:hover:not(:disabled) {
   background: var(--sc-danger-tint);
-  border-color: rgba(242, 95, 124, 0.6);
+  border-color: var(--sc-danger-border-hover);
 }
 
 .sc-root .btn-sm,
 #studioOwnerConsole .btn-sm {
-  padding: 5px 10px;
+  padding: var(--sc-space-5) var(--sc-space-10);
   font-size: 12px;
   border-radius: 7px;
 }
@@ -292,7 +265,7 @@ header .nav a:hover {
   color: var(--sc-text);
   border: 1px solid var(--sc-border-strong);
   border-radius: 8px;
-  padding: 8px 11px;
+  padding: var(--sc-space-8) var(--sc-space-11);
   font-size: 13px;
   height: 36px;
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
@@ -302,7 +275,7 @@ header .nav a:hover {
 #studioOwnerConsole .settings-input:focus {
   outline: none;
   border-color: var(--sc-brass);
-  box-shadow: 0 0 0 3px rgba(220, 168, 88, 0.16);
+  box-shadow: var(--sc-focus-ring);
 }
 
 .sc-root textarea.settings-input {
@@ -314,26 +287,26 @@ header .nav a:hover {
 
 /* ── Notice Banner ──────────────────────────────────────────────── */
 .sc-notice {
-  padding: 11px 16px;
+  padding: var(--sc-space-11) var(--sc-space-16);
   border-radius: 10px;
   font-size: 13px;
   font-weight: 500;
   border: 1px solid var(--sc-border);
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: var(--sc-space-10);
 }
 
 .sc-notice--ok {
   background: var(--sc-ok-tint);
-  border-color: rgba(69, 196, 147, 0.42);
-  color: #a4f0d1;
+  border-color: var(--sc-ok-border);
+  color: var(--sc-ok-notice-ink);
 }
 
 .sc-notice--error {
   background: var(--sc-danger-tint);
-  border-color: rgba(242, 95, 124, 0.45);
-  color: #ffa6b9;
+  border-color: var(--sc-danger-notice-border);
+  color: var(--sc-danger-notice-ink);
 }
 
 /* ── Compact Preflight Health Bar ───────────────────────────────── */
@@ -341,13 +314,13 @@ header .nav a:hover {
   background: var(--sc-surface);
   border: 1px solid var(--sc-border);
   border-radius: 12px;
-  padding: 10px 16px;
+  padding: var(--sc-space-10) var(--sc-space-16);
   box-shadow: var(--sc-shadow);
 }
 
 .sc-health-bar--alert {
   border-color: var(--sc-brass-border);
-  background: linear-gradient(155deg, rgba(220, 168, 88, 0.11) 0%, var(--sc-surface) 60%);
+  background: var(--sc-health-alert-bg);
 }
 
 .sc-health-summary {
@@ -355,7 +328,7 @@ header .nav a:hover {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: var(--sc-space-10);
   cursor: pointer;
   list-style: none;
 }
@@ -368,33 +341,33 @@ header .nav a:hover {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: var(--sc-space-8);
 }
 
 .sc-health-body {
-  margin-top: 12px;
-  padding-top: 12px;
+  margin-top: var(--sc-space-12);
+  padding-top: var(--sc-space-12);
   border-top: 1px solid var(--sc-border);
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: var(--sc-space-9);
 }
 
 /* ── Executive KPI Grid ─────────────────────────────────────────── */
 .sc-kpi-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 14px;
+  gap: var(--sc-space-14);
 }
 
 .sc-kpi {
   background: var(--sc-surface);
   border: 1px solid var(--sc-border);
   border-radius: var(--sc-radius);
-  padding: 16px 18px;
+  padding: var(--sc-space-16) var(--sc-space-18);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--sc-space-8);
   box-shadow: var(--sc-shadow);
   position: relative;
   overflow: hidden;
@@ -407,15 +380,15 @@ header .nav a:hover {
 }
 
 .sc-kpi--brass {
-  border-color: rgba(220, 168, 88, 0.25);
-  background: linear-gradient(160deg, rgba(220, 168, 88, 0.08) 0%, var(--sc-surface) 58%);
+  border-color: var(--sc-brass-border-soft);
+  background: var(--sc-kpi-brass-bg);
 }
 
 .sc-kpi-top {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--sc-space-8);
 }
 
 .sc-kpi-label {
@@ -443,7 +416,7 @@ header .nav a:hover {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--sc-space-8);
   margin-top: auto;
 }
 
@@ -456,7 +429,7 @@ header .nav a:hover {
   width: 100%;
   height: 5px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--sc-progress-track);
   overflow: hidden;
   display: flex;
 }
@@ -471,17 +444,17 @@ header .nav a:hover {
   background: var(--sc-surface);
   border: 1px solid var(--sc-border);
   border-radius: var(--sc-radius);
-  padding: 16px 20px;
+  padding: var(--sc-space-16) var(--sc-space-20);
   box-shadow: var(--sc-shadow);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--sc-space-12);
 }
 
 .sc-radar-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-  gap: 12px;
+  gap: var(--sc-space-12);
 }
 
 .sc-insight-card {
@@ -489,10 +462,10 @@ header .nav a:hover {
   border: 1px solid var(--sc-border);
   border-left-width: 3px;
   border-radius: 10px;
-  padding: 13px 15px;
+  padding: var(--sc-space-13) var(--sc-space-15);
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: var(--sc-space-7);
 }
 
 .sc-insight-card--urgent { border-left-color: var(--sc-danger); }
@@ -518,13 +491,13 @@ header .nav a:hover {
 .sc-charts-grid {
   display: grid;
   grid-template-columns: 1.45fr 1fr;
-  gap: 14px;
+  gap: var(--sc-space-14);
 }
 
 .sc-trend-wrap {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--sc-space-8);
 }
 
 .sc-trend-readout {
@@ -551,7 +524,7 @@ header .nav a:hover {
 .sc-donut-wrap {
   display: flex;
   align-items: center;
-  gap: 18px;
+  gap: var(--sc-space-18);
   flex-wrap: wrap;
 }
 
@@ -564,21 +537,21 @@ header .nav a:hover {
   min-width: 170px;
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: var(--sc-space-9);
 }
 
 .sc-donut-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: var(--sc-space-10);
   font-size: 12.5px;
 }
 
 .sc-donut-label {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--sc-space-8);
   color: var(--sc-text);
 }
 
@@ -592,7 +565,7 @@ header .nav a:hover {
 .sc-donut-val {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--sc-space-8);
   font-variant-numeric: tabular-nums;
 }
 
@@ -611,16 +584,16 @@ header .nav a:hover {
 .sc-channel-bars {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  margin-top: 8px;
-  padding-top: 12px;
+  gap: var(--sc-space-8);
+  margin-top: var(--sc-space-8);
+  padding-top: var(--sc-space-12);
   border-top: 1px solid var(--sc-border);
 }
 
 .sc-channel-row {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--sc-space-4);
 }
 
 .sc-channel-head {
@@ -634,7 +607,7 @@ header .nav a:hover {
 .sc-channel-track {
   height: 6px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--sc-channel-track);
   overflow: hidden;
 }
 
@@ -648,16 +621,16 @@ header .nav a:hover {
   background: var(--sc-surface);
   border: 1px solid var(--sc-border);
   border-radius: var(--sc-radius);
-  padding: 18px 22px;
+  padding: var(--sc-space-18) var(--sc-space-22);
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: var(--sc-space-14);
   box-shadow: var(--sc-shadow);
 }
 
 .sc-card--brass {
   border-color: var(--sc-brass-border);
-  background: linear-gradient(155deg, rgba(220, 168, 88, 0.1) 0%, var(--sc-surface) 58%);
+  background: var(--sc-card-brass-bg);
 }
 
 .sc-card-head {
@@ -665,7 +638,7 @@ header .nav a:hover {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 12px;
+  gap: var(--sc-space-12);
 }
 
 .sc-card-title {
@@ -677,7 +650,7 @@ header .nav a:hover {
 }
 
 .sc-card-desc {
-  margin: 3px 0 0;
+  margin: var(--sc-space-3) 0 0;
   font-size: 12.5px;
   color: var(--sc-muted);
   line-height: 1.5;
@@ -687,15 +660,15 @@ header .nav a:hover {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: var(--sc-space-8);
 }
 
 /* ── Badges ─────────────────────────────────────────────────────── */
 .sc-badge {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
+  gap: var(--sc-space-5);
+  padding: var(--sc-space-3) var(--sc-space-9);
   border-radius: 999px;
   font-size: 11px;
   font-weight: 650;
@@ -703,34 +676,34 @@ header .nav a:hover {
   white-space: nowrap;
 }
 
-.sc-badge--ok { background: var(--sc-ok-tint); color: #91ecc7; }
-.sc-badge--warn { background: var(--sc-warn-tint); color: #fbd182; }
-.sc-badge--info { background: var(--sc-info-tint); color: #a7cbff; }
+.sc-badge--ok { background: var(--sc-ok-tint); color: var(--sc-badge-ok-ink); }
+.sc-badge--warn { background: var(--sc-warn-tint); color: var(--sc-badge-warn-ink); }
+.sc-badge--info { background: var(--sc-info-tint); color: var(--sc-badge-info-ink); }
 .sc-badge--brass { background: var(--sc-brass-tint); color: var(--sc-brass-bright); }
-.sc-badge--muted { background: rgba(142, 152, 171, 0.14); color: var(--sc-muted); }
-.sc-badge--revoked { background: var(--sc-danger-tint); color: #ff9db2; }
+.sc-badge--muted { background: var(--sc-muted-tint); color: var(--sc-muted); }
+.sc-badge--revoked { background: var(--sc-danger-tint); color: var(--sc-badge-revoked-ink); }
 
 /* ── Smart Mint Studio (2-Column Split) ─────────────────────────── */
 .sc-mint-split {
   display: grid;
   grid-template-columns: 1.5fr 1fr;
-  gap: 18px;
+  gap: var(--sc-space-18);
   align-items: start;
 }
 
 .sc-smart-paste {
-  background: linear-gradient(135deg, rgba(220, 168, 88, 0.08), rgba(110, 168, 254, 0.06));
-  border: 1px dashed rgba(220, 168, 88, 0.36);
+  background: var(--sc-smart-paste-bg);
+  border: 1px dashed var(--sc-brass-border);
   border-radius: 11px;
-  padding: 12px 14px;
+  padding: var(--sc-space-12) var(--sc-space-14);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--sc-space-8);
 }
 
 .sc-smart-paste-row {
   display: flex;
-  gap: 8px;
+  gap: var(--sc-space-8);
   align-items: stretch;
 }
 
@@ -741,8 +714,8 @@ header .nav a:hover {
 .sc-quick-fill {
   display: flex;
   flex-wrap: wrap;
-  gap: 7px;
-  padding: 10px 12px;
+  gap: var(--sc-space-7);
+  padding: var(--sc-space-10) var(--sc-space-12);
   border-radius: 10px;
   background: var(--sc-inset);
   border: 1px solid var(--sc-border);
@@ -753,18 +726,18 @@ header .nav a:hover {
   font-size: 11.5px;
   color: var(--sc-brass);
   font-weight: 700;
-  margin-right: 4px;
+  margin-right: var(--sc-space-4);
 }
 
 .sc-preset-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
+  gap: var(--sc-space-8);
 }
 
 .sc-preset-btn {
   text-align: left;
-  padding: 10px 11px;
+  padding: var(--sc-space-10) var(--sc-space-11);
   border-radius: 10px;
   border: 1px solid var(--sc-border);
   background: var(--sc-inset);
@@ -772,7 +745,7 @@ header .nav a:hover {
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: var(--sc-space-3);
   transition: border-color 0.14s ease, background 0.14s ease;
 }
 
@@ -794,7 +767,7 @@ header .nav a:hover {
 .sc-preset-btn[data-active="true"] {
   border-color: var(--sc-brass);
   background: var(--sc-brass-tint);
-  box-shadow: 0 0 0 1px rgba(220, 168, 88, 0.25);
+  box-shadow: var(--sc-preset-active-ring);
 }
 
 .sc-preset-btn[data-active="true"] strong {
@@ -804,19 +777,19 @@ header .nav a:hover {
 .sc-mint-form {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--sc-space-12);
 }
 
 .sc-form-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
+  gap: var(--sc-space-10);
 }
 
 .sc-field {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: var(--sc-space-5);
 }
 
 .sc-field--wide {
@@ -833,29 +806,27 @@ header .nav a:hover {
 .sc-pass-stack {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--sc-space-12);
   position: sticky;
-  top: 76px;
+  top: var(--sc-pass-sticky-top);
 }
 
 .sc-pass-card {
   border-radius: 16px;
-  padding: 18px 20px;
-  background:
-    radial-gradient(circle at 88% 12%, rgba(220, 168, 88, 0.22), transparent 46%),
-    linear-gradient(145deg, #1a1f2e 0%, #10141f 62%, #181410 100%);
-  border: 1px solid rgba(220, 168, 88, 0.42);
-  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 238, 200, 0.16);
+  padding: var(--sc-space-18) var(--sc-space-20);
+  background: var(--sc-pass-card-bg);
+  border: 1px solid var(--sc-pass-card-border);
+  box-shadow: var(--sc-pass-card-shadow);
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: var(--sc-space-14);
 }
 
 .sc-pass-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: var(--sc-space-10);
 }
 
 .sc-pass-brand {
@@ -876,15 +847,15 @@ header .nav a:hover {
 .sc-pass-meta {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-  padding-top: 10px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  gap: var(--sc-space-10);
+  padding-top: var(--sc-space-10);
+  border-top: 1px solid var(--sc-border);
 }
 
 .sc-pass-kv {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: var(--sc-space-2);
 }
 
 .sc-pass-kv span {
@@ -901,22 +872,22 @@ header .nav a:hover {
 }
 
 .sc-mint-result {
-  border: 1px solid rgba(69, 196, 147, 0.45);
+  border: 1px solid var(--sc-ok-border-strong);
   border-radius: 12px;
-  padding: 14px 16px;
-  background: linear-gradient(155deg, rgba(69, 196, 147, 0.1), var(--sc-inset) 65%);
+  padding: var(--sc-space-14) var(--sc-space-16);
+  background: var(--sc-mint-result-bg);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: var(--sc-space-10);
 }
 
 .sc-token-preview {
   width: 100%;
   border-radius: 8px;
   border: 1px solid var(--sc-border-strong);
-  background: #080b10;
-  color: #8eecc4;
-  padding: 9px 11px;
+  background: var(--sc-token-preview-bg);
+  color: var(--sc-token-preview-ink);
+  padding: var(--sc-space-9) var(--sc-space-11);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11.5px;
   line-height: 1.5;
@@ -938,8 +909,8 @@ header .nav a:hover {
 }
 
 .sc-root .settings-table th {
-  padding: 10px 14px;
-  background: rgba(255, 255, 255, 0.025);
+  padding: var(--sc-space-10) var(--sc-space-14);
+  background: var(--sc-subtle-fill);
   border-bottom: 1px solid var(--sc-border);
   color: var(--sc-muted);
   font-size: 11px;
@@ -950,8 +921,8 @@ header .nav a:hover {
 }
 
 .sc-root .settings-table td {
-  padding: 12px 14px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  padding: var(--sc-space-12) var(--sc-space-14);
+  border-bottom: 1px solid var(--sc-border-subtle);
   vertical-align: top;
 }
 
@@ -964,24 +935,24 @@ header .nav a:hover {
 }
 
 .sc-root .settings-table tbody tr:hover td {
-  background: rgba(255, 255, 255, 0.028);
+  background: var(--sc-row-hover);
 }
 
 /* ── Customer 360° CRM Cards ────────────────────────────────────── */
 .sc-crm-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
-  gap: 14px;
+  gap: var(--sc-space-14);
 }
 
 .sc-crm-card {
   background: var(--sc-inset);
   border: 1px solid var(--sc-border);
   border-radius: 12px;
-  padding: 16px;
+  padding: var(--sc-space-16);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--sc-space-12);
   transition: border-color 0.15s ease, transform 0.15s ease;
 }
 
@@ -993,14 +964,14 @@ header .nav a:hover {
 .sc-crm-head {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: var(--sc-space-12);
 }
 
 .sc-avatar {
   width: 40px;
   height: 40px;
   border-radius: 11px;
-  background: linear-gradient(145deg, rgba(220, 168, 88, 0.25), rgba(220, 168, 88, 0.08));
+  background: var(--sc-avatar-bg);
   border: 1px solid var(--sc-brass-border);
   color: var(--sc-brass-bright);
   font-weight: 750;
@@ -1014,17 +985,17 @@ header .nav a:hover {
 .sc-crm-stats {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-  padding: 10px 12px;
+  gap: var(--sc-space-8);
+  padding: var(--sc-space-10) var(--sc-space-12);
   border-radius: 9px;
-  background: rgba(255, 255, 255, 0.025);
-  border: 1px solid rgba(255, 255, 255, 0.05);
+  background: var(--sc-subtle-fill);
+  border: 1px solid var(--sc-border-subtle);
 }
 
 .sc-crm-stat {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: var(--sc-space-2);
 }
 
 .sc-crm-stat span {
@@ -1042,17 +1013,17 @@ header .nav a:hover {
 .sc-inspector-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
+  gap: var(--sc-space-10);
 }
 
 .sc-inspector-kv {
   background: var(--sc-inset);
   border: 1px solid var(--sc-border);
   border-radius: 9px;
-  padding: 10px 12px;
+  padding: var(--sc-space-10) var(--sc-space-12);
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: var(--sc-space-3);
 }
 
 .sc-inspector-kv span {
@@ -1072,7 +1043,7 @@ header .nav a:hover {
   position: fixed;
   inset: 0;
   z-index: 60;
-  background: rgba(4, 6, 10, 0.68);
+  background: var(--sc-drawer-backdrop);
   backdrop-filter: blur(5px);
   display: flex;
   justify-content: flex-end;
@@ -1081,61 +1052,61 @@ header .nav a:hover {
 .sc-drawer {
   width: min(560px, 95vw);
   height: 100%;
-  background: #10141f;
+  background: var(--sc-drawer-bg);
   border-left: 1px solid var(--sc-border-strong);
-  box-shadow: -18px 0 48px rgba(0, 0, 0, 0.55);
+  box-shadow: var(--sc-drawer-shadow);
   display: flex;
   flex-direction: column;
   overflow: hidden;
 }
 
 .sc-drawer-head {
-  padding: 18px 22px;
+  padding: var(--sc-space-18) var(--sc-space-22);
   border-bottom: 1px solid var(--sc-border);
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
-  background: rgba(18, 22, 33, 0.92);
+  gap: var(--sc-space-12);
+  background: var(--sc-drawer-head-bg);
 }
 
 .sc-drawer-body {
-  padding: 18px 22px 28px;
+  padding: var(--sc-space-18) var(--sc-space-22) var(--sc-space-28);
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: var(--sc-space-16);
 }
 
 .sc-timeline {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding-left: 14px;
+  gap: var(--sc-space-10);
+  padding-left: var(--sc-space-14);
   border-left: 2px solid var(--sc-border-strong);
 }
 
 .sc-timeline-item {
   position: relative;
-  padding-left: 8px;
+  padding-left: var(--sc-space-8);
 }
 
 .sc-timeline-item::before {
   content: '';
   position: absolute;
-  left: -20px;
-  top: 5px;
+  left: var(--sc-timeline-dot-offset);
+  top: var(--sc-space-5);
   width: 8px;
   height: 8px;
   border-radius: 999px;
   background: var(--sc-brass);
-  border: 2px solid #10141f;
+  border: 2px solid var(--sc-drawer-bg);
 }
 
 .sc-msg-box {
   width: 100%;
   min-height: 140px;
-  padding: 11px 13px;
+  padding: var(--sc-space-11) var(--sc-space-13);
   border-radius: 9px;
   border: 1px solid var(--sc-border-strong);
   background: var(--sc-inset);
@@ -1149,7 +1120,7 @@ header .nav a:hover {
 /* ── Key Vault, Disclosures & Checklists ────────────────────────── */
 .sc-key-preview {
   display: block;
-  padding: 10px 13px;
+  padding: var(--sc-space-10) var(--sc-space-13);
   border-radius: 9px;
   background: var(--sc-inset);
   border: 1px solid var(--sc-border);
@@ -1163,7 +1134,7 @@ header .nav a:hover {
   background: var(--sc-surface);
   border: 1px solid var(--sc-border);
   border-radius: 12px;
-  padding: 13px 18px;
+  padding: var(--sc-space-13) var(--sc-space-18);
 }
 
 .sc-fold > summary {
@@ -1175,15 +1146,15 @@ header .nav a:hover {
 
 .sc-fold[open] > summary {
   color: var(--sc-heading);
-  margin-bottom: 12px;
+  margin-bottom: var(--sc-space-12);
 }
 
 .sc-guide-steps {
   margin: 0;
-  padding-left: 20px;
+  padding-left: var(--sc-space-20);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--sc-space-8);
   font-size: 13px;
   color: var(--sc-text);
 }
@@ -1195,14 +1166,14 @@ header .nav a:hover {
 .sc-checklist {
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: var(--sc-space-9);
 }
 
 .sc-check-item {
   display: flex;
   align-items: flex-start;
-  gap: 11px;
-  padding: 11px 14px;
+  gap: var(--sc-space-11);
+  padding: var(--sc-space-11) var(--sc-space-14);
   border-radius: 10px;
   border: 1px solid var(--sc-border);
   background: var(--sc-inset);
@@ -1215,13 +1186,13 @@ header .nav a:hover {
 }
 
 .sc-check-item input {
-  margin-top: 3px;
+  margin-top: var(--sc-space-3);
   accent-color: var(--sc-brass);
 }
 
 .sc-code-block {
   margin: 0;
-  padding: 13px 15px;
+  padding: var(--sc-space-13) var(--sc-space-15);
   border-radius: 10px;
   background: var(--sc-inset);
   border: 1px solid var(--sc-border);
@@ -1235,8 +1206,8 @@ header .nav a:hover {
 .sc-setup-form {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-  padding-top: 8px;
+  gap: var(--sc-space-12);
+  padding-top: var(--sc-space-8);
 }
 
 .sc-setup-form .sc-btn-row {
@@ -1246,7 +1217,7 @@ header .nav a:hover {
 /* ── Auth Login Card Polish ─────────────────────────────────────── */
 .sc-auth-shell {
   max-width: 580px;
-  margin: 36px auto;
+  margin: var(--sc-space-36) auto;
 }
 
 /* ── Responsive Breakpoints ─────────────────────────────────────── */
@@ -1262,7 +1233,7 @@ header .nav a:hover {
 
 @media (max-width: 860px) {
   #studioOwnerConsole {
-    padding: 0 16px !important;
+    padding: 0 var(--sc-space-16) !important;
   }
   .sc-kpi-grid,
   .sc-preset-grid {

@@ -98,6 +98,7 @@ pub struct InventoryTracker {
     last_network_exports: Vec<Value>,
     last_capabilities: Value,
     compute_cache: Value,
+    retry_compute: bool,
 }
 
 pub struct PollFrameInput<'a> {
@@ -139,7 +140,8 @@ impl InventoryTracker {
             last_services: Value::Null,
             last_network_exports: Vec::new(),
             last_capabilities: Value::Null,
-            compute_cache: hardware::compute_facts(),
+            compute_cache: Value::Null,
+            retry_compute: false,
         }
     }
 
@@ -172,7 +174,23 @@ impl InventoryTracker {
         let active_tasks = input.active_tasks;
         let now = unix_now();
         frame.insert("protocol_features".into(), protocol_features());
-        let dynamic = hardware::dynamic_state(active_tasks, now);
+        // Compute is snapshot-only; a recovered query needs a new generation.
+        if self.resync_needed || self.retry_compute {
+            let (compute, retry) = hardware::probe_compute();
+            self.resync_needed |= compute != self.compute_cache;
+            self.compute_cache = compute;
+            self.retry_compute = retry;
+        }
+        let devices = self
+            .compute_cache
+            .get("accelerators")
+            .and_then(Value::as_array);
+        let complete = devices.is_some();
+        let dynamic = hardware::dynamic_state_with_gpu(
+            active_tasks,
+            now,
+            devices.is_some_and(|rows| !rows.is_empty()),
+        );
         frame.insert("dynamic_state".into(), dynamic.clone());
         frame.remove("manifest");
         frame.remove("manifest_delta");
@@ -219,7 +237,7 @@ impl InventoryTracker {
                 },
                 "inventory": {
                     "generation": self.generation,
-                    "discovery_state": "complete",
+                    "discovery_state": if complete { "complete" } else { "partial" },
                     "discovery_source": "native",
                     "collected_at": now,
                     "ttl_seconds": MANIFEST_TTL_SECONDS,
@@ -307,5 +325,139 @@ impl InventoryTracker {
 impl Default for InventoryTracker {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    #[test]
+    fn local_gpu_probe_lifecycle() {
+        // Isolate PATH, config, and display discovery from all sibling tests.
+        if std::env::var_os("GPU_FIXTURE_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "inventory::tests::local_gpu_probe_lifecycle",
+                    "--nocapture",
+                ])
+                .current_dir(dir.path())
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("PATH", dir.path())
+                .env("GPU_FIXTURE_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{result:?}"
+            );
+            return;
+        }
+        assert_eq!(
+            std::env::current_dir().unwrap().as_os_str(),
+            std::env::var_os("PATH").unwrap()
+        );
+        let mut tracker = InventoryTracker::new();
+        let mut frame = Map::new();
+        let mut poll = |resync: bool| {
+            if resync {
+                tracker.request_resync();
+            }
+            tracker.attach_to_frame(
+                &mut frame,
+                &PollFrameInput {
+                    agent_id: "node-test",
+                    boot_id: "boot-test",
+                    permissions: &Permissions::safe_default(),
+                    share_roots: &[],
+                    route: "direct",
+                    active_tasks: 0,
+                },
+            );
+            let manifest = frame.get("manifest").cloned().unwrap_or_default();
+            if !manifest.is_null() {
+                assert!(!frame.contains_key("manifest_delta"));
+                serde_json::from_value::<tofu_resource_fabric::NodeManifest>(manifest.clone())
+                    .unwrap()
+                    .validate()
+                    .unwrap();
+            }
+            manifest
+        };
+        let missing = poll(false);
+        assert_eq!(missing["inventory"]["discovery_state"], "partial");
+        assert!(missing["compute"].get("accelerators").is_none());
+        // Only this isolated process writes the executable, before any fork.
+        fs::write(
+            "nvidia-smi",
+            r#"#!/bin/sh
+[ "$2" = '--format=csv,noheader,nounits' ] || exit 2
+case "$1" in
+  --query-gpu=memory.free) echo 0; exit 0 ;;
+  --query-gpu=name,memory.total) echo query >> calls ;;
+  *) exit 2 ;;
+esac
+read -r mode < mode
+case "$mode" in
+  transient) echo 'Stale, 4096'; exit 1 ;;
+  banner) echo 'NVIDIA-SMI 550.54.15 Driver Version: 550.54.15' ;;
+  zero) exit 0 ;;
+  gpu) echo 'NVIDIA L4, 23034' ;;
+  *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions("nvidia-smi", fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write("mode", "gpu\n").unwrap();
+        assert!(poll(false).is_null());
+        assert!(!std::path::Path::new("calls").exists());
+        let found = poll(true);
+        assert_eq!(found["compute"]["accelerators"][0]["model"], "NVIDIA L4");
+        assert_eq!(found["dynamic_state"]["accelerator_free_gib"], 0.0);
+        fs::write("mode", "transient\n").unwrap();
+        let failed = poll(true);
+        assert_eq!(failed["inventory"]["discovery_state"], "partial");
+        assert!(failed["compute"].get("accelerators").is_none());
+        assert!(failed["dynamic_state"]
+            .get("accelerator_free_gib")
+            .is_none());
+        fs::write("mode", "banner\n").unwrap();
+        assert!(poll(false).is_null());
+        fs::write("mode", "zero\n").unwrap();
+        let zero = poll(false);
+        assert_eq!(zero["inventory"]["discovery_state"], "complete");
+        assert_eq!(zero["compute"]["accelerators"], json!([]));
+        fs::write("mode", "gpu\n").unwrap();
+        assert!(poll(false).is_null());
+        let recovered = poll(true);
+        assert_eq!(recovered["inventory"]["generation"], 5);
+        assert_eq!(recovered["compute"], found["compute"]);
+        assert!(poll(false).is_null());
+        assert_eq!(fs::read_to_string("calls").unwrap().lines().count(), 5);
+        // Hold a writer deliberately to inject Linux ETXTBSY on exec.
+        let writer = fs::OpenOptions::new()
+            .write(true)
+            .open("nvidia-smi")
+            .unwrap();
+        assert_eq!(
+            Command::new("nvidia-smi")
+                .status()
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ETXTBSY)
+        );
+        assert_eq!(poll(true)["inventory"]["discovery_state"], "partial");
+        drop(writer);
+        let retry = poll(false);
+        assert_eq!(retry["compute"], found["compute"]);
+        assert_eq!(retry["inventory"]["generation"], 7);
+        assert!(poll(false).is_null());
+        assert_eq!(fs::read_to_string("calls").unwrap().lines().count(), 6);
     }
 }

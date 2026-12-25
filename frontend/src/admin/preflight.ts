@@ -62,7 +62,8 @@ export function addPreflight(
   if (hasBlocker || deploy) bar.open = true;
 
   const summary = doc.createElement('summary');
-  summary.className = 'sc-health-summary';
+  summary.className = 'ui-disclosure';
+  summary.classList.add('sc-health-summary');
 
   const chips = doc.createElement('div');
   chips.className = 'sc-health-chips';
@@ -98,7 +99,7 @@ export function addPreflight(
   const expandHint = doc.createElement('span');
   expandHint.className = 'sc-card-desc';
   expandHint.style.margin = '0';
-  expandHint.textContent = hasBlocker || deploy ? '查看核验项' : '展开详情 ▾';
+  expandHint.textContent = hasBlocker || deploy ? '查看核验项' : '展开详情';
   const reload = createButton({ label: '重新检查', size: 'sm', disabled: busy, onClick: refresh }, doc);
   reload.classList.add('btn', 'btn-secondary', 'btn-sm');
   reload.dataset.recheckIssuer = 'true';

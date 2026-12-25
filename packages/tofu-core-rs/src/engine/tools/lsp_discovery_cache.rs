@@ -228,7 +228,7 @@ mod tests {
 
         let stamp = capture_stamp_with(root, &path_env, |p| {
             if p == Path::new("/mnt/fuse/bin") {
-                Err(io::Error::new(io::ErrorKind::Other, "FUSE EIO"))
+                Err(io::Error::other("FUSE EIO"))
             } else {
                 Err(io::Error::new(io::ErrorKind::NotFound, "absent"))
             }

@@ -138,6 +138,19 @@ Every node manifest separates five layers across seven resource dimensions
 5. **Authorization**: stays external (Home ceilings, grants, exports) and is
    never trusted from node self-reports.
 
+The node's local GPU probe runs the documented selective `nvidia-smi` device
+query and never infers a device from a version banner or driver string alone.
+A missing executable or a successful query (including an empty device list for
+a host with zero cards) stays cached in the link's `InventoryTracker`; a
+non-zero exit, timeout, or malformed report is transient, is never presented
+as a genuine zero-card inventory, and is re-probed on the next poll until it
+recovers. A manifest resync invalidates the cached compute facts so a newly
+installed or repaired tool is measured again. Unknown results omit
+`accelerators` and mark discovery `partial`; a successful zero-card query
+sends an empty array with `complete` discovery. Only detected cards trigger
+free-memory sampling; a measured zero is valid. Accelerator facts remain
+observational and never cap or refuse work.
+
 ### Registered SSH storage and native reachability
 
 The SSH adapter enables connection reuse only when a verified private
@@ -183,7 +196,9 @@ response.
 - On a generation gap or `boot_id` change, Rust `apply_delta` returns
   `ResyncRequired`, the bridge reports `manifest_resync_required: true`, and
   `tofu-node`'s `InventoryTracker` resends a full manifest snapshot on the next
-  poll without dropping the session.
+  poll without dropping the session. Because incremental deltas do not carry
+  compute facts, a refreshed compute result (including a recovered GPU probe)
+  is also published in a full manifest snapshot.
 - On SQLite, the bridge publishes observations with the current node key and
   expected record version. Resource inventory reads the same owner's config,
   native manifests and SSH observation pages. The SQL transport checks the

@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createErrorEnvelopePresentation } from '../../error-presentation';
+import en from '../../i18n/locales/en.json';
+import zh from '../../i18n/locales/zh.json';
 import { escapeHtml } from '../../html-safety';
 import { normalizeTokenUsage } from '../../token-usage';
 import {
@@ -25,13 +27,26 @@ const vm = await vi.importActual<{
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '../../../..');
 
-/** Load the production retained-footer renderer with its real fallback cause
- *  formatting owner, as the composed app runtime provides it. */
-function renderFinishInfoHtml(): (msg: Record<string, unknown>) => string {
+type TestLocale = 'en' | 'zh';
+
+function translateFor(locale: TestLocale): (key: string, params?: Readonly<Record<string, unknown>>) => string {
+  const messages = (locale === 'zh' ? zh : en) as Record<string, string>;
+  return (key, params) => {
+    const template = messages[key] ?? key;
+    if (!params) return template;
+    return template.replace(/\{([A-Za-z0-9_]+)\}/g, (token, name: string) => (
+      Object.prototype.hasOwnProperty.call(params, name) ? String(params[name] ?? '') : token));
+  };
+}
+
+/** Load the production retained-footer renderer with real locale interpolation
+ *  and its real fallback cause formatting owner, as the app runtime provides it. */
+function renderFinishInfoHtml(locale: TestLocale = 'en'): (msg: Record<string, unknown>) => string {
   const finishInfoSource = readFileSync(
     join(REPO_ROOT, 'frontend/src/runtime/sections/ui/finish_info.js'),
     'utf8',
   );
+  const translate = translateFor(locale);
   const sandbox: Record<string, unknown> = {
     console,
     Date,
@@ -50,7 +65,7 @@ function renderFinishInfoHtml(): (msg: Record<string, unknown>) => string {
     runtimeScope: Object.create(null),
     document: { getElementById: () => null, querySelectorAll: () => [] },
     window: undefined,
-    t: (key: string) => key,
+    t: (key: string, params?: Readonly<Record<string, unknown>>) => translate(key, params),
     Icon: () => '<svg/>',
     escapeHtml,
     normalizeTokenUsage,
@@ -61,13 +76,35 @@ function renderFinishInfoHtml(): (msg: Record<string, unknown>) => string {
     _brandSvg: () => '<svg class="brand"/>',
     _providerDisplayName: (id: string) => id,
     fallbackCauseParts: createErrorEnvelopePresentation({
-      translate: ((key: string) => key) as never,
+      translate: translate as never,
     }).fallbackCauseParts,
   };
   sandbox.window = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(finishInfoSource, sandbox);
   return sandbox.renderFinishInfo as (msg: Record<string, unknown>) => string;
+}
+
+/** Visible text of one exact-class finish tag, without tooltip or svg content. */
+function visibleTagText(html: string, className: string): string {
+  const searched = `<span class="${className}"`;
+  const start = html.indexOf(searched);
+  if (start < 0) return '';
+  const openEnd = html.indexOf('>', start);
+  const close = html.indexOf('</span>', openEnd + 1);
+  if (openEnd < 0 || close < 0) return '';
+  return html.slice(openEnd + 1, close).replace(/<[^>]*>/g, '').trim();
+}
+
+function tagAttribute(html: string, className: string, attribute: string): string {
+  const searched = `<span class="${className}"`;
+  const start = html.indexOf(searched);
+  if (start < 0) return '';
+  const openEnd = html.indexOf('>', start);
+  if (openEnd < 0) return '';
+  const match = html.slice(start, openEnd)
+    .match(new RegExp(`\\b${attribute}="([^"]*)"`));
+  return match?.[1] ?? '';
 }
 
 function legacyRouteSnapshot(model: string, providerId: string) {
@@ -211,7 +248,7 @@ describe('resolveTurnServingRoute', () => {
   });
 
   it('renders finish-tag preset without models/ prefix while preserving raw wire id in route tooltip', () => {
-    const renderFinishInfo = renderFinishInfoHtml();
+    const renderFinishInfo = renderFinishInfoHtml('en');
 
     const html = renderFinishInfo({
       _turnStatus: 'completed',
@@ -238,7 +275,7 @@ describe('resolveTurnServingRoute', () => {
   });
 
   it('shows the actual native route over a legacy snapshot in the production finish_info footer', () => {
-    const html = renderFinishInfoHtml()({
+    const html = renderFinishInfoHtml('en')({
       _turnStatus: 'completed',
       model: 'gemini-4-neon',
       providerId: 'sub_credit_antigravity',
@@ -250,42 +287,56 @@ describe('resolveTurnServingRoute', () => {
       usage: { prompt_tokens: 1000, completion_tokens: 100, total_tokens: 1100 },
     });
 
-    expect(html).toContain('title="Model: deepseek-v4.1-flash"');
-    expect(html).toContain('<span class="finish-tag preset"');
-    expect(html).toContain('<span class="finish-tag route"');
-    expect(html).toContain('opencode_go');
-    expect(html).toContain('••1234');
-    expect(html).toContain('Actual model: deepseek-v4.1-flash');
-    expect(html).not.toContain('gemini-4-neon');
-    expect(html).not.toContain('sub_credit_antigravity');
+    expect(visibleTagText(html, 'finish-tag preset')).toBe('deepseek-v4.1-flash');
+    expect(tagAttribute(html, 'finish-tag preset', 'title')).toBe('Model: deepseek-v4.1-flash');
+    expect(visibleTagText(html, 'finish-tag route')).toBe('opencode_go · ••1234');
+    expect(tagAttribute(html, 'finish-tag route', 'title')).toContain('Actual model: deepseek-v4.1-flash');
+    expect(visibleTagText(html, 'finish-tag preset')).not.toContain('gemini-4-neon');
+    expect(visibleTagText(html, 'finish-tag route')).not.toContain('sub_credit_antigravity');
   });
 
-  it('keeps the explicit fallback separate from the actual CLI route in the production finish_info footer', () => {
-    const html = renderFinishInfoHtml()({
-      _turnStatus: 'completed',
-      model: 'gemini-4-neon',
-      providerId: 'sub_credit_antigravity',
-      fallbackFrom: 'gemini-4-neon',
-      fallbackModel: 'muse-ember-1.1',
-      fallbackKind: 'quota',
-      fallbackReason: 'quota: You have no credits remaining.',
-      routeSnapshot: legacyRouteSnapshot('gemini-4-neon', 'sub_credit_antigravity'),
-      lastRoundUsage: {
-        round: 2, model: 'muse-ember-1.1', resolvedModel: 'opencode/muse-ember-1.1-free',
-        providerId: 'local_cli:opencode', keyName: 'local_identity', keyTail: '',
-      },
-      usage: { prompt_tokens: 1000, completion_tokens: 100, total_tokens: 1100 },
+  it.each([
+    ['en', {
+      fallbackTag: 'Fallback', kind: 'Quota exhausted',
+      tip: 'Original model gemini-4-neon failed, fell back to muse-ember-1.1',
+      reason: 'Reason: You have no credits remaining.',
+    }],
+    ['zh', {
+      fallbackTag: '回退', kind: '配额耗尽',
+      tip: '原模型 gemini-4-neon 失败，已回退到 muse-ember-1.1',
+      reason: '失败原因 / Reason: You have no credits remaining.',
+    }],
+  ] as const)('keeps the explicit fallback separate from the actual CLI route in the production finish_info footer (%s)',
+    (locale, expected) => {
+      const html = renderFinishInfoHtml(locale)({
+        _turnStatus: 'completed',
+        model: 'gemini-4-neon',
+        providerId: 'sub_credit_antigravity',
+        fallbackFrom: 'gemini-4-neon',
+        fallbackModel: 'muse-ember-1.1',
+        fallbackKind: 'quota',
+        fallbackReason: 'quota: You have no credits remaining.',
+        routeSnapshot: legacyRouteSnapshot('gemini-4-neon', 'sub_credit_antigravity'),
+        lastRoundUsage: {
+          round: 2, model: 'muse-ember-1.1', resolvedModel: 'opencode/muse-ember-1.1-free',
+          providerId: 'local_cli:opencode', keyName: 'local_identity', keyTail: '',
+        },
+        usage: { prompt_tokens: 1000, completion_tokens: 100, total_tokens: 1100 },
+      });
+
+      expect(visibleTagText(html, 'finish-tag preset')).toBe('opencode/muse-ember-1.1-free');
+      expect(tagAttribute(html, 'finish-tag preset', 'title')).toBe('Model: opencode/muse-ember-1.1-free');
+      expect(visibleTagText(html, 'finish-tag route')).toBe('local_cli:opencode · local_identity');
+      const routeTitle = tagAttribute(html, 'finish-tag route', 'title');
+      expect(routeTitle).toContain('Provider: local_cli:opencode');
+      expect(routeTitle).toContain('Actual model: opencode/muse-ember-1.1-free');
+      expect(visibleTagText(html, 'finish-tag warn')).toBe(`${expected.fallbackTag} → muse-ember-1.1`);
+      const fallbackTitle = tagAttribute(html, 'finish-tag warn', 'title');
+      expect(fallbackTitle).toContain(expected.tip);
+      expect(fallbackTitle).toContain(expected.reason);
+      expect(visibleTagText(html, 'fb-cause-kind')).toBe(expected.kind);
+      expect(visibleTagText(html, 'fb-cause-detail')).toBe('You have no credits remaining.');
+      expect(visibleTagText(html, 'finish-tag preset')).not.toContain('gemini-4-neon');
+      expect(visibleTagText(html, 'finish-tag route')).not.toContain('sub_credit_antigravity');
     });
-
-    expect(html).toContain('title="Model: opencode/muse-ember-1.1-free"');
-    expect(html).toContain('Provider: local_cli:opencode');
-    expect(html).toContain('Actual model: opencode/muse-ember-1.1-free');
-    expect(html).toContain('finishInfo.fallbackTag');
-    expect(html).toContain('→ muse-ember-1.1');
-    expect(html).toContain('class="finish-tag warn fb-cause"');
-    expect(html).toContain('Quota exhausted');
-    expect(html).toContain('You have no credits remaining.');
-    expect(html).not.toContain('gemini-4-neon');
-    expect(html).not.toContain('sub_credit_antigravity');
-  });
 });

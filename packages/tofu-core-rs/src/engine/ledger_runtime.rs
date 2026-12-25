@@ -726,6 +726,44 @@ pub trait CompactionSummarizer: Send + Sync {
     fn summarize_era(&self, prompt: &str, covered: (u64, u64)) -> Option<Value>;
 }
 
+/// Canonical minimal-reasoning policy for background L2/L3 compaction JSON
+/// summaries. `ResilientStreamingProvider::prepare_for_target` adapts this
+/// intent independently for every concrete endpoint target via
+/// `reasoning::adapt_request_for_profile`:
+/// - Toggleable reasoning models (`can_disable == true`) disable thinking.
+/// - Always-on reasoning models (`can_disable == false`) resolve `off -> lowest`
+///   (`cheapest_rung`, e.g. `"low"` or `"minimal"`).
+/// - Undocumented ladders and non-reasoning/unprofiled targets degrade cleanly
+///   to omission with zero contract errors.
+pub fn compaction_minimal_reasoning() -> Value {
+    json!({"thinking_depth": "off"})
+}
+
+/// Output token budget for a compaction endpoint target.
+///
+/// Non-reasoning and thinking-disableable endpoints keep the compact 2,048-token
+/// JSON summary bound. Always-on reasoning endpoints (`can_disable != true`,
+/// where thinking tokens share the same `max_tokens` pool as the JSON seal)
+/// preserve the model's declared `max_output_tokens` instead of clamping to
+/// 2,048 and truncating mid-JSON.
+pub fn compaction_target_max_tokens(
+    declared_max_output_tokens: Option<u64>,
+    inference_profile: Option<&Value>,
+) -> u64 {
+    let always_on_reasoning = inference_profile
+        .and_then(|p| p.get("reasoning"))
+        .and_then(Value::as_object)
+        .is_some_and(|r| {
+            r.get("support").and_then(Value::as_str) == Some("supported")
+                && r.get("can_disable").and_then(Value::as_bool) != Some(true)
+        });
+    if always_on_reasoning {
+        declared_max_output_tokens.unwrap_or(2048)
+    } else {
+        declared_max_output_tokens.unwrap_or(2048).min(2048)
+    }
+}
+
 /// A lightweight model summarizer over an already-admitted non-reasoning
 /// provider route. It is called only from the background worker thread; the
 /// main agent loop never waits for it.
@@ -3240,5 +3278,125 @@ mod tests {
                 panic!("event {kind} failed contract admission: {err:?} payload={payload}")
             });
         }
+    }
+
+    #[test]
+    fn compaction_minimal_reasoning_adapts_per_target_and_max_tokens_preserves_always_on_headroom()
+    {
+        let compile_for = |model: &str, profile: Option<&Value>, protocol: &str| {
+            let req = compaction_minimal_reasoning();
+            let adapted = crate::reasoning::adapt_request_for_profile(
+                &req,
+                profile,
+                Some(protocol),
+                false,
+                true,
+            )
+            .unwrap_or_else(|| json!({}));
+            let intent = crate::reasoning::capture_intent(&adapted, &json!(1.0))
+                .expect("capture compaction reasoning intent");
+            let mut body = serde_json::Map::new();
+            crate::reasoning::compile(&mut body, model, profile, &intent)
+                .expect("compile compaction reasoning");
+            body
+        };
+
+        // 1. Always-on Responses flagship (`gpt-6.3-astra`) -> lowest effort ("low").
+        let astra = json!({
+            "reasoning": {
+                "support": "supported",
+                "wire_format": "reasoning_effort",
+                "can_disable": false,
+                "supported_efforts": ["low", "medium", "high", "xhigh", "max"],
+                "default_effort": "medium"
+            }
+        });
+        assert_eq!(
+            compile_for("gpt-6.3-astra", Some(&astra), "responses").get("reasoning_effort"),
+            Some(&json!("low"))
+        );
+        assert_eq!(
+            compaction_target_max_tokens(Some(128_000), Some(&astra)),
+            128_000
+        );
+
+        // 2. Always-on OpenCode Go `deepseek-v4.1-flash` (`default_effort: "high"`) -> "low"
+        //    and preserves declared max_output_tokens instead of truncating at 2048.
+        let ds_oc = json!({
+            "reasoning": {
+                "support": "supported",
+                "wire_format": "reasoning_effort",
+                "can_disable": false,
+                "supported_efforts": ["low", "high", "max"],
+                "default_effort": "high"
+            }
+        });
+        assert_eq!(
+            compile_for("deepseek-v4.1-flash", Some(&ds_oc), "openai").get("reasoning_effort"),
+            Some(&json!("low"))
+        );
+        assert_eq!(
+            compaction_target_max_tokens(Some(384_000), Some(&ds_oc)),
+            384_000
+        );
+
+        // 3. Toggleable `thinking_type` (`deepseek-v4.1-flash-1214` native) -> disabled + 2048 cap.
+        let ds_native = json!({
+            "reasoning": {
+                "support": "supported",
+                "wire_format": "thinking_type",
+                "can_disable": true,
+                "supported_efforts": ["low", "high", "max"],
+                "default_effort": "high"
+            }
+        });
+        let ds_native_body = compile_for("deepseek-v4.1-flash-1214", Some(&ds_native), "openai");
+        assert_eq!(ds_native_body["thinking"]["type"], json!("disabled"));
+        assert_eq!(
+            compaction_target_max_tokens(Some(128_000), Some(&ds_native)),
+            2048
+        );
+
+        // 4. Toggleable `reasoning_effort` with `disabled_effort: "none"` (`gpt-6-luna`) -> "none".
+        let luna = json!({
+            "reasoning": {
+                "support": "supported",
+                "wire_format": "reasoning_effort",
+                "can_disable": true,
+                "disabled_effort": "none",
+                "supported_efforts": ["none", "low", "medium", "high"],
+                "default_effort": "medium"
+            }
+        });
+        assert_eq!(
+            compile_for("gpt-6-luna", Some(&luna), "openai").get("reasoning_effort"),
+            Some(&json!("none"))
+        );
+        assert_eq!(
+            compaction_target_max_tokens(Some(128_000), Some(&luna)),
+            2048
+        );
+
+        // 5. Undocumented ladder (`mimo-v2.6-flash@opencode_go`) -> clean omission + headroom.
+        let undoc = json!({
+            "reasoning": {
+                "support": "supported",
+                "wire_format": "reasoning_effort",
+                "can_disable": false,
+                "effort_knowledge": "undocumented"
+            }
+        });
+        let undoc_body = compile_for("mimo-v2.6-flash", Some(&undoc), "openai");
+        assert!(undoc_body.get("reasoning_effort").is_none());
+        assert_eq!(
+            compaction_target_max_tokens(Some(131_072), Some(&undoc)),
+            131_072
+        );
+
+        // 6. Plain / unprofiled model -> no reasoning fields + 2048 cap.
+        let plain_body = compile_for("qwen2.5-7b-instruct", None, "openai");
+        assert!(plain_body.get("reasoning_effort").is_none());
+        assert!(plain_body.get("thinking").is_none());
+        assert_eq!(compaction_target_max_tokens(Some(32_768), None), 2048);
     }
 }

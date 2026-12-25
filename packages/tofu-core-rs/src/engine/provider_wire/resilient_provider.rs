@@ -1385,6 +1385,12 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                             first_failed_provider =
                                                 Some((target_source_label(target), "geo_blocked"));
                                         }
+                                        if let Some(ref cb) = self.circuit_breaker {
+                                            cb.record_transient_failure_for_owner(
+                                                self.owner_user_id,
+                                                &ep_key,
+                                            );
+                                        }
                                         skipped_endpoint_keys.insert(ep_key);
                                         last_outcome = Some(report.outcome);
                                         break;
@@ -1630,6 +1636,12 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                     if first_failed_provider.is_none() {
                                         first_failed_provider =
                                             Some((target_source_label(target), skip_kind));
+                                    }
+                                    if let Some(ref cb) = self.circuit_breaker {
+                                        cb.record_transient_failure_for_owner(
+                                            self.owner_user_id,
+                                            &ep_key,
+                                        );
                                     }
                                     skipped_endpoint_keys.insert(ep_key);
                                     last_outcome = Some(report.outcome);

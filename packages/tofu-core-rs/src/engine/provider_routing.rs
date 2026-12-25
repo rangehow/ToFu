@@ -856,14 +856,38 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
         main_model_id: Option<&str>,
         circuit_breaker: Option<&ProviderCircuitBreaker>,
     ) -> Result<Option<(String, Vec<ResolvedProviderRoute>)>, RouteResolveError> {
+        Ok(self
+            .resolve_cheap_compaction_candidates_vs_main_with_health(
+                owner_user_id,
+                tenant_id,
+                main_model_id,
+                circuit_breaker,
+            )?
+            .into_iter()
+            .next())
+    }
+
+    /// Ranked multi-candidate variant of
+    /// [`Self::resolve_cheap_compaction_routes_vs_main_with_health`] returning
+    /// every healthy, strictly-cheaper compaction model in Pareto-value order
+    /// (deduplicated by `model_id` with distinct healthy routes merged), so
+    /// compaction failover walks cheaper healthy alternatives before ever
+    /// falling back to the flagship main model.
+    pub fn resolve_cheap_compaction_candidates_vs_main_with_health(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        main_model_id: Option<&str>,
+        circuit_breaker: Option<&ProviderCircuitBreaker>,
+    ) -> Result<Vec<(String, Vec<ResolvedProviderRoute>)>, RouteResolveError> {
         if owner_user_id == 0 {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let Some(row) = self.store.get_authority(owner_user_id, tenant_id)? else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         let Some(document) = row.get("document").and_then(Value::as_object) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         let models = collect_objects(document.get("models"));
         let weighted_price = |offering: &serde_json::Map<String, Value>,
@@ -880,28 +904,42 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     None
                 }
             };
-            if let Some(price) = extract(offering.get("actual_pricing")) {
-                return Some(price);
-            }
-            if let Some(price) = model_row.and_then(|m| extract(m.get("list_pricing"))) {
-                return Some(price);
+            let actual = extract(offering.get("actual_pricing"));
+            if actual.is_some_and(|p| p > 0) {
+                return actual;
             }
             if offering.get("free_tier").and_then(Value::as_bool) == Some(true)
                 || offering.get("service_tier").and_then(Value::as_str) == Some("free")
             {
                 return Some(0);
             }
+            // Paid subscription offerings (e.g. `oauth_codex`, `opencode_go`,
+            // `bailian_token_plan`) often record `actual_pricing: 0` while still
+            // consuming flagship vs flash quota. Resolve their real market price
+            // from `list_pricing` / catalog table before accepting `$0` so a
+            // flagship subscription route never pretends to be cheaper than a
+            // flash/cheap model.
+            let list = model_row.and_then(|m| extract(m.get("list_pricing")));
+            if list.is_some_and(|p| p > 0) {
+                return list;
+            }
             let model_id = model_id_hint.or_else(|| {
                 offering
                     .get("model")
                     .and_then(|m| m.get("model_id"))
                     .and_then(Value::as_str)
-            })?;
-            let pricing = super::cost::lookup_model_pricing(model_id, None)?;
-            Some(
-                ((0.85 * pricing.input_per_million + 0.15 * pricing.output_per_million)
-                    * 1_000_000.0) as u64,
-            )
+            });
+            if let Some(mid) = model_id {
+                if let Some(pricing) = super::cost::lookup_model_pricing(mid, None) {
+                    let table_price = ((0.85 * pricing.input_per_million
+                        + 0.15 * pricing.output_per_million)
+                        * 1_000_000.0) as u64;
+                    if table_price > 0 {
+                        return Some(table_price);
+                    }
+                }
+            }
+            actual.or(list)
         };
         let offerings = collect_objects(document.get("offerings"));
         // For flagship subscription routes (e.g. `oauth_codex` `gpt-6.3-astra`),
@@ -1025,6 +1063,16 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             let Some(model_id) = model_obj.get("model_id").and_then(Value::as_str) else {
                 continue;
             };
+            // Never select the main conversation model as a "cheaper" compaction
+            // alternative to itself (even if its subscription offering has `$0`
+            // actual_pricing).
+            if main_model_id.is_some_and(|target| {
+                model_id == target
+                    || target.ends_with(&format!("/{model_id}"))
+                    || model_id.ends_with(&format!("/{target}"))
+            }) {
+                continue;
+            }
             let model_row = models.iter().find(|model| {
                 model.get("creator_id").and_then(Value::as_str) == Some(creator_id)
                     && model.get("model_id").and_then(Value::as_str) == Some(model_id)
@@ -1158,6 +1206,8 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 .then_with(|| a.priority.cmp(&b.priority))
                 .then_with(|| a.offering_id.cmp(&b.offering_id))
         });
+        let mut ranked: Vec<(String, Vec<ResolvedProviderRoute>)> = Vec::new();
+        let mut index_by_model: HashMap<String, usize> = HashMap::new();
         for cand in candidates {
             let offering_id = cand.offering_id;
             let model_id = cand.model_id;
@@ -1180,11 +1230,27 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     routes
                 };
                 if !healthy.is_empty() {
-                    return Ok(Some((model_id, healthy)));
+                    if let Some(&pos) = index_by_model.get(&model_id) {
+                        let existing = &mut ranked[pos].1;
+                        for route in healthy {
+                            let duplicate = existing.iter().any(|r| {
+                                r.provider_id == route.provider_id
+                                    && r.base_url == route.base_url
+                                    && r.wire_model_id == route.wire_model_id
+                                    && r.credential_id == route.credential_id
+                            });
+                            if !duplicate {
+                                existing.push(route);
+                            }
+                        }
+                    } else {
+                        index_by_model.insert(model_id.clone(), ranked.len());
+                        ranked.push((model_id, healthy));
+                    }
                 }
             }
         }
-        Ok(None)
+        Ok(ranked)
     }
 
     /// Resolve a genuinely diverse panel of enabled chat models across distinct

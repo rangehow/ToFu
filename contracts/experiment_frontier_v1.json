@@ -1,18 +1,30 @@
 {
   "schema": "tofu.research.experiment_frontier/v1",
   "version": 1,
-  "snapshot_date": "2026-12-23",
+  "snapshot_date": "2026-12-25",
   "authority_doc": "docs/PAPER_QUALITY.md",
   "policy": {
     "model_supersession_rule": "A main-experiment model is stale when an official same-family or same-scale peer successor generation already exists on HuggingFace/official release channels prior to the target venue year or when the model release lags the current year by >=2 calendar years. Papers evaluating LLMs must include >=2 distinct current-generation families (or >=1 when single-family is explicitly scoped with >=2 datasets) rather than relying solely on superseded cached checkpoints.",
+    "scale_diversity_rule": "Each model lineage declares a factual scale_tier ('small_open' for <=14B local open-weight models, 'large_open' for >=26B open-weight models, 'frontier_closed' for hosted/OAuth frontier closed-source LLMs). Evaluating exclusively small_open models without at least one large_open or frontier_closed validation slice triggers a pre-writing scale-coverage advisory so authors validate cross-scale generalization before drafting.",
     "benchmark_currency_rule": "Empirical evaluations on established domains must pair classic/legacy benchmarks (released >=3 years prior to the current year) with at least one published contemporary peer benchmark (released within the past 2 calendar years or actively used by recent peer papers in the field).",
     "peer_frontier_overlay_note": "Static release metadata is always combined with live peer-paper models and datasets extracted by survey method_matrix, paper_novelty_audit, and .tofu/peer_experiment_frontier.json so currency checks stay fresh beyond this snapshot date."
   },
   "model_generations": [
     {
+      "id": "qwen3.5-large",
+      "display_name": "Qwen3.5-27B/32B/72B",
+      "family": "qwen",
+      "scale_tier": "large_open",
+      "release_year": 2026,
+      "release_month": 2,
+      "patterns": ["qwen3.5-27b", "qwen3.5-32b", "qwen3.5-35b", "qwen3.5-72b", "qwen3.5-122b", "qwen3-32b", "qwen3-30b", "qwen3-235b"],
+      "superseded_by": []
+    },
+    {
       "id": "qwen3.5",
       "display_name": "Qwen3.5",
       "family": "qwen",
+      "scale_tier": "small_open",
       "release_year": 2026,
       "release_month": 2,
       "patterns": ["qwen3.5", "qwen-3.5", "qwen 3.5"],
@@ -22,6 +34,7 @@
       "id": "qwen3",
       "display_name": "Qwen3",
       "family": "qwen",
+      "scale_tier": "small_open",
       "release_year": 2025,
       "release_month": 4,
       "patterns": ["qwen3-", "qwen3 ", "qwen-3-", "qwen 3 ", "qwen3/"],
@@ -55,9 +68,20 @@
       "superseded_by": ["Qwen3 (2025-04)", "Qwen3.5 (2026-02)"]
     },
     {
+      "id": "gemma-4-large",
+      "display_name": "Gemma-4-26B/31B",
+      "family": "gemma",
+      "scale_tier": "large_open",
+      "release_year": 2026,
+      "release_month": 3,
+      "patterns": ["gemma-4-26b", "gemma-4-27b", "gemma-4-31b", "gemma-3-27b"],
+      "superseded_by": []
+    },
+    {
       "id": "gemma-4",
       "display_name": "Gemma-4",
       "family": "gemma",
+      "scale_tier": "small_open",
       "release_year": 2026,
       "release_month": 3,
       "patterns": ["gemma-4", "gemma4", "gemma 4"],
@@ -172,9 +196,20 @@
       "superseded_by": ["Ministral-3-8B (2025-10)", "Mistral-Small-3.1 (2025-03)"]
     },
     {
+      "id": "olmo-3-large",
+      "display_name": "Olmo-3-32B",
+      "family": "olmo",
+      "scale_tier": "large_open",
+      "release_year": 2025,
+      "release_month": 11,
+      "patterns": ["olmo-3-32b", "olmo3-32b", "olmo 3 32b"],
+      "superseded_by": []
+    },
+    {
       "id": "olmo-3",
       "display_name": "Olmo-3",
       "family": "olmo",
+      "scale_tier": "small_open",
       "release_year": 2025,
       "release_month": 11,
       "patterns": ["olmo-3", "olmo3", "olmo 3"],
@@ -298,45 +333,80 @@
       "superseded_by": ["Qwen3/3.5 (2025-2026)", "Gemma-3/4 (2025-2026)"]
     },
     {
+      "id": "gpt-6-frontier",
+      "display_name": "GPT-6.1 Terra / GPT-6.2 Sol / GPT-6.3 Astra",
+      "family": "openai",
+      "scale_tier": "frontier_closed",
+      "release_year": 2026,
+      "release_month": 6,
+      "patterns": ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6.3", "gpt-6.2", "gpt-6.1", "gpt-6"],
+      "superseded_by": []
+    },
+    {
       "id": "gpt-5-plus",
       "display_name": "GPT-5 / o3 / o4",
       "family": "openai",
+      "scale_tier": "frontier_closed",
       "release_year": 2025,
       "release_month": 4,
-      "patterns": ["gpt-5", "gpt-6", "o3-mini", "o4-mini"],
+      "patterns": ["gpt-5", "o3-mini", "o4-mini"],
       "superseded_by": []
     },
     {
       "id": "gpt-4-legacy",
       "display_name": "GPT-4 / GPT-4o (2023-2024)",
       "family": "openai",
+      "scale_tier": "frontier_closed",
       "release_year": 2024,
       "release_month": 5,
       "patterns": ["gpt-4o", "gpt-4-turbo", "gpt-4-0613", "gpt-4-1106", "gpt-3.5"],
-      "superseded_by": ["GPT-5 / o3 / o4-mini (2025-2026)"]
+      "superseded_by": ["GPT-6.1 Terra / GPT-6.3 Astra (2026)", "GPT-5 / o3 / o4-mini (2025)"]
+    },
+    {
+      "id": "claude-5-frontier",
+      "display_name": "Claude 5 (Sonnet 5.5 / Opus 5)",
+      "family": "anthropic",
+      "scale_tier": "frontier_closed",
+      "release_year": 2026,
+      "release_month": 5,
+      "patterns": ["claude-sonnet-5", "claude-opus-5", "claude-5", "claude 5"],
+      "superseded_by": []
     },
     {
       "id": "claude-4-plus",
       "display_name": "Claude 4 / 3.7+",
       "family": "anthropic",
+      "scale_tier": "frontier_closed",
       "release_year": 2025,
       "release_month": 2,
-      "patterns": ["claude-4", "claude 4", "claude-sonnet-4", "claude-opus-4", "claude-haiku-4", "claude-sonnet-5", "claude-opus-5", "claude-3.7"],
+      "patterns": ["claude-4", "claude 4", "claude-sonnet-4", "claude-opus-4", "claude-haiku-4", "claude-3.7"],
       "superseded_by": []
     },
     {
       "id": "claude-3-legacy",
       "display_name": "Claude 3 / 3.5 (2024)",
       "family": "anthropic",
+      "scale_tier": "frontier_closed",
       "release_year": 2024,
       "release_month": 6,
       "patterns": ["claude-3-opus", "claude-3-sonnet", "claude-3-haiku", "claude-3.5", "claude-3-5", "claude-2"],
-      "superseded_by": ["Claude 4 / Sonnet 4 / Opus 4 (2025-2026)"]
+      "superseded_by": ["Claude 5 / Sonnet 5.5 (2026)", "Claude 4 (2025)"]
+    },
+    {
+      "id": "gemini-4-frontier",
+      "display_name": "Gemini 4 (Neon / Helium / Carbon / Hydrogen)",
+      "family": "google_gemini",
+      "scale_tier": "frontier_closed",
+      "release_year": 2026,
+      "release_month": 4,
+      "patterns": ["gemini-4-neon", "gemini-4-helium", "gemini-4-carbon", "gemini-4-hydrogen", "gemini 4 neon", "gemini 4 helium", "gemini helium", "gemini-4"],
+      "superseded_by": []
     },
     {
       "id": "gemini-2.5-plus",
       "display_name": "Gemini 2.5 / 3",
       "family": "google_gemini",
+      "scale_tier": "frontier_closed",
       "release_year": 2025,
       "release_month": 3,
       "patterns": ["gemini-2.5", "gemini 2.5", "gemini-3", "gemini 3"],
@@ -346,10 +416,11 @@
       "id": "gemini-1-legacy",
       "display_name": "Gemini 1.0 / 1.5",
       "family": "google_gemini",
+      "scale_tier": "frontier_closed",
       "release_year": 2024,
       "release_month": 2,
       "patterns": ["gemini-1.5", "gemini-1.0"],
-      "superseded_by": ["Gemini 2.5 / Gemini 3 (2025-2026)"]
+      "superseded_by": ["Gemini 4 Neon / Helium (2026)", "Gemini 2.5 / 3 (2025)"]
     },
     {
       "id": "legacy-early-llm",

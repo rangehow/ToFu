@@ -69,6 +69,7 @@ export interface DrawerFeedbackBanner {
   readonly linkLabel?: string | null;
   readonly undoCheckpointId?: string | null;
   readonly undoCheckpointLabel?: string | null;
+  readonly retry?: 'checkpoints' | null;
 }
 
 export interface CommentDraftTarget {
@@ -887,6 +888,19 @@ function renderFeedbackBanner(
                 ${isZh
                   ? `撤销（恢复 ${feedback.undoCheckpointLabel || feedback.undoCheckpointId}）`
                   : `Undo (Restore ${feedback.undoCheckpointLabel || feedback.undoCheckpointId})`}
+              </button>
+            `
+          : nothing}
+        ${feedback.retry === 'checkpoints'
+          ? html`
+              <button
+                type="button"
+                class="drd-btn drd-btn--primary"
+                data-drd-action="retry-checkpoints"
+                ?disabled=${actionBusy}
+                @click=${() => ports.onRefreshCheckpoints()}
+              >
+                ${isZh ? '重试' : 'Retry'}
               </button>
             `
           : nothing}

@@ -2070,6 +2070,31 @@ pub(crate) fn queue_cancel(
     }
     let previous_revision =
         crate::conversation_header::revision(database, transaction, &request.conversation_id)?;
+    if let Some((row_instance_id, attempt_id)) = crate::queue::row_instance_and_attempt(
+        database,
+        transaction,
+        &request.conversation_id,
+        &request.queue_id,
+    )? {
+        if let Some(expected) = request
+            .expected_row_instance_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            if row_instance_id != expected {
+                return Err(conflict("queue row identity changed"));
+            }
+        }
+        if let Some(expected) = request
+            .expected_attempt_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            if attempt_id != expected {
+                return Err(conflict("queue row attempt changed"));
+            }
+        }
+    }
     if crate::queue::cancel_background_receipt(
         database,
         transaction,

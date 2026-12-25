@@ -320,6 +320,7 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
   dialog.className = 'drd-dialog';
   dialog.setAttribute('aria-label', isZh ? '变更文件审查' : 'Files Changed Review');
   const host = doc.createElement('div');
+  host.className = 'drd-host';
   dialog.appendChild(host);
   doc.body.appendChild(dialog);
 
@@ -353,6 +354,7 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
   // Shadow-git checkpoint timeline state
   let checkpointsEnabled = false;
   let checkpointsLoading = Boolean(checkpointClient);
+  let snapshotListFailed = false;
   let diffLoading = false;
   let actionBusy = false;
   let checkpoints: WorkspaceCheckpointRecord[] = [];
@@ -586,6 +588,8 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
       const list = await checkpointClient.listCheckpoints(convId, activeAbort?.signal);
       if (closed || epoch !== loadEpoch) return;
       checkpointsLoading = false;
+      snapshotListFailed = false;
+      if (feedback?.retry === 'checkpoints') feedback = null;
       checkpoints = Array.from(list.checkpoints ?? []);
       checkpointsEnabled = Boolean(list.hasWorkspace && checkpoints.length > 0);
       if (!checkpointsEnabled) {
@@ -624,17 +628,26 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
         selectedCheckpointId = preferred;
         paint();
       }
-    } catch {
+    } catch (error: unknown) {
       if (closed || epoch !== loadEpoch) return;
+      const wasEnabled = checkpointsEnabled;
       checkpointsLoading = false;
-      if (!checkpointsEnabled && diffScope === 'snapshot') {
+      snapshotListFailed = true;
+      if (!wasEnabled && diffScope === 'snapshot') {
         applyFiles(domFiles);
       }
+      const detail = (error instanceof Error ? error.message : String(error)).trim();
+      const cause = detail ? (isZh ? `：${detail}` : `: ${detail}`) : '';
       feedback = {
         tone: 'error',
-        message: isZh
-          ? '快照列表暂不可用，已显示对话记录的文件变更。'
-          : 'Snapshots are unavailable; showing files recorded in the chat.',
+        message: wasEnabled
+          ? (isZh ? `刷新快照列表失败${cause}` : `Failed to refresh snapshots${cause}`)
+          : diffScope === 'snapshot'
+            ? (isZh
+                ? `快照列表暂不可用，已显示对话记录的文件变更${cause}`
+                : `Snapshots are unavailable; showing files recorded in the chat${cause}`)
+            : (isZh ? `快照列表暂不可用${cause}` : `Snapshots are unavailable${cause}`),
+        retry: 'checkpoints',
       };
       paint();
     }
@@ -904,6 +917,8 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
         if (scope === 'snapshot') {
           if (selectedCheckpointId && checkpointClient) {
             void loadCheckpointDiff(selectedCheckpointId, compareMode, epoch);
+          } else if (checkpointClient && snapshotListFailed) {
+            void loadCheckpoints();
           } else {
             applyFiles(domFiles);
             paint();

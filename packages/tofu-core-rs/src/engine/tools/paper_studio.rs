@@ -2569,6 +2569,46 @@ fn run_paper_figure(
     run_paper_figure_with_context(&ctx, args)
 }
 
+fn extract_figure_input_path(args: &Value) -> Option<&str> {
+    args.get("path")
+        .or_else(|| args.get("file_path"))
+        .or_else(|| args.get("figure_path"))
+        .or_else(|| args.get("out_path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn build_figure_geometry_hints(
+    text_overlaps: u64,
+    graphic_overlaps: u64,
+    embedded_raster_count: usize,
+    category_or_role: &str,
+) -> Vec<String> {
+    let mut hints = Vec::new();
+    if text_overlaps > 0 {
+        hints.push(format!(
+            "{text_overlaps} colliding text bounding-box pair(s): widen bar-pair/label spacing (e.g. >=13px between stacked bar labels) or shorten dense inline annotations."
+        ));
+    }
+    if graphic_overlaps > 0 {
+        hints.push(format!(
+            "{graphic_overlaps} graphic-over-text overlap(s): ensure dashed vertical gridlines (especially at the 100% axis boundary) or connector strokes do not slice across numeric value labels."
+        ));
+    }
+    if embedded_raster_count > 0
+        && matches!(
+            category_or_role,
+            "result_chart" | "method_architecture" | "method_diagram" | "concept_hero"
+        )
+    {
+        hints.push(format!(
+            "{embedded_raster_count} embedded raster image(s) detected in a vector chart/diagram: replace matplotlib imshow() or bitmap heatmaps with pure-vector patches.Rectangle / SVG <rect> cells so embedded_raster_count=0 and graphic_overlaps=0."
+        ));
+    }
+    hints
+}
+
 fn run_paper_figure_with_context(
     ctx: &PaperStudioContext<'_>,
     args: &Value,
@@ -2665,31 +2705,81 @@ fn run_paper_figure_with_context(
 
     // Mode 0e: Standalone Dual-Channel Multi-Model Visual Audit for a figure asset
     if action == "visual_audit" || action == "visual_jury" {
-        let panel_ctx = ctx.panel_ctx.ok_or_else(|| {
-            "paper_figure(action='visual_audit') requires live model-routing context".to_string()
+        let raw_in = extract_figure_input_path(args).ok_or_else(|| {
+            "paper_figure(action='visual_audit') requires 'path' (or 'file_path' / 'figure_path') pointing to an existing .pdf or .png figure"
+                .to_string()
         })?;
-        let raw_in = args
-            .get("path")
-            .or_else(|| args.get("out_path"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                "paper_figure(action='visual_audit') requires 'path' pointing to an existing .pdf or .png figure"
-                    .to_string()
-            })?;
         let asset_path = resolve_confined_path(workspace, raw_in)?;
         if !asset_path.is_file() {
             return Err(format!("figure asset not found: {raw_in}"));
         }
-        let receipt_root = figure_receipt_root_for(workspace, &asset_path);
-        let ov = super::paper_figure_workshop::parse_exemplar_override(args);
-        let pack = figure_exemplars::resolve_exemplar_pack(Some(&ov));
         let cat = figure_exemplars::normalize_figure_category(
             args.get("category")
                 .or_else(|| args.get("role"))
                 .and_then(Value::as_str),
         );
+        let skip_preflight = args
+            .get("skip_preflight")
+            .or_else(|| args.get("force"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_pdf = asset_path
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        if is_pdf && !skip_preflight {
+            let wide = args.get("wide").and_then(Value::as_bool).unwrap_or(true);
+            let target_w_cm = args
+                .get("printed_width_cm")
+                .and_then(Value::as_f64)
+                .unwrap_or(if wide { 16.0 } else { 8.2 });
+            if let Some(bbox_xml) = run_pdftotext_bbox(&asset_path) {
+                let vga = document_engine::audit_pdf_visual_geometry(
+                    &bbox_xml,
+                    document_engine::PdfVisualMode::StandaloneFigure {
+                        target_width_cm: target_w_cm,
+                    },
+                );
+                let gga = run_mutool_graphic_audit(&asset_path, &bbox_xml);
+                let text_overlaps = vga["total_text_overlaps"].as_u64().unwrap_or(0);
+                let graphic_overlaps = gga["total_graphic_overlaps"].as_u64().unwrap_or(0);
+                let (embedded_raster_count, _, raster_area_fraction) = inspect_pdf_raster_coverage(
+                    &asset_path,
+                    vga["page_width_pt"].as_f64(),
+                    vga["page_height_pt"].as_f64(),
+                );
+                if text_overlaps > 0 || graphic_overlaps > 0 {
+                    let actionable_fixes = build_figure_geometry_hints(
+                        text_overlaps,
+                        graphic_overlaps,
+                        embedded_raster_count,
+                        cat,
+                    );
+                    let out = json!({
+                        "ok": false,
+                        "action": "visual_audit",
+                        "preflight_blocked": true,
+                        "asset_path": rel_display(workspace, &asset_path),
+                        "category": cat,
+                        "text_overlaps": text_overlaps,
+                        "graphic_overlaps": graphic_overlaps,
+                        "embedded_raster_count": embedded_raster_count,
+                        "raster_area_fraction": raster_area_fraction,
+                        "visual_geometry_audit": vga,
+                        "graphic_geometry_audit": gga,
+                        "actionable_fixes": actionable_fixes,
+                        "reason": "Preflight deterministic geometry check detected overlapping text or graphics; fix layout overlaps before invoking multi-model vision judges (pass skip_preflight=true to force vision audit)."
+                    });
+                    return Ok((out.to_string(), None));
+                }
+            }
+        }
+        let panel_ctx = ctx.panel_ctx.ok_or_else(|| {
+            "paper_figure(action='visual_audit') requires live model-routing context".to_string()
+        })?;
+        let receipt_root = figure_receipt_root_for(workspace, &asset_path);
+        let ov = super::paper_figure_workshop::parse_exemplar_override(args);
+        let pack = figure_exemplars::resolve_exemplar_pack(Some(&ov));
         let fetch_online = args
             .get("fetch_exemplars")
             .and_then(Value::as_bool)
@@ -2790,7 +2880,8 @@ fn run_paper_figure_with_context(
                 }
             }
         }
-        let requested_models = super::paper_panel::parse_string_vec(args.get("models"));
+        let requested_models = super::paper_panel::parse_requested_models_with_single(args);
+        let excluded_models = super::paper_panel::parse_excluded_model_set(args);
         let jury_size = args
             .get("jury_size")
             .and_then(Value::as_u64)
@@ -2818,6 +2909,7 @@ fn run_paper_figure_with_context(
                 &pack,
                 &exemplar_refs,
                 &requested_models,
+                &excluded_models,
                 jury_size,
                 require_multi,
                 pptx_rel,
@@ -3090,16 +3182,32 @@ fn run_paper_figure_with_context(
             let html = figure_studio::compile_diagram_html(&spec)?;
             (html, spec.width_mm, spec.height_mm, true)
         } else {
-            let raw_source = args
-                    .get("source")
-                    .or_else(|| args.get("svg"))
-                    .or_else(|| args.get("html"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        "paper_figure(action='render_svg'|'render_html') requires 'source' (SVG or HTML string)"
-                            .to_string()
-                    })?
-                    .to_string();
+            let raw_source = if let Some(inline) = args
+                .get("source")
+                .or_else(|| args.get("svg"))
+                .or_else(|| args.get("html"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                inline.to_string()
+            } else if let Some(src_path) = args
+                .get("source_path")
+                .or_else(|| args.get("html_path"))
+                .or_else(|| args.get("svg_path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let resolved = resolve_confined_path(workspace, src_path)?;
+                std::fs::read_to_string(&resolved).map_err(|e| {
+                    format!("paper_figure(action='{action}') failed reading '{src_path}': {e}")
+                })?
+            } else {
+                return Err(
+                    "paper_figure(action='render_svg'|'render_html') requires 'source' (SVG or HTML string) or 'source_path'/'html_path'/'svg_path'"
+                        .to_string(),
+                );
+            };
             let wide = args.get("wide").and_then(Value::as_bool).unwrap_or(true);
             (
                 raw_source,
@@ -3382,16 +3490,10 @@ fn run_paper_figure_with_context(
 
     // Mode C: Inspect ANY existing workspace figure (.pdf / .tex / .png) and emit a verified SHA-256 audit receipt!
     if action == "inspect" {
-        let raw_in = args
-            .get("path")
-            .or_else(|| args.get("out_path"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                "paper_figure(action='inspect') requires 'path' pointing to an existing .pdf, .tex, or .png figure"
-                    .to_string()
-            })?;
+        let raw_in = extract_figure_input_path(args).ok_or_else(|| {
+            "paper_figure(action='inspect') requires 'path' (or 'file_path' / 'figure_path') pointing to an existing .pdf, .tex, or .png figure"
+                .to_string()
+        })?;
         let asset_path = resolve_confined_path(workspace, raw_in)?;
         if !asset_path.is_file() {
             return Err(format!("figure asset not found: {raw_in}"));
@@ -3591,6 +3693,23 @@ fn run_paper_figure_with_context(
         let graphic_ok = graphic_audit.as_ref().is_none_or(|g| g["passed"] != false);
         let clip_ok = pixel_audit.is_null() || pixel_audit["edge_clipped"] != true;
         let style_ok = style_audit.as_ref().is_none_or(|s| s.passed);
+        let role_tag = match role {
+            FigureRole::ConceptHero => "concept_hero",
+            FigureRole::MethodDiagram => "method_diagram",
+            FigureRole::ResultChart => "result_chart",
+            FigureRole::Other => "other",
+        };
+        let actionable_hints = build_figure_geometry_hints(
+            visual_geometry_audit["total_text_overlaps"]
+                .as_u64()
+                .unwrap_or(0),
+            graphic_audit
+                .as_ref()
+                .and_then(|g| g["total_graphic_overlaps"].as_u64())
+                .unwrap_or(0),
+            embedded_raster_count,
+            role_tag,
+        );
         let out = json!({
             "ok": geom_ok && graphic_ok && clip_ok && style_ok,
             "action": "inspect",
@@ -3605,6 +3724,7 @@ fn run_paper_figure_with_context(
             "pixel_audit": pixel_audit,
             "figure_audit_receipt": receipt_entry,
             "style_audit": style_audit,
+            "actionable_hints": actionable_hints,
         });
         return Ok((out.to_string(), staged));
     }
@@ -7898,5 +8018,38 @@ Trivial.
         assert!(!v_good["errors"]
             .to_string()
             .contains("proof_audit.counterexample_or_unsound"));
+    }
+
+    #[test]
+    fn paper_figure_accepts_file_path_aliases_and_emits_raster_heatmap_hints() {
+        assert_eq!(
+            extract_figure_input_path(&json!({"file_path": "figures/fig1.pdf"})),
+            Some("figures/fig1.pdf")
+        );
+        assert_eq!(
+            extract_figure_input_path(&json!({"figure_path": "figures/fig2.pdf"})),
+            Some("figures/fig2.pdf")
+        );
+        assert_eq!(
+            extract_figure_input_path(&json!({"path": "figures/fig3.pdf"})),
+            Some("figures/fig3.pdf")
+        );
+        let hints = build_figure_geometry_hints(1, 4, 1, "result_chart");
+        assert_eq!(hints.len(), 3);
+        assert!(hints[0].contains("colliding text"));
+        assert!(hints[1].contains("100%"));
+        assert!(hints[2].contains("patches.Rectangle"));
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let err = run_paper_figure(
+            tmp.path(),
+            &json!({
+                "action": "render_html",
+                "html_path": "figures/missing.html",
+                "out_path": "figures/out.pdf"
+            }),
+        )
+        .expect_err("missing html_path must return error");
+        assert!(err.contains("failed reading 'figures/missing.html'"));
     }
 }

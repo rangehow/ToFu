@@ -1125,3 +1125,328 @@ fn four_contract_operations_execute_cleanly_on_both_sqlite_and_postgres() {
         "expected translated strpos(...) query on PostgreSQL wire"
     );
 }
+
+fn run_queue_row_identity(session: &Session<'_>) -> Value {
+    call_op(session, "conversation.create", json!({"conv_id": "pg-row-identity", "user_id": 7}))
+        .expect("create queue conversation");
+    let enqueue = |created_at_ms: i64| {
+        call_op(
+            session,
+            "queue.enqueue",
+            json!({
+                "conv_id": "pg-row-identity",
+                "user_id": 7,
+                "queue_id": "reused-row-id",
+                "kind": "peer_msg",
+                "priority": 90,
+                "message": {
+                    "text": "[Lead Inbox Wake] Review pending items",
+                    "timestamp": 1_700_000_000_000_i64,
+                },
+                "config": {},
+                "created_at_ms": created_at_ms,
+            }),
+        )
+        .expect("enqueue queue row");
+    };
+    let dequeue = |now_ms: i64| {
+        call_op(
+            session,
+            "queue.dequeue",
+            json!({
+                "conv_id": "pg-row-identity",
+                "user_id": 7,
+                "now_ms": now_ms,
+                "lease_ms": 60_000,
+            }),
+        )
+        .expect("dequeue queue row")
+    };
+    enqueue(1_000);
+    let first = dequeue(2_000);
+    assert_eq!(
+        call_op(
+            session,
+            "queue.finalize",
+            json!({"conv_id": "pg-row-identity", "user_id": 7, "queue_id": "reused-row-id"}),
+        )
+        .expect("finalize first row")["finalized"],
+        true
+    );
+    enqueue(1_000);
+    let second = dequeue(3_000);
+    let first_id = first["rowInstanceId"].as_str().map(str::to_owned);
+    let second_id = second["rowInstanceId"].as_str().map(str::to_owned);
+    let id_shape = |id: &Option<String>| {
+        id.as_deref().is_some_and(|value| value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    call_op(session, "queue.lease.release", json!({"user_id": 7, "queue_id": "reused-row-id"}))
+        .expect("release queue lease");
+    let repeated = dequeue(4_000);
+    let listed =
+        call_op(session, "queue.list", json!({"conv_id": "pg-row-identity", "user_id": 7})).expect("list queue rows");
+    let expected_presentation = format!(
+        "{}:input",
+        tofu_contracts::queue_row_identity::drain_command_id(
+            7,
+            "pg-row-identity",
+            "reused-row-id",
+            second_id.as_deref().unwrap_or_default(),
+        )
+    );
+    let listed_row = listed
+        .as_array()
+        .and_then(|rows| rows.iter().find(|item| item["queueId"] == "reused-row-id"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let list_exposes_identity = listed_row["rowInstanceId"] == json!(second_id)
+        && listed_row["drainPresentationId"] == json!(expected_presentation);
+    let snapshot = call_op(session, "turn.sync.snapshot", json!({"conversation_id": "pg-row-identity", "user_id": 7}))
+        .expect("snapshot queue rows");
+    let snapshot_row = snapshot["queueItems"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|item| item["queueId"] == "reused-row-id"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let snapshot_exposes_identity = snapshot_row["rowInstanceId"] == listed_row["rowInstanceId"]
+        && snapshot_row["drainPresentationId"] == listed_row["drainPresentationId"];
+    call_op(session, "queue.lease.release", json!({"user_id": 7, "queue_id": "reused-row-id"}))
+        .expect("release repeated queue lease");
+    session
+        .execute(
+            "UPDATE storage_queue_items SET row_instance_id = '' WHERE id = ? AND user_id = ?",
+            &[
+                tofu_sql_authority::session::SqlValue::Text("reused-row-id".to_owned()),
+                tofu_sql_authority::session::SqlValue::Integer(7),
+            ],
+        )
+        .expect("clear row identity to simulate a pre-upgrade writer");
+    let legacy = dequeue(5_000);
+    let legacy_id = legacy["rowInstanceId"].as_str().map(str::to_owned);
+    let legacy_assigned = legacy_id.as_deref().is_some_and(tofu_contracts::queue_row_identity::is_legacy_row_instance);
+    call_op(session, "queue.lease.release", json!({"user_id": 7, "queue_id": "reused-row-id"}))
+        .expect("release legacy queue lease");
+    let legacy_retry = dequeue(6_000);
+    let legacy_stable = legacy_retry["rowInstanceId"].as_str() == legacy_id.as_deref();
+    call_op(session, "queue.lease.release", json!({"user_id": 7, "queue_id": "reused-row-id"}))
+        .expect("release legacy retry lease");
+    let old_expected_conflict = call_op(
+        session,
+        "queue.remove",
+        json!({
+            "conv_id": "pg-row-identity",
+            "user_id": 7,
+            "queue_id": "reused-row-id",
+            "expected_row_instance_id": second_id.clone().unwrap_or_default(),
+        }),
+    )
+    .expect_err("stale expected identity must refuse removal")
+    .starts_with("database_conflict");
+    let removed_matching = call_op(
+        session,
+        "queue.remove",
+        json!({
+            "conv_id": "pg-row-identity",
+            "user_id": 7,
+            "queue_id": "reused-row-id",
+            "expected_row_instance_id": legacy_id.clone().unwrap_or_default(),
+        }),
+    )
+    .expect("remove matching row identity")["removed"]
+        == true;
+    enqueue(1_000);
+    let stale_after_replacement = call_op(
+        session,
+        "queue.remove",
+        json!({
+            "conv_id": "pg-row-identity",
+            "user_id": 7,
+            "queue_id": "reused-row-id",
+            "expected_row_instance_id": legacy_id.clone().unwrap_or_default(),
+        }),
+    )
+    .expect_err("stale cancel must not remove the replacement row")
+    .starts_with("database_conflict");
+    let replacement_preserved = call_op(session, "queue.list", json!({"conv_id": "pg-row-identity", "user_id": 7}))
+        .expect("list replacement row")
+        .as_array()
+        .is_some_and(|rows| {
+            rows.iter().any(|item| item["queueId"] == "reused-row-id" && item["rowInstanceId"] != json!(legacy_id))
+        });
+    json!({
+        "first_shape": id_shape(&first_id),
+        "second_shape": id_shape(&second_id),
+        "distinct": first_id != second_id,
+        "stable_after_release": repeated["rowInstanceId"].as_str() == second_id.as_deref(),
+        "list_exposes_identity": list_exposes_identity,
+        "snapshot_exposes_identity": snapshot_exposes_identity,
+        "legacy_assigned": legacy_assigned,
+        "legacy_stable": legacy_stable,
+        "old_expected_conflict": old_expected_conflict,
+        "removed_matching": removed_matching,
+        "stale_after_replacement": stale_after_replacement,
+        "replacement_preserved": replacement_preserved,
+    })
+}
+
+#[test]
+fn queue_row_instance_identity_matches_on_sqlite_and_postgres() {
+    let lease_clock = WorkerLeaseClock::default();
+    let sqlite_conn = Connection::open_in_memory().unwrap();
+    let sqlite_session = Session::new(&sqlite_conn, "0123456789abcdef0123456789abcdef", Some(&lease_clock), true);
+    schema::initialize_schema(&sqlite_session).unwrap();
+    let sqlite_outcome = run_queue_row_identity(&sqlite_session);
+
+    let pg_server = LoopbackPgServer::start();
+    let mut pg_conn = pg_server.connect();
+    let pg_session = Session::new_postgres(&mut pg_conn, "0123456789abcdef0123456789abcdef", Some(&lease_clock), true);
+    let pg_outcome = run_queue_row_identity(&pg_session);
+
+    assert_eq!(sqlite_outcome, pg_outcome, "SQLite and PostgreSQL queue row identity outcomes must match identically");
+    assert_eq!(
+        pg_outcome,
+        json!({
+            "first_shape": true,
+            "second_shape": true,
+            "distinct": true,
+            "stable_after_release": true,
+            "list_exposes_identity": true,
+            "snapshot_exposes_identity": true,
+            "legacy_assigned": true,
+            "legacy_stable": true,
+            "old_expected_conflict": true,
+            "removed_matching": true,
+            "stale_after_replacement": true,
+            "replacement_preserved": true,
+        })
+    );
+}
+
+fn run_queue_cancel_identity(session: &Session<'_>) -> Value {
+    call_op(session, "conversation.create", json!({"conv_id": "pg-cancel-identity", "user_id": 7}))
+        .expect("create cancel conversation");
+    let pair = |command_id: &str| {
+        call_op(
+            session,
+            "turn.create_pair",
+            json!({
+                "conversation_id": "pg-cancel-identity",
+                "user_id": 7,
+                "command_id": command_id,
+                "input_projection": "cancel me",
+                "queue_binding": {"queueId": "pg-cancel-row", "kind": "real", "priority": 100},
+                "now": 2_000,
+            }),
+        )
+        .expect("queue paired turn");
+    };
+    let listed_id = || {
+        call_op(session, "queue.list", json!({"conv_id": "pg-cancel-identity", "user_id": 7}))
+            .expect("list cancel queue row")
+            .as_array()
+            .and_then(|rows| rows.first())
+            .and_then(|row| row["rowInstanceId"].as_str())
+            .map(str::to_owned)
+    };
+    pair("pg-cancel-pair-1");
+    let first_id = listed_id().expect("first row identity");
+    let stale_first_refused = call_op(
+        session,
+        "turn.queue.cancel",
+        json!({
+            "conversation_id": "pg-cancel-identity",
+            "queue_id": "pg-cancel-row",
+            "user_id": 7,
+            "expected_row_instance_id": "stale-instance",
+        }),
+    )
+    .expect_err("stale cancel expectation must refuse")
+    .starts_with("database_conflict");
+    let first_preserved = call_op(session, "queue.list", json!({"conv_id": "pg-cancel-identity", "user_id": 7}))
+        .expect("list after stale cancel")
+        .as_array()
+        .is_some_and(|rows| rows.len() == 1);
+    let cancelled_first = call_op(
+        session,
+        "turn.queue.cancel",
+        json!({
+            "conversation_id": "pg-cancel-identity",
+            "queue_id": "pg-cancel-row",
+            "user_id": 7,
+            "expected_row_instance_id": first_id,
+        }),
+    )
+    .expect("cancel matching first identity")["cancelled"]
+        == true;
+    pair("pg-cancel-pair-2");
+    let second_id = listed_id().expect("second row identity");
+    let distinct = first_id != second_id;
+    let stale_replacement_refused = call_op(
+        session,
+        "turn.queue.cancel",
+        json!({
+            "conversation_id": "pg-cancel-identity",
+            "queue_id": "pg-cancel-row",
+            "user_id": 7,
+            "expected_row_instance_id": first_id,
+        }),
+    )
+    .expect_err("old cancel identity must refuse the replacement row")
+    .starts_with("database_conflict");
+    let replacement_preserved = call_op(session, "queue.list", json!({"conv_id": "pg-cancel-identity", "user_id": 7}))
+        .expect("list after stale replacement cancel")
+        .as_array()
+        .is_some_and(|rows| rows.len() == 1 && rows[0]["rowInstanceId"] == json!(second_id));
+    let cancelled_second = call_op(
+        session,
+        "turn.queue.cancel",
+        json!({
+            "conversation_id": "pg-cancel-identity",
+            "queue_id": "pg-cancel-row",
+            "user_id": 7,
+            "expected_row_instance_id": second_id,
+        }),
+    )
+    .expect("cancel matching second identity")["cancelled"]
+        == true;
+    json!({
+        "stale_first_refused": stale_first_refused,
+        "first_preserved": first_preserved,
+        "cancelled_first": cancelled_first,
+        "distinct": distinct,
+        "stale_replacement_refused": stale_replacement_refused,
+        "replacement_preserved": replacement_preserved,
+        "cancelled_second": cancelled_second,
+    })
+}
+
+#[test]
+fn queue_cancel_expected_instance_matches_on_sqlite_and_postgres() {
+    let lease_clock = WorkerLeaseClock::default();
+    let sqlite_conn = Connection::open_in_memory().unwrap();
+    let sqlite_session = Session::new(&sqlite_conn, "0123456789abcdef0123456789abcdef", Some(&lease_clock), true);
+    schema::initialize_schema(&sqlite_session).unwrap();
+    let sqlite_outcome = run_queue_cancel_identity(&sqlite_session);
+
+    let pg_server = LoopbackPgServer::start();
+    let mut pg_conn = pg_server.connect();
+    let pg_session = Session::new_postgres(&mut pg_conn, "0123456789abcdef0123456789abcdef", Some(&lease_clock), true);
+    let pg_outcome = run_queue_cancel_identity(&pg_session);
+
+    assert_eq!(
+        sqlite_outcome, pg_outcome,
+        "SQLite and PostgreSQL queue cancel identity outcomes must match identically"
+    );
+    assert_eq!(
+        pg_outcome,
+        json!({
+            "stale_first_refused": true,
+            "first_preserved": true,
+            "cancelled_first": true,
+            "distinct": true,
+            "stale_replacement_refused": true,
+            "replacement_preserved": true,
+            "cancelled_second": true,
+        })
+    );
+}

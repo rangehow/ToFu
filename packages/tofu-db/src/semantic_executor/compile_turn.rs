@@ -1888,10 +1888,26 @@ pub(super) fn compile_turn(
         }
         "turn.queue.activate" | "turn.queue.cancel" => {
             let queue_id = required_text(&payload, "queue_id", 256)?.to_owned();
+            let optional_identity =
+                |field: &str, max: usize| -> Result<Option<String>, SemanticExecutionError> {
+                    match payload.get(field) {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(Value::String(value))
+                            if !value.is_empty() && value.chars().count() <= max =>
+                        {
+                            Ok(Some(value.clone()))
+                        }
+                        Some(_) => Err(SemanticExecutionError::InvalidPayload),
+                    }
+                };
+            let expected_row_instance_id = optional_identity("expected_row_instance_id", 512)?;
+            let expected_attempt_id = optional_identity("expected_attempt_id", 128)?;
             let request = crate::turn::QueueTransitionRequest {
                 conversation_id,
                 queue_id,
                 committed_at_ms: now_unix_ms,
+                expected_row_instance_id,
+                expected_attempt_id,
             };
             let step = if admitted.operation.name == "turn.queue.activate" {
                 TransactionIrStep::TurnQueueActivate { request, slot: 0 }

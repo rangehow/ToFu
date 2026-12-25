@@ -915,12 +915,6 @@ fn desktop_app_shell_profile_dir(runtime_root: &Path) -> PathBuf {
     runtime_root.join("data").join("app-shell")
 }
 
-fn desktop_splash_profile_dir(runtime_root: &Path) -> PathBuf {
-    runtime_root
-        .join("data")
-        .join(format!(".splash-shell-{}", std::process::id()))
-}
-
 fn desktop_icon_path(project: &Path) -> Option<PathBuf> {
     let ico = project.join("static").join("icons").join("tofu.ico");
     ico.is_file().then_some(ico)
@@ -1436,36 +1430,30 @@ fn wait_for_application(
             }
 
             if let Some(s) = splash {
-                let elapsed = started_at.elapsed().as_secs();
-                let elapsed_suffix = if elapsed >= 10 {
-                    format!(" ({elapsed}s)")
-                } else {
-                    String::new()
-                };
                 let detail = if !last_error.is_empty() {
                     last_error.to_owned()
                 } else if s.lang().is_zh() {
                     match (running, worker_pid) {
                         (true, Some(pid)) => format!(
-                            "工作进程 (PID {pid}) 已运行，正在校验就绪接口 (127.0.0.1:{effective_port}){elapsed_suffix}"
+                            "工作进程 (PID {pid}) 已运行，正在校验就绪接口 (127.0.0.1:{effective_port})"
                         ),
                         (false, Some(pid)) => format!(
-                            "工作进程 (PID {pid}) 正在初始化监听 (127.0.0.1:{effective_port}){elapsed_suffix}"
+                            "工作进程 (PID {pid}) 正在初始化监听 (127.0.0.1:{effective_port})"
                         ),
                         _ => format!(
-                            "正在启动本地服务 (127.0.0.1:{effective_port}, 状态: {observed}){elapsed_suffix}"
+                            "正在启动本地服务 (127.0.0.1:{effective_port}, 状态: {observed})"
                         ),
                     }
                 } else {
                     match (running, worker_pid) {
                         (true, Some(pid)) => format!(
-                            "Worker (PID {pid}) running — checking readiness on 127.0.0.1:{effective_port}{elapsed_suffix}"
+                            "Worker (PID {pid}) running — checking readiness on 127.0.0.1:{effective_port}"
                         ),
                         (false, Some(pid)) => format!(
-                            "Worker (PID {pid}) initializing listener on 127.0.0.1:{effective_port}{elapsed_suffix}"
+                            "Worker (PID {pid}) initializing listener on 127.0.0.1:{effective_port}"
                         ),
                         _ => format!(
-                            "Starting local server on 127.0.0.1:{effective_port} ({observed}){elapsed_suffix}"
+                            "Starting local server on 127.0.0.1:{effective_port} ({observed})"
                         ),
                     }
                 };
@@ -1571,8 +1559,6 @@ struct RunningDesktop {
     app_port: u16,
     url: String,
     token: String,
-    #[cfg(windows)]
-    process_job: Option<tofu_manager::win32::ProcessJob>,
 }
 
 fn attempt_desktop_startup(
@@ -1615,6 +1601,11 @@ fn attempt_desktop_startup(
 
     if let Some(s) = splash {
         s.set_step(SplashStep::Storage);
+        s.set_detail(if s.lang().is_zh() {
+            "正在检查并初始化本地存储…"
+        } else {
+            "Checking and initializing local storage…"
+        });
     }
     #[cfg(windows)]
     if env.get("TOFUDB_BIN").is_none_or(String::is_empty) {
@@ -1644,8 +1635,6 @@ fn attempt_desktop_startup(
         .filter(|port| *port > 0 && *port != app_port)
         .unwrap_or_else(|| free_loopback_port_excluding(15001, &[app_port]));
     let token = process_token();
-    #[cfg(windows)]
-    let process_job = tofu_manager::win32::ProcessJob::new().ok();
     desktop_log!(
         "[desktop] starting {} (app :{}, manager :{}, root {})",
         manager_binary.display(),
@@ -1664,7 +1653,7 @@ fn attempt_desktop_startup(
     )
     .map_err(|error| format!("could not start {}: {error}", manager_binary.display()))?;
     #[cfg(windows)]
-    if let Some(ref job) = process_job {
+    if let Some(job) = tofu_manager::win32::process_job() {
         let _ = job.assign_child(&manager);
     }
 
@@ -1740,6 +1729,13 @@ fn attempt_desktop_startup(
         }
     }
 
+    if let Some(s) = splash {
+        s.set_detail(if s.lang().is_zh() {
+            format!("正在等待本地服务就绪 (127.0.0.1:{app_port})…")
+        } else {
+            format!("Waiting for local service readiness on 127.0.0.1:{app_port}…")
+        });
+    }
     let url =
         match wait_for_application(&mut manager, host, manager_port, app_port, project, splash) {
             Ok(url) => url,
@@ -1756,8 +1752,6 @@ fn attempt_desktop_startup(
         app_port,
         url,
         token,
-        #[cfg(windows)]
-        process_job,
     })
 }
 
@@ -1897,6 +1891,7 @@ pub fn run(args: &[String]) -> i32 {
         profile_dir: Some(workspace_profile_dir.as_path()),
         icon_path: icon_path.as_deref(),
         frame_style: Some(desktop_workspace_frame_style()),
+        geometry: None,
     };
 
     let mut instance_lock = match try_acquire_desktop_instance(&runtime_root) {
@@ -1950,19 +1945,24 @@ pub fn run(args: &[String]) -> i32 {
 
     // Launch the instant branded splash surface BEFORE any slow setup so the
     // user sees immediate polished feedback (<100ms) across all platforms.
-    // Use a separate ephemeral profile dir for Splash so it opens at its exact
-    // centered 440x380 size without contending with Workspace's persistent profile.
+    // The desktop app window is a single persistent surface: it starts on the
+    // splash page at workspace geometry and navigates in place to the app, so
+    // there is never a second window to race or strand.
     let mut splash: Option<DesktopSplashServer> = None;
     let mut splash_surface: Option<OpenedSurface> = None;
-    let splash_profile_dir = desktop_splash_profile_dir(&runtime_root);
+    let splash_geometry = desktop_shell::compute_surface_geometry(
+        SurfaceKind::Workspace,
+        tofu_manager::win32::primary_work_area_dip(),
+    );
     if options.open_browser {
         match DesktopSplashServer::start(lang, crate::BUILTIN_APP_VERSION.to_owned()) {
             Ok(server) => {
                 let initial_url = server.url(window_mode == WindowMode::App);
                 let splash_opts = DesktopSurfaceOptions {
-                    profile_dir: Some(splash_profile_dir.as_path()),
+                    profile_dir: Some(workspace_profile_dir.as_path()),
                     icon_path: icon_path.as_deref(),
                     frame_style: Some(tofu_manager::win32::WindowFrameStyle::TOFU_LIGHT),
+                    geometry: Some(splash_geometry),
                 };
                 match desktop_shell::open_desktop_surface_with_options(
                     &initial_url,
@@ -1973,6 +1973,12 @@ pub fn run(args: &[String]) -> i32 {
                     Ok(opened) => {
                         splash_surface = Some(opened);
                         splash = Some(server);
+                        #[cfg(windows)]
+                        if let (Some(job), OpenedSurface::AppWindow { pid }) =
+                            (tofu_manager::win32::process_job(), opened)
+                        {
+                            let _ = job.assign_pid(pid);
+                        }
                     }
                     Err(error) => {
                         desktop_log!("[desktop] could not open splash surface: {error}");
@@ -2035,8 +2041,6 @@ pub fn run(args: &[String]) -> i32 {
         app_port,
         url,
         token,
-        #[cfg(windows)]
-        process_job,
     } = running;
 
     desktop_log!("[desktop] application ready at {url} (app :{app_port}, manager :{manager_port})");
@@ -2047,34 +2051,29 @@ pub fn run(args: &[String]) -> i32 {
 
     if options.open_browser {
         match (splash.take(), splash_surface) {
-            (Some(srv), Some(OpenedSurface::AppWindow)) => {
-                // Open the full-size workspace directly on the real app origin
-                // in Tofu's isolated app-shell profile so Chromium honors exact
-                // centered proportions with zero browser chrome clutter, then
-                // let the compact splash close itself and clean up its temp dir.
-                if let Err(error) = desktop_shell::open_desktop_surface_with_options(
-                    &url,
-                    SurfaceKind::Workspace,
-                    window_mode,
-                    &workspace_surface_opts,
-                ) {
-                    desktop_log!("[desktop] could not open workspace window: {error}");
-                    srv.mark_ready(&url, false);
-                } else {
-                    srv.mark_ready(&url, true);
-                }
+            (Some(srv), Some(OpenedSurface::AppWindow { pid })) => {
+                // Navigate the single existing app window in place to the real
+                // app origin, preserving the standalone desktop-app shell flag.
+                let target = desktop_shell::decorate_desktop_app_url(&url);
+                srv.mark_ready(&target);
                 srv.retire_after_handoff();
-                let cleanup_dir = splash_profile_dir.clone();
-                let _ = std::thread::Builder::new()
-                    .name("tofu-splash-profile-clean".into())
-                    .spawn(move || {
-                        std::thread::sleep(Duration::from_secs(6));
-                        let _ = fs::remove_dir_all(&cleanup_dir);
-                    });
+                #[cfg(windows)]
+                {
+                    let icon = icon_path.clone();
+                    let style = desktop_workspace_frame_style();
+                    let _ = std::thread::Builder::new()
+                        .name("tofu-window-frame-handoff".into())
+                        .spawn(move || {
+                            std::thread::sleep(Duration::from_millis(900));
+                            tofu_manager::win32::style_app_window_for_pid(pid, icon, style);
+                        });
+                }
+                #[cfg(not(windows))]
+                let _ = pid;
             }
             (Some(srv), Some(OpenedSurface::BrowserTab)) => {
                 // Navigate the already-open splash tab seamlessly into the app.
-                srv.mark_ready(&url, false);
+                srv.mark_ready(&url);
                 srv.retire_after_handoff();
             }
             (Some(srv), None) => {
@@ -2114,7 +2113,7 @@ pub fn run(args: &[String]) -> i32 {
                 ) {
                     Ok(child) => {
                         #[cfg(windows)]
-                        if let Some(ref job) = process_job {
+                        if let Some(job) = tofu_manager::win32::process_job() {
                             let _ = job.assign_child(&child);
                         }
                         desktop_log!("[desktop] tray node started: {}", binary.display());

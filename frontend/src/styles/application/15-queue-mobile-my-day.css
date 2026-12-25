@@ -429,7 +429,7 @@
   /* Comfortable touch rows for the conversation list. */
   .conv-item{min-height:48px}
 
-  /* The width-only desktop-compaction breakpoints (≤1080/≤1024) are gated on
+  /* The width-only desktop-compaction breakpoint (≤1024) is gated on
    * `pointer:fine`, so they never strip labels here — no re-show needed. What we
    * DO need is graceful clipping for the topbar model badge: its base rule has
    * `white-space:nowrap` but NO max-width/ellipsis (that only exists in the ≤768

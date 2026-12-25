@@ -1107,7 +1107,13 @@ fn render_index_html_sync(
     let html = template.replacen(APP_ASSET_MARKER, &assets, 1);
 
     let styles_tag = css_link_tag(project_root, "styles");
-    Ok(replace_stylesheet_link(&html, "styles", &styles_tag))
+    let html = replace_stylesheet_link(&html, "styles", &styles_tag);
+    let integration_tag = css_link_tag(project_root, "project-integration");
+    Ok(replace_stylesheet_link(
+        &html,
+        "project-integration",
+        &integration_tag,
+    ))
 }
 
 fn admin_template_cache() -> &'static Mutex<HashMap<PathBuf, (FileStamp, Arc<str>)>> {
@@ -1732,6 +1738,41 @@ mod trading_replay_page_tests {
         let updated = super::css_link_tag(root.path(), "styles");
         assert_ne!(first, updated);
         assert!(updated.contains("static/styles-"));
+    }
+
+    #[test]
+    fn render_index_html_hashes_non_vite_stylesheet_links() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let static_dir = root.path().join("static");
+        let assets_dir = static_dir.join("vite/assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        std::fs::write(static_dir.join("styles.css"), "body{color:red}").unwrap();
+        std::fs::write(
+            static_dir.join("project-integration.css"),
+            ".integration{color:blue}",
+        )
+        .unwrap();
+        std::fs::write(assets_dir.join("main-TEST01.js"), "export {};").unwrap();
+        std::fs::write(
+            static_dir.join("vite/manifest.json"),
+            r#"{
+                "frontend/src/main.ts": {"file": "assets/main-TEST01.js", "isEntry": true}
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("index.html"),
+            "<!doctype html><html><head>\
+             <link rel=\"stylesheet\" href=\"static/styles.css?v=0.19.4\">\
+             <link rel=\"stylesheet\" href=\"static/project-integration.css?v=0.19.4\">\
+             <!-- TOFU_APP_ASSETS --></head><body></body></html>",
+        )
+        .unwrap();
+
+        let html = super::render_index_html_sync(root.path(), "en", "proof").expect("render index");
+        assert!(html.contains("static/styles-"), "{html}");
+        assert!(html.contains("static/project-integration-"), "{html}");
+        assert!(!html.contains("?v=0.19.4"), "{html}");
     }
 
     #[tokio::test]

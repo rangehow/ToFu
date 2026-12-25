@@ -13,8 +13,10 @@
  * previous box. */
 .topbar-tool-label,.update-btn-label{white-space:nowrap;text-box:trim-both cap alphabetic}
 /* A narrow mouse-driven desktop may use tooltips. Tablets retain labels;
- * phones have their own shell rules. See test_tablet_label_truncation.py. */
-@media (max-width:1080px) and (pointer:fine){.topbar-tool-label,.update-btn-label{display:none}.topbar-tool-btn,.update-btn{padding:0 var(--space-2)}}
+ * phones have their own shell rules. The threshold sits below the smallest
+ * standalone workspace window (~1075 DIP) so desktop users keep readable
+ * labeled topbar actions. */
+@media (max-width:1024px) and (pointer:fine){.topbar-tool-label,.update-btn-label{display:none}.topbar-tool-btn,.update-btn{padding:0 var(--space-2)}}
 .update-btn-pill{display:none}
 .update-btn.has-update{color:var(--text-on-accent);background:var(--accent);border-color:var(--accent)}
 .update-btn.has-update:hover{background:var(--accent-hover);color:var(--text-on-accent)}

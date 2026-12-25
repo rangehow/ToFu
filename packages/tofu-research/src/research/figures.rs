@@ -6668,11 +6668,17 @@ fn house_constraints(role: FigureRole) -> FigureStyleConstraints {
 
 /// Figure kinds (including non-`FIGURE_KINDS` outputs like algorithm/table/csv)
 /// mapped to the depth-audit role that owns the house style.
+///
+/// Also accepts the four canonical `FigureRole` snake_case names used by the
+/// `paper_figure(role=...)` tool hint (`concept_hero`, `method_diagram`,
+/// `result_chart`, `other`) so callers can pass either a role or a legacy
+/// figure-kind alias without changing the mapping.
 pub fn figure_role_for_kind(kind: &str) -> Option<FigureRole> {
     match kind.trim().to_lowercase().as_str() {
         "concept_hero" | "worked_example" | "hero_example" | "opening_figure"
         | "illustrated_hero" => Some(FigureRole::ConceptHero),
-        "paradigm_contrast"
+        "method_diagram"
+        | "paradigm_contrast"
         | "contrast"
         | "illustrated_contrast"
         | "annotated_graphic"
@@ -6686,10 +6692,12 @@ pub fn figure_role_for_kind(kind: &str) -> Option<FigureRole> {
         | "algorithm"
         | "takeaway"
         | "takeaway_box" => Some(FigureRole::MethodDiagram),
-        "line" | "scaling" | "curve" | "bar" | "ablation" | "stacked_bar" | "breakdown"
-        | "pareto" | "tradeoff" | "multipanel" | "groupplot" | "heatmap" | "matrix" | "radar"
-        | "spider" | "results_csv" | "csv" | "composite" => Some(FigureRole::ResultChart),
-        "table" | "booktabs" | "table_spec" => Some(FigureRole::Other),
+        "result_chart" | "line" | "scaling" | "curve" | "bar" | "ablation" | "stacked_bar"
+        | "breakdown" | "pareto" | "tradeoff" | "multipanel" | "groupplot" | "heatmap"
+        | "matrix" | "radar" | "spider" | "results_csv" | "csv" | "composite" => {
+            Some(FigureRole::ResultChart)
+        }
+        "other" | "table" | "booktabs" | "table_spec" => Some(FigureRole::Other),
         _ => None,
     }
 }
@@ -7064,6 +7072,30 @@ mod workshop_tests {
             Some(FigureRole::MethodDiagram)
         );
         assert_eq!(figure_role_for_kind("bogus"), None);
+    }
+
+    #[test]
+    fn canonical_role_hints_map_exactly_and_legacy_kind_aliases_stay_compatible() {
+        for (hint, expected) in [
+            ("concept_hero", FigureRole::ConceptHero),
+            ("method_diagram", FigureRole::MethodDiagram),
+            ("result_chart", FigureRole::ResultChart),
+            ("other", FigureRole::Other),
+            ("  Method_Diagram  ", FigureRole::MethodDiagram),
+            // Legacy figure-kind aliases remain accepted with the same mapping.
+            ("illustrated_hero", FigureRole::ConceptHero),
+            ("architecture_flow", FigureRole::MethodDiagram),
+            ("bar", FigureRole::ResultChart),
+            ("table", FigureRole::Other),
+        ] {
+            assert_eq!(
+                figure_role_for_kind(hint),
+                Some(expected),
+                "role hint {hint:?}"
+            );
+        }
+        assert_eq!(figure_role_for_kind("bogus"), None);
+        assert_eq!(figure_role_for_kind(""), None);
     }
 
     #[test]

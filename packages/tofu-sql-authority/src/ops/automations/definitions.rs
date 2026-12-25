@@ -292,7 +292,7 @@ fn publish_responsibility(
         return protocol("Responsibility definition differs from the project grant");
     }
     let key = format!("{owner}:{}", sha256_hex(project));
-    session.lock_key("record", &format!("{COORDINATION_BINDING_NAMESPACE}:{key}"));
+    session.lock_key("record", &format!("{COORDINATION_BINDING_NAMESPACE}:{key}"))?;
     let current = record_get(session, RESPONSIBILITIES_NAMESPACE, &key)?.map(Value::Object);
     let binding = record_get(session, COORDINATION_BINDING_NAMESPACE, &key)?.map(Value::Object).unwrap_or(Value::Null);
     if !publication.binding_matches(&binding, owner as u64) {
@@ -411,7 +411,7 @@ pub fn definition_update(session: &Session<'_>, payload: &Payload) -> OpResult<V
         }
     }
     let digest = request_digest(payload).raise()?;
-    session.lock_key("automation_definition", &key);
+    session.lock_key("automation_definition", &key)?;
     let definition_namespace = namespace("definition");
     let current = record_get(session, definition_namespace, &key)?.map(Value::Object);
     if let Some(current) = &current {
@@ -472,7 +472,7 @@ pub fn definition_update(session: &Session<'_>, payload: &Payload) -> OpResult<V
         }
         if let Some(control) = responsibility_control {
             let key = format!("{owner}:{}", sha256_hex(&control.project_path));
-            session.lock_key("record", &format!("{RESPONSIBILITIES_NAMESPACE}:{key}"));
+            session.lock_key("record", &format!("{RESPONSIBILITIES_NAMESPACE}:{key}"))?;
             let record =
                 record_get(session, RESPONSIBILITIES_NAMESPACE, &key)?.map(Value::Object).ok_or_else(|| {
                     crate::error::StorageError::new("database_conflict", "Responsibility grant is missing")
@@ -541,7 +541,7 @@ pub fn definition_update(session: &Session<'_>, payload: &Payload) -> OpResult<V
             return fail("database_integrity", "Stored clock identity is inconsistent");
         }
         let old_clock = old_clock.as_str().unwrap_or("").to_owned();
-        session.lock_key("worker_job", &old_clock);
+        session.lock_key("worker_job", &old_clock)?;
         let previous_job = worker_job_get(session, &json!(old_clock), &json!(owner))?;
         if previous_job.is_null() {
             return fail("database_integrity", "Published clock job is missing");

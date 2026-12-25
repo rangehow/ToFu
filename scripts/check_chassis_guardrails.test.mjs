@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -8,8 +9,10 @@ import {
   BASELINE_FORMAT,
   DEFAULT_FILE_LINE_CAP,
   evaluateGuardrails,
+  isCfgTestAttributeBody,
   isProductionRustFile,
   scanRustSource,
+  stripNonProductionRust,
   writeBaseline,
 } from "./check_chassis_guardrails.mjs";
 
@@ -529,6 +532,192 @@ test("evaluateGuardrails enforces monotonic oversizedFiles ratchet and readable 
     fs.writeFileSync(registry, `${JSON.stringify(bigObj, null, 2)}\n`);
     const prettyPass = evaluateGuardrails(root, baselinePath);
     assert.equal(prettyPass.ok, true, JSON.stringify(prettyPass.errors));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("stripNonProductionRust preserves production code after comma-terminated #[cfg(test)] struct fields and initializers", () => {
+  const source = `
+pub struct Server {
+    pub port: u16,
+    #[cfg(test)]
+    pub test_map: std::collections::HashMap<String, Vec<u8>>,
+    #[cfg(test)]
+    csrf_token: String
+}
+
+pub fn build(port: u16) -> Server {
+    Server {
+        port,
+        #[cfg(test)]
+        test_map: Default::default(),
+        #[cfg(test)]
+        csrf_token: String::new()
+    }
+}
+
+pub fn must_be_scanned(m: &std::sync::Mutex<u32>, x: Option<u32>) -> u32 {
+    let _ = *m.lock().expect("caught");
+    x.unwrap()
+}
+`;
+  const { lockPoison, unwraps } = scanRustSource(source, "packages/sample/src/lib.rs");
+  assert.equal(lockPoison.length, 1, JSON.stringify(lockPoison));
+  assert.equal(lockPoison[0].line, 21);
+  assert.equal(unwraps.length, 1, JSON.stringify(unwraps));
+  assert.equal(unwraps[0].line, 22);
+});
+
+test("isCfgTestAttributeBody and scanRustSource do not strip #[cfg(any(..., test))] production items", () => {
+  assert.equal(isCfgTestAttributeBody("cfg(test)"), true);
+  assert.equal(isCfgTestAttributeBody('cfg(all(test, target_os = "linux"))'), true);
+  assert.equal(isCfgTestAttributeBody("cfg(any(test, all(test, unix)))"), true);
+  assert.equal(isCfgTestAttributeBody("cfg(not(test))"), false);
+  assert.equal(isCfgTestAttributeBody('cfg(any(target_os = "linux", test))'), false);
+  assert.equal(isCfgTestAttributeBody("cfg(any(unix, test))"), false);
+  assert.equal(
+    isCfgTestAttributeBody('cfg(all(unix, any(not(target_os = "linux"), test)))'),
+    false,
+  );
+
+  const source = `
+#[cfg(any(target_os = "linux", test))]
+pub fn linux_prod_helper(x: Option<u32>) -> u32 {
+    x.unwrap()
+}
+
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
+pub fn non_linux_unix_helper() -> ! {
+    panic!("still compiled on macOS")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn linux_test_only(x: Option<u32>) -> u32 {
+    x.unwrap()
+}
+`;
+  const { unwraps, panicMacros } = scanRustSource(source, "packages/sample/src/lib.rs");
+  assert.deepEqual(
+    unwraps.map((u) => u.line),
+    [4],
+    JSON.stringify(unwraps),
+  );
+  assert.deepEqual(
+    panicMacros.map((p) => [p.line, p.macro]),
+    [[9, "panic"]],
+    JSON.stringify(panicMacros),
+  );
+});
+
+test("scanRustSource handles escaped single-quote char literals, nested-paren Condvar waits, and bracket/brace panic macros", () => {
+  const source = `
+pub fn char_escape_and_macros(c: char, x: Option<u32>) -> u32 {
+    let _is_quote = c == '\\'' || c == '\\\\' || c == '\\n';
+    let _after = x.unwrap();
+    if _is_quote {
+        panic!["bracket panic"];
+    }
+    if c == 'a' {
+        unreachable!{"brace unreachable"};
+    }
+    if c == 'b' {
+        todo!["bracket todo"];
+    }
+    unimplemented!{"brace unimplemented"}
+}
+
+pub fn condvar_poisons(cv: &std::sync::Condvar, m: &std::sync::Mutex<bool>) {
+    let g1 = m.lock().unwrap_or_else(|p| p.into_inner());
+    let _ = cv.wait_timeout(g1, std::time::Duration::from_secs(1)).expect("wt");
+    let g2 = m.lock().unwrap_or_else(|p| p.into_inner());
+    let _ = cv.wait_while(g2, |ready| !*ready).unwrap();
+    let g3 = m.lock().unwrap_or_else(|p| p.into_inner());
+    let _ = cv
+        .wait_timeout_while(g3, std::time::Duration::from_millis(50), |ready| !*ready)
+        .expect("wtw");
+}
+`;
+  const stripped = stripNonProductionRust(source);
+  assert.ok(!stripped.includes("'"), `escaped char literal leaked quote: ${stripped}`);
+
+  const { lockPoison, unwraps, panicMacros } = scanRustSource(source, "packages/sample/src/lib.rs");
+  assert.deepEqual(
+    lockPoison.map((l) => [l.method, l.panicOp]),
+    [
+      ["wait_timeout", "expect"],
+      ["wait_while", "unwrap"],
+      ["wait_timeout_while", "expect"],
+    ],
+    JSON.stringify(lockPoison),
+  );
+  assert.deepEqual(
+    unwraps.map((u) => u.line),
+    [4, 21],
+    JSON.stringify(unwraps),
+  );
+  assert.deepEqual(
+    panicMacros.map((p) => [p.line, p.macro]),
+    [
+      [6, "panic"],
+      [9, "unreachable"],
+      [12, "todo"],
+      [14, "unimplemented"],
+    ],
+    JSON.stringify(panicMacros),
+  );
+});
+
+test("evaluateGuardrails ignores target-* and target_* build dirs in both git and non-git workspaces", () => {
+  const root = makeTempWorkspace();
+  try {
+    const baselinePath = path.join(root, "docs/chassis_guardrails_baseline.json");
+    fs.writeFileSync(
+      path.join(root, "packages/sample/src/lib.rs"),
+      "pub fn ok() -> u32 { 1 }\n",
+    );
+    writeBaseline(root, baselinePath);
+
+    // Populate untracked target-clippy and target_differential with oversized Rust + minified JSON.
+    const clippyDir = path.join(root, "packages/sample/target-clippy/debug/build/out");
+    const diffDir = path.join(root, "packages/sample/target_differential/debug");
+    fs.mkdirSync(clippyDir, { recursive: true });
+    fs.mkdirSync(diffDir, { recursive: true });
+    const hugeBindgen =
+      Array.from({ length: DEFAULT_FILE_LINE_CAP + 50 }, () => "pub fn x() { None::<u32>.unwrap(); panic!(); }").join("\n") +
+      "\n";
+    fs.writeFileSync(path.join(clippyDir, "bindgen.rs"), hugeBindgen);
+    const minifiedJson = JSON.stringify({
+      entries: Array.from({ length: 200 }, (_, i) => ({ id: `fp_${i}`, hash: "abcdef0123456789" })),
+    });
+    fs.writeFileSync(path.join(diffDir, "fingerprint.json"), minifiedJson);
+
+    // 1. Non-git fallback must ignore target-* / target_* directories.
+    assert.equal(isProductionRustFile("packages/sample/target-clippy/src/bindgen.rs"), false);
+    assert.equal(isProductionRustFile("packages/sample/target_differential/src/bindgen.rs"), false);
+    const nonGitRes = evaluateGuardrails(root, baselinePath);
+    assert.equal(nonGitRes.ok, true, JSON.stringify(nonGitRes.errors));
+
+    // 2. Git repo mode (using git ls-files) must also ignore target-* / target_* and gitignored scratch.
+    execFileSync("git", ["-C", root, "init", "-q"]);
+    fs.writeFileSync(path.join(root, ".gitignore"), "target-*/\ntarget_*/\nignored_scratch/\n");
+    fs.mkdirSync(path.join(root, "packages/sample/ignored_scratch"), { recursive: true });
+    fs.writeFileSync(path.join(root, "packages/sample/ignored_scratch/big.rs"), hugeBindgen);
+    fs.writeFileSync(path.join(root, "packages/sample/ignored_scratch/min.json"), minifiedJson);
+    execFileSync("git", [
+      "-C",
+      root,
+      "add",
+      "Cargo.toml",
+      ".gitignore",
+      "packages/sample/Cargo.toml",
+      "packages/sample/src/lib.rs",
+      "contracts/resource_policy_v1.json",
+      "docs/chassis_guardrails_baseline.json",
+    ]);
+
+    const gitRes = evaluateGuardrails(root, baselinePath);
+    assert.equal(gitRes.ok, true, JSON.stringify(gitRes.errors));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

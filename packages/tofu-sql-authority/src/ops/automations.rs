@@ -118,7 +118,7 @@ fn record_put_owned(
     let key = required_text(&payload, "key", 512)?;
     let encoded = codec::dump_param(value)?;
     let now = wall_ms();
-    session.lock_key("record", &format!("{record_namespace}:{key}"));
+    session.lock_key("record", &format!("{record_namespace}:{key}"))?;
     let current = session.fetch_one(
         "SELECT version FROM storage_records WHERE namespace = ? AND record_key = ?",
         &params![&record_namespace, &key],
@@ -248,7 +248,7 @@ fn project_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     }
     let key = payload["project_key"].as_str().unwrap_or("").to_owned();
     let target = namespace("target");
-    session.lock_key("automation_project", &key);
+    session.lock_key("automation_project", &key)?;
     let current = record_get(session, target, &key)?;
     let record = match project_record(payload, current.as_ref()) {
         Ok(record) => record,
@@ -463,7 +463,7 @@ fn skill_source_update(session: &Session<'_>, payload: &Payload) -> OpResult<Val
     }
     let key = payload["source_key"].as_str().unwrap_or("").to_owned();
     let source_namespace = namespace("skillSource");
-    session.lock_key("automation_skill_source", &key);
+    session.lock_key("automation_skill_source", &key)?;
     let current = record_get(session, source_namespace, &key)?;
     let Some(record) = source_record(payload, current.as_ref()) else {
         return fail("database_integrity", "Stored skill source identity differs");

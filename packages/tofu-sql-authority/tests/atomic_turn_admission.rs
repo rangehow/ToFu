@@ -494,11 +494,12 @@ fn worker_dispatch_and_turn_birth_commit_or_roll_back_together() {
     .unwrap()
     .clone();
     let admit_payload = |payload: &Payload| {
+        let command_id = payload.get("command_id").and_then(Value::as_str);
         backend
             .command(
                 "turn.create_pair",
                 "timer-test-admission",
-                None,
+                command_id,
                 &|session| {
                     let result = (create.handler)(session, payload)?;
                     create.after.unwrap()(session, "turn.create_pair", payload, result)

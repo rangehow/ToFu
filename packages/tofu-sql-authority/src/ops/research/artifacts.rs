@@ -65,7 +65,8 @@ fn put_artifact(session: &Session<'_>, user_id: i64, payload: &Payload, publicat
         return fail("database_protocol_error", "Invalid research metadata");
     }
     let created_at = integer(payload, "created_at", None, Some(0), None)?;
-    session.lock_key("research.artifact", &format!("{user_id}:{}:{paper_hash}{lang_key}", paper_hash.chars().count()));
+    session
+        .lock_key("research.artifact", &format!("{user_id}:{}:{paper_hash}{lang_key}", paper_hash.chars().count()))?;
     let report = optional_text(payload, "report", "", 10_000_000, "research")?;
     let model = optional_text(payload, "model", "", 512, "research")?;
     if publication_only {

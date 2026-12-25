@@ -322,10 +322,10 @@ fn ledger_append(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         || (ref_type == "reserve" && (kind == "reserve" || kind == "reserve_release"))
         || (ref_type == "task" && kind == "debit")
     {
-        session.lock_key("billing.wallet", &user_id);
+        session.lock_key("billing.wallet", &user_id)?;
         guard_native_reservation(session, &user_id, &kind, &ref_type, &ref_id, amount, false)?;
     }
-    session.lock_key("billing.ledger", &user_id);
+    session.lock_key("billing.ledger", &user_id)?;
     if let Some(existing) = ledger_find_row(session, &user_id, &kind, &ref_type, &ref_id)? {
         return ledger_document(&existing);
     }
@@ -421,7 +421,7 @@ fn reject_timer_wallet_mutation(request: &str) -> OpResult<()> {
 
 /// Use the existing wallet ledger under the timer transaction's live claim.
 pub(crate) fn timer_check_has_funds(session: &Session<'_>, wallet: &str, amount: i64) -> OpResult<bool> {
-    session.lock_key("billing.wallet", wallet);
+    session.lock_key("billing.wallet", wallet)?;
     Ok(current_wallet(session, wallet)?["balance_micro"].as_i64().unwrap_or_default() >= amount)
 }
 
@@ -463,7 +463,7 @@ fn wallet_apply_inner(session: &Session<'_>, payload: &Payload, timer_authorized
     if !timer_authorized {
         reject_timer_wallet_mutation(&ref_id)?;
     }
-    session.lock_key("billing.wallet", &user_id);
+    session.lock_key("billing.wallet", &user_id)?;
     guard_native_reservation(session, &user_id, &kind, &ref_type, &ref_id, amount, true)?;
     if let Some(existing) = ledger_find_row(session, &user_id, &kind, &ref_type, &ref_id)? {
         return Ok(json!({
@@ -614,7 +614,7 @@ fn wallet_settle_inner(session: &Session<'_>, payload: &Payload, timer_authorize
     let ts = now_seconds();
     let release_id = text(payload, "release_id", 200, true)?;
     let debit_id = text(payload, "debit_id", 200, true)?;
-    session.lock_key("billing.wallet", &user_id);
+    session.lock_key("billing.wallet", &user_id)?;
     if !timer_authorized && ref_id.starts_with(tofu_contracts::timer_management::MODEL_CHECK_REQUEST_PREFIX) {
         let release = ledger_find_row(session, &user_id, "reserve_release", "reserve", &ref_id)?;
         let debit = ledger_find_row(session, &user_id, "debit", "task", &ref_id)?;
@@ -758,7 +758,7 @@ fn redeem_codes_mint(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     let created_at = int_min(payload, "created_at", 0)?;
     let expires_at = int_min(payload, "expires_at", 0)?;
     let note = text(payload, "note", 200, false)?;
-    session.lock_key("billing.redeem_codes", &batch);
+    session.lock_key("billing.redeem_codes", &batch)?;
     for code in &codes {
         session.execute(
             "INSERT INTO billing_redeem_codes(\
@@ -780,7 +780,7 @@ fn redeem_code_apply(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     let user_id = text(payload, "user_id", 200, true)?;
     let redeemed_at = int_min(payload, "redeemed_at", 0)?;
     let ledger_id = text(payload, "ledger_id", 200, true)?;
-    session.lock_key("billing.redeem_code", &code);
+    session.lock_key("billing.redeem_code", &code)?;
     let row = session.fetch_one(&format!("{REDEEM_SELECT} WHERE code = ?"), &params![&code])?;
     let Some(row) = row else { return Ok(json!({"status": "not_found"})) };
     let mut document = redeem_code_document(&row)?;
@@ -909,14 +909,14 @@ fn payment_record(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let provider = text(payload, "provider", 100, true)?;
     let provider_id = text(payload, "provider_id", 300, false)?;
     if !provider_id.is_empty() {
-        session.lock_key("billing.payment.provider", &format!("{provider}:{provider_id}"));
+        session.lock_key("billing.payment.provider", &format!("{provider}:{provider_id}"))?;
         if let Some(existing) = payment_by_provider(session, &provider, &provider_id)? {
             return Ok(json!({"created": false, "payment": payment_document(&existing)?}));
         }
     }
     let payment_id = text(payload, "id", 200, true)?;
     let user_id = text(payload, "user_id", 200, true)?;
-    session.lock_key("billing.payment", &payment_id);
+    session.lock_key("billing.payment", &payment_id)?;
     if provider_id.is_empty() {
         if let Some(existing) = payment_by_id(session, &payment_id)? {
             if existing.require("provider")?.as_str() != Some(provider.as_str())
@@ -970,8 +970,8 @@ fn payment_bind(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let amount_minor = int_min(payload, "amount_minor", 0)?;
     let currency = text(payload, "currency", 16, true)?;
     let legacy_session_id = text(payload, "legacy_session_id", 300, false)?;
-    session.lock_key("billing.payment.provider", &format!("{provider}:{provider_id}"));
-    session.lock_key("billing.payment", &payment_id);
+    session.lock_key("billing.payment.provider", &format!("{provider}:{provider_id}"))?;
+    session.lock_key("billing.payment", &payment_id)?;
     let rejected = json!({"accepted": false, "payment": null});
     let Some(row) = payment_by_id(session, &payment_id)? else { return Ok(rejected) };
     let mut payment = payment_document(&row)?;
@@ -1020,7 +1020,7 @@ fn payment_bind(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
 
 fn payment_settle(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let payment_id = text(payload, "payment_id", 200, true)?;
-    session.lock_key("billing.payment", &payment_id);
+    session.lock_key("billing.payment", &payment_id)?;
     let Some(row) = payment_by_id(session, &payment_id)? else {
         return Ok(json!({"found": false, "settled": false, "payment": null}));
     };

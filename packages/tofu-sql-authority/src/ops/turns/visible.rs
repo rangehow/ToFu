@@ -793,9 +793,9 @@ pub fn turn_visible_sync(session: &Session<'_>, payload: &Payload) -> OpResult<V
     if messages.is_empty() {
         return Ok(Value::Null);
     }
-    session.lock_key("conversation", &format!("{user_id}:{conv_id}"));
-    session.lock_key("turn_conversation", &format!("{user_id}:{conv_id}"));
-    session.lock_key("attempt_events", &attempt_id);
+    session.lock_key("conversation", &format!("{user_id}:{conv_id}"))?;
+    session.lock_key("turn_conversation", &format!("{user_id}:{conv_id}"))?;
+    session.lock_key("attempt_events", &attempt_id)?;
     let attempt = session
         .fetch_one("SELECT * FROM storage_generation_attempts WHERE attempt_id=?", &params![attempt_id.clone()])?;
     let root = session.fetch_one(

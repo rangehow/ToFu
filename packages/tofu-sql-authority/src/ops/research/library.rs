@@ -22,7 +22,7 @@ pub(super) fn paper_library_put(session: &Session<'_>, payload: &Payload) -> OpR
     let paper_id = required_text(payload, "id", 256)?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let paper_hash = optional_text(payload, "paper_hash", "", 128, SCOPE)?;
-    session.lock_key("paper.library", &format!("{user_id}:{paper_id}"));
+    session.lock_key("paper.library", &format!("{user_id}:{paper_id}"))?;
     let title = optional_text(payload, "title", "", 1000, SCOPE)?;
     let pdf_url = optional_text(payload, "pdf_url", "", 10_000, SCOPE)?;
     let pdf_filename = optional_text(payload, "pdf_filename", "", 2000, SCOPE)?;
@@ -75,7 +75,7 @@ pub(super) fn paper_library_delete(session: &Session<'_>, payload: &Payload) -> 
     } else {
         None
     };
-    session.lock_key("paper.library", &format!("{user_id}:{paper_id}"));
+    session.lock_key("paper.library", &format!("{user_id}:{paper_id}"))?;
     let deleted = if let Some((reference, updated_at)) = expected {
         session.execute(
             "DELETE FROM paper_library WHERE id=? AND user_id=? AND pdf_filename=? AND paper_hash=? AND updated_at=?",
@@ -308,7 +308,7 @@ pub(super) fn paper_library_title_backfill(session: &Session<'_>, payload: &Payl
     if title.is_empty() {
         return fail("database_protocol_error", "Invalid title in storage request");
     }
-    session.lock_key("paper.library.title", &format!("{user_id}:{paper_hash}"));
+    session.lock_key("paper.library.title", &format!("{user_id}:{paper_hash}"))?;
     let rows = session.fetch_all(
         "SELECT id, user_id, title FROM paper_library WHERE user_id = ? AND paper_hash = ? ORDER BY updated_at DESC",
         &params![user_id, &paper_hash],

@@ -14,9 +14,17 @@ pub fn is_terminal_status(status: Option<&str>) -> bool {
 
 /// An authoritative assignment record is live while it is non-terminal or
 /// still carries an unsettled attempt.
+///
+/// Coordinator-initiated cancellations (`status == "cancelled"`) clear
+/// `settled_attempt_id` and `pending_launch` after cancelling the worker turn;
+/// when no pending launch or newer attempt supersedes an earlier settlement, a
+/// cancelled record without `settled_attempt_id` is terminal and inactive.
 pub fn assignment_record_is_active(doc: &Value) -> bool {
     let status = doc.get("status").and_then(Value::as_str);
     if !is_terminal_status(status) {
+        return true;
+    }
+    if doc.get("pending_launch").and_then(Value::as_bool) == Some(true) {
         return true;
     }
     let attempt = doc
@@ -29,6 +37,9 @@ pub fn assignment_record_is_active(doc: &Value) -> bool {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if status == Some("cancelled") && settled.is_none() {
+        return false;
+    }
     match attempt {
         Some(active) => settled != Some(active),
         None => false,
@@ -53,6 +64,8 @@ pub fn worker_conversation_id(assignment_id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -61,5 +74,46 @@ mod tests {
             worker_conversation_id("asgn-711fda8d669e"),
             "worker-13a2f913db45b4a4"
         );
+    }
+
+    #[test]
+    fn coordinator_cancelled_assignment_without_settled_attempt_is_inactive() {
+        assert!(!assignment_record_is_active(&json!({
+            "status": "cancelled",
+            "attempt_id": "att-1",
+            "cancel_cause": "coordinator_abort",
+        })));
+        assert!(!assignment_record_is_active(&json!({
+            "status": "cancelled",
+        })));
+        assert!(assignment_record_is_active(&json!({
+            "status": "cancelled",
+            "attempt_id": "att-1",
+            "pending_launch": true,
+        })));
+        assert!(assignment_record_is_active(&json!({
+            "status": "cancelled",
+            "attempt_id": "att-2",
+            "settled_attempt_id": "att-1",
+        })));
+        assert!(!assignment_record_is_active(&json!({
+            "status": "cancelled",
+            "attempt_id": "att-2",
+            "settled_attempt_id": "att-2",
+        })));
+        assert!(assignment_record_is_active(&json!({
+            "status": "completed",
+            "attempt_id": "att-2",
+            "settled_attempt_id": "att-1",
+        })));
+        assert!(!assignment_record_is_active(&json!({
+            "status": "completed",
+            "attempt_id": "att-2",
+            "settled_attempt_id": "att-2",
+        })));
+        assert!(assignment_record_is_active(&json!({
+            "status": "running",
+            "attempt_id": "att-1",
+        })));
     }
 }

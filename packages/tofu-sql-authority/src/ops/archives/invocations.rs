@@ -124,7 +124,7 @@ pub fn register_child(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
         "child_task_id": child,
         "archive_scope": scope,
     });
-    session.lock_key("conversation", &format!("{user_id}:{conv}"));
+    session.lock_key("conversation", &format!("{user_id}:{conv}"))?;
     if session
         .fetch_one(
             "SELECT 1 AS present FROM storage_conversations WHERE id=? AND user_id=?",
@@ -156,7 +156,7 @@ pub fn register_child(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
         let attempt_id = task_id.strip_prefix("conversation-attempt:").unwrap_or(&task_id).to_owned();
         Publication::Record.check(session, &attempt_id, &task_id, user_id, claim, AfterCancel::Deny)?;
     }
-    session.lock_key("record", &format!("task_results:{child}"));
+    session.lock_key("record", &format!("task_results:{child}"))?;
     let current_child = task_result_get(session, &child)?;
     if let Some(current_child) = current_child {
         if !py_eq(dict_get(&current_child["value"], "child_invocation")?, &identity) {

@@ -177,7 +177,7 @@ impl<'a> ActionSettlement<'a> {
             ("research.model_call_intents.v1", &second_call),
             ("research.model_call_usage.v1", &first_call),
         ] {
-            session.lock_key("record", &format!("{namespace}:{record}"));
+            session.lock_key("record", &format!("{namespace}:{record}"))?;
         }
         let claim = read_journal_for_update(session, "research.execution_owners.v1", &key)?;
         let actor = &claim["value"];
@@ -233,7 +233,7 @@ impl<'a> ActionSettlement<'a> {
             ("research.model_responses.v1", &call),
             ("research.request_contexts.v1", &request_key),
         ] {
-            session.lock_key("record", &format!("{namespace}:{key}"));
+            session.lock_key("record", &format!("{namespace}:{key}"))?;
         }
         let intent = read_journal_for_update(session, "research.model_call_intents.v1", &call)?;
         let response = read_journal_for_update(session, "research.model_responses.v1", &call)?;
@@ -299,7 +299,7 @@ impl<'a> ActionSettlement<'a> {
         sources.sort_by(|(left, _), (right, _)| left.cmp(right));
         let mut attested = Vec::with_capacity(sources.len());
         for (experiment_key, source) in sources {
-            session.lock_key("record", &format!("{TERMINAL}:{experiment_key}"));
+            session.lock_key("record", &format!("{TERMINAL}:{experiment_key}"))?;
             let prior = read_journal_for_update(session, TERMINAL, &experiment_key)?;
             let Some(run) = runs.iter().find(|run| source.matches_run(run)) else {
                 return conflict();
@@ -341,7 +341,7 @@ pub(super) fn research_workspace_put(session: &Session<'_>, payload: &Payload) -
     };
 
     let key = record_key(user_id, &paper_hash, &lang);
-    session.lock_key(NAMESPACE, &key);
+    session.lock_key(NAMESPACE, &key)?;
     let current = session.fetch_one(
         "SELECT version, value_json FROM storage_records WHERE namespace = ? AND record_key = ?",
         &params![NAMESPACE, &key],

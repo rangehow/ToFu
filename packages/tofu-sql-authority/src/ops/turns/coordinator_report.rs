@@ -18,7 +18,7 @@ fn digest(input: &str) -> String {
 }
 
 pub(super) fn locked_record(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Value> {
-    session.lock_key("record", &format!("{namespace}:{key}"));
+    session.lock_key("record", &format!("{namespace}:{key}"))?;
     record_get(session, namespace, key)
 }
 

@@ -18,6 +18,51 @@ pub enum SubflowExpansionError {
     InconsistentBranchEdges,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubflowSource<'a> {
+    Embedded(&'a Value),
+    Reference(&'a str),
+}
+
+/// Resolve a subflow node's `params` to either an embedded `definition` object
+/// or a non-empty stored `ref` — never both. Rejecting dual `ref` + `definition`
+/// ensures validators and expanders cannot disagree on which source governs the
+/// subflow node.
+pub fn resolve_subflow_source<'a>(
+    subflow_id: &Value,
+    params: &'a Map<String, Value>,
+) -> Result<SubflowSource<'a>, SubflowExpansionError> {
+    let definition = params.get("definition").filter(|v| !v.is_null());
+    let reference = params.get("ref").filter(|v| !v.is_null());
+    match (definition, reference) {
+        (Some(_), Some(ref_val)) => Err(SubflowExpansionError::InvalidReference {
+            node: subflow_id.clone(),
+            reference: ref_val.clone(),
+        }),
+        (Some(def_val), None) => {
+            if def_val.is_object() {
+                Ok(SubflowSource::Embedded(def_val))
+            } else {
+                Err(SubflowExpansionError::InvalidReference {
+                    node: subflow_id.clone(),
+                    reference: def_val.clone(),
+                })
+            }
+        }
+        (None, Some(ref_val)) => match ref_val.as_str().filter(|s| !s.is_empty()) {
+            Some(ref_str) => Ok(SubflowSource::Reference(ref_str)),
+            None => Err(SubflowExpansionError::UnresolvedReference {
+                node: subflow_id.clone(),
+                reference: ref_val.clone(),
+            }),
+        },
+        (None, None) => Err(SubflowExpansionError::UnresolvedReference {
+            node: subflow_id.clone(),
+            reference: Value::Null,
+        }),
+    }
+}
+
 pub fn subflow_scope(node: &Value) -> &'static str {
     match node["params"]["scope"].as_str() {
         Some("isolated") => "isolated",
@@ -81,27 +126,23 @@ pub fn expand_subflows(
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        let child_raw = match params.get("definition") {
-            Some(c) if !c.is_null() => c.clone(),
-            _ => {
-                let ref_val = params.get("ref").cloned().unwrap_or(Value::Null);
-                let ref_str = ref_val.as_str().filter(|s| !s.is_empty());
-                match ref_str.and_then(|r| resolved_refs.get(r)) {
-                    Some(resolved) if resolved.is_object() => resolved.clone(),
-                    Some(_) => {
-                        return Err(SubflowExpansionError::InvalidReference {
-                            node: subflow_id_val,
-                            reference: ref_val,
-                        });
-                    }
-                    None => {
-                        return Err(SubflowExpansionError::UnresolvedReference {
-                            node: subflow_id_val,
-                            reference: ref_val,
-                        });
-                    }
+        let child_raw = match resolve_subflow_source(&subflow_id_val, &params)? {
+            SubflowSource::Embedded(def_val) => def_val.clone(),
+            SubflowSource::Reference(ref_str) => match resolved_refs.get(ref_str) {
+                Some(resolved) if resolved.is_object() => resolved.clone(),
+                Some(_) => {
+                    return Err(SubflowExpansionError::InvalidReference {
+                        node: subflow_id_val,
+                        reference: Value::String(ref_str.to_owned()),
+                    });
                 }
-            }
+                None => {
+                    return Err(SubflowExpansionError::UnresolvedReference {
+                        node: subflow_id_val,
+                        reference: Value::String(ref_str.to_owned()),
+                    });
+                }
+            },
         };
 
         let child = expand_subflows(&child_raw, resolved_refs, depth + 1, layout)?;
@@ -433,6 +474,41 @@ mod tests {
             expand_subflows(&with_ref, &bad_refs, 0, &noop_layout),
             Err(SubflowExpansionError::InvalidReference { ref node, ref reference })
                 if node == "sf" && reference == "missing"
+        ));
+
+        // Dual ref + definition must be rejected so validator and expander cannot disagree.
+        let dual_source = json!({
+            "nodes": [{
+                "id": "sf",
+                "type": "subflow",
+                "params": {
+                    "ref": "child",
+                    "definition": {"nodes": [], "edges": []}
+                }
+            }],
+            "edges": []
+        });
+        let mut valid_refs = Map::new();
+        valid_refs.insert("child".into(), json!({"nodes": [], "edges": []}));
+        assert!(matches!(
+            expand_subflows(&dual_source, &valid_refs, 0, &noop_layout),
+            Err(SubflowExpansionError::InvalidReference { ref node, ref reference })
+                if node == "sf" && reference == "child"
+        ));
+
+        // Non-object embedded definition must also fail closed.
+        let bad_def = json!({
+            "nodes": [{
+                "id": "sf",
+                "type": "subflow",
+                "params": {"definition": "not-an-object"}
+            }],
+            "edges": []
+        });
+        assert!(matches!(
+            expand_subflows(&bad_def, &Map::new(), 0, &noop_layout),
+            Err(SubflowExpansionError::InvalidReference { ref node, ref reference })
+                if node == "sf" && reference == "not-an-object"
         ));
     }
 }

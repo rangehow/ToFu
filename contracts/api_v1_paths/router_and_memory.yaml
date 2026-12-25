@@ -4553,7 +4553,7 @@
       operationId: api_v1_attention_v4_attention_read_get
       tags:
       - router
-      summary: Read the unified owner-scoped attention queue across blocking gates, decisions, owner actions, exceptions, deliverables, and operations telemetry
+      summary: Read the unified owner-scoped attention queue across blocking gates, decisions, owner actions, exceptions, and deliverables
       description: 'Aggregates every active item requiring owner attention from its canonical source (live ask_human/write_approval/stdin gates across all conversations, open request_user_decision questions, coordinator task-board owner actions and dangling decisions, overdue commitments, unread blocked/decision/delivery reports, live DAG redlines, pending lifecycle approvals for admins, draft channel outbox items, and open durable owner-attention records), plus an additive operations telemetry object (leads, workerFailures, queueBacklogs). Supports conditional GET with ETag/304.'
       responses:
         '200':

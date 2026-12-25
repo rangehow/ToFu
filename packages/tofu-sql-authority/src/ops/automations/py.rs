@@ -502,7 +502,7 @@ pub fn worker_job_enqueue_owned(session: &Session<'_>, payload: &Payload) -> OpR
         "taskKind": task_kind,
         "payload": job_payload,
     }))?));
-    session.lock_key("worker_job_idempotency", &format!("{user_id}:{idempotency_key}"));
+    session.lock_key("worker_job_idempotency", &format!("{user_id}:{idempotency_key}"))?;
     let existing = session.fetch_one(
         &format!("SELECT {WORKER_JOB_COLUMNS} FROM storage_worker_jobs WHERE user_id = ? AND idempotency_key = ?"),
         &params![user_id, &idempotency_key],
@@ -551,7 +551,7 @@ pub fn worker_job_wake_owned(
     tenant: &str,
     now_ms: &Value,
 ) -> OpResult<Value> {
-    session.lock_key("worker_job", task_id);
+    session.lock_key("worker_job", task_id)?;
     let Some(row) = job_row_for_update(session, task_id)? else { return Ok(Value::Null) };
     if !codec::py_eq(&Value::from(row.int("user_id")?), owner)
         || row.require("tenant_id")?.as_str() != Some(tenant)

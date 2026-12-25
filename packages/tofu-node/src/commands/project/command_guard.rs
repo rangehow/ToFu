@@ -380,7 +380,19 @@ pub(super) fn judge_program(
     state: &mut State,
     verdicts: &mut Verdicts,
 ) {
-    let Some(program) = words.first().and_then(|w| single_literal(w, state)) else {
+    let Some(first_word) = words.first() else {
+        return;
+    };
+    let Some(program) = single_literal(first_word, state) else {
+        // Fail closed on dynamic / non-literal program words (e.g. `$(echo rm) -rf /`).
+        opaque(
+            &words
+                .iter()
+                .map(|w| w.raw.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            verdicts,
+        );
         return;
     };
     let name = basename(&program).to_string();
@@ -441,11 +453,38 @@ pub(super) fn judge_program(
             judge_program(&args[i..], command, state, verdicts);
         }
         "xargs" | "parallel" => {
-            let deletes = literal_args
+            let i = skip_options(&[
+                "-a",
+                "-d",
+                "-E",
+                "-e",
+                "-I",
+                "-J",
+                "-L",
+                "-l",
+                "-n",
+                "-P",
+                "-s",
+                "--arg-file",
+                "--delimiter",
+                "--eof",
+                "--max-args",
+                "--max-lines",
+                "--max-procs",
+                "--max-chars",
+                "--replace",
+            ]);
+            let child = &args[i.min(args.len())..];
+            let child_first = child.first().and_then(|w| single_literal(w, state));
+            let opaque_child = match child_first.as_deref().map(basename) {
+                Some(base) => DELETE_PROGRAMS.contains(&base) || SHELLS.contains(&base),
+                None => !child.is_empty(),
+            };
+            let any_delete_arg = literal_args
                 .iter()
                 .flatten()
                 .any(|a| DELETE_PROGRAMS.contains(&basename(a)));
-            if deletes {
+            if opaque_child || any_delete_arg {
                 opaque(
                     &words
                         .iter()
@@ -455,17 +494,25 @@ pub(super) fn judge_program(
                     verdicts,
                 );
             }
+            if !child.is_empty() {
+                judge_program(child, command, state, verdicts);
+            }
         }
         "find" => {
-            let runs_delete = literal_args.windows(2).any(|pair| {
+            let has_delete_flag = literal_args.iter().any(|a| a.as_deref() == Some("-delete"));
+            let runs_delete_or_shell = literal_args.windows(2).any(|pair| {
                 matches!(
                     pair[0].as_deref(),
                     Some("-exec" | "-execdir" | "-ok" | "-okdir")
-                ) && pair[1]
-                    .as_deref()
-                    .is_some_and(|p| DELETE_PROGRAMS.contains(&basename(p)))
+                ) && match pair[1].as_deref() {
+                    Some(p) => {
+                        let base = basename(p);
+                        DELETE_PROGRAMS.contains(&base) || SHELLS.contains(&base)
+                    }
+                    None => true,
+                }
             });
-            if runs_delete {
+            if has_delete_flag || runs_delete_or_shell {
                 opaque(
                     &words
                         .iter()
@@ -485,20 +532,39 @@ pub(super) fn judge_program(
             judge_text(&text, state, verdicts);
         }
         shell if SHELLS.contains(&shell) => {
-            let flag = literal_args.iter().position(|a| {
-                a.as_deref()
-                    .is_some_and(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
-            });
-            match flag {
+            // Scan shell options before `--` looking for `-c` (including combined
+            // flags like `-ec`), then skip any further flags and a single `--`
+            // separator to locate the actual script operand.
+            let mut c_index = None;
+            for (idx, item) in literal_args.iter().enumerate() {
+                match item.as_deref() {
+                    Some("--") => break,
+                    Some(a) if a.starts_with('-') && !a.starts_with("--") && a.contains('c') => {
+                        c_index = Some(idx);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            match c_index {
                 Some(i) => {
-                    if let Some(script) = args.get(i + 1) {
+                    let mut script_idx = i + 1;
+                    while script_idx < args.len() {
+                        match literal_args[script_idx].as_deref() {
+                            Some("--") => {
+                                script_idx += 1;
+                                break;
+                            }
+                            Some(a) if a.starts_with('-') && a != "-" => {
+                                script_idx += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if let Some(script) = args.get(script_idx) {
                         match single_literal(script, state) {
                             Some(text) => judge_text(&text, &mut state.clone(), verdicts),
-                            None => {
-                                if could_run_delete(&script.raw) || raw_dangerous(&script.raw) {
-                                    opaque(&script.raw, verdicts);
-                                }
-                            }
+                            None => opaque(&script.raw, verdicts),
                         }
                     }
                 }

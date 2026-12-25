@@ -31,10 +31,9 @@ extern "C" fn on_signal(signum: libc::c_int) {
 
 #[cfg(unix)]
 fn install_signal_pipe(server: std::sync::Arc<Server>) {
-    let mut fds = [0i32; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+    let Ok(fds) = tofu_manager::procfs::cloexec_pipe() else {
         return;
-    }
+    };
     SIGNAL_WRITE_FD.store(fds[1], Ordering::SeqCst);
     unsafe {
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);

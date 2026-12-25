@@ -994,6 +994,22 @@ mod imp {
         // Even without a console, redirected std handles remain usable.
     }
 
+    /// Return `(volume_serial_number, file_index, number_of_links)` for an
+    /// open Windows file handle via `GetFileInformationByHandle`.
+    pub fn file_identity(file: &File) -> Option<(u64, u64, u64)> {
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: `file` holds a live handle and `info` is writable.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as Handle, &mut info) } == 0 {
+            return None;
+        }
+        let ino = ((info.file_index_high as u64) << 32) | (info.file_index_low as u64);
+        Some((
+            info.volume_serial_number as u64,
+            ino,
+            info.number_of_links as u64,
+        ))
+    }
+
     /// True when `STD_ERROR_HANDLE` already refers to `file`, so a file sink
     /// need not mirror the same line to stderr a second time.
     pub fn stderr_is_file(file: &File) -> bool {

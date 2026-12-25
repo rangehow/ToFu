@@ -171,20 +171,30 @@ impl PrivateDir for fs::DirBuilder {
 #[cfg(unix)]
 fn stop_group(child: &mut Child, grace: f64) {
     let pid = child.id() as libc::pid_t;
+    // Never signal a PID that has already been reaped: once waitpid/try_wait
+    // reaps the session leader, the kernel is free to recycle `pid` for an
+    // unrelated process group.
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
     unsafe {
         libc::killpg(pid, libc::SIGTERM);
     }
     let deadline = Deadline::after(grace);
+    let mut reaped = false;
     while !deadline.expired() {
         if matches!(child.try_wait(), Ok(Some(_))) {
+            reaped = true;
             break;
         }
         sleep(0.05);
     }
-    unsafe {
-        libc::killpg(pid, libc::SIGKILL);
+    if !reaped {
+        unsafe {
+            libc::killpg(pid, libc::SIGKILL);
+        }
+        let _ = child.wait();
     }
-    let _ = child.wait();
 }
 
 #[cfg(windows)]
@@ -463,13 +473,13 @@ fn execute(raw: &RawRun<'_>) -> Result<RawCompleted, StartError> {
         }
         sleep(deadline.remaining().min(0.1));
     };
-    let should_stop = match &outcome {
-        RawOutcome::Exited(status) => status.code() != Some(0),
+    let should_stop = matches!(
+        &outcome,
         RawOutcome::TimedOut { .. }
-        | RawOutcome::OutputLimitExceeded
-        | RawOutcome::Cancelled
-        | RawOutcome::WaitFailed(_) => true,
-    };
+            | RawOutcome::OutputLimitExceeded
+            | RawOutcome::Cancelled
+            | RawOutcome::WaitFailed(_)
+    );
     if should_stop {
         #[cfg(unix)]
         stop_group(&mut child, raw.termination_grace);

@@ -22,6 +22,54 @@ pub fn http_fetch(
     allow_private_override: bool,
     cancel: &CancelToken,
 ) -> Result<HttpResponse, HttpFetchError> {
+    http_fetch_with_policy(
+        config,
+        method,
+        url,
+        extra_headers,
+        body,
+        allow_private_override,
+        cancel,
+        RedirectPolicy::Follow,
+    )
+}
+
+/// Fetch without following any HTTP redirect response.
+///
+/// This is the explicit media-provider policy: a billable POST (or poll) that
+/// receives a 3xx is already delivered and must never be re-dispatched to a
+/// redirect target. General web fetching keeps [`RedirectPolicy::Follow`].
+pub fn http_fetch_no_redirect(
+    config: &WebToolConfig,
+    method: &str,
+    url: &str,
+    extra_headers: &[(String, String)],
+    body: Option<&[u8]>,
+    allow_private_override: bool,
+    cancel: &CancelToken,
+) -> Result<HttpResponse, HttpFetchError> {
+    http_fetch_with_policy(
+        config,
+        method,
+        url,
+        extra_headers,
+        body,
+        allow_private_override,
+        cancel,
+        RedirectPolicy::Never,
+    )
+}
+
+fn http_fetch_with_policy(
+    config: &WebToolConfig,
+    method: &str,
+    url: &str,
+    extra_headers: &[(String, String)],
+    body: Option<&[u8]>,
+    allow_private_override: bool,
+    cancel: &CancelToken,
+    redirect_policy: RedirectPolicy,
+) -> Result<HttpResponse, HttpFetchError> {
     read_http_response(
         config,
         FetchRequest {
@@ -32,6 +80,7 @@ pub fn http_fetch(
             allow_private_override,
             download: false,
             fetch_quality_skip: &[],
+            redirect_policy,
         },
         cancel,
     )
@@ -70,6 +119,12 @@ pub(super) fn read_http_response(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RedirectPolicy {
+    Follow,
+    Never,
+}
+
 pub(super) struct FetchRequest<'a> {
     pub(super) method: &'a str,
     pub(super) url: &'a str,
@@ -78,6 +133,7 @@ pub(super) struct FetchRequest<'a> {
     pub(super) allow_private_override: bool,
     pub(super) download: bool,
     pub(super) fetch_quality_skip: &'a [String],
+    pub(super) redirect_policy: RedirectPolicy,
 }
 
 pub(super) fn fetch_body<T>(
@@ -94,6 +150,7 @@ pub(super) fn fetch_body<T>(
         allow_private_override,
         download,
         fetch_quality_skip,
+        redirect_policy,
     } = request;
     if cancel.is_cancelled() {
         return Err(HttpFetchError::Cancelled);
@@ -127,26 +184,36 @@ pub(super) fn fetch_body<T>(
     let tls_cfg = match &config.tls_config {
         Some(cfg) => Arc::clone(cfg),
         None => HttpStreamingTransport::default_tls_config()
-            .map_err(|err| HttpFetchError::Network(format!("TLS init failed: {err:?}")))?,
+            .map_err(|err| HttpFetchError::PreSend(format!("TLS init failed: {err:?}")))?,
     };
 
     let mut current_url = url.trim().to_owned();
     let mut current_method = method.to_owned();
     let mut current_body = body.map(|b| b.to_vec());
+    let mut request_dispatched = false;
 
     for hop in 0..=config.max_redirects {
         if cancel.is_cancelled() {
             return Err(HttpFetchError::Cancelled);
         }
+        let after_dispatch = |err: HttpFetchError| {
+            if request_dispatched {
+                err.after_request_dispatched()
+            } else {
+                err
+            }
+        };
         let parsed = ParsedHttpUrl::parse(&current_url).map_err(|err| {
-            HttpFetchError::Refused(format!("invalid URL {current_url:?}: {err:?}"))
+            after_dispatch(HttpFetchError::Refused(format!(
+                "invalid URL {current_url:?}: {err:?}"
+            )))
         })?;
         if let Some(rule) =
             tofu_search_native::safety::blocked_url(&current_url, fetch_quality_skip)
         {
             return Err(HttpFetchError::FetchQuality {
                 rule,
-                redirected: hop > 0,
+                redirected: hop > 0 || request_dispatched,
             });
         }
         let connection = connect_http_hop(
@@ -154,7 +221,8 @@ pub(super) fn fetch_body<T>(
             proxy.as_ref().map(|proxy| &proxy.parsed),
             allow_private,
             config.timeout,
-        );
+        )
+        .map_err(after_dispatch);
         let (headers, response) = match connection {
             Ok(mut tcp) => {
                 let _ = tcp.set_read_timeout(Some(config.timeout));
@@ -162,7 +230,9 @@ pub(super) fn fetch_body<T>(
                 let _ = tcp.set_nodelay(true);
 
                 let cancel_sock = tcp.try_clone().map_err(|err| {
-                    HttpFetchError::Network(format!("socket clone failed: {err}"))
+                    after_dispatch(HttpFetchError::PreSend(format!(
+                        "socket clone failed: {err}"
+                    )))
                 })?;
                 let _cancel_guard = cancel.on_cancel(move || {
                     let _ = cancel_sock.shutdown(Shutdown::Both);
@@ -199,9 +269,9 @@ pub(super) fn fetch_body<T>(
                     if k.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
                         || v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
                     {
-                        return Err(HttpFetchError::Refused(
+                        return Err(after_dispatch(HttpFetchError::Refused(
                             "invalid control character in request header".into(),
-                        ));
+                        )));
                     }
                     if k.eq_ignore_ascii_case("host")
                         || k.eq_ignore_ascii_case("connection")
@@ -227,7 +297,8 @@ pub(super) fn fetch_body<T>(
                 }
 
                 match parsed.scheme {
-                    HttpScheme::Http => single_http_roundtrip(tcp, &wire, cancel, &mut receive)?,
+                    HttpScheme::Http => single_http_roundtrip(tcp, &wire, cancel, &mut receive)
+                        .map_err(after_dispatch)?,
                     HttpScheme::Https => {
                         if let Some(proxy) = proxy.as_ref() {
                             establish_connect_tunnel(
@@ -235,28 +306,35 @@ pub(super) fn fetch_body<T>(
                                 &parsed.authority(),
                                 proxy.authorization.as_deref(),
                                 cancel,
-                            )?;
+                            )
+                            .map_err(after_dispatch)?;
                         }
                         let server_name =
                             ServerName::try_from(parsed.host.clone()).map_err(|err| {
-                                HttpFetchError::Refused(format!("invalid TLS server name: {err}"))
+                                after_dispatch(HttpFetchError::Refused(format!(
+                                    "invalid TLS server name: {err}"
+                                )))
                             })?;
                         let conn = rustls::ClientConnection::new(Arc::clone(&tls_cfg), server_name)
                             .map_err(|err| {
-                                HttpFetchError::Network(format!("TLS init failed: {err}"))
+                                after_dispatch(HttpFetchError::PreSend(format!(
+                                    "TLS init failed: {err}"
+                                )))
                             })?;
                         let tls_stream = rustls::StreamOwned::new(conn, tcp);
-                        single_http_roundtrip(tls_stream, &wire, cancel, &mut receive)?
+                        single_http_roundtrip(tls_stream, &wire, cancel, &mut receive)
+                            .map_err(after_dispatch)?
                     }
                 }
             }
-            Err(HttpFetchError::Network(direct_failure))
-                if method == "GET"
-                    && body.is_none()
-                    && extra_headers.iter().all(|(name, _)| {
-                        name.eq_ignore_ascii_case("if-none-match")
-                            || name.eq_ignore_ascii_case("if-modified-since")
-                    }) =>
+            Err(
+                HttpFetchError::Network(direct_failure) | HttpFetchError::PreSend(direct_failure),
+            ) if method == "GET"
+                && body.is_none()
+                && extra_headers.iter().all(|(name, _)| {
+                    name.eq_ignore_ascii_case("if-none-match")
+                        || name.eq_ignore_ascii_case("if-modified-since")
+                }) =>
             {
                 let shared = if download {
                     let Some(page) =
@@ -301,8 +379,9 @@ pub(super) fn fetch_body<T>(
                     }
                 }
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(after_dispatch(error)),
         };
+        request_dispatched = true;
 
         if matches!(headers.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(ref loc) = headers.location {
@@ -310,6 +389,12 @@ pub(super) fn fetch_body<T>(
                     return Err(HttpFetchError::Network(format!(
                         "exceeded maximum redirects ({})",
                         config.max_redirects
+                    )));
+                }
+                if redirect_policy == RedirectPolicy::Never {
+                    return Err(HttpFetchError::Network(format!(
+                        "HTTP {} redirect not followed",
+                        headers.status
                     )));
                 }
                 current_url = resolve_redirect_url(&parsed, loc)?;
@@ -345,6 +430,7 @@ pub(in crate::engine::tools) fn download_to(
             allow_private_override: false,
             download: true,
             fetch_quality_skip: &[],
+            redirect_policy: RedirectPolicy::Follow,
         },
         cancel,
         |headers, body, truncated| {

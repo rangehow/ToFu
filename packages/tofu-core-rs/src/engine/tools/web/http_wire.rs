@@ -36,11 +36,11 @@ pub(super) fn resolve_checked_addrs(
     let addrs: Vec<SocketAddr> = (parsed.host.as_str(), parsed.port)
         .to_socket_addrs()
         .map_err(|err| {
-            HttpFetchError::Network(format!("DNS resolution failed for {}: {err}", parsed.host))
+            HttpFetchError::PreSend(format!("DNS resolution failed for {}: {err}", parsed.host))
         })?
         .collect();
     if addrs.is_empty() {
-        return Err(HttpFetchError::Network(format!(
+        return Err(HttpFetchError::PreSend(format!(
             "DNS resolution returned no addresses for {}",
             parsed.host
         )));
@@ -70,11 +70,40 @@ pub enum HttpFetchError {
         redirected: bool,
     },
     Cancelled,
+    /// The failure proves no HTTP request bytes reached the peer (DNS,
+    /// TCP connect, TLS/proxy connect setup). Post-send failures stay
+    /// [`Self::Network`] so callers never replay another billable POST.
+    PreSend(String),
     Network(String),
     SharedRouteApproval {
         direct_failure: String,
         review: CommandServiceReview,
     },
+}
+
+impl HttpFetchError {
+    /// True only when the failure proves no request bytes could reach the peer.
+    pub fn is_provably_pre_send(&self) -> bool {
+        match self {
+            Self::Refused(_) | Self::PreSend(_) => true,
+            Self::FetchQuality { redirected, .. } => !redirected,
+            Self::Cancelled | Self::Network(_) | Self::SharedRouteApproval { .. } => false,
+        }
+    }
+
+    /// Once any hop has dispatched a request, a later failure can no longer
+    /// prove that no provider delivery occurred, even if the failing hop
+    /// itself failed during DNS/connect/policy setup.
+    pub(super) fn after_request_dispatched(self) -> Self {
+        match self {
+            Self::Refused(message) | Self::PreSend(message) => Self::Network(message),
+            Self::FetchQuality { rule, .. } => Self::FetchQuality {
+                rule,
+                redirected: true,
+            },
+            other => other,
+        }
+    }
 }
 
 impl fmt::Display for HttpFetchError {
@@ -85,6 +114,7 @@ impl fmt::Display for HttpFetchError {
                 write!(f, "fetch_skip: the saved fetch-quality rule skips {rule}")
             }
             Self::Cancelled => write!(f, "cancelled"),
+            Self::PreSend(msg) => write!(f, "network error: {msg}"),
             Self::Network(msg) => write!(f, "network error: {msg}"),
             Self::SharedRouteApproval { direct_failure, .. } => {
                 write!(f, "network error: {direct_failure}")
@@ -153,7 +183,7 @@ pub(super) fn resolve_redirect_url(
 ) -> Result<String, HttpFetchError> {
     let loc = location.trim();
     if loc.is_empty() {
-        return Err(HttpFetchError::Refused(
+        return Err(HttpFetchError::Network(
             "empty redirect Location header".into(),
         ));
     }
@@ -172,7 +202,7 @@ pub(super) fn resolve_redirect_url(
             if (lower == "http" || lower == "https") && loc[colon..].starts_with("://") {
                 return Ok(loc.to_owned());
             }
-            return Err(HttpFetchError::Refused(format!(
+            return Err(HttpFetchError::Network(format!(
                 "unsupported URL scheme {lower:?} in redirect Location"
             )));
         }
@@ -217,7 +247,7 @@ pub(super) fn establish_connect_tunnel(
         return Err(if cancel.is_cancelled() {
             HttpFetchError::Cancelled
         } else {
-            HttpFetchError::Network(format!("proxy CONNECT write failed: {err}"))
+            HttpFetchError::PreSend(format!("proxy CONNECT write failed: {err}"))
         });
     }
     let mut head_bytes = Vec::with_capacity(256);
@@ -229,13 +259,13 @@ pub(super) fn establish_connect_tunnel(
                 return Err(if cancel.is_cancelled() {
                     HttpFetchError::Cancelled
                 } else {
-                    HttpFetchError::Network("proxy closed connection during CONNECT".into())
+                    HttpFetchError::PreSend("proxy closed connection during CONNECT".into())
                 });
             }
             Ok(_) => {
                 head_bytes.push(byte[0]);
                 if head_bytes.len() > MAX_HEAD {
-                    return Err(HttpFetchError::Network(
+                    return Err(HttpFetchError::PreSend(
                         "proxy CONNECT response header exceeded bound".into(),
                     ));
                 }
@@ -247,16 +277,16 @@ pub(super) fn establish_connect_tunnel(
                 return Err(if cancel.is_cancelled() {
                     HttpFetchError::Cancelled
                 } else {
-                    HttpFetchError::Network(format!("proxy CONNECT read failed: {err}"))
+                    HttpFetchError::PreSend(format!("proxy CONNECT read failed: {err}"))
                 });
             }
         }
     }
     let mut cursor = io::Cursor::new(head_bytes);
     let head = read_http1_head(&mut cursor)
-        .map_err(|err| HttpFetchError::Network(format!("proxy CONNECT malformed: {err}")))?;
+        .map_err(|err| HttpFetchError::PreSend(format!("proxy CONNECT malformed: {err}")))?;
     if !(200..300).contains(&head.status) {
-        return Err(HttpFetchError::Network(format!(
+        return Err(HttpFetchError::PreSend(format!(
             "proxy CONNECT refused with HTTP {}",
             head.status
         )));
@@ -529,7 +559,7 @@ pub(super) fn connect_http_hop(
     if let Some(p) = proxy {
         let proxy_addrs: Vec<SocketAddr> = (p.host.as_str(), p.port)
             .to_socket_addrs()
-            .map_err(|err| HttpFetchError::Network(format!("proxy DNS failed: {err}")))?
+            .map_err(|err| HttpFetchError::PreSend(format!("proxy DNS failed: {err}")))?
             .collect();
         connect_first(&proxy_addrs, timeout)
     } else {
@@ -548,7 +578,7 @@ pub(super) fn connect_first(
             Err(err) => last_err = Some(err),
         }
     }
-    Err(HttpFetchError::Network(format!(
+    Err(HttpFetchError::PreSend(format!(
         "TCP connect failed: {}",
         last_err
             .map(|e| e.to_string())
@@ -715,7 +745,7 @@ mod tests {
         let err = establish_connect_tunnel(&mut client, "example.com:443", None, &cancel)
             .expect_err("oversized CONNECT reply must fail");
         assert!(
-            matches!(&err, HttpFetchError::Network(msg) if msg.contains("exceeded bound")),
+            matches!(&err, HttpFetchError::PreSend(msg) if msg.contains("exceeded bound")),
             "unexpected CONNECT error: {err:?}"
         );
         drop(client);
@@ -787,5 +817,110 @@ mod tests {
             .err()
             .expect("head + 1 must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn redirect_hop_transport_failure_after_dispatch_is_not_pre_send() {
+        use crate::engine::tools::web::{http_fetch, WebToolConfig};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let location = format!("http://{closed_addr}/next");
+        thread::spawn(move || {
+            if let Ok((mut socket, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(response.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+        let config = WebToolConfig {
+            allow_private_ips: true,
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let cancel = CancelToken::new();
+        let err = http_fetch(
+            &config,
+            "POST",
+            &format!("http://{addr}/redirect"),
+            &[("content-type".to_owned(), "application/json".to_owned())],
+            Some(b"{}"),
+            false,
+            &cancel,
+        )
+        .expect_err("redirect hop to a closed port must fail");
+        assert!(
+            !err.is_provably_pre_send(),
+            "a failure after the first request was dispatched must not be classified pre-send: {err:?}"
+        );
+        assert!(matches!(err, HttpFetchError::Network(_)), "{err:?}");
+    }
+
+    #[test]
+    fn no_redirect_policy_is_isolated_from_default_web_redirect_following() {
+        use crate::engine::tools::web::{http_fetch, http_fetch_no_redirect, WebToolConfig};
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_srv = Arc::clone(&target_hits);
+        thread::spawn(move || {
+            for stream in target_listener.incoming() {
+                let Ok(mut socket) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf);
+                target_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = socket.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+                let _ = socket.flush();
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_hits = Arc::new(AtomicUsize::new(0));
+        let redirect_hits_srv = Arc::clone(&redirect_hits);
+        let location = format!("http://{target_addr}/final");
+        thread::spawn(move || {
+            for stream in redirect_listener.incoming() {
+                let Ok(mut socket) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf);
+                redirect_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(response.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+
+        let config = WebToolConfig {
+            allow_private_ips: true,
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let cancel = CancelToken::new();
+        let url = format!("http://{redirect_addr}/start");
+        let err = http_fetch_no_redirect(&config, "GET", &url, &[], None, false, &cancel)
+            .expect_err("media no-redirect policy must not follow 302");
+        assert!(err.to_string().contains("302"), "{err:?}");
+        assert_eq!(redirect_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+        let ok = http_fetch(&config, "GET", &url, &[], None, false, &cancel)
+            .expect("default web fetch still follows 302");
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.body, b"ok");
+        assert_eq!(redirect_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(target_hits.load(Ordering::SeqCst), 1);
     }
 }

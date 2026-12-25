@@ -439,6 +439,7 @@ pub(super) fn execute_single_search(
         Err(HttpFetchError::Cancelled) => return ToolRun::Cancelled { entered: true },
         Err(
             HttpFetchError::Network(msg)
+            | HttpFetchError::PreSend(msg)
             | HttpFetchError::SharedRouteApproval {
                 direct_failure: msg,
                 ..

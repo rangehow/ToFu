@@ -32,6 +32,7 @@ pub mod llm_wire;
 pub mod project_dispatch_service;
 pub mod push;
 pub mod rate_limit;
+mod request_error_filter;
 #[cfg(target_os = "linux")]
 pub mod resource_egress;
 pub mod routes;
@@ -652,6 +653,13 @@ impl FrontHost {
         let cors_match =
             cors::resolve_cors_match(self.cors_policy.as_ref(), &request_path, request.headers());
         let error_log = self.request_error_log.as_deref();
+        let is_loopback_surface_probe = request_error_filter::is_expected_loopback_surface_probe(
+            peer,
+            &request_method,
+            &request_path,
+            request.uri().query(),
+            request.headers(),
+        );
         let finalize_base = |resp: Response<BoxBody>| {
             finalize_response(
                 resp,
@@ -661,6 +669,7 @@ impl FrontHost {
                 &request_method,
                 &request_path,
                 error_log,
+                false,
             )
         };
         if let Some(push) = &self.push {
@@ -676,6 +685,7 @@ impl FrontHost {
                     &request_method,
                     &request_path,
                     error_log,
+                    false,
                 ));
             }
         }
@@ -702,6 +712,7 @@ impl FrontHost {
                 &request_method,
                 &request_path,
                 error_log,
+                false,
             ));
         }
         if routes::browser::ws::accepts(&request) {
@@ -725,6 +736,7 @@ impl FrontHost {
                 &request_method,
                 &request_path,
                 error_log,
+                false,
             ));
         }
         if routes::devices::ws::accepts(&request) {
@@ -749,6 +761,7 @@ impl FrontHost {
                 &request_method,
                 &request_path,
                 error_log,
+                false,
             ));
         }
         if let Some(resp) = cors::preflight_response(
@@ -768,6 +781,7 @@ impl FrontHost {
                 &request_method,
                 &request_path,
                 error_log,
+                is_loopback_surface_probe,
             )
         };
         if let Some(resp) = routes::pages::retired_api_major_response(
@@ -1607,7 +1621,8 @@ pub(crate) fn resolve_request_id(headers: &HeaderMap, query: Option<&str>) -> St
     format!("{:012x}", mixed & 0xFFFF_FFFF_FFFF)
 }
 
-fn finalize_response(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_response(
     resp: Response<BoxBody>,
     rl: Option<&rate_limit::RateLimitHeaders>,
     cors_match: Option<&cors::CorsMatch>,
@@ -1615,6 +1630,7 @@ fn finalize_response(
     method: &Method,
     path: &str,
     error_log: Option<&dyn RequestErrorLog>,
+    is_loopback_surface_probe: bool,
 ) -> Response<BoxBody> {
     if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
         return resp;
@@ -1625,10 +1641,10 @@ fn finalize_response(
     resp.headers_mut()
         .entry(X_CONTENT_TYPE_OPTIONS)
         .or_insert(HeaderValue::from_static("nosniff"));
-    if resp.status().as_u16() >= 400 {
+    if request_error_filter::should_record_request_error(resp.status(), is_loopback_surface_probe) {
         if let Some(log) = error_log {
             let meta = resp.extensions_mut().remove::<ResponseErrorMeta>();
-            log.record(request_error_record(
+            log.record(request_error_filter::request_error_record(
                 resp.status(),
                 request_id,
                 method,
@@ -1638,83 +1654,6 @@ fn finalize_response(
         }
     }
     resp
-}
-
-fn status_error_code(status: StatusCode) -> &'static str {
-    match status {
-        StatusCode::BAD_REQUEST => "bad_request",
-        StatusCode::UNAUTHORIZED => "unauthorized",
-        StatusCode::FORBIDDEN => "permission_denied",
-        StatusCode::NOT_FOUND => "not_found",
-        StatusCode::METHOD_NOT_ALLOWED => "method_not_allowed",
-        StatusCode::CONFLICT => "conflict",
-        StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
-        StatusCode::UPGRADE_REQUIRED => "upgrade_required",
-        StatusCode::TOO_MANY_REQUESTS => "rate_limited",
-        StatusCode::INTERNAL_SERVER_ERROR => "internal_error",
-        StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
-        _ => "http_error",
-    }
-}
-
-/// Build one server-side record for an HTTP error response. The real cause in
-/// [`ResponseErrorMeta`] wins over the status fallback; secrets are redacted
-/// through the shared browser-evidence rule and the message stays bounded.
-fn request_error_record(
-    status: StatusCode,
-    request_id: &str,
-    method: &Method,
-    path: &str,
-    meta: Option<ResponseErrorMeta>,
-) -> RequestErrorRecord {
-    let fallback_code = status_error_code(status);
-    let fallback_kind = if status.is_client_error() {
-        "client"
-    } else {
-        "server"
-    };
-    let fallback_message = status.canonical_reason().unwrap_or("HTTP error");
-    let (error_code, error_kind, raw_message) = match meta {
-        Some(meta) => (
-            if meta.code.is_empty() {
-                fallback_code.to_owned()
-            } else {
-                meta.code
-            },
-            if meta.kind.is_empty() {
-                fallback_kind.to_owned()
-            } else {
-                meta.kind
-            },
-            if meta.message.is_empty() {
-                fallback_message.to_owned()
-            } else {
-                meta.message
-            },
-        ),
-        None => (
-            fallback_code.to_owned(),
-            fallback_kind.to_owned(),
-            fallback_message.to_owned(),
-        ),
-    };
-    let error_message = tofu_bytes_util::truncate_chars(
-        &tofu_browser::network_evidence::redact_text(&raw_message),
-        REQUEST_ERROR_MESSAGE_MAX_CHARS,
-    );
-    let route = crate::authz::operation_for(method.as_str(), path)
-        .map(|operation| operation.rule.to_owned())
-        .unwrap_or_else(|| path.to_owned());
-    RequestErrorRecord {
-        request_id: request_id.to_owned(),
-        method: method.as_str().to_owned(),
-        route,
-        status: status.as_u16(),
-        error_code,
-        error_kind,
-        error_message,
-        dropped_since_last: 0,
-    }
 }
 
 pub(crate) fn with_request_id(
@@ -2315,6 +2254,7 @@ mod tests {
             &Method::GET,
             "/healthz",
             None,
+            false,
         );
         assert_eq!(
             ok.headers().get(X_CONTENT_TYPE_OPTIONS),
@@ -2330,8 +2270,16 @@ mod tests {
         custom
             .headers_mut()
             .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("custom"));
-        let preserved =
-            finalize_response(custom, None, None, "req-2", &Method::GET, "/healthz", None);
+        let preserved = finalize_response(
+            custom,
+            None,
+            None,
+            "req-2",
+            &Method::GET,
+            "/healthz",
+            None,
+            false,
+        );
         assert_eq!(
             preserved.headers().get(X_CONTENT_TYPE_OPTIONS),
             Some(&HeaderValue::from_static("custom"))
@@ -2355,6 +2303,7 @@ mod tests {
             &Method::GET,
             "/api/push",
             None,
+            false,
         );
         assert_eq!(upgraded.status(), StatusCode::SWITCHING_PROTOCOLS);
         assert_eq!(upgraded.headers().get(X_CONTENT_TYPE_OPTIONS), None);
@@ -2384,7 +2333,7 @@ mod tests {
         path: &str,
         resp: Response<BoxBody>,
     ) -> (Response<BoxBody>, Vec<RequestErrorRecord>) {
-        let resp = finalize_response(resp, None, None, "rid-test", method, path, Some(log));
+        let resp = finalize_response(resp, None, None, "rid-test", method, path, Some(log), false);
         let records = log.take();
         (resp, records)
     }

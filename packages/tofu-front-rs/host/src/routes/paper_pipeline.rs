@@ -993,15 +993,11 @@ pub(super) async fn execute_paper_headless_text(
     let req = HeadlessTextRequest {
         tenant_id: tenant.to_owned(),
         lineage: lineage.to_owned(),
-        target: HeadlessTextTarget {
-            model_id: target.model_id.clone(),
-            wire_model: target.wire_model.clone(),
-            provider_id: target.provider_id.clone(),
-            base_url: target.base_url.clone(),
-            protocol: target.protocol.clone(),
-            api_key: target.api_key.clone(),
-            extra_headers: target.extra_headers.clone(),
-        },
+        target: HeadlessTextTarget::from_resolved(
+            target,
+            None,
+            &format!("paper:{lineage}:{owner_id}:{tenant}"),
+        ),
         system_prompt: system_prompt.map(str::to_owned),
         messages,
         temperature,

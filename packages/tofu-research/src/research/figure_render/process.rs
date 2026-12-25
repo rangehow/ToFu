@@ -13,6 +13,10 @@ const MAX_SUBPROCESS_BYTES: usize = 1_048_576;
 const POLL_MS: u64 = 10;
 const PIPE_REAP_GRACE: Duration = Duration::from_millis(500);
 const POST_KILL_REAP_GRACE: Duration = Duration::from_millis(200);
+#[cfg(unix)]
+const KILL_WAIT_GRACE: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const KILL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub(super) struct TempWorkspace {
@@ -87,26 +91,118 @@ pub(super) struct BoundedRun {
     pub(super) timed_out: bool,
 }
 
+#[cfg(any(unix, test))]
+pub(super) fn should_signal_process_group(
+    pgid: u32,
+    self_pid: u32,
+    caller_pgid: Option<u32>,
+) -> bool {
+    pgid > 1
+        && pgid <= i32::MAX as u32
+        && pgid != self_pid
+        && matches!(caller_pgid, Some(cur) if cur != pgid)
+}
+
+#[cfg(any(unix, test))]
+pub(super) fn unix_kill_args(pgid: u32) -> Option<[String; 4]> {
+    if pgid <= 1 || pgid > i32::MAX as u32 {
+        return None;
+    }
+    // Always include `--` before `-<pgid>`: procps-ng `kill -9 -1582490` without
+    // `--` parses `-1582490` as `-1` and broadcasts SIGKILL to every user process.
+    Some([
+        "-s".to_string(),
+        "KILL".to_string(),
+        "--".to_string(),
+        format!("-{pgid}"),
+    ])
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat_pgid(stat: &str) -> Option<u32> {
+    let after_comm = stat.rfind(')')?.checked_add(1)?;
+    stat.get(after_comm..)?
+        .split_whitespace()
+        .nth(2)?
+        .parse::<u32>()
+        .ok()
+}
+
+#[cfg(target_os = "linux")]
+fn current_process_group_id() -> Option<u32> {
+    let stat = fs::read_to_string("/proc/self/stat").ok()?;
+    parse_proc_stat_pgid(&stat)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn current_process_group_id() -> Option<u32> {
+    let output = Command::new("/bin/ps")
+        .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&output.stdout)
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()
+}
+
+#[cfg(unix)]
+fn unix_kill_program() -> Option<&'static str> {
+    if Path::new("/bin/kill").is_file() {
+        Some("/bin/kill")
+    } else if Path::new("/usr/bin/kill").is_file() {
+        Some("/usr/bin/kill")
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn wait_killer_bounded(child: &mut std::process::Child) {
+    let deadline = Instant::now() + KILL_WAIT_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                std::thread::sleep(remaining.min(KILL_POLL_INTERVAL));
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 fn kill_process_group(pgid: u32) {
-    if pgid == 0 {
+    if !should_signal_process_group(pgid, std::process::id(), current_process_group_id()) {
         return;
     }
-    let target = format!("-{pgid}");
-    let status = Command::new("/bin/kill")
-        .args(["-9", &target])
+    let Some(args) = unix_kill_args(pgid) else {
+        return;
+    };
+    let Some(program) = unix_kill_program() else {
+        return;
+    };
+    let Ok(mut killer) = Command::new(program)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
-    if status.is_err() {
-        let _ = Command::new("kill")
-            .args(["-9", &target])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+        .spawn()
+    else {
+        return;
+    };
+    wait_killer_bounded(&mut killer);
 }
 
 struct ProcessGroupGuard {
@@ -114,6 +210,7 @@ struct ProcessGroupGuard {
     #[cfg(unix)]
     pgid: u32,
     reaped: bool,
+    group_killed: bool,
 }
 
 impl ProcessGroupGuard {
@@ -125,12 +222,16 @@ impl ProcessGroupGuard {
             #[cfg(unix)]
             pgid,
             reaped: false,
+            group_killed: false,
         }
     }
 
     fn kill_group_and_reap(&mut self) {
-        #[cfg(unix)]
-        kill_process_group(self.pgid);
+        if !self.group_killed {
+            #[cfg(unix)]
+            kill_process_group(self.pgid);
+            self.group_killed = true;
+        }
         if !self.reaped {
             let _ = self.child.kill();
             let _ = self.child.wait();

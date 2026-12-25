@@ -183,6 +183,25 @@ fn check_dom_layout_audit_fails_closed_when_active_audit_fails() {
 
 #[cfg(unix)]
 #[test]
+fn kill_process_group_args_require_option_terminator_and_reject_unsafe_pgids() {
+    assert!(!process::should_signal_process_group(0, 4242, Some(100)));
+    assert!(!process::should_signal_process_group(1, 4242, Some(100)));
+    assert!(!process::should_signal_process_group(4242, 4242, Some(100)));
+    assert!(!process::should_signal_process_group(100, 4242, Some(100)));
+    assert!(!process::should_signal_process_group(1582490, 4242, None));
+    assert!(process::should_signal_process_group(
+        1582490,
+        4242,
+        Some(100)
+    ));
+    assert!(process::unix_kill_args(0).is_none());
+    assert!(process::unix_kill_args(1).is_none());
+    let args = process::unix_kill_args(1582490).expect("valid pgid");
+    assert_eq!(args, ["-s", "KILL", "--", "-1582490"]);
+}
+
+#[cfg(unix)]
+#[test]
 fn run_bounded_kills_process_group_and_never_hangs_on_grandchild_pipes() {
     let start = Instant::now();
     let mut cmd = Command::new("/bin/sh");

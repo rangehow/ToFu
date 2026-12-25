@@ -1225,7 +1225,7 @@ fn deliverable_7_watchdog_scheduler_namespaces_and_real_snapshot() {
     let (e, rc) = call_tool(
         &wd_port,
         "watchdog_schedule_recheck",
-        json!({"delay_minutes": 10, "reason": "provider 503 recovery"}),
+        json!({"delay_minutes": 10, "reason": "provider 503 recovery", "idempotency_key": "k-503"}),
     );
     assert!(!e, "watchdog_schedule_recheck failed: {rc}");
     assert_eq!(rc["scheduler_armed"], json!(true));
@@ -1234,6 +1234,32 @@ fn deliverable_7_watchdog_scheduler_namespaces_and_real_snapshot() {
         .as_str()
         .unwrap()
         .starts_with("once:"));
+    let first_task_id = rc["recheck"]["task_id"].as_str().unwrap().to_owned();
+    assert!(
+        first_task_id.starts_with("wd-recheck-")
+            && !first_task_id.starts_with("wd-recheck-recheck-"),
+        "task_id must not double-prefix `recheck-`: {first_task_id}"
+    );
+
+    // Repeating with the same idempotency_key or a later/same-reason pending recheck
+    // deduplicates cleanly without creating stacked scheduler wake tasks.
+    let (e_dup_key, rc_dup_key) = call_tool(
+        &wd_port,
+        "watchdog_schedule_recheck",
+        json!({"delay_minutes": 10, "reason": "provider 503 recovery", "idempotency_key": "k-503"}),
+    );
+    assert!(!e_dup_key, "duplicate key recheck failed: {rc_dup_key}");
+    assert_eq!(rc_dup_key["deduplicated"], json!(true));
+    assert_eq!(rc_dup_key["recheck"]["task_id"], json!(first_task_id));
+
+    let (e_dup_later, rc_dup_later) = call_tool(
+        &wd_port,
+        "watchdog_schedule_recheck",
+        json!({"delay_minutes": 20, "reason": "another check covered by earlier wake"}),
+    );
+    assert!(!e_dup_later, "covered recheck failed: {rc_dup_later}");
+    assert_eq!(rc_dup_later["deduplicated"], json!(true));
+    assert_eq!(rc_dup_later["recheck"]["task_id"], json!(first_task_id));
 
     let tasks = client
         .query(
@@ -1243,10 +1269,20 @@ fn deliverable_7_watchdog_scheduler_namespaces_and_real_snapshot() {
             None,
         )
         .unwrap();
-    assert!(tasks.as_array().unwrap().iter().any(|t| {
-        t["target_conv_id"] == json!("wd-0")
-            && t["schedule"].as_str().unwrap_or("").starts_with("once:")
-    }));
+    let wd_tasks: Vec<&Value> = tasks
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| {
+            t["target_conv_id"] == json!("wd-0")
+                && t["schedule"].as_str().unwrap_or("").starts_with("once:")
+        })
+        .collect();
+    assert_eq!(
+        wd_tasks.len(),
+        1,
+        "deduplicated rechecks must arm exactly one scheduler task: {wd_tasks:?}"
+    );
 
     // 2. `watchdog_message` writes to `watchdog.messages.v1`, drains cleanly, and NEVER pollutes `watchdog.signals.v1`!
     let (e, wm) = call_tool(

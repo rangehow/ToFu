@@ -4112,13 +4112,19 @@ fn execute_conversation_attempt(
             Some(model.as_str()),
             primary_provider_id.as_deref(),
         );
-        let ledger_port = StorageLedgerPort::new(Arc::clone(&ctx.client), ledger_cfg.clone());
+        let ledger_port = StorageLedgerPort::new(Arc::clone(&ctx.client), ledger_cfg)
+            .with_dispatch_coordinator(super::super::ledger_runtime::is_dispatch_coordinator_role(
+                session_role_str,
+            ));
+        let shared_ledger_cfg = ledger_port.shared_config();
         let compaction_handle = ctx
             .build_compaction_summarizer(&attempt_config, &provider, &model, task_id)
             .map(|summarizer| {
-                let handle = ctx
-                    .shared_compaction_pool()
-                    .scoped_handle(summarizer, None, ledger_cfg);
+                let handle = ctx.shared_compaction_pool().scoped_handle_shared_config(
+                    summarizer,
+                    None,
+                    shared_ledger_cfg,
+                );
                 let allow_project_memory = require_action_on_open_work
                     || (session_role == super::super::tools::SessionRole::Unspecified
                         && turn_memory_enabled);

@@ -684,11 +684,18 @@ let _loadingMoreGlobalConvs = false;
 
 // Search opens can add isolated, much older shells; they are not a page boundary.
 let _globalConvPageBoundary = null;
+let _globalConvServerExhausted = false;
+const _serverLoadedGlobalIds = new Set();
+
+function _isDelegatedWorkerConvId(id) {
+  return typeof id === 'string' && id.startsWith('worker-');
+}
+
 function _oldestGlobalConvBoundary(rows) {
   let boundary = null;
   for (const c of rows) {
-    if (!c?.id) continue;
-    const ts = c.updatedAt || c.createdAt || 0;
+    if (!c?.id || _isDelegatedWorkerConvId(c.id)) continue;
+    const ts = Number(c.updatedAt || c.updated_at || c.createdAt || c.created_at || 0);
     if (!boundary || ts < boundary.ts || (ts === boundary.ts && c.id < boundary.id)) {
       boundary = { ts, id: c.id };
     }
@@ -696,19 +703,43 @@ function _oldestGlobalConvBoundary(rows) {
   return boundary;
 }
 
+function _resetGlobalConvPageCursor(serverRows, totalCount) {
+  _serverLoadedGlobalIds.clear();
+  for (const row of serverRows || []) {
+    if (row?.id && !_isDelegatedWorkerConvId(row.id)) {
+      _serverLoadedGlobalIds.add(row.id);
+    }
+  }
+  _globalConvPageBoundary = _oldestGlobalConvBoundary(serverRows || []);
+  _globalConvServerExhausted = Number.isSafeInteger(totalCount)
+    && totalCount >= 0
+    && _serverLoadedGlobalIds.size >= totalCount;
+}
+runtimeScope.resetGlobalConvPageCursor = _resetGlobalConvPageCursor;
+
+function _loadedGlobalConvCount() {
+  if (_serverLoadedGlobalIds.size > 0) return _serverLoadedGlobalIds.size;
+  let count = 0;
+  for (const c of conversations) {
+    if (c?.id && !c._localOnly && !c._fromCache && !_isDelegatedWorkerConvId(c.id)) count += 1;
+  }
+  return count;
+}
+
 /* True only for the GLOBAL list (not a folder view, not search) when the
- * server reports more conversations than are currently in memory. */
+ * server reports more non-worker conversations than are loaded from the server. */
 function _hasMoreGlobalConvs() {
+  if (_globalConvServerExhausted) return false;
   if (typeof getActiveFolderId === 'function' && getActiveFolderId()) return false;
   const total = typeof getServerTotalCount === 'function' ? getServerTotalCount() : null;
   if (!Number.isFinite(total)) return false;
-  return total > conversations.length;
+  return total > _loadedGlobalConvCount();
 }
 
 function _unloadedGlobalConvCount() {
   const total = typeof getServerTotalCount === 'function' ? getServerTotalCount() : null;
   if (!Number.isFinite(total)) return 0;
-  return Math.max(0, total - conversations.length);
+  return Math.max(0, total - _loadedGlobalConvCount());
 }
 
 /* Append the load-more affordance to `listEl` (no-op when caught up). */
@@ -743,21 +774,52 @@ function _appendLoadMoreAffordance(listEl) {
   }
 }
 
-/* Fetch the next keyset page (cursor = oldest in-memory conv) and merge it. */
+/* Fetch the next keyset page (cursor = oldest server-loaded non-worker conv) and merge it. */
 async function loadMoreGlobalConvs() {
   if (_loadingMoreGlobalConvs || !_hasMoreGlobalConvs()) return;
   _loadingMoreGlobalConvs = true;
   try {
-    const boundary = _globalConvPageBoundary || _oldestGlobalConvBoundary(conversations);
-    if (!boundary) return;
-    const data = await Api.conversations.listPage(boundary.ts, boundary.id, 200);
+    const boundary = _globalConvPageBoundary
+      || _oldestGlobalConvBoundary(conversations.filter((c) => !c._fromCache && !c._localOnly));
+    if (!boundary) {
+      _globalConvServerExhausted = true;
+      renderConversationList();
+      return;
+    }
+    const data = await Api.conversations.listPage(
+      boundary.ts,
+      boundary.id,
+      200,
+      { excludeWorkers: true },
+    );
     const rows = ((data && (data.conversations || data.items)) || [])
       .map(row => ({ ...row, busy: row?.busy === true }));
+    const nextBoundary = _oldestGlobalConvBoundary(rows);
+    const pageHasMore = data && data.page && typeof data.page.hasMore === 'boolean'
+      ? data.page.hasMore : rows.length > 0;
+    if (!pageHasMore || rows.length === 0 || !nextBoundary
+        || (nextBoundary.ts === boundary.ts && nextBoundary.id === boundary.id)) {
+      _globalConvServerExhausted = true;
+    }
+    for (const row of rows) {
+      if (row?.id && !_isDelegatedWorkerConvId(row.id)) {
+        _serverLoadedGlobalIds.add(row.id);
+      }
+    }
+    let added = 0;
     if (rows.length && typeof mergeConversationCatalogRows === 'function') {
-      const added = mergeConversationCatalogRows(rows);
-
-      _globalConvPageBoundary = _oldestGlobalConvBoundary(rows) || boundary;
-      if (added > 0) renderConversationList();
+      added = mergeConversationCatalogRows(rows);
+      if (nextBoundary) _globalConvPageBoundary = nextBoundary;
+      if (typeof ConvCache !== 'undefined' && ConvCache.putSidebarList) {
+        const nonWorkers = conversations.filter(
+          (c) => c?.id && !c._localOnly && !_isDelegatedWorkerConvId(c.id),
+        );
+        void Promise.resolve(ConvCache.putSidebarList(nonWorkers)).catch(() => {});
+      }
+    }
+    if (added > 0 || _globalConvServerExhausted || rows.length > 0) {
+      _lastConvListHash = "";
+      renderConversationList();
     }
   } catch (e) {
     console.warn('[sidebar] loadMoreGlobalConvs failed:', e && e.message);
@@ -917,7 +979,9 @@ function _renderConversationListInner() {
      * by _buildConvItemHTML under the debug flag — include it in the struct
      * hash or toggling debug mode in Settings early-returns here and the
      * buttons only appear on the next full page load. */
-    const _structHash = `MF${_sidebarMissionFilter}|AF${_activeFolderId||''}|FL${foldersReady?1:0}|DBG${(typeof _featureFlags !== 'undefined' && _featureFlags.debug_mode)?1:0}|CG${[..._collapsedConvGroups].sort().join('.')}|VC${viewHasConversations?1:0}|F${folderHash}|` +
+    const hasUnloadedGlobal = !_activeFolderId && _hasMoreGlobalConvs();
+    const unloadedGlobalCount = hasUnloadedGlobal ? _unloadedGlobalConvCount() : 0;
+    const _structHash = `MF${_sidebarMissionFilter}|AF${_activeFolderId||''}|FL${foldersReady?1:0}|DBG${(typeof _featureFlags !== 'undefined' && _featureFlags.debug_mode)?1:0}|CG${[..._collapsedConvGroups].sort().join('.')}|VC${viewHasConversations?1:0}|UG${unloadedGlobalCount}|F${folderHash}|` +
       filtered.map(c => `${c.id}|${c.title}|${c.updatedAt||""}|${c.folderId||""}|${(c.projectSummary && c.projectSummary.text) ? "S" : ""}`).join("\n");
     const _statusHash = filtered.map(c => {
       const f = _convStatusFlags(c);
@@ -958,8 +1022,13 @@ function _renderConversationListInner() {
 
     let listHtml = null;  // non-null only for the empty / special states below
 
-    /* ── Empty state ── */
-    if (filtered.length === 0 && !viewHasConversations && (_activeFolderId || folders.length > 0)) {
+    /* ── Empty state ──
+     * Never declare the global uncategorized view empty while more server pages
+     * remain unloaded (e.g. the newest 50 conversations all sit in folders):
+     * keep the load-more affordance mounted so scrolling / IntersectionObserver
+     * pages forward automatically. */
+    if (filtered.length === 0 && !viewHasConversations && !hasUnloadedGlobal
+        && (_activeFolderId || folders.length > 0)) {
       const isUncategorized = !_activeFolderId;
       const emptyIcon = isUncategorized
         ? `<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="opacity:0.3;margin-bottom:8px"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>`

@@ -1364,6 +1364,10 @@ pub fn is_local_hosted_provider(provider_id: &str, base_url: Option<&str>) -> bo
         "local_serve" | "ollama" | "vllm" | "lmstudio" | "llama_cpp" | "local"
     ) || pid.starts_with("local_")
         || pid.starts_with("ollama_")
+        || pid.starts_with("auto_vllm")
+        || pid.starts_with("auto_ollama")
+        || pid.starts_with("auto_lmstudio")
+        || pid.starts_with("auto_llama")
     {
         return true;
     }

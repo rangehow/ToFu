@@ -636,9 +636,9 @@ impl StorageV2Session {
 
     /// Speculative zero-pin cache-only execution path. Executes directly before
     /// `finish_admitted`/`error_response` so any cold page/blob `CacheOnlyMiss`
-    /// silently falls back to the pinned replica without ever formatting or
-    /// logging a `request_error` (`database_conflict`).
-    pub(crate) fn try_dispatch_cache_only(
+    /// or non-ok result silently falls back to the pinned replica without ever
+    /// formatting or logging a `request_error` (`database_conflict`).
+    pub(crate) fn dispatch_admitted_cache_only(
         &self,
         database: &mut AuthorityDatabase,
         admitted: crate::semantic::AdmittedRequest<'_>,
@@ -2059,14 +2059,13 @@ fn dispatch_one_request_inner_mode_with_cancel(
                                     let _probe = crate::request_profile::Probe::new(
                                         crate::request_profile::QUERY_EXECUTE,
                                     );
-                                    session
-                                        .try_dispatch_cache_only(
-                                            &mut replica,
-                                            admitted,
-                                            now,
-                                            stores.authority_gc_budget,
-                                        )
-                                        .map(|response| (snapshot, response))
+                                    let response = session.dispatch_admitted_cache_only(
+                                        &mut replica,
+                                        admitted,
+                                        now,
+                                        stores.authority_gc_budget,
+                                    )?;
+                                    Some((snapshot, response))
                                 })
                             {
                                 view.remember(request, snapshot, &response);

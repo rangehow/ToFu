@@ -10,7 +10,7 @@
  * order/customer drawers, and 3-step pure-browser GitHub release guide.
  */
 
-import { accessHelp, addPreflight, canSign, canLookup, type IssuerPreflight } from './preflight';
+import { accessHelp, addPreflight, canSign, canLookup, isAuthorizedIssuerMode, type IssuerPreflight } from './preflight';
 import { filters, subscriptionLedger, type Fulfillment, type LedgerRow, type OrderFilter } from './subscriptions';
 import {
   buildCustomerProfiles,
@@ -657,8 +657,8 @@ export function mountStudioAdminConsole(
 
   function acceptOverview(started: number, next: AdminOverview): boolean {
     if (started !== session) return false;
-    if (next.preflight?.auth_mode !== 'private') {
-      blockConsole('无法确认私有签发环境。请更新签发服务，在独立设备设置 TOFU_AUTH_MODE=private 后重新登录。', 'license_private_issuer_required');
+    if (!isAuthorizedIssuerMode(next.preflight?.auth_mode)) {
+      blockConsole('无法确认签发环境。请更新签发服务，在个人 open 或 private 模式的本机管理台访问。', 'license_private_issuer_required');
       return false;
     }
     overview = next;
@@ -813,7 +813,7 @@ export function mountStudioAdminConsole(
   }
 
   async function handleInitKey(rotate: boolean): Promise<void> {
-    if (busy || overview?.preflight?.auth_mode !== 'private' || (rotate && !canSign(overview))) return;
+    if (busy || !overview || !isAuthorizedIssuerMode(overview.preflight?.auth_mode) || (rotate && !canSign(overview))) return;
     const started = session;
     busy = true;
     lastMinted = [];
@@ -1171,7 +1171,7 @@ export function mountStudioAdminConsole(
     if (!data.issuer) {
       const initBtn = el('button', 'btn btn-primary', '一键初始化 Ed25519 签名密钥');
       initBtn.type = 'button';
-      initBtn.disabled = busy || data.preflight?.auth_mode !== 'private' || data.preflight.issuer !== 'missing';
+      initBtn.disabled = busy || !isAuthorizedIssuerMode(data.preflight?.auth_mode) || data.preflight?.issuer !== 'missing';
       initBtn.dataset.studioInitKey = 'true';
       initBtn.addEventListener('click', () => { void handleInitKey(false); });
       keyActions.append(initBtn);

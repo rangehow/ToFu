@@ -1203,6 +1203,10 @@ async fn handle_search(
 }
 
 #[cfg(test)]
+#[path = "knowledge_asset_rewrite_tests.rs"]
+mod knowledge_asset_rewrite_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

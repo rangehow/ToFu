@@ -71,6 +71,12 @@ pub(super) async fn handle_list_conversations(
         .unwrap_or("")
         .trim()
         .to_owned();
+    let exclude_workers = matches!(
+        query_first(&params, "excludeWorkers")
+            .or_else(|| query_first(&params, "exclude_workers"))
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes")
+    );
     if folder_id.chars().count() > 512 {
         return v4_problem(
             method,
@@ -156,6 +162,9 @@ pub(super) async fn handle_list_conversations(
     }
     if let Some(before) = before_updated_at {
         storage_payload.insert("before_updated_at".to_owned(), Value::from(before));
+    }
+    if exclude_workers {
+        storage_payload.insert("exclude_workers".to_owned(), Value::Bool(true));
     }
 
     let prefetch_id = query_first(&params, "prefetch").unwrap_or("").trim();
@@ -1514,6 +1523,68 @@ mod tests {
             gz_304.headers().get(VARY).and_then(|v| v.to_str().ok()),
             Some("Accept-Encoding")
         );
+    }
+
+    #[tokio::test]
+    async fn handle_list_conversations_forwards_exclude_workers_query_flag() {
+        struct CapturingStore {
+            captured: std::sync::Mutex<Vec<Map<String, Value>>>,
+        }
+        impl ApiStoragePort for CapturingStore {
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                if operation == "conversation.list" {
+                    self.captured.lock().unwrap().push(payload.clone());
+                    return Ok(json!({ "items": [], "total_count": 0, "has_more": false }));
+                }
+                Ok(Value::Array(Vec::new()))
+            }
+            fn command(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+        let store = Arc::new(CapturingStore {
+            captured: std::sync::Mutex::new(Vec::new()),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let auth = test_auth();
+
+        let resp_default = handle_list_conversations(
+            &routes,
+            &Method::GET,
+            "/api/v4/conversations",
+            Some("meta=1&limit=50"),
+            &HeaderMap::new(),
+            Some(&auth),
+            "req-default",
+        )
+        .await;
+        assert_eq!(resp_default.status(), StatusCode::OK);
+
+        let resp_filtered = handle_list_conversations(
+            &routes,
+            &Method::GET,
+            "/api/v4/conversations",
+            Some("meta=1&limit=50&excludeWorkers=1"),
+            &HeaderMap::new(),
+            Some(&auth),
+            "req-filtered",
+        )
+        .await;
+        assert_eq!(resp_filtered.status(), StatusCode::OK);
+
+        let calls = store.captured.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].get("exclude_workers").is_none());
+        assert_eq!(calls[1].get("exclude_workers"), Some(&Value::Bool(true)));
     }
 }
 

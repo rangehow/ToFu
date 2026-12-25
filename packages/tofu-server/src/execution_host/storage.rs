@@ -1829,11 +1829,20 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                 let compaction_events = self.push_hub.as_ref().map(|hub| {
                     push_compaction_event_hook(Arc::clone(hub), task.identity.owner_user_id)
                 });
-                let mut worker = self.shared_compaction_pool(client).scoped_handle(
-                    summarizer,
-                    compaction_events,
-                    config.clone(),
-                );
+                let role_str = match role {
+                    SessionRole::Unspecified => None,
+                    other => Some(other.as_str()),
+                };
+                let ledger_port = StorageLedgerPort::new(Arc::clone(client), config)
+                    .with_dispatch_coordinator(
+                        tofu_core_rs::engine::ledger_runtime::is_dispatch_coordinator_role(
+                            role_str,
+                        ),
+                    );
+                let shared_config = ledger_port.shared_config();
+                let mut worker = self
+                    .shared_compaction_pool(client)
+                    .scoped_handle_shared_config(summarizer, compaction_events, shared_config);
                 if role.is_coordination_role()
                     && role != SessionRole::Watchdog
                     && workspace_for_pm.is_dir()
@@ -1841,7 +1850,7 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                     worker = worker.with_project_memory(workspace_for_pm);
                 }
                 (
-                    Some(Arc::new(StorageLedgerPort::new(Arc::clone(client), config))
+                    Some(Arc::new(ledger_port)
                         as Arc<dyn tofu_core_rs::engine::ports::ContextLedgerPort>),
                     Some(worker as Arc<dyn tofu_core_rs::engine::ports::CompactionWorkerPort>),
                 )

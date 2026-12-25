@@ -328,8 +328,11 @@ pub fn resolve_aa_intelligence(
 
 /// Input-weighted USD/1M price (`0.85 * input + 0.15 * output`, matching the
 /// repository's standard agentic/compaction prompt-heavy weighting).
-/// Returns `Some(0.0)` ONLY for explicitly declared free offerings, and `None`
-/// when pricing is unknown.
+/// Normalizes paid subscription `$0` `actual_pricing` overrides to positive
+/// `model.list_pricing` so flagship subscription offerings never masquerade as
+/// free under `ValueFirst`. Returns `Some(0.0)` for explicitly declared free
+/// offerings (or genuinely zero-priced local models lacking positive list
+/// pricing), and `None` when pricing is unknown.
 pub fn extract_weighted_usd_price(
     offering: Option<&Map<String, Value>>,
     model: Option<&Map<String, Value>>,
@@ -349,10 +352,8 @@ pub fn extract_weighted_usd_price(
             None
         }
     };
-    if let Some(p) = offering.and_then(|o| parse_pair(o.get("actual_pricing"))) {
-        return Some(p);
-    }
-    if let Some(p) = model.and_then(|m| parse_pair(m.get("list_pricing"))) {
+    let actual = offering.and_then(|o| parse_pair(o.get("actual_pricing")));
+    if let Some(p) = actual.filter(|&v| v > 0.0) {
         return Some(p);
     }
     if offering.is_some_and(|o| {
@@ -361,7 +362,11 @@ pub fn extract_weighted_usd_price(
     }) {
         return Some(0.0);
     }
-    None
+    let list = model.and_then(|m| parse_pair(m.get("list_pricing")));
+    if let Some(p) = list.filter(|&v| v > 0.0) {
+        return Some(p);
+    }
+    actual.or(list)
 }
 
 // ---------------------------------------------------------------------------
@@ -745,8 +750,11 @@ impl CapabilityEntry {
                 self.is_speed_premium,
                 self.is_dominated_or_superseded(),
                 self.lineage_superseded,
-                0,
-                0,
+                self.unpriced_rank(),
+                {
+                    let p = self.price_for_sort();
+                    (if p == 0.0 { 0.0 } else { p }).to_bits()
+                },
                 self.channel_tier,
             ),
             CapabilityGoal::QualityFirst => {
@@ -967,12 +975,16 @@ pub fn compare_capability(
             CapabilityGoal::ValueFirst => a
                 // Frontier / non-superseded models strictly ahead of Pareto-
                 // dominated or same-lineage superseded legacy models.
+                // Compare objective market price BEFORE channel_tier so a
+                // flagship subscription (`oauth_codex` `gpt-6.3-astra`) never
+                // outranks genuinely cheap flash models under ValueFirst;
+                // channel_tier breaks ties at equal price.
                 .is_dominated_or_superseded()
                 .cmp(&b.is_dominated_or_superseded())
                 .then_with(|| a.lineage_superseded.cmp(&b.lineage_superseded))
-                .then_with(|| a.channel_tier.cmp(&b.channel_tier))
                 .then_with(|| a.unpriced_rank().cmp(&b.unpriced_rank()))
                 .then_with(|| a.price_for_sort().total_cmp(&b.price_for_sort()))
+                .then_with(|| a.channel_tier.cmp(&b.channel_tier))
                 .then_with(|| {
                     if any_aa_in_pool {
                         b.aa_intelligence

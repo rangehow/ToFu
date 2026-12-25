@@ -20,11 +20,21 @@ interface TestConv {
   title: string;
   createdAt: number;
   updatedAt: number;
+  folderId?: string | null;
+  _fromCache?: boolean;
   _serverTurnCount?: number;
   _coordinatorSource?: string;
 }
 
-function createHarness(initialConvs: TestConv[], options: { debugMode?: boolean } = {}) {
+function createHarness(
+  initialConvs: TestConv[],
+  options: {
+    debugMode?: boolean;
+    folders?: Array<{ id: string; name: string }>;
+    serverTotalCount?: number | null;
+    listPage?: (before: number, beforeId: string, limit: number, opts?: { excludeWorkers?: boolean }) => Promise<unknown>;
+  } = {},
+) {
   document.body.innerHTML = [
     '<aside id="sidebar" class="sidebar">',
     '  <div id="sidebarSearchStats"></div>',
@@ -90,6 +100,20 @@ function createHarness(initialConvs: TestConv[], options: { debugMode?: boolean 
   const retainedCompositionLifecycle = { add: (fn: () => void) => { cleanups.push(fn); } };
   const CSSMock = { escape: (v: string) => v.replace(/["\\]/g, '\\$&') };
 
+  let serverTotalCount = options.serverTotalCount ?? null;
+  const folders = options.folders ?? [];
+  const listPageMock = options.listPage ?? vi.fn(async () => ({ items: [], page: { hasMore: false } }));
+  const mergeConversationCatalogRows = (rows: TestConv[]) => {
+    const known = new Set(conversations.map((c) => c.id));
+    let added = 0;
+    for (const row of rows) {
+      if (!row?.id || known.has(row.id)) continue;
+      conversations.push({ ...row, _fromCache: false });
+      known.add(row.id);
+      added += 1;
+    }
+    return added;
+  };
   const factory = new Function(
     'window', 'document', 'location', 'CSS', 'runtimeScope', 'conversations', 'activeConvId',
     'sidebarSearchQuery', '_featureFlags', 't', 'escapeHtml', 'conversationTimestampLabels',
@@ -98,7 +122,8 @@ function createHarness(initialConvs: TestConv[], options: { debugMode?: boolean 
     'isPublishedEntityRecord', 'retainedCompositionLifecycle',
     'getFolders', 'getActiveFolderId', 'areFoldersLoaded', 'folderDefaultProjectPaths',
     'mountFolderConfigControls', 'Api', 'MutationObserver',
-    `${source}\nreturn { renderConversationList, _buildConvItemHTML, _isConvListHidden, getDirty: () => _convListRenderDirty };`,
+    'getServerTotalCount', 'mergeConversationCatalogRows',
+    `${source}\nreturn { renderConversationList, loadMoreGlobalConvs, _buildConvItemHTML, _isConvListHidden, getDirty: () => _convListRenderDirty };`,
   );
 
   const api = factory(
@@ -107,10 +132,12 @@ function createHarness(initialConvs: TestConv[], options: { debugMode?: boolean 
     _conversationDisplayTitle, createCoalescedRender, createAnimationFrameScheduler,
     createSidebarSearchController, presentConversationActivity, entityRecordValues,
     isPublishedEntityRecord, retainedCompositionLifecycle,
-    () => [], () => null, () => true, () => [], () => {}, { conversations: {} },
+    () => folders, () => null, () => true, () => [], () => {}, { conversations: { listPage: listPageMock } },
     MutationObserver,
+    () => serverTotalCount, mergeConversationCatalogRows,
   ) as {
     renderConversationList(): void;
+    loadMoreGlobalConvs(): Promise<void>;
     _buildConvItemHTML(c: TestConv, titleHtml: string, snippetHtml: string): string;
     _isConvListHidden(): boolean;
     getDirty(): boolean;
@@ -121,6 +148,8 @@ function createHarness(initialConvs: TestConv[], options: { debugMode?: boolean 
     conversations,
     runtimeScope,
     _featureFlags,
+    listPageMock,
+    setServerTotalCount: (n: number | null) => { serverTotalCount = n; },
     destroy: () => { for (const fn of cleanups) fn(); },
   };
 }
@@ -249,5 +278,44 @@ describe('conversation_list shared delegated .conv-actions bar & deferred render
     expect(h.api.getDirty()).toBe(false);
     expect(list.querySelectorAll('.conv-item')).toHaveLength(2);
     expect(document.querySelectorAll('.conv-actions')).toHaveLength(0);
+  });
+
+  it('keeps the load-more affordance when uncategorized view is empty and paginates with excludeWorkers=true', async () => {
+    const now = Date.now();
+    const listPage = vi.fn(async () => ({
+      items: [
+        { id: 'c-older', title: 'Older Uncategorized', createdAt: now - 5000, updatedAt: now - 5000, _serverTurnCount: 1 },
+      ],
+      page: { hasMore: false },
+    }));
+    const h = createHarness(
+      [
+        { id: 'c-folder', title: 'In Folder', folderId: 'f1', createdAt: now - 1000, updatedAt: now - 1000, _serverTurnCount: 1 },
+        { id: 'worker-noise-1', title: 'Delegated Worker', createdAt: now - 500, updatedAt: now - 500, _serverTurnCount: 1, _coordinatorSource: 'lead-1' },
+        { id: 'c-stale-cache', title: 'Old Cached', folderId: 'f1', createdAt: now - 9000, updatedAt: now - 9000, _serverTurnCount: 1, _fromCache: true },
+      ],
+      {
+        folders: [{ id: 'f1', name: 'Project' }],
+        serverTotalCount: 2,
+        listPage,
+      },
+    );
+    disposers.push(h.destroy);
+
+    const reset = h.runtimeScope.resetGlobalConvPageCursor as (rows: TestConv[], total: number) => void;
+    reset([{ id: 'c-folder', title: 'In Folder', folderId: 'f1', createdAt: now - 1000, updatedAt: now - 1000 }], 2);
+
+    h.api.renderConversationList();
+    const list = document.getElementById('convList')!;
+    // Must not falsely show "all categorized" empty state while server has unloaded non-worker rows.
+    expect(list.querySelector('.folder-view-empty')).toBeNull();
+    const loadMoreBtn = list.querySelector<HTMLButtonElement>('.conv-load-more');
+    expect(loadMoreBtn).not.toBeNull();
+
+    await h.api.loadMoreGlobalConvs();
+    // Must use the server page boundary (not the stale cached row or worker row) and pass excludeWorkers.
+    expect(listPage).toHaveBeenCalledWith(now - 1000, 'c-folder', 200, { excludeWorkers: true });
+    expect(list.querySelector('.conv-item[data-conv-id="c-older"]')).not.toBeNull();
+    expect(list.querySelector('.conv-load-more')).toBeNull();
   });
 });

@@ -273,6 +273,24 @@ through the last nonzero alpha pixel, preserving faint edges and transparent
 gaps. It keeps the full raster when scaling is needed or when the packed
 pixels and row index would take as much space.
 
+Cinema multi-title overlays (`title_overlays`) pre-render per-`(title, shot)`
+curved SVG layers against each overlapping shot's real anchor parabola and
+per-shot framing/grading/push overrides (`sag_target`, `max_scale`, `target_x`,
+`flip_x`, `chroma_scale`, `dy_offset_px`, `push_ease`, `title_ink`). First-frame
+preparation (`cinema_prepare_first_frame`) rescales `lock.json` framing
+proportionally when target dimensions differ from the locked canvas (using
+stored `canvas_width`/`canvas_height` or legacy `cover_scale` ratio).
+Pre-spend quotes (`cinema_cost_quote`) preserve each catalog entry's declared
+`currency` (`USD` or `CNY`) in `totals_by_currency` without mislabeling CNY as
+USD, converting to USD only when an explicit `cny_per_usd` rate is supplied and
+comparing cheaper alternatives within compatible currencies. Split-screen
+comparison (`cinema_compare_versions` with `layout: "side_by_side"`) and
+Process-vs-Output showcase reels (`cinema_compose_showcase` in
+`cinema/showcase.rs`, also callable directly via `tofu-cinema-cli`) stream
+decoded RGB24 video frames via `Rgb24FramePipe` with O(1) frame memory,
+batch-rasterized Chromium HTML panels/HUDs, audio passthrough, and fail-closed
+`ffprobe` A/V QA.
+
 Speech recommendations and narrated slide cuts use cumulative positions in
 the stitched 48 kHz WAV. Each shot runs to the first frame at or after its
 trailing pause, with at least one frame per shot. The 24 and 30 fps totals

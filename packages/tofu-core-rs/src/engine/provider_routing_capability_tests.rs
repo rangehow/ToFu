@@ -653,3 +653,108 @@ fn review_panel_ranks_aa_frontier_models_ahead_of_unscored_legacy_and_local_tail
         ]
     );
 }
+
+#[test]
+fn cheap_compaction_prefers_owner_enabled_over_auto_admitted_local_endpoints() {
+    let key = test_fernet_key();
+    let api_secret = seal_secret("sk-comp-auto", 7, "sec-1", &key, [41u8; 16], 100).unwrap();
+    let authority = json!({
+        "revision": 6,
+        "document": {
+            "contract_version": MODEL_ROUTING_CONTRACT_VERSION,
+            "revision": 6,
+            "creators": [
+                {"creator_id": "deepseek", "name": "DeepSeek"},
+                {"creator_id": "qwen", "name": "Qwen"}
+            ],
+            "models": [
+                {
+                    "creator_id": "deepseek",
+                    "model_id": "deepseek-v4.1-flash-1214",
+                    "display_name": "DeepSeek V4.1 Flash",
+                    "capabilities": ["text", "cheap"],
+                    "context_window": 131_072,
+                    "list_pricing": {"input": 0.15, "output": 0.6, "currency": "USD"}
+                },
+                {
+                    "creator_id": "qwen",
+                    "model_id": "qwen2.5-7b-instruct",
+                    "display_name": "Qwen 2.5 7B",
+                    "capabilities": ["text", "cheap"],
+                    "context_window": 32_768,
+                    "list_pricing": {"input": 0.0, "output": 0.0, "currency": "USD"}
+                }
+            ],
+            "providers": [
+                {"provider_id": "opencode_go", "name": "OpenCode Go", "scope": "owner"},
+                {"provider_id": "auto_vllm_8000", "name": "Auto vLLM 8000", "scope": "owner"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa-cloud", "provider_id": "opencode_go", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa-local", "provider_id": "auto_vllm_8000", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c-cloud", "provider_access_id": "pa-cloud", "base_url": "https://opencode.ai/zen/go/v1", "protocol": "openai_chat", "enabled": true, "priority": 10, "extra_headers": {}},
+                {"connection_id": "c-local", "provider_access_id": "pa-local", "base_url": "http://127.0.0.1:8000/v1", "protocol": "local_serve", "enabled": true, "priority": 1, "extra_headers": {}}
+            ],
+            "credentials": [
+                {
+                    "credential_id": "cred-cloud",
+                    "provider_access_id": "pa-cloud",
+                    "kind": "api_key",
+                    "enabled": true,
+                    "secret_reference": "sec-1",
+                    "authorization": {
+                        "connection_ids": ["c-cloud"],
+                        "models": [{"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"}]
+                    }
+                }
+            ],
+            "offerings": [
+                {
+                    "offering_id": "o-ds",
+                    "provider_access_id": "pa-cloud",
+                    "identity_state": "confirmed",
+                    "model": {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"},
+                    "capabilities": ["text", "cheap"],
+                    "enabled": true,
+                    "enablement_source": "owner_explicit",
+                    "priority": 10
+                },
+                {
+                    "offering_id": "o-vllm",
+                    "provider_access_id": "pa-local",
+                    "identity_state": "confirmed",
+                    "model": {"creator_id": "qwen", "model_id": "qwen2.5-7b-instruct"},
+                    "capabilities": ["text", "cheap"],
+                    "enabled": true,
+                    "enablement_source": "auto_admitted",
+                    "priority": 1
+                }
+            ],
+            "deployments": [
+                {"deployment_id": "d-ds", "offering_id": "o-ds", "connection_id": "c-cloud", "wire_model_id": "deepseek-v4.1-flash-1214", "identity_confidence": "high", "probe_status": "passed"},
+                {"deployment_id": "d-vllm", "offering_id": "o-vllm", "connection_id": "c-local", "wire_model_id": "qwen2.5-7b-instruct", "identity_confidence": "high", "probe_status": "passed"}
+            ],
+            "revocation_history": []
+        }
+    });
+    let store = MockModelRoutingStore::new(7, Some(authority), vec![("sec-1", api_secret)]);
+    let resolver = StorageProviderResolver::new(store, SecretKeySource::Explicit(key));
+    let cb = ProviderCircuitBreaker::new(1, std::time::Duration::from_secs(60));
+
+    let candidates = resolver
+        .resolve_cheap_compaction_candidates_vs_main_with_health(
+            7,
+            "",
+            Some("gpt-6.3-astra"),
+            Some(&cb),
+        )
+        .unwrap();
+    let model_ids: Vec<&str> = candidates.iter().map(|(m, _)| m.as_str()).collect();
+    assert_eq!(
+        model_ids,
+        vec!["deepseek-v4.1-flash-1214"],
+        "auto_admitted local endpoint must be omitted when an owner-enabled cheap model is healthy"
+    );
+}

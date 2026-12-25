@@ -671,19 +671,23 @@ lease. Green Spine verification retains its separate ref and state.
 
 #### A queued intent names its driver or says it has none
 
-A pending intent is only work in progress while some process holds
-`tofu-merge-queue.driver.lock`; that lease is the one durable signal that repair
-dispatch and publication are happening. A queue nobody drives keeps intents
-forever, and `state: queued` alone reads as success while that happens, so
-neither a receipt nor a status read may stop at `queued`:
+A pending intent can only be reconciled while some process holds
+`tofu-merge-queue.driver.lock`; repair dispatch and publication both run under
+that lease. Holding the lease is necessary but is not itself proof of forward
+progress, so the reports keep lease evidence and progress evidence separate. A
+queue nobody drives keeps intents forever, and `state: queued` alone reads as
+success while that happens, so neither a receipt nor a status read may stop at
+`queued`:
 
 | report | field | values |
 | --- | --- | --- |
 | receipt and status | `driver.state` | `live` (a process holds the driver lease), `absent` (none does) |
+| receipt and status | `driver.lockHeld` | the same lease fact as a boolean: `true` only when the exclusive driver lease is held |
+| receipt and status | `driver.progress.state` | `unverified` while the lease is held (a held lease is not evidence that an intent advanced), `stopped` when no process holds it |
 | receipt and status | `driver.process` | `serve-landing-queue`, the driver that drains the queue |
 | receipt and status | `driver.command` | the exact command that would process this checkout |
 | receipt and status | `driver.drainCommand` | the same driver as one publication pass |
-| receipt and status | `driver.detail` | what the missing driver means for this intent |
+| receipt and status | `driver.detail` | what the lease and binding do or do not establish for this intent |
 | submission receipt | `recordState` | the state the durable record holds (`queued`, or `blocked` on a conflict) |
 | submission receipt | `state` | `queued` only while a driver is live; `blocked` otherwise |
 | submission receipt | `blocked`, `blockedReason` | with no live driver, `blockedReason.kind` is `cannot-write-target-checkout` when this process cannot write the queue's checkout (then `blockedReason.path`, `.branch`, `.tip` and `.command` name the boundary and the caller that can land it), and `no-driver` otherwise; a live driver reports `source-blocked` |
@@ -701,6 +705,41 @@ the queue-wide `pendingCount`, `strandedCount` and `oldestAgeSeconds`. Without a
 driver every pending record is stranded, so four orphaned landings read as
 `strandedCount: 4` with their ages instead of as an idle document. A record's
 age is that fact, never a threshold: nothing is expired or discarded by it.
+
+#### `landing-queue-status` is a read-only inspection
+
+The status command opens the queue through `LandingQueue::open_for_status`, which
+performs only the checkout/branch/common-dir probe. It does not bootstrap an
+unbound document, does not call the recovering loader, does not quarantine or
+restore damaged bytes, and takes neither `tofu-merge-queue.lock` nor
+`tofu-merge-queue.driver.lock`. Its driver probe opens an existing driver lock
+read-only and uses `try_lock_exclusive`, so a concurrent reader never waits for a
+writer and never invents the lock it reports missing. Content and directory
+entries of a queried repository are unchanged, whether the queue is bound,
+missing, unbound, damaged, or concurrently locked.
+
+A query reports evidence instead of manufacturing an empty, healthy queue:
+
+| status field | values |
+| --- | --- |
+| `documentState` | `bound`, `unbound` (document has blank/absent target binding), `missing` (no document), or `corrupt` (present but invalid or damaged) |
+| `documentDetail` | why that state was reported, including that the query did not repair it |
+| `recordsKnown` | `true` only when records were actually read from the document (or a readable last-known-good copy); `false` for absent/missing evidence |
+| `recordsSource` | `primary`, `last-known-good`, or `none` |
+| `lastKnownGood` | for a corrupt primary, the read-only state of `<document>.lkg` (`readable`, `missing`, `invalid`, `unreadable`) and its path |
+| `pendingCount`, `strandedCount`, `oldestAgeSeconds` | numbers when `recordsKnown` is true; `null` when absent evidence leaves the pending set unknown |
+| `driver.source`, `driver.degraded` | for `missing`, `unbound` or `corrupt`, the source names that document state and `degraded` is `true`: no binding or healthy queue is claimed without document evidence |
+
+A corrupt primary with a readable last-known-good copy enumerates that copy's
+records with `recordsSource: "last-known-good"` while still reporting
+`documentState: "corrupt"` and `driver.degraded: true`; the query leaves the
+quarantine and repair to the next real load (`LandingQueue::open` /
+`mq_read_doc`), whose recovery protocol is unchanged. A corrupt primary with no
+usable copy reports `recordsKnown: false` and null counts instead of an empty
+queue. A missing or unbound document never reports a configured or canonical
+binding as healthy. `stranded` keeps its existing meaning: pending records are
+stranded when no process holds the driver lease; whether a held lease has made
+progress remains the separate `driver.progress` verdict.
 
 ### Crash-consistent metadata stores
 
@@ -778,7 +817,8 @@ independently while a blocked source waits on its own evidence. A publication
 pass uses one exclusive driver lease. A crash is resolved by the source's
 ancestry in the current head, not by a second retry authority.
 
-`landing-queue-status` reads pending intents; `drain-landing-queue` runs one
+`landing-queue-status` inspects pending intents without writing (no bootstrap,
+recovery, quarantine or lock creation); `drain-landing-queue` runs one
 publication pass; `serve-landing-queue` runs the driver with a local repair
 dispatcher. The repair dispatcher receives a JSON request and returns a durable
 disposition (`started`, `steered`, `queued`, `replayed`); a missing receipt
@@ -872,6 +912,11 @@ in place.
   workspace bytes.
 - Canonical `HEAD` and terminal outcome are never changed by clone cleanup;
   durable receipts remain.
+- `LandingQueue::checkpoint` (`packages/tofu-project/src/git_landing_queue.rs`)
+  refuses dirty or mid-operation writer worktrees with the exact in-progress
+  Git operations and NUL-parsed `git status --porcelain -z` paths (e.g.
+  `dirty worktree entries (N): ...`) so delegated Workers repair uncommitted
+  changes on the next step instead of repeating blind checkpoint retries.
 
 ## Incremental verification
 

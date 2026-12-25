@@ -39,9 +39,15 @@ gates, and the deterministic Cinema Director engine (`cinema/`,
     (optical-flow retimer with self-verification), `cinema/forensics.rs`
     (cut polarity, FFT saliency, glitch scan), `cinema/vfx.rs` (10 seeded
     procedural VFX passes), `cinema/cutlist.rs` (immutable `motion-cutlist-v1`
-    + SHA-256 first-frame binding), `cinema/compositor.rs`, `cinema/typography.rs`,
+    + multi-title curved overlays + per-shot framing/grading/push overrides +
+    resolution-aware SHA-256 first-frame binding), `cinema/compositor.rs`
+    (multi-modality compositor & A/V muxing), `cinema/compare.rs` (stacked &
+    side-by-side A/B comparison compositor with audio passthrough),
+    `cinema/showcase.rs` (streaming RGB24 frame pipe & Process-vs-Output
+    split-screen showcase compositor), `cinema/typography.rs`,
     `cinema/narrated_deck.rs`, `cinema/score.rs` (`rustfft` stem analysis &
-    `motion-audio-v2`), `cinema/budget.rs` (pre-spend cost quotes & ledger gate).
+    `motion-audio-v2`), `cinema/budget.rs` (currency-aware pre-spend cost quotes
+    & ledger gate).
 
 ## Core data flow
 

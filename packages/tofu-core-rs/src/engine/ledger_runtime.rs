@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -166,7 +166,7 @@ pub const LONG_CONTEXT_PRICE_CLIFF_TOKENS: u64 = 272_000;
 /// long-horizon orchestration never bloats cost or degrades instruction recall.
 pub const DISPATCH_COORDINATOR_HISTORY_CAP_TOKENS: u64 = 180_000;
 
-fn is_dispatch_coordinator_role(session_role: Option<&str>) -> bool {
+pub fn is_dispatch_coordinator_role(session_role: Option<&str>) -> bool {
     matches!(
         session_role,
         Some(
@@ -304,6 +304,32 @@ impl LedgerStorageConfig {
             policy,
         }
     }
+
+    /// Recompute `b_hist_tokens` after a runtime model failover while keeping
+    /// the frame's ledger policy and dispatch-coordinator cap intact.
+    pub fn reconfigure_for_model(
+        &self,
+        context_window: u64,
+        max_output_tokens: u64,
+        fixed_overhead_tokens: u64,
+        model_id: &str,
+        provider_id: Option<&str>,
+        is_dispatch_coordinator: bool,
+    ) -> Self {
+        let role = is_dispatch_coordinator.then_some("project_coordinator_l1");
+        Self::select_for_model(
+            Some(context_window),
+            max_output_tokens,
+            fixed_overhead_tokens,
+            Some(self.policy.as_str()),
+            role,
+            0,
+            false,
+            false,
+            Some(model_id),
+            provider_id,
+        )
+    }
 }
 
 fn select_ledger_policy(
@@ -349,7 +375,8 @@ fn select_ledger_policy(
 /// `ContextLedgerPort` over the single storage.v2 client.
 pub struct StorageLedgerPort {
     client: Arc<StorageV2Client>,
-    config: LedgerStorageConfig,
+    config: Arc<RwLock<LedgerStorageConfig>>,
+    is_dispatch_coordinator: bool,
 }
 
 fn parse_view_watermark(reply: &Value) -> Option<LedgerViewWatermark> {
@@ -388,16 +415,42 @@ fn hydrate_local_system_prompt(messages: &mut Vec<Value>, system_prompt: &str) {
 
 impl StorageLedgerPort {
     pub fn new(client: Arc<StorageV2Client>, config: LedgerStorageConfig) -> Self {
-        Self { client, config }
+        Self {
+            client,
+            config: Arc::new(RwLock::new(config)),
+            is_dispatch_coordinator: false,
+        }
+    }
+
+    /// Mark whether this frame belongs to a dispatch-only coordinator so
+    /// post-failover budget reconfigurations preserve the 180K history cap.
+    pub fn with_dispatch_coordinator(mut self, is_dispatch_coordinator: bool) -> Self {
+        self.is_dispatch_coordinator = is_dispatch_coordinator;
+        self
+    }
+
+    /// Live shared handle to this port's [`LedgerStorageConfig`] so a paired
+    /// [`ScopedCompactionHandle`] immediately observes post-failover budget
+    /// reconfigurations without split-brain.
+    pub fn shared_config(&self) -> Arc<RwLock<LedgerStorageConfig>> {
+        Arc::clone(&self.config)
+    }
+
+    pub fn current_config(&self) -> LedgerStorageConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn frame_payload(&self, frame: &LedgerFrame) -> Map<String, Value> {
+        let config = self.current_config();
         let mut payload = Map::new();
         payload.insert("owner_user_id".to_owned(), json!(frame.owner_user_id));
         payload.insert("conversation_id".to_owned(), json!(frame.conversation_id));
         payload.insert("frame_id".to_owned(), json!(frame.frame_id));
-        payload.insert("b_hist_tokens".to_owned(), json!(self.config.b_hist_tokens));
-        payload.insert("policy".to_owned(), json!(self.config.policy));
+        payload.insert("b_hist_tokens".to_owned(), json!(config.b_hist_tokens));
+        payload.insert("policy".to_owned(), json!(config.policy));
         payload
     }
 
@@ -554,6 +607,28 @@ impl ContextLedgerPort for StorageLedgerPort {
         self.settle_cold_resume(frame, compact_token)?;
         let compiled = self.compile_round_context(frame, system_prompt)?;
         Ok((!compiled.is_empty()).then_some(compiled))
+    }
+
+    fn reconfigure_for_model(
+        &self,
+        context_window: u64,
+        max_output_tokens: u64,
+        fixed_overhead_tokens: u64,
+        model_id: &str,
+        provider_id: Option<&str>,
+    ) {
+        if context_window == 0 {
+            return;
+        }
+        let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+        *guard = guard.reconfigure_for_model(
+            context_window,
+            max_output_tokens,
+            fixed_overhead_tokens,
+            model_id,
+            provider_id,
+            self.is_dispatch_coordinator,
+        );
     }
 }
 
@@ -947,7 +1022,7 @@ pub struct ScopedCompactionHandle {
     pool: Arc<ResidentCompactionWorker>,
     summarizer: Arc<dyn CompactionSummarizer>,
     events: Option<CompactionEventHook>,
-    config: LedgerStorageConfig,
+    config: Arc<RwLock<LedgerStorageConfig>>,
     project_memory: Option<ProjectMemoryCompactionTarget>,
 }
 
@@ -959,9 +1034,16 @@ impl ScopedCompactionHandle {
             pool: Arc::clone(&self.pool),
             summarizer: Arc::clone(&self.summarizer),
             events: self.events.clone(),
-            config: self.config.clone(),
+            config: Arc::clone(&self.config),
             project_memory: Some(ProjectMemoryCompactionTarget { workspace }),
         })
+    }
+
+    fn current_config(&self) -> LedgerStorageConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -971,7 +1053,7 @@ impl CompactionWorkerPort for ScopedCompactionHandle {
             frame,
             ticket,
             false,
-            self.config.clone(),
+            self.current_config(),
             Arc::clone(&self.summarizer),
             self.events.clone(),
             self.project_memory.clone(),
@@ -983,7 +1065,7 @@ impl CompactionWorkerPort for ScopedCompactionHandle {
             frame,
             ticket,
             true,
-            self.config.clone(),
+            self.current_config(),
             Arc::clone(&self.summarizer),
             self.events.clone(),
             self.project_memory.clone(),
@@ -1019,6 +1101,17 @@ impl ResidentCompactionWorker {
         summarizer: Arc<dyn CompactionSummarizer>,
         events: Option<CompactionEventHook>,
         config: LedgerStorageConfig,
+    ) -> Arc<ScopedCompactionHandle> {
+        self.scoped_handle_shared_config(summarizer, events, Arc::new(RwLock::new(config)))
+    }
+
+    /// Create a lightweight per-task handle sharing a live
+    /// [`LedgerStorageConfig`] lock with its paired [`StorageLedgerPort`].
+    pub fn scoped_handle_shared_config(
+        self: &Arc<Self>,
+        summarizer: Arc<dyn CompactionSummarizer>,
+        events: Option<CompactionEventHook>,
+        config: Arc<RwLock<LedgerStorageConfig>>,
     ) -> Arc<ScopedCompactionHandle> {
         Arc::new(ScopedCompactionHandle {
             pool: Arc::clone(self),

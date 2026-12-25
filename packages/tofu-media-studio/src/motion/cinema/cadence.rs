@@ -235,7 +235,10 @@ pub(super) fn load_selected_frame_sequence(
     Ok(frames)
 }
 
-fn probe_video_dimensions(ffmpeg: &Path, video_path: &Path) -> io::Result<(usize, usize)> {
+pub(super) fn probe_video_dimensions(
+    ffmpeg: &Path,
+    video_path: &Path,
+) -> io::Result<(usize, usize)> {
     let ffprobe = ffmpeg
         .parent()
         .map(|d| d.join("ffprobe"))

@@ -1,14 +1,14 @@
 # 只读审查：三篇独立稿件的模型覆盖、训练资源发现机制与"可用 / 在用 / 缺数据"证据
 
 - 审查对象：`/mnt/rangehow/github-recovery-2026-11/knowledge-restored`（现场只读）
-- 现场基线：`HEAD = e1b87bb`（`2026-12-23 11:10:03 +0800`，`polish(know-c)`），工作树有 58 条未提交变更（28 M + 30 ??；含三份 `main.pdf` 于 `2026-12-24 02:18–02:23` 被再次生成）。
+- 审查基线：`HEAD = e1b87bb`（`2026-12-23 11:10:03 +0800`，`polish(know-c)`），工作树有 58 条未提交变更（28 M + 30 ??；含三份 `main.pdf` 于 `2026-12-24 02:18–02:23` 被再次生成）。**会话期间现场另由其他 Worker 推进到 `e46d2b9`（2026-12-25 09:00:39 +0800）；delta 与影响见 §1.1。**
 - 本报告落盘：ToFu 独立树 `worker/asgn-e4c8365461f2`（已先合并 `main = b0e9a00ff0`），不改动 knowledge-restored、ToFu 数据库、部署或任何其他工作区。
 - 只读约束执行情况：未启动任何实例/训练/渲染/部署；未查询任何数据库；未访问外网或付费接口；未重放历史操作；模型文件只读取目录与 `.safetensors` 字节大小，不加载权重、不下载。
 - 现场沙箱内直接运行 `nvidia-smi --query-gpu=...` 返回 `Failed to initialize NVML: Unknown Error`，因此"在用"GPU 证据取自已落盘的最新探针 `reports/gpu_probe/20261221T100650Z.*`，不是本次实时测量（见 §3.4）。
 
 ---
 
-## 0. 结论摘要（先看这五条）
+## 0. 结论摘要（先看这六条）
 
 1. **三篇独立稿件的实际模型覆盖远小于仓库里存在的证据**：
    - Know-A（`paper/main.tex`）：2 个编码器（`gte-multilingual-base`、`BAAI/bge-large-en-v1.5`）+ 2 个读者/跨族判官（`Qwen/Qwen2.5-7B-Instruct` ↔ `meta-llama/Meta-Llama-3.1-8B-Instruct`）。
@@ -42,6 +42,17 @@
 | Know-C | `paper/mechanism/main.tex`（637 行，自包含） | *ULP-Scope: Diagnosing Silent BF16 Extraction Collapse, Preventing SR Random-Walk Drift, and Self-Healing Knowledge Injection* | `8e34d0a7c1c7886d…`（工作树 `d7920cf8…`） | 14 |
 
 其他非当前稿件：`paper/framings/{A_synthetic_data,B_amortized_hypernetwork,C_selective_training}.tex`（旧立意片段）；`submissions/acl2027_knowledge/{A,C}`（ACL 2027 旧投稿存档）；`supplementary/out/analysis/{allocation,mechanism}/main.tex`（旧补充包副本）。`paper/.tofu/paper_generations/gen_1/mechanism/` 保存着 Gen-3 重写前的 mechanism 全套（`main.tex`/scripts/tables，见 §6）。
+
+### 1.1 现场基线变化（live delta：e1b87bb → e46d2b9，2026-12-25）
+
+- 审查开始时现场 `HEAD = e1b87bb`（2026-12-23 11:10:03 +0800），工作树 58 条 dirty（28 M + 30 ??）。
+- 本次会话期间（非本 Worker 行为）另一个提交序列把 `main` 推进到 `e46d2b9`（`Merge 'worker/asgn-6bad8f9cae81' into 'main'`，2026-12-25 09:00:39 +0800），共 10 个 commit；与审查直接相关的是 `d750ee7 paper/mechanism: fix Know-C scale/coverage wording after claim audit`：
+  - `3 model scales (0.6B–2.5B)` → `3 model settings (0.6B–2.5B; Qwen2.5-1.5B is baseline-only with no ULP-Scope arm)`（`paper/mechanism/main.tex:86`）；
+  - Table 1 caption 增加 “`Qwen2.5-1.5B` is a baseline-only replication (no ULP-Scope arm); ULP-Scope is evaluated on `Qwen3-0.6B` and `Gemma-2B`.”（`:217`）；
+  - Architectural Sensitivity 段改为实际覆盖：localization sweep = Qwen3-0.6B + Gemma-2B，LR audit = Qwen3-0.6B only；
+  - Limitations 增加 “`Qwen3-0.6B` and `Qwen2.5-1.5B` … different Qwen generations, so scale and generation are confounded; … ‘two families’ means Qwen vs. Gemma, not a within-family scaling series”（`:387`）。
+- 该提交**不改数值、不改 `data/`/`scripts/`/`tables/`/`Makefile`**（`git diff e1b87bb..e46d2b9 --stat -- paper/mechanism/{data,scripts,tables,Makefile}` 为空）；`main.tex` 的 `\nm{` 仍为 0；`ccfa_ext.json` 仍为 14 cells + 2 个陈旧 excluded（§2.3.1 结论不变）；`3B` 提及仍为 0 次；`review/check_shipped.py` 仍 rc=1（6 failures）；三份 PDF 现为 `paper/main.pdf 6de900c0…`（17 pp）、`paper/allocation/main.pdf 41a965a4…`（14 pp）、`paper/mechanism/main.pdf 57e8febd…`（15 pp）。工作树 dirty 由 58 降至 12（全为残余 untracked；`b7f79b6` 提交了 tofu-figure-cli 12-24 再生，另有其他 worker 修表格/图）。
+- **影响**：本报告 §2–§6 分析以 `e1b87bb` 为基线；§0 第 2 条关于 “3 scales / 2 families 混杂”的**文字**问题已在 `e46d2b9` 上由 `d750ee7` 部分修正，但方法覆盖仍只有 0.6B + Gemma-2B、1.5B 仍无方法臂、3B 仍为旧基线非方法证据、7B/8B 仍缺数据；`ccfa_ext`/freeze/校验器结论不受影响。
 
 ---
 
@@ -302,11 +313,12 @@
 ```text
 # 稿件身份 / 模型覆盖 / 数据冻结
 cd /mnt/rangehow/github-recovery-2026-11/knowledge-restored
-git log -1 --format='%h %ci %s'            # e1b87bb 2026-12-23 11:10:03 +0800
+git log -1 --format='%h %ci %s'            # 审查基线 e1b87bb 2026-12-23；会话后期现场已到 e46d2b9 2026-12-25 09:00:39
 grep -c '\\nm{' paper/main.tex paper/allocation/main.tex paper/mechanism/main.tex  # 0 0 0
-pdfinfo paper/main.pdf                     # Pages: 17  (工作树 2fb88d13…; HEAD bf718060…)
-pdfinfo paper/allocation/main.pdf          # Pages: 14  (工作树 4a6ab3d7…; HEAD f9cd7470…)
-pdfinfo paper/mechanism/main.pdf           # Pages: 14  (工作树 d7920cf8…; HEAD 8e34d0a7…)
+pdfinfo paper/main.pdf                     # e1b87bb 基线: 17 pp (工作树 2fb88d13…; HEAD bf718060…)
+pdfinfo paper/allocation/main.pdf          # e1b87bb 基线: 14 pp (工作树 4a6ab3d7…; HEAD f9cd7470…)
+pdfinfo paper/mechanism/main.pdf           # e1b87bb 基线: 14 pp (工作树 d7920cf8…; HEAD 8e34d0a7…)
+# e46d2b9 现场 (2026-12-25 09:00): A 6de900c0… 17pp / B 41a965a4… 14pp / C 57e8febd… 15pp (§1.1)
 
 # 校验器（只读，均无写文件操作）
 cd paper/mechanism && python3 scripts/check_numbers.py     # rc=1, 456 problems
@@ -375,5 +387,5 @@ ls /mnt/dolphinfs        # -> No such file or directory
 - 未运行任何训练、评估、渲染、编译、部署、重启；未修改 knowledge-restored 与任何其他工作区；未查询数据库；未联网（包括未访问 HF/arXiv/OpenAI 等）；未复跑历史任务。
 - 未实时测量当前 GPU；"在用"仅以 2026-12-21 10:06Z 的探针 JSON/log 为准；worker 沙箱中的 `ps` 看不到宿主全部进程，不能据此断言当前空闲/占用。
 - 未加载任何模型权重，权重可用性按目录存在与 `.safetensors` 字节大小统计；未验证权重完整性哈希。
-- 对"当前 shipped"的判定以 `knowledge-restored` HEAD 源码/PDF 与冻结 data 为准，同时标出了工作树 dirty 的 PDF 差异；未对 dirty 的 58 项做归属判断。
+- 对"当前 shipped"的判定以审查基线 `e1b87bb` 的源码/PDF 与冻结 data 为准，并记录了会话期间现场推进到 `e46d2b9` 的 delta（§1.1）；未对当时 dirty 的 58 项做归属判断。
 - 术语"同族放大 / 跨代对照"未在仓库文档中出现，本报告采用 §4 开头显式定义并标注为解释。

@@ -57,6 +57,9 @@ use tofu_media_studio::motion::cinema::{
     resolve_binary,
     score::{stitch_narration_segments, NarrationSegmentInput},
 };
+use tofu_media_studio::replay_policy::{
+    self, media_not_delivered_error, SubmitHttpDecision, SubmitTransportDecision,
+};
 use tofu_model_routing::candidate::{QuotaSnapshot, QuotaWindow};
 use tofu_model_routing::health::{target_for_failure, HealthTable};
 use tofu_model_routing::media_capabilities::{
@@ -97,45 +100,6 @@ const MAX_CONTROL_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MEDIA_ASSET_BYTES: usize = 128 * 1024 * 1024;
 const POLL_INTERVAL_MS: u64 = 2_000;
 const MAX_POLL_WALL_SECS: u64 = 30 * 60;
-
-const MEDIA_NOT_DELIVERED_PREFIX: &str = "media_provider_not_delivered:";
-const DELIVERY_UNKNOWN_PREFIX: &str = "delivery_unknown:";
-
-fn media_not_delivered_error(detail: impl AsRef<str>) -> String {
-    let trimmed = detail.as_ref().trim();
-    if trimmed.starts_with(MEDIA_NOT_DELIVERED_PREFIX) {
-        trimmed.to_owned()
-    } else {
-        format!("{MEDIA_NOT_DELIVERED_PREFIX} {trimmed}")
-    }
-}
-
-fn delivery_unknown_error(detail: impl AsRef<str>) -> String {
-    let trimmed = detail.as_ref().trim();
-    if trimmed.starts_with(DELIVERY_UNKNOWN_PREFIX) {
-        trimmed.to_owned()
-    } else {
-        format!("{DELIVERY_UNKNOWN_PREFIX} {trimmed}")
-    }
-}
-
-/// Only error codes proven to have failed before any billable delivery are
-/// classified as `media_provider_not_delivered:`; all other failures default
-/// fail-closed to `delivery_unknown:`.
-fn is_provably_not_delivered_error_code(code: Option<&str>) -> bool {
-    matches!(
-        code,
-        Some(
-            "missing_provider_credentials"
-                | "adapter_prepare_failed"
-                | "credential_rejected"
-                | "payment_required"
-                | "subscription_quota_exhausted"
-                | "credential_deployment_forbidden"
-                | "provider_unbilled_rejection"
-        )
-    )
-}
 
 struct ActiveJobControl {
     cancel_tx: watch::Sender<bool>,
@@ -1296,28 +1260,6 @@ fn spawn_upstream_cancel(generation_id: String, provider_id: String, req: Prepar
     });
 }
 
-fn is_overflowable_http_status(status: u16, body: &[u8]) -> Option<&'static str> {
-    match status {
-        401 => Some("credential_rejected"),
-        402 => Some("payment_required"),
-        403 => {
-            let low = String::from_utf8_lossy(body).to_ascii_lowercase();
-            if low.contains("quota")
-                || low.contains("credit")
-                || low.contains("billing")
-                || low.contains("limit")
-                || low.contains("permission")
-                || low.contains("entitlement")
-            {
-                Some("credential_deployment_forbidden")
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
 async fn execute_prepared_http(
     req: &PreparedHttpRequest,
     timeout_secs: u64,
@@ -1685,66 +1627,50 @@ async fn run_single_route_attempt(
             Ok(Some(r)) => r,
             Ok(None) => return AttemptOutcome::Cancelled,
             Err(err) => {
-                if partial_already_delivered {
-                    return AttemptOutcome::Failed {
-                        code: "partial_batch_failed".to_owned(),
-                        message: err.detail,
-                    };
-                }
-                if err.pre_send {
-                    return AttemptOutcome::Overflow {
-                        status_code: None,
-                        kind: "network",
-                        reason: err.detail,
-                    };
-                }
-                // The request may have reached the provider (post-POST EOF,
-                // timeout, or response-body failure): never replay another
-                // candidate under this single authorization.
-                return AttemptOutcome::Failed {
-                    code: "provider_transport_failed".to_owned(),
-                    message: err.detail,
+                return match replay_policy::decide_submit_transport_error(
+                    err.pre_send,
+                    partial_already_delivered,
+                    err.detail,
+                ) {
+                    SubmitTransportDecision::Overflow { kind, detail } => {
+                        AttemptOutcome::Overflow {
+                            status_code: None,
+                            kind,
+                            reason: detail,
+                        }
+                    }
+                    SubmitTransportDecision::Fatal { code, detail, .. } => AttemptOutcome::Failed {
+                        code: code.to_owned(),
+                        message: detail,
+                    },
                 };
             }
         };
 
-        if let Some(kind) = is_overflowable_http_status(resp.status, &resp.body) {
-            let preview: String = String::from_utf8_lossy(&resp.body)
-                .chars()
-                .take(240)
-                .collect();
-            let detail = format!("HTTP {}: {}", resp.status, preview.trim());
-            if partial_already_delivered {
-                return AttemptOutcome::Failed {
-                    code: "partial_batch_failed".to_owned(),
-                    message: detail,
-                };
-            }
-            return AttemptOutcome::Overflow {
-                status_code: Some(i64::from(resp.status)),
+        match replay_policy::decide_submit_http_status(
+            resp.status,
+            &resp.body,
+            None,
+            partial_already_delivered,
+        ) {
+            SubmitHttpDecision::Proceed => {}
+            SubmitHttpDecision::Overflow {
+                status,
                 kind,
-                reason: detail,
-            };
-        }
-
-        // HTTP 429 is a provably unbilled rejection, but a single authorization
-        // must never replay a different candidate after it.
-        if resp.status == 429 {
-            let preview: String = String::from_utf8_lossy(&resp.body)
-                .chars()
-                .take(240)
-                .collect();
-            let detail = format!("HTTP 429 without fallback/replay: {}", preview.trim());
-            if partial_already_delivered {
+                detail,
+            } => {
+                return AttemptOutcome::Overflow {
+                    status_code: Some(i64::from(status)),
+                    kind,
+                    reason: detail,
+                };
+            }
+            SubmitHttpDecision::Fatal { code, detail, .. } => {
                 return AttemptOutcome::Failed {
-                    code: "partial_batch_failed".to_owned(),
+                    code: code.to_owned(),
                     message: detail,
                 };
             }
-            return AttemptOutcome::Failed {
-                code: "provider_unbilled_rejection".to_owned(),
-                message: detail,
-            };
         }
 
         let submit_outcome = match adapter.parse_submit(ctx, &iter_input, resp.status, &resp.body) {
@@ -1872,36 +1798,35 @@ async fn run_single_route_attempt(
 }
 
 fn estimate_settled_cost(job: &MediaGenerationJob, provider_cost: Option<f64>) -> Option<f64> {
-    if let Some(c) = provider_cost.filter(|v| v.is_finite() && *v >= 0.0) {
-        return Some(c);
-    }
-    let est = job.pricing_estimate.as_ref()?;
-    if est.included_in_subscription {
-        return Some(0.0);
-    }
-    if let Some(unit_price) = est.unit_price.filter(|v| v.is_finite() && *v >= 0.0) {
-        let count = job.assets.len().max(1) as f64;
-        return match est.unit.as_str() {
-            "per_second" => {
-                let dur = job.assets.iter().filter_map(|a| a.duration_s).sum::<f64>();
-                let secs = if dur > 0.0 {
-                    dur
-                } else {
-                    job.params
-                        .get("duration_s")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(5.0)
-                };
-                Some(unit_price * secs)
-            }
-            "per_1k_chars" => {
-                let chars = job.prompt.chars().count().max(1) as f64;
-                Some(unit_price * (chars / 1000.0))
-            }
-            _ => Some(unit_price * count),
-        };
-    }
-    est.estimated_cost
+    replay_policy::settled_actual_cost(true, provider_cost, || {
+        let est = job.pricing_estimate.as_ref()?;
+        if est.included_in_subscription {
+            return Some(0.0);
+        }
+        if let Some(unit_price) = est.unit_price.filter(|v| v.is_finite() && *v >= 0.0) {
+            let count = job.assets.len().max(1) as f64;
+            return match est.unit.as_str() {
+                "per_second" => {
+                    let dur = job.assets.iter().filter_map(|a| a.duration_s).sum::<f64>();
+                    let secs = if dur > 0.0 {
+                        dur
+                    } else {
+                        job.params
+                            .get("duration_s")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(5.0)
+                    };
+                    Some(unit_price * secs)
+                }
+                "per_1k_chars" => {
+                    let chars = job.prompt.chars().count().max(1) as f64;
+                    Some(unit_price * (chars / 1000.0))
+                }
+                _ => Some(unit_price * count),
+            };
+        }
+        est.estimated_cost
+    })
 }
 
 /// Shared single-publish terminal settlement for both fresh and resumed jobs.
@@ -3385,13 +3310,10 @@ async fn run_unified_generation_and_wait(
         let detail = settled
             .error
             .unwrap_or_else(|| "media generation failed without output assets".to_owned());
-        return Err(
-            if is_provably_not_delivered_error_code(settled.error_code.as_deref()) {
-                media_not_delivered_error(detail)
-            } else {
-                delivery_unknown_error(detail)
-            },
-        );
+        return Err(replay_policy::format_settled_failure(
+            settled.error_code.as_deref(),
+            detail,
+        ));
     }
     let first_asset_id = settled.assets[0].asset_id.clone();
     let store = GenerationStore::open(&routes.data_dir());
@@ -3409,6 +3331,7 @@ async fn execute_tool_speech_generation(
     tenant_id: &str,
     args: &Value,
 ) -> Result<Value, String> {
+    replay_policy::precheck_speech_request(args)?;
     let requested_model = args
         .get("model_id")
         .or_else(|| args.get("model"))
@@ -3457,10 +3380,7 @@ async fn execute_tool_speech_generation(
                 .map(str::trim)
                 .unwrap_or("");
             if text.is_empty() {
-                return Err(media_not_delivered_error(format!(
-                    "generate_speech segment {} has empty text; refusing before send",
-                    idx + 1
-                )));
+                return Err(replay_policy::blank_speech_segment_error(idx));
             }
             let id = item
                 .get("id")
@@ -3517,9 +3437,7 @@ async fn execute_tool_speech_generation(
     }
 
     if seg_reqs.is_empty() {
-        return Err(media_not_delivered_error(
-            "generate_speech requires non-empty 'text' or 'segments'",
-        ));
+        return Err(replay_policy::speech_input_required_error());
     }
 
     let out_str = args

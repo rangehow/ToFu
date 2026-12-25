@@ -10,6 +10,12 @@ import {
   type StudioConsolePorts,
 } from './studio-console';
 import { subscriptionLedger } from './subscriptions';
+import {
+  buildCustomerProfiles,
+  buildSmartInsights,
+  decodeLicenseToken,
+  parseSmartOrderText,
+} from './analytics';
 
 function sampleRecord(revoked = false): IssuedLicenseRecord {
   return {
@@ -565,5 +571,181 @@ describe('商家开售检查', () => {
     }
     await ctrl.refresh();
     expect(root.textContent).not.toContain('完全匹配');
+  });
+});
+
+describe('commercial command center intelligence', () => {
+  it('parses WeChat, overseas MoR, and trial text into structured order fields', () => {
+    const wx = parseSmartOrderText('微信收款 ¥199.00，付款人：张同学 zhang@tsinghua.edu.cn 订单号 WX-2026122501');
+    expect(wx.values.currency).toBe('CNY');
+    expect(wx.values.amount).toBe('199.00');
+    expect(wx.values.billing_email).toBe('zhang@tsinghua.edu.cn');
+    expect(wx.values.order_ref).toBe('WX-2026122501');
+    expect(wx.values.display_name).toBe('张同学');
+    expect(wx.values.presetId).toBe('pro_earlybird');
+
+    const mor = parseSmartOrderText('Creem payment received $99 from buyer@mit.edu Order #CREEM-982311');
+    expect(mor.values.currency).toBe('USD');
+    expect(mor.values.amount).toBe('99.00');
+    expect(mor.values.billing_email).toBe('buyer@mit.edu');
+    expect(mor.values.order_ref).toBe('CREEM-982311');
+    expect(mor.values.presetId).toBe('pro_earlybird');
+
+    const trial = parseSmartOrderText('清华大学 NLP 课题组申请 14 天试用，邮箱 lab@tsinghua.edu.cn');
+    expect(trial.values.presetId).toBe('lab_pilot');
+    expect(trial.values.currency).toBe('');
+  });
+
+  it('clusters renewed licenses into Customer 360° profiles and surfaces smart operational insights', () => {
+    const now = 1_730_000_000;
+    const oldLic: IssuedLicenseRecord = {
+      ...sampleRecord(false),
+      license_id: 'lic_1',
+      owner_user_id: 'zhang',
+      display_name: '张同学',
+      billing_email: 'zhang@uni.edu',
+      issued_at: now - 370 * 86400,
+      expires_at: now - 5 * 86400,
+      order_ref: 'WX-001',
+      payment: { currency: 'CNY', amount_minor: 19900 },
+      delivered_at: now - 370 * 86400,
+    };
+    const renewedExpiring: IssuedLicenseRecord = {
+      ...sampleRecord(false),
+      license_id: 'lic_2',
+      renewed_from: 'lic_1',
+      owner_user_id: 'zhang',
+      display_name: '张同学',
+      billing_email: 'zhang@uni.edu',
+      issued_at: now - 10 * 86400,
+      expires_at: now + 12 * 86400,
+      order_ref: 'WX-002',
+      payment: { currency: 'CNY', amount_minor: 19900 },
+      delivered_at: now - 10 * 86400,
+    };
+    const pendingPaid: IssuedLicenseRecord = {
+      ...sampleRecord(false),
+      license_id: 'lic_3',
+      owner_user_id: 'bob',
+      display_name: 'Bob',
+      billing_email: 'bob@mit.edu',
+      issued_at: now - 3600,
+      expires_at: now + 365 * 86400,
+      order_ref: 'MOR-100',
+      payment: { currency: 'USD', amount_minor: 9900 },
+    };
+    const labTrial: IssuedLicenseRecord = {
+      ...sampleRecord(false),
+      license_id: 'lic_4',
+      tier: 'lab',
+      seats: 25,
+      owner_user_id: 'nlp_lab',
+      display_name: 'NLP 课题组',
+      issued_at: now - 3 * 86400,
+      expires_at: now + 11 * 86400,
+      order_ref: null,
+    };
+
+    const ov: AdminOverview = {
+      ...sampleOverview(true, [oldLic, renewedExpiring, pendingPaid, labTrial]),
+      as_of: now,
+    };
+
+    const profiles = buildCustomerProfiles(ov);
+    expect(profiles).toHaveLength(3);
+    const zhang = profiles.find(p => p.email === 'zhang@uni.edu')!;
+    expect(zhang.totalLicenses).toBe(2);
+    expect(zhang.renewalCount).toBe(1);
+    expect(zhang.cnyNetMinor).toBe(39800n);
+    expect(zhang.lifecycle).toBe('expiring_soon');
+
+    const insights = buildSmartInsights(ov);
+    const ids = insights.map(i => i.id);
+    expect(ids).toContain('pending_deliveries');
+    expect(ids).toContain('expiring_soon');
+    expect(ids).toContain('trial_conversion');
+  });
+
+  it('decodes signed offline license tokens and cross-checks local revocation & ledger', () => {
+    const payload = {
+      schema: 'tofu.license-payload/v1',
+      license_id: 'lic_decode_1',
+      issuer: 'abcd1234',
+      subject: { owner_user_id: 'alice', display_name: 'Alice', billing_email: 'alice@uni.edu' },
+      tier: 'lab',
+      seats: 25,
+      issued_at: 1_700_000_000,
+      expires_at: 1_731_536_000,
+    };
+    const bytes = new TextEncoder().encode(JSON.stringify(payload));
+    const b64url = btoa(String.fromCharCode(...bytes))
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '');
+    const token = `tofu.license.v1.${b64url}.FAKE_ED25519_SIGNATURE_BYTES`;
+    const rec: IssuedLicenseRecord = { ...sampleRecord(false), license_id: 'lic_decode_1', tier: 'lab', seats: 25, token };
+    const ov: AdminOverview = { ...sampleOverview(true, [rec]), as_of: 1_700_000_100 };
+
+    const validReport = decodeLicenseToken(token, ov);
+    expect(validReport.validFormat).toBe(true);
+    expect(validReport.statusTone).toBe('ok');
+    expect(validReport.matchedRecord?.license_id).toBe('lic_decode_1');
+
+    const revokedReport = decodeLicenseToken(token, { ...ov, revoked_ids: ['lic_decode_1'] });
+    expect(revokedReport.isRevokedInHost).toBe(true);
+    expect(revokedReport.statusTone).toBe('danger');
+
+    const badReport = decodeLicenseToken('not-a-valid-token', ov);
+    expect(badReport.validFormat).toBe(false);
+    expect(badReport.statusTone).toBe('danger');
+  });
+
+  it('supports smart paste auto-fill, customers tab, token inspector tab, and slide-over drawer in the UI', async () => {
+    const root = document.createElement('div');
+    document.body.replaceChildren(root);
+    const rec = {
+      ...sampleRecord(false),
+      payment: { currency: 'CNY' as const, amount_minor: 19900 },
+      order_ref: 'WX-999',
+    };
+    const ov = { ...sampleOverview(true, [rec]), as_of: 1_700_000_100 };
+    const ctrl = mountStudioAdminConsole(root, {
+      overview: vi.fn(async () => ov),
+      initKey: vi.fn(),
+      mint: vi.fn(),
+      fulfill: vi.fn(),
+      revoke: vi.fn(),
+      unrevoke: vi.fn(),
+    });
+    await ctrl.refresh();
+
+    // 1. Smart paste auto-fill
+    const pasteInput = root.querySelector<HTMLInputElement>('[data-smart-paste-input]')!;
+    pasteInput.value = '微信收款 ¥199 客户：李老师 li@pku.edu.cn 订单号 WX-20261225';
+    root.querySelector<HTMLButtonElement>('[data-smart-paste-apply]')!.click();
+    expect(root.querySelector<HTMLInputElement>('[name="display_name"]')?.value).toBe('李老师');
+    expect(root.querySelector<HTMLInputElement>('[name="billing_email"]')?.value).toBe('li@pku.edu.cn');
+    expect(root.querySelector<HTMLInputElement>('[name="order_ref"]')?.value).toBe('WX-20261225');
+    expect(root.querySelector<HTMLInputElement>('[name="amount"]')?.value).toBe('199.00');
+
+    // 2. Open order slide-over drawer
+    root.querySelector<HTMLButtonElement>('[data-order-inspect="lic_pro_1"]')!.click();
+    expect(root.querySelector('[data-studio-drawer]')).not.toBeNull();
+    expect(root.textContent).toContain('生命周期时间轴');
+    root.querySelector<HTMLButtonElement>('[data-drawer-close]')!.click();
+    expect(root.querySelector('[data-studio-drawer]')).toBeNull();
+
+    // 3. Switch to Customers 360° CRM tab
+    root.querySelector<HTMLButtonElement>('[data-studio-subtab="customers"]')!.click();
+    expect(root.textContent).toContain('客户 360° 档案');
+    expect(root.textContent).toContain('Alice');
+
+    // 4. Switch to Token Inspector tab
+    root.querySelector<HTMLButtonElement>('[data-studio-subtab="inspector"]')!.click();
+    expect(root.querySelector('[data-token-inspector-input]')).not.toBeNull();
+    root.querySelector<HTMLButtonElement>('[data-inspector-fill-latest]')!.click();
+    expect(root.querySelector('[data-token-inspector-report]')?.textContent).toContain('lic_pro_1');
+
+    root.remove();
   });
 });

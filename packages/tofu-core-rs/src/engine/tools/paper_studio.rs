@@ -114,27 +114,44 @@ pub(super) fn now_millis_studio() -> i64 {
         .unwrap_or(0)
 }
 
-pub(super) fn run_mutool_graphic_audit(pdf_path: &Path, bbox_xml: &str) -> Option<Value> {
+pub(super) fn run_mutool_graphic_audit(pdf_path: &Path, bbox_xml: &str) -> Value {
+    let fail = |reason: String| document_engine::unverified_graphic_geometry_audit(&reason);
     let mut svg_cmd = Command::new("mutool");
     svg_cmd
         .args(["draw", "-q", "-F", "svg", "-o", "-"])
         .arg(pdf_path)
         .stdin(Stdio::null());
-    let out = run_paper_subprocess(
+    let out = match run_paper_subprocess(
         &mut svg_cmd,
         toolchain::helper_subprocess_timeout(),
         toolchain::bbox_xml_max_bytes(),
         "paper_studio_mutool_svg",
-    )
-    .ok()?;
-    if !out.status.success() || out.stdout_truncated {
-        return None;
+    ) {
+        Ok(out) => out,
+        Err(err) => return fail(format!("mutool draw -F svg failed to execute: {err}")),
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr.trim();
+        return fail(if detail.is_empty() {
+            format!("mutool draw -F svg exited with status {}", out.status)
+        } else {
+            format!(
+                "mutool draw -F svg exited with status {}: {detail}",
+                out.status
+            )
+        });
+    }
+    if out.stdout_truncated {
+        return fail("mutool draw -F svg output exceeded the byte limit".to_string());
     }
     let svg = String::from_utf8_lossy(&out.stdout);
-    let svg_pages = document_engine::parse_mutool_svg_graphics(&svg).ok()?;
-    Some(document_engine::audit_pdf_graphic_overlaps(
-        bbox_xml, &svg_pages,
-    ))
+    match document_engine::parse_mutool_svg_graphics(&svg) {
+        Ok(svg_pages) => document_engine::audit_pdf_graphic_overlaps(bbox_xml, &svg_pages),
+        Err(err) => fail(format!(
+            "mutool draw -F svg output could not be parsed: {err}"
+        )),
+    }
 }
 
 fn stage_referenced_figure_assets(
@@ -432,6 +449,11 @@ pub(super) fn record_figure_audit_receipt(
     concrete_examples: Option<usize>,
     has_quantitative_values: Option<bool>,
 ) -> Option<FigureAuditReceiptEntry> {
+    if visual_geometry_audit["unverified"].as_bool() == Some(true)
+        || graphic_audit.is_some_and(|g| g["unverified"].as_bool() == Some(true))
+    {
+        return None;
+    }
     let sha = sha256_file_hex(asset_path)?;
     let receipt_root = figure_receipt_root_for(workspace, asset_path);
     let rel_from_receipt = asset_path
@@ -2720,10 +2742,7 @@ fn run_paper_figure_with_context(
                 );
                 let gga = run_mutool_graphic_audit(&asset_path, &bbox_xml);
                 let text_overlaps = vga["total_text_overlaps"].as_u64().unwrap_or(0);
-                let graphic_overlaps = gga
-                    .as_ref()
-                    .and_then(|g| g["total_graphic_overlaps"].as_u64())
-                    .unwrap_or(0);
+                let graphic_overlaps = gga["total_graphic_overlaps"].as_u64().unwrap_or(0);
                 let (embedded_raster_count, _, raster_area_fraction) = inspect_pdf_raster_coverage(
                     &asset_path,
                     vga["page_width_pt"].as_f64(),
@@ -3281,20 +3300,25 @@ fn run_paper_figure_with_context(
         let receipt = figure_render::render_figure(&req).map_err(|e| e.to_string())?;
         let target_w_cm = width_mm / 10.0;
         let bbox_xml = run_pdftotext_bbox(&out_path);
-        let visual_geometry_audit = bbox_xml
-            .as_deref()
-            .map(|xml| {
+        let (visual_geometry_audit, graphic_audit) = match bbox_xml.as_deref() {
+            Some(xml) => (
                 document_engine::audit_pdf_visual_geometry(
                     xml,
                     document_engine::PdfVisualMode::StandaloneFigure {
                         target_width_cm: target_w_cm,
                     },
-                )
-            })
-            .unwrap_or(Value::Null);
-        let graphic_audit = bbox_xml
-            .as_deref()
-            .and_then(|xml| run_mutool_graphic_audit(&out_path, xml));
+                ),
+                Some(run_mutool_graphic_audit(&out_path, xml)),
+            ),
+            None => (
+                document_engine::unverified_visual_geometry_audit(
+                    "pdftotext -bbox-layout produced no text geometry",
+                ),
+                Some(document_engine::unverified_graphic_geometry_audit(
+                    "pdftotext -bbox-layout produced no text geometry",
+                )),
+            ),
+        };
         let stem = out_path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -3521,7 +3545,7 @@ fn run_paper_figure_with_context(
 
         let mut bbox_xml = None;
         let mut visual_geometry_audit = Value::Null;
-        let mut graphic_audit = None;
+        let mut graphic_audit: Option<Value> = None;
         let mut pixel_audit = Value::Null;
         let mut preview_rel = None;
         let mut staged = None;
@@ -3532,14 +3556,23 @@ fn run_paper_figure_with_context(
 
         if let Some(ref pdf) = pdf_to_inspect {
             bbox_xml = run_pdftotext_bbox(pdf);
-            if let Some(ref xml) = bbox_xml {
-                visual_geometry_audit = document_engine::audit_pdf_visual_geometry(
-                    xml,
-                    document_engine::PdfVisualMode::StandaloneFigure {
-                        target_width_cm: target_w_cm,
-                    },
-                );
-                graphic_audit = run_mutool_graphic_audit(pdf, xml);
+            match bbox_xml.as_deref() {
+                Some(xml) => {
+                    visual_geometry_audit = document_engine::audit_pdf_visual_geometry(
+                        xml,
+                        document_engine::PdfVisualMode::StandaloneFigure {
+                            target_width_cm: target_w_cm,
+                        },
+                    );
+                    graphic_audit = Some(run_mutool_graphic_audit(pdf, xml));
+                }
+                None => {
+                    let reason = "pdftotext -bbox-layout produced no text geometry";
+                    visual_geometry_audit =
+                        document_engine::unverified_visual_geometry_audit(reason);
+                    graphic_audit =
+                        Some(document_engine::unverified_graphic_geometry_audit(reason));
+                }
             }
             let stem = asset_path
                 .file_stem()
@@ -3853,14 +3886,24 @@ fn run_paper_figure_with_context(
                     if ok {
                         let pdf = tmp_path.join(format!("{stem}.pdf"));
                         let bbox_xml = run_pdftotext_bbox(&pdf);
-                        if let Some(ref xml) = bbox_xml {
-                            visual_geometry_audit = document_engine::audit_pdf_visual_geometry(
-                                xml,
-                                document_engine::PdfVisualMode::StandaloneFigure {
-                                    target_width_cm: target_w_cm,
-                                },
-                            );
-                            graphic_audit = run_mutool_graphic_audit(&pdf, xml);
+                        match bbox_xml.as_deref() {
+                            Some(xml) => {
+                                visual_geometry_audit = document_engine::audit_pdf_visual_geometry(
+                                    xml,
+                                    document_engine::PdfVisualMode::StandaloneFigure {
+                                        target_width_cm: target_w_cm,
+                                    },
+                                );
+                                graphic_audit = Some(run_mutool_graphic_audit(&pdf, xml));
+                            }
+                            None => {
+                                let reason = "pdftotext -bbox-layout produced no text geometry";
+                                visual_geometry_audit =
+                                    document_engine::unverified_visual_geometry_audit(reason);
+                                graphic_audit = Some(
+                                    document_engine::unverified_graphic_geometry_audit(reason),
+                                );
+                            }
                         }
                         let preview_stem = out_path.with_file_name(format!("{stem}_preview"));
                         if let Some(png_path) = render_single_pdf_png(&pdf, &preview_stem, 200) {
@@ -4065,14 +4108,17 @@ fn run_paper_table(
                     compiled_ok = Some(ok);
                     if ok {
                         let pdf = tmp_path.join(format!("{stem}.pdf"));
-                        if let Some(xml) = run_pdftotext_bbox(&pdf) {
-                            visual_geometry_audit = document_engine::audit_pdf_visual_geometry(
+                        visual_geometry_audit = match run_pdftotext_bbox(&pdf) {
+                            Some(xml) => document_engine::audit_pdf_visual_geometry(
                                 &xml,
                                 document_engine::PdfVisualMode::StandaloneFigure {
                                     target_width_cm: target_w_cm,
                                 },
-                            );
-                        }
+                            ),
+                            None => document_engine::unverified_visual_geometry_audit(
+                                "pdftotext -bbox-layout produced no text geometry",
+                            ),
+                        };
                         let preview_stem = out_path.with_file_name(format!("{stem}_preview"));
                         if let Some(png_path) = render_single_pdf_png(&pdf, &preview_stem, 200) {
                             if let Some(pa) = audit_figure_preview_png(&png_path, 200) {
@@ -4118,6 +4164,20 @@ fn run_paper_table(
 }
 
 // ── 4. `paper_algorithm` ─────────────────────────────────────────────────
+
+fn algorithm_preview_ok(
+    compiled_ok: Option<bool>,
+    visual_geometry_audit: &Value,
+    pixel_audit: &Value,
+) -> bool {
+    compiled_ok == Some(true)
+        && visual_geometry_audit.get("passed").and_then(Value::as_bool) == Some(true)
+        && visual_geometry_audit
+            .get("unverified")
+            .and_then(Value::as_bool)
+            != Some(true)
+        && pixel_audit.get("edge_clipped").and_then(Value::as_bool) == Some(false)
+}
 
 fn run_paper_algorithm(
     workspace: &Path,
@@ -4222,14 +4282,17 @@ fn run_paper_algorithm(
                     compiled_ok = Some(ok);
                     if ok {
                         let pdf = tmp_path.join(format!("{stem}.pdf"));
-                        if let Some(xml) = run_pdftotext_bbox(&pdf) {
-                            visual_geometry_audit = document_engine::audit_pdf_visual_geometry(
+                        visual_geometry_audit = match run_pdftotext_bbox(&pdf) {
+                            Some(xml) => document_engine::audit_pdf_visual_geometry(
                                 &xml,
                                 document_engine::PdfVisualMode::StandaloneFigure {
                                     target_width_cm: target_w_cm,
                                 },
-                            );
-                        }
+                            ),
+                            None => document_engine::unverified_visual_geometry_audit(
+                                "pdftotext -bbox-layout produced no text geometry",
+                            ),
+                        };
                         let preview_stem = out_path.with_file_name(format!("{stem}_preview"));
                         if let Some(png_path) = render_single_pdf_png(&pdf, &preview_stem, 200) {
                             if let Some(pa) = audit_figure_preview_png(&png_path, 200) {
@@ -4261,9 +4324,10 @@ fn run_paper_algorithm(
         .map(|(dir, file)| format!("{dir}/{file}"))
         .unwrap_or_else(|| rel_display(workspace, &out_path));
 
+    let ok = algorithm_preview_ok(compiled_ok, &visual_geometry_audit, &pixel_audit);
     Ok((
         json!({
-            "ok": compiled_ok.unwrap_or(true),
+            "ok": ok,
             "kind": kind,
             "tex_path": rel_display(workspace, &out_path),
             "label": label,
@@ -4668,12 +4732,18 @@ fn run_paper_compile(
     let (two_column, visual_mode) =
         manuscript_visual_mode(&meta, venue_label, stage, &main_tex_str);
     let (visual_geometry_audit, graphic_geometry_audit) = if pdf_out_path.is_file() {
-        if let Some(xml) = run_pdftotext_bbox(&pdf_out_path) {
-            let vga = document_engine::audit_pdf_visual_geometry(&xml, visual_mode);
-            let gga = run_mutool_graphic_audit(&pdf_out_path, &xml).unwrap_or(Value::Null);
-            (vga, gga)
-        } else {
-            (Value::Null, Value::Null)
+        match run_pdftotext_bbox(&pdf_out_path) {
+            Some(xml) => (
+                document_engine::audit_pdf_visual_geometry(&xml, visual_mode),
+                run_mutool_graphic_audit(&pdf_out_path, &xml),
+            ),
+            None => {
+                let reason = "pdftotext -bbox-layout produced no text geometry";
+                (
+                    document_engine::unverified_visual_geometry_audit(reason),
+                    document_engine::unverified_graphic_geometry_audit(reason),
+                )
+            }
         }
     } else {
         (Value::Null, Value::Null)
@@ -5673,14 +5743,35 @@ fn run_paper_audit(ctx: &PaperStudioContext<'_>, args: &Value) -> Result<String,
 
     let (visual_geometry_audit, graphic_geometry_audit) = if main_pdf_path.is_file() {
         let (_, visual_mode) = manuscript_visual_mode(&meta, venue_label, stage, &main_tex_str);
-        if let Some(xml) = run_pdftotext_bbox(&main_pdf_path) {
-            let vga = document_engine::audit_pdf_visual_geometry(&xml, visual_mode);
-            let gga = run_mutool_graphic_audit(&main_pdf_path, &xml).unwrap_or(Value::Null);
+        let pdf_audits = match run_pdftotext_bbox(&main_pdf_path) {
+            Some(xml) => (
+                document_engine::audit_pdf_visual_geometry(&xml, visual_mode),
+                run_mutool_graphic_audit(&main_pdf_path, &xml),
+            ),
+            None => {
+                let reason = "pdftotext -bbox-layout produced no text geometry";
+                (
+                    document_engine::unverified_visual_geometry_audit(reason),
+                    document_engine::unverified_graphic_geometry_audit(reason),
+                )
+            }
+        };
+        let (vga, gga) = pdf_audits;
+        {
             if gga["passed"] == false {
                 if let Some(gb) = gga["blocking_errors"].as_array() {
                     for b in gb {
                         if let Some(s) = b.as_str().filter(|s| !s.is_empty()) {
                             errors.push(format!("pdf.graphic-overlap: {s}"));
+                        }
+                    }
+                }
+            }
+            if vga["unverified"].as_bool() == Some(true) {
+                if let Some(arr) = vga["blocking_errors"].as_array() {
+                    for b in arr {
+                        if let Some(s) = b.as_str().filter(|s| !s.is_empty()) {
+                            errors.push(format!("pdf.visual-geometry: {s}"));
                         }
                     }
                 }
@@ -5721,10 +5812,8 @@ fn run_paper_audit(ctx: &PaperStudioContext<'_>, args: &Value) -> Result<String,
                     }
                 }
             }
-            (vga, gga)
-        } else {
-            (Value::Null, Value::Null)
         }
+        (vga, gga)
     } else {
         (Value::Null, Value::Null)
     };
@@ -6056,6 +6145,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn algorithm_preview_unverified_cannot_be_ok() {
+        let ok_pixel = json!({"edge_clipped": false});
+        let unverified = document_engine::unverified_visual_geometry_audit("pdftotext failed");
+        assert!(!algorithm_preview_ok(Some(true), &unverified, &ok_pixel));
+        assert!(!algorithm_preview_ok(
+            None,
+            &json!({"passed": true}),
+            &ok_pixel
+        ));
+        assert!(!algorithm_preview_ok(
+            Some(true),
+            &json!({"passed": true}),
+            &json!({"edge_clipped": true})
+        ));
+        assert!(!algorithm_preview_ok(
+            Some(true),
+            &json!({"passed": true}),
+            &Value::Null
+        ));
+        assert!(algorithm_preview_ok(
+            Some(true),
+            &json!({"passed": true, "unverified": false}),
+            &ok_pixel
+        ));
+    }
+
+    #[test]
     fn overview_at_column_width_reflows_the_shared_input_in_the_interactive_tool() {
         let ws = std::env::temp_dir().join(format!("paper-column-{}", std::process::id()));
         std::fs::create_dir(&ws).unwrap();
@@ -6260,7 +6376,10 @@ mod tests {
         )
         .unwrap();
         let alg_v: Value = serde_json::from_str(&alg_out).unwrap();
-        assert_eq!(alg_v["ok"], true);
+        assert_eq!(
+            alg_v["ok"], false,
+            "unverified algorithm preview (no compile/audit run) must not report ok: {alg_v}"
+        );
 
         // 5. Write grounded sections & audit
         std::fs::write(

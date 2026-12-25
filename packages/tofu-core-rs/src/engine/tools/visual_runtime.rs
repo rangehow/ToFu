@@ -238,20 +238,24 @@ pub(crate) fn render_and_qa_html_candidate(
     let receipt = bundle.receipt;
     let target_w_cm = width_mm / 10.0;
     let bbox_xml = run_pdftotext_bbox(pdf_out);
-    let visual_geom = bbox_xml
-        .as_deref()
-        .map(|xml| {
+    let (visual_geom, graphic_audit) = match bbox_xml.as_deref() {
+        Some(xml) => (
             document_engine::audit_pdf_visual_geometry(
                 xml,
                 document_engine::PdfVisualMode::StandaloneFigure {
                     target_width_cm: target_w_cm,
                 },
+            ),
+            Some(run_mutool_graphic_audit(pdf_out, xml)),
+        ),
+        None => {
+            let reason = "pdftotext -bbox-layout produced no text geometry";
+            (
+                document_engine::unverified_visual_geometry_audit(reason),
+                Some(document_engine::unverified_graphic_geometry_audit(reason)),
             )
-        })
-        .unwrap_or(Value::Null);
-    let graphic_audit = bbox_xml
-        .as_deref()
-        .and_then(|xml| run_mutool_graphic_audit(pdf_out, xml));
+        }
+    };
     let mut pixel_audit = Value::Null;
     let png_path = render_single_pdf_png(pdf_out, png_stem, 200);
     if let Some(ref png) = png_path {
@@ -281,11 +285,33 @@ pub(crate) fn render_and_qa_html_candidate(
         if n > 0 {
             issues.push(format!("pdf.text_overlap: {n} overlapping text pairs"));
         }
+        if visual_geom["unverified"].as_bool() == Some(true) {
+            issues.push(format!(
+                "pdf.visual_unverified: {}",
+                visual_geom["blocking_errors"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                    .unwrap_or("visual geometry unverified")
+            ));
+        }
     }
     if let Some(ref ga) = graphic_audit {
         if ga["passed"] == false {
             let n = ga["total_graphic_overlaps"].as_u64().unwrap_or(0);
-            issues.push(format!("pdf.graphic_overlap: {n} graphic overlaps"));
+            if n > 0 {
+                issues.push(format!("pdf.graphic_overlap: {n} graphic overlaps"));
+            }
+            if ga["unverified"].as_bool() == Some(true) {
+                issues.push(format!(
+                    "pdf.graphic_unverified: {}",
+                    ga["blocking_errors"]
+                        .as_array()
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_str)
+                        .unwrap_or("graphic geometry unverified")
+                ));
+            }
         }
     }
     if pixel_audit["edge_clipped"] == true {

@@ -71,6 +71,9 @@ fn merge_graphic_audit_into_visual_geometry(
         if graphic_audit.get("passed").and_then(Value::as_bool) == Some(false) {
             obj.insert("passed".to_string(), Value::Bool(false));
         }
+        if graphic_audit.get("unverified").and_then(Value::as_bool) == Some(true) {
+            obj.insert("unverified".to_string(), Value::Bool(true));
+        }
     }
 }
 
@@ -87,6 +90,7 @@ fn mark_graphic_geometry_unverified(visual_geometry_audit: &mut Value, reason: &
         merged.push(Value::String(blocker));
         obj.insert("blocking_errors".to_string(), Value::Array(merged));
         obj.insert("passed".to_string(), Value::Bool(false));
+        obj.insert("unverified".to_string(), Value::Bool(true));
         obj.insert("graphics_unverified".to_string(), Value::Bool(true));
     }
 }
@@ -5435,6 +5439,7 @@ mod tests {
             "mutool draw -F svg failed to execute: No such file",
         );
         assert_eq!(visual["passed"], false);
+        assert_eq!(visual["unverified"], true);
         assert_eq!(visual["graphics_unverified"], true);
         let errs = visual["blocking_errors"].as_array().unwrap();
         assert!(errs.iter().any(|v| v
@@ -5467,7 +5472,7 @@ mod tests {
         let xml = r#"<doc><page width="200" height="100">
   <line><word xMin="20" yMin="30" xMax="60" yMax="40">Hello</word></line>
 </page></doc>"#;
-        let svg = r#"<svg width="200pt" height="100pt"><image x="10" y="20" width="80" height="30" /></svg>"#;
+        let svg = r##"<svg width="200pt" height="100pt"><defs><path id="font_1_1" d="M0 0 H0.8 V1 H0 Z"/></defs><use data-text="Hello" xlink:href="#font_1_1" transform="matrix(30 0 0 -10 20 40)"/><image x="10" y="20" width="80" height="30" /></svg>"##;
         let pages = document_engine::parse_mutool_svg_graphics(svg).expect("svg");
         let graphic_audit = document_engine::audit_pdf_graphic_overlaps(xml, &pages);
         merge_graphic_audit_into_visual_geometry(&mut visual, graphic_audit);
@@ -5479,5 +5484,33 @@ mod tests {
             "{errs:?}"
         );
         assert_eq!(visual["graphic_geometry_audit"]["passed"], false);
+    }
+
+    #[test]
+    fn graphic_unverified_audit_merge_propagates_unverified_to_visual_geometry() {
+        let mut visual = json!({
+            "passed": true,
+            "unverified": false,
+            "blocking_errors": [],
+            "total_text_overlaps": 0
+        });
+        let xml = r#"<doc><page width="100" height="100">
+  <line><word xMin="10" yMin="10" xMax="30" yMax="30">Q</word></line>
+</page></doc>"#;
+        let svg = r#"<svg width="100pt" height="100pt"><circle cx="10" cy="10" r="5" fill="black"/></svg>"#;
+        let pages = document_engine::parse_mutool_svg_graphics(svg).expect("bad page retained");
+        let graphic_audit = document_engine::audit_pdf_graphic_overlaps(xml, &pages);
+        assert_eq!(graphic_audit["unverified"], true, "{graphic_audit}");
+        merge_graphic_audit_into_visual_geometry(&mut visual, graphic_audit);
+        assert_eq!(visual["passed"], false, "{visual}");
+        assert_eq!(visual["unverified"], true, "{visual}");
+        let errs = visual["blocking_errors"].as_array().unwrap();
+        assert!(
+            errs.iter().any(|v| v
+                .as_str()
+                .unwrap()
+                .starts_with("[pdf_graphic_geometry_unverified]")),
+            "{errs:?}"
+        );
     }
 }

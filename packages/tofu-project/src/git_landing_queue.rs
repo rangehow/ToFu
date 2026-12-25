@@ -17,6 +17,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const IDLE_RECONCILE: Duration = Duration::from_secs(1);
 
+#[path = "git_landing_queue_status.rs"]
+mod status_readonly;
+
 pub struct LandingQueue {
     checkout: PathBuf,
     pending_publication: PathBuf,
@@ -387,16 +390,17 @@ impl LandingQueue {
     }
 
     /// Whether some process holds the queue's exclusive driver lease right now.
-    /// The lease is the only durable evidence that pending intents will be
-    /// reconciled, because repair dispatch and publication both run under it.
-    /// The probe never waits and never creates the lock file, so reading a
-    /// queue cannot disturb or invent a driver.
+    /// The lease permits reconciliation (repair dispatch and publication both
+    /// run under it), but holding it is not itself evidence of progress. The
+    /// probe opens an existing lock file read-only, never waits and never
+    /// creates the file, so reading a queue cannot disturb or invent a driver.
     fn driver_lease_held(&self) -> ProjectResult<bool> {
-        let name = "tofu-merge-queue.driver.lock";
-        if !self.common.join(name).try_exists()? {
-            return Ok(false);
-        }
-        let lease = lock(&self.common, name)?;
+        let path = self.common.join("tofu-merge-queue.driver.lock");
+        let lease = match OpenOptions::new().read(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
         match FileExt::try_lock_exclusive(&lease) {
             Ok(()) => {
                 let _ = FileExt::unlock(&lease);
@@ -412,80 +416,8 @@ impl LandingQueue {
     /// receipt and status read names the missing driver, the checkout it would
     /// run against, and the exact command that processes the queue.
     pub fn driver_report(&self) -> ProjectResult<Value> {
-        let live = self.driver_lease_held()?;
         let binding = mq_binding_source(&self.common, &self.checkout, &self.env);
-        let command = mq_serve_command(&self.checkout);
-        let detail = if live {
-            "a driver holds the merge queue driver lease (tofu-merge-queue.driver.lock) and reconciles this checkout"
-                .to_owned()
-        } else {
-            format!(
-                "no process holds the merge queue driver lease (tofu-merge-queue.driver.lock): {}; `{command}` would process it",
-                binding.detail()
-            )
-        };
-        Ok(json!({
-            "state": if live { "live" } else { "absent" },
-            "process": "serve-landing-queue",
-            "command": command,
-            "drainCommand": mq_drain_command(&self.checkout),
-            "checkout": self.checkout,
-            "source": binding.id(),
-            "degraded": binding.degraded(),
-            "detail": detail,
-        }))
-    }
-
-    /// The pending intents as records with their age and whether anything will
-    /// drain them. Age is the only evidence a human has that an intent has been
-    /// waiting, so it travels with the record instead of leaving orphaned
-    /// landings as silence.
-    fn pending_view(&self, live: bool) -> ProjectResult<Vec<Value>> {
-        let read_at = now();
-        Ok(self
-            .pending()?
-            .into_iter()
-            .map(|record| {
-                let submitted = record["submittedAt"].as_i64().filter(|at| *at > 0);
-                json!({
-                    "branch": field(&record, "branch"),
-                    "owner": field(&record, "owner"),
-                    "ownerUserId": record["ownerUserId"],
-                    "state": field(&record, "state"),
-                    "sourceTip": field(&record, "sourceTip"),
-                    "submittedAt": submitted,
-                    "ageSeconds": submitted.map(|at| read_at.saturating_sub(at as u64)),
-                    "stranded": !live,
-                    "repairId": field(&record, "repairId"),
-                    "reason": field(&record, "reason"),
-                    "paths": record["paths"],
-                })
-            })
-            .collect())
-    }
-
-    /// Every pending intent with its age, and whether anything will drain it.
-    /// `landing-queue-status` prints this, so a queue with no driver enumerates
-    /// each stranded intent, its age and the command that would process it
-    /// instead of serving a document that reads as idle.
-    pub fn status_report(&self) -> ProjectResult<Value> {
-        let driver = self.driver_report()?;
-        let live = field(&driver, "state") == "live";
-        let pending = self.pending_view(live)?;
-        let oldest = pending
-            .iter()
-            .filter_map(|record| record["ageSeconds"].as_u64())
-            .max();
-        Ok(json!({
-            "document": self.queue_file,
-            "targetRef": self.target,
-            "targetCheckout": self.checkout,
-            "driver": driver,
-            "pendingCount": pending.len(),
-            "strandedCount": pending.iter().filter(|record| record["stranded"] == true).count(),
-            "oldestAgeSeconds": oldest,
-            "records": pending,
-        }))
+        self.driver_report_for(Some(binding), "bound")
     }
 
     /// Report a durable submission that this process does not drive. The record

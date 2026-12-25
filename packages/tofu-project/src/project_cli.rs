@@ -200,6 +200,20 @@ fn run_landing_queue(args: &[String]) -> Result<(), String> {
         return Err("queue option requires a value".into());
     }
     let path = Path::new(checkout.ok_or("landing queue requires --into <checkout>")?);
+    if command == "landing-queue-status" {
+        // A status query observes the queue without bootstrapping, recovering
+        // or locking anything, so inspecting a missing, unbound or corrupt
+        // repository cannot change it.
+        let queue = LandingQueue::open_for_status(path, env::vars().collect())
+            .map_err(|error| error.to_json_string())?;
+        println!(
+            "{}",
+            queue
+                .status_report()
+                .map_err(|error| error.to_json_string())?
+        );
+        return Ok(());
+    }
     let queue =
         LandingQueue::open(path, env::vars().collect()).map_err(|error| error.to_json_string())?;
     match command {
@@ -225,12 +239,6 @@ fn run_landing_queue(args: &[String]) -> Result<(), String> {
                 .map_err(|error| error.to_json_string())?;
             println!("{record}");
         }
-        "landing-queue-status" => println!(
-            "{}",
-            queue
-                .status_report()
-                .map_err(|error| error.to_json_string())?
-        ),
         "drain-landing-queue" => queue.drain().map_err(|error| error.to_json_string())?,
         "serve-landing-queue" => {
             let dispatcher =

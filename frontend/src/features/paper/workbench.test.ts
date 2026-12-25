@@ -7,7 +7,12 @@ import { destroyPaperQA, sendPaperQuestion } from './qa';
 import { resetAllReportViews } from './report-task-transport';
 import { generatePaperReport } from './report-runtime';
 import { bindProjectManuscript } from './library';
-import { leavePaperWorkbench, mountPaperWorkbench, renderPaperWorkbench } from './workbench';
+import {
+  leavePaperWorkbench,
+  mountPaperWorkbench,
+  openPaperWorkbench,
+  renderPaperWorkbench,
+} from './workbench';
 
 const state = featureRegistry as Record<string, unknown>;
 const savedState = { ...state };
@@ -151,6 +156,18 @@ describe('project manuscript isolation', () => {
     expect(state._loadPaperPdf).toHaveBeenCalledWith('/first/main.pdf');
     expect(state._paperHash).toBe('');
     expect(state._paperQAHistory).toEqual([]);
+  });
+
+  it('reloads a same-name project PDF when reopening the overview refreshes the revision', async () => {
+    const revision = { ...project.manuscripts[0], compiled_at_ms: 2 };
+    const overview = { ...project, manuscripts: [revision] };
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json(overview)));
+    const views = state._reportView as (kind: string) => unknown;
+    state._reportView = (kind: string) => kind === 'review' ? { stream: { status: 'done' } } : views(kind);
+    await openPaperWorkbench(async () => {});
+    expect(state._destroyPaperPdfViewer).toHaveBeenCalledOnce();
+    expect(state._loadPaperPdf).toHaveBeenCalledWith('/first/main.pdf');
+    expect(state._paperHash).toBe('');
   });
 
   it('cancels an overview refresh on leaving the guide', async () => {

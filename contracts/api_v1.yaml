@@ -8534,6 +8534,17 @@ paths:
       parameters:
       - $ref: '#/components/parameters/ConversationSyncV3_ConversationId'
       - $ref: '#/components/parameters/ConversationSyncV3_QueueId'
+      - name: rowInstanceId
+        in: query
+        required: false
+        description: >-
+          Expected durable row-instance identity from the conversation snapshot;
+          the cancel command validates it atomically and isolates its receipt to
+          this row instance, preventing stale cancellation of a replacement row.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 512
       responses:
         '200':
           content:
@@ -9126,6 +9137,16 @@ paths:
         required: true
         schema:
           type: string
+      - name: rowInstanceId
+        in: query
+        required: false
+        description: >-
+          Expected durable row-instance identity from the queue snapshot; remove
+          and cancel atomically validate it and isolate receipts per instance.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 512
       responses:
         '200':
           description: OK

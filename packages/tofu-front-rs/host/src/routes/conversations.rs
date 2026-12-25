@@ -257,6 +257,8 @@ const QUEUE_PREVIEW_KEYS: &[&str] = &[
     "sourceKind",
     "originConvId",
     "coalescedCount",
+    "rowInstanceId",
+    "drainPresentationId",
 ];
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
@@ -533,7 +535,7 @@ async fn handle_inner(
                 let conv_id = percent_decode_segment(raw_conv_id)?;
                 let queue_id = percent_decode_segment(raw_queue_id)?;
                 handle_chat_queue_remove(
-                    routes, &conv_id, &queue_id, method, path, principal, request_id,
+                    routes, &conv_id, &queue_id, query, method, path, principal, request_id,
                 )
                 .await
             }
@@ -891,7 +893,10 @@ async fn handle_inner(
             }
             let conv_id = percent_decode_segment(raw_conv_id)?;
             let queue_id = percent_decode_segment(raw_queue_id)?;
-            handle_queue_cancel_v3(routes, &conv_id, &queue_id, method, principal, request_id).await
+            handle_queue_cancel_v3(
+                routes, &conv_id, &queue_id, query, method, principal, request_id,
+            )
+            .await
         }
         [raw_conv_id, "compact"] => {
             if method != Method::POST {

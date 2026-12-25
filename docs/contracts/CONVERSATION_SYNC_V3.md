@@ -882,6 +882,18 @@ After commit, the application removes/fences the process-local inbox twin;
 completed command execution evidence and unrelated queued inputs are preserved.
 Specs: `test_background_completion_cancel`.
 
+Durable queue rows carry an optional `rowInstanceId` (opaque; legacy-assigned
+pre-upgrade rows carry the `legacy:` provenance prefix) and an optional
+`drainPresentationId` (the authoritative full presentationId of the input Turn
+the row drains into, including long caller command IDs; stored input Turn
+presentationId for already materialized pairs). Snapshot `queueItems` and the
+HTTP queue views preserve both fields. Queue delete/remove requests may carry
+`rowInstanceId` as an optional query parameter; the storage command atomically
+validates the expected instance (and bound attempt for materialized rows) and
+refuses a stale expectation with `database_conflict`, while the HTTP command
+receipt is scoped to the supplied instance so a previous row's cancel receipt
+can never answer for or remove a replacement row.
+
 Completion publication retries transient storage errors at most three times
 with a frozen payload and owner/conversation/command-derived queue identity.
 A lost ACK replays the same durable receipt. Retry sleeps total at most two

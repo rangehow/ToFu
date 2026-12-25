@@ -96,7 +96,7 @@ fn renumber_queue_positions(session: &Session<'_>, conv_id: &str, user_id: i64) 
 }
 
 /// Private port of `_queue._queue_item`; shared owner: queue.
-fn queue_item(row: &Row) -> OpResult<Value> {
+fn queue_item(session: &Session<'_>, row: &Row) -> OpResult<Value> {
     let payload = loaded_obj_or_empty(row.get("payload_json"))?;
     let config_loaded = load(row.get("config_json"))?;
     let config = if truthy(&config_loaded) { config_loaded } else { Value::Object(Obj::new()) };
@@ -158,6 +158,7 @@ fn queue_item(row: &Row) -> OpResult<Value> {
     if truthy(get(&payload, "_steerFallback")) {
         result.insert("steerFallback".into(), Value::Bool(true));
     }
+    result.extend(crate::ops::queue::queue_identity_fields(session, row, &payload, None)?);
     Ok(Value::Object(result))
 }
 
@@ -427,7 +428,7 @@ fn create_pair_owned(
             result.insert("queued".into(), json!(true));
             result.insert("queueId".into(), Value::String(queue_row.get("id").text_or_empty()));
             result.insert("position".into(), Value::from(queue_row.int("position")?));
-            result.insert("queueItem".into(), queue_item(&queue_row)?);
+            result.insert("queueItem".into(), queue_item(session, &queue_row)?);
         }
         return Ok(Value::Object(result));
     }
@@ -823,7 +824,7 @@ fn create_pair_owned(
         result.insert("queued".into(), json!(true));
         result.insert("queueId".into(), Value::String(queue_id));
         result.insert("position".into(), Value::from(queue_row.int("position")?));
-        result.insert("queueItem".into(), queue_item(&queue_row)?);
+        result.insert("queueItem".into(), queue_item(session, &queue_row)?);
     }
     Ok(Value::Object(result))
 }
@@ -916,6 +917,15 @@ pub fn turn_queue_activate(session: &Session<'_>, payload: &Payload) -> OpResult
 pub fn turn_queue_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (conv_id, user_id) = turn_identity(payload)?;
     let queue_id = required_text(payload, "queue_id", 256)?;
+    let optional_identity = |field: &str, max: usize| -> OpResult<Option<String>> {
+        match payload.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) if !value.is_empty() && value.chars().count() <= max => Ok(Some(value.clone())),
+            Some(_) => fail("database_protocol_error", "Invalid expected queue row identity"),
+        }
+    };
+    let expected_row_instance_id = optional_identity("expected_row_instance_id", 512)?;
+    let expected_attempt_id = optional_identity("expected_attempt_id", 128)?;
     let Some(conversation) = session.fetch_one(
         "SELECT rev FROM storage_conversations WHERE id=? AND user_id=?",
         &params![conv_id.clone(), user_id],
@@ -934,6 +944,16 @@ pub fn turn_queue_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<V
             "cancelled": false, "inputTurn": null, "deletedTurnIds": [],
         }));
     };
+    if let Some(expected) = expected_row_instance_id.as_deref().filter(|value| !value.is_empty()) {
+        if queue_row.text("row_instance_id") != expected {
+            return fail("database_conflict", "Queue row identity changed");
+        }
+    }
+    if let Some(expected) = expected_attempt_id.as_deref().filter(|value| !value.is_empty()) {
+        if queue_row.text("attempt_id") != expected {
+            return fail("database_conflict", "Queue row attempt changed");
+        }
+    }
     let input_turn_id = queue_row.text("input_turn_id");
     let output_turn_id = queue_row.text("output_turn_id");
     let attempt_id = queue_row.text("attempt_id");

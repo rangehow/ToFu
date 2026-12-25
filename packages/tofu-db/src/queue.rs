@@ -468,6 +468,34 @@ fn public_item_view(
     if python_truthy(payload.get("_steerFallback")) {
         object.insert("steerFallback".into(), json!(true));
     }
+    if !identity.row_instance_id.is_empty() {
+        object.insert(
+            "rowInstanceId".into(),
+            json!(identity.row_instance_id.as_str()),
+        );
+    }
+    let drain_presentation = if !state.input_turn_id.is_empty() {
+        crate::turn::turn_presentation_id(
+            database,
+            tx,
+            &identity.conversation_id,
+            &state.input_turn_id,
+        )?
+    } else if !identity.row_instance_id.is_empty() {
+        tofu_contracts::queue_row_identity::drain_command_id_for_payload(
+            identity.owner,
+            &identity.conversation_id,
+            &identity.id,
+            Some(&identity.row_instance_id),
+            payload,
+        )
+        .map(|command_id| tofu_contracts::queue_row_identity::drain_presentation_id(&command_id))
+    } else {
+        None
+    };
+    if let Some(presentation) = drain_presentation.filter(|value| !value.is_empty()) {
+        object.insert("drainPresentationId".into(), json!(presentation));
+    }
     Ok(result)
 }
 
@@ -1141,6 +1169,24 @@ pub(crate) fn remove_turn_item(
     }))
 }
 
+/// Persisted row-instance identity and bound attempt of one queue row, for
+/// atomic cancel/remove precondition checks before any mutation.
+pub(crate) fn row_instance_and_attempt(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    conversation_id: &str,
+    queue_id: &str,
+) -> io::Result<Option<(String, String)>> {
+    let Some(identity) = read_identity(database, tx, queue_id, tx.owner_user_id())? else {
+        return Ok(None);
+    };
+    if identity.conversation_id != conversation_id {
+        return Ok(None);
+    }
+    let state = read_state(database, tx, &identity)?;
+    Ok(Some((identity.row_instance_id, state.attempt_id)))
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub enum Request {
     AutopilotArm {
@@ -1175,6 +1221,7 @@ pub enum Request {
     Remove {
         conversation_id: String,
         queue_id: String,
+        expected_row_instance_id: Option<String>,
     },
     Clear {
         conversation_id: String,
@@ -1262,6 +1309,7 @@ impl Request {
             Self::Remove {
                 conversation_id,
                 queue_id,
+                ..
             }
             | Self::Finalize {
                 conversation_id,
@@ -1535,8 +1583,28 @@ pub(crate) fn execute(
         Request::Remove {
             conversation_id,
             queue_id,
+            expected_row_instance_id,
+        } => {
+            let mut items = rows(database, tx, conversation_id)?;
+            let Some(index) = items.iter().position(|item| item.id == *queue_id) else {
+                return encode_response(&json!({"removed": false}));
+            };
+            if let Some(expected) = expected_row_instance_id
+                .as_deref()
+                .filter(|value| !value.is_empty())
+            {
+                if items[index].row_instance_id != expected {
+                    return Err(conflict("queue row identity changed"));
+                }
+            }
+            delete_summaries(database, tx, &items)?;
+            let item = items.remove(index);
+            remove_item(database, tx, &item)?;
+            renumber(database, tx, &mut items)?;
+            write_summaries(database, tx, &items)?;
+            encode_response(&json!({"removed": true}))
         }
-        | Request::Finalize {
+        Request::Finalize {
             conversation_id,
             queue_id,
         } => {
@@ -1549,12 +1617,7 @@ pub(crate) fn execute(
                 renumber(database, tx, &mut items)?;
             }
             write_summaries(database, tx, &items)?;
-            let key = if matches!(request, Request::Finalize { .. }) {
-                "finalized"
-            } else {
-                "removed"
-            };
-            encode_response(&json!({key:found.is_some()}))
+            encode_response(&json!({"finalized":found.is_some()}))
         }
         Request::InjectionAck {
             conversation_id,
@@ -1695,18 +1758,26 @@ pub(crate) fn execute(
                 Some(pair) => Some(pair).filter(|(_, state)| lease_free(state)),
                 None => source,
             };
-            let Some((identity, mut state)) = selected else {
+            let Some((mut identity, mut state)) = selected else {
                 return encode_response(&Value::Null);
             };
-            let mut value = public_item(database, tx, &identity, true)?;
-            if !identity.row_instance_id.is_empty() {
-                if let Some(object) = value.as_object_mut() {
-                    object.insert(
-                        "rowInstanceId".into(),
-                        json!(identity.row_instance_id.as_str()),
+            if identity.row_instance_id.is_empty() {
+                identity.row_instance_id =
+                    tofu_contracts::queue_row_identity::legacy_row_instance_id(
+                        &uuid::Uuid::new_v4().simple().to_string(),
                     );
-                }
+                database.entity_put(
+                    tx,
+                    claim_key(tx, &identity.id)?,
+                    encode(&identity, "queue claim")?,
+                )?;
+                database.entity_put(
+                    tx,
+                    order_key(tx, &identity)?,
+                    encode(&identity, "queue order index")?,
+                )?;
             }
+            let value = public_item(database, tx, &identity, true)?;
             if let Some(old) = state.leased_until_ms {
                 database.entity_delete(tx, lease_key(tx, old, identity.owner, &identity.id)?)?;
             }

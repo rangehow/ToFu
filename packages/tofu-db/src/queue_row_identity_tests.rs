@@ -7,12 +7,12 @@ use crate::protocol::{NegotiatedProtocol, Request, PROTOCOL_VERSION};
 use crate::semantic::{admit_request, AuthenticatedScope};
 use crate::semantic_executor::execute_admitted_request;
 
-fn execute(
+fn try_execute(
     database: &mut AuthorityDatabase,
     operation: &str,
     payload: Value,
     command: Option<&str>,
-) -> Value {
+) -> Result<Value, crate::semantic_executor::SemanticExecutionError> {
     let request = Request {
         correlation_id: [3; 16],
         deadline_unix_ms: 10_000_000_000,
@@ -36,7 +36,17 @@ fn execute(
         1_000,
     )
     .unwrap();
-    serde_json::from_slice(&execute_admitted_request(database, admitted, 1_000).unwrap()).unwrap()
+    execute_admitted_request(database, admitted, 1_000)
+        .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+}
+
+fn execute(
+    database: &mut AuthorityDatabase,
+    operation: &str,
+    payload: Value,
+    command: Option<&str>,
+) -> Value {
+    try_execute(database, operation, payload, command).unwrap()
 }
 
 #[test]
@@ -183,9 +193,45 @@ fn queue_row_instance_identity_distinguishes_same_ms_field_reuse_and_defaults_em
         Some("row-instance-deq-legacy"),
     );
     assert_eq!(legacy["queueId"], "legacy-row-id");
+    let legacy_id = legacy["rowInstanceId"]
+        .as_str()
+        .expect("legacy dequeue must atomically assign and persist an identity");
     assert!(
-        legacy.get("rowInstanceId").is_none(),
-        "legacy rows must not fabricate a persisted identity: {legacy}"
+        tofu_contracts::queue_row_identity::is_legacy_row_instance(legacy_id),
+        "legacy assignment must keep durable provenance: {legacy}"
+    );
+    assert!(
+        legacy["drainPresentationId"]
+            .as_str()
+            .is_some_and(|presentation| presentation.ends_with(":input")),
+        "dequeue exposes the authoritative drain presentation: {legacy}"
+    );
+    let legacy_drain_presentation = legacy["drainPresentationId"].clone();
+    execute(
+        &mut reopened,
+        "queue.lease.release",
+        json!({"user_id": 11, "queue_id": "legacy-row-id"}),
+        Some("row-instance-release-legacy"),
+    );
+    let legacy_retry = dequeue(&mut reopened, 7_000, "row-instance-deq-legacy-retry");
+    assert_eq!(
+        legacy_retry["rowInstanceId"],
+        json!(legacy_id),
+        "legacy assignment is persisted across retries: {legacy_retry}"
+    );
+    execute(
+        &mut reopened,
+        "queue.lease.release",
+        json!({"user_id": 11, "queue_id": "legacy-row-id"}),
+        Some("row-instance-release-legacy-retry"),
+    );
+    drop(reopened);
+    let mut reopened = AuthorityDatabase::open(directory.path()).unwrap();
+    let legacy_reopened = dequeue(&mut reopened, 8_000, "row-instance-deq-legacy-reopened");
+    assert_eq!(
+        legacy_reopened["rowInstanceId"],
+        json!(legacy_id),
+        "legacy assignment survives authority reopen: {legacy_reopened}"
     );
     let listed = execute(
         &mut reopened,
@@ -194,9 +240,123 @@ fn queue_row_instance_identity_distinguishes_same_ms_field_reuse_and_defaults_em
         None,
     );
     for item in listed.as_array().unwrap() {
-        assert!(
-            item.get("rowInstanceId").is_none(),
-            "row identity stays internal to queue.dequeue: {item}"
-        );
+        assert!(item["rowInstanceId"].as_str().is_some(), "{item}");
+        assert!(item["drainPresentationId"].as_str().is_some(), "{item}");
     }
+    let legacy_listed = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["queueId"] == "legacy-row-id")
+        .expect("legacy row listed");
+    assert_eq!(legacy_listed["rowInstanceId"], json!(legacy_id));
+    assert_eq!(
+        legacy_listed["drainPresentationId"],
+        legacy_drain_presentation
+    );
+}
+
+#[test]
+fn queue_remove_atomically_validates_expected_row_instance() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    execute(
+        &mut database,
+        "conversation.create",
+        json!({"conv_id": "remove-instance-conv", "user_id": 11}),
+        Some("remove-instance-create"),
+    );
+    let mut command_seq = 0usize;
+    let mut enqueue = |database: &mut AuthorityDatabase| {
+        command_seq += 1;
+        execute(
+            database,
+            "queue.enqueue",
+            json!({
+                "conv_id": "remove-instance-conv",
+                "user_id": 11,
+                "queue_id": "remove-instance-row",
+                "kind": "peer_msg",
+                "priority": 90,
+                "message": {"text": "remove me"},
+                "config": {},
+                "created_at_ms": 1_000,
+            }),
+            Some(&format!("remove-instance-enqueue-{command_seq}")),
+        );
+        let listed = execute(
+            database,
+            "queue.list",
+            json!({"conv_id": "remove-instance-conv", "user_id": 11}),
+            None,
+        );
+        listed[0]["rowInstanceId"].as_str().unwrap().to_owned()
+    };
+    let first = enqueue(&mut database);
+    let stale = try_execute(
+        &mut database,
+        "queue.remove",
+        json!({
+            "conv_id": "remove-instance-conv",
+            "user_id": 11,
+            "queue_id": "remove-instance-row",
+            "expected_row_instance_id": "stale-instance",
+        }),
+        Some("remove-instance-stale-1"),
+    )
+    .expect_err("stale remove expectation must refuse");
+    assert_eq!(stale.code(), "database_conflict");
+    let listed = execute(
+        &mut database,
+        "queue.list",
+        json!({"conv_id": "remove-instance-conv", "user_id": 11}),
+        None,
+    );
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let removed = execute(
+        &mut database,
+        "queue.remove",
+        json!({
+            "conv_id": "remove-instance-conv",
+            "user_id": 11,
+            "queue_id": "remove-instance-row",
+            "expected_row_instance_id": first,
+        }),
+        Some("remove-instance-match-1"),
+    );
+    assert_eq!(removed["removed"], true);
+    let second = enqueue(&mut database);
+    assert_ne!(first, second);
+    let stale = try_execute(
+        &mut database,
+        "queue.remove",
+        json!({
+            "conv_id": "remove-instance-conv",
+            "user_id": 11,
+            "queue_id": "remove-instance-row",
+            "expected_row_instance_id": first,
+        }),
+        Some("remove-instance-stale-2"),
+    )
+    .expect_err("old remove expectation must refuse the replacement row");
+    assert_eq!(stale.code(), "database_conflict");
+    let listed = execute(
+        &mut database,
+        "queue.list",
+        json!({"conv_id": "remove-instance-conv", "user_id": 11}),
+        None,
+    );
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let removed = execute(
+        &mut database,
+        "queue.remove",
+        json!({
+            "conv_id": "remove-instance-conv",
+            "user_id": 11,
+            "queue_id": "remove-instance-row",
+            "expected_row_instance_id": second,
+        }),
+        Some("remove-instance-match-2"),
+    );
+    assert_eq!(removed["removed"], true);
 }

@@ -331,7 +331,15 @@ fn background_command_completion(payload: &Map<String, Value>) -> Option<Value> 
 }
 
 /// `_queue_item`: durable fields plus the get_queue preview contract.
-fn queue_item(row: &Row) -> OpResult<Map<String, Value>> {
+fn queue_item(session: &Session<'_>, row: &Row) -> OpResult<Map<String, Value>> {
+    queue_item_with_identity(session, row, None)
+}
+
+fn queue_item_with_identity(
+    session: &Session<'_>,
+    row: &Row,
+    row_instance_id_override: Option<&str>,
+) -> OpResult<Map<String, Value>> {
     let payload = load_mapping(row.require("payload_json")?)?;
     let kind = row.require("kind")?;
     let text = if truthy(get(&payload, "_peerMessage")) {
@@ -383,7 +391,61 @@ fn queue_item(row: &Row) -> OpResult<Map<String, Value>> {
     if truthy(get(&payload, "_steerFallback")) {
         result.insert("steerFallback".into(), Value::Bool(true));
     }
+    result.extend(queue_identity_fields(session, row, &payload, row_instance_id_override)?);
     Ok(result)
+}
+
+/// Optional row-instance identity and authoritative drain presentation identity
+/// shared by every public queue item projection (`queue.list`, `queue.dequeue`,
+/// `TurnCommandResponse.queueItem`, and `turn.sync.snapshot.queueItems`).
+pub(super) fn queue_identity_fields(
+    session: &Session<'_>,
+    row: &Row,
+    payload: &Map<String, Value>,
+    row_instance_id_override: Option<&str>,
+) -> OpResult<Map<String, Value>> {
+    let mut fields = Map::new();
+    let row_instance_id = row_instance_id_override
+        .map(str::to_owned)
+        .unwrap_or_else(|| row.get("row_instance_id").text_or_empty().to_owned());
+    if !row_instance_id.is_empty() {
+        fields.insert("rowInstanceId".into(), Value::String(row_instance_id.clone()));
+    }
+    let conv_id = row.text("conv_id");
+    let user_id = row.int("user_id")?;
+    let input_turn_id = row.text("input_turn_id");
+    let drain_presentation = if !input_turn_id.is_empty() {
+        session
+            .fetch_one(
+                "SELECT presentation_id, turn_id FROM storage_conversation_turns \
+                 WHERE conversation_id=? AND user_id=? AND turn_id=?",
+                &params![conv_id.clone(), user_id, input_turn_id],
+            )?
+            .map(|turn| {
+                let presentation = turn.text("presentation_id");
+                if presentation.is_empty() {
+                    turn.text("turn_id")
+                } else {
+                    presentation
+                }
+            })
+    } else if !row_instance_id.is_empty() {
+        let queue_id = row.text("id");
+        tofu_contracts::queue_row_identity::drain_command_id_for_payload(
+            u64::try_from(user_id).unwrap_or_default(),
+            &conv_id,
+            &queue_id,
+            Some(&row_instance_id),
+            payload,
+        )
+        .map(|command_id| tofu_contracts::queue_row_identity::drain_presentation_id(&command_id))
+    } else {
+        None
+    };
+    if let Some(presentation) = drain_presentation.filter(|value| !value.is_empty()) {
+        fields.insert("drainPresentationId".into(), Value::String(presentation));
+    }
+    Ok(fields)
 }
 
 fn queue_rows(session: &Session<'_>, conv_id: &str, user_id: i64) -> OpResult<Vec<Row>> {
@@ -397,8 +459,8 @@ fn queue_rows(session: &Session<'_>, conv_id: &str, user_id: i64) -> OpResult<Ve
     )
 }
 
-fn preview_item(row: &Row, deduped: bool) -> OpResult<Value> {
-    let mut result = queue_item(row)?;
+fn preview_item(session: &Session<'_>, row: &Row, deduped: bool) -> OpResult<Value> {
+    let mut result = queue_item(session, row)?;
     result.shift_remove("payload");
     result.shift_remove("config");
     result.insert("deduped".into(), Value::Bool(deduped));
@@ -434,7 +496,7 @@ fn queue_enqueue(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     if kind == KIND_AUTOPILOT || kind == KIND_GOAL_CONTINUATION {
         for row in &rows {
             if row.get("kind").as_str() == Some(kind.as_str()) {
-                return preview_item(row, true);
+                return preview_item(session, row, true);
             }
         }
     }
@@ -466,7 +528,7 @@ fn queue_enqueue(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         &params![&queue_id, user_id],
     )?;
     match inserted {
-        Some(inserted) => preview_item(&inserted, false),
+        Some(inserted) => preview_item(session, &inserted, false),
         None => internal("TypeError: inserted queue row is missing"),
     }
 }
@@ -578,7 +640,7 @@ fn queue_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
                 }
             }
         }
-        let mut item = queue_item(row)?;
+        let mut item = queue_item(session, row)?;
         if mode == "preview" {
             item.shift_remove("payload");
             item.shift_remove("config");
@@ -614,7 +676,23 @@ fn queue_remove(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let conv_id = queue_conv_id(payload)?;
     let user_id = queue_owner(payload)?;
     let queue_id = required_text(payload, "queue_id", 256)?;
+    let expected_row_instance_id = match payload.get("expected_row_instance_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if !value.is_empty() && value.chars().count() <= 512 => Some(value.as_str()),
+        Some(_) => return Err(protocol("Invalid expected row instance identity")),
+    };
     session.lock_key("queue-conversation", &format!("{user_id}:{conv_id}"));
+    if let Some(expected) = expected_row_instance_id {
+        if let Some(current) = session.fetch_one(
+            "SELECT row_instance_id FROM storage_queue_items \
+             WHERE id = ? AND conv_id = ? AND user_id = ?",
+            &params![&queue_id, &conv_id, user_id],
+        )? {
+            if current.text("row_instance_id") != expected {
+                return crate::error::fail("database_conflict", "Queue row identity changed");
+            }
+        }
+    }
     let deleted = session.execute(
         "DELETE FROM storage_queue_items \
          WHERE id = ? AND conv_id = ? AND user_id = ?",
@@ -876,16 +954,25 @@ fn queue_dequeue(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         }
     }
     let Some(row) = chosen else { return Ok(Value::Null) };
-    session.execute(
-        "UPDATE storage_queue_items SET leased_until_ms = ?, lease_task_id = ? \
-         WHERE id = ? AND user_id = ?",
-        &params![now_ms + lease_ms, "", row.get("id"), user_id],
-    )?;
-    let mut item = queue_item(row)?;
-    let row_instance_id = row.get("row_instance_id").text_or_empty();
-    if !row_instance_id.is_empty() {
-        item.insert("rowInstanceId".into(), Value::String(row_instance_id));
-    }
+    let existing_row_instance_id = row.get("row_instance_id").text_or_empty().to_owned();
+    let effective_row_instance_id = if existing_row_instance_id.is_empty() {
+        let assigned =
+            tofu_contracts::queue_row_identity::legacy_row_instance_id(&uuid::Uuid::new_v4().simple().to_string());
+        session.execute(
+            "UPDATE storage_queue_items SET leased_until_ms = ?, lease_task_id = '', \
+             row_instance_id = ? WHERE id = ? AND user_id = ?",
+            &params![now_ms + lease_ms, &assigned, row.get("id"), user_id],
+        )?;
+        assigned
+    } else {
+        session.execute(
+            "UPDATE storage_queue_items SET leased_until_ms = ?, lease_task_id = ? \
+             WHERE id = ? AND user_id = ?",
+            &params![now_ms + lease_ms, "", row.get("id"), user_id],
+        )?;
+        existing_row_instance_id
+    };
+    let item = queue_item_with_identity(session, row, Some(&effective_row_instance_id))?;
     Ok(Value::Object(item))
 }
 

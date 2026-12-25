@@ -316,81 +316,113 @@ fn active_conversation_job_count(client: &StorageV2Client, conv: &str) -> usize 
 
 fn settle_assistant_turn(client: &StorageV2Client, conv: &str, output_turn: &Value) {
     let turn_id = output_turn["turnId"].as_str().unwrap().to_owned();
-    let attempt_id = output_turn["currentAttemptId"].as_str().unwrap().to_owned();
-    let job = claim_next_worker_job(
-        client,
-        "queue-row-identity-worker",
-        &["conversation-attempt"],
-        now_unix_ms(),
-        30_000,
-        &format!("claim-{attempt_id}"),
-    )
-    .unwrap();
-    let task_id = job["taskId"].as_str().unwrap().to_owned();
-    assert_eq!(task_id, format!("conversation-attempt:{attempt_id}"));
-    let claim = WorkerClaim::from_job_document(&job, "queue-row-identity-worker").unwrap();
-    start_attempt(
-        client,
-        OWNER,
-        &attempt_id,
-        &task_id,
-        &claim,
-        None,
-        &format!("start-{attempt_id}"),
-    )
-    .unwrap();
-    let turn_doc = read_turn_record(client, OWNER, conv, &turn_id).unwrap();
-    let base_revision = turn_doc["projectionRevision"].as_u64().unwrap();
-    let mut events = Emitter::new(&task_id, &attempt_id);
-    let done_event = events
-        .emit(
-            "done",
-            json!({"finishReason": "stop", "model": "test-model"}),
+    let target_attempt = output_turn["currentAttemptId"].as_str().unwrap().to_owned();
+    let mut settled_target = false;
+    let mut claim_seq = 0usize;
+    loop {
+        claim_seq += 1;
+        let Some(job) = claim_next_worker_job(
+            client,
+            "queue-row-identity-worker",
+            &["conversation-attempt"],
+            now_unix_ms(),
+            30_000,
+            &format!("claim-{conv}-{claim_seq}"),
         )
-        .unwrap();
-    let settled = client
-        .command(
-            "turn.event.record",
-            json!({
-                "attempt_id": attempt_id,
-                "user_id": OWNER,
-                "task_id": task_id,
-                "worker_claim": claim.to_json(),
-                "terminal": true,
-                "status": "completed",
-                "event_type": "terminal_settlement",
-                "error": Value::Null,
-                "settlement": {
-                    "outcome": "completed",
-                    "cause": "submitted",
-                    "resumeOptions": [],
-                },
-                "task_event": {
-                    "task_id": task_id,
-                    "sequence": 1,
-                    "user_id": OWNER,
-                    "event": done_event,
-                },
-                "projection_patch": {
-                    "version": 1,
-                    "baseRevision": base_revision,
-                    "targetRevision": base_revision + 1,
-                    "operations": [{
-                        "op": "set",
-                        "path": [],
-                        "value": turn_doc["projection"],
-                    }],
-                },
-            })
-            .as_object(),
-            Some(&format!("settle-{attempt_id}")),
+        .unwrap()
+        .as_object()
+        .cloned() else {
+            break;
+        };
+        let task_id = job["taskId"].as_str().unwrap().to_owned();
+        let attempt_id = task_id
+            .strip_prefix("conversation-attempt:")
+            .expect("conversation attempt task identity")
+            .to_owned();
+        let claim =
+            WorkerClaim::from_job_document(&Value::Object(job), "queue-row-identity-worker")
+                .unwrap();
+        let attempt = client
+            .query(
+                "turn.attempt.get",
+                json!({"user_id": OWNER, "attempt_id": attempt_id}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let job_conv = attempt["conversationId"].as_str().unwrap().to_owned();
+        let job_turn_id = attempt["turnId"].as_str().unwrap().to_owned();
+        start_attempt(
+            client,
+            OWNER,
+            &attempt_id,
+            &task_id,
+            &claim,
             None,
+            &format!("start-{attempt_id}"),
         )
         .unwrap();
-    assert_eq!(settled["applied"], true, "turn must settle: {settled}");
+        let turn_doc = read_turn_record(client, OWNER, &job_conv, &job_turn_id).unwrap();
+        let base_revision = turn_doc["projectionRevision"].as_u64().unwrap();
+        let mut events = Emitter::new(&task_id, &attempt_id);
+        let done_event = events
+            .emit(
+                "done",
+                json!({"finishReason": "stop", "model": "test-model"}),
+            )
+            .unwrap();
+        let settled = client
+            .command(
+                "turn.event.record",
+                json!({
+                    "attempt_id": attempt_id,
+                    "user_id": OWNER,
+                    "task_id": task_id,
+                    "worker_claim": claim.to_json(),
+                    "terminal": true,
+                    "status": "completed",
+                    "event_type": "terminal_settlement",
+                    "error": Value::Null,
+                    "settlement": {
+                        "outcome": "completed",
+                        "cause": "submitted",
+                        "resumeOptions": [],
+                    },
+                    "task_event": {
+                        "task_id": task_id,
+                        "sequence": 1,
+                        "user_id": OWNER,
+                        "event": done_event,
+                    },
+                    "projection_patch": {
+                        "version": 1,
+                        "baseRevision": base_revision,
+                        "targetRevision": base_revision + 1,
+                        "operations": [{
+                            "op": "set",
+                            "path": [],
+                            "value": turn_doc["projection"],
+                        }],
+                    },
+                })
+                .as_object(),
+                Some(&format!("settle-{attempt_id}")),
+                None,
+            )
+            .unwrap();
+        assert_eq!(settled["applied"], true, "turn must settle: {settled}");
+        assert!(
+            finish_worker_job(client, &task_id, &claim, "succeeded", json!({})).is_some(),
+            "settled worker job must close"
+        );
+        if attempt_id == target_attempt && job_conv == conv && job_turn_id == turn_id {
+            settled_target = true;
+            break;
+        }
+    }
     assert!(
-        finish_worker_job(client, &task_id, &claim, "succeeded", json!({})).is_some(),
-        "settled worker job must close"
+        settled_target,
+        "target turn {turn_id}/{target_attempt} must settle"
     );
 }
 
@@ -413,6 +445,16 @@ fn manual_create_pair(
     .unwrap()
     .clone();
     tofu_contracts::turn_steer::enforce_turn_projection_wire_contract(&mut input_projection);
+    manual_create_pair_with_projection(client, conv, input_projection, command_id, receipt_cmd)
+}
+
+fn manual_create_pair_with_projection(
+    client: &StorageV2Client,
+    conv: &str,
+    input_projection: Map<String, Value>,
+    command_id: &str,
+    receipt_cmd: &str,
+) -> Value {
     client
         .command(
             "turn.create_pair",
@@ -598,13 +640,17 @@ fn queue_drain_recovers_lost_response_takeover_and_legacy_old_command_on_every_b
                 None,
             )
             .unwrap();
-        let (lost_scope, has_row_identity) = queue_row_instance_scope(&leased, conv_lost);
+        let lost_row = super::queue_row_scope::row_scope(&leased, conv_lost);
         assert!(
-            has_row_identity,
+            lost_row.row_instance_id.is_some(),
             "{backend:?}: new rows must carry a persisted identity: {leased}"
         );
-        let lost_command_id =
-            queue_row_drain_command_id(OWNER, conv_lost, "row-id:lost", &lost_scope);
+        let lost_command_id = super::queue_row_scope::scoped_drain_command_id(
+            OWNER,
+            conv_lost,
+            "row-id:lost",
+            &lost_row,
+        );
         let lost_pair = manual_create_pair(
             &client,
             conv_lost,
@@ -694,96 +740,495 @@ fn queue_drain_recovers_lost_response_takeover_and_legacy_old_command_on_every_b
         );
         assert_eq!(assistant_turns(&client, conv_timeout).len(), 1);
 
-        // 3. Pre-upgrade row with no persisted identity whose old command
-        // already committed a Turn pair but lost its response.
+        // 3. Pre-upgrade rows with no persisted identity: atomic first-dequeue
+        // assignment, committed-lost-response replay, cross-cycle non-swallow,
+        // unprovable ambiguity preservation, same-ms same-field isolation, and
+        // mixed old/new writers.
         if matches!(backend, TestBackend::Sqlite) {
-            for (conv, committed) in [
-                ("conv-row-id-legacy-committed", true),
-                ("conv-row-id-legacy-fresh", false),
-            ] {
-                create_conversation(&client, conv);
-                let queue_id = format!("legacy:{conv}");
-                enqueue_fixed_row(
-                    &authority,
-                    &client,
-                    conv,
-                    &queue_id,
-                    text,
-                    tab_ms,
-                    &format!("legacy-enq-{committed}"),
-                );
+            let clear_row_identity = |queue_id: &str| {
                 authority.raw_sql(
                     "UPDATE storage_queue_items SET row_instance_id = '' WHERE id = ? AND user_id = ?",
                     &[
-                        SqlValue::Text(queue_id.clone()),
+                        SqlValue::Text(queue_id.to_owned()),
                         SqlValue::Integer(OWNER as i64),
                     ],
                 );
+            };
+            let legacy_pair = |conv: &str,
+                               queue_id: &str,
+                               created_text: &str,
+                               dequeue_cmd: &str,
+                               pair_cmd: &str|
+             -> (String, String) {
+                let leased = client
+                    .command(
+                        "queue.dequeue",
+                        json!({
+                            "user_id": OWNER,
+                            "conv_id": conv,
+                            "now_ms": now_unix_ms(),
+                            "lease_ms": 30_000,
+                        })
+                        .as_object(),
+                        Some(dequeue_cmd),
+                        None,
+                    )
+                    .unwrap();
+                let assigned = leased["rowInstanceId"]
+                    .as_str()
+                    .expect("legacy dequeue atomically assigns an identity")
+                    .to_owned();
+                assert!(
+                    assigned.starts_with("legacy:"),
+                    "{backend:?}: atomic assignment preserves legacy provenance: {leased}"
+                );
+                let payload_obj = leased["payload"].as_object().unwrap().clone();
                 let legacy_command_id = format!("queue-drain:{queue_id}");
-                let legacy_attempt = if committed {
-                    // Old drain committed `turn.create_pair` under the
-                    // legacy command ID and the response was lost.
-                    let leased = client
-                        .command(
-                            "queue.dequeue",
+                let projection = super::queue_row_scope::queued_input_projection(
+                    &payload_obj,
+                    created_text,
+                    "peer_msg",
+                    false,
+                    &legacy_command_id,
+                    leased["timestamp"].as_i64().unwrap_or(1),
+                );
+                let pair = manual_create_pair_with_projection(
+                    &client,
+                    conv,
+                    projection,
+                    &legacy_command_id,
+                    pair_cmd,
+                );
+                (
+                    assigned,
+                    pair["attempt"]["attemptId"].as_str().unwrap().to_owned(),
+                )
+            };
+            let release_lease = |queue_id: &str, command: &str| {
+                client
+                    .command(
+                        "queue.lease.release",
+                        json!({"user_id": OWNER, "queue_id": queue_id}).as_object(),
+                        Some(command),
+                        None,
+                    )
+                    .unwrap();
+            };
+
+            // 3a. Old committed pair with lost response: proven replay.
+            let conv_committed = "conv-row-id-legacy-committed";
+            create_conversation(&client, conv_committed);
+            let queue_id = "legacy-row:committed";
+            enqueue_fixed_row(
+                &authority,
+                &client,
+                conv_committed,
+                queue_id,
+                text,
+                tab_ms,
+                "legacy-committed-enqueue",
+            );
+            clear_row_identity(queue_id);
+            thread::sleep(Duration::from_millis(3));
+            let (assigned, legacy_attempt_id) = legacy_pair(
+                conv_committed,
+                queue_id,
+                text,
+                "legacy-committed-dequeue",
+                "legacy-committed-pair",
+            );
+            assert!(assigned.starts_with("legacy:"));
+            release_lease(queue_id, "legacy-committed-release");
+            assert_eq!(
+                drain_next_queued_turn(&ctx, conv_committed, &Map::new()),
+                QueueDrainOutcome::Dispatched,
+                "{backend:?}: proven legacy commit replays and finalizes"
+            );
+            assert!(queue_rows(&client, conv_committed).is_empty());
+            let committed_turns = assistant_turns(&client, conv_committed);
+            assert_eq!(committed_turns.len(), 1, "{committed_turns:?}");
+            assert_eq!(
+                committed_turns[0]["currentAttemptId"],
+                json!(legacy_attempt_id)
+            );
+            assert_eq!(
+                drain_next_queued_turn(&ctx, conv_committed, &Map::new()),
+                QueueDrainOutcome::Empty
+            );
+            assert_eq!(assistant_turns(&client, conv_committed).len(), 1);
+
+            // 3b. Pre-identity row with no old attempt: new scoped Turn.
+            let conv_fresh = "conv-row-id-legacy-fresh";
+            create_conversation(&client, conv_fresh);
+            let fresh_queue = "legacy-row:fresh";
+            enqueue_fixed_row(
+                &authority,
+                &client,
+                conv_fresh,
+                fresh_queue,
+                text,
+                tab_ms,
+                "legacy-fresh-enqueue",
+            );
+            clear_row_identity(fresh_queue);
+            let leased_fresh = client
+                .command(
+                    "queue.dequeue",
+                    json!({
+                        "user_id": OWNER,
+                        "conv_id": conv_fresh,
+                        "now_ms": now_unix_ms(),
+                        "lease_ms": 30_000,
+                    })
+                    .as_object(),
+                    Some("legacy-fresh-dequeue"),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                leased_fresh["rowInstanceId"]
+                    .as_str()
+                    .map(tofu_contracts::queue_row_identity::is_legacy_row_instance),
+                Some(true),
+                "{leased_fresh}"
+            );
+            release_lease(fresh_queue, "legacy-fresh-release");
+            assert_eq!(
+                drain_next_queued_turn(&ctx, conv_fresh, &Map::new()),
+                QueueDrainOutcome::Dispatched
+            );
+            assert!(queue_rows(&client, conv_fresh).is_empty());
+            assert_eq!(assistant_turns(&client, conv_fresh).len(), 1);
+
+            // 3c. Cross-cycle new row must not be swallowed by the previous
+            // cycle's legacy attempt: old finalize receipt proves a prior row.
+            let conv_cycle = "conv-row-id-legacy-cycle";
+            create_conversation(&client, conv_cycle);
+            let cycle_queue = "legacy-row:cycle";
+            enqueue_fixed_row(
+                &authority,
+                &client,
+                conv_cycle,
+                cycle_queue,
+                text,
+                tab_ms,
+                "legacy-cycle-a-enqueue",
+            );
+            clear_row_identity(cycle_queue);
+            thread::sleep(Duration::from_millis(3));
+            let (_assigned_a, attempt_a) = legacy_pair(
+                conv_cycle,
+                cycle_queue,
+                text,
+                "legacy-cycle-a-dequeue",
+                "legacy-cycle-a-pair",
+            );
+            client
+                .command(
+                    "queue.finalize",
+                    json!({
+                        "user_id": OWNER,
+                        "conv_id": conv_cycle,
+                        "queue_id": cycle_queue,
+                    })
+                    .as_object(),
+                    Some(&format!("queue-finalize:{cycle_queue}")),
+                    None,
+                )
+                .unwrap();
+            let turns_a = assistant_turns(&client, conv_cycle);
+            assert_eq!(turns_a.len(), 1);
+            settle_assistant_turn(&client, conv_cycle, &turns_a[0]);
+            thread::sleep(Duration::from_millis(3));
+            let cycle_b_time = now_unix_ms() as i64;
+            enqueue_fixed_row(
+                &authority,
+                &client,
+                conv_cycle,
+                cycle_queue,
+                text,
+                cycle_b_time,
+                "legacy-cycle-b-enqueue",
+            );
+            clear_row_identity(cycle_queue);
+            assert_eq!(
+                drain_next_queued_turn(&ctx, conv_cycle, &Map::new()),
+                QueueDrainOutcome::Dispatched,
+                "{backend:?}: cross-cycle row creates its own Turn"
+            );
+            assert!(queue_rows(&client, conv_cycle).is_empty());
+            let cycle_turns = assistant_turns(&client, conv_cycle);
+            assert_eq!(cycle_turns.len(), 2, "{cycle_turns:?}");
+            assert_ne!(
+                cycle_turns
+                    .iter()
+                    .map(|turn| turn["currentAttemptId"].clone())
+                    .collect::<Vec<_>>(),
+                vec![json!(attempt_a.clone())],
+                "new row must not replay previous attempt"
+            );
+
+            // 3d. Cross-cycle through removal without a finalize receipt: an
+            // older attempt predates the new row's timestamp and is not reused.
+            let conv_removed = "conv-row-id-legacy-removed";
+            create_conversation(&client, conv_removed);
+            let removed_queue = "legacy-row:removed";
+            enqueue_fixed_row(
+                &authority,
+                &client,
+                conv_removed,
+                removed_queue,
+                text,
+                tab_ms,
+                "legacy-removed-a-enqueue",
+            );
+            clear_row_identity(removed_queue);
+            thread::sleep(Duration::from_millis(3));
+            let (_assigned_r, attempt_r) = legacy_pair(
+                conv_removed,
+                removed_queue,
+                text,
+                "legacy-removed-a-dequeue",
+                "legacy-removed-a-pair",
+            );
+            let turns_r = assistant_turns(&client, conv_removed);
+            settle_assistant_turn(&client, conv_removed, &turns_r[0]);
+            let attempt_r_created = turns_r[0]["currentAttemptId"]
+                .as_str()
+                .and_then(|_| {
+                    client
+                        .query(
+                            "turn.attempt.get",
                             json!({
                                 "user_id": OWNER,
-                                "conv_id": conv,
-                                "now_ms": now_unix_ms(),
-                                "lease_ms": 30_000,
+                                "conversation_id": conv_removed,
+                                "command_id": format!("queue-drain:{removed_queue}"),
                             })
                             .as_object(),
-                            Some(&format!("legacy-manual-dequeue-{conv}")),
+                            None,
                             None,
                         )
-                        .unwrap();
-                    assert!(
-                        leased.get("rowInstanceId").is_none(),
-                        "{backend:?}: legacy row must stay identityless: {leased}"
-                    );
-                    let pair = manual_create_pair(
-                        &client,
-                        conv,
-                        text,
-                        &legacy_command_id,
-                        &format!("legacy-old-pair-{conv}"),
-                    );
-                    client
-                        .command(
-                            "queue.lease.release",
-                            json!({"user_id": OWNER, "queue_id": queue_id}).as_object(),
-                            Some(&format!("legacy-release-{conv}")),
-                            None,
-                        )
-                        .unwrap();
-                    Some(pair["attempt"]["attemptId"].as_str().unwrap().to_owned())
-                } else {
-                    None
-                };
-                assert_eq!(
-                    drain_next_queued_turn(&ctx, conv, &Map::new()),
-                    QueueDrainOutcome::Dispatched,
-                    "{backend:?}: legacy row drains without duplicating its Turn"
-                );
-                assert!(
-                    queue_rows(&client, conv).is_empty(),
-                    "{backend:?}: legacy row must finalize"
-                );
-                let legacy_turns = assistant_turns(&client, conv);
-                assert_eq!(legacy_turns.len(), 1, "{backend:?}: {legacy_turns:?}");
-                if let Some(attempt_id) = legacy_attempt {
-                    assert_eq!(
-                        legacy_turns[0]["currentAttemptId"],
-                        json!(attempt_id),
-                        "{backend:?}: old committed attempt must replay, not duplicate"
-                    );
-                }
-                assert_eq!(
-                    drain_next_queued_turn(&ctx, conv, &Map::new()),
-                    QueueDrainOutcome::Empty
-                );
-                assert_eq!(assistant_turns(&client, conv).len(), 1);
-            }
+                        .ok()
+                        .and_then(|attempt| attempt["createdAt"].as_i64())
+                })
+                .expect("old attempt creation time");
+            client
+                .command(
+                    "queue.remove",
+                    json!({
+                        "user_id": OWNER,
+                        "conv_id": conv_removed,
+                        "queue_id": removed_queue,
+                    })
+                    .as_object(),
+                    Some("legacy-removed-a-remove"),
+                    None,
+                )
+                .unwrap();
+            thread::sleep(Duration::from_millis(3));
+            enqueue_fixed_row(
+                &authority,
+                &client,
+                conv_removed,
+                removed_queue,
+                text,
+                attempt_r_created + 2,
+                "legacy-removed-b-enqueue",
+            );
+            clear_row_identity(removed_queue);
+            assert_eq!(
+                drain_next_queued_turn(&ctx, conv_removed, &Map::new()),
+                QueueDrainOutcome::Dispatched,
+                "{backend:?}: predating attempt does not swallow the new row"
+            );
+            assert!(queue_rows(&client, conv_removed).is_empty());
+            let removed_turns = assistant_turns(&client, conv_removed);
+            assert_eq!(removed_turns.len(), 2, "{removed_turns:?}");
+            assert!(
+                removed_turns
+                    .iter()
+                    .any(|turn| turn["currentAttemptId"] == json!(attempt_r)),
+                "previous turn remains"
+            );
+            assert!(
+                removed_turns
+                    .iter()
+                    .any(|turn| turn["currentAttemptId"] != json!(attempt_r)),
+                "new turn must use a fresh attempt"
+            );
+
+            // 3e. Same-ms identical legacy row whose old attempt timestamp
+            // matches the row timestamp is unprovable: preserve and report.
+            let conv_ambiguous = "conv-row-id-legacy-ambiguous";
+            create_conversation(&client, conv_ambiguous);
+            let ambiguous_queue = "legacy-row:ambiguous";
+            enqueue_fixed_row(
+                &authority,
+                &client,
+                conv_ambiguous,
+                ambiguous_queue,
+                text,
+                tab_ms,
+                "legacy-ambiguous-a-enqueue",
+            );
+            clear_row_identity(ambiguous_queue);
+            thread::sleep(Duration::from_millis(3));
+            let (_assigned_amb, attempt_amb) = legacy_pair(
+                conv_ambiguous,
+                ambiguous_queue,
+                text,
+                "legacy-ambiguous-a-dequeue",
+                "legacy-ambiguous-a-pair",
+            );
+            let turns_amb = assistant_turns(&client, conv_ambiguous);
+            settle_assistant_turn(&client, conv_ambiguous, &turns_amb[0]);
+            let attempt_amb_created = client
+                .query(
+                    "turn.attempt.get",
+                    json!({
+                        "user_id": OWNER,
+                        "conversation_id": conv_ambiguous,
+                        "command_id": format!("queue-drain:{ambiguous_queue}"),
+                    })
+                    .as_object(),
+                    None,
+                    None,
+                )
+                .unwrap()["createdAt"]
+                .as_i64()
+                .unwrap();
+            client
+                .command(
+                    "queue.remove",
+                    json!({
+                        "user_id": OWNER,
+                        "conv_id": conv_ambiguous,
+                        "queue_id": ambiguous_queue,
+                    })
+                    .as_object(),
+                    Some("legacy-ambiguous-a-remove"),
+                    None,
+                )
+                .unwrap();
+            enqueue_fixed_row(
+                &authority,
+                &client,
+                conv_ambiguous,
+                ambiguous_queue,
+                text,
+                attempt_amb_created,
+                "legacy-ambiguous-b-enqueue",
+            );
+            clear_row_identity(ambiguous_queue);
+            assert_eq!(
+                drain_next_queued_turn(&ctx, conv_ambiguous, &Map::new()),
+                QueueDrainOutcome::Failed,
+                "{backend:?}: unprovable legacy ownership preserves the row"
+            );
+            assert_eq!(
+                queue_rows(&client, conv_ambiguous).len(),
+                1,
+                "{backend:?}: preserved row must remain queued"
+            );
+            assert_eq!(
+                assistant_turns(&client, conv_ambiguous).len(),
+                1,
+                "{backend:?}: ambiguous probe must neither replay nor duplicate"
+            );
+            assert_eq!(
+                drain_next_queued_turn(&ctx, conv_ambiguous, &Map::new()),
+                QueueDrainOutcome::Failed,
+                "{backend:?}: persisted legacy provenance keeps the row unprovable across retries"
+            );
+            assert_eq!(queue_rows(&client, conv_ambiguous).len(), 1);
+
+            // 3f. Same-ms same-field legacy rows each receive distinct
+            // persisted legacy identities and never collide on Turn/finalize.
+            let conv_same = "conv-row-id-legacy-same-ms";
+            create_conversation(&client, conv_same);
+            let same_queue = "legacy-row:same-ms";
+            enqueue_fixed_row(
+                &authority,
+                &client,
+                conv_same,
+                same_queue,
+                text,
+                tab_ms,
+                "legacy-same-a-enqueue",
+            );
+            clear_row_identity(same_queue);
+            assert_eq!(
+                drain_next_queued_turn(&ctx, conv_same, &Map::new()),
+                QueueDrainOutcome::Dispatched
+            );
+            let same_turns_a = assistant_turns(&client, conv_same);
+            settle_assistant_turn(&client, conv_same, &same_turns_a[0]);
+            enqueue_fixed_row(
+                &authority,
+                &client,
+                conv_same,
+                same_queue,
+                text,
+                tab_ms,
+                "legacy-same-b-enqueue",
+            );
+            clear_row_identity(same_queue);
+            assert_eq!(
+                drain_next_queued_turn(&ctx, conv_same, &Map::new()),
+                QueueDrainOutcome::Dispatched,
+                "{backend:?}: second same-ms legacy row drains its own Turn"
+            );
+            assert!(queue_rows(&client, conv_same).is_empty());
+            let same_turns = assistant_turns(&client, conv_same);
+            assert_eq!(same_turns.len(), 2, "{same_turns:?}");
+            assert_ne!(
+                same_turns[0]["currentAttemptId"],
+                same_turns[1]["currentAttemptId"]
+            );
+
+            // 3g. Mixed old/new writers in one conversation.
+            let conv_mixed = "conv-row-id-mixed";
+            create_conversation(&client, conv_mixed);
+            enqueue_fixed_row(
+                &authority,
+                &client,
+                conv_mixed,
+                "mixed:new-writer",
+                text,
+                tab_ms,
+                "mixed-new-enqueue",
+            );
+            enqueue_fixed_row(
+                &authority,
+                &client,
+                conv_mixed,
+                "mixed:old-writer",
+                text,
+                tab_ms,
+                "mixed-old-enqueue",
+            );
+            clear_row_identity("mixed:old-writer");
+            let rows = queue_rows(&client, conv_mixed);
+            assert!(
+                rows.iter().any(|row| row["queueId"] == "mixed:new-writer"
+                    && !tofu_contracts::queue_row_identity::is_legacy_row_instance(
+                        row["rowInstanceId"].as_str().unwrap_or("")
+                    )),
+                "new writer row exposes persisted identity: {rows:?}"
+            );
+            assert_eq!(
+                drain_next_queued_turn(&ctx, conv_mixed, &Map::new()),
+                QueueDrainOutcome::Dispatched
+            );
+            let mixed_first = assistant_turns(&client, conv_mixed);
+            settle_assistant_turn(&client, conv_mixed, &mixed_first[0]);
+            assert_eq!(
+                drain_next_queued_turn(&ctx, conv_mixed, &Map::new()),
+                QueueDrainOutcome::Dispatched
+            );
+            assert!(queue_rows(&client, conv_mixed).is_empty());
+            assert_eq!(assistant_turns(&client, conv_mixed).len(), 2);
+            let _ = attempt_amb;
         }
         drop(ctx);
         drop(client);

@@ -261,6 +261,31 @@ pub(crate) fn conflict_kind(error: &io::Error) -> Option<TurnConflictKind> {
         .copied()
 }
 
+/// Public presentation identity of one stored Turn, with the same `turnId`
+/// fallback used by public Turn producers for legacy rows.
+pub(crate) fn turn_presentation_id(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    turn_id: &str,
+) -> io::Result<Option<String>> {
+    let Some(value) = metadata_read::get_value(database, transaction, conversation_id, turn_id)?
+    else {
+        return Ok(None);
+    };
+    Ok(value
+        .get("presentationId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            value
+                .get("turnId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        }))
+}
+
 pub(crate) struct AppendSettledRequest {
     pub conversation_id: String,
     pub actor: String,
@@ -332,6 +357,8 @@ pub struct QueueTransitionRequest {
     pub conversation_id: String,
     pub queue_id: String,
     pub committed_at_ms: u64,
+    pub expected_row_instance_id: Option<String>,
+    pub expected_attempt_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]

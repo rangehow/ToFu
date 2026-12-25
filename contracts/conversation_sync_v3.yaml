@@ -353,6 +353,15 @@ paths:
       parameters:
         - $ref: '#/components/parameters/ConversationId'
         - $ref: '#/components/parameters/QueueId'
+        - name: rowInstanceId
+          in: query
+          required: false
+          description: >-
+            Expected durable row-instance identity from the snapshot. The storage
+            command atomically validates it against the current row so a stale
+            cancel never removes or reports success for a replacement row; the
+            dispatch command receipt is isolated per supplied identity.
+          schema: {type: string, minLength: 1, maxLength: 512}
       responses:
         '200':
           description: Idempotently removed pending background result delivery or one not-yet-running queued Turn pair.
@@ -2833,6 +2842,21 @@ components:
         # waits for the next turn. Lets every queue surface explain WHY this
         # item is queued instead of injected mid-reply.
         steerFallback: {type: boolean}
+        rowInstanceId:
+          type: string
+          description: >-
+            Persisted durable identity of this queue-row instance. Deterministic
+            queue IDs are reused across cycles; this opaque identity distinguishes
+            same-millisecond, same-field rows. Omitted for pre-identity rows until
+            their first atomic dequeue assignment (legacy-assigned identities
+            carry the durable `legacy:` provenance prefix).
+        drainPresentationId:
+          type: string
+          description: >-
+            Authoritative complete presentationId (including long caller command
+            IDs, never truncated) of the input Turn this queued row drains into;
+            for an already materialized Turn pair this is the stored input Turn's
+            presentationId. Omitted when no authoritative identity exists yet.
         backgroundCommand:
           $ref: '#/components/schemas/BackgroundCommandCompletion'
     BackgroundCommandCompletion:

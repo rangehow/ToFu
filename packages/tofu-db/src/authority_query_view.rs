@@ -158,13 +158,14 @@ impl PublishedQueryView {
         Some(result.map(|entities| options.build(entities)))
     }
     /// Runs `f` against a strictly non-blocking, zero-pin, cache-only replica
-    /// of the current acknowledged snapshot. Returns `None` on any contention,
-    /// health uncertainty, or if `f` declines (e.g. cold page miss).
+    /// of the current acknowledged snapshot without holding `options` or
+    /// `entities.state` read locks across `f`. Returns `None` on any
+    /// contention, health uncertainty, or if `f` declines (e.g. cold page miss).
     pub(crate) fn try_with_cache_only<T>(
         &self,
         f: impl FnOnce(crate::entity::EntitySnapshot, AuthorityDatabase) -> Option<T>,
     ) -> Option<T> {
-        let options = self.options.try_read().ok()?;
+        let options = self.options.try_read().ok()?.clone();
         self.entities
             .with_healthy_cache_only(|snapshot, entities| f(snapshot, options.build(entities)))
     }

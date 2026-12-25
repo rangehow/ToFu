@@ -200,52 +200,114 @@ impl LazyCompactionSpec {
                 ordered_models.push(model_id);
             }
         }
+        let q = json!({
+            "owner_user_id": self.identity.owner_user_id,
+            "tenant_id": tenant,
+        });
+        let authority_doc = self
+            .client
+            .query("model_routing.get", q.as_object(), None, None)
+            .ok()
+            .and_then(|row| row.get("document").cloned());
+        let main_market_price: Option<f64> =
+            tofu_core_rs::engine::cost::lookup_model_pricing(&self.model, None)
+                .map(|p| 0.85 * p.input_per_million + 0.15 * p.output_per_million)
+                .filter(|&p| p > 0.0)
+                .or_else(|| {
+                    let doc = authority_doc.as_ref()?;
+                    let models = doc.get("models").and_then(Value::as_array)?;
+                    let m = models.iter().find(|m| {
+                        m.get("model_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|mid| {
+                                mid == self.model || self.model.ends_with(&format!("/{mid}"))
+                            })
+                    })?;
+                    tofu_model_routing::capability_rank::extract_weighted_usd_price(
+                        None,
+                        m.as_object(),
+                    )
+                    .filter(|&p| p > 0.0)
+                });
+        let main_is_cheap_tagged = authority_doc
+            .as_ref()
+            .and_then(|doc| doc.get("models").and_then(Value::as_array))
+            .is_some_and(|models| {
+                models.iter().any(|m| {
+                    m.get("model_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|mid| {
+                            mid == self.model || self.model.ends_with(&format!("/{mid}"))
+                        })
+                        && m.get("capabilities")
+                            .and_then(Value::as_array)
+                            .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some("cheap")))
+                })
+            });
+        let main_is_expensive_flagship = main_market_price.is_some() && !main_is_cheap_tagged;
+
         let (summary_model, fallback_models, summary_provider): (
             String,
             Vec<String>,
             Arc<dyn tofu_core_rs::engine::ports::ProviderPort>,
         ) = if let Some(first_model) = ordered_models.first().cloned() {
-            let q = json!({
-                "owner_user_id": self.identity.owner_user_id,
-                "tenant_id": tenant,
-            });
-            if let Ok(row) = self
-                .client
-                .query("model_routing.get", q.as_object(), None, None)
-            {
-                if let Some(doc) = row.get("document") {
-                    let mut extra =
-                        tofu_core_rs::engine::supply_broker::resolve_healthy_fallback_models(
-                            &resolver,
-                            doc,
-                            self.identity.owner_user_id,
-                            &tenant,
-                            &first_model,
-                            "",
-                            None,
-                            true,
-                            vec!["text".to_owned()],
-                            2048,
-                            &circuit_breaker,
-                        );
-                    for fb in &mut extra {
-                        for target in &mut fb.targets {
-                            target.max_tokens =
-                                tofu_core_rs::engine::ledger_runtime::compaction_target_max_tokens(
-                                    Some(target.max_tokens),
-                                    target.inference_profile.as_ref(),
-                                );
-                        }
-                    }
-                    // Keep the flagship main model strictly after every cheaper
-                    // healthy candidate.
-                    extra.sort_by_key(|fb| usize::from(fb.model_id == self.model));
-                    let added = tofu_core_rs::engine::supply_broker::extend_routes_with_fallbacks(
-                        &mut routes_map,
-                        extra,
+            if let Some(doc) = authority_doc.as_ref() {
+                let mut extra =
+                    tofu_core_rs::engine::supply_broker::resolve_healthy_fallback_models(
+                        &resolver,
+                        doc,
+                        self.identity.owner_user_id,
+                        &tenant,
+                        &first_model,
+                        "",
+                        None,
+                        true,
+                        vec!["text".to_owned()],
+                        2048,
+                        &circuit_breaker,
                     );
-                    ordered_models.extend(added);
+                // Enforce strict savings ceiling on extra compaction fallbacks
+                // so a cheap/flash worker never upgrades compaction onto a
+                // flagship subscription route (e.g. `oauth_codex` `gpt-6.3-astra`).
+                if let Some(main_p) = main_market_price {
+                    extra.retain(|fb| {
+                        if fb.model_id == self.model {
+                            return false;
+                        }
+                        let fb_price =
+                            tofu_core_rs::engine::cost::lookup_model_pricing(&fb.model_id, None)
+                                .map(|p| 0.85 * p.input_per_million + 0.15 * p.output_per_million)
+                                .filter(|&p| p > 0.0)
+                                .or_else(|| {
+                                    let models = doc.get("models").and_then(Value::as_array)?;
+                                    let m = models.iter().find(|m| {
+                                        m.get("model_id").and_then(Value::as_str)
+                                            == Some(fb.model_id.as_str())
+                                    })?;
+                                    tofu_model_routing::capability_rank::extract_weighted_usd_price(
+                                        None,
+                                        m.as_object(),
+                                    )
+                                });
+                        fb_price.is_some_and(|p| p < main_p)
+                    });
+                } else {
+                    extra.retain(|fb| fb.model_id != self.model);
                 }
+                for fb in &mut extra {
+                    for target in &mut fb.targets {
+                        target.max_tokens =
+                            tofu_core_rs::engine::ledger_runtime::compaction_target_max_tokens(
+                                Some(target.max_tokens),
+                                target.inference_profile.as_ref(),
+                            );
+                    }
+                }
+                let added = tofu_core_rs::engine::supply_broker::extend_routes_with_fallbacks(
+                    &mut routes_map,
+                    extra,
+                );
+                ordered_models.extend(added);
             }
             let fallbacks: Vec<String> = ordered_models.into_iter().skip(1).collect();
             let transport = network.transport;
@@ -276,6 +338,12 @@ impl LazyCompactionSpec {
                     lazy_fallback_routes: None,
                 }),
             )
+        } else if main_is_expensive_flagship && self.explicit_model.is_none() {
+            // Never self-compact a flagship model (e.g. `gpt-6.3-astra`) at 0%
+            // cache hit when no healthy strictly-cheaper summarizer exists;
+            // returning `None` lets the unified ledger seal episodes via its
+            // zero-cost deterministic path (`fallback_deterministic: true`).
+            return None;
         } else {
             // Fall back to the task's own already-admitted route, stripping
             // tools and reasoning/thinking effort so JSON sealing never

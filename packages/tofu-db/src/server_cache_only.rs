@@ -21,6 +21,8 @@ pub(super) enum CacheOnlyFastPathOutcome {
     Fallback(TransactionIr),
 }
 
+/// Hot published reads eligible for the LAT-1.4 zero-pin cache-only fast path.
+/// `turn.sync.snapshot` is excluded because it structurally reads external blobs.
 fn is_cache_only_candidate(operation: &str) -> bool {
     matches!(
         operation,
@@ -31,7 +33,6 @@ fn is_cache_only_candidate(operation: &str) -> bool {
             | "conversation.list"
             | "turn.get"
             | "turn.revision"
-            | "turn.sync.snapshot"
             | "attempt.get"
     )
 }
@@ -52,9 +53,8 @@ pub(super) fn try_cache_only_query(
     if !is_cache_only_candidate(admitted.operation.name) {
         return None;
     }
-    // Compile once outside `PublishedEntityReads::state.read()` so JSON parsing
-    // never extends the publication read-guard hold and cold misses never pay
-    // a second compile on the pinned fallback.
+    // Compile once before speculative cache-only execution so cold misses reuse
+    // the compiled `TransactionIr` on the pinned fallback without re-parsing JSON.
     let ir = match crate::semantic_executor::compile_admitted_query_once(admitted, now_unix_ms) {
         Ok(ir) => ir,
         Err(error) => {
@@ -271,7 +271,8 @@ mod tests {
         );
 
         // 3. Direct session.dispatch_admitted against a cache-only replica that misses
-        //    must still report conflict on the response but emit ZERO request_error logs.
+        //    must classify as typed CacheOnlyMiss (STATUS_UNAVAILABLE, never conflict)
+        //    and emit ZERO request_error logs.
         let direct_admitted = session.admit(&get_inline, 5_000).unwrap();
         let direct_missed = view.try_with_cache_only(|_, mut replica| {
             let response = session.dispatch_admitted(
@@ -281,7 +282,8 @@ mod tests {
                 AuthorityGarbageCollectionBudget::conservative(),
             );
             assert!(replica.cache_only_missed());
-            assert_eq!(response.status, STATUS_CONFLICT);
+            assert_eq!(response.status, STATUS_UNAVAILABLE);
+            assert_eq!(response.error_code.as_deref(), Some("database_unavailable"));
             Some(())
         });
         assert_eq!(direct_missed, Some(()));
@@ -323,8 +325,8 @@ mod tests {
         );
         assert!(protocol_errors[0].message.contains("operation=record.get"));
 
-        // 5. Real conflict error (version conflict on record.put) MUST STILL emit
-        //    exactly ONE request_error log.
+        // 5. Expected optimistic CAS conflict (version conflict on record.put)
+        //    logs calmly at info under request_cas_conflict (zero request_error).
         let mut stale_put = request(
             "record.put",
             11,
@@ -350,18 +352,62 @@ mod tests {
             panic!("conflict put disconnected")
         };
         assert_eq!(conflict_resp.status, STATUS_CONFLICT);
-        let conflict_errors: Vec<_> = capture
-            .take()
-            .into_iter()
+        let cas_logs = capture.take();
+        let cas_errors: Vec<_> = cas_logs
+            .iter()
             .filter(|entry| entry.target == "request_error")
             .collect();
-        assert_eq!(
-            conflict_errors.len(),
-            1,
-            "real conflict error must emit exactly one request_error log, got: {conflict_errors:?}"
+        assert!(
+            cas_errors.is_empty(),
+            "expected CAS conflict must log at request_cas_conflict instead of request_error, got: {cas_errors:?}"
         );
-        assert!(conflict_errors[0]
-            .message
-            .contains("code=database_conflict"));
+        let cas_infos: Vec<_> = cas_logs
+            .iter()
+            .filter(|entry| entry.level == "info" && entry.target == "request_cas_conflict")
+            .collect();
+        assert_eq!(
+            cas_infos.len(),
+            1,
+            "expected CAS conflict must emit exactly one request_cas_conflict info log, got: {cas_logs:?}"
+        );
+        assert!(cas_infos[0].message.contains("code=database_conflict"));
+
+        // 6. Real non-CAS conflict (reusing a committed command_id with a different
+        //    payload) MUST STILL emit exactly ONE request_error log.
+        let mut reused_cmd_put = request(
+            "record.put",
+            11,
+            json!({
+                "user_id": 11,
+                "namespace": "cache.only.log",
+                "key": "inline",
+                "value": {"kind": "different-payload"}
+            }),
+        );
+        reused_cmd_put.command_id = Some("cache-only-log-inline".to_owned());
+        let RequestDispatch::Responded(reused_resp) = dispatch_one_request(
+            &stores,
+            &session,
+            &reused_cmd_put,
+            false,
+            5_000,
+            &mut || 5_000,
+            &mut || true,
+        )
+        .unwrap() else {
+            panic!("reused command put disconnected")
+        };
+        assert_eq!(reused_resp.status, STATUS_CONFLICT);
+        let reused_errors: Vec<_> = capture
+            .take()
+            .into_iter()
+            .filter(|entry| entry.level == "error" && entry.target == "request_error")
+            .collect();
+        assert_eq!(
+            reused_errors.len(),
+            1,
+            "real non-CAS conflict must emit exactly one request_error log, got: {reused_errors:?}"
+        );
+        assert!(reused_errors[0].message.contains("code=database_conflict"));
     }
 }

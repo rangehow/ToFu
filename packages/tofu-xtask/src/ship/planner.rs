@@ -234,6 +234,31 @@ pub(super) fn is_workspace_manifest_path(rel: &str) -> bool {
     rel == "Cargo.toml" || rel == "Cargo.lock" || rel.starts_with(".cargo/") || rel == "VERSION"
 }
 
+/// Non-crate assets (under `lib/`, `frontend/`, or `static/`) embedded directly
+/// into Rust binaries via `include_str!` / `include_bytes!`. Any change here
+/// must invalidate the exact consuming workspace crates so `make ship` never
+/// emits a false `NoOp` or `FrontendOnly`.
+pub(super) fn compiled_in_lib_crates(rel: &str) -> &'static [&'static str] {
+    if rel.starts_with("lib/model_info/data/") {
+        &["tofu-front-host"]
+    } else if rel == "lib/model_info/media_model_facts.json" {
+        &["tofu-media-studio", "tofu-model-routing"]
+    } else if rel.starts_with("lib/model_info/") {
+        &["tofu-front-host", "tofu-media-studio", "tofu-model-routing"]
+    } else if rel.starts_with("lib/motion_video/") {
+        &["tofu-media-studio"]
+    } else if rel == "frontend/src/i18n/languages.json" {
+        &["tofu-contracts"]
+    } else if rel == "frontend/src/application-shell/trading-replays.html"
+        || rel == "static/icons/tofu-welcome.svg"
+        || rel == "static/icons/tofu.ico"
+    {
+        &["tofu-front-host"]
+    } else {
+        &[]
+    }
+}
+
 pub(crate) fn compute_ship_plan(
     graph: &WorkspaceGraph,
     changed_files: &[String],
@@ -309,6 +334,13 @@ pub(crate) fn compute_ship_plan(
                 continue;
             }
             if is_doc_or_integration_test_only(rel) {
+                continue;
+            }
+            let embedded_consumers = compiled_in_lib_crates(rel);
+            if !embedded_consumers.is_empty() {
+                for consumer in embedded_consumers {
+                    touched_crates.insert((*consumer).to_owned());
+                }
                 continue;
             }
             if let Some(owner) = graph.owner_of(rel) {
@@ -418,17 +450,16 @@ pub(crate) fn compute_ship_plan(
     } else if build.any_rust() {
         ShipMode::Incremental
     } else if !slot_matches_live {
-        // Live server is down or serving a different binary than current slot -> republish/restart.
+        // Live server is down or serving a different binary than current slot ->
+        // ALWAYS republish/restart through Incremental (never ReverifyOnly, which
+        // runs in place without restarting or confirming live binary digests).
         build.server = !live.has_slot_server;
         if build.server {
             build.engine = true;
         }
-        reasons.push("live server does not match current release slot".into());
-        if build.any_rust() || build.frontend {
-            ShipMode::Incremental
-        } else {
-            ShipMode::ReverifyOnly
-        }
+        reasons
+            .push("live server does not match current release slot -> republish & restart".into());
+        ShipMode::Incremental
     } else if build.frontend {
         if reasons.is_empty() {
             reasons.push("only frontend files changed -> zero-downtime frontend refresh".into());

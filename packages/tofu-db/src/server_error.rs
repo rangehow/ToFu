@@ -68,7 +68,8 @@ pub(super) fn error_response_with_logging(
                 SemanticExecutionError::Integrity(_) => STATUS_INTEGRITY_FAILURE,
                 SemanticExecutionError::Internal(_) => STATUS_INTERNAL,
                 SemanticExecutionError::StorageUnavailable
-                | SemanticExecutionError::StorageFull => STATUS_UNAVAILABLE,
+                | SemanticExecutionError::StorageFull
+                | SemanticExecutionError::CacheOnlyMiss => STATUS_UNAVAILABLE,
                 SemanticExecutionError::PayloadTooLarge
                 | SemanticExecutionError::ResourceExhausted(_)
                 | SemanticExecutionError::ResourceBound(_)
@@ -119,13 +120,21 @@ pub(super) fn error_response_with_logging(
             }
             _ => String::new(),
         };
-        crate::engine_log::error(
-            "request_error",
-            &format!(
-                "operation={} code={} retryable={} correlation_id={} message={}{}",
-                request.operation, code, retryable, correlation_id, error_message, resource_reason
-            ),
+        let log_line = format!(
+            "operation={} code={} retryable={} correlation_id={} message={}{}",
+            request.operation, code, retryable, correlation_id, error_message, resource_reason
         );
+        let expected_optimistic_cas = matches!(
+            &error,
+            SessionDispatchError::Execution(SemanticExecutionError::ConflictFence(
+                "StaleCasRejected" | crate::semantic_executor::VERSION_CONFLICT
+            ))
+        );
+        if expected_optimistic_cas {
+            crate::engine_log::info("request_cas_conflict", &log_line);
+        } else {
+            crate::engine_log::error("request_error", &log_line);
+        }
     }
     Response {
         correlation_id: request.correlation_id,

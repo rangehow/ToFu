@@ -18,12 +18,13 @@ fn json_object(value: Value) -> OpResult<Payload> {
     }
 }
 
-fn lock_records_sorted(session: &Session<'_>, mut keys: Vec<String>) {
+fn lock_records_sorted(session: &Session<'_>, mut keys: Vec<String>) -> OpResult<()> {
     keys.sort();
     keys.dedup();
     for key in keys {
-        session.lock_key("record", &key);
+        session.lock_key("record", &key)?;
     }
+    Ok(())
 }
 
 pub(crate) fn redeem(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -50,7 +51,7 @@ pub(crate) fn redeem(session: &Session<'_>, payload: &Payload) -> OpResult<Value
         record_put_owned(session, &req)
     };
     let index_key = input.index_key();
-    session.lock_key("record", &format!("{INDEX}:{index_key}"));
+    session.lock_key("record", &format!("{INDEX}:{index_key}"))?;
     let index = get(INDEX, &index_key)?;
     let Some(key) = input.indexed_pairing(owner, &index) else {
         return fail("database_conflict", "Pairing code or link is unavailable");
@@ -64,7 +65,7 @@ pub(crate) fn redeem(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     if let Some(previous) = &input.previous_node_id {
         lock_keys.push(format!("{NODES}:{owner}:{previous}"));
     }
-    lock_records_sorted(session, lock_keys);
+    lock_records_sorted(session, lock_keys)?;
     let pairing = get(RECORDS, key)?;
     let now = crate::ops::core::records::now_ms() as f64 / 1000.0;
     let Some(consumed) = input.consume(&pairing, owner, key, now) else {
@@ -163,7 +164,7 @@ pub(crate) fn authorize(session: &Session<'_>, operation: &str, payload: &Payloa
     }
     if namespace == Some(INDEX) {
         if let Some(key) = payload.get("key").and_then(Value::as_str) {
-            session.lock_key("record", &format!("{INDEX}:{key}"));
+            session.lock_key("record", &format!("{INDEX}:{key}"))?;
         }
         let index = record_get_owned(session, payload)?;
         if !index.is_null()
@@ -204,7 +205,7 @@ pub(crate) fn authorize_device_policy(session: &Session<'_>, payload: &Payload) 
         return fail("database_integrity", "Desktop node witness id is missing");
     };
     let key = format!("{owner}:{id}");
-    session.lock_key("record", &format!("{NODES}:{key}"));
+    session.lock_key("record", &format!("{NODES}:{key}"))?;
     let lookup_req = json_object(json!({"namespace":NODES,"key":key}))?;
     let row = record_get_owned(session, &lookup_req)?;
     if !allowed(&row, witness) {
@@ -286,7 +287,7 @@ fn authorize_ceiling(session: &Session<'_>, owner: u64, node_id: &str, payload: 
 fn current_policy(session: &Session<'_>, owner: u64) -> OpResult<(u64, Value)> {
     use tofu_contracts::desktop_pairing::{DEVICE_KINDS, DEVICE_POLICY};
 
-    session.lock_key("record", &format!("{DEVICE_POLICY}:{owner}"));
+    session.lock_key("record", &format!("{DEVICE_POLICY}:{owner}"))?;
     let lookup = json_object(json!({"namespace":DEVICE_POLICY, "key":owner.to_string()}))?;
     let row = record_get_owned(session, &lookup)?;
     let version = row["version"].as_u64().unwrap_or(0);
@@ -354,7 +355,7 @@ pub(crate) fn replace(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
             format!("{NODE_CREDENTIALS}:{old_key}"),
             format!("{NODE_CREDENTIALS}:{pending_key}"),
         ],
-    );
+    )?;
     let node = input.activate(owner, &get(NODES, &node_key)?, now).ok_or_else(conflict)?;
     let (policy_version, policy) = input.next_policy(owner, &get(DEVICE_POLICY, &policy_key)?).ok_or_else(conflict)?;
     let old_binding = get(NODE_CREDENTIALS, &old_key)?;

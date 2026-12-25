@@ -1044,6 +1044,7 @@ fn folder_catalog_request(folder_id: &str, limit: usize) -> CatalogPageRequest {
         before_id: String::new(),
         limit,
         settings_keys: None,
+        exclude_workers: false,
     }
 }
 
@@ -1250,4 +1251,118 @@ fn folder_index_backfills_lazily_and_tracks_moves_delete_and_restore() {
         restored_page["items"][0]["metadata"]["id"],
         Value::String("b".to_owned())
     );
+}
+
+#[test]
+fn catalog_page_exclude_workers_matches_exact_plan_across_directory_candidate_and_folder_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+
+    // Seed small owner (<= 128) where directory_catalog_page serves directly.
+    let mut tx = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+    create_foldered_fixture(&database, &mut tx, "conv-human-1", 100, None);
+    create_foldered_fixture(&database, &mut tx, "conv-human-2", 200, Some("proj-a"));
+    create_foldered_fixture(&database, &mut tx, "worker-0001", 300, Some("proj-a"));
+    create_foldered_fixture(&database, &mut tx, "worker-0002", 400, None);
+    database.commit(tx).unwrap();
+
+    let mut read = database.begin(7, 11).unwrap();
+    let req_small = CatalogPageRequest {
+        folder_id: None,
+        before_updated_at_ms: None,
+        before_id: String::new(),
+        limit: 10,
+        settings_keys: None,
+        exclude_workers: true,
+    };
+    let dir_bytes = directory_catalog_page(&database, &mut read, &req_small)
+        .unwrap()
+        .expect("small owner served by directory_catalog_page");
+    let doc_bytes = document_catalog_page(&database, &mut read, &req_small, &mut || false).unwrap();
+    assert_eq!(dir_bytes, doc_bytes);
+    let page: Value = serde_json::from_slice(&dir_bytes).unwrap();
+    assert_eq!(page["total_count"], 2);
+    assert_eq!(page["has_more"], false);
+    assert_eq!(page["items"][0]["metadata"]["id"], "conv-human-2");
+    assert_eq!(page["items"][1]["metadata"]["id"], "conv-human-1");
+
+    // Folder-scoped exclude_workers must exclude workers in the same folder.
+    let req_folder = CatalogPageRequest {
+        folder_id: Some("proj-a".to_owned()),
+        before_updated_at_ms: None,
+        before_id: String::new(),
+        limit: 10,
+        settings_keys: None,
+        exclude_workers: true,
+    };
+    let folder_bytes = folder_catalog_page(&database, &mut read, &req_folder, &mut || false)
+        .unwrap()
+        .expect("folder_catalog_page serves foldered non-workers");
+    let folder_doc_bytes =
+        document_catalog_page(&database, &mut read, &req_folder, &mut || false).unwrap();
+    assert_eq!(folder_bytes, folder_doc_bytes);
+    let folder_page: Value = serde_json::from_slice(&folder_bytes).unwrap();
+    assert_eq!(folder_page["total_count"], 1);
+    assert_eq!(folder_page["items"][0]["metadata"]["id"], "conv-human-2");
+    drop(read);
+
+    // Flood with 140 newer worker-* conversations so the 128-entry recency
+    // directory is 100% workers; exclude_workers must fall through to the
+    // compact candidate index and still return the older human conversations.
+    let mut flood = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+    for i in 0..140_u64 {
+        create_foldered_fixture(
+            &database,
+            &mut flood,
+            &format!("worker-flood-{i:04}"),
+            1_000 + i,
+            Some("proj-a"),
+        );
+    }
+    database.commit(flood).unwrap();
+
+    let mut read = database.begin(7, 11).unwrap();
+    let req_page1 = CatalogPageRequest {
+        folder_id: None,
+        before_updated_at_ms: None,
+        before_id: String::new(),
+        limit: 1,
+        settings_keys: None,
+        exclude_workers: true,
+    };
+    assert!(
+        directory_catalog_page(&database, &mut read, &req_page1)
+            .unwrap()
+            .is_none(),
+        "truncated directory must delegate exclude_workers to candidate index"
+    );
+    let cand_bytes = candidate_catalog_page(&database, &mut read, &req_page1, &mut || false)
+        .unwrap()
+        .expect("candidate_catalog_page serves flooded owner");
+    let exact_bytes =
+        document_catalog_page(&database, &mut read, &req_page1, &mut || false).unwrap();
+    assert_eq!(cand_bytes, exact_bytes);
+    let page1: Value = serde_json::from_slice(&cand_bytes).unwrap();
+    assert_eq!(page1["total_count"], 2);
+    assert_eq!(page1["has_more"], true);
+    assert_eq!(page1["items"][0]["metadata"]["id"], "conv-human-2");
+
+    // Keyset page 2 reaches conv-human-1 cleanly.
+    let req_page2 = CatalogPageRequest {
+        folder_id: None,
+        before_updated_at_ms: Some(200),
+        before_id: "conv-human-2".to_owned(),
+        limit: 10,
+        settings_keys: None,
+        exclude_workers: true,
+    };
+    let page2_bytes = catalog_page(&database, &mut read, &req_page2, &mut || false).unwrap();
+    let page2_exact =
+        document_catalog_page(&database, &mut read, &req_page2, &mut || false).unwrap();
+    assert_eq!(page2_bytes, page2_exact);
+    let page2: Value = serde_json::from_slice(&page2_bytes).unwrap();
+    assert_eq!(page2["total_count"], 2);
+    assert_eq!(page2["has_more"], false);
+    assert_eq!(page2["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page2["items"][0]["metadata"]["id"], "conv-human-1");
 }

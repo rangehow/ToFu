@@ -46,7 +46,7 @@ pub(super) fn transition(session: &Session<'_>, payload: &Payload) -> OpResult<V
     {
         return rejected();
     }
-    session.lock_key("record", &format!("{RUNS}:{key}"));
+    session.lock_key("record", &format!("{RUNS}:{key}"))?;
     let Some((mut run, version)) = discovery_birth::get(session, RUNS, &key)? else { return rejected() };
     if u64::try_from(version).ok() != Some(command.version) {
         return rejected();

@@ -31,7 +31,7 @@ use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -43,13 +43,14 @@ use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSuppo
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme, StreamOwned};
-use serde_json::{json, Value};
-
-use crate::sync_util::{lock_unpoisoned, wait_unpoisoned};
 use sha2::{Digest, Sha256};
 
 use crate::error::StorageError;
 use crate::session::{Row, SqlValue};
+
+#[path = "pg_pool.rs"]
+mod pg_pool;
+pub use pg_pool::{PgLease, PgPool};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -397,9 +398,19 @@ impl PgConfig {
                     self.options = Some(value.to_owned());
                 }
             }
+            "channel_binding" => match value.to_ascii_lowercase().as_str() {
+                "" | "disable" | "prefer" => {}
+                "require" => {
+                    return Err(PgError::config(
+                        "PostgreSQL channel_binding=require is not supported without SCRAM-SHA-256-PLUS",
+                    ));
+                }
+                other => {
+                    return Err(PgError::config(format!("unsupported PostgreSQL channel_binding value: {other}")));
+                }
+            },
             // Known libpq options accepted without error.
             "target_session_attrs"
-            | "channel_binding"
             | "keepalives"
             | "keepalives_idle"
             | "keepalives_interval"
@@ -884,6 +895,36 @@ impl PgStream {
             PgStream::Unix(s) => Ok(PgInterruptHandle(PgInterruptSocket::Unix(s.try_clone()?))),
         }
     }
+
+    fn enable_tcp_keepalive(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let tcp = match self {
+                PgStream::Tcp(s) => Some(s),
+                PgStream::TcpTls(s) => Some(&s.sock),
+                PgStream::Unix(_) => None,
+            };
+            if let Some(stream) = tcp {
+                use std::os::unix::io::AsRawFd;
+                let fd = stream.as_raw_fd();
+                let on: libc::c_int = 1;
+                // SAFETY: `fd` is an open TCP socket owned by `stream`; `SO_KEEPALIVE` expects a `c_int`.
+                let rc = unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_KEEPALIVE,
+                        (&on as *const libc::c_int).cast::<libc::c_void>(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Read for PgStream {
@@ -955,8 +996,35 @@ impl PgConnection {
             tls_active,
             closed: false,
         };
-        conn.startup_and_authenticate(config)?;
-        Ok(conn)
+        match conn.startup_and_authenticate(config) {
+            Ok(()) => Ok(conn),
+            Err(err) if config.sslmode == PgSslMode::Allow && !tls_active && !config.is_unix_socket() => {
+                // `sslmode=allow`: try non-SSL first; if the server refuses
+                // plaintext startup/auth, fall back to a TLS connection.
+                conn.terminate();
+                let mut tls_cfg = config.clone();
+                tls_cfg.sslmode = PgSslMode::Require;
+                let (tls_stream, tls_ok) = open_stream(&tls_cfg).map_err(|_| err)?;
+                let mut tls_conn = Self {
+                    stream: BufReader::new(tls_stream),
+                    tx_status: TxStatus::Idle,
+                    backend_pid: 0,
+                    backend_secret: 0,
+                    parameters: HashMap::new(),
+                    notices: Vec::new(),
+                    notifications: VecDeque::new(),
+                    tls_active: tls_ok,
+                    closed: false,
+                };
+                tls_conn.startup_and_authenticate(&tls_cfg)?;
+                Ok(tls_conn)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn enable_tcp_keepalive(&self) -> Result<(), PgError> {
+        self.stream.get_ref().enable_tcp_keepalive().map_err(PgError::from_io)
     }
 
     pub fn connect_dsn(dsn: &str) -> Result<Self, PgError> {
@@ -1036,6 +1104,7 @@ impl PgConnection {
                 b'A' => return Ok(Some(parse_notification_response(&payload)?)),
                 b'N' => {
                     let notice = parse_error_fields(&payload);
+                    self.notices.clear();
                     self.notices.push(notice.message().to_owned());
                 }
                 b'S' => self.handle_parameter_status(&payload)?,
@@ -1138,7 +1207,7 @@ impl PgConnection {
         }
         body.push(0);
 
-        let total_len = (body.len() + 4) as i32;
+        let total_len = checked_i32_len(body.len(), 4, "PostgreSQL StartupMessage")?;
         let mut packet = Vec::with_capacity(body.len() + 4);
         packet.extend_from_slice(&total_len.to_be_bytes());
         packet.extend_from_slice(&body);
@@ -1184,7 +1253,8 @@ impl PgConnection {
                             let client_first = state.client_first_message();
                             let mut msg = Vec::new();
                             push_cstr(&mut msg, "SCRAM-SHA-256");
-                            msg.extend_from_slice(&(client_first.len() as i32).to_be_bytes());
+                            let first_len = checked_i32_len(client_first.len(), 0, "SCRAM client-first")?;
+                            msg.extend_from_slice(&first_len.to_be_bytes());
                             msg.extend_from_slice(client_first.as_bytes());
                             scram_state = Some(state);
                             self.send_typed(b'p', &msg)?;
@@ -1246,7 +1316,7 @@ impl PgConnection {
     }
 
     fn send_typed(&mut self, tag: u8, body: &[u8]) -> Result<(), PgError> {
-        let len = (body.len() + 4) as i32;
+        let len = checked_i32_len(body.len(), 4, "PostgreSQL message")?;
         let mut frame = Vec::with_capacity(body.len() + 5);
         frame.push(tag);
         frame.extend_from_slice(&len.to_be_bytes());
@@ -1271,6 +1341,7 @@ impl PgConnection {
     /// Execute one Simple Query (`Q`) statement (or multi-statement SQL string).
     /// Returns the last result set and total affected rows.
     pub fn simple_query(&mut self, sql: &str) -> Result<Vec<QueryOutput>, PgError> {
+        self.notices.clear();
         let mut body = Vec::with_capacity(sql.len() + 1);
         push_cstr(&mut body, sql);
         self.send_typed(b'Q', &body)?;
@@ -1334,6 +1405,9 @@ impl PgConnection {
     /// Execute one parameterized statement via PostgreSQL Extended Query Protocol
     /// (`Parse` + `Bind` + `Describe` + `Execute` + `Sync` pipelined in one write).
     pub fn extended_query(&mut self, sql: &str, params: &[SqlValue]) -> Result<QueryOutput, PgError> {
+        self.notices.clear();
+        let param_count = i16::try_from(params.len())
+            .map_err(|_| PgError::protocol("PostgreSQL parameter count exceeds i16::MAX"))?;
         let mut wire = Vec::with_capacity(sql.len() + params.len() * 32 + 64);
 
         // 1. Parse (unnamed statement "")
@@ -1341,11 +1415,11 @@ impl PgConnection {
             let mut body = Vec::with_capacity(sql.len() + 8 + params.len() * 4);
             push_cstr(&mut body, "");
             push_cstr(&mut body, sql);
-            body.extend_from_slice(&(params.len() as i16).to_be_bytes());
+            body.extend_from_slice(&param_count.to_be_bytes());
             for param in params {
                 body.extend_from_slice(&param_type_oid(param).to_be_bytes());
             }
-            push_typed(&mut wire, b'P', &body);
+            push_typed(&mut wire, b'P', &body)?;
         }
 
         // 2. Bind (unnamed portal "" to unnamed statement "")
@@ -1354,30 +1428,30 @@ impl PgConnection {
             push_cstr(&mut body, "");
             push_cstr(&mut body, "");
             // Parameter format codes: 0 = text, 1 = binary (for BYTEA).
-            body.extend_from_slice(&(params.len() as i16).to_be_bytes());
+            body.extend_from_slice(&param_count.to_be_bytes());
             for param in params {
                 let fmt: i16 = if matches!(param, SqlValue::Blob(_)) { 1 } else { 0 };
                 body.extend_from_slice(&fmt.to_be_bytes());
             }
             // Parameter values.
-            body.extend_from_slice(&(params.len() as i16).to_be_bytes());
+            body.extend_from_slice(&param_count.to_be_bytes());
             for param in params {
-                encode_param_value(&mut body, param);
+                encode_param_value(&mut body, param)?;
             }
             // Result format codes: 1 code (0 = text for all columns).
             body.extend_from_slice(&1i16.to_be_bytes());
             body.extend_from_slice(&0i16.to_be_bytes());
-            push_typed(&mut wire, b'B', &body);
+            push_typed(&mut wire, b'B', &body)?;
         }
 
         // 3. Describe portal ""
-        push_typed(&mut wire, b'D', &[b'P', 0]);
+        push_typed(&mut wire, b'D', &[b'P', 0])?;
 
         // 4. Execute portal "" with max_rows = 0 (unlimited)
-        push_typed(&mut wire, b'E', &[0, 0, 0, 0, 0]);
+        push_typed(&mut wire, b'E', &[0, 0, 0, 0, 0])?;
 
         // 5. Sync
-        push_typed(&mut wire, b'S', &[]);
+        push_typed(&mut wire, b'S', &[])?;
 
         self.write_all_flush(&wire)?;
 
@@ -1567,16 +1641,23 @@ fn open_stream(config: &PgConfig) -> Result<(PgStream, bool), PgError> {
     }
 }
 
+fn checked_i32_len(len: usize, extra: usize, label: &str) -> Result<i32, PgError> {
+    len.checked_add(extra)
+        .and_then(|total| i32::try_from(total).ok())
+        .ok_or_else(|| PgError::protocol(format!("{label} length exceeds PostgreSQL i32 wire bound")))
+}
+
 fn push_cstr(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(s.as_bytes());
     buf.push(0);
 }
 
-fn push_typed(buf: &mut Vec<u8>, tag: u8, body: &[u8]) {
-    let len = (body.len() + 4) as i32;
+fn push_typed(buf: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), PgError> {
+    let len = checked_i32_len(body.len(), 4, "PostgreSQL wire frame")?;
     buf.push(tag);
     buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(body);
+    Ok(())
 }
 
 fn read_cstr(buf: &[u8], idx: &mut usize) -> Result<String, PgError> {
@@ -1845,37 +1926,38 @@ fn param_type_oid(param: &SqlValue) -> i32 {
     }
 }
 
-fn encode_param_value(out: &mut Vec<u8>, param: &SqlValue) {
+fn encode_param_value(out: &mut Vec<u8>, param: &SqlValue) -> Result<(), PgError> {
     match param {
         SqlValue::Null => out.extend_from_slice(&(-1i32).to_be_bytes()),
         SqlValue::Bool(flag) => {
             let s = if *flag { b"t" } else { b"f" };
-            out.extend_from_slice(&(s.len() as i32).to_be_bytes());
+            out.extend_from_slice(&checked_i32_len(s.len(), 0, "PostgreSQL bool param")?.to_be_bytes());
             out.extend_from_slice(s);
         }
         SqlValue::Integer(n) => {
             let s = n.to_string();
-            out.extend_from_slice(&(s.len() as i32).to_be_bytes());
+            out.extend_from_slice(&checked_i32_len(s.len(), 0, "PostgreSQL int param")?.to_be_bytes());
             out.extend_from_slice(s.as_bytes());
         }
         SqlValue::Real(f) => {
             let s = f.to_string();
-            out.extend_from_slice(&(s.len() as i32).to_be_bytes());
+            out.extend_from_slice(&checked_i32_len(s.len(), 0, "PostgreSQL float param")?.to_be_bytes());
             out.extend_from_slice(s.as_bytes());
         }
         SqlValue::Text(s) => {
-            out.extend_from_slice(&(s.len() as i32).to_be_bytes());
+            out.extend_from_slice(&checked_i32_len(s.len(), 0, "PostgreSQL text param")?.to_be_bytes());
             out.extend_from_slice(s.as_bytes());
         }
         SqlValue::Blob(bytes) => {
-            out.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+            out.extend_from_slice(&checked_i32_len(bytes.len(), 0, "PostgreSQL bytea param")?.to_be_bytes());
             out.extend_from_slice(bytes);
         }
         SqlValue::JsonBytes(bytes) => {
-            out.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+            out.extend_from_slice(&checked_i32_len(bytes.len(), 0, "PostgreSQL jsonb param")?.to_be_bytes());
             out.extend_from_slice(bytes);
         }
     }
+    Ok(())
 }
 
 fn parse_command_complete_count(tag: &str) -> usize {
@@ -2022,233 +2104,5 @@ impl ScramClientState {
             return Err(PgError::auth("SCRAM-SHA-256 server signature verification failed"));
         }
         Ok(())
-    }
-}
-
-// ── Demand Connection Pool (mirrors adapters/connection_pool + _PgPool) ─
-
-struct PooledSlot {
-    connection: PgConnection,
-    created_at: Instant,
-    last_used_at: Instant,
-}
-
-struct PoolState {
-    idle: VecDeque<PooledSlot>,
-    active: usize,
-    peak: usize,
-    rotations: u64,
-    connections_created: u64,
-    closed: bool,
-}
-
-pub struct PgPool {
-    config: PgConfig,
-    idle_reuse_hint: usize,
-    max_lifetime: Duration,
-    idle_lifetime: Duration,
-    state: Mutex<PoolState>,
-    condvar: Condvar,
-}
-
-pub struct PgLease {
-    connection: Option<PgConnection>,
-    created_at: Instant,
-    broken: bool,
-}
-
-impl PgLease {
-    pub fn connection_mut(&mut self) -> &mut PgConnection {
-        self.connection.as_mut().expect("leased PG connection present")
-    }
-
-    pub fn mark_broken(&mut self) {
-        self.broken = true;
-    }
-}
-
-impl PgPool {
-    pub fn new(config: PgConfig, idle_reuse_hint: usize, max_lifetime: Duration, idle_lifetime: Duration) -> Self {
-        Self {
-            config,
-            idle_reuse_hint: idle_reuse_hint.max(1),
-            max_lifetime,
-            idle_lifetime,
-            state: Mutex::new(PoolState {
-                idle: VecDeque::new(),
-                active: 0,
-                peak: 0,
-                rotations: 0,
-                connections_created: 0,
-                closed: false,
-            }),
-            condvar: Condvar::new(),
-        }
-    }
-
-    fn open_configured_connection(&self, deadline: Instant) -> Result<PgConnection, PgError> {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(PgError::timeout("PostgreSQL connection deadline expired"));
-        }
-        let timeout = (deadline - now).min(self.config.connect_timeout).max(Duration::from_secs(1));
-        let cfg = self.config.clone().with_connect_timeout(timeout);
-        let mut conn = PgConnection::connect(&cfg)?;
-        // Match adapters/postgres::_PgPool::_configure.
-        conn.simple_query("SET SESSION idle_in_transaction_session_timeout = 5000")?;
-        Ok(conn)
-    }
-
-    pub fn acquire(&self, deadline: Instant) -> Result<PgLease, StorageError> {
-        let slot = {
-            let mut state = lock_unpoisoned(&self.state);
-            if state.closed {
-                return Err(StorageError::new("database_unavailable", "Storage connection is not available"));
-            }
-            if Instant::now() >= deadline {
-                return Err(StorageError::retryable("database_timeout", "Storage connection deadline expired", 25));
-            }
-            let slot = state.idle.pop_back(); // LIFO reuse so cold surplus ages out.
-            state.active += 1;
-            if state.active > state.peak {
-                state.peak = state.active;
-            }
-            slot
-        };
-
-        let now = Instant::now();
-        let acquired = match slot {
-            None => self.open_configured_connection(deadline).map(|connection| {
-                let mut state = lock_unpoisoned(&self.state);
-                state.connections_created += 1;
-                (connection, now)
-            }),
-            Some(mut existing) => {
-                let expired = now.duration_since(existing.created_at) >= self.max_lifetime
-                    || now.duration_since(existing.last_used_at) >= self.idle_lifetime
-                    || existing.connection.tx_status != TxStatus::Idle;
-                if expired {
-                    existing.connection.terminate();
-                    drop(existing);
-                    self.open_configured_connection(deadline).map(|connection| {
-                        let mut state = lock_unpoisoned(&self.state);
-                        state.connections_created += 1;
-                        state.rotations += 1;
-                        (connection, now)
-                    })
-                } else {
-                    Ok((existing.connection, existing.created_at))
-                }
-            }
-        };
-
-        match acquired {
-            Ok((mut connection, created_at)) => {
-                if Instant::now() >= deadline {
-                    connection.terminate();
-                    let mut state = lock_unpoisoned(&self.state);
-                    state.active -= 1;
-                    self.condvar.notify_all();
-                    return Err(StorageError::retryable("database_timeout", "Storage connection deadline expired", 25));
-                }
-                Ok(PgLease { connection: Some(connection), created_at, broken: false })
-            }
-            Err(err) => {
-                let mut state = lock_unpoisoned(&self.state);
-                state.active -= 1;
-                self.condvar.notify_all();
-                Err(err.to_storage_error())
-            }
-        }
-    }
-
-    pub fn release(&self, mut lease: PgLease) {
-        let Some(mut conn) = lease.connection.take() else {
-            return;
-        };
-        let mut retire = lease.broken;
-        if !retire && (conn.rollback().is_err() || conn.tx_status != TxStatus::Idle) {
-            retire = true;
-        }
-
-        let mut expired: Vec<PooledSlot> = Vec::new();
-        let should_terminate = {
-            let mut state = lock_unpoisoned(&self.state);
-            if retire {
-                state.rotations += 1;
-            }
-            if !retire && !state.closed {
-                let now = Instant::now();
-                state.idle.push_back(PooledSlot { connection: conn, created_at: lease.created_at, last_used_at: now });
-                while state.idle.len() > self.idle_reuse_hint {
-                    let front_expired = state
-                        .idle
-                        .front()
-                        .is_some_and(|slot| now.duration_since(slot.last_used_at) >= self.idle_lifetime);
-                    if !front_expired {
-                        break;
-                    }
-                    if let Some(old) = state.idle.pop_front() {
-                        expired.push(old);
-                        state.rotations += 1;
-                    }
-                }
-                if expired.is_empty() {
-                    state.active -= 1;
-                    self.condvar.notify_all();
-                    return;
-                }
-                None
-            } else {
-                Some(conn)
-            }
-        };
-
-        for mut slot in expired {
-            slot.connection.terminate();
-        }
-        if let Some(mut conn) = should_terminate {
-            conn.terminate();
-        }
-        let mut state = lock_unpoisoned(&self.state);
-        state.active -= 1;
-        self.condvar.notify_all();
-    }
-
-    pub fn begin_close(&self) {
-        let mut state = lock_unpoisoned(&self.state);
-        state.closed = true;
-        self.condvar.notify_all();
-    }
-
-    pub fn close(&self) {
-        self.begin_close();
-        let idle = {
-            let mut state = lock_unpoisoned(&self.state);
-            while state.active > 0 {
-                state = wait_unpoisoned(&self.condvar, state);
-            }
-            std::mem::take(&mut state.idle)
-        };
-        for mut slot in idle {
-            slot.connection.terminate();
-        }
-    }
-
-    pub fn metrics(&self) -> Value {
-        let state = lock_unpoisoned(&self.state);
-        let idle = state.idle.len();
-        json!({
-            "pool_available": idle,
-            "pool_size": idle + state.active,
-            "pool_min": 0,
-            "pool_max": 0,
-            "idle_reuse_hint": self.idle_reuse_hint,
-            "requests_waiting": 0,
-            "connections_num": state.connections_created,
-            "active_leases": state.active,
-            "peak_leases": state.peak,
-            "rotations": state.rotations,
-        })
     }
 }

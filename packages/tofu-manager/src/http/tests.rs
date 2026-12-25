@@ -1086,3 +1086,38 @@ fn a_malformed_pinned_digest_is_refused_before_the_hold_as_validation() {
     assert!(payload.get("triggerQuiesce").is_none(), "{payload}");
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn env_seconds_rejects_non_finite_and_non_positive_values() {
+    let key = "TOFU_TEST_QUIESCE_NON_FINITE_SECONDS";
+    for bad in ["inf", "-inf", "NaN", "0", "-5"] {
+        std::env::set_var(key, bad);
+        assert_eq!(env_seconds(key, 42.0), 42.0, "must reject {bad}");
+    }
+    std::env::set_var(key, "12.5");
+    assert_eq!(env_seconds(key, 42.0), 12.5);
+    std::env::remove_var(key);
+}
+
+#[cfg(unix)]
+#[test]
+fn drain_active_workers_waits_for_in_flight_worker_guard() {
+    let (root, server, _) = restart_fixture("drain-barrier", None);
+    let guard = super::ActiveWorkerGuard::enter(server.clone());
+    let drained = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let drained_flag = drained.clone();
+    let srv = server.clone();
+    let waiter = std::thread::spawn(move || {
+        srv.drain_active_workers();
+        drained_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(
+        !drained.load(std::sync::atomic::Ordering::SeqCst),
+        "drain_active_workers must block while a worker guard is held"
+    );
+    drop(guard);
+    waiter.join().unwrap();
+    assert!(drained.load(std::sync::atomic::Ordering::SeqCst));
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -38,11 +38,11 @@ fn continue_authority(
     let turn = parent["turn_id"].as_str().unwrap_or("");
     let attempt = parent["attempt_id"].as_str().unwrap_or("");
     let task = parent["task_id"].as_str().unwrap_or("");
-    session.lock_key("conversation", &format!("{owner}:{conv}"));
-    session.lock_key("turn_conversation", &format!("{owner}:{conv}"));
-    session.lock_key("turn_attempt", turn);
-    session.lock_key("attempt_events", attempt);
-    session.lock_key("worker_job", task);
+    session.lock_key("conversation", &format!("{owner}:{conv}"))?;
+    session.lock_key("turn_conversation", &format!("{owner}:{conv}"))?;
+    session.lock_key("turn_attempt", turn)?;
+    session.lock_key("attempt_events", attempt)?;
+    session.lock_key("worker_job", task)?;
     let row = session.fetch_one(
         "SELECT t.status AS turn_status, a.status, a.operation, a.config_json, t.ordinal \
          FROM storage_conversation_turns t JOIN storage_generation_attempts a \
@@ -132,8 +132,8 @@ pub(super) fn admit(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     } else if !turn_id.is_null() || !attempt_id.is_null() || caller.starts_with("conversation-attempt:") {
         let t = required_text(payload, "turn_id", 128)?;
         let a = required_text(payload, "attempt_id", 128)?;
-        session.lock_key("turn_conversation", &format!("{owner}:{conv}"));
-        session.lock_key("attempt_events", &a);
+        session.lock_key("turn_conversation", &format!("{owner}:{conv}"))?;
+        session.lock_key("attempt_events", &a)?;
         let row = session.fetch_one(
             "SELECT t.status AS turn_status, a.status AS attempt_status \
              FROM storage_conversation_turns t JOIN storage_generation_attempts a \
@@ -155,7 +155,7 @@ pub(super) fn admit(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     }
 
     let header = session_header(session, &identity.swarm_key)?;
-    lock_run(session, &identity.run_id);
+    lock_run(session, &identity.run_id)?;
     let receipt = lifecycle_row(session, &identity.run_id, Some(owner))?;
     let Some(mut receipt) = receipt else {
         return fail("database_conflict", "Swarm run is not current and runnable");
@@ -210,7 +210,7 @@ pub(super) fn rebind_continue(session: &Session<'_>, payload: &Payload) -> OpRes
     let parent_val = Value::Object(parent.clone());
     let source = continue_authority(session, &identity, &parent, false)?;
     let header = session_header(session, &identity.swarm_key)?;
-    lock_run(session, &identity.run_id);
+    lock_run(session, &identity.run_id)?;
     let receipt = lifecycle_row(session, &identity.run_id, Some(identity.owner_id))?;
     let (Some(header), Some(mut receipt)) = (header, receipt) else {
         return fail("database_conflict", "Swarm Continue requires an undisposed exact run");

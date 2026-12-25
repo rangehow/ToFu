@@ -932,6 +932,20 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
             );
         },
     )));
+    let failure_client = Arc::clone(&authority.client);
+    circuit_breaker.set_failure_observer(Some(supply_failure_observer_with(
+        move |owner_user_id, supply_id, class, detail, retry_after_ms, now_ms| {
+            super::tools::resource_brief::record_supply_failure(
+                &failure_client,
+                owner_user_id,
+                supply_id,
+                class,
+                detail,
+                retry_after_ms,
+                now_ms,
+            );
+        },
+    )));
     let redactor = install_redactor(&authority.client, &config.data_root);
     let mcp_client =
         McpHostClient::discover_binary(config.mcp_host_bin.as_deref(), config.data_root.parent())
@@ -2494,11 +2508,73 @@ where
         if owner_user_id == 0 {
             return;
         }
-        let supply_id = target.credential_scope_key();
-        if supply_id.is_empty() {
+        let now_ms = now_unix_ms() as i64;
+        let cred_key = target.credential_scope_key();
+        if !cred_key.is_empty() {
+            clear(owner_user_id, &cred_key, now_ms);
+        } else if !target.provider_id.trim().is_empty() {
+            clear(
+                owner_user_id,
+                &format!("provider:{}", target.provider_id.trim()),
+                now_ms,
+            );
+        }
+    })
+}
+
+fn supply_failure_observer_with<F>(persist: F) -> super::provider_wire::SupplyFailureObserver
+where
+    F: Fn(u64, &str, tofu_resource_fabric::supply::SupplyFailureClass, &str, Option<i64>, i64)
+        + Send
+        + Sync
+        + 'static,
+{
+    Arc::new(move |owner_user_id, target, verdict| {
+        if owner_user_id == 0 {
             return;
         }
-        clear(owner_user_id, &supply_id, now_unix_ms() as i64);
+        use tofu_model_routing::resilience::{FailureClass, SupplyScope};
+        use tofu_resource_fabric::supply::SupplyFailureClass;
+        // Only persist provider/credential/connection-wide supply outages to
+        // `SupplyHealthLedger` (used by `plan_supply` at provider granularity):
+        // single-model deployment 403/404 stays isolated in `SupplyHealthAuthority`
+        // so healthy sibling models on the same provider stay admissible.
+        let supply_id = match &verdict.scope {
+            SupplyScope::Credential { .. } | SupplyScope::Connection { .. } => {
+                let cred_key = target.credential_scope_key();
+                if !cred_key.is_empty() {
+                    cred_key
+                } else if !target.provider_id.trim().is_empty() {
+                    format!("provider:{}", target.provider_id.trim())
+                } else {
+                    return;
+                }
+            }
+            _ => return,
+        };
+        let class = match verdict.class {
+            FailureClass::AuthInvalid | FailureClass::PermissionOrRegion => {
+                SupplyFailureClass::AuthOrPolicy
+            }
+            FailureClass::ModelUnsupported => SupplyFailureClass::ModelRemoved,
+            FailureClass::TransportOrUpstream => SupplyFailureClass::TransportOrProcess,
+            FailureClass::RateLimitBurst => SupplyFailureClass::RateLimited,
+            _ => return,
+        };
+        let now_ms = now_unix_ms() as i64;
+        let retry_after_ms = verdict
+            .reset_at_ms
+            .and_then(|reset| i64::try_from(reset).ok())
+            .map(|reset| reset.saturating_sub(now_ms))
+            .filter(|&delta| delta > 0);
+        persist(
+            owner_user_id,
+            &supply_id,
+            class,
+            &verdict.detail,
+            retry_after_ms,
+            now_ms,
+        );
     })
 }
 

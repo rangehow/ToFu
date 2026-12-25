@@ -912,6 +912,11 @@ in place.
   workspace bytes.
 - Canonical `HEAD` and terminal outcome are never changed by clone cleanup;
   durable receipts remain.
+- `LandingQueue::checkpoint` (`packages/tofu-project/src/git_landing_queue.rs`)
+  refuses dirty or mid-operation writer worktrees with the exact in-progress
+  Git operations and NUL-parsed `git status --porcelain -z` paths (e.g.
+  `dirty worktree entries (N): ...`) so delegated Workers repair uncommitted
+  changes on the next step instead of repeating blind checkpoint retries.
 
 ## Incremental verification
 

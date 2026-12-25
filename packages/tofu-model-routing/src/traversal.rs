@@ -471,9 +471,12 @@ fn extract_pricing_sum(pricing_val: Option<&Value>) -> Result<Option<f64>, Routi
 }
 
 /// Resolve the effective comparable price (`input + output` per 1M tokens) for
-/// one offering, falling back from `offering.actual_pricing` to official
-/// `model.list_pricing`, and returning `0.0` ONLY when explicitly declared free
-/// (`free_tier: true` / `service_tier: "free"`).
+/// one offering, normalizing paid subscription `$0` `actual_pricing` overrides
+/// to positive `model.list_pricing` so flagship subscription routes (e.g.
+/// `oauth_codex` `gpt-6.3-astra`) never masquerade as free under `ValueFirst`
+/// (`prefer_cheap_fast`). Returns `0.0` when explicitly declared free
+/// (`free_tier: true` / `service_tier: "free"`) or when no positive market list
+/// price exists.
 ///
 /// Missing/unknown pricing returns `f64::INFINITY` so unpriced models (such as
 /// freshly discovered `-fast` variants lacking published rates) are NEVER
@@ -482,16 +485,21 @@ pub fn effective_candidate_price(
     offering: &Map<String, Value>,
     model: Option<&Value>,
 ) -> Result<f64, RoutingError> {
-    if let Some(sum) = extract_pricing_sum(offering.get("actual_pricing"))? {
-        return Ok(sum);
-    }
-    if let Some(sum) = extract_pricing_sum(model.and_then(|m| m.get("list_pricing")))? {
+    let actual = extract_pricing_sum(offering.get("actual_pricing"))?;
+    if let Some(sum) = actual.filter(|&s| s > 0.0) {
         return Ok(sum);
     }
     if offering.get("free_tier").and_then(Value::as_bool) == Some(true)
         || offering.get("service_tier").and_then(Value::as_str) == Some("free")
     {
         return Ok(0.0);
+    }
+    let list = extract_pricing_sum(model.and_then(|m| m.get("list_pricing")))?;
+    if let Some(sum) = list.filter(|&s| s > 0.0) {
+        return Ok(sum);
+    }
+    if let Some(sum) = actual.or(list) {
+        return Ok(sum);
     }
     Ok(f64::INFINITY)
 }

@@ -265,6 +265,28 @@ impl ReplicaBlockIo {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct CacheOnlyMiss;
+
+impl std::fmt::Display for CacheOnlyMiss {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("inline cache-only miss")
+    }
+}
+
+impl std::error::Error for CacheOnlyMiss {}
+
+pub(crate) fn cache_only_miss() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, CacheOnlyMiss)
+}
+
+pub(crate) fn is_cache_only_miss(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<CacheOnlyMiss>())
+        .is_some()
+}
+
 impl EntityBlockIo for ReplicaBlockIo {
     fn is_cache_only(&self) -> bool {
         self.cache_only
@@ -279,10 +301,7 @@ impl EntityBlockIo for ReplicaBlockIo {
         self.check_live()?;
         if self.cache_only {
             self.record_cache_only_miss();
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "inline cache-only miss",
-            ));
+            return Err(cache_only_miss());
         }
         self.blocks.get_shared(id)
     }
@@ -4097,7 +4116,7 @@ impl<'a> Tree<'a> {
                 .and_then(|cache| cache.try_read().ok().and_then(|guard| guard.get(id)));
             return hit.ok_or_else(|| {
                 self.backend.record_cache_only_miss();
-                io::Error::new(io::ErrorKind::WouldBlock, "inline cache-only miss")
+                cache_only_miss()
             });
         }
         if let Some(cache) = self.page_cache {
@@ -4280,7 +4299,7 @@ impl<'a> Tree<'a> {
             let guard = if self.backend.is_cache_only() {
                 cache.try_read().ok().ok_or_else(|| {
                     self.backend.record_cache_only_miss();
-                    io::Error::new(io::ErrorKind::WouldBlock, "inline cache-only miss")
+                    cache_only_miss()
                 })?
             } else {
                 let _waiting = crate::fsync_stats::StageTimer::diagnostic(
@@ -4296,10 +4315,7 @@ impl<'a> Tree<'a> {
             drop(guard);
             if self.backend.is_cache_only() {
                 self.backend.record_cache_only_miss();
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "inline cache-only miss",
-                ));
+                return Err(cache_only_miss());
             }
         }
         self.get_root(root, key, 0)
@@ -8582,95 +8598,7 @@ impl EntityDatabase {
 mod tests {
     include!("entity_tests.rs");
     include!("entity_tombstone_tests.rs");
-
-    #[test]
-    fn private_overlay_encoding_crosses_retired_byte_quota_and_releases_reservations() {
-        for just_below_retired_threshold in [false, true] {
-            let directory = tempfile::tempdir().unwrap();
-            let mut database = EntityDatabase::initialize(directory.path()).unwrap();
-            database.set_write_overlay_enabled(true);
-            let mut transaction = database.begin(7, 11).unwrap();
-            database
-                .put(&mut transaction, key(0), vec![9; 512])
-                .unwrap();
-            database.commit(transaction).unwrap();
-            let preparation = database.prepare_overlay_merge().unwrap().unwrap();
-            let chunk = preparation
-                .overlay
-                .merge_chunk(preparation.limit, EntityDatabase::MERGE_CHUNK_ENTRIES)
-                .unwrap();
-            let batch_bytes = chunk
-                .entries
-                .iter()
-                .fold(0_usize, |bytes, (key, value, _)| {
-                    bytes + key.capacity() + value.as_ref().map_or(0, Vec::capacity) + 64
-                });
-            let pressure_bytes = if just_below_retired_threshold {
-                LEGACY_AGGREGATE_TRANSACTION_BYTES - batch_bytes - 1
-            } else {
-                LEGACY_AGGREGATE_TRANSACTION_BYTES
-            };
-            // Record the retired threshold without allocating a huge
-            // fixture. This lease represents concurrent foreground buffers.
-            let mut pressure = preparation.pin.lease();
-            pressure.reserve_transaction_bytes(pressure_bytes).unwrap();
-            let prepared = preparation.encode().unwrap();
-            assert!(
-                database
-                    .snapshot_pin_metrics()
-                    .unwrap()
-                    .retained_transaction_bytes
-                    > pressure_bytes
-            );
-            assert!(database.finish_overlay_merge(prepared).unwrap());
-            assert_eq!(
-                database
-                    .snapshot_pin_metrics()
-                    .unwrap()
-                    .retained_transaction_bytes,
-                pressure_bytes
-            );
-            assert_eq!(database.overlay.read().unwrap().entries(), 0);
-            drop(pressure);
-            assert_eq!(database.snapshot_pin_metrics().unwrap().active_handles, 0);
-            assert_eq!(
-                database
-                    .snapshot_pin_metrics()
-                    .unwrap()
-                    .retained_transaction_bytes,
-                0
-            );
-            let mut transaction = database.begin(7, 11).unwrap();
-            database
-                .put(&mut transaction, key(1), vec![8; 512])
-                .unwrap();
-            database.commit(transaction).unwrap();
-            let prepared = database
-                .prepare_overlay_merge()
-                .unwrap()
-                .unwrap()
-                .encode()
-                .unwrap();
-            assert!(database.finish_overlay_merge(prepared).unwrap());
-            assert_eq!(database.overlay.read().unwrap().entries(), 0);
-            assert_eq!(
-                database
-                    .snapshot_pin_metrics()
-                    .unwrap()
-                    .retained_transaction_bytes,
-                0
-            );
-            let mut read = database.begin(7, 11).unwrap();
-            assert_eq!(
-                database.get(&mut read, &key(0)).unwrap(),
-                Some(vec![9; 512])
-            );
-            assert_eq!(
-                database.get(&mut read, &key(1)).unwrap(),
-                Some(vec![8; 512])
-            );
-        }
-    }
+    include!("entity_overlay_quota_tests.rs");
 }
 
 #[cfg(test)]

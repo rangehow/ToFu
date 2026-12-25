@@ -33,6 +33,7 @@ mod router_report_notice;
 mod segments;
 pub(super) use segments::projection_with_stable_segments;
 mod stale_rebase;
+mod start;
 mod trace;
 mod visible;
 mod worker;
@@ -82,7 +83,7 @@ pub fn register(registry: &mut Registry) {
     add(
         registry,
         "turn.related.announce",
-        OperationSpec::command(false, write::turn_related_announce).with_after(capture),
+        OperationSpec::command(false, start::turn_related_announce).with_after(capture),
     );
     add(registry, "turn.branch.create", OperationSpec::command(false, branch::turn_branch_create).with_after(capture));
     add(registry, "turn.branch.delete", OperationSpec::command(true, branch::turn_branch_delete).with_after(capture));
@@ -91,8 +92,8 @@ pub fn register(registry: &mut Registry) {
     add(registry, "turn.recover", OperationSpec::command(false, recover::turn_recover).with_after(capture));
     add(registry, "turn.cleanup", OperationSpec::command(true, lifecycle::turn_cleanup));
     add(registry, "turn.search.backfill", OperationSpec::command(false, self::core::turn_search_backfill));
-    add(registry, "turn.attempt.bind", OperationSpec::command(false, write::turn_attempt_bind).with_after(capture));
-    add(registry, "turn.attempt.start", OperationSpec::command(false, write::turn_attempt_start).with_after(capture));
+    add(registry, "turn.attempt.bind", OperationSpec::command(false, start::turn_attempt_bind).with_after(capture));
+    add(registry, "turn.attempt.start", OperationSpec::command(false, start::turn_attempt_start).with_after(capture));
     add(
         registry,
         "turn.attempt.dispatch_worker",

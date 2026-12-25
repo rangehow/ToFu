@@ -545,13 +545,21 @@ fn build_selection_modes_and_remaining_ship_plan_branches() {
             && host_drift.activate_manager
     );
 
-    // Live server binary mismatches slot while slot has server -> ReverifyOnly
+    // Live server binary mismatches slot while slot has server -> Incremental (NEVER ReverifyOnly!)
     let mut mismatch = live.clone();
     mismatch.running_binary_sha = Some("9".repeat(64));
     let mismatched = compute_ship_plan(&graph, &[], &mismatch, false, false, false);
-    assert_eq!(mismatched.mode, ShipMode::ReverifyOnly);
+    assert_eq!(mismatched.mode, ShipMode::Incremental);
+    assert!(!mismatched.build.any_rust());
 
-    // Degraded live frontend -> ReverifyOnly
+    // Dead server while slot is verified and diff is empty -> Incremental (NEVER ReverifyOnly!)
+    let mut down = live.clone();
+    down.server_up = false;
+    let down_plan = compute_ship_plan(&graph, &[], &down, false, false, false);
+    assert_eq!(down_plan.mode, ShipMode::Incremental);
+    assert!(!down_plan.build.any_rust());
+
+    // Degraded live frontend with matching live binary -> ReverifyOnly
     let mut degraded = live;
     degraded.live_frontend_degraded = true;
     let deg_plan = compute_ship_plan(&graph, &[], &degraded, false, false, false);
@@ -731,6 +739,121 @@ fn ship_plan_rebuilds_frontend_when_disk_manifest_differs_from_release_slot() {
     let mut mismatch_some = no_receipt_some;
     mismatch_some.running_binary_sha = Some("8".repeat(64));
     let restart_some = compute_ship_plan(&graph, &[], &mismatch_some, false, false, false);
-    assert_eq!(restart_some.mode, ShipMode::ReverifyOnly);
+    assert_eq!(restart_some.mode, ShipMode::Incremental);
     assert!(!restart_some.build.frontend);
+}
+
+#[test]
+fn ship_plan_rebuilds_consumers_for_compiled_in_lib_and_embedded_assets() {
+    use std::path::Path;
+
+    let live = healthy_live();
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("repo root");
+    let real_graph =
+        crate::test_behavior::load_workspace_graph(repo_root).expect("load workspace graph");
+
+    // 1. `lib/model_info/data/openai.json` is included into `tofu-front-host` -> rebuilds server + engine.
+    let recipe_plan = compute_ship_plan(
+        &real_graph,
+        &["lib/model_info/data/openai.json".into()],
+        &live,
+        false,
+        false,
+        false,
+    );
+    assert_eq!(recipe_plan.mode, ShipMode::Incremental);
+    assert!(recipe_plan.build.server && recipe_plan.build.engine);
+
+    // 2. `lib/model_info/media_model_facts.json` is included into `tofu-media-studio` & `tofu-model-routing`.
+    let facts_plan = compute_ship_plan(
+        &real_graph,
+        &["lib/model_info/media_model_facts.json".into()],
+        &live,
+        false,
+        false,
+        false,
+    );
+    assert_eq!(facts_plan.mode, ShipMode::Incremental);
+    assert!(facts_plan.build.server && facts_plan.build.engine);
+
+    // 3. `lib/motion_video/vendor/gsap-3.14.2.min.js` is included into `tofu-media-studio`.
+    let motion_plan = compute_ship_plan(
+        &real_graph,
+        &["lib/motion_video/vendor/gsap-3.14.2.min.js".into()],
+        &live,
+        false,
+        false,
+        false,
+    );
+    assert_eq!(motion_plan.mode, ShipMode::Incremental);
+    assert!(motion_plan.build.server && motion_plan.build.engine);
+
+    // 4. `frontend/src/i18n/languages.json` is embedded in `tofu-contracts` -> MUST NOT be FrontendOnly!
+    //    Because every runtime crate depends on `tofu-contracts` AND frontend changes, all 5 binaries + FE rebuild (Full).
+    let lang_plan = compute_ship_plan(
+        &real_graph,
+        &["frontend/src/i18n/languages.json".into()],
+        &live,
+        false,
+        false,
+        false,
+    );
+    assert_eq!(lang_plan.mode, ShipMode::Full);
+    assert!(
+        lang_plan.build.frontend
+            && lang_plan.build.server
+            && lang_plan.build.engine
+            && lang_plan.build.sql_authority
+            && lang_plan.build.tofu_db
+            && lang_plan.build.manager
+    );
+
+    // 5. `static/icons/tofu.ico` is embedded in `tofu-front-host` -> MUST NOT be NoOp!
+    let icon_plan = compute_ship_plan(
+        &real_graph,
+        &["static/icons/tofu.ico".into()],
+        &live,
+        false,
+        false,
+        false,
+    );
+    assert_eq!(icon_plan.mode, ShipMode::Incremental);
+    assert!(icon_plan.build.server && icon_plan.build.engine);
+
+    // 6. Self-check: every `include_str!`/`include_bytes!` under `packages/` that references
+    //    `lib/...` MUST map to a non-empty consumer list in `compiled_in_lib_crates`.
+    let out = std::process::Command::new("git")
+        .args([
+            "-C",
+            &repo_root.to_string_lossy(),
+            "grep",
+            "-n",
+            "-E",
+            r#"include_(str|bytes)!\([^)]*lib/"#,
+            "packages/",
+        ])
+        .output()
+        .expect("git grep lib/ includes");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut checked = 0usize;
+    for line in stdout.lines() {
+        if let Some(pos) = line.find("lib/") {
+            let tail = &line[pos..];
+            if let Some(end) = tail.find('"') {
+                let asset = &tail[..end];
+                checked += 1;
+                assert!(
+                    !compiled_in_lib_crates(asset).is_empty(),
+                    "embedded asset '{asset}' in `{line}` is missing from ship::planner::compiled_in_lib_crates"
+                );
+            }
+        }
+    }
+    assert!(
+        checked >= 5,
+        "expected at least 5 compiled-in lib/ includes, found {checked}"
+    );
 }

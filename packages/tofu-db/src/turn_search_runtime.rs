@@ -1338,6 +1338,13 @@ mod tests {
         assert!(retired >= 23);
         assert!(history(&mut index.lock().unwrap()) <= 1);
         collect(&mut collector);
+        index
+            .lock()
+            .unwrap()
+            .block_store_shared()
+            .unwrap()
+            .sweep_deferred_segment_retirements(std::time::Duration::ZERO)
+            .unwrap();
         let retired_history_bytes = store_bytes(vfs.as_ref());
         eprintln!(
             "search_history_retirement generations=24 retired_segments={retired} \

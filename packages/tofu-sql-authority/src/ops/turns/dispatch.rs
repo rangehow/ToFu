@@ -225,7 +225,7 @@ fn worker_job_enqueue(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
         "taskKind": task_kind,
         "payload": job_payload,
     }))?));
-    session.lock_key("worker_job_idempotency", &format!("{user_id}:{idempotency_key}"));
+    session.lock_key("worker_job_idempotency", &format!("{user_id}:{idempotency_key}"))?;
     let existing = session.fetch_one(
         &format!("SELECT {WORKER_JOB_COLUMNS} FROM storage_worker_jobs WHERE user_id = ? AND idempotency_key = ?"),
         &params![user_id, idempotency_key.clone()],
@@ -304,7 +304,7 @@ pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) ->
     };
     let priority = integer(payload, "priority", Some(100), Some(0), Some(1000))?;
     let task_id = format!("conversation-attempt:{attempt_id}");
-    session.lock_key("attempt_dispatch", &attempt_id);
+    session.lock_key("attempt_dispatch", &attempt_id)?;
     let Some(attempt) = session.fetch_one(
         "SELECT a.* FROM storage_generation_attempts AS a JOIN storage_conversation_turns AS t ON t.turn_id=a.turn_id WHERE a.attempt_id=? AND t.user_id=?",
         &params![attempt_id.clone(), user_id],
@@ -399,7 +399,7 @@ pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) ->
     bind.insert("attempt_id".into(), Value::String(attempt_id));
     bind.insert("task_id".into(), Value::String(task_id.clone()));
     bind.insert("user_id".into(), Value::from(user_id));
-    let bound = super::write::turn_attempt_bind(session, &bind)?;
+    let bound = super::start::turn_attempt_bind(session, &bind)?;
     let Value::Object(mut public_attempt) = bound else {
         return fail("database_conflict", "Conversation attempt disappeared during worker dispatch");
     };

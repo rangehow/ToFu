@@ -795,7 +795,7 @@ pub(in crate::engine::tools) fn tool_delegate_project_work(
             "tier": tier,
             "read_only": read_only,
             "use_worktree": use_worktree,
-            "work_class": work_class.map(|w| w.as_str()),
+            "work_class": route_work_class.as_str(),
             "resource_hints": resource_hints,
             "worker_model": worker_model,
             "native_fallback_model": native_fallback_model,
@@ -961,9 +961,7 @@ pub(in crate::engine::tools) fn tool_delegate_project_work(
     if let Some(ref fb) = worker_fallback_model {
         worker_cfg.insert("fallbackModel".into(), json!(fb));
     }
-    if let Some(wc) = work_class {
-        worker_cfg.insert("workClass".into(), json!(wc.as_str()));
-    }
+    worker_cfg.insert("workClass".into(), json!(route_work_class.as_str()));
     if !resource_hints.is_empty() {
         worker_cfg.insert("resourceHints".into(), json!(resource_hints));
     }

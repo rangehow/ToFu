@@ -18513,6 +18513,12 @@ pub struct ConversationSyncV3ConversationQueueItem {
         skip_serializing_if = "Option::is_none"
     )]
     pub background_command: Option<ConversationSyncV3BackgroundCommandCompletion>,
+    #[serde(
+        rename = "drainPresentationId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub drain_presentation_id: Option<String>,
     #[serde(rename = "fromConv", default, skip_serializing_if = "Option::is_none")]
     pub from_conv: Option<String>,
     #[serde(
@@ -18561,6 +18567,12 @@ pub struct ConversationSyncV3ConversationQueueItem {
     pub priority: i64,
     #[serde(rename = "queueId")]
     pub queue_id: String,
+    #[serde(
+        rename = "rowInstanceId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub row_instance_id: Option<String>,
     #[serde(
         rename = "sourceMessageId",
         default,

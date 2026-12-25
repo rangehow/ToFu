@@ -168,22 +168,29 @@ pub(super) fn execute_step<F: Fn() -> bool>(
             now_ms,
             lease_ms,
             task_kinds,
+            user_id,
             slot,
         } => {
-            ctx.slots[*slot] = Some(crate::worker_job::claim_next(
+            ctx.slots[*slot] = Some(crate::worker_job::claim_next_for_owner(
                 ctx.database,
                 ctx.transaction,
                 worker_id,
                 *now_ms,
                 *lease_ms,
                 task_kinds,
+                *user_id,
             )?);
         }
-        TransactionIrStep::WorkerJobClaimHorizon { task_kinds, slot } => {
-            ctx.slots[*slot] = Some(Some(crate::worker_job::claim_horizon(
+        TransactionIrStep::WorkerJobClaimHorizon {
+            task_kinds,
+            user_id,
+            slot,
+        } => {
+            ctx.slots[*slot] = Some(Some(crate::worker_job::claim_horizon_for_owner(
                 ctx.database,
                 ctx.transaction,
                 task_kinds,
+                *user_id,
             )?));
         }
         TransactionIrStep::WorkerJobActiveList {
@@ -208,9 +215,10 @@ pub(super) fn execute_step<F: Fn() -> bool>(
             replay_cursor,
             observed_cancel_sequence,
             observed_wake_sequence,
+            user_id,
             slot,
         } => {
-            ctx.slots[*slot] = Some(Some(crate::worker_job::defer(
+            ctx.slots[*slot] = Some(Some(crate::worker_job::defer_for_owner(
                 ctx.database,
                 ctx.transaction,
                 crate::worker_job::DeferRequest {
@@ -224,6 +232,7 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                     observed_cancel_sequence: *observed_cancel_sequence,
                     observed_wake_sequence: *observed_wake_sequence,
                 },
+                *user_id,
             )?));
         }
         TransactionIrStep::WorkerJobHeartbeat {
@@ -233,9 +242,10 @@ pub(super) fn execute_step<F: Fn() -> bool>(
             now_ms,
             lease_ms,
             replay_cursor,
+            user_id,
             slot,
         } => {
-            ctx.slots[*slot] = Some(Some(crate::worker_job::heartbeat(
+            ctx.slots[*slot] = Some(Some(crate::worker_job::heartbeat_for_owner(
                 ctx.database,
                 ctx.transaction,
                 crate::worker_job::HeartbeatRequest {
@@ -246,6 +256,7 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                     lease_ms: *lease_ms,
                     replay_cursor: *replay_cursor,
                 },
+                *user_id,
             )?));
         }
         TransactionIrStep::WorkerJobClaimState {
@@ -253,15 +264,17 @@ pub(super) fn execute_step<F: Fn() -> bool>(
             worker_id,
             fencing_token,
             now_ms,
+            user_id,
             slot,
         } => {
-            ctx.slots[*slot] = Some(Some(crate::worker_job::claim_state(
+            ctx.slots[*slot] = Some(Some(crate::worker_job::claim_state_for_owner(
                 ctx.database,
                 ctx.transaction,
                 task_id,
                 worker_id,
                 *fencing_token,
                 *now_ms,
+                *user_id,
             )?));
         }
         TransactionIrStep::WorkerJobRequestCancel {
@@ -289,9 +302,10 @@ pub(super) fn execute_step<F: Fn() -> bool>(
             result_ref,
             replay_cursor,
             error_json,
+            user_id,
             slot,
         } => {
-            ctx.slots[*slot] = Some(Some(crate::worker_job::complete(
+            ctx.slots[*slot] = Some(Some(crate::worker_job::complete_for_owner(
                 ctx.database,
                 ctx.transaction,
                 crate::worker_job::CompleteRequest {
@@ -305,6 +319,7 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                     error: serde_json::from_slice(error_json)
                         .map_err(|_| invalid_input("worker job error is not JSON"))?,
                 },
+                *user_id,
             )?));
         }
         TransactionIrStep::VerifyCoordinatorDueWitness {

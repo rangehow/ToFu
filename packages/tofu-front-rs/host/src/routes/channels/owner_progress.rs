@@ -204,6 +204,13 @@ pub(crate) async fn collect_owner_fleet_snapshot(
     // 1. Inspect active worker jobs to know which coordinators/workers are live.
     let mut active_jobs_payload = Map::new();
     active_jobs_payload.insert("user_id".to_owned(), json!(owner));
+    active_jobs_payload.insert(
+        "task_kinds".to_owned(),
+        json!([
+            "conversation-attempt",
+            tofu_contracts::conversation_dispatch::PLANNER_JOB_KIND,
+        ]),
+    );
     let active_jobs: Vec<Value> = match routes
         .query("worker_job.active.list", active_jobs_payload)
         .await
@@ -983,6 +990,11 @@ mod tests {
                     Ok(Value::Array(rows))
                 }
                 "worker_job.active.list" => {
+                    let kinds = payload
+                        .get("task_kinds")
+                        .and_then(Value::as_array)
+                        .expect("worker_job.active.list requires task_kinds");
+                    assert!(!kinds.is_empty(), "task_kinds must be non-empty");
                     Ok(Value::Array(self.active_jobs.lock().unwrap().clone()))
                 }
                 "conversation.get" => Ok(json!({"settings": {"uiLang": "zh"}})),

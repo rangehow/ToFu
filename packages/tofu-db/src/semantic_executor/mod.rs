@@ -10,33 +10,19 @@ use crate::authority_gc::AuthorityGarbageCollectionBudget;
 use crate::entity::EntityKey;
 #[cfg(test)]
 use crate::generated_storage_operations::STORAGE_SCHEMA_VERSION;
-use crate::generated_tofudb_ir::EXECUTABLE_STORAGE_OPERATIONS;
+use crate::generated_tofudb_ir::{EXECUTABLE_STORAGE_OPERATIONS, RECORD_DOCUMENT_NAMESPACE};
 #[cfg(test)]
-#[cfg(test)]
-use crate::generated_tofudb_ir::MAX_RECENT_PROJECT_PATH_CHARACTERS;
-#[cfg(test)]
-use crate::generated_tofudb_ir::MAX_TASK_RESULT_CACHE_BASELINE_BYTES;
-#[cfg(test)]
-#[cfg(test)]
-use crate::generated_tofudb_ir::MAX_WORKER_JOB_CLAIM_KINDS;
-#[cfg(test)]
-use crate::generated_tofudb_ir::MAX_WORKER_JOB_PAYLOAD_BYTES;
-use crate::generated_tofudb_ir::RECORD_DOCUMENT_NAMESPACE;
-#[cfg(test)]
-use crate::generated_tofudb_ir::TASK_RESULT_CACHE_SETTINGS_CONTRACT;
-#[cfg(test)]
-use crate::generated_tofudb_ir::TASK_RESULT_CHECKPOINT_GUARD_CONTRACT;
+use crate::generated_tofudb_ir::{
+    MAX_RECENT_PROJECT_PATH_CHARACTERS, MAX_TASK_RESULT_CACHE_BASELINE_BYTES,
+    MAX_WORKER_JOB_CLAIM_KINDS, MAX_WORKER_JOB_PAYLOAD_BYTES, TASK_RESULT_CACHE_SETTINGS_CONTRACT,
+    TASK_RESULT_CHECKPOINT_GUARD_CONTRACT,
+};
 use crate::semantic::AdmittedRequest;
-use crate::transaction_ir::TransactionIr;
-use crate::transaction_ir::TransactionIrResult;
-use crate::transaction_ir::TransactionIrStep;
+use crate::transaction_ir::{TransactionIr, TransactionIrResult, TransactionIrStep};
 #[cfg(test)]
 use base64::Engine as _;
-use serde_json::json;
-use serde_json::Map;
-use serde_json::Value;
-use sha2::Digest;
-use sha2::Sha256;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 #[cfg(test)]
 use std::io;
 use std::time::Duration;
@@ -51,6 +37,7 @@ pub(crate) mod search_backfill_global;
 mod compile_conversation;
 mod compile_domains;
 mod compile_turn;
+mod compile_turn_events;
 mod error;
 mod search;
 mod validate;
@@ -172,6 +159,26 @@ pub fn execute_admitted_request_with_gc_budget(
     .map(crate::transaction_ir::IrResponse::into_bytes)
 }
 
+fn is_executable_operation(operation: &str) -> bool {
+    EXECUTABLE_STORAGE_OPERATIONS
+        .binary_search(&operation)
+        .is_ok()
+        || crate::semantic::is_plugin_row_operation(operation)
+}
+
+fn ensure_executable_before_deadline(
+    admitted: AdmittedRequest<'_>,
+    now_unix_ms: u64,
+) -> Result<(), SemanticExecutionError> {
+    if now_unix_ms >= admitted.request.deadline_unix_ms {
+        return Err(SemanticExecutionError::DeadlineElapsed);
+    }
+    if !is_executable_operation(admitted.operation.name) {
+        return Err(SemanticExecutionError::UnsupportedOperation);
+    }
+    Ok(())
+}
+
 pub(crate) fn execute_admitted_request_with_notices(
     database: &mut AuthorityDatabase,
     admitted: AdmittedRequest<'_>,
@@ -179,16 +186,7 @@ pub(crate) fn execute_admitted_request_with_notices(
     authority_gc_budget: AuthorityGarbageCollectionBudget,
     notices: &mut Vec<crate::authority::ConversationCommitNotice>,
 ) -> Result<crate::transaction_ir::IrResponse, SemanticExecutionError> {
-    if now_unix_ms >= admitted.request.deadline_unix_ms {
-        return Err(SemanticExecutionError::DeadlineElapsed);
-    }
-    if EXECUTABLE_STORAGE_OPERATIONS
-        .binary_search(&admitted.operation.name)
-        .is_err()
-        && !crate::semantic::is_plugin_row_operation(admitted.operation.name)
-    {
-        return Err(SemanticExecutionError::UnsupportedOperation);
-    }
+    ensure_executable_before_deadline(admitted, now_unix_ms)?;
     if admitted.operation.name == "system.reclaim" {
         let operation = admitted.operation.name;
         return execute_system_reclaim(database, admitted, authority_gc_budget)
@@ -217,16 +215,6 @@ fn execute_admitted_request_inner(
     now_unix_ms: u64,
     notices: &mut Vec<crate::authority::ConversationCommitNotice>,
 ) -> Result<crate::transaction_ir::IrResponse, SemanticExecutionError> {
-    if now_unix_ms >= admitted.request.deadline_unix_ms {
-        return Err(SemanticExecutionError::DeadlineElapsed);
-    }
-    if EXECUTABLE_STORAGE_OPERATIONS
-        .binary_search(&admitted.operation.name)
-        .is_err()
-        && !crate::semantic::is_plugin_row_operation(admitted.operation.name)
-    {
-        return Err(SemanticExecutionError::UnsupportedOperation);
-    }
     // Remaining wall-clock budget shared by every long read loop inside the
     // IR execution (sync/event replay): the admission-time check above only
     // proves the deadline was fresh on entry; loops truncate mid-operation
@@ -589,11 +577,7 @@ pub(crate) fn compile_admitted_command_once(
     {
         return Ok(None);
     }
-    if EXECUTABLE_STORAGE_OPERATIONS
-        .binary_search(&admitted.operation.name)
-        .is_err()
-        && !crate::semantic::is_plugin_row_operation(admitted.operation.name)
-    {
+    if !is_executable_operation(admitted.operation.name) {
         return Ok(None);
     }
     let operation = admitted.operation.name;
@@ -603,23 +587,13 @@ pub(crate) fn compile_admitted_command_once(
     Ok(Some((ir, safe)))
 }
 
-/// Compile an admitted query once outside replica / publication locks so the
-/// speculative cache-only path and its pinned fallback execute the exact same
-/// compiled `TransactionIr` without re-parsing JSON on cold misses.
+/// Compile an admitted query once before speculative cache-only execution so
+/// cold misses reuse the compiled `TransactionIr` on the pinned fallback.
 pub(crate) fn compile_admitted_query_once(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
 ) -> Result<TransactionIr, SemanticExecutionError> {
-    if now_unix_ms >= admitted.request.deadline_unix_ms {
-        return Err(SemanticExecutionError::DeadlineElapsed);
-    }
-    if EXECUTABLE_STORAGE_OPERATIONS
-        .binary_search(&admitted.operation.name)
-        .is_err()
-        && !crate::semantic::is_plugin_row_operation(admitted.operation.name)
-    {
-        return Err(SemanticExecutionError::UnsupportedOperation);
-    }
+    ensure_executable_before_deadline(admitted, now_unix_ms)?;
     let operation = admitted.operation.name;
     compile_admitted_transaction(admitted, now_unix_ms)
         .map_err(|error| error.with_operation_context(operation))

@@ -1,17 +1,29 @@
 ; Compile the same checked native tree as the portable build. The stable AppId
 ; lets Inno Setup upgrade in place and track only files owned by the installer.
+#define DashPos Pos('-', AppVersion)
+#if DashPos > 0
+  #define NumericAppVersion Copy(AppVersion, 1, DashPos - 1)
+#else
+  #define NumericAppVersion AppVersion
+#endif
+#define PlusPos Pos('+', NumericAppVersion)
+#if PlusPos > 0
+  #define NumericAppVersion Copy(NumericAppVersion, 1, PlusPos - 1)
+#endif
+
 [Setup]
 AppId=Tofu.Native.Desktop
 AppName=Tofu
 AppVersion={#AppVersion}
 AppPublisher=Tofu
 AppPublisherURL=https://github.com/rangehow/ToFu
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#NumericAppVersion}
 VersionInfoProductName=Tofu
 VersionInfoDescription=Tofu Desktop Installer
 DefaultDirName={localappdata}\Programs\Tofu
 PrivilegesRequired=lowest
 ArchitecturesAllowed={#TargetArch}
+ArchitecturesInstallIn64BitMode={#TargetArch}
 DisableWelcomePage=no
 DisableDirPage=auto
 DisableProgramGroupPage=yes
@@ -67,6 +79,17 @@ chinesetraditional.RunningServicesBlocked=無法關閉正在執行的 Tofu 服�
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "autostart"; Description: "{cm:AutostartTask}"; GroupDescription: "{cm:AdditionalOptions}"; Flags: unchecked
 
+[InstallDelete]
+; Remove previously materialized multicall aliases and hashed Vite asset chunks
+; before installing the new version so in-place upgrades never leave stale
+; binaries in bin/ or orphaned frontend chunks in static/vite/assets/.
+Type: files; Name: "{app}\bin\tofu.exe"
+Type: files; Name: "{app}\bin\tofu-manager.exe"
+Type: files; Name: "{app}\bin\tofu-engine.exe"
+Type: files; Name: "{app}\bin\tofu-mcp-host.exe"
+Type: files; Name: "{app}\bin\tofu-project-cli.exe"
+Type: files; Name: "{app}\static\vite\assets\*"
+
 [Files]
 ; Wine can hide dotfiles from wildcard enumeration. The manager requires this
 ; marker to recognize a prebuilt installation on first launch.
@@ -86,6 +109,7 @@ Root: HKCU; Subkey: "Software\Classes\tofu"; ValueType: string; ValueName: "URL 
 Root: HKCU; Subkey: "Software\Classes\tofu\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\static\icons\tofu.ico"",0"
 Root: HKCU; Subkey: "Software\Classes\tofu\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\Tofu.exe"" ""%1"""
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "TofuAgent"; ValueData: """{app}\Tofu.exe"" --no-browser"; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "TofuAgent"; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\Tofu.exe"; Description: "{cm:LaunchProgram,Tofu}"; WorkingDir: "{app}"; Flags: postinstall nowait skipifsilent

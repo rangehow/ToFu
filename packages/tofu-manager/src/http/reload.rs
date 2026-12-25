@@ -4,7 +4,7 @@ use crate::reload_request::{ReloadRecord, ReloadRequester};
 use crate::slog;
 use crate::timing::now;
 use serde_json::{json, Value};
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -17,19 +17,19 @@ pub(super) struct PendingReload {
     /// Who asked for this re-exec, what it will exec and what it replaces.
     /// Journaled before the exec, so the image this reload creates can name it.
     pub(super) record: ReloadRecord,
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) image: std::fs::File,
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     pub(super) path: PathBuf,
 }
 
 impl PendingReload {
     pub(super) fn executable(&self) -> PathBuf {
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             PathBuf::from(format!("/proc/self/fd/{}", self.image.as_raw_fd()))
         }
-        #[cfg(not(unix))]
+        #[cfg(not(target_os = "linux"))]
         {
             self.path.clone()
         }
@@ -391,7 +391,7 @@ impl Server {
             request,
             record,
             image,
-            #[cfg(not(unix))]
+            #[cfg(not(target_os = "linux"))]
             path: candidate_path,
         });
         drop(pending);

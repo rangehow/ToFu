@@ -29,8 +29,11 @@ mod inspect;
 mod planner;
 mod probe;
 mod publish;
+mod publish_fs;
 #[cfg(test)]
 mod tests_delivery;
+#[cfg(test)]
+mod tests_delivery_extra;
 #[cfg(test)]
 mod tests_planner;
 mod verify_live;

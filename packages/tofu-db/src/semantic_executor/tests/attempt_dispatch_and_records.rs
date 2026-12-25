@@ -571,7 +571,10 @@ fn settled_turn_append_can_atomically_create_its_conversation_defaults() {
     assert_eq!(conversation["metadata"]["updated_at"], 8_000);
     assert_eq!(conversation["metadata"]["msg_count"], 1);
     assert_eq!(conversation["metadata"]["rev"], 1);
-    assert_eq!(conversation["metadata"]["settings"], json!({"model": "m1"}));
+    assert_eq!(
+        conversation["metadata"]["settings"],
+        json!({"model": "m1", "preset": "m1"})
+    );
 }
 
 #[test]
@@ -1634,7 +1637,7 @@ fn record_domain_matches_version_cas_prefix_order_owner_scope_and_blob_reopen() 
         );
         assert_eq!(
             execute(&mut database, &stale, 5_000).unwrap_err(),
-            SemanticExecutionError::Conflict
+            SemanticExecutionError::ConflictFence(crate::semantic_executor::VERSION_CONFLICT)
         );
         let delete = request(
             "record.delete",

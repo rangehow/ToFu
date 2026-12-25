@@ -559,6 +559,11 @@ fn conversation_catalog_page(session: &Session<'_>, payload: &Payload) -> OpResu
     let settings_keys = settings_keys(payload)?;
     let folder_id =
         if payload.contains_key("folder_id") { Some(required_text(payload, "folder_id", 512)?) } else { None };
+    let exclude_workers = match payload.get("exclude_workers") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return protocol("Invalid conversation worker filter"),
+    };
     let before_updated_at = match get(payload, "before_updated_at") {
         Value::Null => None,
         value => match strict_int(value) {
@@ -579,6 +584,9 @@ fn conversation_catalog_page(session: &Session<'_>, payload: &Payload) -> OpResu
     if let Some(folder) = folder_id {
         base_where.push("json_extract(settings_json, '$.folderId') = ?".into());
         base_params.push(SqlValue::from(folder));
+    }
+    if exclude_workers {
+        base_where.push("substr(id, 1, 7) != 'worker-'".into());
     }
     let count_row = session.fetch_one(
         &format!("SELECT COUNT(*) AS c FROM storage_conversations WHERE {}", base_where.join(" AND ")),
@@ -1135,7 +1143,7 @@ pub(super) fn conversation_create(session: &Session<'_>, payload: &Payload) -> O
     let now = now_ms();
     let created_at = integer(payload, "created_at", Some(now), Some(0), None)?;
     let updated_at = integer(payload, "updated_at", Some(created_at), Some(0), None)?;
-    session.lock_key("conversation", &format!("{user_id}:{conv_id}"));
+    session.lock_key("conversation", &format!("{user_id}:{conv_id}"))?;
     let active_id =
         session.fetch_one("SELECT 1 AS present FROM storage_conversations WHERE id=?", &params![conv_id.as_str()])?;
     let trashed_id = session.fetch_one(
@@ -1180,7 +1188,7 @@ fn conversation_settings_update(session: &Session<'_>, payload: &Payload) -> OpR
     if replace && !expected_settings.is_object() {
         return protocol("Replacing conversation settings requires expected_settings");
     }
-    session.lock_key("conversation", &format!("{user_id}:{conv_id}"));
+    session.lock_key("conversation", &format!("{user_id}:{conv_id}"))?;
     let Some(row) = session.fetch_one(
         "SELECT settings_json, rev FROM storage_conversations \
          WHERE id = ? AND user_id = ?",
@@ -1253,7 +1261,7 @@ fn conversation_metadata_update(session: &Session<'_>, payload: &Payload) -> OpR
             _ => return protocol("Invalid update timestamp"),
         },
     };
-    session.lock_key("conversation", &format!("{user_id}:{conv_id}"));
+    session.lock_key("conversation", &format!("{user_id}:{conv_id}"))?;
     let Some(row) = session.fetch_one(
         "SELECT rev, title FROM storage_conversations WHERE id=? AND user_id=?",
         &params![conv_id.as_str(), user_id],
@@ -1406,7 +1414,7 @@ fn messages_or_empty(value: &SqlValue) -> OpResult<SqlValue> {
 
 fn conversation_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (conv_id, user_id) = conversation_identity(payload)?;
-    session.lock_key("conversation", &format!("{user_id}:{conv_id}"));
+    session.lock_key("conversation", &format!("{user_id}:{conv_id}"))?;
     let identity = params![conv_id.as_str(), user_id];
     let Some(header) = session.fetch_one(
         "SELECT title,messages_json,created_at_ms,updated_at_ms,settings_json,\
@@ -1493,7 +1501,7 @@ fn conversation_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Val
 
 fn conversation_restore(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (conv_id, user_id) = conversation_identity(payload)?;
-    session.lock_key("conversation", &format!("{user_id}:{conv_id}"));
+    session.lock_key("conversation", &format!("{user_id}:{conv_id}"))?;
     let active_owner = session
         .fetch_one("SELECT user_id FROM storage_conversations WHERE id=?", &params![conv_id.as_str()])?
         .map(|row| row.int("user_id"))
@@ -1567,7 +1575,7 @@ fn conversation_clone(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
 
 fn conversation_purge(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (conv_id, user_id) = conversation_identity(payload)?;
-    session.lock_key("conversation", &format!("{user_id}:{conv_id}"));
+    session.lock_key("conversation", &format!("{user_id}:{conv_id}"))?;
     Ok(json!({"purged": purge_conversation_identity(session, &conv_id, user_id)?}))
 }
 
@@ -1584,7 +1592,7 @@ fn conversation_trash_prune(session: &Session<'_>, payload: &Payload) -> OpResul
     for row in &rows {
         let conv_id = py_str(row.get("conversation_id"));
         let user_id = py_int(row.get("user_id"))?;
-        session.lock_key("conversation", &format!("{user_id}:{conv_id}"));
+        session.lock_key("conversation", &format!("{user_id}:{conv_id}"))?;
         purged += purge_conversation_identity(session, &conv_id, user_id)? as i64;
     }
     let remaining = session
@@ -1691,6 +1699,64 @@ mod tests {
             .query(|session| (list_spec.handler)(session, list_payload.as_object().unwrap()), deadline())
             .unwrap();
         assert_eq!(listed.as_array().unwrap().len(), 1);
+
+        // Catalog pages with exclude_workers=true must skip worker-* rows and
+        // report the exact non-worker total_count.
+        let create_worker = json!({
+            "conv_id": "worker-abc1234567890000",
+            "user_id": 11,
+            "title": "Delegated Worker",
+            "created_at": 2_000_000_i64,
+            "settings": {"folderId": "f1"},
+        });
+        let worker_digest = "b".repeat(64);
+        backend
+            .command(
+                "conversation.create",
+                &worker_digest,
+                Some("create-worker-1"),
+                &|session| (create_spec.handler)(session, create_worker.as_object().unwrap()),
+                deadline(),
+                create_spec.receipt_required,
+                create_spec.transaction_timeout_s,
+            )
+            .unwrap();
+        let all_page = backend
+            .query(
+                |session| {
+                    (list_spec.handler)(
+                        session,
+                        json!({"user_id": 11, "catalog_page": true, "include_messages": false, "limit": 10})
+                            .as_object()
+                            .unwrap(),
+                    )
+                },
+                deadline(),
+            )
+            .unwrap();
+        assert_eq!(all_page["total_count"], 2);
+        let filtered_page = backend
+            .query(
+                |session| {
+                    (list_spec.handler)(
+                        session,
+                        json!({
+                            "user_id": 11,
+                            "catalog_page": true,
+                            "include_messages": false,
+                            "limit": 10,
+                            "exclude_workers": true
+                        })
+                        .as_object()
+                        .unwrap(),
+                    )
+                },
+                deadline(),
+            )
+            .unwrap();
+        assert_eq!(filtered_page["total_count"], 1);
+        assert_eq!(filtered_page["has_more"], false);
+        assert_eq!(filtered_page["items"][0]["metadata"]["id"], "c1");
     }
 
     #[test]

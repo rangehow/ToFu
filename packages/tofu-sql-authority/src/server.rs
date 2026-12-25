@@ -9,9 +9,9 @@
 //! the client's EOF before closing (response delivery before close).
 
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -156,6 +156,31 @@ pub struct Server {
     peak_active: AtomicU64,
     rejected: AtomicU64,
     stopping: AtomicBool,
+    listen_addr: Mutex<Option<SocketAddr>>,
+}
+
+struct ActiveRpcGuard<'a>(&'a AtomicU64);
+
+impl<'a> ActiveRpcGuard<'a> {
+    fn enter(active: &'a AtomicU64, peak: &AtomicU64) -> Self {
+        let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(count, Ordering::SeqCst);
+        Self(active)
+    }
+}
+
+impl Drop for ActiveRpcGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct ListenAddrGuard<'a>(&'a Mutex<Option<SocketAddr>>);
+
+impl Drop for ListenAddrGuard<'_> {
+    fn drop(&mut self) {
+        *crate::sync_util::lock_unpoisoned(self.0) = None;
+    }
 }
 
 fn closed_mid_frame() -> StorageError {
@@ -253,6 +278,7 @@ impl Server {
             peak_active: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
+            listen_addr: Mutex::new(None),
         })
     }
 
@@ -266,6 +292,7 @@ impl Server {
             peak_active: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
+            listen_addr: Mutex::new(None),
         })
     }
 
@@ -274,11 +301,25 @@ impl Server {
     }
 
     pub fn serve(self: &Arc<Self>, listener: TcpListener) {
-        for stream in listener.incoming() {
+        *crate::sync_util::lock_unpoisoned(&self.listen_addr) = listener.local_addr().ok();
+        let _addr_guard = ListenAddrGuard(&self.listen_addr);
+        loop {
             if self.stopping.load(Ordering::SeqCst) {
                 break;
             }
-            let Ok(stream) = stream else { continue };
+            let stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    if self.stopping.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            if self.stopping.load(Ordering::SeqCst) {
+                break;
+            }
             let server = Arc::clone(self);
             let spawned = std::thread::Builder::new().name("tofu-storage-rpc".into()).spawn(move || {
                 server.handle(stream);
@@ -292,6 +333,9 @@ impl Server {
 
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        if let Some(addr) = *crate::sync_util::lock_unpoisoned(&self.listen_addr) {
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(100));
+        }
         if let Some(nc) = &self.native_checkpoint {
             nc.close();
         }
@@ -299,19 +343,23 @@ impl Server {
 
     fn handle(&self, stream: TcpStream) {
         use std::io::BufRead;
-        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-        self.peak_active.fetch_max(active, Ordering::SeqCst);
+        let _active_guard = ActiveRpcGuard::enter(&self.active, &self.peak_active);
         let _ = stream.set_read_timeout(Some(FRAME_TIMEOUT));
         let _ = stream.set_nodelay(true);
         let mut reader = io::BufReader::new(&stream);
         let mut writer = &stream;
         while let Some(true) = self.handle_one(&mut reader, &mut writer) {
-            match reader.fill_buf() {
-                Ok(buf) if !buf.is_empty() => continue,
-                _ => break,
+            let has_more = loop {
+                match reader.fill_buf() {
+                    Ok(buf) => break !buf.is_empty(),
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break false,
+                }
+            };
+            if !has_more {
+                break;
             }
         }
-        self.active.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// Serve one frame; `Some(true)` keeps the socket for another.
@@ -461,6 +509,7 @@ impl Server {
         match (kind.as_str(), operation.as_str()) {
             ("health", "system.health") => {
                 let mut health = self.backend.health(deadline);
+                let is_sqlite = matches!(self.backend, AuthorityBackend::Sqlite(_));
                 health["ownerScopedWorkerClaims"] = json!(1);
                 health["ownerScopedProjectIntegration"] = json!(1);
                 health["ownerScopedAssignmentPublication"] = json!(1);
@@ -471,9 +520,11 @@ impl Server {
                     health[tofu_contracts::coordinator_deadline::CAPABILITY] = json!(1);
                     health[tofu_contracts::coordinator_deadline::RECOVERY_CAPABILITY] = json!(1);
                     health[tofu_contracts::coordinator_deadline::DUE_WITNESS_CAPABILITY] = json!(1);
-                    health[tofu_contracts::live_guidance::SQLITE_COORDINATOR_CAPABILITY] = json!(1);
-                    health[tofu_contracts::live_guidance::SQLITE_MANAGED_CAPABILITY] = json!(1);
-                    health[tofu_contracts::pending_guidance::SQLITE_MANAGED_LATE_CAPABILITY] = json!(1);
+                    if is_sqlite {
+                        health[tofu_contracts::live_guidance::SQLITE_COORDINATOR_CAPABILITY] = json!(1);
+                        health[tofu_contracts::live_guidance::SQLITE_MANAGED_CAPABILITY] = json!(1);
+                        health[tofu_contracts::pending_guidance::SQLITE_MANAGED_LATE_CAPABILITY] = json!(1);
+                    }
                     health[tofu_contracts::router_report_notice::CAPABILITY] = json!(1);
                     health[tofu_contracts::coordinator_report::FILES_CAPABILITY] = json!(1);
                     health[tofu_contracts::conversation_dispatch::OWNER_SCOPED_SETTLED_EDIT_CAPABILITY] = json!(1);
@@ -486,7 +537,9 @@ impl Server {
                 health["ownerScopedConversationAttemptTimingList"] = json!(1);
                 health["ownerScopedManualCompaction"] = json!(1);
                 health["ownerScopedSwarmStatus"] = json!(1);
-                health[tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY] = json!(1);
+                if is_sqlite {
+                    health[tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY] = json!(1);
+                }
                 health[tofu_contracts::account_read::BILLING_HEALTH_FIELD] = json!(1);
                 health[tofu_contracts::account_read::WALLET_LEDGER_HEALTH_FIELD] = json!(1);
                 health[tofu_contracts::account_read::ADMIN_USER_HEALTH_FIELD] = json!(1);
@@ -510,12 +563,14 @@ impl Server {
                     health["ownerScopedDesktopReplacement"] = json!(1);
                     health["ownerScopedOrchestrationRoleAdmission"] = json!(1);
                     health["ownerScopedOrchestrationRoleExecution"] = json!(1);
-                    health[tofu_contracts::headless_completion_sqlite::CAPABILITY] = json!(1);
-                    health[tofu_contracts::headless_completion_sqlite::EVENTS_CAPABILITY] = json!(1);
-                    health[tofu_contracts::headless_completion_sqlite::STREAM_CAPABILITY] = json!(1);
-                    health[tofu_contracts::headless_completion_sqlite::STOP_CAPABILITY] = json!(1);
-                    health[tofu_contracts::headless_completion_sqlite::FREE_AGENT_CAPABILITY] = json!(1);
-                    health[tofu_contracts::headless_client_sqlite::CAPABILITY] = json!(1);
+                    if is_sqlite {
+                        health[tofu_contracts::headless_completion_sqlite::CAPABILITY] = json!(1);
+                        health[tofu_contracts::headless_completion_sqlite::EVENTS_CAPABILITY] = json!(1);
+                        health[tofu_contracts::headless_completion_sqlite::STREAM_CAPABILITY] = json!(1);
+                        health[tofu_contracts::headless_completion_sqlite::STOP_CAPABILITY] = json!(1);
+                        health[tofu_contracts::headless_completion_sqlite::FREE_AGENT_CAPABILITY] = json!(1);
+                        health[tofu_contracts::headless_client_sqlite::CAPABILITY] = json!(1);
+                    }
                     health["ownerScopedOrchestrationRoleChain"] = json!(1);
                     health["ownerScopedOrchestrationFirstEdgeBranch"] = json!(1);
                     health["ownerScopedOrchestrationChecklistRole"] = json!(1);
@@ -656,7 +711,7 @@ impl Server {
         };
         let payload_value = account_body.as_ref().unwrap_or(&payload_value);
         let Some(payload) = payload_value.as_object() else {
-            return Err(StorageError::new("database_invalid", "Authority payload must be a JSON object"));
+            return Err(StorageError::protocol("Authority payload must be a JSON object"));
         };
         if payload.contains_key(password_session::LOOKUP_SCOPE_FIELD)
             && (operation != password_session::AUTHENTICATION

@@ -415,6 +415,36 @@ published_live_state() {
     return 0
 }
 
+atomic_symlink_dir() {
+    local target="$1" link="$2" tmp
+    [ -n "$target" ] && [ -d "$target" ] || return 0
+    tmp="${link}.rollback-tmp.$$"
+    rm -f "$tmp"
+    ln -s "$target" "$tmp" && mv -Tf "$tmp" "$link"
+}
+
+rollback_unlive_symlinks() {
+    # Restore `current` and `manager-current` only when the published release
+    # never became live (state=failed, PUBLISHED_LIVE=0), so a failed pre-live
+    # deploy never leaves symlinks pointing at an unserving slot while never
+    # disturbing a live-but-unverified slot that needs `reverify`.
+    [ "${PUBLISHED_LIVE:-0}" -eq 0 ] || return 0
+    local restored=0
+    if [ -n "${PREVIOUS_CURRENT_SLOT:-}" ] && [ -d "$PREVIOUS_CURRENT_SLOT" ]; then
+        if atomic_symlink_dir "$PREVIOUS_CURRENT_SLOT" "$PROJECT/data/releases/current"; then
+            restored=1
+        fi
+    fi
+    if [ -n "${PREVIOUS_MANAGER_SLOT:-}" ] && [ -d "$PREVIOUS_MANAGER_SLOT" ]; then
+        if atomic_symlink_dir "$PREVIOUS_MANAGER_SLOT" "$PROJECT/data/releases/manager-current"; then
+            restored=1
+        fi
+    fi
+    if [ "$restored" -eq 1 ]; then
+        say "Rolled back release symlinks (current=${PREVIOUS_CURRENT_SLOT:-unchanged}, manager-current=${PREVIOUS_MANAGER_SLOT:-unchanged})."
+    fi
+}
+
 receipt_fail() {
     if [ -z "$RELEASE_DIR" ] || [ ! -x "$RECEIPT" ]; then
         return 0
@@ -459,6 +489,9 @@ receipt_fail() {
         --reason "$reason" \
         --published-live "$live" \
         --detail "$*" >/dev/null 2>&1 || true
+    if [ "$state" = "failed" ]; then
+        rollback_unlive_symlinks
+    fi
     if [ "$state" = "unverified" ]; then
         local what=""
         if [ "$live" = "true" ]; then
@@ -953,6 +986,16 @@ if (mode === "inline" || mode === "prebuilt") {
     }
     return measured;
   });
+  const startHead = text(process.env.DEPLOY_LOCAL_HEAD_AT_START).trim().toLowerCase();
+  const finishHead = head().trim().toLowerCase();
+  const sourceMovedDuringBuild = Boolean(startHead) && Boolean(finishHead) && startHead !== finishHead;
+  if (mode === "inline" && sourceMovedDuringBuild) {
+    refuse(
+      "build-source-moved",
+      `HEAD moved during the inline compile (started at ${short(startHead)}, finished at ${short(finishHead)}); `
+      + "refusing to stamp mixed-revision binaries as verified",
+    );
+  }
   emit({
     provider,
     command: plan.command,
@@ -962,11 +1005,10 @@ if (mode === "inline" || mode === "prebuilt") {
     // A compile-in-the-deploy names the tree it STARTED from (the shell above
     // read HEAD before cargo ran) and says whether that tree survived the build;
     // 'head()' here is the END reading, never the claim.
-    sourceRevision: text(process.env.DEPLOY_LOCAL_HEAD_AT_START).trim().toLowerCase() || head(),
-    headAtStart: text(process.env.DEPLOY_LOCAL_HEAD_AT_START).trim().toLowerCase() || head(),
-    headAtFinish: head(),
-    sourceMovedDuringBuild: Boolean(text(process.env.DEPLOY_LOCAL_HEAD_AT_START).trim())
-      && text(process.env.DEPLOY_LOCAL_HEAD_AT_START).trim().toLowerCase() !== head().trim().toLowerCase(),
+    sourceRevision: startHead || finishHead,
+    headAtStart: startHead || finishHead,
+    headAtFinish: finishHead,
+    sourceMovedDuringBuild,
     reused: false,
     receipt: "",
     receiptSha256: "",
@@ -1394,13 +1436,13 @@ measure_local_artifacts() { # inline|prebuilt
     local mode="${1:-inline}" out="" rc=0 kind a b c4 gate="" detail=""
     out="$(build_provenance "$mode")" || rc=$?
     if [ "$rc" -ne 0 ]; then
-        if [ "$mode" = "prebuilt" ]; then
-            while IFS=$'\t' read -r kind a b; do
-                if [ "$kind" = "refused" ]; then
-                    gate="$a"
-                    detail="$b"
-                fi
-            done <<<"$out"
+        while IFS=$'\t' read -r kind a b; do
+            if [ "$kind" = "refused" ]; then
+                gate="$a"
+                detail="$b"
+            fi
+        done <<<"$out"
+        if [ -n "$gate" ] || [ "$mode" = "prebuilt" ]; then
             refuse_build "${gate:-build-gate-unavailable}" \
                 "${detail:-the provenance measurement exited $rc without naming a gate}" "$rc"
         fi
@@ -1412,6 +1454,9 @@ measure_local_artifacts() { # inline|prebuilt
                 build-json) BUILD_PROVENANCE_JSON="$a" ;;
             esac
         done <<<"$out"
+    fi
+    if [ "$mode" = "inline" ] && [ -n "${LOCAL_BUILD_HEAD_AT_START:-}" ]; then
+        BUILD_SOURCE_REVISION="$LOCAL_BUILD_HEAD_AT_START"
     fi
     # Whatever else happened, the bytes about to be published must be bound to
     # this tree by a verified receipt — or this deploy refuses (33/34).
@@ -1776,7 +1821,7 @@ build_frontend_bundle() {
 build_rust_runtime() {
     (
         cd "$PROJECT"
-        cargo "${BUILD_CARGO_ARGS[@]}"
+        CARGO_INCREMENTAL=0 cargo "${BUILD_CARGO_ARGS[@]}"
         local pair src dst tmp
         for pair in "${BUILD_MULTICALL_LINKS[@]}"; do
             src="${pair%%:*}"
@@ -1967,6 +2012,10 @@ PUBLISH_PROVENANCE_ARGS=()
 if [ -n "${BUILD_SOURCE_REVISION:-}" ]; then
     PUBLISH_PROVENANCE_ARGS=(--source-revision "$BUILD_SOURCE_REVISION")
 fi
+PREVIOUS_CURRENT_SLOT="$(readlink -f "$PROJECT/data/releases/current" 2>/dev/null || true)"
+[ -d "$PREVIOUS_CURRENT_SLOT" ] || PREVIOUS_CURRENT_SLOT=""
+PREVIOUS_MANAGER_SLOT="$(readlink -f "$PROJECT/data/releases/manager-current" 2>/dev/null || true)"
+[ -d "$PREVIOUS_MANAGER_SLOT" ] || PREVIOUS_MANAGER_SLOT=""
 say "Publishing unified release tuple (server=$EXPECTED_SHA)..."
 guard publish "$PROJECT/scripts/release_server.sh" "$SERVER_BIN" \
     --engine "$ENGINE_BIN" \

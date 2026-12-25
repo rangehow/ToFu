@@ -333,6 +333,10 @@ fn side_by_side_comparison_and_showcase_spec_validate_and_compose() {
         "height": 720,
         "fps": 24.0,
         "split_ratio": 0.40,
+        "audio_normalize_lufs": -14.0,
+        "left_segments": [
+            {"id": "l1", "kind": "video", "source_path": "agent_24fps.mp4", "frames": 24}
+        ],
         "left_panels": [
             {"id": "p1", "start_frame": 0, "end_frame": 24, "html": "<html><body>Agent</body></html>"}
         ],
@@ -343,4 +347,21 @@ fn side_by_side_comparison_and_showcase_spec_validate_and_compose() {
     .unwrap();
     assert!(spec.validate().is_empty());
     assert_eq!(spec.total_frames(), 24);
+
+    let bad_spec: ShowcaseSpec = serde_json::from_value(json!({
+        "width": 1280,
+        "height": 720,
+        "fps": 24.0,
+        "audio_normalize_lufs": -2.0,
+        "left_segments": [
+            {"id": "l_bad", "kind": "video", "frames": 10}
+        ],
+        "right_segments": [
+            {"id": "s1", "kind": "still", "source_path": "plate.png", "frames": 10}
+        ]
+    }))
+    .unwrap();
+    let errs = bad_spec.validate();
+    assert!(errs.iter().any(|e| e.contains("left_segments[0]")));
+    assert!(errs.iter().any(|e| e.contains("audio_normalize_lufs")));
 }

@@ -112,7 +112,9 @@ impl Vm<'_> {
                 "consensus_decision":review["consensus_decision"],
                 "mean_venue_overall":review["mean_venue_overall"],
                 "ac_venue_overall":review["ac_venue_overall"],
-                "next_action":review["next_action"]})
+                "next_action":review["next_action"],
+                "unchanged_pdf_short_circuit":review["unchanged_pdf_short_circuit"],
+                "strategic_pivot_diagnosis":review["strategic_pivot_diagnosis"]})
         } else {
             Value::Null
         };

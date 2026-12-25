@@ -170,8 +170,10 @@ are ignored instead of reporting zero memory, unknown memory stays omitted,
 and aggregate free VRAM is emitted only when every reported GPU row carries a
 valid free measurement (an explicit measured zero is retained). The probe
 timestamp is taken when the pinned SSH session completes, so a slow probe does
-not backdate freshness, and output containing no recognizable probe facts
-fails closed instead of producing a fresh empty manifest.
+not backdate freshness. Recognized keys whose values are all empty (the script
+header lines can be empty when every local command fails), as well as output
+with no recognized probe facts, fail closed instead of producing a fresh empty
+manifest; a successful probe reporting zero GPU cards remains fresh.
 The SSH probe stores one latest observation per owner and node. Its digest
 binds the observation to the registered connection and roots. Discovery
 refreshes leave the reviewed configuration revision available for approval.

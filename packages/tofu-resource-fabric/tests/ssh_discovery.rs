@@ -140,3 +140,118 @@ fn empty_or_unrecognized_probe_output_fails_closed_instead_of_fresh_defaults() {
         );
     }
 }
+
+#[test]
+fn all_empty_recognized_probe_keys_do_not_create_a_fresh_manifest() {
+    for stdout in [
+        // The real script always prints these four headers even when every
+        // local command fails; empty values are not observed facts.
+        "os=\narch=\ncpus=\nmem_kb=\n",
+        "os=  \narch= \ncpus=\nmem_kb=\n",
+        "os=\narch=\ncpus=0\nmem_kb=0\ntool=\ngpu=\nstorage=\n",
+        "os=\narch=\ncpus=\nmem_kb=\ntool=\ngpu=Model||\nstorage=0\n",
+    ] {
+        let result = parse_discovery_output(
+            NodeId::parse("ssh-fixture").unwrap(),
+            "SSH fixture",
+            stdout,
+            1_700_000_000.0,
+            300.0,
+        );
+        assert!(
+            result.is_err(),
+            "{stdout:?} must not become a fresh manifest"
+        );
+    }
+}
+
+#[test]
+fn successful_probe_with_zero_gpus_stays_fresh() {
+    let manifest = parse("os=linux\narch=x86_64\ncpus=8\nmem_kb=8388608\ntool=git\n");
+    assert_eq!(
+        manifest.inventory.discovery_state,
+        tofu_resource_fabric::discovery::DiscoveryState::Basic
+    );
+    let compute = manifest.compute.as_ref().unwrap();
+    assert_eq!(compute.cpu_cores, Some(8));
+    assert_eq!(compute.memory_gib, Some(8.0));
+    assert!(compute.accelerators.is_empty(), "{compute:?}");
+    assert!(manifest.dynamic_state.is_none());
+    assert!(manifest.has_toolchain("git"));
+}
+
+#[test]
+fn partial_bad_gpu_rows_keep_valid_cards_without_aggregating_free_vram() {
+    let manifest = parse(
+        "os=linux\narch=x86_64\ncpus=8\nmem_kb=8388608\n\
+         gpu=NVIDIA H100 80GB|81920|65536\ngpu=\ngpu=Failed to initialize NVML: Unknown Error||\n",
+    );
+    let compute = manifest.compute.as_ref().unwrap();
+    assert_eq!(compute.accelerators.len(), 1, "{compute:?}");
+    assert_eq!(
+        compute.accelerators[0].model.as_deref(),
+        Some("NVIDIA H100 80GB")
+    );
+    assert_eq!(compute.accelerators[0].memory_gib_per_device, Some(80.0));
+    assert!(
+        manifest.dynamic_state.is_none(),
+        "a malformed sibling row makes the aggregate free-VRAM sample incomplete: {:?}",
+        manifest.dynamic_state
+    );
+}
+
+#[test]
+fn cli_parse_discovery_entrypoint_rejects_empty_keys_and_accepts_zero_cards() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use tofu_resource_fabric::discovery::DiscoveryState;
+
+    let run = |stdout: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-fabric"))
+            .arg("ssh-parse-discovery")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the fabric binary starts");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(
+                serde_json::to_string(&serde_json::json!({
+                    "node_id": "ssh-fixture",
+                    "name": "SSH fixture",
+                    "stdout": stdout,
+                    "now": 1_700_000_000.0,
+                    "ttl_seconds": 300.0,
+                }))
+                .unwrap()
+                .as_bytes(),
+            )
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("CLI emits JSON");
+        (output.status.code().unwrap_or(-1), value)
+    };
+
+    let (code, rejected) = run("os=\narch=\ncpus=\nmem_kb=\n");
+    assert_ne!(code, 0, "{rejected}");
+    assert_eq!(rejected["ok"], false, "{rejected}");
+
+    let (code, accepted) = run("os=linux\narch=x86_64\ncpus=8\nmem_kb=8388608\ntool=git\n");
+    assert_eq!(code, 0, "{accepted}");
+    assert_eq!(accepted["ok"], true, "{accepted}");
+    assert_eq!(
+        accepted["manifest"]["inventory"]["discovery_state"],
+        serde_json::json!(DiscoveryState::Basic)
+    );
+    assert!(accepted["manifest"].get("compute").is_some(), "{accepted}");
+    assert!(
+        accepted["manifest"]["compute"]
+            .get("accelerators")
+            .is_none(),
+        "zero-GPU success must not synthesize accelerators: {accepted}"
+    );
+}

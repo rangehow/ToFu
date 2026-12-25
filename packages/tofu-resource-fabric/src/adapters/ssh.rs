@@ -882,6 +882,16 @@ fn parse_gpu_total_mib(raw: &str) -> Option<u64> {
         .filter(|mib| *mib > 0)
 }
 
+/// A storage probe line is an observation only when it names a registered
+/// root index and a device token; an empty `storage=` or bare index is not.
+fn storage_line_observes_fact(value: &str) -> bool {
+    let mut fields = value.split_ascii_whitespace();
+    let Some(index) = fields.next() else {
+        return false;
+    };
+    index.parse::<usize>().is_ok() && fields.next().is_some_and(|device| !device.is_empty())
+}
+
 /// Parse the key=value stdout emitted by `DISCOVER_SCRIPT` into a basic
 /// `NodeManifest` for an SSH-only (agentless) host.
 pub fn parse_discovery_output(
@@ -917,35 +927,34 @@ pub fn parse_discovery_output(
         let value = value.trim();
         match key {
             "os" => {
-                saw_probe_fact = true;
                 if !value.is_empty() {
                     platform = value.to_string();
+                    saw_probe_fact = true;
                 }
             }
             "arch" => {
-                saw_probe_fact = true;
                 if !value.is_empty() {
                     architecture = value.to_string();
+                    saw_probe_fact = true;
                 }
             }
             "cpus" => {
-                saw_probe_fact = true;
                 if let Ok(n) = value.parse::<u32>() {
                     if n >= 1 {
                         cpu_cores = Some(n);
+                        saw_probe_fact = true;
                     }
                 }
             }
             "mem_kb" => {
-                saw_probe_fact = true;
                 if let Ok(kb) = value.parse::<u64>() {
                     if kb > 0 {
                         memory_gib = Some(((kb as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0);
+                        saw_probe_fact = true;
                     }
                 }
             }
             "tool" => {
-                saw_probe_fact = true;
                 if value.is_empty() {
                     continue;
                 }
@@ -961,9 +970,9 @@ pub fn parse_discovery_output(
                         version: None,
                     },
                 );
+                saw_probe_fact = true;
             }
             "gpu" => {
-                saw_probe_fact = true;
                 gpu_rows_present = true;
                 let mut row_complete = false;
                 let parts: Vec<&str> = value.split('|').collect();
@@ -976,6 +985,7 @@ pub fn parse_discovery_output(
                         let has_evidence =
                             total_mib.is_some() || free_mib.is_some_and(|free_mib| free_mib > 0.0);
                         if has_evidence {
+                            saw_probe_fact = true;
                             *gpu_groups.entry((model.to_owned(), total_mib)).or_insert(0) += 1;
                         }
                         if has_evidence {
@@ -990,7 +1000,7 @@ pub fn parse_discovery_output(
                     free_vram_complete = false;
                 }
             }
-            "storage" => {
+            "storage" if storage_line_observes_fact(value) => {
                 saw_probe_fact = true;
             }
             _ => {}
@@ -999,7 +1009,7 @@ pub fn parse_discovery_output(
     if !saw_probe_fact {
         return Err(FabricError::new(
             codes::INVALID,
-            "SSH discovery output contained no recognizable probe facts",
+            "SSH discovery output contained no observed probe facts",
         ));
     }
 
@@ -2181,6 +2191,41 @@ mod tests {
         assert!(manifest.protocol.is_none());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_real_discovery_script_can_emit_all_empty_headers_and_parser_rejects_them() {
+        let empty_path = tempfile::tempdir().unwrap();
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(DISCOVER_SCRIPT)
+            .arg("tofu-fabric")
+            .env("PATH", empty_path.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(stdout, "os=\narch=\ncpus=\nmem_kb=\n", "{stdout:?}");
+        assert!(
+            parse_discovery_output(
+                NodeId::parse("ssh-box").unwrap(),
+                "SSH Box",
+                &stdout,
+                1000.0,
+                300.0,
+            )
+            .is_err(),
+            "empty recognized headers must not become a fresh manifest"
+        );
+    }
+
     #[test]
     fn observed_storage_ignores_zero_or_inverted_df_capacities() {
         let node = NodeId::parse("ssh-box").unwrap();
@@ -2203,6 +2248,9 @@ mod tests {
             assert_eq!(storage.disk_total_gib, None, "{output}");
             assert_eq!(storage.disk_free_gib, None, "{output}");
         }
+        let known_zero = observed_storage(&node, &roots, "storage=0 7 2097152 0\n").unwrap();
+        assert_eq!(known_zero.disk_total_gib, Some(2.0));
+        assert_eq!(known_zero.disk_free_gib, Some(0.0));
     }
 
     #[cfg(unix)]

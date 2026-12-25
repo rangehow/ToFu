@@ -165,6 +165,15 @@ pass cleanly.
 (`ConceptHero`, `MethodDiagram`, `ResultChart`, `Other`) and `figure_depth_audit::audit_figures_with_style`
 remains enforced on every figure receipt (`.tofu/figure_audits.json`).
 
+`paper_figure(action='inspect'|'render_svg')` resolves its `role` hint through
+`figures::figure_role_for_kind`, which accepts the four canonical `FigureRole`
+names from the tool schema (`concept_hero`, `method_diagram`, `result_chart`,
+`other`) and keeps legacy figure-kind aliases (`architecture_flow`, `bar`,
+`table`, …) mapping to the same roles. Omitted or unrecognized hints preserve
+each action's existing default (`inspect`: `result_chart`; `render_svg`:
+`method_diagram`; `compose_diagram`: `concept_hero`), and the parsed role is
+recorded in the receipt and evaluated by the house-style audit.
+
 ## Verification
 
 ```sh

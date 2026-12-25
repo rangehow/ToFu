@@ -134,6 +134,7 @@ pub(super) fn fetch_single_url(
             allow_private_override: false,
             download: false,
             fetch_quality_skip,
+            redirect_policy: RedirectPolicy::Follow,
         },
         cancel,
     ) {
@@ -192,7 +193,7 @@ pub(super) fn fetch_single_url(
                     *pending_review = Some(review);
                     direct_failure
                 }
-                HttpFetchError::Network(message) => message,
+                HttpFetchError::Network(message) | HttpFetchError::PreSend(message) => message,
                 other => other.to_string(),
             };
             return ToolRun::Finished {

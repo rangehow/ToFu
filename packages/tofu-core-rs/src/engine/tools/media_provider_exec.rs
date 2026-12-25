@@ -41,9 +41,11 @@ use tofu_storage_client::StorageV2Client;
 
 use crate::engine::cancel::CancelToken;
 use crate::engine::oauth::OAuthTokenManager;
-use crate::engine::provider_routing::{ResolvedProviderRoute, StorageProviderResolver};
+use crate::engine::provider_routing::{
+    ModelRoutingStore, ResolvedProviderRoute, StorageProviderResolver,
+};
 
-use super::web::{http_fetch, WebToolConfig};
+use super::web::{http_fetch, http_fetch_no_redirect, WebToolConfig};
 use super::MediaGenTool;
 
 const TASK_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -52,6 +54,27 @@ const VIDEO_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const AUDIO_RESPONSE_BYTES: usize = 48 * 1024 * 1024;
 // mirrors packages/tofu-front-rs/host/src/routes/media_generations.rs:92
 const MAX_MEDIA_ASSET_BYTES: usize = 128 * 1024 * 1024;
+
+const MEDIA_NOT_DELIVERED_PREFIX: &str = "media_provider_not_delivered:";
+const DELIVERY_UNKNOWN_PREFIX: &str = "delivery_unknown:";
+
+fn media_not_delivered_error(detail: impl AsRef<str>) -> String {
+    let trimmed = detail.as_ref().trim();
+    if trimmed.starts_with(MEDIA_NOT_DELIVERED_PREFIX) {
+        trimmed.to_owned()
+    } else {
+        format!("{MEDIA_NOT_DELIVERED_PREFIX} {trimmed}")
+    }
+}
+
+fn delivery_unknown_error(detail: impl AsRef<str>) -> String {
+    let trimmed = detail.as_ref().trim();
+    if trimmed.starts_with(DELIVERY_UNKNOWN_PREFIX) {
+        trimmed.to_owned()
+    } else {
+        format!("{DELIVERY_UNKNOWN_PREFIX} {trimmed}")
+    }
+}
 
 fn now_millis() -> i64 {
     SystemTime::now()
@@ -178,14 +201,13 @@ fn get_bytes_sync(
 
 fn is_overflowable_http_status(status: u16, body: &[u8]) -> bool {
     match status {
-        401 | 402 | 429 | 502 | 503 | 504 => true,
+        401 | 402 => true,
         403 => {
             let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
             lower.contains("quota")
                 || lower.contains("credit")
                 || lower.contains("balance")
-                || lower.contains("rate limit")
-                || lower.contains("insufficient")
+                || lower.contains("billing")
         }
         _ => false,
     }
@@ -208,6 +230,13 @@ enum SingleAttemptResult {
     Ok(Box<UnifiedAttemptOutput>),
     Overflow(String),
     Fatal(String),
+}
+
+#[derive(Debug, Clone)]
+struct MediaSendError {
+    detail: String,
+    /// True only when the failure proves no request bytes reached the peer.
+    pre_send: bool,
 }
 
 /// Execute any multimodal generation modality (`image`, `video`, `music`,
@@ -248,10 +277,10 @@ fn execute_unified_adapter_single(
     let send_req = |req: &PreparedHttpRequest,
                     timeout_s: u64,
                     max_bytes: usize|
-     -> Result<(u16, Vec<u8>), String> {
+     -> Result<(u16, Vec<u8>), MediaSendError> {
         let cfg = cfg_for_media(web_cfg, timeout_s, max_bytes);
         let cancel = CancelToken::new();
-        let resp = http_fetch(
+        let resp = http_fetch_no_redirect(
             &cfg,
             req.method,
             &req.url,
@@ -260,29 +289,48 @@ fn execute_unified_adapter_single(
             false,
             &cancel,
         )
-        .map_err(|e| format!("media provider {} failed: {e:?}", req.method))?;
+        .map_err(|e| MediaSendError {
+            detail: format!("media provider {} failed: {e:?}", req.method),
+            pre_send: e.is_provably_pre_send(),
+        })?;
         Ok((resp.status, resp.body))
     };
 
     let submit_req = match adapter.prepare_submit(&ctx, &input) {
         Ok(r) => r,
-        Err(e) => return SingleAttemptResult::Fatal(e),
+        Err(e) => return SingleAttemptResult::Fatal(media_not_delivered_error(e)),
     };
     let (status, body) = match send_req(&submit_req, 180, max_download_bytes) {
         Ok(r) => r,
-        Err(e) => return SingleAttemptResult::Overflow(e),
+        Err(err) => {
+            if err.pre_send {
+                return SingleAttemptResult::Overflow(media_not_delivered_error(err.detail));
+            }
+            // The request may have reached the provider (post-POST EOF,
+            // timeout, or response-body failure): never replay another
+            // candidate under this single authorization.
+            return SingleAttemptResult::Fatal(delivery_unknown_error(err.detail));
+        }
     };
     if is_overflowable_http_status(status, &body) {
         let preview = String::from_utf8_lossy(&body);
         let snippet: String = preview.chars().take(240).collect();
-        return SingleAttemptResult::Overflow(format!(
+        return SingleAttemptResult::Overflow(media_not_delivered_error(format!(
             "provider '{}' returned HTTP {status}: {snippet}",
             route.provider_id
-        ));
+        )));
+    }
+    // HTTP 429 is a provably unbilled rejection, but a single authorization
+    // must never replay a different candidate after it.
+    if status == 429 {
+        let preview = String::from_utf8_lossy(&body);
+        let snippet: String = preview.chars().take(240).collect();
+        let detail = format!("HTTP 429 without fallback/replay: {}", snippet.trim());
+        return SingleAttemptResult::Fatal(media_not_delivered_error(detail));
     }
     let outcome = match adapter.parse_submit(&ctx, &input, status, &body) {
         Ok(o) => o,
-        Err(e) => return SingleAttemptResult::Fatal(e),
+        Err(e) => return SingleAttemptResult::Fatal(delivery_unknown_error(e)),
     };
 
     let (raw_bytes, mime_hint, duration_s, cost_usd, task_id) = match outcome {
@@ -351,7 +399,7 @@ fn execute_unified_adapter_single(
                 }
                 let (p_status, p_body) = match send_req(&poll_request, 60, TASK_RESPONSE_BYTES) {
                     Ok(r) => r,
-                    Err(e) => return SingleAttemptResult::Fatal(e),
+                    Err(err) => return SingleAttemptResult::Fatal(err.detail),
                 };
                 let parsed = if expecting_followup {
                     expecting_followup = false;
@@ -567,8 +615,8 @@ fn persist_settled_engine_job(
     Some((generation_id, asset))
 }
 
-fn resolve_candidates_for_caps(
-    resolver: &StorageProviderResolver,
+fn resolve_candidates_for_caps<S: ModelRoutingStore>(
+    resolver: &StorageProviderResolver<S>,
     owner_user_id: u64,
     tenant_id: &str,
     caps: &[&str],
@@ -597,8 +645,8 @@ fn resolve_candidates_for_caps(
     }))
 }
 
-fn generate_single_modality_sync(
-    resolver: &StorageProviderResolver,
+fn generate_single_modality_sync<S: ModelRoutingStore>(
+    resolver: &StorageProviderResolver<S>,
     data_dir: &Path,
     web_cfg: &WebToolConfig,
     owner_user_id: u64,
@@ -606,6 +654,47 @@ fn generate_single_modality_sync(
     tool_name: &str,
     modality: MediaModality,
     caps: &[&str],
+    max_download_bytes: usize,
+    args: &Value,
+) -> Result<Value, String> {
+    let requested_model = args
+        .get("model_id")
+        .or_else(|| args.get("model"))
+        .and_then(Value::as_str);
+    let preferred_provider = args
+        .get("provider_id")
+        .or_else(|| args.get("creator_id"))
+        .and_then(Value::as_str);
+
+    let candidates = resolve_candidates_for_caps(
+        resolver,
+        owner_user_id,
+        tenant_id,
+        caps,
+        requested_model,
+        preferred_provider,
+    )?;
+    generate_single_modality_with_candidates(
+        &candidates,
+        data_dir,
+        web_cfg,
+        owner_user_id,
+        tenant_id,
+        tool_name,
+        modality,
+        max_download_bytes,
+        args,
+    )
+}
+
+fn generate_single_modality_with_candidates(
+    candidates: &[ResolvedProviderRoute],
+    data_dir: &Path,
+    web_cfg: &WebToolConfig,
+    owner_user_id: u64,
+    tenant_id: &str,
+    tool_name: &str,
+    modality: MediaModality,
     max_download_bytes: usize,
     args: &Value,
 ) -> Result<Value, String> {
@@ -617,29 +706,12 @@ fn generate_single_modality_sync(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("{tool_name} requires a non-empty 'prompt'"))?;
 
-    let requested_model = args
-        .get("model_id")
-        .or_else(|| args.get("model"))
-        .and_then(Value::as_str);
-    let preferred_provider = args
-        .get("provider_id")
-        .or_else(|| args.get("creator_id"))
-        .and_then(Value::as_str);
     let conversation_id = args
         .get("conversation_id")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-
-    let candidates = resolve_candidates_for_caps(
-        resolver,
-        owner_user_id,
-        tenant_id,
-        caps,
-        requested_model,
-        preferred_provider,
-    )?;
 
     let mut ref_uris = Vec::new();
     if let Some(refs) = args.get("reference_images").and_then(Value::as_array) {
@@ -708,7 +780,7 @@ fn generate_single_modality_sync(
     };
     let out = execute_with_candidate_overflow(
         web_cfg,
-        &candidates,
+        candidates,
         modality,
         prompt,
         &params,
@@ -789,14 +861,61 @@ fn generate_single_modality_sync(
     Ok(Value::Object(receipt))
 }
 
-fn generate_speech_sync(
-    resolver: &StorageProviderResolver,
+fn blank_speech_segment_error(idx: usize) -> String {
+    media_not_delivered_error(format!(
+        "generate_speech segment {} has empty text; refusing before send",
+        idx + 1
+    ))
+}
+
+fn speech_input_required_error() -> String {
+    media_not_delivered_error("generate_speech requires non-empty 'text' or 'segments'")
+}
+
+/// Whole-batch speech input precheck. Every request shape must be non-empty
+/// (including empty `segments: []`, missing text, and whitespace-only scalar
+/// input) before candidate or OAuth resolution, any provider request, output
+/// write, or job creation.
+fn precheck_speech_request(args: &Value) -> Result<(), String> {
+    if let Some(arr) = args.get("segments").and_then(Value::as_array) {
+        if arr.is_empty() {
+            return Err(speech_input_required_error());
+        }
+        for (idx, item) in arr.iter().enumerate() {
+            let text = item
+                .get("text")
+                .or_else(|| item.get("input"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if text.is_empty() {
+                return Err(blank_speech_segment_error(idx));
+            }
+        }
+        return Ok(());
+    }
+    let scalar = args
+        .get("text")
+        .or_else(|| args.get("prompt"))
+        .or_else(|| args.get("input"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if scalar.is_empty() {
+        return Err(speech_input_required_error());
+    }
+    Ok(())
+}
+
+fn generate_speech_sync<S: ModelRoutingStore>(
+    resolver: &StorageProviderResolver<S>,
     data_dir: &Path,
     web_cfg: &WebToolConfig,
     owner_user_id: u64,
     tenant_id: &str,
     args: &Value,
 ) -> Result<Value, String> {
+    precheck_speech_request(args)?;
     let requested_model = args
         .get("model_id")
         .or_else(|| args.get("model"))
@@ -805,12 +924,6 @@ fn generate_speech_sync(
         .get("provider_id")
         .or_else(|| args.get("creator_id"))
         .and_then(Value::as_str);
-    let conversation_id = args
-        .get("conversation_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
 
     let candidates = resolve_candidates_for_caps(
         resolver,
@@ -823,7 +936,36 @@ fn generate_speech_sync(
     .map_err(|_| {
         "no TTS / speech provider configured for owner (configure a model with capability 'tts' in ToFu Settings)".to_owned()
     })?;
-    let primary = &candidates[0];
+    generate_speech_with_candidates(
+        &candidates,
+        data_dir,
+        web_cfg,
+        owner_user_id,
+        tenant_id,
+        args,
+    )
+}
+
+fn generate_speech_with_candidates(
+    candidates: &[ResolvedProviderRoute],
+    data_dir: &Path,
+    web_cfg: &WebToolConfig,
+    owner_user_id: u64,
+    tenant_id: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    precheck_speech_request(args)?;
+    let Some(primary) = candidates.first() else {
+        return Err(media_not_delivered_error(
+            "no TTS / speech provider candidates available",
+        ));
+    };
+    let conversation_id = args
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
     let default_voice = args.get("voice").and_then(Value::as_str).unwrap_or("");
     let default_speed = args.get("speed").and_then(Value::as_f64);
@@ -853,7 +995,7 @@ fn generate_speech_sync(
                 .map(str::trim)
                 .unwrap_or("");
             if text.is_empty() {
-                continue;
+                return Err(blank_speech_segment_error(idx));
             }
             let id = item
                 .get("id")
@@ -910,7 +1052,7 @@ fn generate_speech_sync(
     }
 
     if seg_reqs.is_empty() {
-        return Err("generate_speech requires non-empty 'text' or 'segments'".to_string());
+        return Err(speech_input_required_error());
     }
 
     let out_str = args
@@ -972,7 +1114,7 @@ fn generate_speech_sync(
             }
             let out = execute_with_candidate_overflow(
                 web_cfg,
-                &candidates,
+                candidates,
                 MediaModality::Speech,
                 &seg.text,
                 &params,
@@ -1138,6 +1280,9 @@ pub fn build_storage_media_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tofu_contracts::generated_media_generation::MediaProviderAdapter;
 
     #[test]
@@ -1169,7 +1314,12 @@ mod tests {
             ),
             MediaProviderAdapter::GoogleGemini
         );
-        assert!(is_overflowable_http_status(429, b"rate limited"));
+        // HTTP 429 and 5xx are never replays across candidates under one
+        // authorization; only 401/402/403 credential/quota failures overflow.
+        assert!(!is_overflowable_http_status(429, b"rate limited"));
+        assert!(!is_overflowable_http_status(502, b"bad gateway"));
+        assert!(!is_overflowable_http_status(503, b"service unavailable"));
+        assert!(!is_overflowable_http_status(504, b"gateway timeout"));
         assert!(is_overflowable_http_status(401, b"expired token"));
         assert!(is_overflowable_http_status(402, b"insufficient credits"));
         assert!(is_overflowable_http_status(
@@ -1179,6 +1329,18 @@ mod tests {
         assert!(!is_overflowable_http_status(
             403,
             b"{\"error\":\"safety policy violation\"}"
+        ));
+        assert!(!is_overflowable_http_status(
+            403,
+            b"{\"error\":\"insufficient permissions\"}"
+        ));
+        assert!(!is_overflowable_http_status(
+            403,
+            b"{\"error\":\"rate limit exceeded\"}"
+        ));
+        assert!(is_overflowable_http_status(
+            403,
+            b"{\"error\":\"billing quota exhausted\"}"
         ));
         assert!(!is_overflowable_http_status(400, b"bad request"));
     }
@@ -1254,5 +1416,836 @@ mod tests {
             sparse_err.contains("exceeds"),
             "unexpected sparse error: {sparse_err}"
         );
+    }
+
+    const NOT_DELIVERED_PREFIX: &str = "media_provider_not_delivered:";
+    const DELIVERY_UNKNOWN_PREFIX: &str = "delivery_unknown:";
+
+    fn test_web_cfg() -> WebToolConfig {
+        WebToolConfig {
+            allow_private_ips: true,
+            timeout: Duration::from_secs(5),
+            max_body_bytes: 8 * 1024 * 1024,
+            ..WebToolConfig::default()
+        }
+    }
+
+    fn image_test_route(provider_id: &str, base_url: &str) -> ResolvedProviderRoute {
+        crate::engine::provider_routing::test_resolved_media_route(
+            provider_id,
+            base_url,
+            "google",
+            "gemini-3.1-flash-image-preview",
+            "gemini-3.1-flash-image-preview",
+        )
+    }
+
+    fn speech_test_route(provider_id: &str, base_url: &str) -> ResolvedProviderRoute {
+        crate::engine::provider_routing::test_resolved_media_route(
+            provider_id,
+            base_url,
+            "google",
+            "gemini-2.5-flash-preview-tts",
+            "gemini-2.5-flash-preview-tts",
+        )
+    }
+
+    fn openrouter_test_route(provider_id: &str, base_url: &str) -> ResolvedProviderRoute {
+        crate::engine::provider_routing::test_resolved_media_route(
+            provider_id,
+            base_url,
+            "openrouter",
+            "google/lyria-3-clip-preview",
+            "google/lyria-3-clip-preview",
+        )
+    }
+
+    fn openrouter_sse_response(cost_usd: f64) -> Vec<u8> {
+        let audio = STANDARD.encode(b"ID3\x03\x00\x00\x00\x00\x00\x00");
+        format!(
+            "data: {{\"id\":\"or-req-1\",\"choices\":[{{\"delta\":{{\"audio\":{{\"data\":\"{audio}\"}}}}}}],\"usage\":{{\"cost\":{cost_usd}}}}}\n\ndata: [DONE]\n\n"
+        )
+        .into_bytes()
+    }
+
+    fn sample_png_b64() -> String {
+        STANDARD.encode([
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10, 0x08, 0x02, 0x00, 0x00,
+            0x00,
+        ])
+    }
+
+    fn gemini_png_response() -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{"inlineData": {"mimeType": "image/png", "data": sample_png_b64()}}]
+                }
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn gemini_speech_response() -> Vec<u8> {
+        let pcm: Vec<u8> = (0..4800u32).map(|i| (i % 251) as u8).collect();
+        let data = STANDARD.encode(&pcm);
+        serde_json::to_vec(&json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "inlineData": {
+                            "mimeType": "audio/L16;codec=pcm;rate=24000",
+                            "data": data
+                        }
+                    }]
+                }
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn read_http_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            raw.extend_from_slice(&buf[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&raw[..pos]).to_ascii_lowercase();
+                    content_len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                }
+            }
+            if let Some(end) = header_end {
+                if raw.len() >= end + content_len {
+                    break;
+                }
+            }
+        }
+        let head_end = header_end?;
+        if raw.len() < head_end + content_len {
+            return None;
+        }
+        Some((String::from_utf8_lossy(&raw[..head_end]).into_owned(), raw))
+    }
+
+    fn spawn_mock_http_server(
+        handler: impl Fn(&str, &str) -> (u16, &'static str, Vec<u8>) + Send + Sync + 'static,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let handler = Arc::new(handler);
+        thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let hits = Arc::clone(&hits_srv);
+                let handler = Arc::clone(&handler);
+                thread::spawn(move || {
+                    let Some((head, _raw)) = read_http_request(&mut stream) else {
+                        return;
+                    };
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let first_line = head.lines().next().unwrap_or("POST / HTTP/1.1");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("POST");
+                    let path = parts.next().unwrap_or("/");
+                    let (status, ct, body) = handler(method, path);
+                    let reason = match status {
+                        200 => "OK",
+                        401 => "Unauthorized",
+                        402 => "Payment Required",
+                        403 => "Forbidden",
+                        429 => "Too Many Requests",
+                        _ => "Error",
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                });
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    /// Loopback mock that consumes the complete POST (headers + body), counts
+    /// the billable dispatch, then closes without writing a response.
+    fn spawn_post_then_eof_mock_server() -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let hits = Arc::clone(&hits_srv);
+                thread::spawn(move || {
+                    if read_http_request(&mut stream).is_some() {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                    }
+                    drop(stream);
+                });
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    fn spawn_redirect_mock_server(status: u16, location: String) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let hits = Arc::clone(&hits_srv);
+                let location = location.clone();
+                thread::spawn(move || {
+                    if read_http_request(&mut stream).is_some() {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let head = format!(
+                        "HTTP/1.1 {status} Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.flush();
+                });
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    fn owner_ledger_path(data_dir: &Path) -> PathBuf {
+        data_dir
+            .join("media_generations")
+            .join("owner_1")
+            .join("ledger.jsonl")
+    }
+
+    fn owner_jobs(data_dir: &Path) -> Vec<MediaGenerationJob> {
+        GenerationStore::open(data_dir)
+            .list_jobs(1, None, None, None, 20)
+            .unwrap()
+            .0
+    }
+
+    fn call_image(
+        routes: &[ResolvedProviderRoute],
+        data_dir: &Path,
+        out_path: &Path,
+    ) -> Result<Value, String> {
+        generate_single_modality_with_candidates(
+            routes,
+            data_dir,
+            &test_web_cfg(),
+            1,
+            "default",
+            "generate_image",
+            MediaModality::Image,
+            IMAGE_RESPONSE_BYTES,
+            &json!({
+                "prompt": "single-auth no replay test image",
+                "model_id": "gemini-3.1-flash-image-preview",
+                "output_path": out_path.to_string_lossy(),
+            }),
+        )
+    }
+
+    fn call_music(
+        routes: &[ResolvedProviderRoute],
+        data_dir: &Path,
+        out_path: &Path,
+    ) -> Result<Value, String> {
+        generate_single_modality_with_candidates(
+            routes,
+            data_dir,
+            &test_web_cfg(),
+            1,
+            "default",
+            "generate_music",
+            MediaModality::Music,
+            AUDIO_RESPONSE_BYTES,
+            &json!({
+                "prompt": "single-auth no replay cost ledger test music",
+                "model_id": "google/lyria-3-clip-preview",
+                "output_path": out_path.to_string_lossy(),
+            }),
+        )
+    }
+
+    fn ledger_entries(data_dir: &Path) -> Vec<Value> {
+        let Ok(text) = std::fs::read_to_string(owner_ledger_path(data_dir)) else {
+            return Vec::new();
+        };
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect()
+    }
+
+    struct CountingRoutingStore {
+        authority_calls: Arc<AtomicUsize>,
+    }
+
+    impl ModelRoutingStore for CountingRoutingStore {
+        fn get_authority(
+            &self,
+            _owner_user_id: u64,
+            _tenant_id: &str,
+        ) -> Result<Option<Value>, crate::engine::provider_routing::RouteResolveError> {
+            self.authority_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+
+        fn get_secret(
+            &self,
+            _owner_user_id: u64,
+            _tenant_id: &str,
+            _secret_reference: &str,
+        ) -> Result<Option<String>, crate::engine::provider_routing::RouteResolveError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn sync_image_http_429_fails_without_fallback_and_writes_no_ledger() {
+        let (primary_url, primary_hits) = spawn_mock_http_server(|_, _| {
+            (
+                429,
+                "application/json",
+                br#"{"error":{"message":"rate limited"}}"#.to_vec(),
+            )
+        });
+        let (fallback_url, fallback_hits) =
+            spawn_mock_http_server(|_, _| (200, "application/json", gemini_png_response()));
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data_429");
+        let out_path = tmp.path().join("out_429").join("image.png");
+        let routes = vec![
+            image_test_route("oauth_google_gemini", &primary_url),
+            image_test_route("sub_credit_google_gemini", &fallback_url),
+        ];
+        let err = call_image(&routes, &data_dir, &out_path)
+            .expect_err("HTTP 429 must fail without replaying the fallback candidate");
+        assert!(
+            err.starts_with(NOT_DELIVERED_PREFIX),
+            "429 is a provably unbilled rejection: {err}"
+        );
+        assert_eq!(
+            primary_hits.load(Ordering::SeqCst),
+            1,
+            "429 primary candidate must be dispatched exactly once"
+        );
+        assert_eq!(
+            fallback_hits.load(Ordering::SeqCst),
+            0,
+            "single authorized request must NOT send a fallback candidate after 429"
+        );
+        assert!(
+            !owner_ledger_path(&data_dir).exists(),
+            "unknown cost failure must not write a spend ledger entry"
+        );
+        assert!(!out_path.exists(), "failed 429 must not write output");
+    }
+
+    #[test]
+    fn sync_image_http_5xx_fails_without_fallback_and_unknown_cost() {
+        for status in [500u16, 502, 503, 504] {
+            let (primary_url, primary_hits) = spawn_mock_http_server(move |_, _| {
+                (
+                    status,
+                    "application/json",
+                    br#"{"error":{"message":"upstream failure"}}"#.to_vec(),
+                )
+            });
+            let (fallback_url, fallback_hits) =
+                spawn_mock_http_server(|_, _| (200, "application/json", gemini_png_response()));
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join(format!("data_{status}"));
+            let out_path = tmp.path().join(format!("out_{status}")).join("image.png");
+            let routes = vec![
+                image_test_route("oauth_google_gemini", &primary_url),
+                image_test_route("sub_credit_google_gemini", &fallback_url),
+            ];
+            let err = call_image(&routes, &data_dir, &out_path)
+                .expect_err("HTTP 5xx must fail without replaying the fallback candidate");
+            assert!(
+                err.starts_with(DELIVERY_UNKNOWN_PREFIX),
+                "HTTP {status} has unknown delivery/billing outcome: {err}"
+            );
+            assert_eq!(
+                primary_hits.load(Ordering::SeqCst),
+                1,
+                "HTTP {status} primary candidate must be dispatched exactly once"
+            );
+            assert_eq!(
+                fallback_hits.load(Ordering::SeqCst),
+                0,
+                "single authorized request must NOT send a fallback candidate after HTTP {status}"
+            );
+            assert!(
+                !owner_ledger_path(&data_dir).exists(),
+                "HTTP {status} must not fabricate a spend ledger entry"
+            );
+            assert!(!out_path.exists(), "HTTP {status} must not write output");
+        }
+    }
+
+    #[test]
+    fn sync_image_post_post_eof_fails_without_fallback_and_unknown_cost() {
+        let (primary_url, primary_hits) = spawn_post_then_eof_mock_server();
+        let (fallback_url, fallback_hits) =
+            spawn_mock_http_server(|_, _| (200, "application/json", gemini_png_response()));
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data_post_eof");
+        let out_path = tmp.path().join("out_post_eof").join("image.png");
+        let routes = vec![
+            image_test_route("oauth_google_gemini", &primary_url),
+            image_test_route("sub_credit_google_gemini", &fallback_url),
+        ];
+        let err = call_image(&routes, &data_dir, &out_path)
+            .expect_err("post-POST EOF must fail without replaying the fallback candidate");
+        assert!(
+            err.starts_with(DELIVERY_UNKNOWN_PREFIX),
+            "post-POST EOF has unknown billing outcome: {err}"
+        );
+        assert_eq!(
+            primary_hits.load(Ordering::SeqCst),
+            1,
+            "EOF primary candidate must receive the POST exactly once"
+        );
+        assert_eq!(
+            fallback_hits.load(Ordering::SeqCst),
+            0,
+            "single authorized request must NOT send a fallback candidate after post-POST EOF"
+        );
+        assert!(
+            !owner_ledger_path(&data_dir).exists(),
+            "ambiguous failure must not write a spend ledger entry"
+        );
+        assert!(
+            !out_path.exists(),
+            "failed post-POST EOF must not write output"
+        );
+    }
+
+    #[test]
+    fn sync_image_pre_send_connect_failure_still_overflows_to_fallback_once() {
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let primary_url = format!("http://{closed_addr}");
+        let (fallback_url, fallback_hits) =
+            spawn_mock_http_server(|_, _| (200, "application/json", gemini_png_response()));
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data_pre_send");
+        let out_path = tmp.path().join("out_pre_send").join("image.png");
+        let routes = vec![
+            image_test_route("oauth_google_gemini", &primary_url),
+            image_test_route("sub_credit_google_gemini", &fallback_url),
+        ];
+        let receipt = call_image(&routes, &data_dir, &out_path)
+            .expect("provably pre-send connect failure must still overflow");
+        assert_eq!(receipt["provider"], "sub_credit_google_gemini");
+        assert_eq!(
+            fallback_hits.load(Ordering::SeqCst),
+            1,
+            "pre-send connect failure must dispatch the companion candidate exactly once"
+        );
+        assert!(out_path.exists(), "successful fallback must write output");
+    }
+
+    #[test]
+    fn sync_image_existing_401_402_403_quota_still_overflow_to_fallback() {
+        let cases: [(u16, &'static [u8]); 3] = [
+            (401, br#"{"error":"expired token"}"#),
+            (402, br#"{"error":"insufficient credits"}"#),
+            (403, br#"{"error":"quota exceeded"}"#),
+        ];
+        for (status, body) in cases {
+            let (primary_url, primary_hits) =
+                spawn_mock_http_server(move |_, _| (status, "application/json", body.to_vec()));
+            let (fallback_url, fallback_hits) =
+                spawn_mock_http_server(|_, _| (200, "application/json", gemini_png_response()));
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join(format!("data_{status}"));
+            let out_path = tmp.path().join(format!("out_{status}")).join("image.png");
+            let routes = vec![
+                image_test_route("oauth_google_gemini", &primary_url),
+                image_test_route("sub_credit_google_gemini", &fallback_url),
+            ];
+            let receipt = call_image(&routes, &data_dir, &out_path)
+                .unwrap_or_else(|err| panic!("HTTP {status} must still overflow: {err}"));
+            assert_eq!(receipt["provider"], "sub_credit_google_gemini");
+            assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+            assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn blank_speech_segments_fail_whole_batch_precheck_before_any_send_or_write() {
+        let (base_url, hits) =
+            spawn_mock_http_server(|_, _| (200, "application/json", gemini_speech_response()));
+        let routes = vec![speech_test_route("oauth_google_gemini", &base_url)];
+        for (label, segments) in [
+            (
+                "blank_second",
+                json!([
+                    {"id": "s1", "text": "Opening narration."},
+                    {"id": "s2", "text": "   \t  "}
+                ]),
+            ),
+            (
+                "blank_first",
+                json!([
+                    {"id": "s1", "text": "\n  "},
+                    {"id": "s2", "text": "Second narration."}
+                ]),
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join(format!("data_{label}"));
+            let out_dir = tmp.path().join(format!("out_{label}"));
+            let speech_out = out_dir.join("narration.wav");
+            let hits_before = hits.load(Ordering::SeqCst);
+            let err = generate_speech_with_candidates(
+                &routes,
+                &data_dir,
+                &test_web_cfg(),
+                1,
+                "default",
+                &json!({
+                    "segments": segments,
+                    "output_path": speech_out.to_string_lossy(),
+                }),
+            )
+            .expect_err("blank speech segment must fail before any provider send");
+            assert!(
+                err.starts_with(NOT_DELIVERED_PREFIX),
+                "case {label}: blank segment is a pre-send rejection: {err}"
+            );
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                hits_before,
+                "case {label}: blank segment precheck must send ZERO provider requests"
+            );
+            assert!(
+                !out_dir.exists(),
+                "case {label}: must not create output directories/files"
+            );
+            assert!(
+                !speech_out.exists(),
+                "case {label}: must not write output wav"
+            );
+            assert!(
+                !speech_out.with_extension("srt").exists(),
+                "case {label}: must not write srt"
+            );
+            assert!(
+                !speech_out.with_extension("vtt").exists(),
+                "case {label}: must not write vtt"
+            );
+            assert!(
+                !owner_ledger_path(&data_dir).exists(),
+                "case {label}: blank precheck must not write ledger"
+            );
+            assert!(
+                owner_jobs(&data_dir).is_empty(),
+                "case {label}: blank segment precheck must not create a generation job"
+            );
+        }
+    }
+
+    #[test]
+    fn sync_music_post_redirect_never_resends_body_or_replays_fallback_and_writes_no_ledger() {
+        for status in [301u16, 302, 303, 307, 308] {
+            let (hop2_url, hop2_hits) = spawn_mock_http_server(|_, _| {
+                (200, "text/event-stream", openrouter_sse_response(0.03))
+            });
+            let (primary_url, primary_hits) =
+                spawn_redirect_mock_server(status, format!("{hop2_url}/redirected"));
+            let (fallback_url, fallback_hits) = spawn_mock_http_server(|_, _| {
+                (200, "text/event-stream", openrouter_sse_response(0.03))
+            });
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join(format!("data_{status}"));
+            let out_path = tmp.path().join(format!("out_{status}")).join("music.mp3");
+            let routes = vec![
+                openrouter_test_route("openrouter_media", &primary_url),
+                openrouter_test_route("sub_credit_openrouter", &fallback_url),
+            ];
+            let err = call_music(&routes, &data_dir, &out_path)
+                .expect_err("redirected media POST must not be re-sent or replayed");
+            assert!(
+                err.starts_with(DELIVERY_UNKNOWN_PREFIX),
+                "HTTP {status} redirect has unknown delivery outcome: {err}"
+            );
+            assert_eq!(
+                primary_hits.load(Ordering::SeqCst),
+                1,
+                "HTTP {status} primary POST must be dispatched exactly once"
+            );
+            assert_eq!(
+                hop2_hits.load(Ordering::SeqCst),
+                0,
+                "HTTP {status} redirect target must receive ZERO second POST requests"
+            );
+            assert_eq!(
+                fallback_hits.load(Ordering::SeqCst),
+                0,
+                "HTTP {status} redirect must not overflow to the fallback candidate"
+            );
+            assert!(
+                ledger_entries(&data_dir).is_empty(),
+                "HTTP {status} redirect must not write a spend ledger entry"
+            );
+            assert!(
+                !out_path.exists(),
+                "HTTP {status} redirect must not write output"
+            );
+        }
+        for (label, location) in [
+            ("closed_hop2", {
+                let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = closed.local_addr().unwrap();
+                drop(closed);
+                format!("http://{addr}/next")
+            }),
+            (
+                "blocked_ssrf_hop2",
+                "http://169.254.169.254/latest/meta-data".to_owned(),
+            ),
+            ("file_scheme", "file:///etc/passwd".to_owned()),
+        ] {
+            let (primary_url, primary_hits) = spawn_redirect_mock_server(302, location);
+            let (fallback_url, fallback_hits) = spawn_mock_http_server(|_, _| {
+                (200, "text/event-stream", openrouter_sse_response(0.03))
+            });
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join(format!("data_{label}"));
+            let out_path = tmp.path().join(format!("out_{label}")).join("music.mp3");
+            let routes = vec![
+                openrouter_test_route("openrouter_media", &primary_url),
+                openrouter_test_route("sub_credit_openrouter", &fallback_url),
+            ];
+            let err = call_music(&routes, &data_dir, &out_path)
+                .expect_err("redirected media POST must fail without replay");
+            assert!(
+                err.starts_with(DELIVERY_UNKNOWN_PREFIX),
+                "case {label}: redirect has unknown delivery outcome: {err}"
+            );
+            assert_eq!(primary_hits.load(Ordering::SeqCst), 1, "case {label}");
+            assert_eq!(fallback_hits.load(Ordering::SeqCst), 0, "case {label}");
+            assert!(
+                ledger_entries(&data_dir).is_empty(),
+                "case {label}: redirect must not write ledger"
+            );
+            assert!(
+                !out_path.exists(),
+                "case {label}: redirect must not write output"
+            );
+        }
+    }
+
+    #[test]
+    fn sync_music_pre_send_fallback_success_writes_one_cost_ledger_entry() {
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let primary_url = format!("http://{closed_addr}");
+        let (fallback_url, fallback_hits) = spawn_mock_http_server(|_, _| {
+            (200, "text/event-stream", openrouter_sse_response(0.03))
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data_cost_ledger");
+        let out_path = tmp.path().join("out_cost_ledger").join("music.mp3");
+        let routes = vec![
+            openrouter_test_route("openrouter_media", &primary_url),
+            openrouter_test_route("sub_credit_openrouter", &fallback_url),
+        ];
+        let receipt = call_music(&routes, &data_dir, &out_path)
+            .expect("pre-send connect failure must overflow to cost-bearing fallback");
+        assert_eq!(receipt["provider"], "sub_credit_openrouter");
+        assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(receipt["cost_usd"].as_f64(), Some(0.03));
+        let entries = ledger_entries(&data_dir);
+        assert_eq!(
+            entries.len(),
+            1,
+            "successful paid call writes exactly one ledger row"
+        );
+        assert_eq!(entries[0]["cost_usd"].as_f64(), Some(0.03));
+        let jobs = owner_jobs(&data_dir);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status.as_str(), "ready");
+        assert_eq!(jobs[0].actual_cost_usd, Some(0.03));
+        assert!(out_path.exists());
+    }
+
+    #[test]
+    fn sync_music_cost_bearing_failures_never_write_ledger_or_output() {
+        for (label, kind, expected_prefix) in [
+            ("429", 0u8, MEDIA_NOT_DELIVERED_PREFIX),
+            ("503", 1u8, DELIVERY_UNKNOWN_PREFIX),
+            ("eof", 2u8, DELIVERY_UNKNOWN_PREFIX),
+        ] {
+            let (primary_url, primary_hits): (String, Arc<AtomicUsize>) = match kind {
+                0 => spawn_mock_http_server(|_, _| {
+                    (429, "application/json", b"rate limited".to_vec())
+                }),
+                1 => spawn_mock_http_server(|_, _| {
+                    (503, "application/json", b"service unavailable".to_vec())
+                }),
+                _ => spawn_post_then_eof_mock_server(),
+            };
+            let (fallback_url, fallback_hits) = spawn_mock_http_server(|_, _| {
+                (200, "text/event-stream", openrouter_sse_response(0.03))
+            });
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join(format!("data_fail_{label}"));
+            let out_path = tmp
+                .path()
+                .join(format!("out_fail_{label}"))
+                .join("music.mp3");
+            let routes = vec![
+                openrouter_test_route("openrouter_media", &primary_url),
+                openrouter_test_route("sub_credit_openrouter", &fallback_url),
+            ];
+            let err = call_music(&routes, &data_dir, &out_path)
+                .expect_err("cost-bearing fallback must not be replayed after provider failure");
+            assert!(
+                err.starts_with(expected_prefix),
+                "case {label}: unexpected error prefix: {err}"
+            );
+            assert_eq!(primary_hits.load(Ordering::SeqCst), 1, "case {label}");
+            assert_eq!(fallback_hits.load(Ordering::SeqCst), 0, "case {label}");
+            assert!(
+                ledger_entries(&data_dir).is_empty(),
+                "case {label}: failure must not write ledger"
+            );
+            assert!(
+                !out_path.exists(),
+                "case {label}: failure must not write output"
+            );
+            assert!(
+                owner_jobs(&data_dir).is_empty(),
+                "case {label}: failure must not create a job"
+            );
+        }
+    }
+
+    #[test]
+    fn sync_image_403_non_quota_permissions_or_rate_limit_does_not_overflow() {
+        for (label, body) in [
+            (
+                "insufficient_permissions",
+                br#"{"error":"insufficient permissions"}"#.as_slice(),
+            ),
+            (
+                "rate_limit",
+                br#"{"error":"rate limit exceeded"}"#.as_slice(),
+            ),
+        ] {
+            let (primary_url, primary_hits) =
+                spawn_mock_http_server(move |_, _| (403, "application/json", body.to_vec()));
+            let (fallback_url, fallback_hits) =
+                spawn_mock_http_server(|_, _| (200, "application/json", gemini_png_response()));
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join(format!("data_{label}"));
+            let out_path = tmp.path().join(format!("out_{label}")).join("image.png");
+            let routes = vec![
+                image_test_route("oauth_google_gemini", &primary_url),
+                image_test_route("sub_credit_google_gemini", &fallback_url),
+            ];
+            let err = call_image(&routes, &data_dir, &out_path)
+                .expect_err("403 permission/rate-limit must not overflow");
+            assert!(
+                err.starts_with(DELIVERY_UNKNOWN_PREFIX),
+                "case {label}: {err}"
+            );
+            assert_eq!(primary_hits.load(Ordering::SeqCst), 1, "case {label}");
+            assert_eq!(fallback_hits.load(Ordering::SeqCst), 0, "case {label}");
+            assert!(
+                ledger_entries(&data_dir).is_empty(),
+                "case {label}: must not write ledger"
+            );
+            assert!(!out_path.exists(), "case {label}: must not write output");
+        }
+    }
+
+    #[test]
+    fn empty_or_blank_speech_input_rejected_before_candidate_or_oauth_resolution() {
+        for (label, args) in [
+            (
+                "empty_segments_array",
+                json!({"segments": [], "output_path": "out/empty.wav"}),
+            ),
+            (
+                "empty_segments_without_output_path",
+                json!({"segments": []}),
+            ),
+            ("missing_input", json!({"output_path": "out/missing.wav"})),
+            (
+                "blank_scalar_text",
+                json!({"text": "  \n\t ", "output_path": "out/blank.wav"}),
+            ),
+            (
+                "blank_scalar_prompt",
+                json!({"prompt": "\n  ", "output_path": "out/blank_prompt.wav"}),
+            ),
+            (
+                "non_array_segments_and_blank_text",
+                json!({"segments": "not-an-array", "text": " ", "output_path": "out/bad.wav"}),
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join(format!("data_{label}"));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let store = CountingRoutingStore {
+                authority_calls: Arc::clone(&calls),
+            };
+            let resolver = StorageProviderResolver::new(
+                store,
+                crate::engine::provider_routing::SecretKeySource::Explicit(vec![0x42u8; 32]),
+            );
+            let err =
+                generate_speech_sync(&resolver, &data_dir, &test_web_cfg(), 1, "default", &args)
+                    .expect_err("empty/blank speech input must fail before candidate resolution");
+            assert!(
+                err.starts_with(NOT_DELIVERED_PREFIX),
+                "case {label}: empty/blank speech input must be a not-delivered precheck: {err}"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "case {label}: candidate/OAuth resolver must NOT be called before speech precheck"
+            );
+            assert!(
+                ledger_entries(&data_dir).is_empty(),
+                "case {label}: precheck must not write ledger"
+            );
+            assert!(
+                owner_jobs(&data_dir).is_empty(),
+                "case {label}: precheck must not create jobs"
+            );
+            assert!(
+                !data_dir.exists(),
+                "case {label}: precheck must not create data directories"
+            );
+        }
     }
 }

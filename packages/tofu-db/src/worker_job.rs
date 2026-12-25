@@ -790,11 +790,62 @@ pub(crate) fn enqueue(
     encoded_json_bytes(&json!({"created": true, "job": job.response()}))
 }
 
+fn first_queued_at_priority_for_owner(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task_kind: &str,
+    priority: u16,
+    owner: u64,
+    max_available_at_ms: Option<u64>,
+) -> io::Result<Option<IndexEntry>> {
+    let prefix = queued_priority_prefix(task_kind, priority)?;
+    let (mut cursor, end) =
+        namespace_range(transaction, WORKER_JOB_QUEUED_INDEX_NAMESPACE, &prefix)?;
+    loop {
+        let page = database.entity_scan(
+            transaction,
+            &cursor,
+            &end,
+            crate::generated_tofudb_ir::MAX_ENTITY_RANGE_ROWS,
+        )?;
+        let Some((last, _)) = page.last() else {
+            return Ok(None);
+        };
+        let mut next = last.key_bytes().to_vec();
+        next.push(0);
+        cursor = EntityKey::new(
+            transaction.tenant_id(),
+            TENANT_GLOBAL_OWNER_ID,
+            WORKER_JOB_QUEUED_INDEX_NAMESPACE,
+            &next,
+        )?;
+        for (key, raw) in page {
+            let entry: IndexEntry = serde_json::from_slice(&raw)
+                .map_err(|_| invalid_data("worker job queued index is malformed"))?;
+            if entry.task_kind != task_kind
+                || entry.priority != priority
+                || queued_key_from_entry(transaction, &entry)? != key
+            {
+                return Err(invalid_data("worker job queued index identity differs"));
+            }
+            if max_available_at_ms.is_some_and(|limit| entry.available_at_ms > limit) {
+                return Ok(None);
+            }
+            let job = read_job(database, transaction, &entry.task_id)?
+                .ok_or_else(|| invalid_data("worker job queued index target is missing"))?;
+            if job.user_id == owner {
+                return Ok(Some(entry));
+            }
+        }
+    }
+}
+
 fn lease_candidates(
     db: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
     kind: &str,
     now_ms: u64,
+    owner: Option<u64>,
 ) -> io::Result<(Vec<IndexEntry>, Option<u64>)> {
     let base = task_kind_prefix(kind)?;
     let (_, end) = namespace_range(tx, WORKER_JOB_LEASE_INDEX_NAMESPACE, &base)?;
@@ -823,13 +874,39 @@ fn lease_candidates(
     ] {
         let mut cursor = start;
         while let Some((key, entry)) = first_lease_range(db, tx, kind, cursor, finish.clone())? {
-            if epoch_matches(db, &entry.lease_authority_epoch) && entry.lease_deadline_ms <= now_ms
-            {
+            let mut loaded_job: Option<Job> = None;
+            if let Some(expected_owner) = owner {
                 let job = read_job(db, tx, &entry.task_id)?
                     .ok_or_else(|| invalid_data("worker lease target is missing"))?;
                 if job.status != "running" || lease_key(tx, &job)? != key {
                     return Err(invalid_data("worker lease target differs"));
                 }
+                if job.user_id != expected_owner {
+                    let mut next = key.key_bytes().to_vec();
+                    next.push(0);
+                    cursor = EntityKey::new(
+                        tx.tenant_id(),
+                        TENANT_GLOBAL_OWNER_ID,
+                        WORKER_JOB_LEASE_INDEX_NAMESPACE,
+                        &next,
+                    )?;
+                    continue;
+                }
+                loaded_job = Some(job);
+            }
+            if epoch_matches(db, &entry.lease_authority_epoch) && entry.lease_deadline_ms <= now_ms
+            {
+                let job = match loaded_job {
+                    Some(job) => job,
+                    None => {
+                        let job = read_job(db, tx, &entry.task_id)?
+                            .ok_or_else(|| invalid_data("worker lease target is missing"))?;
+                        if job.status != "running" || lease_key(tx, &job)? != key {
+                            return Err(invalid_data("worker lease target differs"));
+                        }
+                        job
+                    }
+                };
                 if process_claim_protected(&job.claim_owner) {
                     let delay = job
                         .lease_deadline_ms
@@ -957,19 +1034,40 @@ fn lease_claimable_first(
 /// queued job waits only for leases that expired before it became claimable;
 /// each takeover moves its lease past that point, so a stream of expiring
 /// leases cannot starve queued work.
+#[cfg(test)]
 pub(crate) fn claim_next(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    worker_id: &str,
+    observed_now_ms: u64,
+    lease_ms: u64,
+    task_kinds: &[String],
+) -> io::Result<Option<Vec<u8>>> {
+    claim_next_for_owner(
+        database,
+        transaction,
+        worker_id,
+        observed_now_ms,
+        lease_ms,
+        task_kinds,
+        None,
+    )
+}
+
+pub(crate) fn claim_next_for_owner(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     worker_id: &str,
     _observed_now_ms: u64,
     lease_ms: u64,
     task_kinds: &[String],
+    owner: Option<u64>,
 ) -> io::Result<Option<Vec<u8>>> {
     let clock = database.worker_clock_snapshot()?;
     let now_ms = clock.lease_now_ms;
     let mut expired: Option<IndexEntry> = None;
     for task_kind in task_kinds {
-        for entry in lease_candidates(database, transaction, task_kind, now_ms)?.0 {
+        for entry in lease_candidates(database, transaction, task_kind, now_ms, owner)?.0 {
             if epoch_matches(database, &entry.lease_authority_epoch)
                 && entry.lease_deadline_ms > now_ms
             {
@@ -986,23 +1084,49 @@ pub(crate) fn claim_next(
     let mut queued: Option<IndexEntry> = None;
     for task_kind in task_kinds {
         let summary = read_summary(database, transaction, task_kind)?;
-        let Some((priority, _)) = summary
+        let candidate = if let Some(expected_owner) = owner {
+            let mut found = None;
+            for (priority, available_at_ms) in summary.iter().enumerate() {
+                if *available_at_ms > clock.utc_now_ms {
+                    continue;
+                }
+                if let Some(entry) = first_queued_at_priority_for_owner(
+                    database,
+                    transaction,
+                    task_kind,
+                    priority as u16,
+                    expected_owner,
+                    Some(clock.utc_now_ms),
+                )? {
+                    found = Some(entry);
+                    break;
+                }
+            }
+            found
+        } else if let Some((priority, _)) = summary
             .iter()
             .enumerate()
             .find(|(_, available_at_ms)| **available_at_ms <= clock.utc_now_ms)
-        else {
+        {
+            let Some((_, entry)) =
+                first_queued_at_priority(database, transaction, task_kind, priority as u16)?
+            else {
+                return Err(invalid_data("worker job queue summary target is missing"));
+            };
+            if entry.available_at_ms != summary[priority]
+                || entry.available_at_ms > clock.utc_now_ms
+            {
+                return Err(invalid_data(
+                    "worker job queue summary differs from its index",
+                ));
+            }
+            Some(entry)
+        } else {
+            None
+        };
+        let Some(entry) = candidate else {
             continue;
         };
-        let Some((_, entry)) =
-            first_queued_at_priority(database, transaction, task_kind, priority as u16)?
-        else {
-            return Err(invalid_data("worker job queue summary target is missing"));
-        };
-        if entry.available_at_ms != summary[priority] || entry.available_at_ms > clock.utc_now_ms {
-            return Err(invalid_data(
-                "worker job queue summary differs from its index",
-            ));
-        }
         let order = (
             entry.priority,
             entry.available_at_ms,
@@ -1170,10 +1294,20 @@ pub(crate) fn start_timer_check(
 /// availability or current-epoch lease expiry by the same clocks, or null.
 /// It reads the same bounded lease ranges and per-kind summary as a claim,
 /// so the query lane answers an idle worker without the writer.
+#[cfg(test)]
 pub(crate) fn claim_horizon(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     task_kinds: &[String],
+) -> io::Result<Vec<u8>> {
+    claim_horizon_for_owner(database, transaction, task_kinds, None)
+}
+
+pub(crate) fn claim_horizon_for_owner(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task_kinds: &[String],
+    owner: Option<u64>,
 ) -> io::Result<Vec<u8>> {
     let clock = database.worker_clock_snapshot()?;
     let mut horizon: Option<u64> = None;
@@ -1181,7 +1315,7 @@ pub(crate) fn claim_horizon(
         |delay: u64| horizon = Some(horizon.map_or(delay, |current| current.min(delay)));
     for task_kind in task_kinds {
         let (entries, recheck) =
-            lease_candidates(database, transaction, task_kind, clock.lease_now_ms)?;
+            lease_candidates(database, transaction, task_kind, clock.lease_now_ms, owner)?;
         if let Some(delay) = recheck {
             observe(delay);
         }
@@ -1192,7 +1326,37 @@ pub(crate) fn claim_horizon(
                 0
             });
         }
-        if let Some(available_at_ms) = read_summary(database, transaction, task_kind)?
+        let summary = read_summary(database, transaction, task_kind)?;
+        if let Some(expected_owner) = owner {
+            let mut earliest_available: Option<u64> = None;
+            for (priority, bucket_min) in summary.into_iter().enumerate() {
+                if bucket_min == u64::MAX {
+                    continue;
+                }
+                if earliest_available.is_some_and(|best| bucket_min >= best) {
+                    continue;
+                }
+                if let Some(entry) = first_queued_at_priority_for_owner(
+                    database,
+                    transaction,
+                    task_kind,
+                    priority as u16,
+                    expected_owner,
+                    earliest_available,
+                )? {
+                    earliest_available =
+                        Some(earliest_available.map_or(entry.available_at_ms, |best| {
+                            best.min(entry.available_at_ms)
+                        }));
+                    if entry.available_at_ms <= clock.utc_now_ms {
+                        break;
+                    }
+                }
+            }
+            if let Some(available_at_ms) = earliest_available {
+                observe(available_at_ms.saturating_sub(clock.utc_now_ms));
+            }
+        } else if let Some(available_at_ms) = summary
             .into_iter()
             .filter(|available_at_ms| *available_at_ms != u64::MAX)
             .min()
@@ -1272,11 +1436,35 @@ pub(crate) fn active_list(
     jobs.sort_by(|left, right| {
         (left.created_at_ms, &left.task_id).cmp(&(right.created_at_ms, &right.task_id))
     });
-    encoded_json_bytes(&Value::Array(jobs.into_iter().map(|job| json!({
-        "taskId": job.task_id, "userId": job.user_id, "taskKind": job.task_kind,
-        "conversationId": job.payload.get("conversationId").and_then(Value::as_str).unwrap_or(""),
-        "status": job.status, "createdAtMs": job.created_at_ms,
-    })).collect()))
+    encoded_json_bytes(&Value::Array(
+        jobs.into_iter()
+            .map(|job| {
+                let mut row = serde_json::Map::with_capacity(7);
+                row.insert("taskId".to_owned(), json!(job.task_id));
+                row.insert("userId".to_owned(), json!(job.user_id));
+                row.insert("taskKind".to_owned(), json!(job.task_kind));
+                row.insert(
+                    "conversationId".to_owned(),
+                    json!(job
+                        .payload
+                        .get("conversationId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")),
+                );
+                if let Some(attempt_id) = job
+                    .payload
+                    .get("attemptId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    row.insert("attemptId".to_owned(), json!(attempt_id));
+                }
+                row.insert("status".to_owned(), json!(job.status));
+                row.insert("createdAtMs".to_owned(), json!(job.created_at_ms));
+                Value::Object(row)
+            })
+            .collect(),
+    ))
 }
 
 fn live_claim_matches(
@@ -1873,14 +2061,27 @@ pub(crate) struct HeartbeatRequest<'a> {
     pub replay_cursor: u64,
 }
 
+#[cfg(test)]
 pub(crate) fn heartbeat(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     request: HeartbeatRequest<'_>,
 ) -> io::Result<Vec<u8>> {
+    heartbeat_for_owner(database, transaction, request, None)
+}
+
+pub(crate) fn heartbeat_for_owner(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: HeartbeatRequest<'_>,
+    owner: Option<u64>,
+) -> io::Result<Vec<u8>> {
     let Some(mut job) = read_job(database, transaction, request.task_id)? else {
         return Ok(br#"{"ok":false,"error":"stale_fence"}"#.to_vec());
     };
+    if owner.is_some_and(|expected| job.user_id != expected) {
+        return Ok(br#"{"ok":false,"error":"stale_fence"}"#.to_vec());
+    }
     let authority_now = database.worker_lease_now_ms()?;
     if !live_claim_matches(
         database,
@@ -1945,9 +2146,21 @@ pub(crate) fn defer(
     transaction: &mut AuthorityTransaction,
     request: DeferRequest<'_>,
 ) -> io::Result<Vec<u8>> {
+    defer_for_owner(database, transaction, request, None)
+}
+
+pub(crate) fn defer_for_owner(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: DeferRequest<'_>,
+    owner: Option<u64>,
+) -> io::Result<Vec<u8>> {
     let Some(mut job) = read_job(database, transaction, request.task_id)? else {
         return Ok(br#"{"ok":false,"error":"stale_fence"}"#.to_vec());
     };
+    if owner.is_some_and(|expected| job.user_id != expected) {
+        return Ok(br#"{"ok":false,"error":"stale_fence"}"#.to_vec());
+    }
     if request.automation_clock
         && (job.task_kind != "automation-clock" || request.replay_cursor > request.now_ms)
     {
@@ -2011,11 +2224,34 @@ pub(crate) fn claim_state(
     task_id: &str,
     worker_id: &str,
     fence: u64,
+    now_ms: u64,
+) -> io::Result<Vec<u8>> {
+    claim_state_for_owner(
+        database,
+        transaction,
+        task_id,
+        worker_id,
+        fence,
+        now_ms,
+        None,
+    )
+}
+
+pub(crate) fn claim_state_for_owner(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task_id: &str,
+    worker_id: &str,
+    fence: u64,
     _now_ms: u64,
+    owner: Option<u64>,
 ) -> io::Result<Vec<u8>> {
     let Some(job) = read_job(database, transaction, task_id)? else {
         return Ok(br#"{"ok":false,"error":"stale_fence"}"#.to_vec());
     };
+    if owner.is_some_and(|expected| job.user_id != expected) {
+        return Ok(br#"{"ok":false,"error":"stale_fence"}"#.to_vec());
+    }
     if !live_claim_matches(
         database,
         &job,
@@ -2219,6 +2455,15 @@ pub(crate) fn complete(
     transaction: &mut AuthorityTransaction,
     request: CompleteRequest<'_>,
 ) -> io::Result<Vec<u8>> {
+    complete_for_owner(database, transaction, request, None)
+}
+
+pub(crate) fn complete_for_owner(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: CompleteRequest<'_>,
+    owner: Option<u64>,
+) -> io::Result<Vec<u8>> {
     if request
         .task_id
         .starts_with(tofu_contracts::swarm_native_dispatch::WORKER_TASK_PREFIX)
@@ -2249,16 +2494,19 @@ pub(crate) fn complete(
                 "Timer evaluation jobs finish with their poll ledger",
             ));
         }
-        let owner = transaction.owner_user_id();
+        let tx_owner = transaction.owner_user_id();
         let stale = || Ok(br#"{"ok":false,"error":"stale_fence_or_cancelled"}"#.to_vec());
         let Some(job) = read_job(database, transaction, request.task_id)? else {
             return stale();
         };
-        let Some((timer, count)) = evaluation_job_identity(owner, request.task_id, &job.payload)
+        if owner.is_some_and(|expected| job.user_id != expected) {
+            return stale();
+        }
+        let Some((timer, count)) = evaluation_job_identity(tx_owner, request.task_id, &job.payload)
         else {
             return stale();
         };
-        if job.user_id != owner
+        if job.user_id != tx_owner
             || job.task_kind != EVALUATION_JOB_KIND
             || job.cancel_requested_at_ms == 0
             || request.replay_cursor > job.replay_cursor
@@ -2272,10 +2520,10 @@ pub(crate) fn complete(
             ));
         }
         // Keep the worker's current fence until it acknowledges cancellation.
-        // complete_job rechecks that fence, removes the lease and keeps the poll cursor.
-        return complete_job(database, transaction, request);
+        // complete_job_for_owner rechecks that fence, removes the lease and keeps the poll cursor.
+        return complete_job_for_owner(database, transaction, request, owner);
     }
-    complete_job(database, transaction, request)
+    complete_job_for_owner(database, transaction, request, owner)
 }
 
 pub(crate) fn complete_job(
@@ -2283,9 +2531,21 @@ pub(crate) fn complete_job(
     transaction: &mut AuthorityTransaction,
     request: CompleteRequest<'_>,
 ) -> io::Result<Vec<u8>> {
+    complete_job_for_owner(database, transaction, request, None)
+}
+
+pub(crate) fn complete_job_for_owner(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: CompleteRequest<'_>,
+    owner: Option<u64>,
+) -> io::Result<Vec<u8>> {
     let Some(mut job) = read_job(database, transaction, request.task_id)? else {
         return Ok(br#"{"ok":false,"error":"stale_fence_or_cancelled"}"#.to_vec());
     };
+    if owner.is_some_and(|expected| job.user_id != expected) {
+        return Ok(br#"{"ok":false,"error":"stale_fence_or_cancelled"}"#.to_vec());
+    }
     if !live_claim_matches(
         database,
         &job,
@@ -2384,702 +2644,5 @@ pub(crate) fn settle_automation_event(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::vfs::{DeterministicVfs, Operation, Vfs};
-    use std::path::Path;
-    use std::sync::Arc;
-
-    fn prepared() -> (Arc<DeterministicVfs>, AuthorityDatabase) {
-        let vfs = Arc::new(DeterministicVfs::new(None));
-        vfs.create_dir(Path::new("/data")).unwrap();
-        vfs.sync_directory(Path::new("/")).unwrap();
-        let database =
-            AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
-        database.set_worker_lease_test_time(100_000);
-        (vfs, database)
-    }
-
-    fn seed(database: &mut AuthorityDatabase, id: &str) {
-        seed_at(database, id, 1_000);
-    }
-
-    fn seed_at(database: &mut AuthorityDatabase, id: &str, available_at_ms: u64) {
-        let mut tx = database.begin_with_identity_claim_scopes(7, 41).unwrap();
-        enqueue(
-            database,
-            &mut tx,
-            EnqueueRequest {
-                task_id: id.to_owned(),
-                user_id: 41,
-                tenant_id: "tenant-a".to_owned(),
-                task_kind: "lease-kind".to_owned(),
-                payload: json!({}),
-                idempotency_key: id.to_owned(),
-                request_digest: "a".repeat(64),
-                priority: 100,
-                available_at_ms,
-                now_ms: 1_000,
-            },
-        )
-        .unwrap();
-        database.commit(tx).unwrap();
-    }
-
-    fn take(database: &mut AuthorityDatabase, worker: &str, observed: u64) -> Option<Value> {
-        let mut tx = database.begin_with_identity_claim_scopes(7, 41).unwrap();
-        let response = claim_next(
-            database,
-            &mut tx,
-            worker,
-            observed,
-            10_000,
-            &["lease-kind".into()],
-        )
-        .unwrap();
-        if response.is_some() {
-            database.commit(tx).unwrap();
-        }
-        response.map(|bytes| serde_json::from_slice(&bytes).unwrap())
-    }
-
-    #[test]
-    fn active_projection_crosses_queue_pages_and_includes_leased_work_once() {
-        let (_, mut db) = prepared();
-        let count = crate::generated_tofudb_ir::MAX_ENTITY_RANGE_ROWS + 1;
-        for ordinal in 0..count {
-            seed(&mut db, &format!("active-{ordinal:05}"));
-        }
-        let read = |db: &AuthorityDatabase, owner| {
-            let mut tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-            serde_json::from_slice::<Value>(
-                &active_list(db, &mut tx, &["lease-kind".into()], owner).unwrap(),
-            )
-            .unwrap()
-        };
-        let queued = read(&db, Some(41));
-        assert_eq!(queued.as_array().unwrap().len(), count);
-        assert_eq!(queued[0]["taskId"], "active-00000");
-        take(&mut db, "active-holder", 100_000).unwrap();
-        let active = read(&db, None);
-        assert_eq!(active.as_array().unwrap().len(), count);
-        assert_eq!(
-            active
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|row| row["status"] == "running")
-                .count(),
-            1
-        );
-        assert_eq!(read(&db, Some(42)), json!([]));
-    }
-
-    #[test]
-    fn conversation_publication_dependency_rejects_a_commit_after_takeover() {
-        let (_, mut db) = prepared();
-        let task_id = "conversation-attempt:publishing";
-        let mut tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-        enqueue(
-            &db,
-            &mut tx,
-            EnqueueRequest {
-                task_id: task_id.into(),
-                user_id: 41,
-                tenant_id: "tenant-a".into(),
-                task_kind: "conversation-attempt".into(),
-                payload: json!({"attemptId":"publishing"}),
-                idempotency_key: task_id.into(),
-                request_digest: "a".repeat(64),
-                priority: 100,
-                available_at_ms: 1_000,
-                now_ms: 1_000,
-            },
-        )
-        .unwrap();
-        db.commit(tx).unwrap();
-        let mut claim_tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-        claim_next(
-            &db,
-            &mut claim_tx,
-            "old",
-            1,
-            10_000,
-            &["conversation-attempt".into()],
-        )
-        .unwrap()
-        .unwrap();
-        db.commit(claim_tx).unwrap();
-
-        let mut publication = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-        require_conversation_publication_claim(
-            &db,
-            &mut publication,
-            "publishing",
-            task_id,
-            Some(&PublicationClaim {
-                worker_id: "old".into(),
-                fencing_token: 1,
-            }),
-            false,
-            false,
-        )
-        .unwrap();
-        // A domain write disjoint from the job: only the fence's read dependency
-        // can prevent this otherwise valid transaction from committing late.
-        let visible = EntityKey::new(7, 41, "publication_test", b"visible").unwrap();
-        db.entity_put(&mut publication, visible.clone(), b"old".to_vec())
-            .unwrap();
-        db.set_worker_lease_test_time(110_000);
-        let mut replacement = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-        let claimed = claim_next(
-            &db,
-            &mut replacement,
-            "new",
-            1,
-            10_000,
-            &["conversation-attempt".into()],
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&claimed).unwrap()["fencingToken"],
-            2
-        );
-        db.commit(replacement).unwrap();
-        assert!(db.commit(publication).is_err());
-
-        let mut current = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-        assert!(db.entity_get(&mut current, &visible).unwrap().is_none());
-        require_conversation_publication_claim(
-            &db,
-            &mut current,
-            "publishing",
-            task_id,
-            Some(&PublicationClaim {
-                worker_id: "new".into(),
-                fencing_token: 2,
-            }),
-            false,
-            false,
-        )
-        .unwrap();
-        db.entity_put(&mut current, visible, b"new".to_vec())
-            .unwrap();
-        db.commit(current).unwrap();
-    }
-
-    #[test]
-    fn utc_queue_eligibility_does_not_follow_a_lease_high_water_after_rollback() {
-        let (_, mut db) = prepared();
-        seed(&mut db, "future-slot");
-        let mut tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-        let mut job = read_job(&db, &mut tx, "future-slot").unwrap().unwrap();
-        remove_queued_index(&db, &mut tx, &job).unwrap();
-        job.available_at_ms = 150_000;
-        put_job(&db, &mut tx, &job).unwrap();
-        put_queued_index(&db, &mut tx, &job).unwrap();
-        db.commit(tx).unwrap();
-        db.set_worker_lease_test_time(200_000);
-        db.set_worker_queue_test_time(90_000);
-        assert!(take(&mut db, "holder", 250_000).is_none());
-        db.set_worker_queue_test_time(150_000);
-        let claimed = take(&mut db, "holder", 1).unwrap();
-        assert_eq!(claimed["fencingToken"], 1);
-        assert_eq!(claimed["leaseDeadlineMs"], 210_000);
-    }
-
-    #[test]
-    fn a_steady_stream_of_expiring_leases_cannot_starve_queued_work() {
-        let (_, mut db) = prepared();
-        // Holders that die in turn: one 10 s lease expires every 2.5 s, so an
-        // expired lease is due at every claim below.
-        for ordinal in 0..4_u64 {
-            db.set_worker_lease_test_time(100_000 + 2_500 * ordinal);
-            seed(&mut db, &format!("storm-{ordinal}"));
-            assert_eq!(
-                take(&mut db, "storm", 1).unwrap()["taskId"],
-                format!("storm-{ordinal}")
-            );
-        }
-        // Claimable after storm-0's lease expired (110_000), before the others.
-        seed_at(&mut db, "waiting", 111_000);
-        let mut claimed = Vec::new();
-        for step in 0..8_u64 {
-            db.set_worker_lease_test_time(120_000 + 2_500 * step);
-            let job = take(&mut db, "storm", 1).expect("a claim is due at every step");
-            claimed.push((
-                job["taskId"].as_str().unwrap().to_owned(),
-                job["fencingToken"].as_u64().unwrap(),
-            ));
-        }
-        // It waits only for the one lease that expired before it was claimable;
-        // the storm keeps its deadline order and every takeover advances the fence.
-        let expected: [(&str, u64); 8] = [
-            ("storm-0", 2),
-            ("waiting", 1),
-            ("storm-1", 2),
-            ("storm-2", 2),
-            ("storm-3", 2),
-            ("storm-0", 3),
-            ("waiting", 2),
-            ("storm-1", 3),
-        ];
-        assert_eq!(claimed, expected.map(|(id, fence)| (id.to_owned(), fence)));
-    }
-
-    #[test]
-    fn claim_order_measures_each_wait_on_its_own_clock_after_a_utc_rollback() {
-        let (_, mut db) = prepared();
-        seed(&mut db, "held");
-        assert_eq!(
-            take(&mut db, "holder", 1).unwrap()["leaseDeadlineMs"],
-            110_000
-        );
-        seed_at(&mut db, "queued", 95_000);
-        // UTC fell 20 s behind the advancing lease clock: the lease has been
-        // claimable for 10 s, the queued job for 5 s though its raw time is earlier.
-        db.set_worker_lease_test_time(120_000);
-        db.set_worker_queue_test_time(100_000);
-        let first = take(&mut db, "successor", 1).unwrap();
-        assert_eq!(
-            (&first["taskId"], &first["fencingToken"]),
-            (&json!("held"), &json!(2))
-        );
-        assert_eq!(take(&mut db, "successor", 1).unwrap()["taskId"], "queued");
-    }
-
-    #[test]
-    fn caller_observations_cannot_revive_or_prematurely_expire_a_claim() {
-        let (_, mut db) = prepared();
-        seed(&mut db, "owned-job");
-        let first = take(&mut db, "holder", 1).unwrap();
-        assert_eq!(first["leaseDeadlineMs"], 110_000);
-        assert!(take(&mut db, "rival", 800_000).is_none());
-        db.set_worker_lease_test_time(110_000);
-        let mut tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-        let state: Value = serde_json::from_slice(
-            &claim_state(&db, &mut tx, "owned-job", "holder", 1, 1).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(state["ok"], false);
-        let pulse: Value = serde_json::from_slice(
-            &heartbeat(
-                &db,
-                &mut tx,
-                HeartbeatRequest {
-                    task_id: "owned-job",
-                    worker_id: "holder",
-                    fence: 1,
-                    now_ms: 1,
-                    lease_ms: 60_000,
-                    replay_cursor: 1,
-                },
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(pulse["ok"], false);
-        let terminal: Value = serde_json::from_slice(
-            &complete(
-                &db,
-                &mut tx,
-                CompleteRequest {
-                    task_id: "owned-job",
-                    worker_id: "holder",
-                    fence: 1,
-                    now_ms: 1,
-                    terminal_status: "succeeded",
-                    result_ref: "",
-                    replay_cursor: 1,
-                    error: json!({}),
-                },
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(terminal["ok"], false);
-        drop(tx);
-        let next = take(&mut db, "rival", 1).unwrap();
-        assert_eq!(next["fencingToken"], 2);
-        assert_eq!(next["leaseDeadlineMs"], 120_000);
-    }
-
-    #[test]
-    fn reopening_with_a_rolled_back_clock_revokes_old_holders_and_recovers_the_index() {
-        let (vfs, mut db) = prepared();
-        seed(&mut db, "restart-job");
-        let first = take(&mut db, "old-holder", 1).unwrap();
-        let epoch = db.worker_lease_epoch();
-        drop(db);
-        vfs.crash().unwrap();
-        let mut db = AuthorityDatabase::open_with_vfs(Path::new("/data"), vfs).unwrap();
-        db.set_worker_lease_test_time(90_000);
-        assert_ne!(db.worker_lease_epoch(), epoch);
-        let mut tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-        let state: Value = serde_json::from_slice(
-            &claim_state(&db, &mut tx, "restart-job", "old-holder", 1, 1).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(state["ok"], false);
-        drop(tx);
-        let next = take(&mut db, "new-holder", 1).unwrap();
-        assert_eq!(
-            next["fencingToken"],
-            first["fencingToken"].as_u64().unwrap() + 1
-        );
-        assert_eq!(next["leaseDeadlineMs"], 100_000);
-    }
-
-    fn horizon(database: &AuthorityDatabase) -> Value {
-        let mut tx = database.begin_with_identity_claim_scopes(7, 41).unwrap();
-        let bytes = claim_horizon(database, &mut tx, &["lease-kind".into()]).unwrap();
-        assert!(
-            !tx.has_business_mutation(),
-            "a horizon probe must not write"
-        );
-        serde_json::from_slice::<Value>(&bytes).unwrap()["claimableInMs"].clone()
-    }
-
-    #[test]
-    fn claim_horizon_predicts_every_claim_by_the_same_clocks() {
-        let (_, mut db) = prepared();
-        db.set_worker_queue_test_time(1_000);
-        assert_eq!(horizon(&db), Value::Null);
-        seed(&mut db, "due");
-        assert_eq!(horizon(&db), json!(0));
-        assert_eq!(take(&mut db, "holder", 1).unwrap()["taskId"], "due");
-        // The live lease (100_000 + 10_000) is the only future claim.
-        assert_eq!(horizon(&db), json!(10_000));
-        assert!(take(&mut db, "rival", 1).is_none());
-
-        let mut tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-        enqueue(
-            &db,
-            &mut tx,
-            EnqueueRequest {
-                task_id: "delayed".to_owned(),
-                user_id: 41,
-                tenant_id: "tenant-a".to_owned(),
-                task_kind: "lease-kind".to_owned(),
-                payload: json!({}),
-                idempotency_key: "delayed".to_owned(),
-                request_digest: "b".repeat(64),
-                priority: 900,
-                available_at_ms: 4_000,
-                now_ms: 1_000,
-            },
-        )
-        .unwrap();
-        db.commit(tx).unwrap();
-        assert_eq!(horizon(&db), json!(3_000));
-        assert!(take(&mut db, "rival", 1).is_none());
-        db.set_worker_queue_test_time(4_000);
-        assert_eq!(horizon(&db), json!(0));
-        assert_eq!(take(&mut db, "rival", 1).unwrap()["taskId"], "delayed");
-
-        assert_eq!(horizon(&db), json!(10_000));
-        db.set_worker_lease_test_time(110_000);
-        assert_eq!(horizon(&db), json!(0));
-        let recovered = take(&mut db, "successor", 1).unwrap();
-        assert_eq!(recovered["taskId"], "due");
-        assert_eq!(recovered["fencingToken"], 2);
-        assert_eq!(take(&mut db, "successor", 1).unwrap()["taskId"], "delayed");
-        assert_eq!(horizon(&db), json!(10_000));
-
-        // A lease from another authority lifecycle is claimable immediately.
-        let mut tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-        let mut job = read_job(&db, &mut tx, "due").unwrap().unwrap();
-        let live_lease = lease_key(&tx, &job).unwrap();
-        db.entity_delete(&mut tx, live_lease).unwrap();
-        job.lease_authority_epoch = "0".repeat(32);
-        job.lease_deadline_ms = 900_000;
-        put_job(&db, &mut tx, &job).unwrap();
-        put_lease_index(&db, &mut tx, &job).unwrap();
-        db.commit(tx).unwrap();
-        assert_eq!(horizon(&db), json!(0));
-        assert_eq!(take(&mut db, "successor", 1).unwrap()["fencingToken"], 3);
-    }
-
-    #[test]
-    fn indexed_recovery_covers_legacy_and_both_sides_of_the_current_epoch() {
-        let (_, mut db) = prepared();
-        for (id, old_epoch) in [
-            ("legacy", ""),
-            ("older", "00000000000000000000000000000000"),
-            ("newer", "ffffffffffffffffffffffffffffffff"),
-        ] {
-            seed(&mut db, id);
-            assert_eq!(take(&mut db, "old-holder", 1).unwrap()["taskId"], id);
-            let mut tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-            let mut job = read_job(&db, &mut tx, id).unwrap().unwrap();
-            let old_key = lease_key(&tx, &job).unwrap();
-            db.entity_delete(&mut tx, old_key).unwrap();
-            job.lease_authority_epoch = old_epoch.to_owned();
-            job.lease_deadline_ms = 500_000;
-            put_job(&db, &mut tx, &job).unwrap();
-            put_lease_index(&db, &mut tx, &job).unwrap();
-            db.commit(tx).unwrap();
-            let recovered = take(&mut db, "current-holder", 1).unwrap();
-            assert_eq!(recovered["taskId"], id);
-            assert_eq!(recovered["fencingToken"], 2);
-        }
-        assert!(take(&mut db, "rival", 600_000).is_none());
-    }
-
-    #[test]
-    fn claim_read_work_is_constant_after_five_hundred_twelve_queued_jobs() {
-        let vfs = Arc::new(DeterministicVfs::new(None));
-        vfs.create_dir(Path::new("/data")).unwrap();
-        vfs.sync_directory(Path::new("/")).unwrap();
-        let mut database =
-            AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
-        let mut seed = database.begin_with_identity_claim_scopes(7, 41).unwrap();
-        for index in 0..512_u64 {
-            enqueue(
-                &database,
-                &mut seed,
-                EnqueueRequest {
-                    task_id: format!("bounded-job-{index:04}"),
-                    user_id: 41,
-                    tenant_id: "tenant-a".to_owned(),
-                    task_kind: "bounded-kind".to_owned(),
-                    payload: json!({"index": index}),
-                    idempotency_key: format!("bounded-key-{index:04}"),
-                    request_digest: format!("{index:064x}"),
-                    priority: 100,
-                    available_at_ms: 1_000 + index,
-                    now_ms: 1_000,
-                },
-            )
-            .unwrap();
-        }
-        database.commit(seed).unwrap();
-
-        vfs.arm_fault(None).unwrap();
-        let mut claim = database.begin_with_identity_claim_scopes(7, 90).unwrap();
-        let selected = claim_next(
-            &database,
-            &mut claim,
-            "bounded-worker",
-            2_000,
-            60_000,
-            &["bounded-kind".to_owned()],
-        )
-        .unwrap()
-        .unwrap();
-        let selected: Value = serde_json::from_slice(&selected).unwrap();
-        assert_eq!(selected["taskId"], "bounded-job-0000");
-        let reads = vfs
-            .trace()
-            .unwrap()
-            .into_iter()
-            .filter(|operation| operation == &Operation::Read)
-            .count();
-        assert!(reads <= 32, "claim performed {reads} physical reads");
-        database.commit(claim).unwrap();
-    }
-
-    #[test]
-    fn heartbeat_decouples_from_conversation_publication_claim_occ() {
-        let (_, mut db) = prepared();
-        let task_id = "conversation-attempt:hb-occ";
-        let mut seed_tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-        enqueue(
-            &db,
-            &mut seed_tx,
-            EnqueueRequest {
-                task_id: task_id.into(),
-                user_id: 41,
-                tenant_id: "tenant-a".into(),
-                task_kind: "conversation-attempt".into(),
-                payload: json!({"attemptId": "hb-occ"}),
-                idempotency_key: task_id.into(),
-                request_digest: "b".repeat(64),
-                priority: 100,
-                available_at_ms: 1_000,
-                now_ms: 1_000,
-            },
-        )
-        .unwrap();
-        db.commit(seed_tx).unwrap();
-
-        let mut claim_tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-        let claimed: Value = serde_json::from_slice(
-            &claim_next(
-                &db,
-                &mut claim_tx,
-                "holder",
-                1,
-                10_000,
-                &["conversation-attempt".into()],
-            )
-            .unwrap()
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(claimed["leaseDeadlineMs"], 110_000);
-        db.commit(claim_tx).unwrap();
-
-        // 1. In-flight publication transaction starts BEFORE a concurrent heartbeat commits.
-        let mut pub_tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-        require_conversation_publication_claim(
-            &db,
-            &mut pub_tx,
-            "hb-occ",
-            task_id,
-            Some(&PublicationClaim {
-                worker_id: "holder".into(),
-                fencing_token: 1,
-            }),
-            false,
-            false,
-        )
-        .unwrap();
-        let visible1 = EntityKey::new(7, 41, "publication_test", b"hb-1").unwrap();
-        db.entity_put(&mut pub_tx, visible1.clone(), b"ok-1".to_vec())
-            .unwrap();
-
-        // Concurrent heartbeat extends lease to 170_000 while pub_tx is in flight.
-        db.set_worker_lease_test_time(105_000);
-        let mut hb_tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-        let hb_res: Value = serde_json::from_slice(
-            &heartbeat(
-                &db,
-                &mut hb_tx,
-                HeartbeatRequest {
-                    task_id,
-                    worker_id: "holder",
-                    fence: 1,
-                    now_ms: 105_000,
-                    lease_ms: 65_000,
-                    replay_cursor: 3,
-                },
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(hb_res["ok"], true);
-        assert_eq!(hb_res["job"]["leaseDeadlineMs"], 170_000);
-        assert_eq!(hb_res["job"]["heartbeatAtMs"], 105_000);
-        assert_eq!(hb_res["job"]["replayCursor"], 3);
-        db.commit(hb_tx).unwrap();
-
-        // pub_tx MUST commit cleanly with ZERO OCC `database_conflict`!
-        db.commit(pub_tx)
-            .expect("heartbeat must not cause OCC conflict on concurrent publication claim");
-
-        // 2. Advance past initial claim deadline (110_000) into heartbeat-renewed window (130_000).
-        db.set_worker_lease_test_time(130_000);
-        let mut pub_tx2 = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-        require_conversation_publication_claim(
-            &db,
-            &mut pub_tx2,
-            "hb-occ",
-            task_id,
-            Some(&PublicationClaim {
-                worker_id: "holder".into(),
-                fencing_token: 1,
-            }),
-            false,
-            false,
-        )
-        .expect("renewed heartbeat keeps claim valid past initial lease deadline");
-        let visible2 = EntityKey::new(7, 41, "publication_test", b"hb-2").unwrap();
-        db.entity_put(&mut pub_tx2, visible2.clone(), b"ok-2".to_vec())
-            .unwrap();
-
-        // Another concurrent heartbeat while pub_tx2 is in flight -> STILL zero OCC conflict!
-        let mut hb_tx2 = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-        let hb_res2: Value = serde_json::from_slice(
-            &heartbeat(
-                &db,
-                &mut hb_tx2,
-                HeartbeatRequest {
-                    task_id,
-                    worker_id: "holder",
-                    fence: 1,
-                    now_ms: 130_000,
-                    lease_ms: 60_000,
-                    replay_cursor: 7,
-                },
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(hb_res2["ok"], true);
-        assert_eq!(hb_res2["job"]["leaseDeadlineMs"], 190_000);
-        db.commit(hb_tx2).unwrap();
-        db.commit(pub_tx2)
-            .expect("second concurrent heartbeat must also not conflict with publication");
-
-        // `get` and `active_list` reflect the merged heartbeat state and consistent lease index.
-        let mut read_tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-        let fetched: Value =
-            serde_json::from_slice(&get(&db, &mut read_tx, task_id, 41).unwrap().unwrap()).unwrap();
-        assert_eq!(fetched["leaseDeadlineMs"], 190_000);
-        assert_eq!(fetched["heartbeatAtMs"], 130_000);
-        assert_eq!(fetched["replayCursor"], 7);
-        let active: Value = serde_json::from_slice(
-            &active_list(
-                &db,
-                &mut read_tx,
-                &["conversation-attempt".into()],
-                Some(41),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(active.as_array().unwrap().len(), 1);
-        drop(read_tx);
-
-        // 3. Cancellation STILL strictly fences an in-flight publication via OCC!
-        let mut pub_tx3 = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-        require_conversation_publication_claim(
-            &db,
-            &mut pub_tx3,
-            "hb-occ",
-            task_id,
-            Some(&PublicationClaim {
-                worker_id: "holder".into(),
-                fencing_token: 1,
-            }),
-            false,
-            false,
-        )
-        .unwrap();
-        let visible3 = EntityKey::new(7, 41, "publication_test", b"hb-3").unwrap();
-        db.entity_put(&mut pub_tx3, visible3, b"must-fail".to_vec())
-            .unwrap();
-
-        let mut cancel_tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-        request_cancel(&db, &mut cancel_tx, task_id, 41, 131_000, "user_stop")
-            .unwrap()
-            .unwrap();
-        db.commit(cancel_tx).unwrap();
-        assert!(
-            db.commit(pub_tx3).is_err(),
-            "concurrent request_cancel MUST still reject in-flight publication via OCC"
-        );
-
-        // 4. Expired heartbeat window STILL strictly refuses publication!
-        db.set_worker_lease_test_time(200_000);
-        let mut expired_tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
-        assert!(
-            require_conversation_publication_claim(
-                &db,
-                &mut expired_tx,
-                "hb-occ",
-                task_id,
-                Some(&PublicationClaim {
-                    worker_id: "holder".into(),
-                    fencing_token: 1,
-                }),
-                true,
-                false,
-            )
-            .is_err(),
-            "expired lease without renewal must still refuse publication"
-        );
-    }
-}
+#[path = "worker_job_tests.rs"]
+mod tests;

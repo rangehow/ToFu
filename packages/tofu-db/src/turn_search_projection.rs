@@ -1286,6 +1286,7 @@ fn emit_gram_list(
     if emission.excluded || emission.tripped || grams.is_empty() {
         return Ok(());
     }
+    check_search_stop(stop)?;
     let scope_id = emission.resolve_scope_id(database, transaction, scope_digest)?;
     for gram in grams {
         check_search_stop(stop)?;
@@ -1598,12 +1599,12 @@ impl OpenTurnSearchProjection {
         (self.admission_source, self.admitted_owners.clone())
     }
 
-    /// Graceful-stop hook mirroring the main authority: merge any pending
-    /// overlay deltas, then retire the projection engine's active WAL
-    /// window so the next daemon open does not replay it.
+    /// Graceful-stop hook: merge any pending overlay deltas so search history
+    /// remains retirable, then retire the WAL window without loose block spills.
     pub(crate) fn checkpoint_wal_window_for_shutdown(&mut self) -> io::Result<u64> {
         self.database.merge_entity_overlay_fully()?;
-        self.database.checkpoint_wal_window()
+        self.database.retire_wal_window_for_stop()?;
+        Ok(0)
     }
 
     pub(crate) fn set_wal_durability(
@@ -2279,12 +2280,10 @@ impl OpenTurnSearchProjection {
     }
 
     /// Index items into the conversation's scope in one transaction, staging a
-    /// new unpublished scope (with `title`) when the conversation has none.
-    /// Each item must be absent from the scope, except an incomplete record
-    /// of the same revision that this run of documents continues: changed and
-    /// interrupted items are retracted first (`diff_scope`). At most
-    /// SOURCE_PAGE_ROWS documents per call keep every transaction within the
-    /// engine's write bounds; an item with more spans several calls.
+    /// new unpublished scope (with `title`) when absent. Each item must be
+    /// absent or an incomplete same-revision record; changed/interrupted items
+    /// are retracted first (`diff_scope`). At most SOURCE_PAGE_ROWS documents
+    /// per call keep every transaction within engine write bounds.
     pub(crate) fn index_scope_items(
         &mut self,
         tenant_id: u64,
@@ -2326,6 +2325,7 @@ impl OpenTurnSearchProjection {
         let was_incomplete = header.source_incomplete();
         let mut added_bytes = 0u64;
         for item in items {
+            check_search_stop(&self.stop)?;
             self.write_item(
                 &mut transaction,
                 &mut header,
@@ -3338,23 +3338,23 @@ pub use crate::turn_search_runtime::TurnSearchProjection;
 
 #[cfg(test)]
 mod shutdown_checkpoint_tests {
-    use std::io;
-
     #[test]
     fn shutdown_checkpoint_retires_the_projection_wal_window() {
         let directory = tempfile::tempdir().unwrap();
         let mut projection =
             super::OpenTurnSearchProjection::initialize(directory.path(), 1 << 20).unwrap();
-        let error = projection.checkpoint_wal_window_for_shutdown().unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        // Empty window is an idempotent no-op, matching main authority stop retirement.
+        assert_eq!(projection.checkpoint_wal_window_for_shutdown().unwrap(), 0);
 
         projection.set_owner_indexing(7, 11, true).unwrap();
-        projection.checkpoint_wal_window_for_shutdown().unwrap();
+        assert_eq!(projection.checkpoint_wal_window_for_shutdown().unwrap(), 0);
 
-        // The retired window stays retired.
-        let error = projection.checkpoint_wal_window_for_shutdown().unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        // Content survives its own checkpoint.
+        // The retired window stays retired and is idempotent on repeat calls.
+        assert_eq!(projection.checkpoint_wal_window_for_shutdown().unwrap(), 0);
+        // Content survives its own retirement and reopen.
         assert!(projection.owner_indexing(7, 11).unwrap());
+        drop(projection);
+        let reopened = super::OpenTurnSearchProjection::open(directory.path(), 1 << 20).unwrap();
+        assert!(reopened.owner_indexing(7, 11).unwrap());
     }
 }

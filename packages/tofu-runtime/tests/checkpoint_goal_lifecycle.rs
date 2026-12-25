@@ -1380,7 +1380,7 @@ fn checkpoint_control_registry_executes_lifecycle_queries_and_idempotent_goal_ha
         json!({"format": "tofu.native-checkpoint-control/v1", "capability_id": cap_id, "status": "done", "suspended": false}),
     );
     assert_eq!(finished["accepted"], true);
-    assert_eq!(registry.live_capabilities().unwrap(), 1);
+    assert_eq!(registry.live_capabilities().unwrap(), 0);
     let forgotten = exec(
         "forget",
         json!({"format": "tofu.native-checkpoint-control/v1", "capability_id": cap_id}),
@@ -1494,4 +1494,271 @@ fn checkpoint_control_registry_executes_lifecycle_queries_and_idempotent_goal_ha
     let after_use = exec("goal_handoff", handoff_req);
     assert_eq!(after_use["accepted"], false);
     assert_eq!(after_use["error"], "conflict");
+}
+
+#[test]
+fn checkpoint_control_registry_cleans_up_terminal_transitions_and_unlocks_finish_io() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let store = Arc::new(MemoryStore {
+        writer_dead: true,
+        ..MemoryStore::default()
+    });
+    let runtime = ControlRuntime {
+        store: Arc::clone(&store),
+    };
+    let registry = Registry::new(131_072).unwrap();
+    let exec = |op: &str, req: Value| -> Value {
+        let bytes = serde_json::to_vec(&req).unwrap();
+        let out = registry.execute(&runtime, op, &bytes, u64::MAX).unwrap();
+        serde_json::from_slice(&out).unwrap()
+    };
+
+    // seal cleans up capability immediately without requiring forget
+    let c1 = exec(
+        "create",
+        json!({
+            "format": "tofu.native-checkpoint-control/v1",
+            "parameters": {
+                "owner_user_id": 7, "task_id": "task-seal", "epoch": "ep", "binding": "bind",
+                "token": "tok-s", "header_bytes": 8192, "snapshot_bytes": 65536, "identity_bytes": 1024
+            }
+        }),
+    );
+    assert_eq!(c1["accepted"], true);
+    let cap1 = c1["capability_id"].as_u64().unwrap();
+    assert_eq!(registry.live_capabilities().unwrap(), 1);
+    let sealed = exec(
+        "seal",
+        json!({"format": "tofu.native-checkpoint-control/v1", "capability_id": cap1}),
+    );
+    assert_eq!(sealed["accepted"], true);
+    assert_eq!(registry.live_capabilities().unwrap(), 0);
+
+    // release cleans up capability immediately without requiring forget
+    let c2 = exec(
+        "create",
+        json!({
+            "format": "tofu.native-checkpoint-control/v1",
+            "parameters": {
+                "owner_user_id": 7, "task_id": "task-release", "epoch": "ep", "binding": "bind",
+                "token": "tok-r", "header_bytes": 8192, "snapshot_bytes": 65536, "identity_bytes": 1024
+            }
+        }),
+    );
+    assert_eq!(c2["accepted"], true);
+    let cap2 = c2["capability_id"].as_u64().unwrap();
+    assert_eq!(registry.live_capabilities().unwrap(), 1);
+    let released = exec(
+        "release",
+        json!({"format": "tofu.native-checkpoint-control/v1", "capability_id": cap2}),
+    );
+    assert_eq!(released["accepted"], true);
+    assert_eq!(registry.live_capabilities().unwrap(), 0);
+
+    // Blocking finish I/O does not hold entry.finish mutex across storage calls.
+    struct BlockingFinishStore {
+        inner: MemoryStore,
+        entered: mpsc::Sender<()>,
+        proceed: Mutex<mpsc::Receiver<()>>,
+        block_commit: std::sync::atomic::AtomicBool,
+    }
+    impl tofu_runtime::checkpoint_journal::Store for BlockingFinishStore {
+        fn header(
+            &self,
+            owner: u64,
+            task: &str,
+        ) -> Result<Option<tofu_runtime::checkpoint_journal::Header>, Error> {
+            self.inner.header(owner, task)
+        }
+        fn snapshot(&self, owner: u64, task: &str, version: u64) -> Result<Option<Value>, Error> {
+            self.inner.snapshot(owner, task, version)
+        }
+        fn compare_exchange(
+            &self,
+            owner: u64,
+            task: &str,
+            expected_version: u64,
+            header: &Value,
+            snapshot: tofu_runtime::checkpoint_journal::SnapshotWrite<'_>,
+        ) -> Result<u64, Error> {
+            if self.block_commit.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = self.entered.send(());
+                let _ = self.proceed.lock().unwrap().recv();
+            }
+            self.inner
+                .compare_exchange(owner, task, expected_version, header, snapshot)
+        }
+    }
+    struct BlockingRuntime {
+        store: Arc<BlockingFinishStore>,
+    }
+    impl CheckpointControlRuntime for BlockingRuntime {
+        fn checkpoint_owner_open(&self, _owner: u64) -> Result<(), Error> {
+            Ok(())
+        }
+        fn checkpoint_lease(
+            &self,
+            scope: Scope,
+            header_bytes: usize,
+            snapshot_bytes: usize,
+            identity_bytes: usize,
+            token: &str,
+        ) -> Result<OwnedLease, Error> {
+            let _ = header_bytes;
+            OwnedLease::acquire(
+                scope,
+                Arc::clone(&self.store) as Arc<dyn tofu_runtime::checkpoint_journal::Store>,
+                snapshot_bytes,
+                identity_bytes,
+                token,
+            )
+        }
+        fn checkpoint_recover(
+            &self,
+            _scope: Scope,
+            _header_bytes: usize,
+            _snapshot_bytes: usize,
+            _identity_bytes: usize,
+            _token: &str,
+        ) -> Result<OwnedLease, Error> {
+            Err(Error::Ineligible)
+        }
+        fn checkpoint_handoff(
+            &self,
+            _scope: Scope,
+            _header_bytes: usize,
+            _snapshot_bytes: usize,
+            _identity_bytes: usize,
+            _token: &str,
+            _lineage: &ResumeLineage,
+        ) -> Result<OwnedLease, Error> {
+            Err(Error::Ineligible)
+        }
+        fn checkpoint_frontier(
+            &self,
+            _owner: u64,
+            _task: &str,
+            _header_bytes: usize,
+            _snapshot_bytes: usize,
+            _identity_bytes: usize,
+        ) -> Result<Option<Value>, Error> {
+            Ok(None)
+        }
+        fn checkpoint_invoice(
+            &self,
+            _owner: u64,
+            _task: &str,
+            _header_bytes: usize,
+        ) -> Result<Option<Value>, Error> {
+            Ok(None)
+        }
+        fn checkpoint_goal_claim(
+            &self,
+            _owner: u64,
+            _header_bytes: usize,
+            _snapshot_bytes: usize,
+            _request: &Value,
+            _evidence_bytes: usize,
+        ) -> Result<Value, Error> {
+            Err(Error::Ineligible)
+        }
+        fn checkpoint_goal_handoff(
+            &self,
+            _owner: u64,
+            _header_bytes: usize,
+            _snapshot_bytes: usize,
+            _identity_bytes: usize,
+            _specs: Vec<ActorHandoffSpec>,
+            _authorization: &Value,
+            _evidence_bytes: usize,
+        ) -> Result<Vec<OwnedLease>, Error> {
+            Err(Error::Ineligible)
+        }
+    }
+
+    let (enter_tx, enter_rx) = mpsc::channel();
+    let (proceed_tx, proceed_rx) = mpsc::channel();
+    let bstore = Arc::new(BlockingFinishStore {
+        inner: MemoryStore {
+            writer_dead: true,
+            ..MemoryStore::default()
+        },
+        entered: enter_tx,
+        proceed: Mutex::new(proceed_rx),
+        block_commit: std::sync::atomic::AtomicBool::new(false),
+    });
+    let brt = Arc::new(BlockingRuntime {
+        store: Arc::clone(&bstore),
+    });
+    let breg = Arc::new(Registry::new(131_072).unwrap());
+    let created_bytes = serde_json::to_vec(&json!({
+        "format": "tofu.native-checkpoint-control/v1",
+        "parameters": {
+            "owner_user_id": 7, "task_id": "task-block", "epoch": "ep", "binding": "bind",
+            "token": "tok-b", "header_bytes": 8192, "snapshot_bytes": 65536, "identity_bytes": 1024
+        }
+    }))
+    .unwrap();
+    let created: Value = serde_json::from_slice(
+        &breg
+            .execute(brt.as_ref(), "create", &created_bytes, u64::MAX)
+            .unwrap(),
+    )
+    .unwrap();
+    let bcap = created["capability_id"].as_u64().unwrap();
+
+    bstore
+        .block_commit
+        .store(true, std::sync::atomic::Ordering::Release);
+    let breg1 = Arc::clone(&breg);
+    let brt1 = Arc::clone(&brt);
+    let t1 = std::thread::spawn(move || {
+        let req = serde_json::to_vec(&json!({
+            "format": "tofu.native-checkpoint-control/v1",
+            "capability_id": bcap,
+            "status": "done",
+            "suspended": false
+        }))
+        .unwrap();
+        let out = breg1
+            .execute(brt1.as_ref(), "finish", &req, u64::MAX)
+            .unwrap();
+        serde_json::from_slice::<Value>(&out).unwrap()
+    });
+
+    // Wait until t1 is blocked inside storage commit.
+    enter_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // A conflicting finish call must immediately observe `invalid` without blocking on t1's storage I/O.
+    let (conflict_tx, conflict_rx) = mpsc::channel();
+    let breg2 = Arc::clone(&breg);
+    let brt2 = Arc::clone(&brt);
+    let t2 = std::thread::spawn(move || {
+        let req = serde_json::to_vec(&json!({
+            "format": "tofu.native-checkpoint-control/v1",
+            "capability_id": bcap,
+            "status": "error",
+            "suspended": false
+        }))
+        .unwrap();
+        let out = breg2
+            .execute(brt2.as_ref(), "finish", &req, u64::MAX)
+            .unwrap();
+        conflict_tx
+            .send(serde_json::from_slice::<Value>(&out).unwrap())
+            .unwrap();
+    });
+    let conflict_resp = conflict_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("conflicting finish must not block behind in-flight finish I/O");
+    assert_eq!(conflict_resp["accepted"], false);
+    assert_eq!(conflict_resp["error"], "invalid");
+    t2.join().unwrap();
+
+    proceed_tx.send(()).unwrap();
+    let fin_resp = t1.join().unwrap();
+    assert_eq!(fin_resp["accepted"], true);
+    assert_eq!(breg.live_capabilities().unwrap(), 0);
 }

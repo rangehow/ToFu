@@ -437,6 +437,41 @@ impl VectorIndex {
         kv.delete(scratch.vdoc_key(del_id))?;
         kv.delete(scratch.vvec_key(del_id))?;
 
+        meta.count = meta.count.saturating_sub(1);
+        if meta.count == 0 {
+            kv.delete(&self.vmeta_key())?;
+            return Ok(true);
+        }
+
+        // Collect all surviving nodes across every layer that still hold an incoming
+        // (possibly asymmetric) link to `del_id` so deleted IDs never poison neighbor slots.
+        let vnode_prefix = self.vnode_prefix();
+        let del_id_le = del_id.to_le_bytes();
+        let mut incoming_by_layer: HashMap<u8, Vec<u64>> = HashMap::new();
+        kv.scan_prefix_each(&vnode_prefix, &mut |key, val| {
+            if key.len() != vnode_prefix.len() + 10 || key[vnode_prefix.len() + 8] != b'/' {
+                return Err(IndexError::Codec(
+                    "malformed vnode key length during delete".to_string(),
+                ));
+            }
+            if val.len() % 8 != 0 {
+                return Err(IndexError::Codec(format!(
+                    "neighbor list byte length {} is not a multiple of 8",
+                    val.len()
+                )));
+            }
+            if val.chunks_exact(8).any(|chunk| chunk == del_id_le) {
+                let mut id_bytes = [0u8; 8];
+                id_bytes.copy_from_slice(&key[vnode_prefix.len()..vnode_prefix.len() + 8]);
+                let nb_id = u64::from_be_bytes(id_bytes);
+                let lc = key[vnode_prefix.len() + 9];
+                if nb_id != del_id {
+                    incoming_by_layer.entry(lc).or_default().push(nb_id);
+                }
+            }
+            Ok(())
+        })?;
+
         let dim_usize = meta.dim as usize;
         let mut nb_buf: Vec<u64> = Vec::with_capacity(HNSW_M_MAX0 + 1);
         let mut pruned_buf: Vec<u64> = Vec::with_capacity(HNSW_M_MAX0);
@@ -444,8 +479,16 @@ impl VectorIndex {
         let mut cache: HashMap<u64, Option<StoredVector>> = HashMap::new();
         let mut top_layer_live_peer: Option<u64> = None;
 
-        // Clean back-links and perform 1-hop neighborhood repair on each layer.
-        for (lc, del_neighbors) in deleted_layers {
+        // Clean all symmetric and asymmetric back-links and perform 1-hop neighborhood repair.
+        let mut layer_entries: Vec<(u8, Vec<u64>)> = deleted_layers;
+        for &lc in incoming_by_layer.keys() {
+            if !layer_entries.iter().any(|(existing, _)| *existing == lc) {
+                layer_entries.push((lc, Vec::new()));
+            }
+        }
+        layer_entries.sort_by_key(|(lc, _)| *lc);
+
+        for (lc, del_neighbors) in layer_entries {
             let mut live_peers = Vec::new();
             for nb_id in del_neighbors {
                 if nb_id == del_id {
@@ -461,14 +504,44 @@ impl VectorIndex {
                 top_layer_live_peer = live_peers.first().copied();
             }
 
+            let mut affected_nodes = live_peers.clone();
+            if let Some(incoming) = incoming_by_layer.remove(&lc) {
+                for nb_id in incoming {
+                    if !affected_nodes.contains(&nb_id)
+                        && self.ensure_vector_loaded(
+                            kv,
+                            &mut scratch,
+                            &mut cache,
+                            dim_usize,
+                            nb_id,
+                        )?
+                    {
+                        affected_nodes.push(nb_id);
+                    }
+                }
+            }
+            if lc == meta.max_level && top_layer_live_peer.is_none() {
+                top_layer_live_peer = affected_nodes.first().copied();
+            }
+
             let m_max = max_links_for_level(lc);
-            for &nb_id in &live_peers {
+            for nb_id in affected_nodes {
                 self.read_neighbors_into(kv, &mut scratch, nb_id, lc, &mut nb_buf)?;
-                nb_buf.retain(|&id| id != del_id);
+                // Strip `del_id` and any stale dead neighbor IDs before counting against `m_max`.
+                let mut live_nb = Vec::with_capacity(nb_buf.len());
+                for &id in &nb_buf {
+                    if id != del_id
+                        && !live_nb.contains(&id)
+                        && self.ensure_vector_loaded(kv, &mut scratch, &mut cache, dim_usize, id)?
+                    {
+                        live_nb.push(id);
+                    }
+                }
+                nb_buf = live_nb;
 
                 // Reconnect `nb_id` to surviving 1-hop peers so deleting a bridge node never
                 // fragments the graph.
-                let updated: &[u64] = if nb_buf.len() < m_max && live_peers.len() > 1 {
+                let updated: &[u64] = if nb_buf.len() < m_max && !live_peers.is_empty() {
                     for &peer_id in &live_peers {
                         if peer_id != nb_id && !nb_buf.contains(&peer_id) {
                             nb_buf.push(peer_id);
@@ -500,12 +573,6 @@ impl VectorIndex {
                     encode_neighbors(updated),
                 )?;
             }
-        }
-
-        meta.count = meta.count.saturating_sub(1);
-        if meta.count == 0 {
-            kv.delete(&self.vmeta_key())?;
-            return Ok(true);
         }
 
         // Replace entry point if the deleted node was the entry point.
@@ -586,12 +653,26 @@ impl VectorIndex {
             ef,
         )?;
 
-        let mut hits: Vec<(f32, String)> = Vec::with_capacity(limit.min(raw_hits.len()));
-        for (dist, internal_id) in raw_hits.into_iter().take(limit) {
+        let resolve_count = if raw_hits.len() > limit {
+            let cutoff_dist = raw_hits[limit - 1].0;
+            let mut n = limit;
+            while n < raw_hits.len()
+                && raw_hits[n].0.total_cmp(&cutoff_dist) == std::cmp::Ordering::Equal
+            {
+                n += 1;
+            }
+            n
+        } else {
+            raw_hits.len()
+        };
+
+        let mut hits: Vec<(f32, String)> = Vec::with_capacity(resolve_count);
+        for (dist, internal_id) in raw_hits.into_iter().take(resolve_count) {
             let doc_id = self.get_doc_id_scratch(kv, &mut scratch, internal_id)?;
             hits.push((dist, doc_id));
         }
         hits.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        hits.truncate(limit);
 
         Ok(hits
             .into_iter()

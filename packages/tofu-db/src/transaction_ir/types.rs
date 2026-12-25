@@ -654,10 +654,12 @@ pub enum TransactionIrStep {
         now_ms: u64,
         lease_ms: u64,
         task_kinds: Vec<String>,
+        user_id: Option<u64>,
         slot: usize,
     },
     WorkerJobClaimHorizon {
         task_kinds: Vec<String>,
+        user_id: Option<u64>,
         slot: usize,
     },
     WorkerJobActiveList {
@@ -675,6 +677,7 @@ pub enum TransactionIrStep {
         replay_cursor: u64,
         observed_cancel_sequence: u64,
         observed_wake_sequence: u64,
+        user_id: Option<u64>,
         slot: usize,
     },
     WorkerJobHeartbeat {
@@ -684,6 +687,7 @@ pub enum TransactionIrStep {
         now_ms: u64,
         lease_ms: u64,
         replay_cursor: u64,
+        user_id: Option<u64>,
         slot: usize,
     },
     WorkerJobClaimState {
@@ -691,6 +695,7 @@ pub enum TransactionIrStep {
         worker_id: String,
         fencing_token: u64,
         now_ms: u64,
+        user_id: Option<u64>,
         slot: usize,
     },
     WorkerJobRequestCancel {
@@ -709,6 +714,7 @@ pub enum TransactionIrStep {
         result_ref: String,
         replay_cursor: u64,
         error_json: Vec<u8>,
+        user_id: Option<u64>,
         slot: usize,
     },
     TurnAppendSettled {

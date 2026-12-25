@@ -1426,3 +1426,53 @@ fn actor_frontier_preserves_shared_root_and_only_advances_local_tool_consumption
     lease.complete(&completed).unwrap();
     lease.begin(1).unwrap();
 }
+
+#[test]
+fn close_unwind_resets_loading_and_poisons_lease() {
+    struct PanickingStore {
+        inner: MemoryStore,
+        panic_on_header: std::sync::atomic::AtomicBool,
+    }
+    impl Store for PanickingStore {
+        fn header(
+            &self,
+            owner: u64,
+            task: &str,
+        ) -> Result<Option<tofu_runtime::checkpoint_journal::Header>, Error> {
+            if self.panic_on_header.load(Ordering::Acquire) {
+                panic!("synthetic store panic during Lease::close");
+            }
+            self.inner.header(owner, task)
+        }
+        fn snapshot(&self, owner: u64, task: &str, version: u64) -> Result<Option<Value>, Error> {
+            self.inner.snapshot(owner, task, version)
+        }
+        fn compare_exchange(
+            &self,
+            owner: u64,
+            task: &str,
+            expected_version: u64,
+            header: &Value,
+            snapshot: tofu_runtime::checkpoint_journal::SnapshotWrite<'_>,
+        ) -> Result<u64, Error> {
+            self.inner
+                .compare_exchange(owner, task, expected_version, header, snapshot)
+        }
+    }
+
+    let store = PanickingStore {
+        inner: MemoryStore::default(),
+        panic_on_header: std::sync::atomic::AtomicBool::new(false),
+    };
+    let j = journal(&store);
+    let lease = j.acquire("unwind-close").unwrap();
+    store.panic_on_header.store(true, Ordering::Release);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lease.seal()));
+    assert!(panicked.is_err());
+
+    store.panic_on_header.store(false, Ordering::Release);
+    // Lease::close Drop guard must have cleared `loading` and set `poisoned`,
+    // so a subsequent load/release observes Poisoned instead of wedged loading.
+    assert_eq!(lease.load(), Err(Error::Poisoned));
+    assert_eq!(lease.release(), Err(Error::Poisoned));
+}

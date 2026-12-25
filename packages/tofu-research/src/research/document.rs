@@ -2220,73 +2220,115 @@ pub fn review_badness(critique: &Value) -> (i64, i64, i64, i64) {
     (failed, -overall, -rubric_sum, findings)
 }
 
-/// Rejoin TeX log warning lines wrapped at `max_print_line` (79 columns).
-/// TeX breaks such lines at exactly 79 bytes with no continuation marker,
-/// splitting even keys and their suffixes; only structured warnings we parse
-/// are rejoined, only while the preceding physical line is exactly 79 bytes,
-/// and only when the logical warning completes (so unrelated lines are never
-/// concatenated).
+/// Whether a physical line begins a new TeX transcript record rather than
+/// continuing a wrapped warning. Guards against a truncated warning absorbing
+/// the next diagnostic line when its own line happens to end at the wrap column.
+fn starts_new_log_record(line: &str) -> bool {
+    const RECORD_PREFIXES: [&str; 13] = [
+        "LaTeX Warning:",
+        "Package ",
+        "Class ",
+        "LaTeX Font ",
+        "LaTeX Info:",
+        "LaTeX2e ",
+        "Missing character:",
+        "Overfull \\",
+        "Underfull \\",
+        "Output written on ",
+        "Transcript written on ",
+        "This is ",
+        "! ",
+    ];
+    RECORD_PREFIXES
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+}
+
+/// TeX refuses `max_print_line < 60` at startup ("Ouch---my internal
+/// constants have been clobbered!---case 2"); `tex.web` documents the value as
+/// "width of longest text lines output; should be at least 60". A shorter
+/// incomplete warning line therefore cannot be a real TeX wrap.
+const TEX_MIN_MAX_PRINT_LINE: usize = 60;
+
+/// Rejoin TeX log warning lines wrapped at the installed `max_print_line`
+/// width. TeX breaks such lines at a fixed column count with no continuation
+/// marker, splitting even keys and their suffixes; the width is not recorded
+/// in the log, so it is inferred from the first incomplete physical warning
+/// line and every non-final chunk must repeat that exact width. Only
+/// structured warnings we parse are rejoined, never across the start of a new
+/// transcript record, and a line that cannot be resolved is counted as
+/// uncertain rather than silently dropped.
 fn rejoin_wrapped_warning_lines(
     log: &str,
     re_ref: &Regex,
     re_cite: &Regex,
     re_dup_lbl: &Regex,
-) -> String {
-    const TEX_MAX_PRINT_LINE: usize = 79;
+) -> (String, usize) {
     let lines: Vec<&str> = log.lines().collect();
     let mut repaired = String::with_capacity(log.len());
+    let mut uncertain = 0usize;
     let mut idx = 0usize;
     while idx < lines.len() {
         let line = lines[idx];
-        let matcher = if line.starts_with("LaTeX Warning: Reference `") {
+        let matcher = if line.starts_with("LaTeX Warning: Reference ") {
             Some(re_ref)
-        } else if line.starts_with("LaTeX Warning: Citation `")
-            || line.starts_with("Package natbib Warning: Citation `")
+        } else if line.starts_with("LaTeX Warning: Citation ")
+            || line.starts_with("Package natbib Warning: Citation ")
         {
             Some(re_cite)
-        } else if line.starts_with("LaTeX Warning: Label `") {
+        } else if line.starts_with("LaTeX Warning: Label ") {
             Some(re_dup_lbl)
         } else {
             None
         };
-        if let Some(re) = matcher {
-            let mut joined = line.to_owned();
-            let mut consumed = 1usize;
-            loop {
-                if re.is_match(&joined) {
-                    repaired.push_str(&joined);
-                    repaired.push('\n');
-                    idx += consumed;
-                    break;
-                }
-                if lines[idx + consumed - 1].len() != TEX_MAX_PRINT_LINE {
-                    repaired.push_str(line);
-                    repaired.push('\n');
-                    idx += 1;
-                    break;
-                }
-                let Some(next) = lines.get(idx + consumed) else {
-                    repaired.push_str(line);
-                    repaired.push('\n');
-                    idx += 1;
-                    break;
-                };
-                joined.push_str(next);
-                consumed += 1;
-            }
+        let Some(re) = matcher else {
+            repaired.push_str(line);
+            repaired.push('\n');
+            idx += 1;
             continue;
+        };
+        let wrap_width = line.len();
+        let mut joined = line.to_owned();
+        let mut consumed = 1usize;
+        let mut resolved = false;
+        loop {
+            if re.is_match(&joined) {
+                resolved = true;
+                break;
+            }
+            if wrap_width < TEX_MIN_MAX_PRINT_LINE {
+                break;
+            }
+            let previous = lines[idx + consumed - 1];
+            if previous.len() != wrap_width {
+                break;
+            }
+            let Some(next) = lines.get(idx + consumed) else {
+                break;
+            };
+            if starts_new_log_record(next) {
+                break;
+            }
+            joined.push_str(next);
+            consumed += 1;
         }
-        repaired.push_str(line);
+        if resolved {
+            repaired.push_str(&joined);
+            idx += consumed;
+        } else {
+            repaired.push_str(line);
+            idx += 1;
+            uncertain += 1;
+        }
         repaired.push('\n');
-        idx += 1;
     }
-    repaired
+    (repaired, uncertain)
 }
 
 /// Parse pdflatex `.log`, `.aux`, and BibTeX `.blg` diagnostics:
 /// overfull hbox/vbox warnings (both `>1pt` severe and ALL TeX kernel boxes `>0.1pt`),
 /// `Float too large for page`, duplicate labels, missing font characters,
-/// undefined references & citations (rejoined across TeX's 79-column log
+/// undefined references & citations (rejoined across TeX `max_print_line` log
 /// wraps), BibTeX errors, and body page count from
 /// `\newlabel{tofu-pipeline-body-end}`.
 pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Option<&str>) -> Value {
@@ -2346,9 +2388,12 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
         Regex::new(r"(?m)^Missing character:.*$").expect("valid static regex: tex_missing_char")
     });
 
-    // Rejoin warnings TeX wrapped at max_print_line before scanning, but only
-    // inside the final pass so early-pass warnings can never leak in.
-    let rejoined_log = rejoin_wrapped_warning_lines(final_pass_log, re_ref, re_cite, re_dup_lbl);
+    // Rejoin warnings TeX wrapped at its configured max_print_line before
+    // scanning, but only inside the final pass so early-pass warnings can
+    // never leak in.
+    let (rejoined_log, unresolved_warning_lines) =
+        rejoin_wrapped_warning_lines(final_pass_log, re_ref, re_cite, re_dup_lbl);
+    let parse_uncertain = unresolved_warning_lines > 0;
     let final_pass_log = rejoined_log.as_str();
 
     // Walk `final_pass_log` line-by-line while tracking TeX's `(...file.tex` / `)` open-file
@@ -2545,10 +2590,12 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
         && missing_characters.is_empty()
         && undef_refs.is_empty()
         && undef_cites.is_empty()
-        && bib_errors.is_empty();
+        && bib_errors.is_empty()
+        && !parse_uncertain;
 
     json!({
         "clean": clean,
+        "parse_uncertain": parse_uncertain,
         "overfull_count": overfull.len(),
         "overfull_boxes": overfull,
         "all_overfull_count": all_overfull.len(),
@@ -3441,8 +3488,9 @@ Latency is 12.3 ms.
 
     #[test]
     fn compile_log_parser_rejoins_real_natbib_max_print_line_100_keys() {
-        let log =
-            include_str!("../../tests/fixtures/compile_logs/pdflatex_natbib_max_print_line_100.log.txt");
+        let log = include_str!(
+            "../../tests/fixtures/compile_logs/pdflatex_natbib_max_print_line_100.log.txt"
+        );
         let lengths = [
             1usize, 13, 36, 45, 46, 53, 54, 60, 62, 66, 67, 74, 75, 80, 95,
         ];
@@ -3473,8 +3521,9 @@ Latency is 12.3 ms.
 
     #[test]
     fn compile_log_parser_rejoins_real_natbib_max_print_line_60_keys() {
-        let log =
-            include_str!("../../tests/fixtures/compile_logs/pdflatex_natbib_max_print_line_60.log.txt");
+        let log = include_str!(
+            "../../tests/fixtures/compile_logs/pdflatex_natbib_max_print_line_60.log.txt"
+        );
         let lengths = [1usize, 5, 6, 13, 14, 26, 27, 34, 35, 45, 60, 62, 80, 95];
         assert!(log.contains(&format!("{}\n", &digits_key(80)[..34])));
         assert!(log.contains(&format!("{}\n", &digits_key(80)[..26])));
@@ -3507,9 +3556,7 @@ Latency is 12.3 ms.
                     )
                 } else {
                     expected_refs.push(key.clone());
-                    format!(
-                        "LaTeX Warning: Reference `{key}' on page 1 undefined on input line 4."
-                    )
+                    format!("LaTeX Warning: Reference `{key}' on page 1 undefined on input line 4.")
                 };
                 log.push_str(&wrap_tex_line(width, &msg));
                 log.push('\n');
@@ -3546,9 +3593,7 @@ Latency is 12.3 ms.
     fn compile_log_parser_reports_only_final_pass_wrapped_warnings() {
         for (log, width) in [
             (
-                include_str!(
-                    "../../tests/fixtures/compile_logs/latexmk_partial_long_keys.log.txt"
-                ),
+                include_str!("../../tests/fixtures/compile_logs/latexmk_partial_long_keys.log.txt"),
                 79usize,
             ),
             (
@@ -3682,6 +3727,32 @@ Latency is 12.3 ms.
             assert_eq!(parsed["parse_uncertain"], false, "width {width}");
         }
 
+        // A width-exact complete warning immediately followed by a wrapped
+        // warning keeps both warnings separate.
+        for width in [60usize, 79, 100] {
+            let complete_key = author_year_key(width - 48);
+            let complete =
+                format!("LaTeX Warning: Reference `{complete_key}' on page 1 undefined.");
+            assert_eq!(complete.len(), width);
+            let wrapped_key = digits_key(80);
+            let wrapped = format!(
+                "LaTeX Warning: Reference `{wrapped_key}' on page 2 undefined on input line 5."
+            );
+            let log = format!(
+                "This is pdfTeX, Version 3.141592653\n{complete}\n{}\n",
+                wrap_tex_line(width, &wrapped)
+            );
+            let mut expected = vec![complete_key, wrapped_key];
+            expected.sort();
+            let parsed = parse_compile_logs(&log, None, None);
+            assert_eq!(
+                string_list(&parsed["undefined_references"]),
+                expected,
+                "width {width}"
+            );
+            assert_eq!(parsed["parse_uncertain"], false, "width {width}");
+        }
+
         // A warning broken before it could be a TeX wrap is malformed, not
         // wrapped: never stitch the next line into the key, and never call the
         // log clean while a warning line is unresolved.
@@ -3699,10 +3770,7 @@ Latency is 12.3 ms.
         // A width-long unrelated line ending in a warning prefix must not absorb
         // the line after it into a fabricated key.
         for width in [79usize, 100] {
-            let filler = format!(
-                "{}LaTeX Warning: Reference `fake",
-                "x".repeat(width - 30)
-            );
+            let filler = format!("{}LaTeX Warning: Reference `fake", "x".repeat(width - 30));
             assert_eq!(filler.len(), width);
             let log = format!(
                 "This is pdfTeX, Version 3.141592653\n{filler}\nreal' on page 1 undefined on input line 4.\n"
@@ -3749,22 +3817,54 @@ Latency is 12.3 ms.
         for width in [60usize, 79, 100] {
             let truncated = format!("LaTeX Warning: Reference `{}", "x".repeat(width - 26));
             assert_eq!(truncated.len(), width);
-            let next_ref =
-                "LaTeX Warning: Reference `real' on page 1 undefined on input line 4.";
-            let next_cite =
-                "Package natbib Warning: Citation `also' on page 1 undefined on input line 5.";
+            let next_ref_key = digits_key(80);
+            let next_ref = wrap_tex_line(
+                width,
+                &format!(
+                    "LaTeX Warning: Reference `{next_ref_key}' on page 1 undefined on input line 4."
+                ),
+            );
+            let next_cite_key = author_year_key(60);
+            let next_cite = wrap_tex_line(
+                width,
+                &format!(
+                    "Package natbib Warning: Citation `{next_cite_key}' on page 1 undefined on input line 5."
+                ),
+            );
+            let complete_ref =
+                "LaTeX Warning: Reference `real' on page 1 undefined on input line 6.";
             let log = format!(
-                "This is pdfTeX, Version 3.141592653\n{truncated}\n{next_ref}\n{next_cite}\n"
+                "This is pdfTeX, Version 3.141592653\n{truncated}\n{next_ref}\n{next_cite}\n{complete_ref}\n"
+            );
+            let mut expected_refs = vec![next_ref_key, "real".to_string()];
+            expected_refs.sort();
+            let parsed = parse_compile_logs(&log, None, None);
+            assert_eq!(
+                string_list(&parsed["undefined_references"]),
+                expected_refs,
+                "width {width}: {parsed}"
+            );
+            assert_eq!(
+                string_list(&parsed["undefined_citations"]),
+                vec![next_cite_key],
+                "width {width}: {parsed}"
+            );
+            assert_eq!(parsed["parse_uncertain"], true, "width {width}: {parsed}");
+            assert_eq!(parsed["clean"], false, "width {width}: {parsed}");
+
+            // A width-long warning that closes its key but truncated before
+            // `undefined` must not be treated as a reference nor consume the
+            // next warning line.
+            let partial_key = author_year_key(width - 37);
+            let partial = format!("LaTeX Warning: Reference `{partial_key}' on page 1");
+            assert_eq!(partial.len(), width);
+            let log = format!(
+                "This is pdfTeX, Version 3.141592653\n{partial}\nLaTeX Warning: Reference `real' on page 1 undefined on input line 5.\n"
             );
             let parsed = parse_compile_logs(&log, None, None);
             assert_eq!(
                 string_list(&parsed["undefined_references"]),
                 vec!["real".to_string()],
-                "width {width}: {parsed}"
-            );
-            assert_eq!(
-                string_list(&parsed["undefined_citations"]),
-                vec!["also".to_string()],
                 "width {width}: {parsed}"
             );
             assert_eq!(parsed["parse_uncertain"], true, "width {width}: {parsed}");
@@ -3791,6 +3891,10 @@ Latency is 12.3 ms.
             format!(
                 "This is pdfTeX, Version 3.141592653\nLaTeX Warning: Reference `{}\n\n",
                 "y".repeat(53)
+            ),
+            format!(
+                "This is pdfTeX, Version 3.141592653\nLaTeX Warning: Reference `{}\n",
+                "z".repeat(74)
             ),
         ];
         for log in cases {

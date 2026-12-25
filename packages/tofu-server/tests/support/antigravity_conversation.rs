@@ -13,6 +13,8 @@ const CONVERSATION: &str = "personal-antigravity-conversation";
 const MODEL: &str = "fixture-acp-model";
 const PROMPT: &str = "Return the fixture answer via ACP.";
 const REPLY: &str = "ACP answered through the resident.";
+const SPARSE_SECRET: &str = "sk-sparse-acp-secret-0123456789";
+const SPARSE_REDACTION: &str = "[redacted credential: provider redaction-fixture]";
 
 #[test]
 fn sqlite_personal_owner_turn_reaches_antigravity_acp() {
@@ -38,6 +40,20 @@ fn verify(sqlite: bool) {
     };
     let executable_dir = root.join("bin");
     std::fs::create_dir(&executable_dir).unwrap();
+    let config_dir = root.join("data/config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("server_config.json"),
+        json!({
+            "providers": [{
+                "id": "redaction-fixture",
+                "name": "Redaction Fixture",
+                "api_key": SPARSE_SECRET,
+            }],
+        })
+        .to_string(),
+    )
+    .unwrap();
     let cli = executable_dir.join("agy");
     let peer = r#"#!/bin/sh
 [ "$*" = 'acp --sandbox' ] || exit 69
@@ -56,6 +72,29 @@ while IFS= read -r line; do
       ;;
     *'"method":"session/cancel"'*)
       printf '%s\n' cancelled >> "$0.calls"
+      ;;
+    *'"method":"session/prompt"'*'Sparse ACP tool updates.'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call","toolCallId":"call-sparse","title":"$","kind":"execute","status":"in_progress","rawInput":{"command":"echo hi"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call","toolCallId":"call-secret","title":"$","kind":"execute","status":"in_progress","rawInput":{"command":"echo sk-sparse-acp-secret-0123456789"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call","toolCallId":"call-empty","title":"$","kind":"execute","status":"in_progress","rawInput":{"command":"true"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-sparse","title":"$","status":"in_progress"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-secret","title":"$","status":"in_progress"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call","toolCallId":"call-reuse","title":"$","kind":"execute","status":"in_progress","rawInput":{"command":"echo first"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-reuse","title":"$","status":"completed","content":[{"type":"content","content":{"type":"text","text":"first\n"}}],"rawOutput":{"output":"first\n","isError":false}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call","toolCallId":"call-reuse","title":"$","kind":"read","status":"in_progress","rawInput":{"path":"AGENTS.md"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-reuse","title":"$","status":"in_progress"}}}'
+      printf '%s\n' ready > "$0.tool-progress"
+      i=0
+      while [ ! -f "$0.tool-release" ] && [ "$i" -lt 200 ]; do
+        sleep 0.05
+        i=$((i+1))
+      done
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-empty","title":"$","status":"completed"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-secret","title":"$","status":"completed","content":[{"type":"content","content":{"type":"text","text":"sk-sparse-acp-secret-0123456789"}}],"rawOutput":{"output":"sk-sparse-acp-secret-0123456789","isError":false}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-sparse","title":"$","status":"completed","content":[{"type":"content","content":{"type":"text","text":"hi\n"}}],"rawOutput":{"output":"hi\n","isError":false}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-reuse","title":"$","status":"completed","content":[{"type":"content","content":{"type":"text","text":"second\n"}}],"rawOutput":{"output":"second\n","isError":false}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Sparse tool updates merged."}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*'Return the fixture answer via ACP.'*)
       printf '%s\n' prompt >> "$0.calls"
@@ -236,6 +275,211 @@ done
         tofu_core_rs::engine::storage_v2::read_turn_record(&client, 1, CONVERSATION, turn).unwrap();
     assert!(stored.to_string().contains(REPLY), "{stored}");
     assert_eq!(std::fs::read_to_string(calls).unwrap(), "prompt\n");
+
+    // Sparse ACP tool updates (interleaved calls, reused ID, missing content,
+    // and a known credential) must merge by call identity for both the live
+    // projection and durable history.
+    let mut sparse = input.clone();
+    sparse["commandId"] = json!("sparse-personal-acp");
+    sparse["message"] = json!("Sparse ACP tool updates.");
+    let sparse_response = json_response(
+        &request_with_body(
+            api.address,
+            "POST",
+            &endpoint,
+            Some(admin),
+            &sparse.to_string(),
+        ),
+        200,
+    );
+    let sparse_attempt = sparse_response["data"]["attempt"]["attemptId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sparse_turn = sparse_response["data"]["turn"]["turnId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sparse_task = sparse_response["data"]["attempt"]["taskId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let progress_witness = executable_dir.join("agy.tool-progress");
+    let release_witness = executable_dir.join("agy.tool-release");
+    let tool_row = |record: &Value, cid: &str| -> Option<Value> {
+        record["projection"]["toolRounds"]
+            .as_array()?
+            .iter()
+            .find(|row| row["toolCallId"] == cid)
+            .cloned()
+    };
+    let tool_args = |row: &Value| -> Value {
+        serde_json::from_str(row["toolArgs"].as_str().unwrap_or("null")).unwrap_or(Value::Null)
+    };
+    let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+    let live_record = loop {
+        let record = tofu_core_rs::engine::storage_v2::read_turn_record(
+            &client,
+            1,
+            CONVERSATION,
+            &sparse_turn,
+        )
+        .unwrap();
+        let all_rows = ["call-sparse", "call-secret", "call-empty", "call-reuse"]
+            .iter()
+            .all(|cid| tool_row(&record, cid).is_some());
+        let reuse_switched =
+            tool_row(&record, "call-reuse").is_some_and(|row| row["toolName"] == "read_file");
+        if progress_witness.exists() && all_rows && reuse_switched {
+            break record;
+        }
+        assert!(
+            Instant::now() < deadline && resident.child.try_wait().unwrap().is_none(),
+            "sparse ACP tool updates never reached the live projection: {record}\n{}",
+            std::fs::read_to_string(&log).unwrap_or_default(),
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    let live_sparse = tool_row(&live_record, "call-sparse").unwrap();
+    assert_eq!(live_sparse["status"], "searching", "{live_sparse}");
+    assert_eq!(live_sparse["toolName"], "run_command", "{live_sparse}");
+    assert_eq!(live_sparse["query"], "$ echo hi", "{live_sparse}");
+    assert_eq!(tool_args(&live_sparse), json!({"command": "echo hi"}));
+    let live_empty = tool_row(&live_record, "call-empty").unwrap();
+    assert_eq!(live_empty["status"], "searching", "{live_empty}");
+    assert_eq!(live_empty["toolName"], "run_command", "{live_empty}");
+    assert_eq!(live_empty["query"], "$ true", "{live_empty}");
+    assert_eq!(tool_args(&live_empty), json!({"command": "true"}));
+    let live_secret = tool_row(&live_record, "call-secret").unwrap();
+    assert_eq!(live_secret["status"], "searching", "{live_secret}");
+    assert_eq!(live_secret["toolName"], "run_command", "{live_secret}");
+    assert!(
+        !live_secret.to_string().contains(SPARSE_SECRET),
+        "{live_secret}"
+    );
+    assert!(
+        live_secret.to_string().contains(SPARSE_REDACTION),
+        "{live_secret}"
+    );
+    let live_reuse = tool_row(&live_record, "call-reuse").unwrap();
+    assert_eq!(live_reuse["status"], "searching", "{live_reuse}");
+    assert_eq!(live_reuse["toolName"], "read_file", "{live_reuse}");
+    assert_ne!(live_reuse["query"], "$", "{live_reuse}");
+    assert_ne!(live_reuse["query"], "external_tool", "{live_reuse}");
+    assert!(
+        live_reuse["query"].as_str().unwrap().contains("AGENTS.md"),
+        "{live_reuse}"
+    );
+    assert_eq!(tool_args(&live_reuse), json!({"path": "AGENTS.md"}));
+    assert!(!live_reuse.to_string().contains("first"), "{live_reuse}");
+
+    std::fs::write(&release_witness, "release\n").unwrap();
+    wait_for_resident_attempt(&client, &sparse_attempt, &mut resident, &log);
+    let sparse_stored =
+        tofu_core_rs::engine::storage_v2::read_turn_record(&client, 1, CONVERSATION, &sparse_turn)
+            .unwrap();
+    let stored_sparse = tool_row(&sparse_stored, "call-sparse").unwrap();
+    assert_eq!(stored_sparse["status"], "done", "{stored_sparse}");
+    assert_eq!(stored_sparse["toolName"], "run_command", "{stored_sparse}");
+    assert_eq!(stored_sparse["query"], "$ echo hi", "{stored_sparse}");
+    assert_eq!(tool_args(&stored_sparse), json!({"command": "echo hi"}));
+    assert_eq!(stored_sparse["toolContent"], "hi\n");
+    let stored_empty = tool_row(&sparse_stored, "call-empty").unwrap();
+    assert_eq!(stored_empty["status"], "done", "{stored_empty}");
+    assert_eq!(stored_empty["toolName"], "run_command", "{stored_empty}");
+    assert_eq!(stored_empty["query"], "$ true", "{stored_empty}");
+    assert_eq!(tool_args(&stored_empty), json!({"command": "true"}));
+    assert_eq!(stored_empty["toolContent"], "", "{stored_empty}");
+    let stored_secret = tool_row(&sparse_stored, "call-secret").unwrap();
+    assert_eq!(stored_secret["status"], "done", "{stored_secret}");
+    assert_eq!(stored_secret["toolName"], "run_command", "{stored_secret}");
+    assert!(
+        !stored_secret.to_string().contains(SPARSE_SECRET),
+        "{stored_secret}"
+    );
+    assert!(
+        stored_secret.to_string().contains(SPARSE_REDACTION),
+        "{stored_secret}"
+    );
+    let stored_reuse = tool_row(&sparse_stored, "call-reuse").unwrap();
+    assert_eq!(stored_reuse["status"], "done", "{stored_reuse}");
+    assert_eq!(stored_reuse["toolName"], "read_file", "{stored_reuse}");
+    assert!(
+        stored_reuse["query"]
+            .as_str()
+            .unwrap()
+            .contains("AGENTS.md"),
+        "{stored_reuse}"
+    );
+    assert_eq!(tool_args(&stored_reuse), json!({"path": "AGENTS.md"}));
+    assert_eq!(stored_reuse["toolContent"], "second\n", "{stored_reuse}");
+    assert!(
+        !stored_reuse.to_string().contains("first"),
+        "{stored_reuse}"
+    );
+
+    let sparse_events =
+        tofu_core_rs::engine::storage_v2::read_all_task_events(&client, &sparse_task).unwrap();
+    let events_blob = serde_json::to_string(&sparse_events).unwrap();
+    assert!(!events_blob.contains(SPARSE_SECRET), "{events_blob}");
+    assert!(events_blob.contains(SPARSE_REDACTION), "{events_blob}");
+    let call_events = |cid: &str| -> Vec<&Value> {
+        sparse_events
+            .iter()
+            .map(|row| &row["event"])
+            .filter(|event| event["toolCallId"] == cid)
+            .collect()
+    };
+    let sparse_call = call_events("call-sparse");
+    for kind in ["tool_start", "tool_progress", "tool_complete"] {
+        let event = sparse_call
+            .iter()
+            .find(|event| event["type"] == kind)
+            .unwrap_or_else(|| panic!("missing {kind} for call-sparse: {sparse_call:?}"));
+        assert_eq!(event["toolName"], "run_command", "{event}");
+        assert_eq!(event["query"], "$ echo hi", "{event}");
+        assert_eq!(
+            serde_json::from_str::<Value>(event["toolArgs"].as_str().unwrap()).unwrap(),
+            json!({"command": "echo hi"}),
+            "{event}"
+        );
+    }
+    assert!(
+        sparse_call
+            .iter()
+            .any(|event| event["type"] == "tool_complete" && event["toolContent"] == "hi\n"),
+        "{sparse_call:?}"
+    );
+    let empty_call = call_events("call-empty");
+    assert!(
+        empty_call
+            .iter()
+            .any(|event| event["type"] == "tool_complete"
+                && event["toolName"] == "run_command"
+                && event["toolContent"] == ""),
+        "{empty_call:?}"
+    );
+    let reuse_call = call_events("call-reuse");
+    assert!(
+        reuse_call.iter().any(|event| event["type"] == "tool_start"
+            && event["toolName"] == "run_command"
+            && event["query"] == "$ echo first"),
+        "{reuse_call:?}"
+    );
+    assert!(
+        reuse_call.iter().any(|event| event["type"] == "tool_start"
+            && event["toolName"] == "read_file"
+            && event["query"].as_str().unwrap().contains("AGENTS.md")),
+        "{reuse_call:?}"
+    );
+    assert!(
+        reuse_call
+            .iter()
+            .any(|event| event["type"] == "tool_complete"
+                && event["toolName"] == "read_file"
+                && event["toolContent"] == "second\n"),
+        "{reuse_call:?}"
+    );
 
     let mut slow = input.clone();
     slow["commandId"] = json!("stop-personal-acp");

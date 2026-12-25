@@ -1127,8 +1127,9 @@ fn notification(
                 events(&event.with_payload(json!({"text": chunk})));
             }
         }
-        Some("tool_call" | "tool_call_update") => {
+        Some(kind @ ("tool_call" | "tool_call_update")) => {
             let mut payload = Map::new();
+            payload.insert("session_update".into(), json!(kind));
             payload.insert(
                 "tool_call_id".into(),
                 json!(update
@@ -2056,8 +2057,13 @@ done"#,
             &done, "s-1", "turn-1", &mut text, &mut seq, &mut usage, &mut push,
         );
         assert_eq!(events.len(), 2);
+        assert_eq!(events[0].payload["session_update"], json!("tool_call"));
         assert_eq!(events[0].payload["raw_input"]["command"], json!("echo hi"));
         assert_eq!(events[0].payload["kind"], json!("execute"));
+        assert_eq!(
+            events[1].payload["session_update"],
+            json!("tool_call_update")
+        );
         assert_eq!(events[1].payload["raw_output"]["output"], json!("hi\n"));
         assert_eq!(
             events[1].payload["content"][0]["content"]["text"],

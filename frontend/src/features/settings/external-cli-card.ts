@@ -14,6 +14,7 @@ import type {
   createOauthEndpoints,
 } from '../../api/endpoint-registry/oauth';
 import {brandIconHtml} from '../../core/model-brand-icons';
+import {externalRuntimeMayCarryFreeTier} from '../../core/model-free-policy';
 import {featureRegistry} from '../../feature-registry';
 import {t} from '../../i18n';
 import {createLifecycleScope, type LifecycleScope} from '../../lifecycle';
@@ -216,7 +217,8 @@ function applyEntryToCard(
     dom.summary.textContent = feedback;
     dom.summary.hidden = false;
   } else if (state === 'ready') {
-    const freeCount = models.filter(m => m.free).length;
+    const freeCount = externalRuntimeMayCarryFreeTier(entry?.driver, entry?.subscription)
+      ? models.filter(m => m.free === true).length : 0;
     const modeNote = entry?.supports_mode_c
       ? localized(' · 支持 Mode C 负责人/Worker MCP 工具桥接', ' · Mode C Lead/Worker MCP bridge enabled')
       : '';
@@ -397,7 +399,7 @@ export function mountLocalClisHub(
   function renderHeader() {
     title.textContent = localized('本机编码 CLI 生态（ACP 统一接入）', 'Local Coding CLIs (Unified ACP Hub)');
     desc.textContent = localized(
-      '复用本机已登录的编码 CLI 免费或自带额度（Qwen / Kiro / Copilot / Gemini CLI），一键探测并同步模型目录，支持负责人 Mode C 工具桥接与 Worker 并发执行。',
+      '复用本机已登录的编码 CLI 的账号额度或自带配额（Qwen / Kiro / Copilot / Gemini CLI），一键探测并同步模型目录，支持负责人 Mode C 工具桥接与 Worker 并发执行。',
       'Reuse local coding CLI quotas (Qwen / Kiro / Copilot / Gemini CLI) via unified ACP: probe & sync models in one click for chat, Mode C Leads, and Workers.',
     );
     const readyCount = entries.filter(e => e.state === 'ready').length;

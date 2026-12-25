@@ -14,6 +14,7 @@ import {
   type ConversationTurnViewModel,
 } from '../../presentation/conversation-view-model';
 import { presentTurnExecutionTiming } from '../../presentation/turn-finish';
+import { resolveTurnServingRoute } from '../../presentation/turn-serving-route';
 import type { ClassicConversationRendererPorts } from './ports';
 import {
   setManagedRichHtml,
@@ -311,11 +312,15 @@ export function renderTurnFooter(
   if (failedTag) node.appendChild(failedTag);
   appendTag('model-tag', turn.metadata.model ?? '');
   const routeSnapshot = turn.metadata.routeSnapshot;
-  if (routeSnapshot?.provider_id) {
+  const servingRoute = turn.source?.projection
+    ? resolveTurnServingRoute(turn.source.projection) : null;
+  const routeProvider = servingRoute?.providerId || routeSnapshot?.provider_id || '';
+  const routeWire = servingRoute?.wireModel || routeSnapshot?.wire_model_id || '';
+  if (routeProvider || (servingRoute?.source !== 'projection' && routeWire)) {
     appendTag('model-route', [
-      routeSnapshot.provider_id,
-      routeSnapshot.wire_model_id,
-      routeSnapshot.connection_id,
+      routeProvider,
+      routeWire,
+      routeSnapshot?.connection_id,
     ].filter(Boolean).join(' · '));
   }
   const modelRoute = turn.metadata.orchestration?.modelRoute;

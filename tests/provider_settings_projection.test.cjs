@@ -3,10 +3,18 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const ts = require('typescript');
 const moduleValue = {exports: {}};
+const freePolicy = {exports: {}};
 new Function('module', 'exports', ts.transpileModule(fs.readFileSync(
+  'frontend/src/core/model-free-policy.ts', 'utf8'), {
+  compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022},
+}).outputText)(freePolicy, freePolicy.exports);
+new Function('module', 'exports', 'require', ts.transpileModule(fs.readFileSync(
   'frontend/src/features/settings/provider-settings-projection.ts', 'utf8'), {
   compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022},
-}).outputText)(moduleValue, moduleValue.exports);
+}).outputText)(moduleValue, moduleValue.exports, id => {
+  if (id.endsWith('core/model-free-policy')) return freePolicy.exports;
+  throw new Error('unexpected module import: ' + id);
+});
 const {createProviderSettingsProjection, providerSupplyRows, providerWireModelIds,
   providerAddableCatalogModels} = moduleValue.exports;
 
@@ -149,6 +157,61 @@ test('picker excludes only retired catalog rows and exact confirmed offered iden
   const models = providerAddableCatalogModels(document, context);
   assert.deepEqual(models.map(model => [model.creator_id, model.model_id]), [['creator', 'two'], ['another', 'one']]);
   assert.equal(models[0], document.models[1]);
+});
+
+test('local CLI free tier is restricted to OpenCode while API free tiers stay unchanged', () => {
+  const document = {
+    providers: [
+      {provider_id: 'local_cli:antigravity', name: 'Antigravity (CLI)'},
+      {provider_id: 'local_cli:opencode', name: 'OpenCode (CLI)'},
+      {provider_id: 'oauth_codex', name: 'Codex OAuth'},
+    ],
+    provider_accesses: [
+      {provider_id: 'local_cli:antigravity', provider_access_id: 'pa_ag', enabled: true},
+      {provider_id: 'local_cli:opencode', provider_access_id: 'pa_oc', enabled: true},
+      {provider_id: 'oauth_codex', provider_access_id: 'pa_oauth', enabled: true},
+    ],
+    connections: [
+      {provider_access_id: 'pa_ag', connection_id: 'c_ag', protocol: 'local_cli', base_url: 'local-cli://antigravity'},
+      {provider_access_id: 'pa_oc', connection_id: 'c_oc', protocol: 'local_cli', base_url: 'local-cli://opencode'},
+      {provider_access_id: 'pa_oauth', connection_id: 'c_oauth', protocol: 'openai', base_url: 'https://chatgpt.com/backend-api/codex'},
+    ],
+    credentials: [],
+    offerings: [
+      {provider_access_id: 'pa_ag', offering_id: 'o_ag', identity_state: 'confirmed',
+        model: {creator_id: 'google', model_id: 'gemini-4-neon-high'}, enabled: true,
+        free_tier: true, service_tier: 'free', capabilities: ['text']},
+      {provider_access_id: 'pa_oc', offering_id: 'o_oc_free', identity_state: 'confirmed',
+        model: {creator_id: 'opencode', model_id: 'muse-ember-1.1'}, enabled: true,
+        free_tier: true, service_tier: 'free', capabilities: ['text']},
+      {provider_access_id: 'pa_oc', offering_id: 'o_oc_sub', identity_state: 'confirmed',
+        model: {creator_id: 'opencode', model_id: 'muse-ember-1.1'}, enabled: true,
+        service_tier: 'subscription', capabilities: ['text']},
+      {provider_access_id: 'pa_oauth', offering_id: 'o_oauth_free', identity_state: 'confirmed',
+        model: {creator_id: 'openai', model_id: 'gpt-6.3-astra'}, enabled: true,
+        free_tier: true, service_tier: 'free', capabilities: ['text']},
+    ],
+    deployments: [
+      {offering_id: 'o_ag', deployment_id: 'd_ag', wire_model_id: 'gemini-4-neon-high', free_tier: true},
+      {offering_id: 'o_oc_free', deployment_id: 'd_oc_free', wire_model_id: 'opencode/muse-free', free_tier: true},
+      {offering_id: 'o_oc_sub', deployment_id: 'd_oc_sub', wire_model_id: 'opencode-go/muse'},
+      {offering_id: 'o_oauth_free', deployment_id: 'd_oauth_free', wire_model_id: 'gpt-6.3-astra', free_tier: true},
+    ],
+    models: [
+      {creator_id: 'google', model_id: 'gemini-4-neon-high', display_name: 'Gemini 4 Neon (High)'},
+      {creator_id: 'opencode', model_id: 'muse-ember-1.1', display_name: 'Muse Ember 1.1'},
+      {creator_id: 'openai', model_id: 'gpt-6.3-astra', display_name: 'GPT-6.3 Astra'},
+    ],
+  };
+  const ag = createProviderSettingsProjection(document).context('local_cli:antigravity');
+  const agRows = providerSupplyRows(ag);
+  assert.equal(agRows[0].serviceTier, 'subscription');
+  const oc = createProviderSettingsProjection(document).context('local_cli:opencode');
+  const ocRows = providerSupplyRows(oc);
+  assert.equal(ocRows.find(row => row.offering.offering_id === 'o_oc_free').serviceTier, 'free');
+  assert.equal(ocRows.find(row => row.offering.offering_id === 'o_oc_sub').serviceTier, 'subscription');
+  const oauth = createProviderSettingsProjection(document).context('oauth_codex');
+  assert.equal(providerSupplyRows(oauth)[0].serviceTier, 'free');
 });
 
 test('fresh projections observe structural edits without a cross-render cache', () => {

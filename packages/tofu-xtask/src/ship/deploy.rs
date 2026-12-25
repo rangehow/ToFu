@@ -924,7 +924,7 @@ pub(super) fn execute_in_place_ship_with(
                     ));
                 }
                 let fe_json = fe_info.to_string();
-                let _ = run_script_checked(
+                if run_script_checked(
                     ctx.root,
                     ctx.receipt_script,
                     &[
@@ -936,7 +936,16 @@ pub(super) fn execute_in_place_ship_with(
                     ],
                     &[("DEPLOY_RECEIPT_FRONTEND", &fe_json)],
                     ctx.scratch,
-                );
+                )
+                .is_ok()
+                {
+                    if let Err(err) = archive_release_frontend(ctx.root, &slot_dir) {
+                        eprintln!(
+                            "[ship] warning: failed to archive attested frontend into {}: {err}",
+                            slot_dir.display()
+                        );
+                    }
+                }
             }
             if !ctx.live.release_slot_verified {
                 reverify_release_slot(
@@ -1318,12 +1327,58 @@ where
     }
 
     // Restore `static/vite` from the previous slot's archived `frontend/` dir,
-    // falling back to `scratch/prev-frontend` for pre-fix releases.
+    // falling back to `scratch/prev-frontend` when `prev/frontend/` is absent
+    // or stale relative to `prev/deploy-receipt.json` (for example, a prior
+    // slot whose receipt was refreshed in place before slot-frontend archiving
+    // kept `prev/frontend/` in sync). Never fall back past a symlinked archive.
     let prev_frontend = prev.join(RELEASE_FRONTEND_DIR_NAME);
     let scratch_frontend = frontend_snapshot_path(ctx.scratch);
-    if fs::symlink_metadata(&prev_frontend).is_ok() {
+    let prev_frontend_meta = fs::symlink_metadata(&prev_frontend).ok();
+    if prev_frontend_meta
+        .as_ref()
+        .is_some_and(|m| m.file_type().is_symlink())
+    {
+        return Err(format!(
+            "refusing to restore symlinked previous frontend snapshot {}",
+            prev_frontend.display()
+        ));
+    }
+    let prev_frontend_exists = prev_frontend_meta.is_some();
+    let scratch_frontend_meta = fs::symlink_metadata(&scratch_frontend).ok();
+    let scratch_frontend_exists = scratch_frontend_meta.is_some();
+    let snapshot_matches_expected = |dir: &Path, meta: Option<&fs::Metadata>| -> bool {
+        if !meta.is_some_and(|m| m.file_type().is_dir()) {
+            return false;
+        }
+        let manifest = dir.join("manifest.json");
+        if !fs::symlink_metadata(&manifest)
+            .ok()
+            .is_some_and(|m| m.file_type().is_file())
+        {
+            return false;
+        }
+        expected_prev_manifest
+            .as_deref()
+            .is_some_and(|expected| sha256_file(&manifest).ok().as_deref() == Some(expected))
+    };
+    let prev_frontend_matches =
+        snapshot_matches_expected(&prev_frontend, prev_frontend_meta.as_ref());
+    let scratch_frontend_matches =
+        snapshot_matches_expected(&scratch_frontend, scratch_frontend_meta.as_ref());
+    if prev_frontend_matches {
         restore_frontend_snapshot(ctx.root, &prev_frontend)?;
-    } else if fs::symlink_metadata(&scratch_frontend).is_ok() {
+    } else if scratch_frontend_matches {
+        if prev_frontend_exists {
+            eprintln!(
+                "[ship] warning: {} manifest does not match previous deploy receipt; restoring matching snapshot from {}",
+                prev_frontend.display(),
+                scratch_frontend.display()
+            );
+        }
+        restore_frontend_snapshot(ctx.root, &scratch_frontend)?;
+    } else if prev_frontend_exists {
+        restore_frontend_snapshot(ctx.root, &prev_frontend)?;
+    } else if scratch_frontend_exists {
         restore_frontend_snapshot(ctx.root, &scratch_frontend)?;
     } else if ctx.frontend_rebuilt && expected_prev_manifest.is_none() {
         return Err(

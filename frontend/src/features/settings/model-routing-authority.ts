@@ -38,6 +38,7 @@ interface ModelRoutingOfferingRow {
   identity_state?: string;
   pending_model_id?: string;
   free_tier?: boolean;
+  service_tier?: string;
   model?: { creator_id?: string; model_id?: string };
   capabilities?: ReadonlyArray<string>;
   enabled?: boolean;

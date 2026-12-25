@@ -2516,6 +2516,47 @@ fn rollback_verifies_every_step_restores_frontend_and_reports_restored_live_fiel
         );
     }
 
+    // 2b. Stale slot archive fallback: when prev/frontend is stale relative to prev/deploy-receipt.json
+    // (e.g. after an in-place frontend-only refresh), prefer scratch/prev-frontend when it matches the receipt.
+    {
+        let receipt = json!({"frontend": {"manifestSha256": scratch_manifest_sha}}).to_string();
+        let (tmp, prev, new_slot, scratch, ok_restart, _, receipt_script, _, prev_sha) =
+            setup(true, true, Some(receipt));
+        let root = tmp.path();
+        let new_slot_s = new_slot.to_string_lossy().into_owned();
+        let ctx = RollbackContext {
+            root,
+            release_dir: &new_slot,
+            release_dir_s: &new_slot_s,
+            prev_slot: Some(&prev),
+            no_rollback: false,
+            frontend_rebuilt: true,
+            server_url: "http://127.0.0.1:1",
+            supervisor_url: "http://127.0.0.1:2",
+            scratch: &scratch,
+            receipt_script: &receipt_script,
+            restart_script: &ok_restart,
+            json_output: true,
+            failed_server_sha: &failed_server_sha,
+            failed_manifest_sha: &new_manifest_sha,
+            failed_pid: 9999,
+            failed_boot_id: "boot-failed",
+        };
+        let root_buf = root.to_path_buf();
+        let outcome = attempt_release_rollback_with(
+            &ctx,
+            |_, _, _| Ok((2223, "boot-stale-archive-fallback".into())),
+            move |_| sha256_file(&root_buf.join("static/vite/manifest.json")),
+        );
+        assert_eq!(outcome.status, "rolled_back");
+        assert_eq!(outcome.binary_sha, prev_sha);
+        assert_eq!(outcome.manifest_sha, scratch_manifest_sha);
+        assert_eq!(
+            fs::read(root.join("static/vite/manifest.json")).unwrap(),
+            scratch_manifest
+        );
+    }
+
     // 3. Failure: fs::rename of data/releases/current fails -> rollback_failed, tmp link cleaned.
     {
         let (tmp, prev, new_slot, scratch, ok_restart, _, receipt_script, receipt_log, _) =

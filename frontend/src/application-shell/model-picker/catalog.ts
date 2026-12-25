@@ -8,6 +8,10 @@ import type {
 } from '../../api/api-v1-model-routing.generated';
 import type { MetadataProvenance } from '../../api/model-catalog-bundle.generated';
 import { CHAT_EXCLUDED_CAPS_FALLBACK } from '../../core/model-capability-taxonomy';
+import {
+  externalRuntimeMayCarryFreeTier,
+  providerMayCarryFreeTier,
+} from '../../core/model-free-policy';
 import { resolveProviderIdentity, providerIdentityLabel } from '../../core/provider-identity';
 import { t } from '../../i18n';
 import type {
@@ -229,7 +233,7 @@ export function projectExternalRuntimeCatalog(
       const model_id = m?.id?.trim() || '';
       if (!model_id || seen.has(model_id)) continue;
       seen.add(model_id);
-      const isFree = Boolean(m.free);
+      const isFree = externalRuntimeMayCarryFreeTier(e.runtime, e.subscription) && m.free === true;
       rows.push({
         model_id, display_name: m.name?.trim() || model_id,
         provider_id: providerId, provider_name, brand,
@@ -335,7 +339,11 @@ export function projectModelPickerCatalog(value: ModelRoutingDocument | null | u
     const credKinds = credKindsByAccess.get(access.provider_access_id) || new Set<string>();
     const channelKind = resolveChannelKind(provider.provider_id, isLocalCli, credKinds);
     const depTiers = depTiersByOffering.get(offering.offering_id) || [];
-    const serviceTier = resolveOfferingServiceTier(offering, channelKind, depTiers);
+    const resolvedServiceTier = resolveOfferingServiceTier(offering, channelKind, depTiers);
+    const serviceTier = (providerMayCarryFreeTier(provider.provider_id, isLocalCli)
+      || resolvedServiceTier !== 'free')
+      ? resolvedServiceTier
+      : 'subscription';
     const isFree = serviceTier === 'free';
     const wires = depWiresByOffering.get(offering.offering_id) || [];
     const offeringProv = (offering as { metadata_provenance?: MetadataProvenance }).metadata_provenance;

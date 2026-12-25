@@ -63,6 +63,15 @@ pub(crate) fn audit_citations(
         }
         rows.push(finding);
     }
+    // Table readability findings come from the same `booktabs_table_quality_audit`
+    // authority `paper_audit` blocks on; keep them advisory here so an in-progress
+    // build never fails on formatting.
+    for mut finding in crate::table_readability::table_readability_rows(&tex_pairs) {
+        if let Some(obj) = finding.as_object_mut() {
+            obj.insert("severity".into(), Value::String("warning".into()));
+        }
+        rows.push(finding);
+    }
     rows.truncate(AUDIT_MAX_ROWS);
     Ok(rows)
 }

@@ -349,7 +349,7 @@ fn reader_first_bracket_uses_stroke_not_empty_interior() {
     let xml = r#"<doc><page width="200" height="100"><line><word xMin="20" yMin="30" xMax="34" yMax="40">6.3</word></line></page></doc>"#;
     for (x, passes) in [(32, false), (36, true)] {
         let svg = format!(
-            r#"<svg width="200pt" height="100pt"><path fill="none" stroke="red" transform="matrix(1 0 0 1 10 0)" d="M10 29 H{} V80 H10"/></svg>"#,
+            r##"<svg width="200pt" height="100pt"><defs><path id="font_1_1" d="M0 0 H1.4 V1 H0 Z"/></defs><use data-text="6.3" xlink:href="#font_1_1" transform="matrix(10 0 0 -10 20 40)"/><path fill="none" stroke="red" transform="matrix(1 0 0 1 10 0)" d="M10 29 H{} V80 H10"/></svg>"##,
             x - 10
         );
         let pages = parse_mutool_svg_graphics(&svg).unwrap();
@@ -380,8 +380,7 @@ fn audit_pdf_graphic_overlaps_detects_graphic_text_overlap_as_blocking_error() {
     let xml = r#"<doc><page width="200" height="100">
   <line><word xMin="20" yMin="30" xMax="60" yMax="40">Hello</word></line>
 </page></doc>"#;
-    let svg =
-        r#"<svg width="200pt" height="100pt"><image x="10" y="20" width="80" height="30" /></svg>"#;
+    let svg = r##"<svg width="200pt" height="100pt"><defs><path id="font_1_1" d="M0 0 H0.8 V1 H0 Z"/></defs><use data-text="Hello" xlink:href="#font_1_1" transform="matrix(15 0 0 -10 20 40)"/><image x="10" y="20" width="80" height="30" /></svg>"##;
     let pages = parse_mutool_svg_graphics(svg).expect("svg");
     let report = audit_pdf_graphic_overlaps(xml, &pages);
     assert_eq!(report["passed"], false, "{report}");
@@ -436,10 +435,13 @@ fn audit_pdf_graphic_overlaps_clean_separated_graphics_and_text_passes() {
   <line><word xMin="10" yMin="10" xMax="40" yMax="20">Title</word></line>
   <line><word xMin="10" yMin="80" xMax="50" yMax="90">Caption</word></line>
 </page></doc>"#;
-    let svg = r#"<svg width="200pt" height="100pt">
+    let svg = r##"<svg width="200pt" height="100pt">
+  <defs><path id="font_1_1" d="M0 0 H0.8 V1 H0 Z"/></defs>
   <image x="20" y="30" width="60" height="30" />
   <rect x="120" y="30" width="50" height="30" />
-</svg>"#;
+  <use data-text="Title" xlink:href="#font_1_1" transform="matrix(6 0 0 -8 10 20)" />
+  <use data-text="Caption" xlink:href="#font_1_1" transform="matrix(6 0 0 -8 10 90)" />
+</svg>"##;
     let pages = parse_mutool_svg_graphics(svg).expect("svg");
     let report = audit_pdf_graphic_overlaps(xml, &pages);
     assert_eq!(report["passed"], true, "{report}");
@@ -457,16 +459,18 @@ fn parse_mutool_svg_ignores_defs_clippaths_white_backdrop_and_container_cards() 
   <defs>
 <clipPath id="clip_1"><path d="M 0 0 H 200 V 100 H 0 Z" /></clipPath>
 <g id="font_1"><path d="M 10 10 L 80 80 L 10 80 Z" /></g>
+<path id="font_1_1" d="M0 0 H0.8 V1 H0 Z" />
   </defs>
   <path d="M 0 0 H 200 V 100 H 0 Z" fill="#ffffff" />
   <path d="M 15 18 H 90 V 44 H 15 Z" fill="#f0fdfa" />
   <path d="M 15 18 H 90 V 44 H 15 Z" fill="none" stroke="#14b8a6" />
+  <use data-text="Frozen" xlink:href="#font_1_1" transform="matrix(8 0 0 -8 22 36)" />
 </svg>"##;
     let pages = parse_mutool_svg_graphics(svg).expect("svg");
     assert_eq!(
         pages[0].graphics.len(),
-        0,
-        "light pastel backdrop and hollow frame skipped"
+        2,
+        "backdrop fills stay measurable; hollow stroke frame is skipped"
     );
     let report = audit_pdf_graphic_overlaps(xml, &pages);
     assert_eq!(report["passed"], true, "{report}");
@@ -483,10 +487,12 @@ fn parse_mutool_svg_clamps_clipped_bars_and_ignores_embox_leading_touch() {
     let svg = r##"<svg width="300pt" height="320pt">
   <defs>
 <clipPath id="clip_axes"><path d="M 40 20 H 280 V 220 H 40 Z" /></clipPath>
+<path id="font_1_1" d="M0 0 H0.8 V1 H0 Z" />
   </defs>
   <g clip-path="url(#clip_axes)">
 <path d="M 49 96 H 60 V 310 H 49 Z" fill="#1d4ed8" />
   </g>
+  <use data-text="C4L-Frz" xlink:href="#font_1_1" transform="matrix(8 0 0 -8 50 240)" />
 </svg>"##;
     let pages = parse_mutool_svg_graphics(svg).expect("svg");
     assert_eq!(pages[0].graphics.len(), 1);
@@ -617,4 +623,111 @@ C & .0070 & .9431 \\
 \end{table}";
     let audit_tie = booktabs_table_quality_audit(&[("tab_tie.tex".into(), tie_tab.into())]);
     assert_eq!(audit_tie["passed"], true, "{audit_tie}");
+}
+
+#[test]
+fn stroke_audit_uses_visible_ink_width_paint_order_clip_and_non_numeric_labels() {
+    let xml = r#"<doc><page width="200" height="100">
+  <line><word xMin="20" yMin="30" xMax="34" yMax="40">Note</word></line>
+</page></doc>"#;
+    let font = r#"<defs><path id="font_1_1" d="M0 0 H1.4 V1 H0 Z"/></defs>"#;
+    let note =
+        r##"<use data-text="Note" xlink:href="#font_1_1" transform="matrix(10 0 0 -10 20 40)"/>"##;
+    // Horizontal non-numeric stroke crossing the label ink is detected.
+    let h_svg = format!(
+        r##"<svg width="200pt" height="100pt">{font}<path d="M 0 35 H 80" fill="none" stroke="#111" stroke-width="0.4"/>{note}</svg>"##
+    );
+    let pages = parse_mutool_svg_graphics(&h_svg).expect("svg");
+    let report = audit_pdf_graphic_overlaps(xml, &pages);
+    assert_eq!(report["passed"], false, "{report}");
+    assert!(
+        report["graphic_text_overlaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|it| it["word"] == "Note" && it["graphic_kind"] == "horizontal_stroke"),
+        "{report}"
+    );
+
+    // Vertical stroke crossing the label is detected as well.
+    let v_svg = format!(
+        r##"<svg width="200pt" height="100pt">{font}<path d="M 27 0 V 80" fill="none" stroke="#111" stroke-width="0.4"/>{note}</svg>"##
+    );
+    let pages = parse_mutool_svg_graphics(&v_svg).expect("svg");
+    let report = audit_pdf_graphic_overlaps(xml, &pages);
+    assert_eq!(report["passed"], false, "{report}");
+    assert!(report["graphic_text_overlaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|it| it["word"] == "Note" && it["graphic_kind"] == "vertical_stroke"));
+
+    // A later opaque white patch painted after the stroke but BEFORE the label hides the stroke's
+    // ink, so no visible stroke/text collision remains.
+    let masked_svg = format!(
+        r##"<svg width="200pt" height="100pt">{font}<path d="M 27 0 V 80" fill="none" stroke="#111" stroke-width="0.4"/><path d="M 10 20 H 60 V 60 H 10 Z" fill="#ffffff"/>{note}</svg>"##
+    );
+    let pages = parse_mutool_svg_graphics(&masked_svg).expect("svg");
+    let report = audit_pdf_graphic_overlaps(xml, &pages);
+    assert!(
+        !report["graphic_text_overlaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|it| it["word"] == "Note" && it["graphic_kind"] == "vertical_stroke"),
+        "white backing patch painted after stroke must hide its visible ink: {report}"
+    );
+
+    // Clip the stroke away from the label: visible stroke ink no longer reaches the glyph.
+    let clipped_svg = r##"<svg width="200pt" height="100pt"><defs><clipPath id="clip_l"><path d="M 0 0 H 10 V 80 H 0 Z"/></clipPath><path id="font_1_1" d="M0 0 H1.4 V1 H0 Z"/></defs><g clip-path="url(#clip_l)"><path d="M 27 0 V 80" fill="none" stroke="#111" stroke-width="0.4"/></g><use data-text="Note" xlink:href="#font_1_1" transform="matrix(10 0 0 -10 20 40)"/></svg>"##.to_string();
+    let pages = parse_mutool_svg_graphics(&clipped_svg).expect("svg");
+    let report = audit_pdf_graphic_overlaps(xml, &pages);
+    assert_eq!(
+        report["passed"], true,
+        "clipped-away stroke must not collide: {report}"
+    );
+
+    // Line width matters: a wide stroke whose centerline misses the glyph still covers its ink
+    // (and its centroid), so it is detected.
+    let wide_svg = format!(
+        r##"<svg width="200pt" height="100pt">{font}<path d="M 36 0 V 80" fill="none" stroke="#111" stroke-width="20"/>{note}</svg>"##
+    );
+    let pages = parse_mutool_svg_graphics(&wide_svg).expect("svg");
+    let report = audit_pdf_graphic_overlaps(xml, &pages);
+    assert_eq!(
+        report["passed"], false,
+        "wide stroke covers glyph ink: {report}"
+    );
+}
+
+#[test]
+fn text_text_tiny_ink_overlap_is_blocking_but_positive_gap_is_near_neighbor() {
+    let xml = r#"<doc><page width="200" height="100">
+  <line><word xMin="10" yMin="30" xMax="20" yMax="40">AB</word><word xMin="20" yMin="30" xMax="30" yMax="40">CD</word></line>
+</page></doc>"#;
+    let font = r#"<defs><path id="font_1_1" d="M0 0 H1 V1 H0 Z"/></defs>"#;
+    let ws = r##"<use data-text=" " xlink:href="#font_1_1" transform="matrix(1 0 0 -1 100 90)"/>"##;
+    // 0.02pt x 10pt = 0.2pt^2 overlap (< old 0.5 threshold): must be blocking.
+    let overlap_svg = format!(
+        r##"<svg width="200pt" height="100pt">{font}<use data-text="AB" xlink:href="#font_1_1" transform="matrix(10 0 0 -10 10 40)"/>{ws}<use data-text="CD" xlink:href="#font_1_1" transform="matrix(10 0 0 -10 19.98 40)"/></svg>"##
+    );
+    let pages = parse_mutool_svg_graphics(&overlap_svg).expect("svg");
+    let report = audit_pdf_graphic_overlaps(xml, &pages);
+    assert_eq!(report["passed"], false, "{report}");
+    let tt = report["text_text_overlaps"].as_array().unwrap();
+    assert_eq!(tt.len(), 1, "{report}");
+    let area = tt[0]["overlap_area_pt2"].as_f64().unwrap();
+    assert!(area > 0.0 && area < 0.5, "area={area} report={report}");
+
+    // 0.072pt positive gap: near-neighbor, not an overlap.
+    let gap_svg = format!(
+        r##"<svg width="200pt" height="100pt">{font}<use data-text="AB" xlink:href="#font_1_1" transform="matrix(10 0 0 -10 10 40)"/>{ws}<use data-text="CD" xlink:href="#font_1_1" transform="matrix(10 0 0 -10 20.072 40)"/></svg>"##
+    );
+    let pages = parse_mutool_svg_graphics(&gap_svg).expect("svg");
+    let report = audit_pdf_graphic_overlaps(xml, &pages);
+    assert_eq!(
+        report["passed"], true,
+        "positive gap must not collide: {report}"
+    );
+    assert_eq!(report["text_text_overlaps"], json!([]));
 }

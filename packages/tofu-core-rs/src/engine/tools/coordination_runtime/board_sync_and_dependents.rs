@@ -569,11 +569,23 @@ pub(in crate::engine::tools) fn launch_claimed_dependent_assignment(
         .or_else(|| dep_doc["read_only"].as_bool())
         .unwrap_or(false);
     let use_worktree = pending["use_worktree"].as_bool().unwrap_or(!read_only);
-    let worker_model = pending["worker_model"]
-        .as_str()
-        .or_else(|| dep_doc["model"].as_str())
-        .unwrap_or("default")
-        .to_owned();
+    let native_hint = pending
+        .get("native_fallback_model")
+        .and_then(Value::as_str)
+        .or_else(|| dep_doc.get("native_fallback_model").and_then(Value::as_str));
+    let explicit_native_override = explicit_native_model_overriding_auto_cli(
+        pending
+            .get("route_decision")
+            .or_else(|| dep_doc.get("route_decision")),
+        native_hint,
+    );
+    let worker_model = explicit_native_override.clone().unwrap_or_else(|| {
+        pending["worker_model"]
+            .as_str()
+            .or_else(|| dep_doc["model"].as_str())
+            .unwrap_or("default")
+            .to_owned()
+    });
     let parent_task_id = pending["parent_task_id"].as_str().unwrap_or("");
     let resource_hints: Vec<String> = pending
         .get("resource_hints")
@@ -681,11 +693,17 @@ pub(in crate::engine::tools) fn launch_claimed_dependent_assignment(
     if !resource_hints.is_empty() {
         worker_cfg.insert("resourceHints".into(), json!(resource_hints));
     }
-    let ext_sel = pending
-        .get("external_runtime_selection")
-        .filter(|v| v.is_object())
-        .cloned();
-    if pending["use_opencode"].as_bool() == Some(true) || ext_sel.is_some() {
+    let ext_sel = if explicit_native_override.is_some() {
+        None
+    } else {
+        pending
+            .get("external_runtime_selection")
+            .filter(|v| v.is_object())
+            .cloned()
+    };
+    if explicit_native_override.is_none()
+        && (pending["use_opencode"].as_bool() == Some(true) || ext_sel.is_some())
+    {
         if let Some(ref sel) = ext_sel {
             worker_cfg.insert("externalRuntime".into(), sel.clone());
         }
@@ -725,7 +743,6 @@ pub(in crate::engine::tools) fn launch_claimed_dependent_assignment(
     worker_cfg.insert("workerReadOnly".into(), json!(read_only));
     worker_cfg.insert(DELEGATED_WORKER_SCOPE_KEY.into(), scope.clone());
 
-    let native_hint = pending.get("native_fallback_model").and_then(Value::as_str);
     if let Err(err) = apply_worker_external_runtime_admission(
         &mut worker_cfg,
         native_hint,
@@ -831,6 +848,11 @@ pub(in crate::engine::tools) fn launch_claimed_dependent_assignment(
             next_doc["turn_id"] = json!(turn_id);
             next_doc["attempt_id"] = json!(attempt_id);
             next_doc["task_id"] = json!(task_id);
+            if let Some(ref native_model) = explicit_native_override {
+                next_doc["model"] = json!(native_model);
+                next_doc["external_runtime"] = Value::Null;
+                next_doc["runtime"] = json!("tofu");
+            }
             next_doc["updated_at"] = json!(running_iso);
             next_doc["updated_at_ms"] = json!(running_now_ms);
             if let Some(obj) = next_doc.as_object_mut() {

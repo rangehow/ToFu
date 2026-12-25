@@ -1051,6 +1051,63 @@ pub(in crate::engine::tools) fn is_native_worker_model_candidate(model: &str) ->
         || lower.starts_with("local_cli:"))
 }
 
+/// Supply resolutions that mean the Resource Charter automatically picked an
+/// external CLI runtime for the Worker (never an explicit `runtime` argument
+/// or conversation `workerRuntime` pin).
+pub(in crate::engine::tools) fn is_charter_auto_external_cli_resolution(
+    supply_resolution: &str,
+) -> bool {
+    matches!(
+        supply_resolution,
+        "opencode_free_charter_auto" | "antigravity_cli_charter_auto"
+    )
+}
+
+/// Return the concrete R5-resolved native worker model when a persisted route
+/// was chosen automatically by the Resource Charter free-CLI pool.
+///
+/// An explicit owner/lead worker model is the Worker's primary route; the
+/// automatic CLI pool must not keep demoting it to `nativeFallbackModel` on
+/// continuation, review rework, or dependent launch. Explicit runtime choices
+/// (`opencode_free_pool`, `antigravity_cli_pool`, explicit CLI drivers) are
+/// preserved untouched.
+pub(in crate::engine::tools) fn explicit_native_model_overriding_auto_cli(
+    route_decision: Option<&Value>,
+    native_hint: Option<&str>,
+) -> Option<String> {
+    let resolution = route_decision?
+        .pointer("/chosen/supply_resolution")?
+        .as_str()?;
+    if !is_charter_auto_external_cli_resolution(resolution) {
+        return None;
+    }
+    let native = native_hint?.trim();
+    is_native_worker_model_candidate(native).then(|| native.to_owned())
+}
+
+/// Typed admission record emitted when continuation keeps the explicit native
+/// worker model instead of a charter-auto external CLI route.
+pub(in crate::engine::tools) fn explicit_native_route_admission(
+    external_runtime: Option<&Value>,
+    native_model: &str,
+) -> Value {
+    let runtime = external_runtime
+        .and_then(|value| value.get("runtime"))
+        .and_then(Value::as_str)
+        .unwrap_or("external_runtime");
+    let subscription = external_runtime
+        .and_then(|value| value.get("subscription"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    json!({
+        "runtime": runtime,
+        "subscription": subscription,
+        "kind": "external_runtime",
+        "reason": "explicit_native_model_overrides_auto_cli",
+        "continued_model": native_model,
+    })
+}
+
 pub(in crate::engine::tools) fn select_worker_native_fallback_model(
     config: &Map<String, Value>,
     doc_hint: Option<&str>,

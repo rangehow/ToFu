@@ -202,14 +202,20 @@ pub fn evaluate_visual_consensus(
     for j in &valid {
         for m in &j.factual_mismatches {
             let t = m.trim();
-            if !t.is_empty() && !prioritized_fixes.iter().any(|x| x == t) {
-                prioritized_fixes.push(format!("[FACTUAL] {t}"));
+            if !t.is_empty() {
+                let entry = format!("[FACTUAL] {t}");
+                if !prioritized_fixes.iter().any(|x| x == &entry) {
+                    prioritized_fixes.push(entry);
+                }
             }
         }
         for d in &j.visual_defects {
             let t = d.trim();
-            if !t.is_empty() && !prioritized_fixes.iter().any(|x| x == t) {
-                prioritized_fixes.push(format!("[VISUAL] {t}"));
+            if !t.is_empty() {
+                let entry = format!("[VISUAL] {t}");
+                if !prioritized_fixes.iter().any(|x| x == &entry) {
+                    prioritized_fixes.push(entry);
+                }
             }
         }
         for f in &j.actionable_fixes {
@@ -396,5 +402,34 @@ mod tests {
             true,
             Some(&base)
         ));
+    }
+
+    #[test]
+    fn deduplicates_prefixed_factual_and_visual_fixes_across_judges() {
+        let policy = VisualJuryPolicy::for_slides(false);
+        let verdict = VisualJudgeVerdict {
+            judge_model: "m1".into(),
+            creator_family: "anthropic".into(),
+            vision_inspected: true,
+            blind_comprehension_10: 7.0,
+            aesthetic_craft_10: 7.0,
+            faithfulness_10: 7.0,
+            exemplar_alignment_10: 7.0,
+            reconstructed_message: String::new(),
+            factual_mismatches: vec!["78.2% vs 72.8%".into()],
+            visual_defects: vec!["overlapping axis labels".into()],
+            actionable_fixes: vec!["widen left gutter".into()],
+        };
+        let mut second = verdict.clone();
+        second.judge_model = "m2".into();
+        let consensus = evaluate_visual_consensus(vec![verdict, second], &policy);
+        assert_eq!(
+            consensus.prioritized_fixes,
+            vec![
+                "[FACTUAL] 78.2% vs 72.8%",
+                "[VISUAL] overlapping axis labels",
+                "widen left gutter",
+            ]
+        );
     }
 }

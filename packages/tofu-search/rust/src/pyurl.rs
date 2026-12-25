@@ -65,8 +65,32 @@ fn is_scheme_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
 }
 
+fn has_unsafe_raw_authority(url: &str) -> bool {
+    let trimmed = url.trim_matches(' ');
+    let mut rest = trimmed;
+    if let Some(i) = rest.find(':') {
+        let first = rest.chars().next().unwrap_or(' ');
+        if i > 0 && first.is_ascii_alphabetic() && rest[..i].chars().all(is_scheme_char) {
+            rest = &rest[i + 1..];
+        }
+    }
+    if let Some(after_slashes) = rest.strip_prefix("//") {
+        let delim = after_slashes
+            .find(['/', '?', '#'])
+            .unwrap_or(after_slashes.len());
+        let raw_auth = &after_slashes[..delim];
+        if raw_auth.contains('\\') || raw_auth.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return true;
+        }
+    }
+    false
+}
+
 /// `urlsplit(url, scheme, allow_fragments=True)`.
 pub fn urlsplit(url: &str, default_scheme: &str) -> PyResult<Split> {
+    if has_unsafe_raw_authority(url) {
+        return Err(ValueError);
+    }
     let url: String = url
         .trim_start_matches(|c: char| c <= ' ')
         .chars()
@@ -92,6 +116,9 @@ pub fn urlsplit(url: &str, default_scheme: &str) -> PyResult<Split> {
             .map_or(rest.len(), |p| p + 2);
         netloc = rest[2..delim].to_owned();
         rest = &rest[delim..];
+        if netloc.contains('\\') || netloc.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(ValueError);
+        }
         let open = netloc.contains('[');
         let close = netloc.contains(']');
         if open != close {
@@ -578,6 +605,21 @@ mod tests {
         assert_eq!(mapped.scheme, "http");
         assert_eq!(mapped.netloc, "[::ffff:1.2.3.4]:80");
         assert_eq!(urlsplit("http://\u{2100}.com/", ""), Err(ValueError));
+        // Backslash and ASCII control characters in authority must be rejected unconditionally
+        assert_eq!(urlsplit("http://127.0.0.1\\@8.8.8.8/", ""), Err(ValueError));
+        assert_eq!(
+            urlsplit("http://127.0.0.1\r\n@8.8.8.8/", ""),
+            Err(ValueError)
+        );
+        assert_eq!(urlsplit("http://127.0.0.1\t@8.8.8.8/", ""), Err(ValueError));
+        assert_eq!(
+            urlsplit("http://127.0.0.1\x00@8.8.8.8/", ""),
+            Err(ValueError)
+        );
+        assert_eq!(
+            urlsplit("http://127.0.0.1\x7f@8.8.8.8/", ""),
+            Err(ValueError)
+        );
     }
 
     #[test]

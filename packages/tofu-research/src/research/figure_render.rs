@@ -17,14 +17,15 @@
 //! written atomically (sibling temp file + rename) and Chromium PDF
 //! timestamps are normalized so identical inputs produce identical bytes.
 
+mod process;
+
+use process::{atomic_write, run_bounded, TempWorkspace};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 /// Minimum effective font floor in PDF points (TeX `\tiny` floor used by the
 /// paper visual geometry audit).
@@ -37,9 +38,6 @@ pub const PT_PER_INCH: f64 = 72.0;
 pub const PT_PER_MM: f64 = PT_PER_INCH / MM_PER_INCH;
 /// Bounded wall-clock deadline for one converter subprocess.
 pub const RENDER_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_SUBPROCESS_BYTES: usize = 1_048_576;
-const POLL_MS: u64 = 10;
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Figure source payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -701,12 +699,44 @@ pub fn audit_figure_source(
             r#"(?i)(?:@import\b|url\(\s*["']?\s*(?:https?:)?//)"#,
             "imports external CSS/resources",
         ),
+        (
+            "xml_entity_forbidden",
+            r"(?i)<!\s*entity\b",
+            "contains an XML <!ENTITY declaration",
+        ),
+        (
+            "file_uri_forbidden",
+            r"(?i)file://",
+            "references a local file:// URI",
+        ),
+        (
+            "javascript_uri_forbidden",
+            r"(?i)\bjavascript\s*:",
+            "contains a javascript: URI",
+        ),
     ];
     for &(code, pattern, detail) in security_patterns {
         if let Ok(re) = regex::Regex::new(pattern) {
             if re.is_match(content) {
                 findings.push(finding(code, detail));
             }
+        }
+    }
+    if let Ok(doctype_re) = regex::Regex::new(r"(?i)<!\s*doctype\b") {
+        let html5_re = regex::Regex::new(r"^(?i)<!\s*doctype\s+html\s*>").ok();
+        let has_forbidden_doctype = match input {
+            FigureInput::Svg { .. } => doctype_re.is_match(content),
+            FigureInput::Html { .. } => doctype_re.find_iter(content).any(|m| {
+                html5_re
+                    .as_ref()
+                    .is_none_or(|ok_re| !ok_re.is_match(&content[m.start()..]))
+            }),
+        };
+        if has_forbidden_doctype {
+            findings.push(finding(
+                "doctype_forbidden",
+                "contains a forbidden <!DOCTYPE declaration",
+            ));
         }
     }
     for (size_pt, raw) in declared_font_sizes_pt(content, base_font_size_pt) {
@@ -1051,129 +1081,6 @@ fn select_renderer(req: &FigureRenderRequest) -> Result<DiscoveredRenderer, Figu
     })
 }
 
-struct TempWorkspace {
-    path: PathBuf,
-}
-
-impl TempWorkspace {
-    fn new(tag: &str) -> Result<Self, FigureRenderError> {
-        let base = std::env::temp_dir();
-        let digest = crc32fast::hash(tag.as_bytes());
-        let pid = std::process::id();
-        for _ in 0..64 {
-            let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let path = base.join(format!("tofu-figure-render-{pid}-{digest:08x}-{seq}"));
-            match fs::create_dir(&path) {
-                Ok(()) => return Ok(Self { path }),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    return Err(FigureRenderError::new(
-                        "io_error",
-                        format!(
-                            "cannot create temporary workspace {}: {err}",
-                            path.display()
-                        ),
-                    ))
-                }
-            }
-        }
-        Err(FigureRenderError::new(
-            "io_error",
-            "cannot allocate a unique temporary workspace after 64 attempts",
-        ))
-    }
-}
-
-impl Drop for TempWorkspace {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), FigureRenderError> {
-    if path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .is_none()
-    {
-        return Err(FigureRenderError::new(
-            "invalid_request",
-            format!("output path {} has no parent directory", path.display()),
-        ));
-    }
-    if path.file_name().and_then(|n| n.to_str()).is_none() {
-        return Err(FigureRenderError::new(
-            "invalid_request",
-            "output path has no file name",
-        ));
-    }
-    tofu_bytes_util::fs_safe::write_file_atomic(path, bytes).map_err(|err| {
-        FigureRenderError::new(
-            "io_error",
-            format!("cannot publish output {}: {err}", path.display()),
-        )
-    })
-}
-
-struct BoundedRun {
-    status: Option<i32>,
-    #[allow(dead_code)]
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    timed_out: bool,
-}
-
-fn run_bounded(command: &mut Command, timeout: Duration) -> std::io::Result<BoundedRun> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn()?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let read_all = |pipe: Option<Box<dyn std::io::Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(pipe) = pipe {
-                let mut limited = pipe.take(MAX_SUBPROCESS_BYTES as u64 + 1);
-                let _ = limited.read_to_end(&mut buf);
-            }
-            buf
-        })
-    };
-    let stdout_task = read_all(stdout_pipe.map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
-    let stderr_task = read_all(stderr_pipe.map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
-    let deadline = Instant::now() + timeout;
-    let mut timed_out = false;
-    let mut status = None;
-    loop {
-        match child.try_wait() {
-            Ok(Some(exit)) => {
-                status = exit.code();
-                break;
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(POLL_MS));
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    let stdout = stdout_task.join().unwrap_or_default();
-    let stderr = stderr_task.join().unwrap_or_default();
-    Ok(BoundedRun {
-        status,
-        stdout,
-        stderr,
-        timed_out,
-    })
-}
-
 fn pdf_page_count_and_size(bytes: &[u8]) -> Option<(usize, Option<[f64; 2]>)> {
     if !bytes.starts_with(b"%PDF-") {
         return None;
@@ -1413,6 +1320,7 @@ fn chromium_command(
         "--disable-breakpad",
         "--hide-scrollbars",
         "--no-pdf-header-footer",
+        "--blink-settings=scriptEnabled=false",
         "--host-resolver-rules=MAP * ~NOTFOUND",
     ]);
     cmd.arg(format!("--force-device-scale-factor={}", layout.scale));
@@ -1793,16 +1701,20 @@ pub fn render_figure_bundle(
                     .with_backend(renderer.backend.as_str())
                 })?
             }
-            Err(_) => {
-                // Non-Linux or restricted-namespace host fallback to isolated CLI render.
-                let temp = TempWorkspace::new(&req.output_path)?;
-                run_renderer(&renderer, &prepared, &temp, &layout)?
+            Err(cdp_err) => {
+                return Err(FigureRenderError::new(
+                    "renderer_failed",
+                    format!("single-pass Chromium CDP session failed: {cdp_err}"),
+                )
+                .with_backend(renderer.backend.as_str()));
             }
         }
     } else {
         let temp = TempWorkspace::new(&req.output_path)?;
         run_renderer(&renderer, &prepared, &temp, &layout)?
     };
+
+    check_dom_layout_audit(dom_layout_audit.as_ref(), renderer.backend.as_str())?;
 
     if !bytes.starts_with(b"%PDF-") {
         return Err(FigureRenderError::new(
@@ -1892,74 +1804,37 @@ pub fn render_figure(req: &FigureRenderRequest) -> Result<FigureRenderReceipt, F
     render_figure_bundle(req, false, false).map(|b| b.receipt)
 }
 
+fn check_dom_layout_audit(
+    audit: Option<&DomLayoutAudit>,
+    backend: &str,
+) -> Result<(), FigureRenderError> {
+    if let Some(dom_audit) = audit {
+        if dom_audit.active && !dom_audit.passed {
+            let summary = if dom_audit.findings.is_empty() {
+                format!(
+                    "clipped={}, overlaps={}, overflow={}, low_contrast={}, pastel_cards={}",
+                    dom_audit.clipped_count,
+                    dom_audit.overlap_pair_count,
+                    dom_audit.overflow_count,
+                    dom_audit.low_contrast_count,
+                    dom_audit.pastel_card_count,
+                )
+            } else {
+                dom_audit.findings.join("; ")
+            };
+            return Err(FigureRenderError::new(
+                "dom_qa_failed",
+                format!("figure failed browser DOM layout QA: {summary}"),
+            )
+            .with_backend(backend));
+        }
+    }
+    Ok(())
+}
+
 fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
 #[cfg(test)]
-mod aesthetic_restraint_tests {
-    use super::*;
-
-    #[test]
-    fn inline_svg_accessibility_metadata_is_not_visible_prose() {
-        let input = FigureInput::Html {
-            content: "<html><head><title>What happens? An example.</title></head><body><svg><title>One ship</title><desc id='details'>A registry entry. A second sentence.</desc><text>Home port</text></svg><p>Visible prose. Still rejected.</p></body></html>".into(),
-        };
-        let blocks = visible_text_blocks(&input);
-        assert_eq!(blocks, ["Home port", "Visible prose. Still rejected."]);
-        assert!(prose_reason(&blocks[1]).is_some());
-    }
-
-    #[test]
-    fn rejects_tailwind_pastel_card_mosaic_and_rainbow_palette() {
-        let ai_slop_svg = r##"<svg viewBox="0 0 300 200" xmlns="http://www.w3.org/2000/svg">
-          <rect x="4" y="4" width="80" height="40" fill="#FEF2F2" stroke="#DC2626"/>
-          <rect x="90" y="4" width="80" height="40" fill="#F0FDFA" stroke="#0F766E"/>
-          <rect x="180" y="4" width="80" height="40" fill="#EFF6FF" stroke="#1D4ED8"/>
-          <rect x="4" y="60" width="80" height="40" fill="#FFFBEB" stroke="#D97706"/>
-          <rect x="90" y="60" width="80" height="40" fill="#E0E7FF" stroke="#4F46E5"/>
-          <text x="10" y="20" font-size="10">Demo</text>
-        </svg>"##;
-        let findings = audit_figure_aesthetic_restraint(ai_slop_svg);
-        assert!(
-            findings.iter().any(|f| f.code == "ai_pastel_card_mosaic"),
-            "expected ai_pastel_card_mosaic: {findings:?}"
-        );
-        assert!(
-            findings
-                .iter()
-                .any(|f| f.code == "excessive_accent_palette"),
-            "expected excessive_accent_palette: {findings:?}"
-        );
-    }
-
-    #[test]
-    fn accepts_restrained_white_and_two_accent_editorial_figure() {
-        let editorial_svg = r##"<svg viewBox="0 0 300 200" xmlns="http://www.w3.org/2000/svg">
-          <rect x="4" y="4" width="80" height="40" fill="#FFFFFF" stroke="#181C24"/>
-          <rect x="90" y="4" width="80" height="40" fill="#F7F8FA" stroke="#CBD5E1"/>
-          <rect x="180" y="4" width="80" height="40" fill="#FFFFFF" stroke="#1D4E6E"/>
-          <rect x="4" y="60" width="80" height="40" fill="#FFFFFF" stroke="#A83E30"/>
-          <text x="10" y="20" font-size="10">Clean</text>
-        </svg>"##;
-        let findings = audit_figure_aesthetic_restraint(editorial_svg);
-        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
-    }
-
-    #[test]
-    fn accepts_qiguang_chen_low_chroma_morandi_macro_stage_zones_with_white_modules() {
-        let morandi_html = r##"<!doctype html><html><head><style>
-          .stage-a { background: #F1F5F9; border: 1px dashed #CBD5E1; border-radius: 6px; }
-          .stage-b { background: #EEF5F2; border: 1px dashed #CBD5E1; border-radius: 6px; }
-          .stage-c { background: #F8F5F0; border: 1px dashed #CBD5E1; border-radius: 6px; }
-          .stage-d { background: #F4F2F8; border: 1px dashed #CBD5E1; border-radius: 6px; }
-          .node { background: #FFFFFF; border: 1px solid #1D4E6E; }
-          .warn { background: #FFFFFF; border: 1px solid #A83E30; }
-        </style></head><body><div class="stage-a"><div class="node">Encoder</div></div></body></html>"##;
-        let findings = audit_figure_aesthetic_restraint(morandi_html);
-        assert!(
-            findings.is_empty(),
-            "Morandi low-chroma stage zones must not be flagged as Tailwind pastel slop: {findings:?}"
-        );
-    }
-}
+mod tests;

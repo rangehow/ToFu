@@ -18,6 +18,18 @@ const MCP_MAX_DOCUMENT_DEPTH: usize = 32;
 const DEFAULT_OVERLEAF_SOURCES_LIMIT: usize = 16;
 const DEFAULT_TRANSFER_CHUNK_BYTES: usize = 65_536;
 
+/// Contract-backed maximum size for a single Overleaf build artifact.
+///
+/// Honors `PaperBuildArtifactV1.properties.size_bytes.maximum` in
+/// `contracts/paper_build_v1.schema.json` when present, otherwise derives the
+/// bound from `x-resource-limits.warm_state_total_bytes` (256 MiB).
+pub(crate) fn max_overleaf_artifact_bytes() -> u64 {
+    crate::build_runner::contract::schema()["$defs"]["PaperBuildArtifactV1"]["properties"]
+        ["size_bytes"]["maximum"]
+        .as_u64()
+        .unwrap_or_else(|| crate::build_runner::contract::limit("warm_state_total_bytes"))
+}
+
 /// Matches `tofu-mcp-and-tooling`'s `py_json_dumps_sorted(v, false)` (`", "` / `": "`, sorted keys).
 fn write_py_json_sorted_spaced(v: &Value, out: &mut String) {
     match v {
@@ -933,24 +945,73 @@ pub fn plan_overleaf_chunk_reads(payload: &Value) -> PaperResult<Value> {
     let chunk_bytes = payload
         .get("transfer_chunk_bytes")
         .and_then(Value::as_u64)
-        .map(|u| u as usize)
-        .unwrap_or(DEFAULT_TRANSFER_CHUNK_BYTES)
+        .map(|u| u.max(1))
+        .unwrap_or(DEFAULT_TRANSFER_CHUNK_BYTES as u64);
+    let max_artifact_bytes = max_overleaf_artifact_bytes();
+    let max_total_bytes = max_artifact_bytes.saturating_mul(3);
+    // Derive the chunk-count safety bound purely from contract limits so tiny
+    // caller-supplied chunk sizes cannot trigger millions of plan entries.
+    let default_chunk = crate::build_runner::contract::limit("transfer_chunk_bytes").max(1);
+    let max_plan_chunks = max_total_bytes
+        .saturating_add(default_chunk - 1)
+        .saturating_div(default_chunk)
         .max(1);
 
     let mut plan: Vec<Value> = Vec::new();
-    let mut spool_offset: usize = 0;
+    let mut spool_offset: u64 = 0;
 
     for artifact in artifacts {
         let name = artifact.get("name").and_then(Value::as_str).unwrap_or("");
-        let size_bytes = artifact
-            .get("size_bytes")
-            .and_then(Value::as_u64)
-            .map(|u| u as usize)
-            .unwrap_or(0);
-        let mut offset = 0usize;
+        let Some(size_bytes) = artifact.get("size_bytes").and_then(Value::as_u64) else {
+            return Err(PaperError::build_error(
+                "transfer_data",
+                "Overleaf artifact size is missing or invalid",
+            ));
+        };
+        if size_bytes > max_artifact_bytes {
+            return Err(PaperError::build_error(
+                "transfer_data",
+                format!(
+                    "Overleaf artifact size {size_bytes} exceeds contract limit {max_artifact_bytes}"
+                ),
+            ));
+        }
+        let next_total = spool_offset.checked_add(size_bytes).ok_or_else(|| {
+            PaperError::build_error("transfer_data", "Overleaf artifact spool size overflow")
+        })?;
+        if next_total > max_total_bytes {
+            return Err(PaperError::build_error(
+                "transfer_data",
+                "Overleaf total artifact size exceeds contract limit",
+            ));
+        }
+        let chunks_for_artifact = if size_bytes == 0 {
+            0
+        } else {
+            size_bytes
+                .saturating_sub(1)
+                .checked_div(chunk_bytes)
+                .and_then(|q| q.checked_add(1))
+                .ok_or_else(|| {
+                    PaperError::build_error("transfer_data", "Overleaf chunk count overflow")
+                })?
+        };
+        if (plan.len() as u64)
+            .checked_add(chunks_for_artifact)
+            .is_none_or(|total| total > max_plan_chunks)
+        {
+            return Err(PaperError::build_error(
+                "transfer_data",
+                "Overleaf chunk read plan exceeds contract bound",
+            ));
+        }
+        let mut offset: u64 = 0;
         while offset < size_bytes {
             let expected_size = chunk_bytes.min(size_bytes - offset);
-            let eof = offset + expected_size == size_bytes;
+            let next_offset = offset.checked_add(expected_size).ok_or_else(|| {
+                PaperError::build_error("transfer_data", "Overleaf chunk offset overflow")
+            })?;
+            let eof = next_offset == size_bytes;
             plan.push(json!({
                 "artifact": name,
                 "size_bytes": size_bytes,
@@ -959,8 +1020,10 @@ pub fn plan_overleaf_chunk_reads(payload: &Value) -> PaperResult<Value> {
                 "expected_size": expected_size,
                 "eof": eof,
             }));
-            spool_offset += expected_size;
-            offset += chunk_bytes;
+            spool_offset = spool_offset.checked_add(expected_size).ok_or_else(|| {
+                PaperError::build_error("transfer_data", "Overleaf spool offset overflow")
+            })?;
+            offset = next_offset;
         }
     }
 
@@ -1402,5 +1465,29 @@ mod tests {
         let wrong_server =
             resolve_overleaf_paper_capabilities(&json!({}), &catalog, "other").unwrap_err();
         assert_eq!(wrong_server.code(), Some("overleaf_capability"));
+    }
+
+    #[test]
+    fn plan_overleaf_chunk_reads_rejects_unbounded_and_overflowing_sizes() {
+        let max_bytes = max_overleaf_artifact_bytes();
+        let huge = plan_overleaf_chunk_reads(&json!({
+            "artifacts": [{"name": "document.pdf", "size_bytes": i64::MAX}],
+            "transfer_chunk_bytes": 65536,
+        }))
+        .unwrap_err();
+        assert_eq!(huge.code(), Some("transfer_data"));
+
+        let over_limit = plan_overleaf_chunk_reads(&json!({
+            "artifacts": [{"name": "document.pdf", "size_bytes": max_bytes + 1}],
+            "transfer_chunk_bytes": 65536,
+        }))
+        .unwrap_err();
+        assert_eq!(over_limit.code(), Some("transfer_data"));
+
+        let missing_size = plan_overleaf_chunk_reads(&json!({
+            "artifacts": [{"name": "document.pdf"}],
+        }))
+        .unwrap_err();
+        assert_eq!(missing_size.code(), Some("transfer_data"));
     }
 }

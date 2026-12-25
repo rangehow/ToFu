@@ -345,16 +345,14 @@ struct DomScan {
     first_article: Option<usize>,
 }
 
-/// Single top-down pre-order pass that prunes removed tags, hidden nodes, and noise classes
-/// in-place via `children.retain` while collecting `body`, `main_element`, and `rendering_signals`
-/// candidates in exact pre-order.
-fn sanitize_and_scan(dom: &mut Dom, want_rendering: bool) -> DomScan {
-    let mut scan = DomScan::default();
-    sanitize_children(dom, ROOT, false, false, want_rendering, &mut scan);
-    scan
+struct SanitizeFrame {
+    parent: usize,
+    next_idx: usize,
+    in_template: bool,
+    in_script: bool,
 }
 
-fn sanitize_children(
+fn filter_parent_children(
     dom: &mut Dom,
     parent: usize,
     in_template: bool,
@@ -387,8 +385,32 @@ fn sanitize_children(
         }
         true
     });
+    dom.nodes[parent].children = children;
+}
 
-    for &child in &children {
+/// Single iterative top-down pre-order pass that prunes removed tags, hidden nodes,
+/// and noise classes in-place via `children.retain` while collecting `body`,
+/// `main_element`, and `rendering_signals` candidates in exact pre-order without
+/// call-stack recursion.
+fn sanitize_and_scan(dom: &mut Dom, want_rendering: bool) -> DomScan {
+    let mut scan = DomScan::default();
+    filter_parent_children(dom, ROOT, false, false, want_rendering, &mut scan);
+    let mut stack = vec![SanitizeFrame {
+        parent: ROOT,
+        next_idx: 0,
+        in_template: false,
+        in_script: false,
+    }];
+
+    while let Some(frame) = stack.last_mut() {
+        let Some(&child) = dom.nodes[frame.parent].children.get(frame.next_idx) else {
+            stack.pop();
+            continue;
+        };
+        frame.next_idx += 1;
+        let in_template = frame.in_template;
+        let in_script = frame.in_script;
+
         let Some(name_str) = dom.name(child) else {
             continue;
         };
@@ -446,17 +468,27 @@ fn sanitize_children(
             }
         }
         if !dom.nodes[child].children.is_empty() {
-            sanitize_children(
+            let child_in_template = in_template || is_template;
+            let child_in_script = in_script || is_script;
+            filter_parent_children(
                 dom,
                 child,
-                in_template || is_template,
-                in_script || is_script,
+                child_in_template,
+                child_in_script,
                 want_rendering,
-                scan,
+                &mut scan,
             );
+            if !dom.nodes[child].children.is_empty() {
+                stack.push(SanitizeFrame {
+                    parent: child,
+                    next_idx: 0,
+                    in_template: child_in_template,
+                    in_script: child_in_script,
+                });
+            }
         }
     }
-    dom.nodes[parent].children = children;
+    scan
 }
 
 /// Stream visible text inside `regions` just far enough to determine
@@ -697,16 +729,17 @@ fn collect_supplement_nodes(
     pres: &mut Vec<usize>,
     buttons: &mut Vec<usize>,
 ) {
-    for &child in &dom.nodes[root].children {
-        if let Some(name) = dom.name(child) {
+    let mut stack: Vec<usize> = dom.nodes[root].children.iter().rev().copied().collect();
+    while let Some(node) = stack.pop() {
+        if let Some(name) = dom.name(node) {
             match name {
-                "table" => tables.push(child),
-                "pre" => pres.push(child),
-                "button" => buttons.push(child),
+                "table" => tables.push(node),
+                "pre" => pres.push(node),
+                "button" => buttons.push(node),
                 _ => {}
             }
-            if !dom.nodes[child].children.is_empty() {
-                collect_supplement_nodes(dom, child, tables, pres, buttons);
+            if !dom.nodes[node].children.is_empty() {
+                stack.extend(dom.nodes[node].children.iter().rev().copied());
             }
         }
     }
@@ -933,6 +966,38 @@ mod tests {
         assert!(
             rendering.primary_region && rendering.readable_primary && !rendering.application_root
         );
+    }
+
+    #[test]
+    fn deeply_nested_html_extract_does_not_stack_overflow() {
+        const DEPTH: usize = 6_000;
+        let mut html = String::with_capacity(DEPTH * 11 + 512);
+        html.push_str("<html><body><main>");
+        for _ in 0..DEPTH {
+            html.push_str("<div>");
+        }
+        html.push_str(
+            "<p>Deeply nested readable content that exceeds thirty characters safely.</p>\
+             <div hidden>hidden secret</div>\
+             <table><tr><td>k</td><td>v</td></tr></table>\
+             <pre>fn deep_ok() {}</pre>\
+             <a href=\"/deep-link\">Deep Reference Link</a>",
+        );
+        for _ in 0..DEPTH {
+            html.push_str("</div>");
+        }
+        html.push_str("</main></body></html>");
+
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || extract_document(&html, None, "https://example.com/", None, true))
+            .expect("spawn bounded-stack worker");
+        let out = handle.join().expect("deep DOM must not stack-overflow");
+        let text = out.text.expect("deep content must be preserved");
+        assert!(text.contains("Deeply nested readable content"));
+        assert!(!text.contains("hidden secret"));
+        assert!(text.contains("fn deep_ok() {}"));
+        assert!(text.contains("- [Deep Reference Link](https://example.com/deep-link)"));
     }
 
     #[test]

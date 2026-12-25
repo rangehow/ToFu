@@ -1,5 +1,5 @@
 use futures_util::future::join_all;
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use reqwest::Method;
 
 use crate::query_plan::{is_cjk_query, plan_domain_subtypes};
@@ -14,6 +14,23 @@ use crate::vertical_parsers::{
 
 use super::config::*;
 use super::SearchRuntime;
+
+/// RFC 3986 unreserved characters (`-`, `.`, `_`, `~`) remain unencoded in single path
+/// segments; everything else (including `/`, `?`, `#`, `%`, `@`, `\`, whitespace) is
+/// percent-encoded to prevent path traversal or query/fragment injection.
+const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+pub(super) fn encode_path_segment(segment: &str) -> String {
+    match segment {
+        "." => "%2E".to_string(),
+        ".." => "%2E%2E".to_string(),
+        _ => utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET).to_string(),
+    }
+}
 
 impl SearchRuntime {
     // ═══════════════════════════════════════════════════════
@@ -82,6 +99,26 @@ impl SearchRuntime {
                 }))
             }
             "github" => {
+                if param("registry") == Some("crates") {
+                    let cbase = self
+                        .config
+                        .endpoints
+                        .crates_url
+                        .as_deref()
+                        .unwrap_or("https://crates.io")
+                        .trim_end_matches('/');
+                    let enc_crate = encode_path_segment(identifier);
+                    let url = format!("{cbase}/api/v1/crates/{enc_crate}");
+                    let resp = self
+                        .fetch_raw(Method::GET, &url, &api_headers, &[], None, None, false)
+                        .await
+                        .map_err(|(r, d)| format!("{r}: {d}"))?;
+                    if resp.status >= 400 {
+                        return Ok(None);
+                    }
+                    let text = String::from_utf8_lossy(&resp.body);
+                    return Ok(Some(parse_crates_io_crate(&text, identifier)?));
+                }
                 let base = self
                     .config
                     .endpoints
@@ -92,25 +129,6 @@ impl SearchRuntime {
                 let mut hdrs = api_headers;
                 if let Some(ref tok) = self.config.github_token {
                     hdrs.push(("Authorization".into(), format!("Bearer {tok}")));
-                }
-                if param("registry") == Some("crates") {
-                    let cbase = self
-                        .config
-                        .endpoints
-                        .crates_url
-                        .as_deref()
-                        .unwrap_or("https://crates.io")
-                        .trim_end_matches('/');
-                    let url = format!("{cbase}/api/v1/crates/{identifier}");
-                    let resp = self
-                        .fetch_raw(Method::GET, &url, &hdrs, &[], None, None, false)
-                        .await
-                        .map_err(|(r, d)| format!("{r}: {d}"))?;
-                    if resp.status >= 400 {
-                        return Ok(None);
-                    }
-                    let text = String::from_utf8_lossy(&resp.body);
-                    return Ok(Some(parse_crates_io_crate(&text, identifier)?));
                 }
                 if param("mode") == Some("search") || !identifier.contains('/') {
                     let url = format!("{base}/search/repositories");
@@ -147,7 +165,14 @@ impl SearchRuntime {
                         items,
                     }));
                 }
-                let url = format!("{base}/repos/{identifier}");
+                let Some((owner, repo)) = identifier.split_once('/') else {
+                    return Ok(None);
+                };
+                let url = format!(
+                    "{base}/repos/{}/{}",
+                    encode_path_segment(owner),
+                    encode_path_segment(repo)
+                );
                 let resp = self
                     .fetch_raw(Method::GET, &url, &hdrs, &[], None, None, false)
                     .await
@@ -311,7 +336,10 @@ impl SearchRuntime {
                         .filter(|s| !s.is_empty())
                         .map(String::from)
                         .unwrap_or_else(|| {
-                            format!("https://news.ycombinator.com/item?id={obj_id}")
+                            format!(
+                                "https://news.ycombinator.com/item?id={}",
+                                encode_path_segment(obj_id)
+                            )
                         });
                     let pts = h.get("points").and_then(|v| v.as_i64()).unwrap_or(0);
                     let comments = h.get("num_comments").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -433,7 +461,10 @@ impl SearchRuntime {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .trim();
-                        let url = format!("https://pubmed.ncbi.nlm.nih.gov/{pmid}/");
+                        let url = format!(
+                            "https://pubmed.ncbi.nlm.nih.gov/{}/",
+                            encode_path_segment(pmid)
+                        );
                         let snippet = format!("PMID:{pmid} | {journal} ({pubdate})");
                         lines.push(format!("- **{title}** — {snippet}\n  {url}"));
                         items.push(VerticalItem {
@@ -469,7 +500,7 @@ impl SearchRuntime {
                     .as_deref()
                     .unwrap_or("https://api.crossref.org/works")
                     .trim_end_matches('/');
-                let url = format!("{base}/{identifier}");
+                let url = format!("{base}/{}", encode_path_segment(identifier));
                 let resp = self
                     .fetch_raw(Method::GET, &url, &api_headers, &[], None, None, false)
                     .await
@@ -488,7 +519,7 @@ impl SearchRuntime {
                     .as_deref()
                     .unwrap_or("https://pypi.org/pypi")
                     .trim_end_matches('/');
-                let url = format!("{base}/{identifier}/json");
+                let url = format!("{base}/{}/json", encode_path_segment(identifier));
                 let resp = self
                     .fetch_raw(Method::GET, &url, &api_headers, &[], None, None, false)
                     .await
@@ -507,7 +538,18 @@ impl SearchRuntime {
                     .as_deref()
                     .unwrap_or("https://registry.npmjs.org")
                     .trim_end_matches('/');
-                let url = format!("{base}/{identifier}");
+                let pkg_path = if let Some((scope, pkg)) =
+                    identifier.strip_prefix('@').and_then(|s| s.split_once('/'))
+                {
+                    format!(
+                        "@{}%2F{}",
+                        encode_path_segment(scope),
+                        encode_path_segment(pkg)
+                    )
+                } else {
+                    encode_path_segment(identifier)
+                };
+                let url = format!("{base}/{pkg_path}");
                 let resp = self
                     .fetch_raw(Method::GET, &url, &api_headers, &[], None, None, false)
                     .await
@@ -544,7 +586,12 @@ impl SearchRuntime {
                     .as_deref()
                     .unwrap_or("https://ipinfo.io")
                     .trim_end_matches('/');
-                let url = format!("{base}/{identifier}/json");
+                let ip_seg = if identifier.parse::<std::net::IpAddr>().is_ok() {
+                    identifier.to_string()
+                } else {
+                    encode_path_segment(identifier)
+                };
+                let url = format!("{base}/{ip_seg}/json");
                 let resp = self
                     .fetch_raw(Method::GET, &url, &api_headers, &[], None, None, false)
                     .await

@@ -128,6 +128,25 @@ fn guard_zip_directory_rejects_non_zip_multidisk_zip64_and_over_limit_headers() 
         "Zip64 skill archives are not supported"
     );
 
+    // Zip64 EOCD locator WITHOUT 16-bit/32-bit sentinel values must still be rejected via eocd.is_zip64.
+    let zip64_no_sentinels = build_zip_with_options(
+        &[SpecEntry::stored("SKILL.md", b"hi")],
+        &ZipBuildOptions {
+            zip64_eocd: true,
+            override_total_entries: Some(1),
+            override_disk_entries: Some(1),
+            override_cd_size: Some(54),
+            override_cd_offset: Some(40),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        guard_zip_directory(&mut Cursor::new(zip64_no_sentinels), "bad")
+            .unwrap_err()
+            .message,
+        "Zip64 skill archives are not supported"
+    );
+
     let too_many = build_zip_with_options(
         &[SpecEntry::stored("SKILL.md", b"hi")],
         &ZipBuildOptions {
@@ -207,6 +226,42 @@ fn safe_extract_rejects_zip_slip_absolute_symlink_encrypted_and_reserved_metadat
     assert_eq!(
         err.message,
         "Archive special file or symlink rejected: link.txt"
+    );
+
+    // Symlink entry with trailing '/' must be rejected (not misclassified as a directory).
+    let mut sym_dir = SpecEntry::stored("link_dir/", b"/etc");
+    sym_dir.external_attr = 0o120777 << 16;
+    let sym_dir_zip = write_archive(&tmp.0, "sym_dir.zip", &build_zip(&[sym_dir]));
+    let err = safe_extract_zip_file(
+        &sym_dir_zip,
+        &dst,
+        None,
+        &HashSet::new(),
+        1024 * 1024,
+        "bad",
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.message,
+        "Archive special file or symlink rejected: link_dir/"
+    );
+
+    // FIFO special file with trailing '/' must also be rejected.
+    let mut fifo_dir = SpecEntry::stored("pipe_dir/", b"");
+    fifo_dir.external_attr = 0o010644 << 16;
+    let fifo_dir_zip = write_archive(&tmp.0, "fifo_dir.zip", &build_zip(&[fifo_dir]));
+    let err = safe_extract_zip_file(
+        &fifo_dir_zip,
+        &dst,
+        None,
+        &HashSet::new(),
+        1024 * 1024,
+        "bad",
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.message,
+        "Archive special file or symlink rejected: pipe_dir/"
     );
 
     // FIFO special file (mode 0o010644)

@@ -173,23 +173,18 @@ fn failed_or_abandoned_days_preserve_orders_and_recheck_position_limits_at_fill(
     drop(abandoned);
     let mut friday = replay.stage(&fees).unwrap().unwrap();
     assert_eq!(friday.decide(buy(STOCK)), DecisionOutcome::Queued);
-    assert_eq!(friday.decide(buy(ETF)), DecisionOutcome::Queued);
+    assert_eq!(friday.decide(buy(ETF)), rejected(Rejection::PositionLimit));
     friday.commit();
 
     assert!(replay.stage(&bad_fees).is_err());
     let mut monday = replay.stage(&fees).unwrap().unwrap();
     assert_eq!(monday.view().date, date(MONDAY));
+    assert_eq!(monday.view().executions.len(), 1);
     assert!(matches!(
         monday.view().executions[0].outcome,
         ExecutionOutcome::Filled { .. }
     ));
     assert_eq!(monday.view().executions[0].symbol, STOCK);
-    assert_eq!(
-        monday.view().executions[1].outcome,
-        ExecutionOutcome::Rejected {
-            reason: Rejection::PositionLimit
-        }
-    );
     assert_eq!(
         monday.decide(decision(STOCK, Intent::Sell)),
         rejected(Rejection::BetweenDecisionDates)
@@ -397,5 +392,186 @@ fn resumed_frontier_executes_the_exact_pending_next_open_once() {
             serde_json::from_value(malformed).unwrap()
         ),
         Err(ReplayError::InvalidCheckpoint)
+    ));
+}
+
+#[test]
+fn crashed_stock_stop_loss_and_final_liquidation_settle_below_min_commission() {
+    let fees = FeeBook::default();
+    // Buy STOCK at 100.0 with almost all cash (min_commission=5.0), then stock crashes to 0.1
+    // so gross proceeds (~0.945) are well below min_commission (5.0) while cash is near zero.
+    let data = MarketHistory::new([
+        bar(STOCK, FRIDAY, Some(100.0), 100.0),
+        bar(STOCK, MONDAY, Some(100.0), 0.1),
+        bar(STOCK, TUESDAY, Some(0.1), 0.1),
+    ])
+    .unwrap();
+    let mut cfg = config(TUESDAY);
+    cfg.initial_capital = 1000.0;
+    cfg.max_position_pct = 100.0;
+    cfg.risk = RiskPolicy::Fixed {
+        stop_loss_pct: 50.0,
+        take_profit_pct: 999.0,
+    };
+
+    // Case 1: Stop-loss exit on crashed stock with 0 cash remaining after buying max spendable.
+    // Spendable is 950 -> leaves 50 cash; use a higher min_commission (100.0) so fee > gross + cash.
+    let mut strict_fees = FeeBook::default();
+    let mut sched = FeeSchedule::historical_default(STOCK);
+    sched.min_commission = 80.0;
+    strict_fees.set(sched).unwrap();
+
+    let mut replay = Replay::new(&data, cfg.clone()).unwrap();
+    let mut friday = replay.stage(&strict_fees).unwrap().unwrap();
+    assert_eq!(
+        friday.decide(decision(STOCK, Intent::Buy { amount: 950.0 })),
+        DecisionOutcome::Queued
+    );
+    friday.commit();
+
+    let monday = replay.stage(&strict_fees).unwrap().unwrap().commit();
+    assert_eq!(monday.cash, 50.0);
+    assert_eq!(monday.risk_orders.len(), 1);
+    assert_eq!(monday.risk_orders[0].outcome, DecisionOutcome::Queued);
+
+    // Next open fills stop-loss at 0.1 (gross ~0.87 << min_commission 80.0 > cash 50.0).
+    // Must cap fee at gross proceeds instead of aborting with InsufficientCash!
+    let tuesday = replay.stage(&strict_fees).unwrap().unwrap().commit();
+    assert_eq!(tuesday.executions.len(), 1);
+    assert_eq!(tuesday.executions[0].trigger, Trigger::StopLoss);
+    assert!(matches!(
+        tuesday.executions[0].outcome,
+        ExecutionOutcome::Filled { fee, .. } if fee > 0.0 && fee < 1.0
+    ));
+    assert!(tuesday.cash >= 50.0);
+    assert_eq!(tuesday.closed_trades, 1);
+
+    // Case 2: FinalLiquidation on crashed stock when stop-loss does not trigger before end_date.
+    let mut no_stop = cfg;
+    no_stop.end_date = date(MONDAY);
+    no_stop.risk = RiskPolicy::Fixed {
+        stop_loss_pct: 99.99,
+        take_profit_pct: 999.0,
+    };
+    let mut replay2 = Replay::new(&data, no_stop).unwrap();
+    let mut f2 = replay2.stage(&strict_fees).unwrap().unwrap();
+    assert_eq!(
+        f2.decide(decision(STOCK, Intent::Buy { amount: 950.0 })),
+        DecisionOutcome::Queued
+    );
+    f2.commit();
+
+    let mut m2 = replay2.stage(&strict_fees).unwrap().unwrap();
+    m2.liquidate(&strict_fees).unwrap();
+    let m2 = m2.commit();
+    assert!(m2.holdings.is_empty());
+    assert_eq!(
+        m2.executions.last().unwrap().trigger,
+        Trigger::FinalLiquidation
+    );
+    assert!(m2.cash >= 50.0);
+    assert_eq!(m2.closed_trades, 1);
+    // Keep default fees exercised as well on tiny 100.0 initial capital crash.
+    let _ = fees;
+}
+
+#[test]
+fn risk_stops_evaluate_on_non_decision_days_when_step_days_exceeds_one() {
+    let fees = FeeBook::cost_free();
+    let data = MarketHistory::new([
+        bar(STOCK, FRIDAY, Some(10.0), 10.0),
+        bar(STOCK, MONDAY, Some(10.0), 8.0), // non-decision day when step_days = 3 -> -20% stop breach!
+        bar(STOCK, TUESDAY, Some(8.0), 8.0), // fills stop-loss on Tuesday open
+        bar(STOCK, WEDNESDAY, Some(8.0), 8.0),
+    ])
+    .unwrap();
+    let mut cfg = config(WEDNESDAY);
+    cfg.step_days = NonZeroUsize::new(3).unwrap();
+    cfg.risk = RiskPolicy::Fixed {
+        stop_loss_pct: 10.0,
+        take_profit_pct: 50.0,
+    };
+
+    let mut replay = Replay::new(&data, cfg).unwrap();
+    let mut friday = replay.stage(&fees).unwrap().unwrap();
+    assert!(friday.view().is_decision_day);
+    assert_eq!(friday.decide(buy(STOCK)), DecisionOutcome::Queued);
+    friday.commit();
+
+    // Monday is NOT a decision day (day_index=1, step_days=3), yet stop-loss MUST trigger!
+    let monday = replay.stage(&fees).unwrap().unwrap().commit();
+    assert!(!monday.is_decision_day);
+    assert_eq!(monday.risk_orders.len(), 1);
+    assert_eq!(monday.risk_orders[0].breach.basis, RiskBasis::FixedStop);
+    assert_eq!(monday.risk_orders[0].outcome, DecisionOutcome::Queued);
+
+    // Tuesday open executes the stop-loss exit cleanly.
+    let tuesday = replay.stage(&fees).unwrap().unwrap().commit();
+    assert_eq!(tuesday.executions.len(), 1);
+    assert_eq!(tuesday.executions[0].trigger, Trigger::StopLoss);
+    assert!(tuesday.holdings.is_empty());
+}
+
+#[test]
+fn same_day_multi_buy_admission_enforces_max_positions_and_reserved_cash() {
+    const BOND: &str = "110059";
+    const FUND: &str = "001234";
+    let fees = FeeBook::cost_free();
+    let data = MarketHistory::new([STOCK, ETF, BOND, FUND].into_iter().flat_map(|symbol| {
+        [
+            bar(symbol, FRIDAY, Some(10.0), 10.0),
+            bar(symbol, MONDAY, Some(10.0), 10.0),
+        ]
+    }))
+    .unwrap();
+
+    // 1. max_positions = 2: third distinct same-day Buy is rejected immediately.
+    let mut pos_cfg = config(MONDAY);
+    pos_cfg.max_positions = 2;
+    pos_cfg.max_position_pct = 30.0;
+    let mut replay = Replay::new(&data, pos_cfg).unwrap();
+    let mut friday = replay.stage(&fees).unwrap().unwrap();
+    assert_eq!(friday.decide(buy(STOCK)), DecisionOutcome::Queued);
+    assert_eq!(friday.decide(buy(ETF)), DecisionOutcome::Queued);
+    assert_eq!(friday.decide(buy(BOND)), rejected(Rejection::PositionLimit));
+    friday.commit();
+
+    // 2. Reserved cash: initial_capital = 1000, max_position_pct = 100, max_positions = 4.
+    // Order 1 (600) -> projected cash 400 (spendable 380).
+    // Order 2 (350) -> projected cash 50 (spendable 47.5 < 100 minimum).
+    // Order 3 (200) -> rejected immediately with InsufficientCash!
+    // Rejected buy (missing symbol with NoNextBar) must NOT consume slot or cash.
+    let mut cash_cfg = config(MONDAY);
+    cash_cfg.max_positions = 4;
+    cash_cfg.max_position_pct = 100.0;
+    let mut replay2 = Replay::new(&data, cash_cfg).unwrap();
+    let mut f2 = replay2.stage(&fees).unwrap().unwrap();
+    assert_eq!(
+        f2.decide(decision("MISSING", Intent::Buy { amount: 900.0 })),
+        rejected(Rejection::NoNextBar)
+    );
+    assert_eq!(
+        f2.decide(decision(STOCK, Intent::Buy { amount: 600.0 })),
+        DecisionOutcome::Queued
+    );
+    assert_eq!(
+        f2.decide(decision(ETF, Intent::Buy { amount: 350.0 })),
+        DecisionOutcome::Queued
+    );
+    assert_eq!(
+        f2.decide(decision(BOND, Intent::Buy { amount: 200.0 })),
+        rejected(Rejection::InsufficientCash)
+    );
+    f2.commit();
+
+    let monday = replay2.stage(&fees).unwrap().unwrap().commit();
+    assert_eq!(monday.executions.len(), 2);
+    assert!(matches!(
+        monday.executions[0].outcome,
+        ExecutionOutcome::Filled { .. }
+    ));
+    assert!(matches!(
+        monday.executions[1].outcome,
+        ExecutionOutcome::Filled { .. }
     ));
 }

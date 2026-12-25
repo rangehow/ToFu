@@ -277,8 +277,10 @@ impl<'market> Replay<'market> {
         for (symbol, holding) in &mut state.holdings {
             if let Some(close) = self.market.quote(symbol, date).and_then(|bar| bar.close) {
                 holding.last_mark = close;
-                holding.holding_bars += u32::from(date > holding.bought_on);
-                if is_decision_day && !state.unresolved.contains(symbol) {
+                holding.holding_bars = holding
+                    .holding_bars
+                    .saturating_add(u32::from(date > holding.bought_on));
+                if !state.unresolved.contains(symbol) {
                     let breach = self.config.risk.evaluate(
                         self.market,
                         symbol,
@@ -396,11 +398,13 @@ impl StagedDay<'_, '_> {
                 if self.state.holdings.contains_key(symbol) {
                     return Err(Rejection::AlreadyHeld);
                 }
-                if self.state.holdings.len() >= config.max_positions {
+                let (queued_buys, projected_cash) = self.projected_buy_state();
+                if self.state.holdings.len().saturating_add(queued_buys) >= config.max_positions {
                     return Err(Rejection::PositionLimit);
                 }
                 let amount = amount.min(self.report.equity * (config.max_position_pct / 100.0));
-                if amount.min(spendable_cash(&self.state.ledger)) < HISTORICAL_MINIMUM_ORDER {
+                let available_spendable = projected_cash * HISTORICAL_SPENDABLE_CASH;
+                if amount.min(available_spendable) < HISTORICAL_MINIMUM_ORDER {
                     return Err(Rejection::InsufficientCash);
                 }
                 Intent::Buy { amount }
@@ -411,6 +415,22 @@ impl StagedDay<'_, '_> {
             Intent::Sell => Intent::Sell,
         };
         self.queue(symbol, intent, Trigger::Decision, &decision.reason)
+    }
+
+    fn projected_buy_state(&self) -> (usize, f64) {
+        let mut queued_buys = 0usize;
+        let mut projected_cash = self.state.ledger.cash();
+        for order in self.state.pending.values().flatten() {
+            if let Intent::Buy { amount } = order.intent {
+                queued_buys = queued_buys.saturating_add(1);
+                let spendable = projected_cash * HISTORICAL_SPENDABLE_CASH;
+                let gross = amount.min(spendable);
+                if gross >= HISTORICAL_MINIMUM_ORDER {
+                    projected_cash = (projected_cash - gross).max(0.0);
+                }
+            }
+        }
+        (queued_buys, projected_cash)
     }
 
     fn queue(
@@ -561,7 +581,7 @@ fn execute_sale(
 ) -> Result<ExecutionOutcome, SimulationError> {
     let holding_days = u32::try_from((date - holding.bought_on).num_days())
         .map_err(|_| SimulationError::InvalidAmount)?;
-    let (pnl, fee) = ledger.settle_sell(fees, symbol, holding.position(), price, holding_days)?;
+    let (pnl, fee) = ledger.settle_exit(fees, symbol, holding.position(), price, holding_days)?;
     Ok(ExecutionOutcome::Filled {
         price,
         shares: holding.shares,

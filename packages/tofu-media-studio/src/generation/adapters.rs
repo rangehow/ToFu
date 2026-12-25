@@ -229,6 +229,134 @@ fn base_trimmed(ctx: &AdapterContext) -> &str {
     ctx.base_url.trim().trim_end_matches('/')
 }
 
+fn percent_encode_unreserved(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Percent-encode a single dynamic URL path segment, neutralizing `.` / `..`,
+/// `/`, `?`, `#`, `\`, and non-RFC3986 bytes to prevent path traversal or query injection.
+fn encode_url_path_segment(seg: &str) -> String {
+    match seg {
+        "." => "%2E".to_owned(),
+        ".." => "%2E%2E".to_owned(),
+        _ => percent_encode_unreserved(seg),
+    }
+}
+
+/// Percent-encode a single dynamic URL query parameter value.
+fn encode_url_query_value(val: &str) -> String {
+    percent_encode_unreserved(val)
+}
+
+/// Validate and percent-encode a multi-segment operation path (e.g. Google Veo
+/// `models/<model>/operations/<id>`), rejecting empty, `.`, or `..` segments.
+fn encode_operation_path(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.ends_with('/') {
+        return None;
+    }
+    let mut encoded = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        encoded.push(encode_url_path_segment(seg));
+    }
+    Some(encoded.join("/"))
+}
+
+/// Check whether `candidate` shares scheme, ASCII host, and effective port with `base_url`.
+fn url_matches_base_origin(candidate: &url::Url, base_url: &str) -> bool {
+    let Ok(base) = url::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    candidate.scheme().eq_ignore_ascii_case(base.scheme())
+        && candidate.host_str().map(|h| h.to_ascii_lowercase())
+            == base.host_str().map(|h| h.to_ascii_lowercase())
+        && candidate.port_or_known_default() == base.port_or_known_default()
+}
+
+/// Sniff known audio container/codec magic bytes so JSON/HTML error payloads are never
+/// saved verbatim as `.mp3`.
+fn sniff_audio_mime_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.starts_with(b"ID3") {
+        return Some("audio/mpeg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return Some("audio/wav");
+    }
+    if bytes.starts_with(b"fLaC") {
+        return Some("audio/flac");
+    }
+    if bytes.starts_with(b"OggS") {
+        return Some("audio/ogg");
+    }
+    if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        return Some("audio/mp4");
+    }
+    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Some("audio/webm");
+    }
+    if bytes.len() >= 12
+        && &bytes[0..4] == b"FORM"
+        && (&bytes[8..12] == b"AIFF" || &bytes[8..12] == b"AIFC")
+    {
+        return Some("audio/aiff");
+    }
+    // ADTS AAC or MPEG audio frame sync (11-bit syncword 0xFFE).
+    if bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0 {
+        if (bytes[1] & 0xF6) == 0xF0 {
+            return Some("audio/aac");
+        }
+        return Some("audio/mpeg");
+    }
+    None
+}
+
+fn check_minimax_business_error(data: &Value) -> Option<AdapterPollOutcome> {
+    let code = data
+        .pointer("/base_resp/status_code")
+        .and_then(Value::as_i64)?;
+    if code == 0 {
+        return None;
+    }
+    let msg = data
+        .pointer("/base_resp/status_msg")
+        .and_then(Value::as_str)
+        .unwrap_or("MiniMax API error");
+    Some(AdapterPollOutcome::Failed {
+        message: format!("MiniMax error {code}: {msg}"),
+        code: format!("minimax_{code}"),
+    })
+}
+
+fn check_kling_business_error(data: &Value) -> Option<(i64, String)> {
+    let code = data.get("code").and_then(Value::as_i64)?;
+    if code == 0 {
+        return None;
+    }
+    let msg = data
+        .get("message")
+        .or_else(|| data.get("msg"))
+        .and_then(Value::as_str)
+        .unwrap_or("Kling API error");
+    Some((code, format!("Kling error {code}: {msg}")))
+}
+
 fn param_str<'a>(params: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     params
         .get(key)
@@ -520,15 +648,16 @@ impl MediaGenerationAdapter for OpenAiAdapter {
             return None;
         }
         let base = base_trimmed(ctx);
+        let encoded_tid = encode_url_path_segment(tid);
         let url = match modality {
             MediaModality::Video => {
                 if ctx.wire_model_id.to_ascii_lowercase().contains("sora") {
-                    format!("{base}/videos/{tid}")
+                    format!("{base}/videos/{encoded_tid}")
                 } else {
-                    format!("{base}/videos/generations/{tid}")
+                    format!("{base}/videos/generations/{encoded_tid}")
                 }
             }
-            MediaModality::Music => format!("{base}/audio/generations/{tid}"),
+            MediaModality::Music => format!("{base}/audio/generations/{encoded_tid}"),
             MediaModality::Image | MediaModality::Speech => return None,
         };
         Some(PreparedHttpRequest {
@@ -646,11 +775,28 @@ impl MediaGenerationAdapter for OpenAiAdapter {
                             });
                         }
                     }
+                    let err_detail = data
+                        .pointer("/error/message")
+                        .or_else(|| data.get("message"))
+                        .or_else(|| data.get("detail"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            let s = String::from_utf8_lossy(body);
+                            s.chars().take(240).collect()
+                        });
+                    return Err(format!(
+                        "OpenAI music endpoint returned JSON without audio or task id: {err_detail}"
+                    ));
                 }
+                let mime = sniff_audio_mime_magic(body).ok_or_else(|| {
+                    "OpenAI music endpoint returned non-audio payload (expected valid audio bytes)"
+                        .to_owned()
+                })?;
                 Ok(AdapterSubmitOutcome::ImmediateAssets {
                     assets: vec![RawGeneratedAsset {
                         bytes: body.to_vec(),
-                        mime_hint: Some("audio/mpeg".into()),
+                        mime_hint: Some(mime.to_owned()),
                         duration_s: None,
                         revised_prompt: None,
                         response_text: None,
@@ -709,9 +855,10 @@ impl MediaGenerationAdapter for OpenAiAdapter {
                 // Sora `/videos/{id}/content` authenticated download fallback.
                 if modality == MediaModality::Video {
                     let base = base_trimmed(ctx);
+                    let encoded_tid = encode_url_path_segment(provider_task_id.trim());
                     return Ok(AdapterPollOutcome::ReadyUrls {
                         urls: vec![RemoteAssetRef {
-                            url: format!("{base}/videos/{provider_task_id}/content"),
+                            url: format!("{base}/videos/{encoded_tid}/content"),
                             headers: bearer_json_headers(ctx),
                             mime_hint: Some("video/mp4".into()),
                             duration_s: data.get("seconds").and_then(Value::as_f64),
@@ -772,7 +919,7 @@ fn gemini_auth_url_and_headers(
         (
             format!(
                 "{base}/{path_without_leading_slash}{sep}key={}",
-                ctx.api_key
+                encode_url_query_value(&ctx.api_key)
             ),
             headers,
         )
@@ -796,12 +943,13 @@ impl MediaGenerationAdapter for GoogleGeminiAdapter {
         req: &GenerationSubmitInput,
     ) -> Result<PreparedHttpRequest, String> {
         let wire_lower = ctx.wire_model_id.to_ascii_lowercase();
+        let encoded_model = encode_url_path_segment(ctx.wire_model_id.trim());
         match req.modality {
             MediaModality::Image => {
                 if wire_lower.starts_with("imagen-") {
                     let (url, headers) = gemini_auth_url_and_headers(
                         ctx,
-                        &format!("models/{}:predict", ctx.wire_model_id),
+                        &format!("models/{encoded_model}:predict"),
                     );
                     let mut parameters = json!({
                         "sampleCount": param_i64(&req.params, "n").unwrap_or(1).clamp(1, 4),
@@ -822,7 +970,7 @@ impl MediaGenerationAdapter for GoogleGeminiAdapter {
                 }
                 let (url, headers) = gemini_auth_url_and_headers(
                     ctx,
-                    &format!("models/{}:generateContent", ctx.wire_model_id),
+                    &format!("models/{encoded_model}:generateContent"),
                 );
                 let mut parts = vec![json!({"text": req.prompt})];
                 for uri in &req.inputs.reference_image_uris {
@@ -856,7 +1004,7 @@ impl MediaGenerationAdapter for GoogleGeminiAdapter {
             MediaModality::Video => {
                 let (url, headers) = gemini_auth_url_and_headers(
                     ctx,
-                    &format!("models/{}:predictLongRunning", ctx.wire_model_id),
+                    &format!("models/{encoded_model}:predictLongRunning"),
                 );
                 let mut instance = json!({"prompt": req.prompt});
                 if let Some(uri) = &req.inputs.first_frame_uri {
@@ -896,7 +1044,7 @@ impl MediaGenerationAdapter for GoogleGeminiAdapter {
             MediaModality::Music => {
                 let (url, headers) = gemini_auth_url_and_headers(
                     ctx,
-                    &format!("models/{}:generateContent", ctx.wire_model_id),
+                    &format!("models/{encoded_model}:generateContent"),
                 );
                 let mut full_prompt = req.prompt.clone();
                 if let Some(style) = param_str(&req.params, "style") {
@@ -921,7 +1069,7 @@ impl MediaGenerationAdapter for GoogleGeminiAdapter {
             MediaModality::Speech => {
                 let (url, headers) = gemini_auth_url_and_headers(
                     ctx,
-                    &format!("models/{}:generateContent", ctx.wire_model_id),
+                    &format!("models/{encoded_model}:generateContent"),
                 );
                 let voice = param_str(&req.params, "voice").unwrap_or("Kore");
                 let text = if let Some(instr) = param_str(&req.params, "instructions") {
@@ -958,11 +1106,11 @@ impl MediaGenerationAdapter for GoogleGeminiAdapter {
         modality: MediaModality,
         provider_task_id: &str,
     ) -> Option<PreparedHttpRequest> {
-        let op_name = provider_task_id.trim();
-        if modality != MediaModality::Video || op_name.is_empty() {
+        if modality != MediaModality::Video {
             return None;
         }
-        let (url, headers) = gemini_auth_url_and_headers(ctx, op_name);
+        let op_path = encode_operation_path(provider_task_id)?;
+        let (url, headers) = gemini_auth_url_and_headers(ctx, &op_path);
         Some(PreparedHttpRequest {
             method: "GET",
             url,
@@ -1123,15 +1271,29 @@ impl MediaGenerationAdapter for GoogleGeminiAdapter {
             .or_else(|| data.pointer("/response/videos/0/uri"))
             .and_then(Value::as_str)
             .ok_or_else(|| "Google Veo completed without video uri".to_owned())?;
+        let mut parsed_uri = url::Url::parse(uri)
+            .map_err(|e| format!("Google Veo returned invalid video uri: {e}"))?;
+        if !matches!(parsed_uri.scheme(), "https" | "http") {
+            return Err(format!(
+                "Google Veo returned disallowed video uri scheme: {}",
+                parsed_uri.scheme()
+            ));
+        }
+        let same_origin = url_matches_base_origin(&parsed_uri, &ctx.base_url);
         let mut headers = Vec::new();
-        let download_url = if ctx.use_oauth_bearer && !ctx.api_key.is_empty() {
+        let download_url = if same_origin && ctx.use_oauth_bearer && !ctx.api_key.is_empty() {
             headers.push(("Authorization".into(), format!("Bearer {}", ctx.api_key)));
-            uri.to_owned()
-        } else if !ctx.api_key.is_empty() && !uri.contains("key=") {
-            let sep = if uri.contains('?') { "&" } else { "?" };
-            format!("{uri}{sep}key={}", ctx.api_key)
+            parsed_uri.into()
+        } else if same_origin && !ctx.api_key.is_empty() {
+            let has_key = parsed_uri.query_pairs().any(|(k, _)| k == "key");
+            if !has_key {
+                parsed_uri
+                    .query_pairs_mut()
+                    .append_pair("key", &ctx.api_key);
+            }
+            parsed_uri.into()
         } else {
-            uri.to_owned()
+            parsed_uri.into()
         };
         Ok(AdapterPollOutcome::ReadyUrls {
             urls: vec![RemoteAssetRef {
@@ -1356,9 +1518,15 @@ impl MediaGenerationAdapter for MiniMaxAdapter {
         }
         let host = minimax_api_host(&ctx.base_url);
         let url = if ctx.wire_model_id.to_ascii_lowercase().contains("hailuo") {
-            format!("{host}/v1/query/video_generation?task_id={tid}")
+            format!(
+                "{host}/v1/query/video_generation?task_id={}",
+                encode_url_query_value(tid)
+            )
         } else {
-            format!("{host}/v2/query/video_generation/{tid}")
+            format!(
+                "{host}/v2/query/video_generation/{}",
+                encode_url_path_segment(tid)
+            )
         };
         Some(PreparedHttpRequest {
             method: "GET",
@@ -1510,6 +1678,9 @@ impl MediaGenerationAdapter for MiniMaxAdapter {
     ) -> Result<AdapterPollOutcome, String> {
         check_http_ok(status, body, "MiniMax video poll")?;
         let data: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+        if let Some(failed) = check_minimax_business_error(&data) {
+            return Ok(failed);
+        }
         if ctx.wire_model_id.to_ascii_lowercase().contains("hailuo") {
             let st = data
                 .get("status")
@@ -1533,7 +1704,10 @@ impl MediaGenerationAdapter for MiniMaxAdapter {
                     Ok(AdapterPollOutcome::FollowUpFetch {
                         next_request: PreparedHttpRequest {
                             method: "GET",
-                            url: format!("{host}/v1/files/retrieve?file_id={file_id}"),
+                            url: format!(
+                                "{host}/v1/files/retrieve?file_id={}",
+                                encode_url_query_value(&file_id)
+                            ),
                             headers: bearer_json_headers(ctx),
                             body: None,
                         },
@@ -1594,6 +1768,9 @@ impl MediaGenerationAdapter for MiniMaxAdapter {
     ) -> Result<AdapterPollOutcome, String> {
         check_http_ok(status, body, "MiniMax file retrieve")?;
         let data: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+        if let Some(failed) = check_minimax_business_error(&data) {
+            return Ok(failed);
+        }
         let url = data["file"]["download_url"]
             .as_str()
             .ok_or_else(|| "MiniMax file retrieve missing file.download_url".to_owned())?;
@@ -1753,7 +1930,7 @@ impl MediaGenerationAdapter for DashScopeAdapter {
         let host = dashscope_api_base(&ctx.base_url);
         Some(PreparedHttpRequest {
             method: "GET",
-            url: format!("{host}/tasks/{tid}"),
+            url: format!("{host}/tasks/{}", encode_url_path_segment(tid)),
             headers: bearer_json_headers(ctx),
             body: None,
         })
@@ -2019,7 +2196,10 @@ impl MediaGenerationAdapter for VolcengineArkAdapter {
         let base = base_trimmed(ctx);
         Some(PreparedHttpRequest {
             method: "GET",
-            url: format!("{base}/contents/generations/tasks/{tid}"),
+            url: format!(
+                "{base}/contents/generations/tasks/{}",
+                encode_url_path_segment(tid)
+            ),
             headers: bearer_json_headers(ctx),
             body: None,
         })
@@ -2218,8 +2398,12 @@ impl MediaGenerationAdapter for KlingAdapter {
         }
         let base = base_trimmed(ctx);
         let url = match modality {
-            MediaModality::Image => format!("{base}/images/generations/{tid}"),
-            MediaModality::Video => format!("{base}/tasks?task_ids={tid}"),
+            MediaModality::Image => {
+                format!("{base}/images/generations/{}", encode_url_path_segment(tid))
+            }
+            MediaModality::Video => {
+                format!("{base}/tasks?task_ids={}", encode_url_query_value(tid))
+            }
             MediaModality::Music | MediaModality::Speech => return None,
         };
         Some(PreparedHttpRequest {
@@ -2239,6 +2423,9 @@ impl MediaGenerationAdapter for KlingAdapter {
     ) -> Result<AdapterSubmitOutcome, String> {
         check_http_ok(status, body, "Kling provider")?;
         let data: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+        if let Some((_, msg)) = check_kling_business_error(&data) {
+            return Err(msg);
+        }
         let tid = data
             .pointer("/data/id")
             .or_else(|| data.pointer("/data/task_id"))
@@ -2265,6 +2452,12 @@ impl MediaGenerationAdapter for KlingAdapter {
     ) -> Result<AdapterPollOutcome, String> {
         check_http_ok(status, body, "Kling poll")?;
         let data: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+        if let Some((code, msg)) = check_kling_business_error(&data) {
+            return Ok(AdapterPollOutcome::Failed {
+                message: msg,
+                code: format!("kling_{code}"),
+            });
+        }
         let item = match data.get("data") {
             Some(Value::Array(rows)) => rows.first().unwrap_or(&data),
             Some(single @ Value::Object(_)) => single,
@@ -2397,7 +2590,7 @@ impl MediaGenerationAdapter for SunoAdapter {
         let base = base_trimmed(ctx);
         Some(PreparedHttpRequest {
             method: "GET",
-            url: format!("{base}/feed?ids={tid}"),
+            url: format!("{base}/feed?ids={}", encode_url_query_value(tid)),
             headers: bearer_json_headers(ctx),
             body: None,
         })
@@ -2460,7 +2653,7 @@ impl MediaGenerationAdapter for SunoAdapter {
             .unwrap_or("")
             .to_ascii_lowercase();
         match st.as_str() {
-            "complete" | "completed" | "succeeded" | "streaming" => {
+            "complete" | "completed" | "succeeded" => {
                 if let Some(url) = clip
                     .get("audio_url")
                     .and_then(Value::as_str)
@@ -2481,11 +2674,16 @@ impl MediaGenerationAdapter for SunoAdapter {
                     });
                 }
                 Ok(AdapterPollOutcome::Pending {
-                    progress_percent: Some(65),
-                    stage_message: "Suno finalizing audio stream".to_owned(),
+                    progress_percent: Some(85),
+                    stage_message: "Suno finalizing audio download URL".to_owned(),
                     next_poll: None,
                 })
             }
+            "streaming" => Ok(AdapterPollOutcome::Pending {
+                progress_percent: Some(65),
+                stage_message: "Suno streaming preview (awaiting completion)".to_owned(),
+                next_poll: None,
+            }),
             "error" | "failed" => Ok(AdapterPollOutcome::Failed {
                 message: format!(
                     "Suno generation failed: {}",
@@ -2735,7 +2933,11 @@ impl MediaGenerationAdapter for RunwayAdapter {
         }
         Some(PreparedHttpRequest {
             method: "GET",
-            url: format!("{}/tasks/{tid}", base_trimmed(ctx)),
+            url: format!(
+                "{}/tasks/{}",
+                base_trimmed(ctx),
+                encode_url_path_segment(tid)
+            ),
             headers: runway_headers(ctx),
             body: None,
         })
@@ -2878,7 +3080,11 @@ impl MediaGenerationAdapter for XaiAdapter {
         }
         Some(PreparedHttpRequest {
             method: "GET",
-            url: format!("{}/videos/{tid}", base_trimmed(ctx)),
+            url: format!(
+                "{}/videos/{}",
+                base_trimmed(ctx),
+                encode_url_path_segment(tid)
+            ),
             headers: bearer_json_headers(ctx),
             body: None,
         })
@@ -3008,7 +3214,11 @@ impl MediaGenerationAdapter for PixVerseAdapter {
         }
         Some(PreparedHttpRequest {
             method: "GET",
-            url: format!("{}/openapi/v2/video/result/{tid}", base_trimmed(ctx)),
+            url: format!(
+                "{}/openapi/v2/video/result/{}",
+                base_trimmed(ctx),
+                encode_url_path_segment(tid)
+            ),
             headers: pixverse_headers(ctx),
             body: None,
         })
@@ -3055,6 +3265,18 @@ impl MediaGenerationAdapter for PixVerseAdapter {
     ) -> Result<AdapterPollOutcome, String> {
         check_http_ok(status, body, "PixVerse poll")?;
         let data: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+        if let Some(code) = data.get("ErrCode").and_then(Value::as_i64) {
+            if code != 0 {
+                let msg = data
+                    .get("ErrMsg")
+                    .and_then(Value::as_str)
+                    .unwrap_or("PixVerse API error");
+                return Ok(AdapterPollOutcome::Failed {
+                    message: format!("PixVerse error {code}: {msg}"),
+                    code: format!("pixverse_{code}"),
+                });
+            }
+        }
         let st = data
             .pointer("/Resp/status")
             .and_then(Value::as_i64)
@@ -3089,469 +3311,5 @@ impl MediaGenerationAdapter for PixVerseAdapter {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ctx(base_url: &str, wire: &str, provider: &str, oauth: bool) -> AdapterContext {
-        AdapterContext {
-            base_url: base_url.into(),
-            wire_model_id: wire.into(),
-            provider_id: provider.into(),
-            api_key: "test-secret".into(),
-            use_oauth_bearer: oauth,
-            extra_headers: Vec::new(),
-        }
-    }
-
-    fn submit_req(modality: MediaModality, prompt: &str, params: Value) -> GenerationSubmitInput {
-        GenerationSubmitInput {
-            modality,
-            prompt: prompt.into(),
-            params: params.as_object().cloned().unwrap_or_default(),
-            inputs: ResolvedMediaInputs::default(),
-        }
-    }
-
-    #[test]
-    fn google_gemini_supports_oauth_bearer_and_all_four_modalities() {
-        let adapter = adapter_for(MediaProviderAdapter::GoogleGemini);
-        let c = ctx(
-            "https://generativelanguage.googleapis.com/v1beta/openai",
-            "gemini-3.1-flash-image-preview",
-            "google",
-            true,
-        );
-        let req = submit_req(
-            MediaModality::Image,
-            "architectural study",
-            json!({"aspect_ratio": "16:9", "resolution": "2K"}),
-        );
-        let prepared = adapter.prepare_submit(&c, &req).unwrap();
-        assert_eq!(
-            prepared.url,
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-image-preview:generateContent"
-        );
-        assert!(prepared
-            .headers
-            .iter()
-            .any(|(k, v)| k == "Authorization" && v == "Bearer test-secret"));
-        let body: Value = serde_json::from_slice(prepared.body.as_ref().unwrap()).unwrap();
-        assert_eq!(
-            body["generationConfig"]["imageConfig"]["aspectRatio"],
-            "16:9"
-        );
-
-        // Veo video submit + poll
-        let c_veo = ctx(
-            "https://generativelanguage.googleapis.com/v1beta",
-            "veo-3.1-generate-preview",
-            "google",
-            false,
-        );
-        let vreq = submit_req(
-            MediaModality::Video,
-            "ocean waves",
-            json!({"duration_s": 8}),
-        );
-        let vprep = adapter.prepare_submit(&c_veo, &vreq).unwrap();
-        assert!(vprep.url.contains(":predictLongRunning?key=test-secret"));
-        let sub_out = adapter
-            .parse_submit(&c_veo, &vreq, 200, br#"{"name":"operations/veo-123"}"#)
-            .unwrap();
-        assert!(matches!(sub_out, AdapterSubmitOutcome::AsyncJob { .. }));
-
-        // Speech TTS
-        let c_tts = ctx(
-            "https://generativelanguage.googleapis.com/v1beta",
-            "gemini-2.5-flash-preview-tts",
-            "google",
-            false,
-        );
-        let sreq = submit_req(
-            MediaModality::Speech,
-            "Hello world",
-            json!({"voice": "Puck"}),
-        );
-        let sprep = adapter.prepare_submit(&c_tts, &sreq).unwrap();
-        let sbody: Value = serde_json::from_slice(sprep.body.as_ref().unwrap()).unwrap();
-        assert_eq!(
-            sbody["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]
-                ["voiceName"],
-            "Puck"
-        );
-    }
-
-    #[test]
-    fn minimax_handles_image_video_music_and_speech_hex() {
-        let adapter = adapter_for(MediaProviderAdapter::Minimax);
-        let c_music = ctx(
-            "https://api.minimax.cn/v1",
-            "music-2.5",
-            "minimax_mplan",
-            false,
-        );
-        let mreq = submit_req(
-            MediaModality::Music,
-            "warm lo-fi jazz piano",
-            json!({"instrumental": true, "style": "lo-fi"}),
-        );
-        let mprep = adapter.prepare_submit(&c_music, &mreq).unwrap();
-        assert_eq!(mprep.url, "https://api.minimax.cn/v1/music_generation");
-        let hex_mp3 = hex::encode(b"ID3\x03\x00\x00\x00\x00\x00\x00");
-        let resp = json!({"base_resp": {"status_code": 0}, "data": {"audio": hex_mp3}, "extra_info": {"music_duration": 30000}});
-        let parsed = adapter
-            .parse_submit(&c_music, &mreq, 200, &serde_json::to_vec(&resp).unwrap())
-            .unwrap();
-        match parsed {
-            AdapterSubmitOutcome::ImmediateAssets { assets, .. } => {
-                assert_eq!(assets.len(), 1);
-                assert!(assets[0].bytes.starts_with(b"ID3"));
-                assert_eq!(assets[0].duration_s, Some(30.0));
-            }
-            other => panic!("expected immediate assets, got {other:?}"),
-        }
-
-        // Speech T2A v2
-        let c_tts = ctx(
-            "https://api.minimax.cn/v1",
-            "speech-2.6-hd",
-            "minimax_mplan",
-            false,
-        );
-        let sreq = submit_req(
-            MediaModality::Speech,
-            "你好，欢迎来到 ToFu 创作室。",
-            json!({"voice": "female-yujie", "speed": 1.1}),
-        );
-        let sprep = adapter.prepare_submit(&c_tts, &sreq).unwrap();
-        assert_eq!(sprep.url, "https://api.minimax.cn/v1/t2a_v2");
-    }
-
-    #[test]
-    fn dashscope_ark_kling_and_suno_payloads_and_polls_parse_cleanly() {
-        // DashScope Wan video
-        let ds = adapter_for(MediaProviderAdapter::Dashscope);
-        let ds_ctx = ctx(
-            "https://dashscope.aliyuncs.com/compatible-mode/v1",
-            "wan2.6-t2v",
-            "bailian_token_plan",
-            false,
-        );
-        let ds_req = submit_req(
-            MediaModality::Video,
-            "bamboo forest breeze",
-            json!({"duration_s": 5}),
-        );
-        let ds_prep = ds.prepare_submit(&ds_ctx, &ds_req).unwrap();
-        assert_eq!(
-            ds_prep.url,
-            "https://dashscope.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis"
-        );
-        assert!(ds_prep
-            .headers
-            .iter()
-            .any(|(k, v)| k == "X-DashScope-Async" && v == "enable"));
-        let poll = ds
-            .parse_poll(
-                &ds_ctx,
-                MediaModality::Video,
-                "t1",
-                200,
-                br#"{"output":{"task_status":"SUCCEEDED","video_url":"https://cdn.example/v.mp4"}}"#,
-            )
-            .unwrap();
-        assert!(matches!(poll, AdapterPollOutcome::ReadyUrls { .. }));
-
-        // Suno music
-        let suno = adapter_for(MediaProviderAdapter::Suno);
-        let suno_ctx = ctx("https://api.suno.example/v1", "suno-v4.5", "suno", false);
-        let suno_req = submit_req(
-            MediaModality::Music,
-            "evening rain over kyoto",
-            json!({"instrumental": false, "lyrics": "[Verse]\nSoft rain falls", "style": "ambient"}),
-        );
-        let suno_sub = suno
-            .parse_submit(
-                &suno_ctx,
-                &suno_req,
-                200,
-                br#"{"clips":[{"id":"clip-42"}]}"#,
-            )
-            .unwrap();
-        assert!(matches!(suno_sub, AdapterSubmitOutcome::AsyncJob { .. }));
-        let suno_poll = suno
-            .parse_poll(
-                &suno_ctx,
-                MediaModality::Music,
-                "clip-42",
-                200,
-                br#"[{"id":"clip-42","status":"complete","audio_url":"https://cdn.example/song.mp3","duration":124.5}]"#,
-            )
-            .unwrap();
-        assert!(matches!(suno_poll, AdapterPollOutcome::ReadyUrls { .. }));
-
-        // OpenRouter Lyria SSE chunk-by-chunk decoding (mid-stream '=' padding safe)
-        let chunk1 = STANDARD.encode(b"RIFF");
-        let chunk2 = STANDARD.encode(b"\x24\x00\x00\x00WAVE");
-        let sse = format!(
-            "data: {{\"id\":\"or-1\",\"choices\":[{{\"delta\":{{\"audio\":{{\"data\":\"{chunk1}\"}}}}}}]}}\n\
-             data: {{\"choices\":[{{\"delta\":{{\"audio\":{{\"data\":\"{chunk2}\"}}}}}}],\"usage\":{{\"cost\":0.03}}}}\n\
-             data: [DONE]\n"
-        );
-        let (audio, cost, req_id) = parse_openrouter_lyria_sse(&sse).unwrap();
-        assert!(audio.starts_with(b"RIFF"));
-        assert!(audio.ends_with(b"WAVE"));
-        assert_eq!(cost, Some(0.03));
-        assert_eq!(req_id.as_deref(), Some("or-1"));
-    }
-
-    #[test]
-    fn prepare_poll_matches_parse_submit_across_all_async_adapters() {
-        let cases: Vec<(
-            MediaProviderAdapter,
-            &str,
-            &str,
-            MediaModality,
-            &[u8],
-            &str,
-            &str,
-        )> = vec![
-            (
-                MediaProviderAdapter::Openai,
-                "https://api.openai.example/v1",
-                "sora-2",
-                MediaModality::Video,
-                br#"{"id":"vid-1"}"#,
-                "vid-1",
-                "https://api.openai.example/v1/videos/vid-1",
-            ),
-            (
-                MediaProviderAdapter::OpenaiCompat,
-                "https://compat.example/v1",
-                "gen-vid",
-                MediaModality::Video,
-                br#"{"task_id":"vid-2"}"#,
-                "vid-2",
-                "https://compat.example/v1/videos/generations/vid-2",
-            ),
-            (
-                MediaProviderAdapter::Openai,
-                "https://api.openai.example/v1",
-                "music-1",
-                MediaModality::Music,
-                br#"{"id":"mus-1"}"#,
-                "mus-1",
-                "https://api.openai.example/v1/audio/generations/mus-1",
-            ),
-            (
-                MediaProviderAdapter::GoogleGemini,
-                "https://generativelanguage.googleapis.com/v1beta",
-                "veo-3.1-generate-preview",
-                MediaModality::Video,
-                br#"{"name":"operations/veo-9"}"#,
-                "operations/veo-9",
-                "https://generativelanguage.googleapis.com/v1beta/operations/veo-9?key=test-secret",
-            ),
-            (
-                MediaProviderAdapter::Minimax,
-                "https://api.minimax.cn/v1",
-                "MiniMax-Hailuo-2.3",
-                MediaModality::Video,
-                br#"{"task_id":"mm-h1","base_resp":{"status_code":0}}"#,
-                "mm-h1",
-                "https://api.minimax.cn/v1/query/video_generation?task_id=mm-h1",
-            ),
-            (
-                MediaProviderAdapter::Minimax,
-                "https://api.minimax.cn/v1",
-                "minimax-h3",
-                MediaModality::Video,
-                br#"{"task":{"id":"mm-h3"},"base_resp":{"status_code":0}}"#,
-                "mm-h3",
-                "https://api.minimax.cn/v2/query/video_generation/mm-h3",
-            ),
-            (
-                MediaProviderAdapter::Dashscope,
-                "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                "wan2.6-t2v",
-                MediaModality::Video,
-                br#"{"output":{"task_id":"ds-1"}}"#,
-                "ds-1",
-                "https://dashscope.aliyuncs.com/api/v1/tasks/ds-1",
-            ),
-            (
-                MediaProviderAdapter::Dashscope,
-                "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                "qwen-image",
-                MediaModality::Image,
-                br#"{"output":{"task_id":"ds-img"}}"#,
-                "ds-img",
-                "https://dashscope.aliyuncs.com/api/v1/tasks/ds-img",
-            ),
-            (
-                MediaProviderAdapter::VolcengineArk,
-                "https://ark.example/api/v3",
-                "seedance-2-0",
-                MediaModality::Video,
-                br#"{"id":"ark-1"}"#,
-                "ark-1",
-                "https://ark.example/api/v3/contents/generations/tasks/ark-1",
-            ),
-            (
-                MediaProviderAdapter::Kling,
-                "https://kling.example/v1",
-                "kling-v3",
-                MediaModality::Image,
-                br#"{"data":{"id":"kl-img"}}"#,
-                "kl-img",
-                "https://kling.example/v1/images/generations/kl-img",
-            ),
-            (
-                MediaProviderAdapter::Kling,
-                "https://kling.example/v1",
-                "kling-v3",
-                MediaModality::Video,
-                br#"{"data":{"task_id":"kl-vid"}}"#,
-                "kl-vid",
-                "https://kling.example/v1/tasks?task_ids=kl-vid",
-            ),
-            (
-                MediaProviderAdapter::Suno,
-                "https://suno.example/v1",
-                "suno-v4.5",
-                MediaModality::Music,
-                br#"{"clips":[{"id":"sn-1"}]}"#,
-                "sn-1",
-                "https://suno.example/v1/feed?ids=sn-1",
-            ),
-            (
-                MediaProviderAdapter::Openrouter,
-                "https://openrouter.example/api/v1",
-                "or-video",
-                MediaModality::Video,
-                br#"{"id":"or-v1"}"#,
-                "or-v1",
-                "https://openrouter.example/api/v1/videos/generations/or-v1",
-            ),
-            (
-                MediaProviderAdapter::Runway,
-                "https://api.dev.runwayml.com/v1",
-                "gen4_turbo",
-                MediaModality::Video,
-                br#"{"id":"rw-1"}"#,
-                "rw-1",
-                "https://api.dev.runwayml.com/v1/tasks/rw-1",
-            ),
-            (
-                MediaProviderAdapter::Xai,
-                "https://api.x.ai/v1",
-                "grok-imagine-video",
-                MediaModality::Video,
-                br#"{"request_id":"xai-1"}"#,
-                "xai-1",
-                "https://api.x.ai/v1/videos/xai-1",
-            ),
-            (
-                MediaProviderAdapter::Pixverse,
-                "https://pixverse.example",
-                "v4.5",
-                MediaModality::Video,
-                br#"{"ErrCode":0,"Resp":{"video_id":7788}}"#,
-                "7788",
-                "https://pixverse.example/openapi/v2/video/result/7788",
-            ),
-        ];
-
-        for (kind, base, wire, modality, body, expected_tid, expected_url) in cases {
-            let adapter = adapter_for(kind);
-            let c = ctx(base, wire, "prov", false);
-            let req = submit_req(modality, "test prompt", json!({}));
-            let submit = adapter.parse_submit(&c, &req, 200, body).unwrap();
-            let AdapterSubmitOutcome::AsyncJob {
-                provider_task_id,
-                poll_request,
-                ..
-            } = submit
-            else {
-                panic!("expected AsyncJob for {kind:?}/{modality:?}");
-            };
-            assert_eq!(provider_task_id, expected_tid);
-            assert_eq!(poll_request.url, expected_url);
-            assert_eq!(
-                adapter.prepare_poll(&c, modality, &provider_task_id),
-                Some(poll_request),
-                "prepare_poll drifted from parse_submit for {kind:?}/{modality:?}"
-            );
-            assert_eq!(adapter.prepare_poll(&c, modality, "   "), None);
-        }
-
-        // Sync-only modalities return None from prepare_poll.
-        let gemini = adapter_for(MediaProviderAdapter::GoogleGemini);
-        let gc = ctx(
-            "https://generativelanguage.googleapis.com/v1beta",
-            "gemini-img",
-            "google",
-            false,
-        );
-        assert_eq!(
-            gemini.prepare_poll(&gc, MediaModality::Image, "resp-1"),
-            None
-        );
-        let or = adapter_for(MediaProviderAdapter::Openrouter);
-        let oc = ctx("https://openrouter.example/api/v1", "lyria", "or", false);
-        assert_eq!(or.prepare_poll(&oc, MediaModality::Music, "or-1"), None);
-
-        // Verified upstream cancel endpoints reuse prepare_poll URL/header templates.
-        let ds_cancel = adapter_for(MediaProviderAdapter::Dashscope)
-            .prepare_cancel(
-                &ctx(
-                    "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                    "wan",
-                    "ds",
-                    false,
-                ),
-                "t-1",
-            )
-            .unwrap();
-        assert_eq!(ds_cancel.method, "POST");
-        assert_eq!(
-            ds_cancel.url,
-            "https://dashscope.aliyuncs.com/api/v1/tasks/t-1/cancel"
-        );
-
-        let ark_cancel = adapter_for(MediaProviderAdapter::VolcengineArk)
-            .prepare_cancel(
-                &ctx("https://ark.example/api/v3", "seedance", "ark", false),
-                "t-2",
-            )
-            .unwrap();
-        assert_eq!(ark_cancel.method, "DELETE");
-        assert_eq!(
-            ark_cancel.url,
-            "https://ark.example/api/v3/contents/generations/tasks/t-2"
-        );
-
-        let rw_cancel = adapter_for(MediaProviderAdapter::Runway)
-            .prepare_cancel(
-                &ctx("https://api.dev.runwayml.com/v1", "gen4", "rw", false),
-                "t-3",
-            )
-            .unwrap();
-        assert_eq!(rw_cancel.method, "DELETE");
-        assert_eq!(rw_cancel.url, "https://api.dev.runwayml.com/v1/tasks/t-3");
-        assert!(rw_cancel
-            .headers
-            .iter()
-            .any(|(k, v)| k == "X-Runway-Version" && v == "2024-11-06"));
-    }
-
-    #[test]
-    fn resolved_media_inputs_defaults_and_deserializes_legacy_payloads() {
-        let legacy: ResolvedMediaInputs =
-            serde_json::from_value(json!({"reference_image_uris": ["data:image/png;base64,AA=="]}))
-                .unwrap();
-        assert_eq!(legacy.reference_image_uris.len(), 1);
-        assert!(legacy.source_audio_uris.is_empty());
-        assert!(legacy.source_video_uris.is_empty());
-    }
-}
+#[path = "adapters_tests.rs"]
+mod tests;

@@ -17,7 +17,10 @@ use crate::html::tree::{Attr, Data, Dom, StrKind, ROOT};
 use crate::pyre::{collapse_runs, starts_with_ci, strip, word_boundary};
 use crate::pyurl;
 use crate::safety::{is_bot_extracted_text, is_bot_protection_html, looks_like_login_wall};
-use crate::vertical_parsers::{decode_bing_redirect_url, unwrap_ddg_url, EngineRow};
+
+#[path = "readability_serp.rs"]
+mod serp;
+pub use serp::{parse_bing_html, parse_brave_html, parse_ddg_html, parse_yahoo_japan_html};
 
 /// Extract the declared character encoding from a Content-Type header.
 pub fn parse_charset_from_ct(ct: &str) -> Option<String> {
@@ -253,67 +256,80 @@ fn escape_text(s: &str) -> String {
     out
 }
 
-fn serialize_node(dom: &Dom, id: usize, out: &mut String) {
-    match &dom.nodes[id].data {
-        Data::Str { kind, text } => match kind {
-            StrKind::Comment => {
-                out.push_str("<!--");
-                out.push_str(text);
-                out.push_str("-->");
-            }
-            StrKind::Doctype => {
-                out.push_str("<!DOCTYPE ");
-                out.push_str(text);
+enum SerializeStep<'a> {
+    Enter(usize),
+    Close(&'a str),
+}
+
+fn serialize_node(dom: &Dom, root: usize, out: &mut String) {
+    let mut stack = vec![SerializeStep::Enter(root)];
+    while let Some(step) = stack.pop() {
+        match step {
+            SerializeStep::Close(name) => {
+                out.push_str("</");
+                out.push_str(name);
                 out.push('>');
             }
-            StrKind::Script | StrKind::Stylesheet => out.push_str(text),
-            StrKind::CData => {
-                out.push_str("<![CDATA[");
-                out.push_str(text);
-                out.push_str("]]>");
-            }
-            StrKind::Declaration => {
-                out.push_str("<!");
-                out.push_str(text);
-                out.push('>');
-            }
-            StrKind::ProcessingInstruction => {
-                out.push_str("<?");
-                out.push_str(text);
-                out.push('>');
-            }
-            _ => out.push_str(&escape_text(text)),
-        },
-        Data::Element { name, attrs } => {
-            if name == "[document]" {
-                for &child in &dom.nodes[id].children {
-                    serialize_node(dom, child, out);
+            SerializeStep::Enter(id) => match &dom.nodes[id].data {
+                Data::Str { kind, text } => match kind {
+                    StrKind::Comment => {
+                        out.push_str("<!--");
+                        out.push_str(text);
+                        out.push_str("-->");
+                    }
+                    StrKind::Doctype => {
+                        out.push_str("<!DOCTYPE ");
+                        out.push_str(text);
+                        out.push('>');
+                    }
+                    StrKind::Script | StrKind::Stylesheet => out.push_str(text),
+                    StrKind::CData => {
+                        out.push_str("<![CDATA[");
+                        out.push_str(text);
+                        out.push_str("]]>");
+                    }
+                    StrKind::Declaration => {
+                        out.push_str("<!");
+                        out.push_str(text);
+                        out.push('>');
+                    }
+                    StrKind::ProcessingInstruction => {
+                        out.push_str("<?");
+                        out.push_str(text);
+                        out.push('>');
+                    }
+                    _ => out.push_str(&escape_text(text)),
+                },
+                Data::Element { name, attrs } => {
+                    if name == "[document]" {
+                        for &child in dom.nodes[id].children.iter().rev() {
+                            stack.push(SerializeStep::Enter(child));
+                        }
+                        continue;
+                    }
+                    out.push('<');
+                    out.push_str(name);
+                    for (k, v) in attrs {
+                        out.push(' ');
+                        out.push_str(k);
+                        let val = match v {
+                            Attr::One(s) => s.clone(),
+                            Attr::List(xs) => xs.join(" "),
+                        };
+                        out.push_str("=\"");
+                        out.push_str(&escape_attr(&val));
+                        out.push('"');
+                    }
+                    out.push('>');
+                    if VOID_TAGS.contains(&name.as_str()) {
+                        continue;
+                    }
+                    stack.push(SerializeStep::Close(name.as_str()));
+                    for &child in dom.nodes[id].children.iter().rev() {
+                        stack.push(SerializeStep::Enter(child));
+                    }
                 }
-                return;
-            }
-            out.push('<');
-            out.push_str(name);
-            for (k, v) in attrs {
-                out.push(' ');
-                out.push_str(k);
-                let val = match v {
-                    Attr::One(s) => s.clone(),
-                    Attr::List(xs) => xs.join(" "),
-                };
-                out.push_str("=\"");
-                out.push_str(&escape_attr(&val));
-                out.push('"');
-            }
-            out.push('>');
-            if VOID_TAGS.contains(&name.as_str()) {
-                return;
-            }
-            for &child in &dom.nodes[id].children {
-                serialize_node(dom, child, out);
-            }
-            out.push_str("</");
-            out.push_str(name);
-            out.push('>');
+            },
         }
     }
 }
@@ -1574,62 +1590,119 @@ pub fn extract_metadata(html: &str) -> PageMetadata {
     meta
 }
 
-fn score_readability_container(dom: &Dom, id: usize) -> f64 {
-    let text = dom.get_text(id, " ", true);
-    let char_len = text.chars().count();
+#[derive(Default, Clone, Copy)]
+struct SubtreeMetrics {
+    text_chars: usize,
+    text_pieces: usize,
+    punct: usize,
+    link_chars: usize,
+    p_count: usize,
+    code_count: usize,
+    table_count: usize,
+}
+
+impl SubtreeMetrics {
+    fn spaced_char_len(self) -> usize {
+        self.text_chars + self.text_pieces.saturating_sub(1)
+    }
+}
+
+fn score_subtree_metrics(tag: &str, m: SubtreeMetrics) -> f64 {
+    let char_len = m.spaced_char_len();
     if char_len < 40 {
         return 0.0;
     }
-    let link_chars: usize = dom
-        .find_all_named(id, "a")
-        .into_iter()
-        .map(|a| dom.get_text(a, " ", true).chars().count())
-        .sum();
-    let link_density = (link_chars as f64) / (char_len.max(1) as f64);
-    let p_count = dom.find_all_named(id, "p").len();
-    let code_count = dom.find_all_named(id, "pre").len();
-    let table_count = dom.find_all_named(id, "table").len();
-    let punct = text
-        .chars()
-        .filter(|&c| matches!(c, '.' | ',' | ';' | '。' | '，' | '；'))
-        .count();
-    let tag_bonus = match dom.name(id).unwrap_or("") {
+    let link_density = (m.link_chars as f64) / (char_len.max(1) as f64);
+    let tag_bonus = match tag {
         "main" => 1.35,
         "article" => 1.25,
         "section" => 1.05,
         _ => 1.0,
     };
     let raw = (char_len as f64) * 0.25
-        + (p_count as f64) * 25.0
-        + (code_count as f64) * 40.0
-        + (table_count as f64) * 35.0
-        + (punct as f64) * 3.0;
+        + (m.p_count as f64) * 25.0
+        + (m.code_count as f64) * 40.0
+        + (m.table_count as f64) * 35.0
+        + (m.punct as f64) * 3.0;
     raw * tag_bonus * (1.0 - (link_density * 0.8).min(0.85))
 }
 
 fn select_primary_content_node(dom: &Dom) -> usize {
+    // Compute subtree metrics once in O(N) iterative post-order.
+    let mut preorder = Vec::with_capacity(dom.nodes.len());
+    let mut stack = vec![ROOT];
+    while let Some(node) = stack.pop() {
+        preorder.push(node);
+        for &child in dom.nodes[node].children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    let mut metrics = vec![SubtreeMetrics::default(); dom.nodes.len()];
+    for &id in preorder.iter().rev() {
+        match &dom.nodes[id].data {
+            Data::Str { kind, text } => {
+                if matches!(kind, StrKind::Text | StrKind::CData) {
+                    let trimmed = text.trim_matches(chars::is_space);
+                    if !trimmed.is_empty() {
+                        metrics[id] = SubtreeMetrics {
+                            text_chars: trimmed.chars().count(),
+                            text_pieces: 1,
+                            punct: trimmed
+                                .chars()
+                                .filter(|&c| matches!(c, '.' | ',' | ';' | '。' | '，' | '；'))
+                                .count(),
+                            ..SubtreeMetrics::default()
+                        };
+                    }
+                }
+            }
+            Data::Element { .. } => {
+                let mut m = SubtreeMetrics::default();
+                for &child in &dom.nodes[id].children {
+                    let cm = metrics[child];
+                    m.text_chars += cm.text_chars;
+                    m.text_pieces += cm.text_pieces;
+                    m.punct += cm.punct;
+                    m.link_chars += cm.link_chars;
+                    m.p_count += cm.p_count;
+                    m.code_count += cm.code_count;
+                    m.table_count += cm.table_count;
+                    match dom.name(child) {
+                        Some("a") => m.link_chars += cm.spaced_char_len(),
+                        Some("p") => m.p_count += 1,
+                        Some("pre") => m.code_count += 1,
+                        Some("table") => m.table_count += 1,
+                        _ => {}
+                    }
+                }
+                metrics[id] = m;
+            }
+        }
+    }
+
     if let Some(m) = dom.find_named(ROOT, "main") {
-        if dom.get_text(m, "", true).chars().count() > 50 {
+        if metrics[m].text_chars > 50 {
             return m;
         }
     }
-    for n in dom.descendants(ROOT) {
+    for &n in preorder.iter().skip(1) {
         if dom.is_element(n)
             && dom.attr_str(n, "role").as_deref() == Some("main")
-            && dom.get_text(n, "", true).chars().count() > 50
+            && metrics[n].text_chars > 50
         {
             return n;
         }
     }
     // Score article / section / div candidates; prefer <article> when single high-density block.
     let mut best_id = dom.find_named(ROOT, "body").unwrap_or(ROOT);
-    let mut best_score = score_readability_container(dom, best_id) * 0.85;
-    for n in dom.descendants(ROOT) {
+    let mut best_score =
+        score_subtree_metrics(dom.name(best_id).unwrap_or(""), metrics[best_id]) * 0.85;
+    for &n in preorder.iter().skip(1) {
         let Some(tag) = dom.name(n) else { continue };
         if !matches!(tag, "article" | "section" | "div") {
             continue;
         }
-        let score = score_readability_container(dom, n);
+        let score = score_subtree_metrics(tag, metrics[n]);
         if score > best_score {
             best_score = score;
             best_id = n;
@@ -1638,53 +1711,24 @@ fn select_primary_content_node(dom: &Dom) -> usize {
     best_id
 }
 
-fn render_inline_md(dom: &Dom, id: usize, base_url: &str, out: &mut String) {
-    match &dom.nodes[id].data {
-        Data::Str { kind, text } => {
-            if !matches!(kind, StrKind::Text | StrKind::CData) {
-                return;
-            }
-            let collapsed = collapse_inline_ws(text);
-            if !collapsed.is_empty() {
-                if !out.is_empty()
-                    && !out.ends_with([' ', '\n', '(', '[', '`', '*', '_'])
-                    && !collapsed.starts_with([
-                        ' ', '.', ',', ';', ':', '!', '?', ')', ']', '。', '，', '、',
-                    ])
-                    && text.starts_with(char::is_whitespace)
-                {
-                    out.push(' ');
-                }
-                out.push_str(&collapsed);
-            } else if !text.is_empty() && !out.is_empty() && !out.ends_with([' ', '\n']) {
-                out.push(' ');
-            }
-        }
-        Data::Element { name, .. } => match name.as_str() {
-            "br" => out.push('\n'),
-            "code" => {
-                let inner = dom.get_text(id, "", false);
-                let trimmed = inner.trim();
-                if !trimmed.is_empty() {
-                    if trimmed.contains('`') {
-                        out.push_str("`` ");
-                        out.push_str(trimmed);
-                        out.push_str(" ``");
-                    } else {
-                        out.push('`');
-                        out.push_str(trimmed);
-                        out.push('`');
-                    }
-                }
-            }
-            "a" => {
-                let mut inner = String::new();
-                for &c in &dom.nodes[id].children {
-                    render_inline_md(dom, c, base_url, &mut inner);
-                }
+enum InlineStep {
+    Visit(usize),
+    FinishLink(usize),
+    FinishStrong,
+    FinishEm,
+}
+
+fn render_inline_md(dom: &Dom, root: usize, base_url: &str, out: &mut String) {
+    let mut bufs: Vec<String> = Vec::new();
+    let mut stack: Vec<InlineStep> = vec![InlineStep::Visit(root)];
+    while let Some(step) = stack.pop() {
+        match step {
+            InlineStep::FinishLink(id) => {
+                let Some(inner) = bufs.pop() else { continue };
+                let target = bufs.last_mut().unwrap_or(out);
                 let label = inner.trim();
                 if label.is_empty() {
-                    return;
+                    continue;
                 }
                 let href = dom.attr_str(id, "href").unwrap_or_default();
                 let href = href.trim();
@@ -1702,48 +1746,110 @@ fn render_inline_md(dom: &Dom, id: usize, base_url: &str, out: &mut String) {
                     } else {
                         href.to_string()
                     };
-                    if !out.is_empty() && !out.ends_with([' ', '\n', '(', '[']) {
-                        out.push(' ');
+                    if !target.is_empty() && !target.ends_with([' ', '\n', '(', '[']) {
+                        target.push(' ');
                     }
-                    out.push('[');
-                    out.push_str(label);
-                    out.push_str("](");
-                    out.push_str(&resolved);
-                    out.push(')');
+                    target.push('[');
+                    target.push_str(label);
+                    target.push_str("](");
+                    target.push_str(&resolved);
+                    target.push(')');
                 } else {
-                    out.push_str(label);
+                    target.push_str(label);
                 }
             }
-            "strong" | "b" => {
-                let mut inner = String::new();
-                for &c in &dom.nodes[id].children {
-                    render_inline_md(dom, c, base_url, &mut inner);
-                }
+            InlineStep::FinishStrong => {
+                let Some(inner) = bufs.pop() else { continue };
+                let target = bufs.last_mut().unwrap_or(out);
                 let t = inner.trim();
                 if !t.is_empty() {
-                    out.push_str("**");
-                    out.push_str(t);
-                    out.push_str("**");
+                    target.push_str("**");
+                    target.push_str(t);
+                    target.push_str("**");
                 }
             }
-            "em" | "i" => {
-                let mut inner = String::new();
-                for &c in &dom.nodes[id].children {
-                    render_inline_md(dom, c, base_url, &mut inner);
-                }
+            InlineStep::FinishEm => {
+                let Some(inner) = bufs.pop() else { continue };
+                let target = bufs.last_mut().unwrap_or(out);
                 let t = inner.trim();
                 if !t.is_empty() {
-                    out.push('*');
-                    out.push_str(t);
-                    out.push('*');
+                    target.push('*');
+                    target.push_str(t);
+                    target.push('*');
                 }
             }
-            _ => {
-                for &c in &dom.nodes[id].children {
-                    render_inline_md(dom, c, base_url, out);
+            InlineStep::Visit(id) => match &dom.nodes[id].data {
+                Data::Str { kind, text } => {
+                    if !matches!(kind, StrKind::Text | StrKind::CData) {
+                        continue;
+                    }
+                    let target = bufs.last_mut().unwrap_or(out);
+                    let collapsed = collapse_inline_ws(text);
+                    if !collapsed.is_empty() {
+                        if !target.is_empty()
+                            && !target.ends_with([' ', '\n', '(', '[', '`', '*', '_'])
+                            && !collapsed.starts_with([
+                                ' ', '.', ',', ';', ':', '!', '?', ')', ']', '。', '，', '、',
+                            ])
+                            && text.starts_with(char::is_whitespace)
+                        {
+                            target.push(' ');
+                        }
+                        target.push_str(&collapsed);
+                    } else if !text.is_empty()
+                        && !target.is_empty()
+                        && !target.ends_with([' ', '\n'])
+                    {
+                        target.push(' ');
+                    }
                 }
-            }
-        },
+                Data::Element { name, .. } => match name.as_str() {
+                    "br" => bufs.last_mut().unwrap_or(out).push('\n'),
+                    "code" => {
+                        let target = bufs.last_mut().unwrap_or(out);
+                        let inner = dom.get_text(id, "", false);
+                        let trimmed = inner.trim();
+                        if !trimmed.is_empty() {
+                            if trimmed.contains('`') {
+                                target.push_str("`` ");
+                                target.push_str(trimmed);
+                                target.push_str(" ``");
+                            } else {
+                                target.push('`');
+                                target.push_str(trimmed);
+                                target.push('`');
+                            }
+                        }
+                    }
+                    "a" => {
+                        bufs.push(String::new());
+                        stack.push(InlineStep::FinishLink(id));
+                        for &c in dom.nodes[id].children.iter().rev() {
+                            stack.push(InlineStep::Visit(c));
+                        }
+                    }
+                    "strong" | "b" => {
+                        bufs.push(String::new());
+                        stack.push(InlineStep::FinishStrong);
+                        for &c in dom.nodes[id].children.iter().rev() {
+                            stack.push(InlineStep::Visit(c));
+                        }
+                    }
+                    "em" | "i" => {
+                        bufs.push(String::new());
+                        stack.push(InlineStep::FinishEm);
+                        for &c in dom.nodes[id].children.iter().rev() {
+                            stack.push(InlineStep::Visit(c));
+                        }
+                    }
+                    _ => {
+                        for &c in dom.nodes[id].children.iter().rev() {
+                            stack.push(InlineStep::Visit(c));
+                        }
+                    }
+                },
+            },
+        }
     }
 }
 
@@ -1883,59 +1989,24 @@ fn render_table_md(dom: &Dom, table: usize) -> String {
     lines.join("\n")
 }
 
-fn render_block_md(dom: &Dom, id: usize, base_url: &str, blocks: &mut Vec<String>) {
-    match &dom.nodes[id].data {
-        Data::Str { kind, text } => {
-            if matches!(kind, StrKind::Text | StrKind::CData) {
-                let t = collapse_runs(text);
-                if !t.is_empty() {
-                    blocks.push(t);
-                }
-            }
-        }
-        Data::Element { name, .. } => match name.as_str() {
-            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                let level = heading_level(name).unwrap_or(1) as usize;
-                let mut inner = String::new();
-                for &c in &dom.nodes[id].children {
-                    render_inline_md(dom, c, base_url, &mut inner);
-                }
-                let t = inner.trim();
-                if !t.is_empty() {
-                    blocks.push(format!("{} {t}", "#".repeat(level)));
-                }
-            }
-            "pre" => {
-                let block = fenced_code_block(&dom.get_text(id, "", false));
-                if !block.is_empty() {
-                    blocks.push(block);
-                }
-            }
-            "table" => {
-                let tbl = render_table_md(dom, id);
-                if !tbl.is_empty() {
-                    blocks.push(tbl);
-                }
-            }
-            "p" | "dt" | "dd" => {
-                let mut inner = String::new();
-                for &c in &dom.nodes[id].children {
-                    render_inline_md(dom, c, base_url, &mut inner);
-                }
-                let t = inner.trim();
-                if !t.is_empty() {
-                    if name == "dt" {
-                        blocks.push(format!("**{t}**"));
-                    } else {
-                        blocks.push(t.to_string());
-                    }
-                }
-            }
-            "blockquote" => {
-                let mut sub = Vec::new();
-                for &c in &dom.nodes[id].children {
-                    render_block_md(dom, c, base_url, &mut sub);
-                }
+enum BlockStep {
+    Visit(usize),
+    FinishBlockquote,
+    VisitListItem { li: usize, ordered: bool },
+    FinishListItemBlock { ordered: bool },
+    FinishList,
+}
+
+fn render_block_md(dom: &Dom, root: usize, base_url: &str, blocks: &mut Vec<String>) {
+    let mut block_bufs: Vec<Vec<String>> = Vec::new();
+    let mut list_stack: Vec<(Vec<String>, usize)> = Vec::new();
+    let mut stack: Vec<BlockStep> = vec![BlockStep::Visit(root)];
+    while let Some(step) = stack.pop() {
+        match step {
+            BlockStep::FinishBlockquote => {
+                let Some(sub) = block_bufs.pop() else {
+                    continue;
+                };
                 if !sub.is_empty() {
                     let quoted = sub
                         .join("\n")
@@ -1943,102 +2014,182 @@ fn render_block_md(dom: &Dom, id: usize, base_url: &str, blocks: &mut Vec<String
                         .map(|l| format!("> {l}"))
                         .collect::<Vec<_>>()
                         .join("\n");
-                    blocks.push(quoted);
+                    block_bufs.last_mut().unwrap_or(blocks).push(quoted);
                 }
             }
-            "ul" | "ol" => {
-                let ordered = name == "ol";
-                let mut item_lines = Vec::new();
-                let mut idx = 1usize;
-                for &child in &dom.nodes[id].children {
-                    if dom.name(child) != Some("li") {
-                        continue;
+            BlockStep::VisitListItem { li, ordered } => {
+                if dom.find_named(li, "pre").is_some() {
+                    block_bufs.push(Vec::new());
+                    stack.push(BlockStep::FinishListItemBlock { ordered });
+                    for &c in dom.nodes[li].children.iter().rev() {
+                        stack.push(BlockStep::Visit(c));
                     }
-                    // Preserve nested <pre> inside <li>
-                    let has_pre = !dom.find_all_named(child, "pre").is_empty();
-                    if has_pre {
-                        let mut sub = Vec::new();
-                        for &c in &dom.nodes[child].children {
-                            render_block_md(dom, c, base_url, &mut sub);
-                        }
-                        if !sub.is_empty() {
-                            let prefix = if ordered {
-                                format!("{idx}. ")
-                            } else {
-                                "- ".to_string()
-                            };
-                            item_lines.push(format!("{prefix}{}", sub[0]));
-                            for extra in &sub[1..] {
-                                item_lines.push(extra.clone());
-                            }
-                            idx += 1;
-                        }
-                    } else {
-                        let mut inner = String::new();
-                        for &c in &dom.nodes[child].children {
-                            render_inline_md(dom, c, base_url, &mut inner);
-                        }
-                        let t = inner.trim();
-                        if !t.is_empty() {
+                } else {
+                    let mut inner = String::new();
+                    for &c in &dom.nodes[li].children {
+                        render_inline_md(dom, c, base_url, &mut inner);
+                    }
+                    let t = inner.trim();
+                    if !t.is_empty() {
+                        if let Some((item_lines, idx)) = list_stack.last_mut() {
                             let prefix = if ordered {
                                 format!("{idx}. ")
                             } else {
                                 "- ".to_string()
                             };
                             item_lines.push(format!("{prefix}{t}"));
-                            idx += 1;
+                            *idx += 1;
                         }
                     }
                 }
+            }
+            BlockStep::FinishListItemBlock { ordered } => {
+                let Some(sub) = block_bufs.pop() else {
+                    continue;
+                };
+                if !sub.is_empty() {
+                    if let Some((item_lines, idx)) = list_stack.last_mut() {
+                        let prefix = if ordered {
+                            format!("{idx}. ")
+                        } else {
+                            "- ".to_string()
+                        };
+                        item_lines.push(format!("{prefix}{}", sub[0]));
+                        for extra in &sub[1..] {
+                            item_lines.push(extra.clone());
+                        }
+                        *idx += 1;
+                    }
+                }
+            }
+            BlockStep::FinishList => {
+                let Some((item_lines, _)) = list_stack.pop() else {
+                    continue;
+                };
                 if !item_lines.is_empty() {
-                    blocks.push(item_lines.join("\n"));
+                    block_bufs
+                        .last_mut()
+                        .unwrap_or(blocks)
+                        .push(item_lines.join("\n"));
                 }
             }
-            "hr" => blocks.push("---".to_string()),
-            _ => {
-                // Check if element has block children or purely inline content.
-                let has_block_child = dom.nodes[id].children.iter().any(|&c| {
-                    dom.name(c).is_some_and(|n| {
-                        matches!(
-                            n,
-                            "div"
-                                | "section"
-                                | "article"
-                                | "main"
-                                | "p"
-                                | "h1"
-                                | "h2"
-                                | "h3"
-                                | "h4"
-                                | "h5"
-                                | "h6"
-                                | "ul"
-                                | "ol"
-                                | "dl"
-                                | "pre"
-                                | "table"
-                                | "blockquote"
-                                | "details"
-                                | "figure"
-                        )
-                    })
-                });
-                if has_block_child {
-                    for &c in &dom.nodes[id].children {
-                        render_block_md(dom, c, base_url, blocks);
-                    }
-                } else {
-                    let mut inner = String::new();
-                    for &c in &dom.nodes[id].children {
-                        render_inline_md(dom, c, base_url, &mut inner);
-                    }
-                    let t = inner.trim();
-                    if !t.is_empty() {
-                        blocks.push(t.to_string());
+            BlockStep::Visit(id) => match &dom.nodes[id].data {
+                Data::Str { kind, text } => {
+                    if matches!(kind, StrKind::Text | StrKind::CData) {
+                        let t = collapse_runs(text);
+                        if !t.is_empty() {
+                            block_bufs.last_mut().unwrap_or(blocks).push(t);
+                        }
                     }
                 }
-            }
-        },
+                Data::Element { name, .. } => match name.as_str() {
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        let level = heading_level(name).unwrap_or(1) as usize;
+                        let mut inner = String::new();
+                        for &c in &dom.nodes[id].children {
+                            render_inline_md(dom, c, base_url, &mut inner);
+                        }
+                        let t = inner.trim();
+                        if !t.is_empty() {
+                            block_bufs
+                                .last_mut()
+                                .unwrap_or(blocks)
+                                .push(format!("{} {t}", "#".repeat(level)));
+                        }
+                    }
+                    "pre" => {
+                        let block = fenced_code_block(&dom.get_text(id, "", false));
+                        if !block.is_empty() {
+                            block_bufs.last_mut().unwrap_or(blocks).push(block);
+                        }
+                    }
+                    "table" => {
+                        let tbl = render_table_md(dom, id);
+                        if !tbl.is_empty() {
+                            block_bufs.last_mut().unwrap_or(blocks).push(tbl);
+                        }
+                    }
+                    "p" | "dt" | "dd" => {
+                        let mut inner = String::new();
+                        for &c in &dom.nodes[id].children {
+                            render_inline_md(dom, c, base_url, &mut inner);
+                        }
+                        let t = inner.trim();
+                        if !t.is_empty() {
+                            let rendered = if name == "dt" {
+                                format!("**{t}**")
+                            } else {
+                                t.to_string()
+                            };
+                            block_bufs.last_mut().unwrap_or(blocks).push(rendered);
+                        }
+                    }
+                    "blockquote" => {
+                        block_bufs.push(Vec::new());
+                        stack.push(BlockStep::FinishBlockquote);
+                        for &c in dom.nodes[id].children.iter().rev() {
+                            stack.push(BlockStep::Visit(c));
+                        }
+                    }
+                    "ul" | "ol" => {
+                        let ordered = name == "ol";
+                        list_stack.push((Vec::new(), 1));
+                        stack.push(BlockStep::FinishList);
+                        for &child in dom.nodes[id].children.iter().rev() {
+                            if dom.name(child) == Some("li") {
+                                stack.push(BlockStep::VisitListItem { li: child, ordered });
+                            }
+                        }
+                    }
+                    "hr" => block_bufs
+                        .last_mut()
+                        .unwrap_or(blocks)
+                        .push("---".to_string()),
+                    _ => {
+                        let has_block_child = dom.nodes[id].children.iter().any(|&c| {
+                            dom.name(c).is_some_and(|n| {
+                                matches!(
+                                    n,
+                                    "div"
+                                        | "section"
+                                        | "article"
+                                        | "main"
+                                        | "p"
+                                        | "h1"
+                                        | "h2"
+                                        | "h3"
+                                        | "h4"
+                                        | "h5"
+                                        | "h6"
+                                        | "ul"
+                                        | "ol"
+                                        | "dl"
+                                        | "pre"
+                                        | "table"
+                                        | "blockquote"
+                                        | "details"
+                                        | "figure"
+                                )
+                            })
+                        });
+                        if has_block_child {
+                            for &c in dom.nodes[id].children.iter().rev() {
+                                stack.push(BlockStep::Visit(c));
+                            }
+                        } else {
+                            let mut inner = String::new();
+                            for &c in &dom.nodes[id].children {
+                                render_inline_md(dom, c, base_url, &mut inner);
+                            }
+                            let t = inner.trim();
+                            if !t.is_empty() {
+                                block_bufs.last_mut().unwrap_or(blocks).push(t.to_string());
+                            }
+                        }
+                    }
+                },
+            },
+        }
     }
 }
 
@@ -2174,414 +2325,6 @@ pub fn extract_readable_document(
     }
 }
 
-// ═══════════════════════════════════════════════════════
-//  HTML SERP Parsers (Bing, DuckDuckGo HTML/Lite, Brave)
-// ═══════════════════════════════════════════════════════
-
-fn clean_serp_text(s: &str) -> String {
-    collapse_runs(s)
-}
-
-fn make_serp_row(title: &str, snippet: &str, url: &str, source: &str) -> EngineRow {
-    let t = clean_serp_text(title);
-    let s = clean_serp_text(snippet);
-    let t_trunc: String = t.chars().take(200).collect();
-    let s_trunc: String = s.chars().take(500).collect();
-    EngineRow {
-        title: t_trunc,
-        snippet: s_trunc,
-        url: url.trim().to_string(),
-        source: source.to_string(),
-        full_content: String::new(),
-        published_date: String::new(),
-        upstream_engines: Vec::new(),
-        engine_count: 0,
-    }
-}
-
-/// Pure-Rust port of `search/engines/bing:parse_bing_html_text`.
-pub fn parse_yahoo_japan_html(html: &str, max_results: usize) -> Result<Vec<EngineRow>, String> {
-    let dom = parse(html);
-    let web = dom
-        .descendants(ROOT)
-        .into_iter()
-        .find(|&node| dom.attr_str(node, "id").as_deref() == Some("web"))
-        .ok_or("Yahoo Japan response lacks the web results section")?;
-    let Some(list) = dom.find_named(web, "ol") else {
-        return Ok(Vec::new());
-    };
-    Ok(dom.nodes[list]
-        .children
-        .iter()
-        .copied()
-        .filter(|&row| dom.name(row) == Some("li"))
-        .filter_map(|row| {
-            let anchor = dom.find_named(row, "a")?;
-            let href = dom.attr_str(anchor, "href")?;
-            let url = crate::pyurl::urlsplit(&href, "").ok()?;
-            if !matches!(url.scheme.as_str(), "http" | "https")
-                || crate::pyurl::hostname(&url.netloc).is_none()
-                || url.netloc.contains('@')
-            {
-                return None;
-            }
-            let title = collapse_runs(&dom.get_text(anchor, " ", true));
-            if title.is_empty() {
-                return None;
-            }
-            let snippet = dom.nodes[row]
-                .children
-                .iter()
-                .find(|&&node| dom.name(node) == Some("div"))
-                .map(|&node| collapse_runs(&dom.get_text(node, " ", true)))
-                .unwrap_or_default();
-            Some(EngineRow {
-                title,
-                snippet,
-                url: href,
-                source: "Yahoo Japan".into(),
-                ..Default::default()
-            })
-        })
-        .take(max_results)
-        .collect())
-}
-
-pub fn parse_bing_html(html: &str, max_results: usize, source: &str) -> Vec<EngineRow> {
-    if html.is_empty() || max_results == 0 {
-        return Vec::new();
-    }
-    let dom = parse(html);
-    let mut results = Vec::new();
-    for li in dom.find_all_named(ROOT, "li") {
-        if !has_class(&dom, li, "b_algo") {
-            continue;
-        }
-        // Find first `h2` -> `a[href]`
-        let mut link = None;
-        for h2 in dom.find_all_named(li, "h2") {
-            for a in dom.find_all_named(h2, "a") {
-                if dom.attr(a, "href").is_some() {
-                    link = Some(a);
-                    break;
-                }
-            }
-            if link.is_some() {
-                break;
-            }
-        }
-        let Some(a) = link else { continue };
-        let raw_href = dom.attr_str(a, "href").unwrap_or_default();
-        let Some(url) = decode_bing_redirect_url(&raw_href) else {
-            continue;
-        };
-        let Ok(dest) = pyurl::urlsplit(&url, "") else {
-            continue;
-        };
-        if !matches!(dest.scheme.as_str(), "http" | "https")
-            || pyurl::hostname(&dest.netloc).is_none()
-        {
-            continue;
-        }
-        let title = dom.get_text(a, " ", true);
-        let snippet = dom
-            .find_named(li, "p")
-            .map(|p| dom.get_text(p, " ", true))
-            .unwrap_or_default();
-        results.push(make_serp_row(&title, &snippet, &url, source));
-        if results.len() >= max_results {
-            break;
-        }
-    }
-    results
-}
-
-fn find_parent_with_class(dom: &Dom, id: usize, class_name: &str) -> Option<usize> {
-    let mut cur = dom.nodes[id].parent;
-    while let Some(p) = cur {
-        if has_class(dom, p, class_name) {
-            return Some(p);
-        }
-        cur = dom.nodes[p].parent;
-    }
-    None
-}
-
-fn find_descendant_with_class(dom: &Dom, id: usize, class_name: &str) -> Option<usize> {
-    dom.descendants(id)
-        .into_iter()
-        .find(|&n| dom.is_element(n) && has_class(dom, n, class_name))
-}
-
-/// Pure-Rust port of `search/engines/ddg:parse_ddg_html_text`.
-pub fn parse_ddg_html(html: &str, max_results: Option<usize>, source: &str) -> Vec<EngineRow> {
-    if html.is_empty() {
-        return Vec::new();
-    }
-    let dom = parse(html);
-    let mut results = Vec::new();
-    for a in dom.find_all_named(ROOT, "a") {
-        if let Some(cap) = max_results {
-            if results.len() >= cap {
-                break;
-            }
-        }
-        let is_html_link = has_class(&dom, a, "result__a");
-        let is_lite_link = has_class(&dom, a, "result-link");
-        if (!is_html_link && !is_lite_link) || dom.attr(a, "href").is_none() {
-            continue;
-        }
-        let raw_href = dom.attr_str(a, "href").unwrap_or_default();
-        let Some(url) = unwrap_ddg_url(&raw_href) else {
-            continue;
-        };
-        if find_parent_with_class(&dom, a, "result--ad").is_some() {
-            continue;
-        }
-        let title = dom.get_text(a, " ", true);
-        let mut snippet = String::new();
-        if let Some(block) = find_parent_with_class(&dom, a, "result") {
-            if let Some(snip) = find_descendant_with_class(&dom, block, "result__snippet") {
-                snippet = dom.get_text(snip, " ", true);
-            }
-        } else if is_lite_link {
-            if let Some(row) = find_parent_named(&dom, a, &["tr"]) {
-                for sib in next_siblings(&dom, row) {
-                    if dom.name(sib) != Some("tr") {
-                        continue;
-                    }
-                    let has_next_link = dom
-                        .find_all_named(sib, "a")
-                        .into_iter()
-                        .any(|el| has_class(&dom, el, "result-link"));
-                    if has_next_link {
-                        break;
-                    }
-                    if let Some(snip) = find_descendant_with_class(&dom, sib, "result-snippet") {
-                        snippet = dom.get_text(snip, " ", true);
-                        break;
-                    }
-                }
-            }
-        }
-        results.push(make_serp_row(&title, &snippet, &url, source));
-    }
-    results
-}
-
-fn strip_ago_prefix(s: &str) -> &str {
-    // Strip leading `<digits> <word> ago [-–—] `
-    let trimmed = s.trim_start();
-    let bytes = trimmed.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i == 0 {
-        return s;
-    }
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    let w_start = i;
-    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-        i += 1;
-    }
-    if i == w_start {
-        return s;
-    }
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if !trimmed[i..].starts_with("ago") {
-        return s;
-    }
-    let rest = trimmed[i + 3..].trim_start();
-    for dash in ["-", "–", "—"] {
-        if let Some(after) = rest.strip_prefix(dash) {
-            return after.trim_start();
-        }
-    }
-    s
-}
-
-/// Pure-Rust port of `search/engines/brave:_parse_brave`.
-pub fn parse_brave_html(html: &str, max_results: usize) -> Vec<EngineRow> {
-    if html.is_empty() || max_results == 0 {
-        return Vec::new();
-    }
-    let dom = parse(html);
-    let mut results = Vec::new();
-    for block in dom.descendants(ROOT) {
-        if !dom.is_element(block) || dom.attr(block, "data-pos").is_none() {
-            continue;
-        }
-        let link = dom.find_all_named(block, "a").into_iter().find(|&a| {
-            dom.attr_str(a, "href")
-                .is_some_and(|h| h.starts_with("http"))
-        });
-        let Some(a) = link else { continue };
-        let url = dom.attr_str(a, "href").unwrap_or_default();
-        if url.contains("search.brave.com") || url.contains("brave.com/search") {
-            continue;
-        }
-        let title_node = find_descendant_with_class(&dom, block, "search-snippet-title")
-            .or_else(|| find_descendant_with_class(&dom, block, "title"));
-        let mut title = title_node
-            .map(|tn| {
-                dom.attr_str(tn, "title")
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| dom.get_text(tn, " ", true))
-            })
-            .unwrap_or_default();
-        if title.is_empty() {
-            title = dom
-                .attr_str(a, "title")
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| dom.get_text(a, " ", true));
-        }
-        if title.is_empty() {
-            continue;
-        }
-        let snip_node = find_descendant_with_class(&dom, block, "snippet-content")
-            .or_else(|| find_descendant_with_class(&dom, block, "content"))
-            .or_else(|| find_descendant_with_class(&dom, block, "snippet-description"));
-        let raw_snip = snip_node
-            .map(|sn| dom.get_text(sn, " ", true))
-            .unwrap_or_default();
-        let unescaped = crate::html::entities::html_unescape(&raw_snip);
-        let snippet = strip_ago_prefix(&unescaped);
-        results.push(make_serp_row(&title, snippet, &url, "Brave"));
-        if results.len() >= max_results {
-            break;
-        }
-    }
-    results
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decodes_gbk_and_meta_charsets() {
-        let gbk_bytes: &[u8] = &[0xd6, 0xd0, 0xce, 0xc4]; // "中文" in GBK
-        let (decoded, enc) = decode_html_bytes(gbk_bytes, None);
-        assert_eq!(decoded, "中文");
-        assert!(enc.contains("gb"));
-    }
-
-    #[test]
-    fn extracts_publish_date_from_meta_jsonld_and_time() {
-        let html_meta = r#"<html><head><meta property="article:published_time" content="2024-06-15T12:30:00Z"></head></html>"#;
-        assert_eq!(extract_html_publish_date(html_meta), "2024-06-15");
-
-        let html_ld = r#"<html><head><script type="application/ld+json">{"datePublished":"2025-03-01"}</script></head></html>"#;
-        assert_eq!(extract_html_publish_date(html_ld), "2025-03-01");
-
-        let html_time =
-            r#"<html><body><time datetime="2023-11-20">Nov 20, 2023</time></body></html>"#;
-        assert_eq!(extract_html_publish_date(html_time), "2023-11-20");
-    }
-
-    #[test]
-    fn readability_preserves_headings_tables_code_and_strips_nav() {
-        let html = r#"<html><head><title>Rust Async Guide</title></head><body>
-            <nav><a href="/home">Home</a><a href="/login">Sign in</a></nav>
-            <main>
-                <h1>Async Rust Overview</h1>
-                <p>Tokio provides a multi-threaded runtime for asynchronous Rust programs with structured concurrency.</p>
-                <pre><code>async fn run() {
-    println!("hello");
-}</code></pre>
-                <table><tr><th>Crate</th><th>Role</th></tr><tr><td>tokio</td><td>runtime</td></tr></table>
-            </main>
-            <div class="cookie-banner">Accept cookies</div>
-        </body></html>"#;
-        let doc = extract_readable_document(html, "https://docs.example.test/async", None, true);
-        let text = doc.text.unwrap();
-        assert!(text.contains("# Async Rust Overview"));
-        assert!(text.contains("async fn run()"));
-        assert!(text.contains("| tokio | runtime |"));
-        assert!(!text.contains("Accept cookies"));
-        assert_eq!(doc.metadata.title, "Rust Async Guide");
-        assert!(doc.quality.word_count >= 10);
-    }
-
-    #[test]
-    fn readability_keeps_merged_cells_in_their_original_row_groups() {
-        let html = r#"<main><h1>震度階級</h1>
-            <table>
-            <thead><tr><th colspan="3">Observation</th></tr></thead>
-            <tbody><tr><th>６強</th><td rowspan="2">立っていられない &amp; &lt; Caution</td><td>室内</td></tr>
-            <tr><th>７</th><td>家具が移動する</td></tr></tbody>
-            </table></main>"#;
-        let doc = extract_readable_document(html, "https://jma.example.test/table", None, false);
-        let text = doc.text.unwrap();
-        assert!(
-            text.contains("<th colspan=\"3\">Observation</th>"),
-            "{text}"
-        );
-        assert!(
-            text.contains("<td rowspan=\"2\">立っていられない &amp; &lt; Caution</td>"),
-            "{text}"
-        );
-        assert!(
-            text.contains("<tr><th>７</th><td>家具が移動する</td></tr>"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn parses_bing_ddg_and_brave_serps() {
-        let bing = r#"<html><body><ol><li class="b_algo"><h2><a href="https://www.bing.com/ck/a?u=a1aHR0cHM6Ly90b2tpby5ycy8">Tokio Runtime</a></h2><p>Async runtime for Rust</p></li></ol></body></html>"#;
-        let b_rows = parse_bing_html(bing, 5, "Bing");
-        assert_eq!(b_rows.len(), 1);
-        assert_eq!(b_rows[0].url, "https://tokio.rs/");
-        assert_eq!(b_rows[0].title, "Tokio Runtime");
-
-        let ddg = r#"<html><body><div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Frust-lang.org%2F">Rust Lang</a><div class="result__snippet">Systems language</div></div></body></html>"#;
-        let d_rows = parse_ddg_html(ddg, Some(5), "DuckDuckGo");
-        assert_eq!(d_rows.len(), 1);
-        assert_eq!(d_rows[0].url, "https://rust-lang.org/");
-
-        let brave = r#"<html><body><div data-pos="0"><a href="https://serde.rs/"><span class="title">Serde</span></a><div class="snippet-content">2 days ago - Fast Rust serialization</div></div></body></html>"#;
-        let br_rows = parse_brave_html(brave, 5);
-        assert_eq!(br_rows.len(), 1);
-        assert_eq!(br_rows[0].url, "https://serde.rs/");
-        assert_eq!(br_rows[0].snippet, "Fast Rust serialization");
-    }
-
-    #[test]
-    fn yahoo_japan_uses_only_the_organic_web_list() {
-        let html = r#"<a href="https://unrelated.example/">Navigation</a>
-            <div id="web"><h2>ウェブ</h2><ol>
-            <li><a href="javascript:alert(1)">Bad result</a></li>
-            <li><a href="https://www.jma.go.jp/jma/kishou/know/shindo/kaisetsu.html" ping="/tracking"><b>気象庁震度階級関連解説表</b></a>
-                <div>地震動について</div><em>Display URL</em></li>
-            </ol></div>"#;
-        let rows = parse_yahoo_japan_html(html, 1).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].title, "気象庁震度階級関連解説表");
-        assert_eq!(rows[0].snippet, "地震動について");
-        assert!(rows[0].url.ends_with("/shindo/kaisetsu.html"));
-        assert_eq!(
-            parse_yahoo_japan_html("<h1>Verify you are human</h1>", 5).unwrap_err(),
-            "Yahoo Japan response lacks the web results section"
-        );
-    }
-
-    #[test]
-    fn restores_react_fizz_streams_and_selects_fragments() {
-        let html = r#"<html><body><!--$?--><template id="B:0"></template><p>Loading...</p><!--/$--><div hidden id="S:0"><p>Loaded Content Here</p></div><script>$RC("B:0","S:0")</script></body></html>"#;
-        let restored = restore_completed_streams(html);
-        assert!(restored.contains("Loaded Content Here"));
-        assert!(!restored.contains("Loading..."));
-
-        let frag_html = r#"<html><body><main><h2 id="install">Install</h2><p>Run cargo build.</p><h2 id="usage">Usage</h2><p>Run CLI.</p></main></body></html>"#;
-        let (scoped, _) = select_fragment_from_html(frag_html, "install");
-        let scoped = scoped.unwrap();
-        assert!(scoped.contains("Run cargo build."));
-        assert!(!scoped.contains("Run CLI."));
-    }
-}
+#[path = "readability_tests.rs"]
+mod tests;

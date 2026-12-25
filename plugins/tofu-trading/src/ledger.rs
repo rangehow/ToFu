@@ -114,10 +114,39 @@ impl SimulationLedger {
         price: f64,
         holding_days: u32,
     ) -> Result<(f64, f64), SimulationError> {
+        self.settle_sell_inner(fees, symbol, position, price, holding_days, false)
+    }
+
+    /// Settle a replay/liquidation exit where minimum-commission shortfalls
+    /// cannot make proceeds negative or abort closing a crashed position.
+    pub(crate) fn settle_exit(
+        &mut self,
+        fees: &FeeBook,
+        symbol: &str,
+        position: Position,
+        price: f64,
+        holding_days: u32,
+    ) -> Result<(f64, f64), SimulationError> {
+        self.settle_sell_inner(fees, symbol, position, price, holding_days, true)
+    }
+
+    fn settle_sell_inner(
+        &mut self,
+        fees: &FeeBook,
+        symbol: &str,
+        position: Position,
+        price: f64,
+        holding_days: u32,
+        cap_to_proceeds: bool,
+    ) -> Result<(f64, f64), SimulationError> {
         valid_price(position.buy_price)?;
         valid_price(position.shares)?;
         valid_price(price)?;
-        let fee = fees.fee_for(symbol, price * position.shares, Side::Sell, holding_days)?;
+        let gross = price * position.shares;
+        let mut fee = fees.fee_for(symbol, gross, Side::Sell, holding_days)?;
+        if cap_to_proceeds {
+            fee = fee.capped_to_proceeds(gross);
+        }
         let pnl = (price - position.buy_price) / position.buy_price * 100.0;
         let cash = self.cash + fee.net_amount;
         let total_fees = self.total_fees + fee.fee_amount;

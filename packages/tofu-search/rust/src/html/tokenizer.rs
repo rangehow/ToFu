@@ -476,9 +476,10 @@ impl<'a> Parser<'a> {
                     i = k;
                     continue;
                 }
-                if self.b[i..].contains(&b';') {
+                if self.b[i..].contains(&b';') || end {
                     self.out.handle_data("&#");
                     i += 2;
+                    continue;
                 }
                 break;
             } else if self.b[i] == b'&' {
@@ -594,5 +595,36 @@ mod tests {
         );
         assert_eq!(dom.attr_str(div, "data-x").as_deref(), Some("<y>"));
         assert_eq!(dom.attr_str(div, "hidden").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn multiple_malformed_charrefs_do_not_truncate_document() {
+        // Two or more malformed `&#` with semicolons must not abort tokenization
+        let html = "<p>start &#foo; mid &#bar; <b>bold</b></p><div>tail &#baz; end</div>";
+        let dom = parse(html);
+        let b = dom
+            .find_named(ROOT, "b")
+            .expect("<b> element must be parsed");
+        assert_eq!(dom.get_text(b, "", false), "bold");
+        let div = dom
+            .find_named(ROOT, "div")
+            .expect("<div> element after malformed charrefs must be parsed");
+        assert_eq!(dom.get_text(div, "", false), "tail &#baz; end");
+        assert_eq!(
+            dom.get_text(ROOT, "|", false),
+            "start &#foo; mid &#bar; |bold|tail &#baz; end"
+        );
+
+        // Multiple malformed `&#` without any semicolon must also keep parsing subsequent tags
+        let html_no_semi = "<p>a &#x b &#y <em>italic</em></p><span>tail</span>";
+        let dom_no_semi = parse(html_no_semi);
+        let em = dom_no_semi
+            .find_named(ROOT, "em")
+            .expect("<em> after malformed &# without semicolon must be parsed");
+        assert_eq!(dom_no_semi.get_text(em, "", false), "italic");
+        let span = dom_no_semi
+            .find_named(ROOT, "span")
+            .expect("<span> tail must be parsed");
+        assert_eq!(dom_no_semi.get_text(span, "", false), "tail");
     }
 }

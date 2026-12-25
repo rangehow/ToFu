@@ -23,7 +23,7 @@ pub enum Status {
     Cancelled,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RunRecord {
     input: [u8; 32],
@@ -217,18 +217,16 @@ impl<'store, 'market> ReplaySession<'store, 'market> {
             status,
             report: serde_json::to_value(staged.view()).map_err(|_| SessionError::InvalidRecord)?,
         };
-        let header = run_row(
-            self.run_id,
-            &RunRecord {
-                input: self.input,
-                scenario: self.scenario,
-                status,
-                checkpoint: Some(
-                    serde_json::to_string(&staged.checkpoint()?)
-                        .map_err(|_| SessionError::InvalidRecord)?,
-                ),
-            },
-        )?;
+        let expected_record = RunRecord {
+            input: self.input,
+            scenario: self.scenario,
+            status,
+            checkpoint: Some(
+                serde_json::to_string(&staged.checkpoint()?)
+                    .map_err(|_| SessionError::InvalidRecord)?,
+            ),
+        };
+        let header = run_row(self.run_id, &expected_record)?;
         let step = step_row(self.run_id, &receipt)?;
         let mut version = self
             .version
@@ -246,25 +244,28 @@ impl<'store, 'market> ReplaySession<'store, 'market> {
                 expected_version: 0,
             },
         ];
-        match self.repository.put_batch(writes) {
-            Ok(_) => {}
+        let final_receipt = match self.repository.put_batch(writes) {
+            Ok(_) => receipt,
             Err(error) => {
                 let stored = self
                     .repository
                     .get(RUN_TABLE, &[json!(self.run_id.to_string())])?;
                 let accepted = read_replay_day(self.repository, self.run_id, date)?;
                 match (stored, accepted) {
-                    (Some(row), Some(accepted)) if row.data == header && accepted == receipt => {
+                    (Some(row), Some(accepted))
+                        if matches_committed_step(&row, &expected_record, &accepted, &receipt) =>
+                    {
                         version = row.version;
+                        accepted
                     }
                     _ => return Err(error.into()),
                 }
             }
-        }
+        };
         staged.commit();
         self.version = version;
         self.status = status;
-        Ok(receipt)
+        Ok(final_receipt)
     }
 
     pub fn cancel(&mut self) -> Result<(), SessionError> {
@@ -359,7 +360,7 @@ fn cancel_replay_row(
         Ok(row) => Ok(row),
         Err(error) => Ok(repository
             .get(RUN_TABLE, &[json!(run_id.to_string())])?
-            .filter(|row| row.data == data)
+            .filter(|row| read_record(row).ok().as_ref() == Some(&record))
             .ok_or(error)?),
     }
 }
@@ -425,6 +426,18 @@ fn run_row(run_id: Uuid, record: &RunRecord) -> Result<Map<String, Value>, Sessi
     ]))
 }
 
+fn matches_committed_step(
+    row: &StoredRow,
+    expected_record: &RunRecord,
+    accepted: &StepReceipt,
+    expected_receipt: &StepReceipt,
+) -> bool {
+    read_record(row).ok().as_ref() == Some(expected_record)
+        && accepted.request_id == expected_receipt.request_id
+        && accepted.date == expected_receipt.date
+        && accepted.status == expected_receipt.status
+}
+
 fn step_row(run_id: Uuid, receipt: &StepReceipt) -> Result<Map<String, Value>, SessionError> {
     Ok(Map::from_iter([
         ("run_id".into(), json!(run_id.to_string())),
@@ -434,4 +447,95 @@ fn step_row(run_id: Uuid, receipt: &StepReceipt) -> Result<Map<String, Value>, S
             json!(serde_json::to_string(receipt).map_err(|_| SessionError::InvalidRecord)?),
         ),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_date() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2025, 1, 2).expect("valid date")
+    }
+
+    #[test]
+    fn lost_ack_recovery_matches_typed_fields_despite_json_float_normalization() {
+        let run_id = Uuid::from_u128(99);
+        let req_id = Uuid::from_u128(100).to_string();
+        let expected_record = RunRecord {
+            input: [7u8; 32],
+            scenario: None,
+            status: Status::Running,
+            checkpoint: Some("{\"version\":1}".into()),
+        };
+        let stored_row = StoredRow {
+            key: "row|trading_replay_runs|k".into(),
+            version: 2,
+            data: run_row(run_id, &expected_record).expect("run_row"),
+        };
+        let expected_receipt = StepReceipt {
+            request_id: req_id.clone(),
+            date: sample_date(),
+            status: Status::Running,
+            report: json!({"date": "2025-01-02", "cash": 1000.0, "equity": 1000.0}),
+        };
+        // Transport normalized `1000.0` to integer `1000`: raw `Value` equality would fail!
+        let normalized_accepted = StepReceipt {
+            request_id: req_id.clone(),
+            date: sample_date(),
+            status: Status::Running,
+            report: json!({"date": "2025-01-02", "cash": 1000, "equity": 1000}),
+        };
+        assert_ne!(normalized_accepted, expected_receipt);
+        assert!(matches_committed_step(
+            &stored_row,
+            &expected_record,
+            &normalized_accepted,
+            &expected_receipt
+        ));
+
+        // Mismatched request_id, date, status, or checkpoint must fail recovery.
+        let wrong_req = StepReceipt {
+            request_id: Uuid::from_u128(101).to_string(),
+            ..normalized_accepted
+        };
+        assert!(!matches_committed_step(
+            &stored_row,
+            &expected_record,
+            &wrong_req,
+            &expected_receipt
+        ));
+
+        let wrong_status = StepReceipt {
+            request_id: req_id,
+            date: sample_date(),
+            status: Status::Complete,
+            report: json!({"date": "2025-01-02", "cash": 1000}),
+        };
+        assert!(!matches_committed_step(
+            &stored_row,
+            &expected_record,
+            &wrong_status,
+            &expected_receipt
+        ));
+
+        let mut wrong_checkpoint = RunRecord {
+            input: [7u8; 32],
+            scenario: None,
+            status: Status::Running,
+            checkpoint: Some("{\"version\":1,\"other\":true}".into()),
+        };
+        let wrong_row = StoredRow {
+            key: stored_row.key.clone(),
+            version: 2,
+            data: run_row(run_id, &wrong_checkpoint).expect("run_row"),
+        };
+        assert!(!matches_committed_step(
+            &wrong_row,
+            &expected_record,
+            &expected_receipt,
+            &expected_receipt
+        ));
+        wrong_checkpoint.checkpoint = expected_record.checkpoint.clone();
+        assert_eq!(wrong_checkpoint, expected_record);
+    }
 }

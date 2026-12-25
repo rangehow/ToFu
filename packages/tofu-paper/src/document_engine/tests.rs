@@ -731,3 +731,146 @@ fn text_text_tiny_ink_overlap_is_blocking_but_positive_gap_is_near_neighbor() {
     );
     assert_eq!(report["text_text_overlaps"], json!([]));
 }
+
+#[test]
+fn strip_verb_spans_handles_non_ascii_delimiters_without_panicking() {
+    for sample in [
+        r"Use \verb§raw_under_score§ in prose.",
+        "Use \\verb\u{201c}foo_bar\u{201c} in prose.",
+        "Use \\verb中raw_var_name中 and \\verb*§a_b§ cleanly.",
+        "Unclosed \\verb§raw_text",
+    ] {
+        let stripped = strip_verb_spans(sample);
+        if !sample.starts_with("Unclosed") {
+            assert!(
+                !stripped.contains("raw_"),
+                "verb span not stripped for {sample:?}: {stripped:?}"
+            );
+            let errs = latex_syntax_audit("method", sample, true);
+            assert!(
+                errs.is_empty(),
+                "unexpected syntax errors for {sample:?}: {errs:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn booktabs_table_audit_does_not_truncate_rows_on_escaped_percent() {
+    // Cells after `12.5\%` carry gratuitous 4-decimal numbers and must still be audited,
+    // whereas `\\%` starts a real LaTeX comment that must be stripped.
+    let tex = r"\begin{tabular}{lccc}
+\toprule
+Method & Delta & ScoreA & ScoreB \\
+\midrule
+Base & 12.5\% & 0.8123 & 0.7234 \\% comment 0.9999 / 0.8888
+Ours & 14.2\% & 0.8567 & 0.7891 \\% comment 0.1111 / 0.2222
+\bottomrule
+\end{tabular}";
+    let report = booktabs_table_quality_audit(&[("t1".into(), tex.into())]);
+    let errs = report["errors"].as_array().unwrap();
+    assert!(
+        errs.iter().any(|e| e
+            .as_str()
+            .unwrap_or("")
+            .contains("table_excessive_decimal_precision")),
+        "expected decimal-precision audit to inspect cells after escaped \\%: {report}"
+    );
+    assert!(
+        !errs
+            .iter()
+            .any(|e| e.as_str().unwrap_or("").contains("table_slash_cramming")),
+        "comment after \\\\% must be stripped: {report}"
+    );
+}
+
+#[test]
+fn stroked_rect_with_fill_none_participates_in_occlusion_checks() {
+    let xml = r#"<doc><page width="200" height="100">
+  <line><word xMin="10" yMin="30" xMax="30" yMax="40">Label</word></line>
+</page></doc>"#;
+    let font = r#"<defs><path id="font_1_1" d="M0 0 H1 V1 H0 Z"/></defs>"#;
+    let label =
+        r##"<use data-text="Label" xlink:href="#font_1_1" transform="matrix(20 0 0 -10 10 40)"/>"##;
+    // Left vertical edge of `<rect fill="none" stroke="#000" stroke-width="2"/>` at x=20 crosses Label [10,30]x[30,40].
+    let svg = format!(
+        r##"<svg width="200pt" height="100pt">{font}{label}<rect x="20" y="10" width="80" height="60" fill="none" stroke="#000000" stroke-width="2"/></svg>"##
+    );
+    let pages = parse_mutool_svg_graphics(&svg).expect("parse svg");
+    assert_eq!(
+        pages[0].strokes.len(),
+        4,
+        "all 4 sides of stroked rect should be extracted: {:?}",
+        pages[0].strokes
+    );
+    let report = audit_pdf_graphic_overlaps(xml, &pages);
+    assert_eq!(
+        report["passed"], false,
+        "stroked <rect fill=\"none\"/> crossing text must fail occlusion audit: {report}"
+    );
+    assert!(
+        !report["graphic_text_overlaps"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{report}"
+    );
+}
+
+#[test]
+fn parse_mutool_svg_graphics_handles_nested_svg_without_truncation() {
+    let svg = r##"<svg width="200pt" height="100pt">
+  <defs><path id="font_1_1" d="M0 0 H1 V1 H0 Z"/></defs>
+  <svg x="10" y="10" width="80pt" height="40pt">
+    <rect x="0" y="0" width="20" height="10" fill="#2563eb"/>
+  </svg>
+  <rect x="120" y="20" width="30" height="15" fill="#dc2626"/>
+</svg>"##;
+    let pages = parse_mutool_svg_graphics(svg).expect("parse nested svg");
+    assert_eq!(pages.len(), 1);
+    assert!(
+        pages[0].unverified_reason.is_none(),
+        "nested svg must parse cleanly: {:?}",
+        pages[0].unverified_reason
+    );
+    assert_eq!(
+        pages[0].graphics.len(),
+        2,
+        "both inner nested-svg rect and trailing outer rect must be parsed: {:?}",
+        pages[0].graphics
+    );
+    // Inner rect translated by nested <svg x="10" y="10">.
+    assert!((pages[0].graphics[0].x_min - 10.0).abs() < 1e-6);
+    assert!((pages[0].graphics[0].y_min - 10.0).abs() < 1e-6);
+    // Trailing rect after inner </svg> must not be truncated away.
+    assert!((pages[0].graphics[1].x_min - 120.0).abs() < 1e-6);
+}
+
+#[test]
+fn audit_pdf_visual_geometry_reports_true_total_text_overlaps_past_display_cap() {
+    let mut xml = String::from(r#"<doc><page width="612" height="792">"#);
+    // Emit 30 distinct colliding word pairs (> 24 display sample limit).
+    for i in 0..30 {
+        let y0 = 80.0 + (i as f64) * 20.0;
+        let y1 = y0 + 12.0;
+        xml.push_str(&format!(
+            r#"<line><word xMin="100" yMin="{y0}" xMax="140" yMax="{y1}">A{i}</word></line>"#
+        ));
+        xml.push_str(&format!(
+            r#"<line><word xMin="105" yMin="{y0}" xMax="145" yMax="{y1}">B{i}</word></line>"#
+        ));
+    }
+    xml.push_str("</page></doc>");
+    let report = audit_pdf_visual_geometry(
+        &xml,
+        PdfVisualMode::ManuscriptPage {
+            two_column: false,
+            margin_left_pt: 50.0,
+            margin_right_pt: 50.0,
+            is_acl_review: false,
+        },
+    );
+    assert_eq!(report["passed"], false);
+    assert_eq!(report["total_text_overlaps"], 30, "{report}");
+    assert_eq!(report["text_overlaps"].as_array().unwrap().len(), 24);
+}

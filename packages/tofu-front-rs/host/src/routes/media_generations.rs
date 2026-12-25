@@ -3517,7 +3517,9 @@ async fn execute_tool_speech_generation(
     }
 
     if seg_reqs.is_empty() {
-        return Err("generate_speech requires non-empty 'text' or 'segments'".to_owned());
+        return Err(media_not_delivered_error(
+            "generate_speech requires non-empty 'text' or 'segments'",
+        ));
     }
 
     let out_str = args
@@ -6767,17 +6769,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_or_missing_speech_input_fails_with_not_delivered_prefix_before_side_effects()
-    {
+    async fn empty_or_missing_speech_input_fails_with_not_delivered_prefix_before_side_effects() {
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_srv = Arc::clone(&hits);
         let base_url = spawn_mock_http_server(move |_m, _p| {
             hits_srv.fetch_add(1, Ordering::SeqCst);
-            (
-                200,
-                "application/json",
-                br#"{"candidates":[]}"#.to_vec(),
-            )
+            (200, "application/json", br#"{"candidates":[]}"#.to_vec())
         })
         .await;
 
@@ -6799,15 +6796,10 @@ mod tests {
                 .join(format!("out_{label}"))
                 .join("narration.wav");
             args["output_path"] = json!(speech_out.to_string_lossy());
-            let err = execute_tool_media_generation(
-                &routes,
-                1,
-                "default",
-                "generate_speech",
-                &args,
-            )
-            .await
-            .expect_err("empty or missing speech input must fail before any provider send");
+            let err =
+                execute_tool_media_generation(&routes, 1, "default", "generate_speech", &args)
+                    .await
+                    .expect_err("empty or missing speech input must fail before any provider send");
             assert!(
                 err.starts_with("media_provider_not_delivered:"),
                 "case {label}: speech input validation must use inner-error prefix: {err}"

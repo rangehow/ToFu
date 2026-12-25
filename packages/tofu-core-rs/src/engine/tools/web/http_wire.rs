@@ -36,11 +36,11 @@ pub(super) fn resolve_checked_addrs(
     let addrs: Vec<SocketAddr> = (parsed.host.as_str(), parsed.port)
         .to_socket_addrs()
         .map_err(|err| {
-            HttpFetchError::Network(format!("DNS resolution failed for {}: {err}", parsed.host))
+            HttpFetchError::PreSend(format!("DNS resolution failed for {}: {err}", parsed.host))
         })?
         .collect();
     if addrs.is_empty() {
-        return Err(HttpFetchError::Network(format!(
+        return Err(HttpFetchError::PreSend(format!(
             "DNS resolution returned no addresses for {}",
             parsed.host
         )));
@@ -70,11 +70,26 @@ pub enum HttpFetchError {
         redirected: bool,
     },
     Cancelled,
+    /// The failure proves no HTTP request bytes reached the peer (DNS,
+    /// TCP connect, TLS/proxy connect setup). Post-send failures stay
+    /// [`Self::Network`] so callers never replay another billable POST.
+    PreSend(String),
     Network(String),
     SharedRouteApproval {
         direct_failure: String,
         review: CommandServiceReview,
     },
+}
+
+impl HttpFetchError {
+    /// True only when the failure proves no request bytes could reach the peer.
+    pub fn is_provably_pre_send(&self) -> bool {
+        match self {
+            Self::Refused(_) | Self::PreSend(_) => true,
+            Self::FetchQuality { redirected, .. } => !redirected,
+            Self::Cancelled | Self::Network(_) | Self::SharedRouteApproval { .. } => false,
+        }
+    }
 }
 
 impl fmt::Display for HttpFetchError {
@@ -85,6 +100,7 @@ impl fmt::Display for HttpFetchError {
                 write!(f, "fetch_skip: the saved fetch-quality rule skips {rule}")
             }
             Self::Cancelled => write!(f, "cancelled"),
+            Self::PreSend(msg) => write!(f, "network error: {msg}"),
             Self::Network(msg) => write!(f, "network error: {msg}"),
             Self::SharedRouteApproval { direct_failure, .. } => {
                 write!(f, "network error: {direct_failure}")
@@ -153,7 +169,7 @@ pub(super) fn resolve_redirect_url(
 ) -> Result<String, HttpFetchError> {
     let loc = location.trim();
     if loc.is_empty() {
-        return Err(HttpFetchError::Refused(
+        return Err(HttpFetchError::Network(
             "empty redirect Location header".into(),
         ));
     }
@@ -172,7 +188,7 @@ pub(super) fn resolve_redirect_url(
             if (lower == "http" || lower == "https") && loc[colon..].starts_with("://") {
                 return Ok(loc.to_owned());
             }
-            return Err(HttpFetchError::Refused(format!(
+            return Err(HttpFetchError::Network(format!(
                 "unsupported URL scheme {lower:?} in redirect Location"
             )));
         }
@@ -217,7 +233,7 @@ pub(super) fn establish_connect_tunnel(
         return Err(if cancel.is_cancelled() {
             HttpFetchError::Cancelled
         } else {
-            HttpFetchError::Network(format!("proxy CONNECT write failed: {err}"))
+            HttpFetchError::PreSend(format!("proxy CONNECT write failed: {err}"))
         });
     }
     let mut head_bytes = Vec::with_capacity(256);
@@ -229,13 +245,13 @@ pub(super) fn establish_connect_tunnel(
                 return Err(if cancel.is_cancelled() {
                     HttpFetchError::Cancelled
                 } else {
-                    HttpFetchError::Network("proxy closed connection during CONNECT".into())
+                    HttpFetchError::PreSend("proxy closed connection during CONNECT".into())
                 });
             }
             Ok(_) => {
                 head_bytes.push(byte[0]);
                 if head_bytes.len() > MAX_HEAD {
-                    return Err(HttpFetchError::Network(
+                    return Err(HttpFetchError::PreSend(
                         "proxy CONNECT response header exceeded bound".into(),
                     ));
                 }
@@ -247,16 +263,16 @@ pub(super) fn establish_connect_tunnel(
                 return Err(if cancel.is_cancelled() {
                     HttpFetchError::Cancelled
                 } else {
-                    HttpFetchError::Network(format!("proxy CONNECT read failed: {err}"))
+                    HttpFetchError::PreSend(format!("proxy CONNECT read failed: {err}"))
                 });
             }
         }
     }
     let mut cursor = io::Cursor::new(head_bytes);
     let head = read_http1_head(&mut cursor)
-        .map_err(|err| HttpFetchError::Network(format!("proxy CONNECT malformed: {err}")))?;
+        .map_err(|err| HttpFetchError::PreSend(format!("proxy CONNECT malformed: {err}")))?;
     if !(200..300).contains(&head.status) {
-        return Err(HttpFetchError::Network(format!(
+        return Err(HttpFetchError::PreSend(format!(
             "proxy CONNECT refused with HTTP {}",
             head.status
         )));
@@ -529,7 +545,7 @@ pub(super) fn connect_http_hop(
     if let Some(p) = proxy {
         let proxy_addrs: Vec<SocketAddr> = (p.host.as_str(), p.port)
             .to_socket_addrs()
-            .map_err(|err| HttpFetchError::Network(format!("proxy DNS failed: {err}")))?
+            .map_err(|err| HttpFetchError::PreSend(format!("proxy DNS failed: {err}")))?
             .collect();
         connect_first(&proxy_addrs, timeout)
     } else {
@@ -548,7 +564,7 @@ pub(super) fn connect_first(
             Err(err) => last_err = Some(err),
         }
     }
-    Err(HttpFetchError::Network(format!(
+    Err(HttpFetchError::PreSend(format!(
         "TCP connect failed: {}",
         last_err
             .map(|e| e.to_string())
@@ -715,7 +731,7 @@ mod tests {
         let err = establish_connect_tunnel(&mut client, "example.com:443", None, &cancel)
             .expect_err("oversized CONNECT reply must fail");
         assert!(
-            matches!(&err, HttpFetchError::Network(msg) if msg.contains("exceeded bound")),
+            matches!(&err, HttpFetchError::PreSend(msg) if msg.contains("exceeded bound")),
             "unexpected CONNECT error: {err:?}"
         );
         drop(client);

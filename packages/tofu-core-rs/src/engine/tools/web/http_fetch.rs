@@ -127,7 +127,7 @@ pub(super) fn fetch_body<T>(
     let tls_cfg = match &config.tls_config {
         Some(cfg) => Arc::clone(cfg),
         None => HttpStreamingTransport::default_tls_config()
-            .map_err(|err| HttpFetchError::Network(format!("TLS init failed: {err:?}")))?,
+            .map_err(|err| HttpFetchError::PreSend(format!("TLS init failed: {err:?}")))?,
     };
 
     let mut current_url = url.trim().to_owned();
@@ -162,7 +162,7 @@ pub(super) fn fetch_body<T>(
                 let _ = tcp.set_nodelay(true);
 
                 let cancel_sock = tcp.try_clone().map_err(|err| {
-                    HttpFetchError::Network(format!("socket clone failed: {err}"))
+                    HttpFetchError::PreSend(format!("socket clone failed: {err}"))
                 })?;
                 let _cancel_guard = cancel.on_cancel(move || {
                     let _ = cancel_sock.shutdown(Shutdown::Both);
@@ -243,20 +243,21 @@ pub(super) fn fetch_body<T>(
                             })?;
                         let conn = rustls::ClientConnection::new(Arc::clone(&tls_cfg), server_name)
                             .map_err(|err| {
-                                HttpFetchError::Network(format!("TLS init failed: {err}"))
+                                HttpFetchError::PreSend(format!("TLS init failed: {err}"))
                             })?;
                         let tls_stream = rustls::StreamOwned::new(conn, tcp);
                         single_http_roundtrip(tls_stream, &wire, cancel, &mut receive)?
                     }
                 }
             }
-            Err(HttpFetchError::Network(direct_failure))
-                if method == "GET"
-                    && body.is_none()
-                    && extra_headers.iter().all(|(name, _)| {
-                        name.eq_ignore_ascii_case("if-none-match")
-                            || name.eq_ignore_ascii_case("if-modified-since")
-                    }) =>
+            Err(
+                HttpFetchError::Network(direct_failure) | HttpFetchError::PreSend(direct_failure),
+            ) if method == "GET"
+                && body.is_none()
+                && extra_headers.iter().all(|(name, _)| {
+                    name.eq_ignore_ascii_case("if-none-match")
+                        || name.eq_ignore_ascii_case("if-modified-since")
+                }) =>
             {
                 let shared = if download {
                     let Some(page) =

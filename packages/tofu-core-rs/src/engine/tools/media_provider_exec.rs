@@ -53,6 +53,27 @@ const AUDIO_RESPONSE_BYTES: usize = 48 * 1024 * 1024;
 // mirrors packages/tofu-front-rs/host/src/routes/media_generations.rs:92
 const MAX_MEDIA_ASSET_BYTES: usize = 128 * 1024 * 1024;
 
+const MEDIA_NOT_DELIVERED_PREFIX: &str = "media_provider_not_delivered:";
+const DELIVERY_UNKNOWN_PREFIX: &str = "delivery_unknown:";
+
+fn media_not_delivered_error(detail: impl AsRef<str>) -> String {
+    let trimmed = detail.as_ref().trim();
+    if trimmed.starts_with(MEDIA_NOT_DELIVERED_PREFIX) {
+        trimmed.to_owned()
+    } else {
+        format!("{MEDIA_NOT_DELIVERED_PREFIX} {trimmed}")
+    }
+}
+
+fn delivery_unknown_error(detail: impl AsRef<str>) -> String {
+    let trimmed = detail.as_ref().trim();
+    if trimmed.starts_with(DELIVERY_UNKNOWN_PREFIX) {
+        trimmed.to_owned()
+    } else {
+        format!("{DELIVERY_UNKNOWN_PREFIX} {trimmed}")
+    }
+}
+
 fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -178,7 +199,7 @@ fn get_bytes_sync(
 
 fn is_overflowable_http_status(status: u16, body: &[u8]) -> bool {
     match status {
-        401 | 402 | 429 | 502 | 503 | 504 => true,
+        401 | 402 => true,
         403 => {
             let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
             lower.contains("quota")
@@ -208,6 +229,13 @@ enum SingleAttemptResult {
     Ok(Box<UnifiedAttemptOutput>),
     Overflow(String),
     Fatal(String),
+}
+
+#[derive(Debug, Clone)]
+struct MediaSendError {
+    detail: String,
+    /// True only when the failure proves no request bytes reached the peer.
+    pre_send: bool,
 }
 
 /// Execute any multimodal generation modality (`image`, `video`, `music`,
@@ -248,7 +276,7 @@ fn execute_unified_adapter_single(
     let send_req = |req: &PreparedHttpRequest,
                     timeout_s: u64,
                     max_bytes: usize|
-     -> Result<(u16, Vec<u8>), String> {
+     -> Result<(u16, Vec<u8>), MediaSendError> {
         let cfg = cfg_for_media(web_cfg, timeout_s, max_bytes);
         let cancel = CancelToken::new();
         let resp = http_fetch(
@@ -260,29 +288,48 @@ fn execute_unified_adapter_single(
             false,
             &cancel,
         )
-        .map_err(|e| format!("media provider {} failed: {e:?}", req.method))?;
+        .map_err(|e| MediaSendError {
+            detail: format!("media provider {} failed: {e:?}", req.method),
+            pre_send: e.is_provably_pre_send(),
+        })?;
         Ok((resp.status, resp.body))
     };
 
     let submit_req = match adapter.prepare_submit(&ctx, &input) {
         Ok(r) => r,
-        Err(e) => return SingleAttemptResult::Fatal(e),
+        Err(e) => return SingleAttemptResult::Fatal(media_not_delivered_error(e)),
     };
     let (status, body) = match send_req(&submit_req, 180, max_download_bytes) {
         Ok(r) => r,
-        Err(e) => return SingleAttemptResult::Overflow(e),
+        Err(err) => {
+            if err.pre_send {
+                return SingleAttemptResult::Overflow(media_not_delivered_error(err.detail));
+            }
+            // The request may have reached the provider (post-POST EOF,
+            // timeout, or response-body failure): never replay another
+            // candidate under this single authorization.
+            return SingleAttemptResult::Fatal(delivery_unknown_error(err.detail));
+        }
     };
     if is_overflowable_http_status(status, &body) {
         let preview = String::from_utf8_lossy(&body);
         let snippet: String = preview.chars().take(240).collect();
-        return SingleAttemptResult::Overflow(format!(
+        return SingleAttemptResult::Overflow(media_not_delivered_error(format!(
             "provider '{}' returned HTTP {status}: {snippet}",
             route.provider_id
-        ));
+        )));
+    }
+    // HTTP 429 is a provably unbilled rejection, but a single authorization
+    // must never replay a different candidate after it.
+    if status == 429 {
+        let preview = String::from_utf8_lossy(&body);
+        let snippet: String = preview.chars().take(240).collect();
+        let detail = format!("HTTP 429 without fallback/replay: {}", snippet.trim());
+        return SingleAttemptResult::Fatal(media_not_delivered_error(detail));
     }
     let outcome = match adapter.parse_submit(&ctx, &input, status, &body) {
         Ok(o) => o,
-        Err(e) => return SingleAttemptResult::Fatal(e),
+        Err(e) => return SingleAttemptResult::Fatal(delivery_unknown_error(e)),
     };
 
     let (raw_bytes, mime_hint, duration_s, cost_usd, task_id) = match outcome {
@@ -351,7 +398,7 @@ fn execute_unified_adapter_single(
                 }
                 let (p_status, p_body) = match send_req(&poll_request, 60, TASK_RESPONSE_BYTES) {
                     Ok(r) => r,
-                    Err(e) => return SingleAttemptResult::Fatal(e),
+                    Err(err) => return SingleAttemptResult::Fatal(err.detail),
                 };
                 let parsed = if expecting_followup {
                     expecting_followup = false;
@@ -732,7 +779,7 @@ fn generate_single_modality_with_candidates(
     };
     let out = execute_with_candidate_overflow(
         web_cfg,
-        &candidates,
+        candidates,
         modality,
         prompt,
         &params,
@@ -813,6 +860,32 @@ fn generate_single_modality_with_candidates(
     Ok(Value::Object(receipt))
 }
 
+fn blank_speech_segment_error(idx: usize) -> String {
+    media_not_delivered_error(format!(
+        "generate_speech segment {} has empty text; refusing before send",
+        idx + 1
+    ))
+}
+
+/// Whole-batch precheck: every speech segment must carry non-empty text before
+/// any provider request, output write, or job creation.
+fn precheck_speech_segment_texts(args: &Value) -> Result<(), String> {
+    if let Some(arr) = args.get("segments").and_then(Value::as_array) {
+        for (idx, item) in arr.iter().enumerate() {
+            let text = item
+                .get("text")
+                .or_else(|| item.get("input"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if text.is_empty() {
+                return Err(blank_speech_segment_error(idx));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn generate_speech_sync(
     resolver: &StorageProviderResolver,
     data_dir: &Path,
@@ -821,6 +894,7 @@ fn generate_speech_sync(
     tenant_id: &str,
     args: &Value,
 ) -> Result<Value, String> {
+    precheck_speech_segment_texts(args)?;
     let requested_model = args
         .get("model_id")
         .or_else(|| args.get("model"))
@@ -859,6 +933,7 @@ fn generate_speech_with_candidates(
     tenant_id: &str,
     args: &Value,
 ) -> Result<Value, String> {
+    precheck_speech_segment_texts(args)?;
     let primary = &candidates[0];
     let conversation_id = args
         .get("conversation_id")
@@ -895,7 +970,7 @@ fn generate_speech_with_candidates(
                 .map(str::trim)
                 .unwrap_or("");
             if text.is_empty() {
-                continue;
+                return Err(blank_speech_segment_error(idx));
             }
             let id = item
                 .get("id")
@@ -1014,7 +1089,7 @@ fn generate_speech_with_candidates(
             }
             let out = execute_with_candidate_overflow(
                 web_cfg,
-                &candidates,
+                candidates,
                 MediaModality::Speech,
                 &seg.text,
                 &params,
@@ -1214,7 +1289,12 @@ mod tests {
             ),
             MediaProviderAdapter::GoogleGemini
         );
-        assert!(is_overflowable_http_status(429, b"rate limited"));
+        // HTTP 429 and 5xx are never replays across candidates under one
+        // authorization; only 401/402/403 credential/quota failures overflow.
+        assert!(!is_overflowable_http_status(429, b"rate limited"));
+        assert!(!is_overflowable_http_status(502, b"bad gateway"));
+        assert!(!is_overflowable_http_status(503, b"service unavailable"));
+        assert!(!is_overflowable_http_status(504, b"gateway timeout"));
         assert!(is_overflowable_http_status(401, b"expired token"));
         assert!(is_overflowable_http_status(402, b"insufficient credits"));
         assert!(is_overflowable_http_status(
@@ -1403,10 +1483,7 @@ mod tests {
         if raw.len() < head_end + content_len {
             return None;
         }
-        Some((
-            String::from_utf8_lossy(&raw[..head_end]).into_owned(),
-            raw,
-        ))
+        Some((String::from_utf8_lossy(&raw[..head_end]).into_owned(), raw))
     }
 
     fn spawn_mock_http_server(
@@ -1625,7 +1702,10 @@ mod tests {
             !owner_ledger_path(&data_dir).exists(),
             "ambiguous failure must not write a spend ledger entry"
         );
-        assert!(!out_path.exists(), "failed post-POST EOF must not write output");
+        assert!(
+            !out_path.exists(),
+            "failed post-POST EOF must not write output"
+        );
     }
 
     #[test]
@@ -1732,7 +1812,10 @@ mod tests {
                 !out_dir.exists(),
                 "case {label}: must not create output directories/files"
             );
-            assert!(!speech_out.exists(), "case {label}: must not write output wav");
+            assert!(
+                !speech_out.exists(),
+                "case {label}: must not write output wav"
+            );
             assert!(
                 !speech_out.with_extension("srt").exists(),
                 "case {label}: must not write srt"

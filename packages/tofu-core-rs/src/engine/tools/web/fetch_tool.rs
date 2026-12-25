@@ -192,7 +192,7 @@ pub(super) fn fetch_single_url(
                     *pending_review = Some(review);
                     direct_failure
                 }
-                HttpFetchError::Network(message) => message,
+                HttpFetchError::Network(message) | HttpFetchError::PreSend(message) => message,
                 other => other.to_string(),
             };
             return ToolRun::Finished {

@@ -297,6 +297,7 @@ export async function openPaperWorkbench(load: () => Promise<void>): Promise<voi
       )) {
         bindProjectManuscript(after);
         if (after.pdf_url) void state()._loadPaperPdf?.(after.pdf_url);
+        else state()._showProjectSourceOnlyLanding?.(after);
       }
       renderPaperWorkbench();
     }

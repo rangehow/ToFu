@@ -786,6 +786,125 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
     expect(container.querySelector('.pfr-issue-list')?.textContent).toContain('vaswani2025sparse');
   });
 
+  it('re-renders same-URL figure PDF thumbnails when the manuscript revision changes', async ({ onTestFinished }) => {
+    const originalGetContext = HTMLCanvasElement.prototype.getContext;
+    const originalToDataURL = HTMLCanvasElement.prototype.toDataURL;
+    let renderSerial = 0;
+    const renderedUrls: string[] = [];
+    const getDocument = vi.fn(({ url }: { url: string }) => {
+      renderedUrls.push(url);
+      const serial = ++renderSerial;
+      const page = {
+        getViewport: ({ scale = 1 }: { scale?: number }) => ({ width: 100 * scale, height: 140 * scale }),
+        render: () => ({ promise: Promise.resolve(serial) }),
+      };
+      return {
+        promise: Promise.resolve({ getPage: vi.fn(async () => page), destroy: vi.fn(async () => {}) }),
+        destroy: vi.fn(async () => {}),
+      };
+    });
+    registry.pdfjsLib = { getDocument, GlobalWorkerOptions: { workerSrc: '' } };
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => ({})) as unknown as typeof originalGetContext;
+    HTMLCanvasElement.prototype.toDataURL = function toDataURL() {
+      return `data:image/png;base64,render-${renderSerial}`;
+    } as typeof originalToDataURL;
+    class StubIntersectionObserver {
+      constructor(
+        private readonly callback: (entries: Array<{ isIntersecting: boolean; target: Element }>) => void,
+      ) {}
+      observe(target: Element): void {
+        queueMicrotask(() => this.callback([{ isIntersecting: true, target }]));
+      }
+      unobserve(): void {}
+      disconnect(): void {}
+    }
+    vi.stubGlobal('IntersectionObserver', StubIntersectionObserver);
+    onTestFinished(() => {
+      HTMLCanvasElement.prototype.getContext = originalGetContext;
+      HTMLCanvasElement.prototype.toDataURL = originalToDataURL;
+    });
+
+    const figurePdf = '/api/v4/paper/project-asset?project=deadbeef00001111&file=paper%2Ffigures%2Fplot.pdf';
+    const figure = {
+      kind: 'figure',
+      index: 1,
+      label: 'fig:plot',
+      caption: 'Plot of same-URL vector figure.',
+      section: '2 Method',
+      asset_rel_path: 'paper/figures/plot.pdf',
+      file_url: figurePdf,
+      previewable: false,
+      source_file: 'paper/sections/method.tex',
+      line: 4,
+      page_hint: 3,
+    };
+    const manuscript = makeManuscript({
+      id: 'ms-figure',
+      figures: [figure],
+      figure_count: 1,
+      compiled_at_ms: 1_000,
+    });
+    const overview = makePaperOverview([manuscript]);
+    let current = overview;
+    mockFetchJson(() => ({ body: current }));
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const showcase = createProjectPaperShowcase({
+      projectPath: overview.project_path,
+      variant: 'world',
+      attachTo: host,
+    });
+    onTestFinished(() => showcase.destroy());
+    await vi.waitFor(() => expect(showcase.el.querySelector('.pps-title')?.textContent).toBe(manuscript.title));
+    showcase.el.querySelector<HTMLButtonElement>('[data-showcase-tab="figures"]')!.click();
+    await vi.waitFor(() => expect(showcase.el.querySelector('.pps-fig-thumb-img')).not.toBeNull());
+    const firstShowcaseSrc = showcase.el.querySelector<HTMLImageElement>('.pps-fig-thumb-img')!.src;
+    expect(renderedUrls.filter(url => url.includes('plot.pdf'))).toHaveLength(1);
+
+    current = makePaperOverview([{ ...manuscript, compiled_at_ms: 2_000 }]);
+    showcase.refresh(true);
+    await vi.waitFor(() => expect(renderedUrls.filter(url => url.includes('plot.pdf'))).toHaveLength(2));
+    await vi.waitFor(() => {
+      expect(showcase.el.querySelector<HTMLImageElement>('.pps-fig-thumb-img')?.src).not.toBe(firstShowcaseSrc);
+    });
+
+    clearPaperProjectOverviewCaches();
+    const guideFigure = {
+      ...figure,
+      file_url: '/api/v4/paper/project-asset?project=deadbeef00001111&file=paper%2Ffigures%2Fplot-guide.pdf',
+      asset_rel_path: 'paper/figures/plot-guide.pdf',
+    };
+    const guideManuscript = makeManuscript({
+      id: 'ms-guide-figure',
+      figures: [guideFigure],
+      figure_count: 1,
+      compiled_at_ms: 3_000,
+    });
+    const guideOverview = makePaperOverview([guideManuscript]);
+    setActiveProjectPaper(guideOverview, { manuscriptId: guideManuscript.id, guideView: 'figures' });
+    const renderGuideToBody = () => {
+      document.body.replaceChildren();
+      const fragment = document.createDocumentFragment();
+      renderProjectFastReadGuide(fragment, { onRerender() {}, onSwitchManuscript() {}, onRefreshed() {} });
+      document.body.append(fragment);
+    };
+    renderGuideToBody();
+    await vi.waitFor(() => expect(document.querySelector('.pfr-gallery-media img')).not.toBeNull());
+    const firstGuideSrc = document.querySelector<HTMLImageElement>('.pfr-gallery-media img')!.src;
+    expect(renderedUrls.filter(url => url.includes('plot-guide.pdf'))).toHaveLength(1);
+
+    setActiveProjectPaper(
+      makePaperOverview([{ ...guideManuscript, compiled_at_ms: 4_000 }]),
+      { manuscriptId: guideManuscript.id, guideView: 'figures' },
+    );
+    renderGuideToBody();
+    await vi.waitFor(() => expect(renderedUrls.filter(url => url.includes('plot-guide.pdf'))).toHaveLength(2));
+    await vi.waitFor(() => {
+      expect(document.querySelector<HTMLImageElement>('.pfr-gallery-media img')?.src).not.toBe(firstGuideSrc);
+    });
+  });
+
   it('renders Project Papers quick-switcher in Paper Mode library and bridges directly into active session', async () => {
     const projectSummary: PaperProjectSummary = {
       project_id: 'deadbeef00001111',

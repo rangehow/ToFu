@@ -483,6 +483,10 @@ pub struct ValidatedCheckpointView {
     pub archive_id: String,
     pub receipt: Value,
     pub messages: Vec<Message>,
+    /// Number of prior-turn `Role::Tool` messages present in the leading
+    /// history prefix of `messages`, excluded from `tool_round_count` and
+    /// `adopted_tool_rounds`.
+    pub prior_turn_tool_count: usize,
     pub tool_round_count: usize,
     /// Tool rounds owned by the immediate source Attempt (`tool_round_count -
     /// inherited_tool_rounds`), matching the domain of `settled_tools`.
@@ -535,6 +539,13 @@ pub struct AdoptedRecoveryView {
     pub archive_id: String,
     pub checkpoint_receipt: Value,
     pub messages: Vec<Message>,
+    /// Number of prior-turn `Role::Tool` messages preserved in `messages`
+    /// before this Turn began; passed into the resumed `Session` so multi-hop
+    /// checkpoints keep exact current-turn `toolRoundCount`.
+    pub prior_turn_tool_count: usize,
+    /// Total settled tool rounds belonging to this Turn (across all hops up to
+    /// the adopted checkpoint), excluding `prior_turn_tool_count`.
+    pub tool_round_count: usize,
     pub committed_content: String,
     pub committed_thinking: String,
     /// Tool rounds owned by the immediate source Attempt inside the adopted
@@ -1383,6 +1394,12 @@ fn rolled_back_thinking_only<'a>(
     str_field(entry, "thinking").filter(|thinking| !thinking.is_empty())
 }
 
+use self::prior_turn::{
+    has_turn_user_boundary_after_tool_prefix, infer_legacy_prior_turn_tool_count,
+};
+
+mod prior_turn;
+
 #[allow(clippy::too_many_arguments)]
 fn validate_checkpoint_view_for_recovery(
     lineage: &AcceptedRecoveryLineage,
@@ -1393,6 +1410,31 @@ fn validate_checkpoint_view_for_recovery(
     expectations: &CheckpointPolicyExpectations,
     rewound: bool,
     expected_inherited_tool_rounds: Option<usize>,
+) -> Result<ValidatedCheckpointView, RecoveryError> {
+    validate_checkpoint_view_with_bounds(
+        lineage,
+        archive_id,
+        archive_response,
+        source_summary,
+        turn_projection,
+        expectations,
+        rewound,
+        expected_inherited_tool_rounds,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_checkpoint_view_with_bounds(
+    lineage: &AcceptedRecoveryLineage,
+    archive_id: &str,
+    archive_response: &Value,
+    source_summary: &SourceLogSummary,
+    turn_projection: Option<&Map<String, Value>>,
+    expectations: &CheckpointPolicyExpectations,
+    rewound: bool,
+    expected_inherited_tool_rounds: Option<usize>,
+    expected_grandparent_prior_tools: Option<usize>,
 ) -> Result<ValidatedCheckpointView, RecoveryError> {
     if archive_id.is_empty() {
         return Err(RecoveryError::new(
@@ -1511,7 +1553,7 @@ fn validate_checkpoint_view_for_recovery(
     let messages = parse_checkpoint_messages(raw_post)?;
 
     // Tool-prefix verification against committed durable settlements.
-    let tool_round_count = witness
+    let raw_tool_round_count = witness
         .get("toolRoundCount")
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok())
@@ -1521,28 +1563,93 @@ fn validate_checkpoint_view_for_recovery(
                 "checkpoint resumeWitness missing valid toolRoundCount",
             )
         })?;
-    let post_pairs = extract_post_tool_pairs(&messages);
-    if post_pairs.len() != tool_round_count {
-        return Err(RecoveryError::new(
-            RecoveryRefusalCode::CheckpointToolPrefixMismatch,
-            format!(
-                "checkpoint postMessages has {} tool results but witness toolRoundCount is {tool_round_count}",
-                post_pairs.len()
-            ),
-        ));
-    }
-    // `toolRoundCount` counts every tool round in the whole working view, while
-    // the source log settles only the rounds this Attempt itself ran. Because
-    // checkpoint saves are best-effort, a source that resumed from a checkpoint
-    // may have settled more own tools than its latest checkpoint captured, so
-    // subtracting `settled_tools.len()` can shift left into the predecessor's
-    // prefix. Anchor the boundary using the grandparent checkpoint's exact
-    // inherited count when available, or a unique match on the first settled
-    // own tool call otherwise (failing closed on ambiguity or mismatch).
+    let explicit_prior_turn_tools = match witness.get("priorTurnToolCount") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| {
+                    RecoveryError::new(
+                        RecoveryRefusalCode::CheckpointToolPrefixMismatch,
+                        "checkpoint resumeWitness has invalid priorTurnToolCount",
+                    )
+                })?,
+        ),
+    };
+    let all_post_pairs = extract_post_tool_pairs(&messages);
+    let (prior_turn_tool_count, tool_round_count) = if let Some(prior) = explicit_prior_turn_tools {
+        if let Some(gp_prior) = expected_grandparent_prior_tools {
+            if prior != gp_prior {
+                return Err(RecoveryError::new(
+                    RecoveryRefusalCode::CheckpointToolPrefixMismatch,
+                    format!(
+                        "checkpoint priorTurnToolCount ({prior}) disagrees with predecessor baseline ({gp_prior})"
+                    ),
+                ));
+            }
+        }
+        let expected_total = prior.checked_add(raw_tool_round_count).ok_or_else(|| {
+            RecoveryError::new(
+                RecoveryRefusalCode::CheckpointToolPrefixMismatch,
+                "checkpoint priorTurnToolCount + toolRoundCount overflow",
+            )
+        })?;
+        if all_post_pairs.len() != expected_total {
+            return Err(RecoveryError::new(
+                RecoveryRefusalCode::CheckpointToolPrefixMismatch,
+                format!(
+                    "checkpoint postMessages has {} tool results but witness priorTurnToolCount ({prior}) + toolRoundCount ({raw_tool_round_count}) is {expected_total}",
+                    all_post_pairs.len()
+                ),
+            ));
+        }
+        if !has_turn_user_boundary_after_tool_prefix(&messages, prior) {
+            return Err(RecoveryError::new(
+                RecoveryRefusalCode::CheckpointToolPrefixMismatch,
+                format!(
+                    "checkpoint claims {prior} prior-turn tool rounds without a Turn user boundary"
+                ),
+            ));
+        }
+        (prior, raw_tool_round_count)
+    } else {
+        if all_post_pairs.len() != raw_tool_round_count {
+            return Err(RecoveryError::new(
+                RecoveryRefusalCode::CheckpointToolPrefixMismatch,
+                format!(
+                    "checkpoint postMessages has {} tool results but witness toolRoundCount is {raw_tool_round_count}",
+                    all_post_pairs.len()
+                ),
+            ));
+        }
+        if let Some(inferred_prior) = infer_legacy_prior_turn_tool_count(
+            lineage,
+            &messages,
+            &all_post_pairs,
+            &source_summary.settled_tools,
+            expected_grandparent_prior_tools,
+        ) {
+            (inferred_prior, raw_tool_round_count - inferred_prior)
+        } else {
+            (0, raw_tool_round_count)
+        }
+    };
+    let post_pairs = &all_post_pairs[prior_turn_tool_count..];
+    // `toolRoundCount` counts every tool round belonging to this Turn across
+    // its resume hops (excluding `prior_turn_tool_count` from earlier Turns),
+    // while the source log settles only the rounds this Attempt itself ran.
+    // Because checkpoint saves are best-effort, a source that resumed from a
+    // checkpoint may have settled more own tools than its latest checkpoint
+    // captured, so subtracting `settled_tools.len()` can shift left into the
+    // predecessor's prefix. Anchor the boundary using the grandparent
+    // checkpoint's exact inherited count when available, or a unique match on
+    // the first settled own tool call otherwise (failing closed on ambiguity or
+    // mismatch).
     let inherited_tool_rounds = resolve_inherited_tool_rounds(
         lineage,
         tool_round_count,
-        &post_pairs,
+        post_pairs,
         &source_summary.settled_tools,
         expected_inherited_tool_rounds,
     )?;
@@ -1717,6 +1824,7 @@ fn validate_checkpoint_view_for_recovery(
         archive_id: archive_id.to_owned(),
         receipt: Value::Object(receipt.clone()),
         messages,
+        prior_turn_tool_count,
         tool_round_count,
         attempt_tool_rounds,
         execution_digest: execution_digest.to_owned(),
@@ -2197,8 +2305,17 @@ pub struct AdoptRecoveryRequest {
     pub now_ms: u64,
 }
 
+/// Grandparent checkpoint bounds recovered from `ckpt-{grandparent_id}` for
+/// multi-hop resumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GrandparentCheckpointBounds {
+    inherited_tool_rounds: usize,
+    prior_turn_tool_count: Option<usize>,
+}
+
 /// Read `ckpt-{grandparent_id}` for an inheriting source Attempt to recover the
-/// exact number of inherited tool rounds in its starting working view.
+/// exact number of inherited tool rounds (and prior-turn baseline) in its
+/// starting working view.
 ///
 /// Missing (`database_not_found` or `null`) or non-completed/unmatched archives
 /// yield `Ok(None)` so pure validation falls back to unique first-call alignment;
@@ -2207,7 +2324,8 @@ fn read_expected_inherited_tool_rounds(
     client: &StorageV2Client,
     lineage: &AcceptedRecoveryLineage,
     source_attempt: &Value,
-) -> Result<Option<usize>, RecoveryError> {
+    child_explicit_prior_turn_tools: Option<usize>,
+) -> Result<Option<GrandparentCheckpointBounds>, RecoveryError> {
     if !lineage.source_inherits_working_view {
         return Ok(None);
     }
@@ -2256,12 +2374,46 @@ fn read_expected_inherited_tool_rounds(
     {
         return Ok(None);
     }
-    let Some(base_rounds) = witness
+    let Some(raw_base_rounds) = witness
         .get("toolRoundCount")
         .and_then(Value::as_u64)
         .and_then(|value| usize::try_from(value).ok())
     else {
         return Ok(None);
+    };
+    let gp_explicit_prior = witness
+        .get("priorTurnToolCount")
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok());
+    let (base_rounds, prior_turn_tool_count) = match (
+        gp_explicit_prior,
+        child_explicit_prior_turn_tools,
+    ) {
+        (Some(gp_prior), _) => (raw_base_rounds, Some(gp_prior)),
+        (None, Some(child_prior)) if child_prior > 0 => {
+            // Mixed legacy->fixed multi-hop: grandparent was saved before
+            // `priorTurnToolCount` existed (so its `toolRoundCount` included
+            // the `child_prior` prior-turn tools). Verify the grandparent
+            // archive also has a Turn user boundary after `child_prior` tools.
+            let gp_msgs = response
+                .get("postMessages")
+                .and_then(|raw| parse_checkpoint_messages(raw).ok());
+            if let Some(normalized) = raw_base_rounds.checked_sub(child_prior).filter(|_| {
+                gp_msgs
+                    .as_deref()
+                    .is_some_and(|m| has_turn_user_boundary_after_tool_prefix(m, child_prior))
+            }) {
+                (normalized, Some(child_prior))
+            } else {
+                return Err(RecoveryError::new(
+                    RecoveryRefusalCode::CheckpointToolPrefixMismatch,
+                    format!(
+                        "grandparent checkpoint {archive_id} toolRoundCount ({raw_base_rounds}) is incompatible with priorTurnToolCount ({child_prior})"
+                    ),
+                ));
+            }
+        }
+        (None, _) => (raw_base_rounds, None),
     };
     // `answer_guidance` adoption appends the single `[ask_human, answer]` pair
     // directly to `messages` without writing a source task-log event;
@@ -2278,7 +2430,10 @@ fn read_expected_inherited_tool_rounds(
         } else {
             base_rounds
         };
-    Ok(Some(expected))
+    Ok(Some(GrandparentCheckpointBounds {
+        inherited_tool_rounds: expected,
+        prior_turn_tool_count,
+    }))
 }
 
 /// Verify accepted successor lineage, live worker publication fence, source
@@ -2541,9 +2696,17 @@ pub fn verify_and_adopt_checkpoint(
             paid_usage: paid,
         });
     }
-    let expected_inherited_tool_rounds =
-        read_expected_inherited_tool_rounds(client, &lineage, &source_attempt)?;
-    let mut validated = validate_checkpoint_view_for_recovery(
+    let child_explicit_prior_turn_tools = archive_response
+        .pointer("/archive/receipt/resumeWitness/priorTurnToolCount")
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok());
+    let grandparent_bounds = read_expected_inherited_tool_rounds(
+        client,
+        &lineage,
+        &source_attempt,
+        child_explicit_prior_turn_tools,
+    )?;
+    let mut validated = validate_checkpoint_view_with_bounds(
         &lineage,
         &req.archive_id,
         &archive_response,
@@ -2551,11 +2714,13 @@ pub fn verify_and_adopt_checkpoint(
         if rewound { None } else { turn_projection },
         &req.expectations,
         rewound,
-        expected_inherited_tool_rounds,
+        grandparent_bounds.map(|b| b.inherited_tool_rounds),
+        grandparent_bounds.and_then(|b| b.prior_turn_tool_count),
     )?;
 
     let adopted_tool_rounds = reconstruct_adopted_tool_rounds(
         &validated.messages,
+        validated.prior_turn_tool_count,
         &validated.settled_tools,
         turn_projection,
     );
@@ -2584,6 +2749,8 @@ pub fn verify_and_adopt_checkpoint(
         archive_id: validated.archive_id,
         checkpoint_receipt: validated.receipt,
         messages: validated.messages,
+        prior_turn_tool_count: validated.prior_turn_tool_count,
+        tool_round_count: validated.tool_round_count,
         committed_content: if rewound {
             String::new()
         } else {
@@ -2778,6 +2945,7 @@ pub(crate) fn reconstruct_prior_timing(
 /// `attemptId`, `taskId`) across both single-hop and multi-hop resumes.
 fn reconstruct_adopted_tool_rounds(
     messages: &[Message],
+    prior_turn_tool_count: usize,
     settled_tools: &[SettledToolEvidence],
     turn_projection: Option<&Map<String, Value>>,
 ) -> Vec<Value> {
@@ -2826,6 +2994,7 @@ fn reconstruct_adopted_tool_rounds(
     let post_pairs = extract_post_tool_pairs(messages);
     post_pairs
         .into_iter()
+        .skip(prior_turn_tool_count)
         .map(|(call_id, tool_name, result_text)| {
             let fallback_status =
                 if settled_error_by_id.get(call_id.as_str()).copied() == Some(true) {
@@ -4732,190 +4901,7 @@ mod tests {
             err.detail
         );
     }
-
-    #[test]
-    fn reconstruct_adopted_tool_rounds_preserves_rich_projection_metadata_and_inherited_hops() {
-        // Multi-hop transcript: call `c1` inherited from attempt 1, call `c2` settled in attempt 2.
-        let mut assistant_1 = Message::text(Role::Assistant, "");
-        assistant_1.tool_calls.push(ToolCall {
-            id: "c1".into(),
-            name: "read_file".into(),
-            arguments: r#"{"path":"AGENTS.md","start_line":1,"end_line":20}"#.into(),
-        });
-        let mut assistant_2 = Message::text(Role::Assistant, "");
-        assistant_2.tool_calls.push(ToolCall {
-            id: "c2".into(),
-            name: "run_command".into(),
-            arguments: r#"{"command":"git status"}"#.into(),
-        });
-        let messages = vec![
-            Message::text(Role::User, "inspect"),
-            assistant_1,
-            Message::tool_result("c1", "file body"),
-            assistant_2,
-            Message::tool_result("c2", "clean"),
-        ];
-        // Source attempt 2's own task log only contains `c2`, NOT inherited `c1`.
-        let settled_tools = vec![SettledToolEvidence {
-            call_id: "c2".into(),
-            tool_name: "run_command".into(),
-            effect_state: "returned".into(),
-            is_error: false,
-            result: "clean".into(),
-            operation_id: Some("op-2".into()),
-        }];
-        let projection = json!({
-            "toolRounds": [
-                {
-                    "toolCallId": "c1",
-                    "toolName": "read_file",
-                    "toolArgs": "{\"path\":\"AGENTS.md\",\"start_line\":1,\"end_line\":20}",
-                    "query": "Read AGENTS.md L1-20",
-                    "toolContent": "file body",
-                    "status": "done",
-                    "tStart": 1000,
-                    "tEnd": 1050,
-                    "attemptId": "att-1",
-                    "llmRound": 1
-                },
-                {
-                    "toolCallId": "c2",
-                    "toolName": "run_command",
-                    "toolArgs": "{\"command\":\"git status\"}",
-                    "query": "$ git status",
-                    "results": [{"command": "git status", "exitCode": 0, "badge": "exit 0"}],
-                    "toolContent": "clean",
-                    "status": "done",
-                    "attemptId": "att-2",
-                    "llmRound": 2
-                }
-            ]
-        });
-        let reconstructed =
-            reconstruct_adopted_tool_rounds(&messages, &settled_tools, projection.as_object());
-        assert_eq!(reconstructed.len(), 2);
-        assert_eq!(reconstructed[0]["toolCallId"], "c1");
-        assert_eq!(reconstructed[0]["query"], "Read AGENTS.md L1-20");
-        assert_eq!(
-            reconstructed[0]["toolArgs"],
-            "{\"path\":\"AGENTS.md\",\"start_line\":1,\"end_line\":20}"
-        );
-        assert_eq!(reconstructed[0]["attemptId"], "att-1");
-        assert_eq!(reconstructed[1]["toolCallId"], "c2");
-        assert_eq!(reconstructed[1]["results"][0]["badge"], "exit 0");
-    }
-
-    #[test]
-    fn reconstruct_prior_usage_and_timing_preserve_multi_hop_history_across_hard_kills() {
-        let mut cumulative = TurnUsageTotals::default();
-        cumulative.record_round(
-            1,
-            "deepseek-v4.1-flash-1214",
-            "R1",
-            &json!({"prompt_tokens": 100_000, "completion_tokens": 2_000, "stream_elapsed_ms": 12_000}),
-        );
-        cumulative.record_round(
-            2,
-            "deepseek-v4.1-flash-1214",
-            "R2",
-            &json!({"prompt_tokens": 120_000, "completion_tokens": 1_500, "stream_elapsed_ms": 9_000}),
-        );
-        // Immediate source Attempt 2 only has its own round (R2 -> roundNum 1) in source_events.
-        let source_events = vec![json!({
-            "sequence": 1,
-            "event": {
-                "type": "round_usage",
-                "roundNum": 1,
-                "model": "deepseek-v4.1-flash-1214",
-                "tag": "R1",
-                "usage": {"prompt_tokens": 120_000, "completion_tokens": 1_500, "stream_elapsed_ms": 9_000}
-            }
-        })];
-        let turn_projection = json!({
-            "usage": cumulative.to_projection_json(),
-            "apiRounds": cumulative.api_rounds,
-            "lastRoundUsage": cumulative.last_round_usage,
-            "model": "deepseek-v4.1-flash-1214",
-        });
-        let recovered_usage = reconstruct_prior_usage(turn_projection.as_object(), &source_events);
-        assert_eq!(recovered_usage.rounds, 2);
-        assert_eq!(recovered_usage.input_tokens, 220_000);
-        assert_eq!(recovered_usage.output_tokens, 3_500);
-        assert_eq!(recovered_usage.api_rounds.len(), 2);
-
-        // Multi-hop hard kill: prior attempts never wrote timingTrace; Turn createdAt anchors tStart.
-        let lineage = AcceptedRecoveryLineage {
-            owner_user_id: 1,
-            conversation_id: "conv-1".into(),
-            turn_id: "turn-1".into(),
-            successor_attempt_id: "att-5".into(),
-            successor_task_id: "conversation-attempt:att-5".into(),
-            successor_operation: "continue".into(),
-            source_attempt_id: "att-4".into(),
-            source_task_id: "conversation-attempt:att-4".into(),
-            source_status: "interrupted".into(),
-            source_cause: "server_restart".into(),
-            source_inherits_working_view: true,
-        };
-        let current_turn = json!({"turnId": "turn-1", "createdAt": 1_798_080_143_518_u64});
-        let source_attempt = json!({
-            "attemptId": "att-4",
-            "createdAt": 1_798_084_020_000_u64,
-            "startedAt": 1_798_084_022_000_u64,
-        });
-        let timing = reconstruct_prior_timing(
-            &current_turn,
-            &source_attempt,
-            &lineage,
-            turn_projection.as_object(),
-            &[],
-            &recovered_usage,
-        );
-        assert_eq!(timing.turn_started_at_ms, Some(1_798_080_143_518));
-
-        // When a prior settled timingTrace exists, preserve its tStart, tEnd, compaction spans, and gaps.
-        let mut with_trace = turn_projection.as_object().unwrap().clone();
-        with_trace.insert(
-            "timingTrace".into(),
-            json!({
-                "version": 1,
-                "tStart": 1_798_080_143_600_u64,
-                "tEnd": 1_798_081_271_600_u64,
-                "summary": {
-                    "admissionWaitMs": 82,
-                    "retryWaitMs": 300,
-                    "compactionMs": 1_400,
-                    "approvalWaitMs": 500,
-                    "orchestrationMs": 250,
-                    "startupMs": 180,
-                    "ttftMs": 1_900,
-                },
-                "spans": [
-                    {"spanId": "turn", "parent": null, "depth": 0, "kind": "turn", "name": "turn", "tStart": 1_798_080_143_600_u64, "tEnd": 1_798_081_271_600_u64, "status": "aborted", "attrs": {}},
-                    {"spanId": "compact-1", "parent": "turn", "depth": 1, "kind": "compaction", "name": "compaction", "tStart": 1_798_080_500_000_u64, "tEnd": 1_798_080_501_400_u64, "status": "done", "attrs": {}}
-                ],
-                "gaps": [{"tStart": 1_798_080_400_000_u64, "tEnd": 1_798_080_410_000_u64}],
-            }),
-        );
-        let settled_timing = reconstruct_prior_timing(
-            &current_turn,
-            &source_attempt,
-            &lineage,
-            Some(&with_trace),
-            &[],
-            &recovered_usage,
-        );
-        assert_eq!(settled_timing.turn_started_at_ms, Some(1_798_080_143_600));
-        assert_eq!(settled_timing.prior_t_end_ms, Some(1_798_081_271_600));
-        assert_eq!(settled_timing.prior_admission_wait_ms, 82);
-        assert_eq!(settled_timing.prior_retry_wait_ms, 300);
-        assert_eq!(settled_timing.prior_compaction_ms, 1_400);
-        assert_eq!(settled_timing.prior_approval_wait_ms, 500);
-        assert_eq!(settled_timing.prior_orchestration_ms, 250);
-        assert_eq!(settled_timing.prior_startup_ms, 180);
-        assert_eq!(settled_timing.prior_ttft_ms, Some(1_900));
-        assert_eq!(settled_timing.prior_spans.len(), 1);
-        assert_eq!(settled_timing.prior_spans[0]["spanId"], "compact-1");
-        assert_eq!(settled_timing.prior_gaps.len(), 1);
-    }
 }
+
+#[cfg(test)]
+mod prior_turn_tests;

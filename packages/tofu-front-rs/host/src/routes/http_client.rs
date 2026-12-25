@@ -98,6 +98,12 @@ pub(crate) struct OutboundResponse {
 pub(crate) struct OutboundError {
     pub(crate) timed_out: bool,
     pub(crate) detail: String,
+    /// True only when the failure proves no request bytes reached the peer
+    /// (URL/build/setup error or a connect/DNS/TLS failure before dispatch).
+    /// Every ambiguous post-send failure (including body/stream errors,
+    /// timeouts, and dropped connections) stays false so callers never replay
+    /// another billable POST.
+    pub(crate) pre_send: bool,
 }
 
 impl OutboundError {
@@ -105,6 +111,7 @@ impl OutboundError {
         Self {
             timed_out: true,
             detail: msg.into(),
+            pre_send: false,
         }
     }
 
@@ -112,6 +119,15 @@ impl OutboundError {
         Self {
             timed_out: false,
             detail: msg.into(),
+            pre_send: false,
+        }
+    }
+
+    fn network_pre_send(msg: impl Into<String>) -> Self {
+        Self {
+            timed_out: false,
+            detail: msg.into(),
+            pre_send: true,
         }
     }
 }
@@ -371,7 +387,7 @@ fn shared_reqwest_client_with_proxy(
         return Ok(existing);
     }
     let built = build_reqwest_client(follow_redirects, direct_loopback, proxy.as_deref())
-        .map_err(OutboundError::network)?;
+        .map_err(OutboundError::network_pre_send)?;
     Ok(pool
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -402,9 +418,9 @@ fn is_loopback_url(parsed: &url::Url) -> bool {
 fn parse_http_url(raw_url: &str) -> Result<url::Url, OutboundError> {
     let trimmed = raw_url.trim();
     let parsed = url::Url::parse(trimmed)
-        .map_err(|e| OutboundError::network(format!("Invalid URI: {e}")))?;
+        .map_err(|e| OutboundError::network_pre_send(format!("Invalid URI: {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(OutboundError::network(format!(
+        return Err(OutboundError::network_pre_send(format!(
             "Unsupported URL scheme: {}",
             parsed.scheme()
         )));
@@ -420,13 +436,13 @@ fn build_reqwest_request(
     body: Option<Vec<u8>>,
 ) -> Result<reqwest::RequestBuilder, OutboundError> {
     let method = Method::from_bytes(method_str.as_bytes())
-        .map_err(|e| OutboundError::network(format!("Invalid method: {e}")))?;
+        .map_err(|e| OutboundError::network_pre_send(format!("Invalid method: {e}")))?;
     let mut builder = client.request(method, url);
     for (name, value) in headers {
         let header_name = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| OutboundError::network("Invalid HTTP header name"))?;
+            .map_err(|_| OutboundError::network_pre_send("Invalid HTTP header name"))?;
         let header_value = HeaderValue::from_str(value)
-            .map_err(|_| OutboundError::network("Invalid HTTP header value"))?;
+            .map_err(|_| OutboundError::network_pre_send("Invalid HTTP header value"))?;
         builder = builder.header(header_name, header_value);
     }
     if let Some(bytes) = body {
@@ -716,6 +732,11 @@ pub(crate) async fn request_bytes(
         .map_err(|e| {
             if e.is_timeout() {
                 OutboundError::timeout(format!("Request timed out ({timeout_secs}s)"))
+            } else if e.is_connect() || e.is_builder() {
+                OutboundError::network_pre_send(format!(
+                    "HTTP request failed before send: {}",
+                    format_reqwest_error(e)
+                ))
             } else {
                 OutboundError::network(format!("HTTP request failed: {}", format_reqwest_error(e)))
             }

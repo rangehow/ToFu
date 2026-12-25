@@ -391,7 +391,6 @@ impl ExecutionSession {
             }
             state.settling_thread = Some(current_thread);
             state.phase = Phase::Settling;
-            state.phase_at = (self.clock)();
             let context = SettlementContext {
                 execution_id: self.execution_id.clone(),
                 kind: self.kind.clone(),
@@ -402,8 +401,71 @@ impl ExecutionSession {
             };
             (std::mem::take(&mut state.resources), context)
         };
+        struct SettleGuard<'a> {
+            session: &'a ExecutionSession,
+            outcome: Phase,
+            cause: String,
+            dispositions: Vec<(ResourceName, ResourceDisposition)>,
+            completed: bool,
+        }
+        impl Drop for SettleGuard<'_> {
+            fn drop(&mut self) {
+                if self.completed {
+                    return;
+                }
+                let mut state = match self.session.state.lock() {
+                    Ok(guard) => guard,
+                    Err(poison) => poison.into_inner(),
+                };
+                if state.receipt.is_none() {
+                    let cause = if self.cause.is_empty() {
+                        "settlement_unwound".into()
+                    } else {
+                        self.cause.clone()
+                    };
+                    let receipt = Arc::new(TerminalReceipt {
+                        execution_id: self.session.execution_id.clone(),
+                        kind: self.session.kind.clone(),
+                        requested_outcome: self.outcome,
+                        outcome: Phase::Failed,
+                        cause,
+                        invariants_satisfied: false,
+                        resource_dispositions: std::mem::take(&mut self.dispositions),
+                        duration: Duration::ZERO,
+                    });
+                    state.phase = Phase::Failed;
+                    state.receipt = Some(receipt);
+                }
+                state.settling_thread = None;
+                drop(state);
+                self.session.finished.notify_all();
+                if let Some(registry) = self.session.registry.upgrade() {
+                    let mut members = match registry.lock() {
+                        Ok(guard) => guard,
+                        Err(poison) => poison.into_inner(),
+                    };
+                    if members
+                        .get(&self.session.execution_id)
+                        .is_some_and(|member| std::ptr::eq(member.as_ptr(), self.session))
+                    {
+                        members.remove(&self.session.execution_id);
+                    }
+                }
+            }
+        }
+        let mut guard = SettleGuard {
+            session: self,
+            outcome,
+            cause: context.cause.clone(),
+            dispositions: Vec::with_capacity(resources.len()),
+            completed: false,
+        };
+        let settle_at = (self.clock)();
+        self.state
+            .lock()
+            .map_err(|_| SessionError::StatePoisoned)?
+            .phase_at = settle_at;
         resources.sort_by(|a, b| b.order.cmp(&a.order).then(a.name.cmp(&b.name)));
-        let mut dispositions = Vec::with_capacity(resources.len());
         for resource in resources {
             let result = catch_unwind(AssertUnwindSafe(|| (resource.release)(&context)));
             let disposition = match result {
@@ -412,14 +474,15 @@ impl ExecutionSession {
                 _ if resource.recoverable => ResourceDisposition::Deferred,
                 _ => ResourceDisposition::Failed,
             };
-            dispositions.push((resource.name, disposition));
+            guard.dispositions.push((resource.name, disposition));
             self.state
                 .lock()
                 .map_err(|_| SessionError::StatePoisoned)?
                 .held
                 .retain(|name| *name != resource.name);
         }
-        let valid = dispositions
+        let valid = guard
+            .dispositions
             .iter()
             .all(|(_, disposition)| *disposition != ResourceDisposition::Failed);
         let now = (self.clock)();
@@ -434,7 +497,7 @@ impl ExecutionSession {
                 context.cause
             },
             invariants_satisfied: valid,
-            resource_dispositions: dispositions,
+            resource_dispositions: std::mem::take(&mut guard.dispositions),
             duration: now.saturating_sub(self.created),
         });
         {
@@ -444,6 +507,7 @@ impl ExecutionSession {
             state.heartbeat_at = now;
             state.receipt = Some(Arc::clone(&receipt));
             state.settling_thread = None;
+            guard.completed = true;
         }
         self.finished.notify_all();
         if let Some(registry) = self.registry.upgrade() {

@@ -1538,3 +1538,33 @@ fn every_scheduler_create_fault_recovers_document_claim_count_indexes_and_outbox
         assert_scheduler_create_fault_replay_converges(vfs, &command);
     }
 }
+
+#[test]
+fn scheduler_task_update_rejects_null_last_run_and_last_poll_at() {
+    let vfs = prepared_vfs();
+    let mut database = simulated_database(vfs);
+    execute(&mut database, &scheduler_fault_create(), 2_000).unwrap();
+
+    for field in ["last_run", "last_poll_at"] {
+        let mut payload = json!({
+            "task_id": "scheduler-fault",
+            "user_id": 11,
+        });
+        payload[field] = Value::Null;
+        let err = execute(
+            &mut database,
+            &request(
+                "scheduler.task.update",
+                11,
+                payload,
+                Some(&format!("sched-null-{field}")),
+            ),
+            2_100,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SemanticExecutionError::InvalidPayloadFence(ref msg) if msg.contains(field)),
+            "expected InvalidPayloadFence naming {field}, got {err:?}"
+        );
+    }
+}

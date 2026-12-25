@@ -2582,6 +2582,7 @@ impl ProductionToolPort {
                 | "cinema_render_cutlist"
                 | "cinema_mux_av"
                 | "cinema_compare_versions"
+                | "cinema_compose_showcase"
                 | "cinema_audio_analyze"
                 | "cinema_score_render"
                 | "cinema_cost_quote"

@@ -201,7 +201,7 @@ pub fn run_cinema_tool_for_role(
                     json!("Visually inspect the attached lock_sheet.jpg; gather candidate taste ratings if selecting hero plates, then call cinema_prepare_first_frame before any generate_video I2V call.")
                 });
             }
-            "cinema_render_cutlist" | "cinema_mux_av" => {
+            "cinema_render_cutlist" | "cinema_mux_av" | "cinema_compose_showcase" => {
                 obj.entry("budget_mode".to_string())
                     .or_insert_with(|| json!("zero_cost_local"));
                 obj.entry("next_step_hint".to_string()).or_insert_with(|| {

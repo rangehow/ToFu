@@ -13,7 +13,7 @@ stem analysis & `motion-audio-v2` score engine, and `media_model_facts.json`
 pre-spend cost quote/ledger gate).
 
 Entry points: `src/generation/` (unified multimodal adapters & crash-consistent async state machine), `src/slides/` (`src/slides/AGENTS.md`), `src/motion/`
-(`src/motion/AGENTS.md`), `src/motion/cinema/`, `src/common.rs`, `src/lib.rs`.
+(`src/motion/AGENTS.md`), `src/motion/cinema/` (including `showcase.rs` split-screen compositor), `src/bin/tofu-cinema-cli.rs` (direct CLI driver), `src/common.rs`, `src/lib.rs`.
 
 ## Boundaries
 

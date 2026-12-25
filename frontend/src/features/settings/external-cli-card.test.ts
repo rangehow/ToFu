@@ -217,6 +217,66 @@ describe('external-cli-card', () => {
     session.scope.destroy();
   });
 
+  it('never labels non-OpenCode CLI models as free, while allowing OpenCode explicit free models', async () => {
+    document.documentElement.lang = 'zh';
+    const inventory = sampleInventory();
+    inventory.clis[1] = {
+      ...inventory.clis[1],
+      state: 'ready',
+      models: [{id: 'qwen3-coder', name: 'Qwen3 Coder', free: true}],
+      model_count: 1,
+    };
+    externalClisStatus.mockResolvedValue(inventory);
+
+    const host = document.createElement('section');
+    document.body.append(host);
+    const session = makeSession();
+    const scope = mountLocalClisHub(host, session);
+    await flushMicrotasks();
+    expect(host.textContent).not.toContain('免费');
+    scope.destroy();
+    session.scope.destroy();
+
+    document.documentElement.lang = 'en';
+    const opencodeEntry: ExternalCliEntry = {
+      driver: 'opencode_acp',
+      subscription: 'opencode',
+      provider_id: 'local_cli:opencode',
+      label: 'OpenCode (CLI)',
+      brand: 'opencode',
+      protocol: 'acp-v1',
+      executable: 'opencode',
+      executable_path: '/usr/local/bin/opencode',
+      installed: true,
+      state: 'ready',
+      has_free_or_cli_quota: true,
+      supports_mode_c: true,
+      install_command: '',
+      docs_url: '',
+      models: [
+        {id: 'opencode/free-x', name: 'Free X', free: true},
+        {id: 'opencode/paid-y', name: 'Paid Y', free: false},
+      ],
+      model_count: 2,
+      engineReady: true,
+    };
+    externalClisStatus.mockResolvedValue({...inventory, clis: [...inventory.clis, opencodeEntry]});
+    const opencodeHost = document.createElement('section');
+    document.body.append(opencodeHost);
+    const opencodeSession = makeSession();
+    const opencodeScope = mountExternalCliCard(opencodeHost, opencodeSession, {
+      subscription: 'opencode',
+      driver: 'opencode_acp',
+      title: 'OpenCode (CLI)',
+      brand: 'opencode',
+    });
+    await flushMicrotasks();
+    expect(opencodeHost.textContent).toContain('2 cached model(s)');
+    expect(opencodeHost.textContent).toContain('(1 free)');
+    opencodeScope.destroy();
+    opencodeSession.scope.destroy();
+  });
+
   it('mounts Local Coding CLIs Hub with all 4 standalone ACP CLIs and read-only install commands', async () => {
     externalClisStatus.mockResolvedValue(sampleInventory());
 

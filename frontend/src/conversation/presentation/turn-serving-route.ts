@@ -215,22 +215,27 @@ export function resolveTurnServingRoute(value: unknown): TurnServingRoute {
     || text(turn.model)
     || text(turn.preset);
   const logicalModel = stripModelTransportPrefix(rawLogicalModel);
-  const wireModel = text(snapshot?.wire_model_id)
-    || text(actualModel?.model_id)
+  const hasAuthoritativeSnapshot = Boolean(snapshot) && snapshot?.legacy !== true;
+  const wireModel = (hasAuthoritativeSnapshot
+      ? (text(snapshot?.wire_model_id) || text(actualModel?.model_id))
+      : '')
     || text(lastRound?.resolvedModel)
     || text(dispatch.model)
+    || text(snapshot?.wire_model_id)
+    || text(actualModel?.model_id)
     || rawLogicalModel;
   const model = stripModelTransportPrefix(wireModel);
-  const providerId = text(snapshot?.provider_id)
+  const providerId = (hasAuthoritativeSnapshot ? text(snapshot?.provider_id) : '')
     || text(lastRound?.providerId)
     || text(dispatch.provider_id)
     || text(dispatch.providerId)
+    || text(snapshot?.provider_id)
     || text(turn.providerId)
     || text(turn.provider_id);
-  const keyName = text(snapshotCredential?.credential_id)
-    || text(lastRound?.keyName) || text(dispatch.key);
+  const keyName = (hasAuthoritativeSnapshot ? text(snapshotCredential?.credential_id) : '')
+    || text(lastRound?.keyName) || text(dispatch.key)
+    || text(snapshotCredential?.credential_id);
   const keyTail = text(lastRound?.keyTail) || text(dispatch.key_tail);
-  const hasRouteSnapshot = Boolean(snapshot);
   const hasLastRound = Boolean(lastRound);
   const hasLegacyAgentRound = Boolean(legacyRound || aggregateDispatch);
 
@@ -238,12 +243,19 @@ export function resolveTurnServingRoute(value: unknown): TurnServingRoute {
     model,
     wireModel,
     logicalModel,
-    brandModel: stripModelTransportPrefix(text(actualModel?.model_id) || model),
-    brandCreatorId: text(actualModel?.creator_id),
+    brandModel: stripModelTransportPrefix(
+      hasAuthoritativeSnapshot
+        ? (text(actualModel?.model_id) || model)
+        : (text(lastRound?.resolvedModel)
+          || text(dispatch.model)
+          || text(actualModel?.model_id)
+          || model),
+    ),
+    brandCreatorId: hasAuthoritativeSnapshot ? text(actualModel?.creator_id) : '',
     providerId,
     keyName,
     keyTail,
-    source: hasRouteSnapshot
+    source: hasAuthoritativeSnapshot
       ? 'route-snapshot'
       : hasLastRound
       ? 'last-round'

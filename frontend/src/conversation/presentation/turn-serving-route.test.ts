@@ -66,6 +66,93 @@ describe('resolveTurnServingRoute', () => {
     expect(fromSnapshot.brandModel).toBe('gemini-4-neon');
   });
 
+  it('uses the native serving route over a legacy projection snapshot and keeps registered identity distinct', () => {
+    const route = resolveTurnServingRoute({
+      model: 'gemini-4-neon',
+      providerId: 'sub_credit_antigravity',
+      routeSnapshot: {
+        legacy: true,
+        wire_model_id: 'models/gemini-4-neon',
+        provider_id: 'sub_credit_antigravity',
+        actual_model: { creator_id: 'google', model_id: 'gemini-4-neon' },
+        selected_model: null,
+      },
+      lastRoundUsage: {
+        model: 'deepseek-v4.1-flash-1214',
+        resolvedModel: 'deepseek-v4.1-flash',
+        providerId: 'opencode_go',
+        keyName: 'k_ocgo',
+        keyTail: '1234',
+      },
+    });
+    expect(route.model).toBe('deepseek-v4.1-flash');
+    expect(route.wireModel).toBe('deepseek-v4.1-flash');
+    expect(route.logicalModel).toBe('deepseek-v4.1-flash-1214');
+    expect(route.brandModel).toBe('deepseek-v4.1-flash');
+    expect(route.providerId).toBe('opencode_go');
+    expect(route.keyName).toBe('k_ocgo');
+    expect(route.source).toBe('last-round');
+  });
+
+  it('distinguishes a registered Neon selection from the actual native DeepSeek serving model', () => {
+    const route = resolveTurnServingRoute({
+      routeSnapshot: {
+        wire_model_id: 'deepseek-v4.1-flash',
+        provider_id: 'opencode_go',
+        selected_model: { creator_id: 'google', model_id: 'gemini-4-neon' },
+        actual_model: { creator_id: 'deepseek', model_id: 'deepseek-v4.1-flash' },
+      },
+    });
+    expect(route.model).toBe('deepseek-v4.1-flash');
+    expect(route.logicalModel).toBe('gemini-4-neon');
+    expect(route.brandModel).toBe('deepseek-v4.1-flash');
+    expect(route.providerId).toBe('opencode_go');
+    expect(route.source).toBe('route-snapshot');
+  });
+
+  it('reports the actual local CLI route over a legacy projection snapshot', () => {
+    const route = resolveTurnServingRoute({
+      model: 'muse-ember-1.1',
+      providerId: 'sub_credit_antigravity',
+      routeSnapshot: {
+        legacy: true,
+        wire_model_id: 'muse-ember-1.1',
+        provider_id: 'sub_credit_antigravity',
+        actual_model: { creator_id: 'meta', model_id: 'muse-ember-1.1' },
+        selected_model: null,
+      },
+      lastRoundUsage: {
+        model: 'muse-ember-1.1',
+        resolvedModel: 'opencode/muse-ember-1.1-free',
+        providerId: 'local_cli:opencode',
+        keyName: 'local_identity',
+        keyTail: '',
+      },
+    });
+    expect(route.model).toBe('opencode/muse-ember-1.1-free');
+    expect(route.wireModel).toBe('opencode/muse-ember-1.1-free');
+    expect(route.logicalModel).toBe('muse-ember-1.1');
+    expect(route.brandModel).toBe('opencode/muse-ember-1.1-free');
+    expect(route.providerId).toBe('local_cli:opencode');
+    expect(route.source).toBe('last-round');
+  });
+
+  it('treats a synthesized legacy snapshot alone as projection evidence rather than a served route', () => {
+    const route = resolveTurnServingRoute({
+      model: 'gemini-4-neon',
+      providerId: 'sub_credit_antigravity',
+      routeSnapshot: {
+        legacy: true,
+        selected_model: null,
+        actual_model: { creator_id: 'legacy', model_id: 'gemini-4-neon' },
+        wire_model_id: 'gemini-4-neon',
+        provider_id: 'sub_credit_antigravity',
+      },
+    });
+    expect(route.model).toBe('gemini-4-neon');
+    expect(route.source).toBe('projection');
+  });
+
   it('renders finish-tag preset without models/ prefix while preserving raw wire id in route tooltip', () => {
     const finishInfoSource = readFileSync(
       join(REPO_ROOT, 'frontend/src/runtime/sections/ui/finish_info.js'),

@@ -3,6 +3,7 @@
  * schema. A projection lives for one synchronous render, retains original rows
  * and source indices, and never owns persistence, credentials or mutation policy.
  */
+import { providerMayCarryFreeTier } from '../../core/model-free-policy';
 import type {
   ModelRoutingConnection,
   ModelRoutingCredentialMetadata,
@@ -194,10 +195,11 @@ function inferTierForRow(
   providerId: string,
   credKinds: ReadonlySet<string>,
 ): ModelRoutingServiceTier {
+  const freeAllowed = providerMayCarryFreeTier(providerId, providerId.startsWith('local_cli:'));
   if (offering.service_tier === 'free' || offering.service_tier === 'subscription' || offering.service_tier === 'paid') {
-    return offering.service_tier;
+    return offering.service_tier === 'free' && !freeAllowed ? 'subscription' : offering.service_tier;
   }
-  if (offering.free_tier) return 'free';
+  if (offering.free_tier) return freeAllowed ? 'free' : 'subscription';
   if (
     providerId.startsWith('oauth_')
     || providerId.startsWith('sub_')

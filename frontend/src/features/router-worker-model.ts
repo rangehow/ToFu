@@ -67,10 +67,19 @@ export function createRouterWorkerModel(ports: RouterWorkerModelPorts, path: str
     return ids;
   }
 
+  function modelLabel(id: string): string {
+    const declared = ports.catalog.models().find(model => model?.model_id === id
+      && typeof model.display_name === 'string'
+      && model.display_name.trim() !== ''
+      && model.display_name.trim() !== model.model_id)?.display_name?.trim();
+    return declared || ports.catalog.label(id);
+  }
+
   function renderOptions() {
     if (!alive) return;
     const ids = current === null ? [] : choices();
-    const key = JSON.stringify([current, ids]);
+    const entries = ids.map(id => [id, modelLabel(id)] as const);
+    const key = JSON.stringify([current, entries]);
     if (key === optionsKey) return;
     optionsKey = key;
     // Until the server answers, the disabled select says so instead of claiming the owner default.
@@ -79,9 +88,9 @@ export function createRouterWorkerModel(ports: RouterWorkerModelPorts, path: str
     first.value = '';
     first.dataset.i18n = firstKey;
     first.textContent = t(firstKey);
-    select.replaceChildren(first, ...ids.map(id => {
+    select.replaceChildren(first, ...entries.map(([id, label]) => {
       const option = document.createElement('option');
-      option.value = id; option.textContent = ports.catalog.label(id);
+      option.value = id; option.textContent = label;
       return option;
     }));
     select.value = current ?? '';

@@ -123,6 +123,85 @@ describe('translation failure footer tag', () => {
   });
 });
 
+describe('turn footer serving model label', () => {
+  it('shows the actual native serving model and route rather than a legacy registered projection', () => {
+    const turn: TurnRecord = {
+      turnId: 'reply-routed', presentationId: 'reply-routed', conversationId: 'conv-routed',
+      laneId: 'main', ordinal: 1, actor: 'assistant', kind: 'reply', runId: '', status: 'completed',
+      currentAttemptId: null, createdAt: 1000, updatedAt: 2000, projectionRevision: 1, settlement: {},
+      projection: {
+        content: 'The answer',
+        segments: [{ type: 'text', blockId: 'text:terminal', text: 'The answer', terminal: true, deliverable: true }],
+        model: 'gemini-4-neon',
+        providerId: 'sub_credit_antigravity',
+        routeSnapshot: {
+          contract_version: 'tofu.route-snapshot/v2', legacy: true, selected_model: null,
+          provider_scoped_selection: null, preferred_provider_id: 'sub_credit_antigravity',
+          actual_model: { creator_id: 'google', model_id: 'gemini-4-neon' },
+          provider_id: 'sub_credit_antigravity', offering_id: '', deployment_id: '',
+          connection_id: '', credential: null, wire_model_id: 'models/gemini-4-neon',
+          transitions: [], degradation_reasons: ['legacy_turn_projection'], recorded_at: 0,
+        },
+        lastRoundUsage: {
+          round: 2, model: 'gemini-4-neon', resolvedModel: 'deepseek-v4.1-flash',
+          providerId: 'opencode_go', keyName: 'k_ocgo', keyTail: '1234',
+        },
+      },
+    };
+    const state = createTurnState(turn.conversationId);
+    state.turnsById[turn.turnId] = turn;
+    state.laneOrder.main = [turn.turnId];
+    const vmTurn = selectConversationViewModel(state, {}, {}).mainLane.turns[0];
+    const node = document.createElement('div');
+    renderTurnFooter(node, vmTurn, ports('en'));
+    expect(node.querySelector('.finish-tag.model-tag')?.textContent).toBe('deepseek-v4.1-flash');
+    expect(node.querySelector('.finish-tag.model-route')?.textContent).toBe('opencode_go · deepseek-v4.1-flash');
+    expect(node.textContent).not.toContain('gemini-4-neon');
+  });
+
+  it('separates an explicit fallback from the actual CLI serving route', () => {
+    const turn: TurnRecord = {
+      turnId: 'reply-cli-routed', presentationId: 'reply-cli-routed', conversationId: 'conv-cli-routed',
+      laneId: 'main', ordinal: 1, actor: 'assistant', kind: 'reply', runId: '', status: 'completed',
+      currentAttemptId: null, createdAt: 1000, updatedAt: 2000, projectionRevision: 1, settlement: {},
+      projection: {
+        content: 'The answer',
+        segments: [{ type: 'text', blockId: 'text:terminal', text: 'The answer', terminal: true, deliverable: true }],
+        model: 'gemini-4-neon',
+        providerId: 'sub_credit_antigravity',
+        fallbackFrom: 'gemini-4-neon',
+        fallbackModel: 'muse-ember-1.1',
+        fallbackKind: 'quota',
+        fallbackReason: 'quota: You have no credits remaining.',
+        routeSnapshot: {
+          contract_version: 'tofu.route-snapshot/v2', legacy: true, selected_model: null,
+          provider_scoped_selection: null, preferred_provider_id: 'sub_credit_antigravity',
+          actual_model: { creator_id: 'google', model_id: 'gemini-4-neon' },
+          provider_id: 'sub_credit_antigravity', offering_id: '', deployment_id: '',
+          connection_id: '', credential: null, wire_model_id: 'models/gemini-4-neon',
+          transitions: [], degradation_reasons: ['legacy_turn_projection'], recorded_at: 0,
+        },
+        lastRoundUsage: {
+          round: 2, model: 'muse-ember-1.1', resolvedModel: 'opencode/muse-ember-1.1-free',
+          providerId: 'local_cli:opencode', keyName: 'local_identity', keyTail: '',
+        },
+      },
+    };
+    const state = createTurnState(turn.conversationId);
+    state.turnsById[turn.turnId] = turn;
+    state.laneOrder.main = [turn.turnId];
+    const vmTurn = selectConversationViewModel(state, {}, {}).mainLane.turns[0];
+    const node = document.createElement('div');
+    renderTurnFooter(node, vmTurn, ports('en'));
+    expect(node.querySelector('.finish-tag.model-tag')?.textContent).toBe('opencode/muse-ember-1.1-free');
+    expect(node.querySelector('.finish-tag.model-route')?.textContent)
+      .toBe('local_cli:opencode · opencode/muse-ember-1.1-free');
+    expect(node.querySelector('.finish-tag.fallback-tag')?.textContent)
+      .toBe('gemini-4-neon → muse-ember-1.1 · quota: You have no credits remaining.');
+    expect(node.textContent).not.toContain('sub_credit_antigravity');
+  });
+});
+
 describe('turn resume vs regenerate action chrome', () => {
   function settledTurn(resumeOptions: TurnRecord['settlement']['resumeOptions']): ConversationTurnViewModel {
     const turn: TurnRecord = {

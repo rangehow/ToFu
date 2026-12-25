@@ -99,6 +99,27 @@ describe('Router Worker model control', () => {
     expect(select.disabled).toBe(false);
   });
 
+  it('shows registered catalog display names instead of pricing aliases and repaints them', () => {
+    const registered: PickerModel[] = [
+      { model_id: 'gemini-4-neon-high', display_name: 'Gemini 4 Neon (High)', provider_id: 'local_cli:antigravity' },
+      { model_id: 'deepseek-v4.1-flash', display_name: 'DeepSeek V4.1 Flash', provider_id: 'opencode_go' },
+    ];
+    const { select, setModels, values } = setup({
+      initial: state('deepseek-v4.1-flash'),
+      models: registered,
+    });
+    const labels = () => [...select.options].map(option => option.textContent);
+    expect(values()).toEqual(['', 'deepseek-v4.1-flash', 'gemini-4-neon-high']);
+    expect(labels()).toContain('DeepSeek V4.1 Flash');
+    expect(labels()).toContain('Gemini 4 Neon (High)');
+    expect(labels().some(label => label?.startsWith('Label '))).toBe(false);
+
+    setModels(registered.map(model => model.model_id === 'gemini-4-neon-high'
+      ? { ...model, display_name: 'Gemini 4 Neon (High) · Refreshed' } : model));
+    select.dispatchEvent(new Event('focus'));
+    expect(labels()).toContain('Gemini 4 Neon (High) · Refreshed');
+  });
+
   it('shows a stored model the catalog no longer lists and picks up a catalog that loads later', () => {
     const { values, setModels, select } = setup({ initial: state('retired-model'), models: [] });
     expect(values()).toEqual(['', 'retired-model']);

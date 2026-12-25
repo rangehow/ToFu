@@ -7,7 +7,9 @@
 #    ./scripts/deploy_local.sh                  # full frontend + Rust deploy
 #    ./scripts/deploy_local.sh --frontend-only  # fast frontend-only refresh (no Rust compile, no downtime)
 #    ./scripts/deploy_local.sh --status         # check running vs disk drift
-#    ./scripts/deploy_local.sh --skip-frontend  # Rust-only deploy
+#    ./scripts/deploy_local.sh --skip-frontend  # Rust-only deploy (asserts bundle exists & is fresh)
+#    ./scripts/deploy_local.sh --skip-frontend --allow-stale-frontend
+#                                               # explicitly override stale frontend source check
 #    ./scripts/deploy_local.sh --no-prune       # keep older data/releases/<sha> directories
 #    ./scripts/deploy_local.sh --reuse-build data/releases/build-<rev>-<artifact>.json
 #                                               # publish an audited build: no cargo
@@ -94,6 +96,9 @@
 #                                 in the bytes, or the manager's embedded source
 #                                 fingerprint is not this tree's. The refusal names
 #                                 the literal and the file that introduced it.
+#    frontend-bundle-stale   35  under --skip-frontend, frontend sources changed or
+#                                 are newer than static/vite/manifest.json (pass
+#                                 --allow-stale-frontend to override explicitly)
 #
 #  A fifth property: A PUBLISH THAT ALREADY RESTARTED IS NEVER REPORTED AS A
 #  PLAIN FAILURE. The 2026-12-13 `--reuse-build` deploy published, restarted the
@@ -160,6 +165,7 @@ SUPERVISOR="http://127.0.0.1:${SUPERVISOR_PORT}"
 
 MODE="full"
 SKIP_FRONTEND=0
+ALLOW_STALE_FRONTEND=0
 PRUNE_RELEASES=1
 # Set by `--reuse-build <receipt>`: publish the artifacts that receipt proves
 # instead of compiling. Set by `--rebuild`: say so out loud, because the two
@@ -176,6 +182,7 @@ while [ "$#" -gt 0 ]; do
         --status) MODE="status"; shift ;;
         --frontend-only) MODE="frontend"; shift ;;
         --skip-frontend) SKIP_FRONTEND=1; shift ;;
+        --allow-stale-frontend) ALLOW_STALE_FRONTEND=1; shift ;;
         --no-prune) PRUNE_RELEASES=0; shift ;;
         --reuse-build)
             [ "$#" -ge 2 ] || { echo "--reuse-build needs a build receipt path" >&2; exit 2; }
@@ -1726,16 +1733,25 @@ NODE
 # implementation that defines it, with the refusal named (28/29) and recorded in
 # a named phase (`frontend-assert`) so an abort reads as that phase instead of a
 # bare exit status.
-assert_frontend_bundle() { # why-it-matters
-    local why="$1" err rc=0 out gate detail manifest_sha tree_sha
+assert_frontend_bundle() { # why-it-matters [check-freshness]
+    local why="$1" check_freshness="${2:-}" err rc=0 out gate detail manifest_sha tree_sha
+    local -a digest_args=(--project "$PROJECT" --path "$BUILD_FRONTEND_PATH")
+    if [ "$check_freshness" = "check-freshness" ]; then
+        if [ "$ALLOW_STALE_FRONTEND" -eq 1 ]; then
+            say "WARNING: --allow-stale-frontend set; skipping frontend source-freshness check for ${BUILD_FRONTEND_PATH}."
+        else
+            digest_args+=(--check-freshness)
+        fi
+    fi
     phase frontend-assert
     err="$(mktemp "${TMPDIR:-/tmp}/tofu-frontend-assert.XXXXXX")" || err=""
-    out="$(node "$FRONTEND_DIGEST_TOOL" --project "$PROJECT" --path "$BUILD_FRONTEND_PATH" 2>"${err:-/dev/null}")" || rc=$?
+    out="$(node "$FRONTEND_DIGEST_TOOL" "${digest_args[@]}" 2>"${err:-/dev/null}")" || rc=$?
     if [ "$rc" -ne 0 ]; then
         detail="$(head -n 1 "${err:-/dev/null}" 2>/dev/null || true)"
         case "$detail" in
             frontend-bundle-missing:*) gate="frontend-bundle-missing" ;;
             frontend-bundle-malformed:*) gate="frontend-bundle-malformed" ;;
+            frontend-bundle-stale:*) gate="frontend-bundle-stale" ;;
             *)
                 gate="build-gate-unavailable"
                 rc=27
@@ -1747,7 +1763,11 @@ assert_frontend_bundle() { # why-it-matters
         say "  bundle: ${BUILD_FRONTEND_PATH} (manifest ${BUILD_FRONTEND_MANIFEST})"
         say "  reason: ${detail}"
         say "  ${why}"
-        say "  build it with './scripts/deploy_local.sh --frontend-only', or re-run without --skip-frontend; nothing was published."
+        if [ "$gate" = "frontend-bundle-stale" ]; then
+            say "  rebuild it with './scripts/deploy_local.sh --frontend-only', re-run without --skip-frontend, or pass --allow-stale-frontend to explicitly override; nothing was published."
+        else
+            say "  build it with './scripts/deploy_local.sh --frontend-only', or re-run without --skip-frontend; nothing was published."
+        fi
         die "the frontend bundle is not servable (${gate}): ${detail}" "$rc"
     fi
     [ -n "$err" ] && rm -f -- "$err" 2>/dev/null
@@ -1915,8 +1935,9 @@ else
         # `--skip-frontend` is the path that made tonight's gap reachable: the deploy
         # never looked at `static/vite` at all, so a checkout whose bundle was never
         # built (or was built for another revision) published a server that would
-        # serve a fallback shell. Skipping the BUILD does not skip the assertion.
-        assert_frontend_bundle "no bundle is built under --skip-frontend, so this assertion is the only thing standing between the checkout and a shell with no bundle behind it."
+        # serve a fallback shell. Skipping the BUILD does not skip the assertion or
+        # the source-freshness check (unless --allow-stale-frontend is explicitly set).
+        assert_frontend_bundle "no bundle is built under --skip-frontend, so this assertion is the only thing standing between the checkout and a stale or missing shell." check-freshness
     fi
 
     if [ "$BUILD_REUSED" -eq 1 ]; then

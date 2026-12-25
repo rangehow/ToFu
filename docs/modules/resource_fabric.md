@@ -574,7 +574,15 @@ Contract: `contracts/resource_graph_v1.schema.json` (`tofu.resource-graph/v1`).
    local-only/private codebases → `data_residency_denied`).
 2. **Execution**: selects a node satisfying placement policy (`pinned`,
    `workspace_affinity`, `preferred`, `any_eligible`), grants, labels, and
-   required runtime toolchains (`runtime_requirements`).
+   required runtime toolchains (`required_runtimes`). A positive explicit
+   `min_accelerator_free_gib` compares the reported node aggregate in
+   `dynamic_state.accelerator_free_gib` once. It neither guarantees a fit on
+   one device nor multiplies the reading by device count. Static capacity
+   cannot establish free memory. Both the manifest and the sample (from
+   `observed_at` through the manifest TTL) must be current: a manifest-only
+   delta does not renew the sample. Missing or invalid readings are unknown;
+   measured zero is known and insufficient. This optional placement query
+   does not change work admission; ordinary placement advice leaves it unset.
 3. **Storage**: resolves the `tofu://` logical target and `filesystem_id`.
 4. **Network**: resolves direct or authorized single-hop reachability for every
    required external/internal target.

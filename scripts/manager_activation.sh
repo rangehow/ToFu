@@ -652,22 +652,134 @@ process.stdout.write(String(document.binarySha256 || ""));
     esac
 }
 
+proc_start_ticks_of() {
+    local pid="$1"
+    [ -n "$pid" ] && [ -r "$PROC_ROOT/$pid/stat" ] || return 0
+    node -e '
+const fs = require("node:fs");
+try {
+  const raw = fs.readFileSync(process.argv[1], "utf8");
+  const idx = raw.lastIndexOf(")");
+  if (idx >= 0) {
+    const fields = raw.slice(idx + 2).trim().split(/\s+/);
+    if (fields[19]) process.stdout.write(String(fields[19]));
+  }
+} catch {}
+' "$PROC_ROOT/$pid/stat" 2>/dev/null || true
+}
+
+health_manager_pid() {
+    local body
+    body="$(curl -fsS -m 3 "$SUPERVISOR/health" 2>/dev/null || true)"
+    [ -n "$body" ] || return 0
+    field_of "$body" managerPid
+}
+
+pid_is_tofu_manager() {
+    local pid="$1" comm="" cmdline=""
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+    if [ -r "$PROC_ROOT/$pid/comm" ]; then
+        comm="$(tr -d '\r\n' <"$PROC_ROOT/$pid/comm" 2>/dev/null || true)"
+        case "$comm" in
+            *tofu-manager*|*tofu*) return 0 ;;
+        esac
+    fi
+    if [ -r "$PROC_ROOT/$pid/cmdline" ]; then
+        cmdline="$(tr '\0' ' ' <"$PROC_ROOT/$pid/cmdline" 2>/dev/null || true)"
+        case "$cmdline" in
+            *tofu-manager*|*" manager"*) return 0 ;;
+        esac
+    fi
+    # Fallback when /proc is unavailable (e.g. non-Linux): confirm /health still names this PID.
+    [ "$(health_manager_pid)" = "$pid" ]
+}
+
+stop_detached_manager_pid() {
+    local pid="$1" expected_ticks="$2" current_ticks="" deadline
+    [ -n "$pid" ] || return 0
+    case "$pid" in
+        *[!0-9]*|0|1) return 0 ;;
+    esac
+    [ "$pid" != "$$" ] || return 0
+    if ! kill -0 "$pid" 2>/dev/null; then
+        return 0
+    fi
+    if [ -n "$expected_ticks" ]; then
+        current_ticks="$(proc_start_ticks_of "$pid")"
+        if [ -n "$current_ticks" ] && [ "$current_ticks" != "$expected_ticks" ]; then
+            return 0
+        fi
+    fi
+    if ! pid_is_tofu_manager "$pid"; then
+        return 0
+    fi
+    say "stopping detached live supervisor pid $pid (data/supervisor.pid was absent or stale)"
+    kill -TERM "$pid" 2>/dev/null || true
+    deadline=$((SECONDS + 10))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            return 0
+        fi
+        if [ -n "$expected_ticks" ]; then
+            current_ticks="$(proc_start_ticks_of "$pid")"
+            if [ -n "$current_ticks" ] && [ "$current_ticks" != "$expected_ticks" ]; then
+                return 0
+            fi
+        fi
+        sleep 1
+    done
+    # Escalate to SIGKILL only after re-verifying start ticks and identity so a
+    # recycled PID is never signalled.
+    if kill -0 "$pid" 2>/dev/null && pid_is_tofu_manager "$pid"; then
+        if [ -z "$expected_ticks" ] || [ "$(proc_start_ticks_of "$pid")" = "$expected_ticks" ]; then
+            say "detached supervisor pid $pid did not exit on SIGTERM; sending SIGKILL"
+            kill -KILL "$pid" 2>/dev/null || true
+            sleep 1
+        fi
+    fi
+    ! kill -0 "$pid" 2>/dev/null || [ -n "$expected_ticks" ] && [ "$(proc_start_ticks_of "$pid")" != "$expected_ticks" ]
+}
+
 bounce_supervisor() {
     [ -x "$PROJECT/supervisor.sh" ] || return 1
+    local old_pid="" old_ticks="" live_after_stop="" new_pid="" deadline
+    old_pid="$(health_manager_pid)"
+    if [ -z "$old_pid" ] && [ -n "${BEFORE_PID:-}" ]; then
+        old_pid="$BEFORE_PID"
+    fi
+    if [ -n "$old_pid" ]; then
+        old_ticks="$(proc_start_ticks_of "$old_pid")"
+    fi
+
     say "bouncing the supervisor daemon so it execs the published manager"
     (cd "$PROJECT" && ./supervisor.sh stop >/dev/null 2>&1) || true
     sleep 1
+
+    # If the live manager was started detached (no data/supervisor.pid),
+    # `supervisor.sh stop` is a no-op and spawning `supervisor.sh daemon` would
+    # cause an EADDRINUSE loop while `/health` still answers from the old PID.
+    if [ -n "$old_pid" ]; then
+        stop_detached_manager_pid "$old_pid" "$old_ticks" || true
+    fi
+    live_after_stop="$(health_manager_pid)"
+    if [ -n "$old_pid" ] && [ "$live_after_stop" = "$old_pid" ]; then
+        say "supervisor pid $old_pid is still serving $SUPERVISOR after stop; refusing to spawn a duplicate daemon (would EADDRINUSE)"
+        return 1
+    fi
+
     if ! (cd "$PROJECT" && ./supervisor.sh daemon >/dev/null 2>&1); then
         say "supervisor.sh daemon failed; the published manager was not started"
         return 1
     fi
-    local deadline=$((SECONDS + 30))
+    deadline=$((SECONDS + 30))
     while [ "$SECONDS" -lt "$deadline" ]; do
-        if curl -fsS -m 2 "$SUPERVISOR/health" >/dev/null 2>&1; then
+        new_pid="$(health_manager_pid)"
+        if [ -n "$new_pid" ] && { [ -z "$old_pid" ] || [ "$new_pid" != "$old_pid" ]; }; then
             return 0
         fi
         sleep 1
     done
+    say "bounced supervisor did not come up with a new managerPid on $SUPERVISOR (old=${old_pid:-none}, current=${new_pid:-none})"
     return 1
 }
 

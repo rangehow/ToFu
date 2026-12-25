@@ -224,6 +224,7 @@ impl LifecycleManager {
             s.state.insert("storageBlocker".into(), json!({}));
             s.state.insert("replacementRetry".into(), json!({}));
             s.replacement_inputs = None;
+            s.certified_surface_worker = None;
             Self::set_observed(s, "stopped", "");
             self.save_logged(s);
             return;
@@ -257,7 +258,8 @@ impl LifecycleManager {
             }
             Self::remember_worker(s, &status, "");
             let execution_ready = self.recover_execution_service(s);
-            let probe = self.http_probe(s, pid);
+            let start_ticks = status.i64_of("processStartTime");
+            let probe = self.http_probe(s, pid, start_ticks, false);
             if probe.truthy("liveness") && probe.truthy("ready") {
                 s.state.insert("readinessBlocker".into(), json!(""));
                 let unready_since = s.state.f64_of("unreadySince");
@@ -400,6 +402,7 @@ impl LifecycleManager {
             self.save_logged(s);
             return;
         }
+        s.certified_surface_worker = None;
         if Self::launcher_is_alive(s) {
             if Self::worker_within_boot_grace(s) {
                 Self::set_observed(s, "starting", "");

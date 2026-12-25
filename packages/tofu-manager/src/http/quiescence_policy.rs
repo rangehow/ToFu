@@ -45,7 +45,7 @@ pub(super) fn env_seconds(name: &str, default: f64) -> f64 {
         .ok()
         .and_then(|raw| raw.trim().parse::<f64>().ok())
     {
-        Some(value) if value > 0.0 => value,
+        Some(value) if value.is_finite() && value > 0.0 => value,
         _ => default,
     }
 }

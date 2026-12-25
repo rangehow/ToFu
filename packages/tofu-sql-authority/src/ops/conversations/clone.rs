@@ -163,10 +163,10 @@ pub fn conversation_clone(session: &Session<'_>, payload: &Payload, source_id: &
     lock_ids.sort();
     lock_ids.dedup();
     for lock_id in &lock_ids {
-        session.lock_key("conversation", &format!("{user_id}:{lock_id}"));
+        session.lock_key("conversation", &format!("{user_id}:{lock_id}"))?;
     }
     for lock_id in &lock_ids {
-        session.lock_key("turn_conversation", &format!("{user_id}:{lock_id}"));
+        session.lock_key("turn_conversation", &format!("{user_id}:{lock_id}"))?;
     }
     let Some(source) = session
         .fetch_one("SELECT * FROM storage_conversations WHERE id=? AND user_id=?", &params![source_id, user_id])?

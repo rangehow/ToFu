@@ -1732,12 +1732,261 @@
       security:
       - bearerAuth: []
       x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/colab/release:
+    post:
+      operationId: resources_colab_release
+      tags:
+      - capabilities
+      summary: Release a Google Colab runtime assignment
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Colab runtime assignment released
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '403':
+          description: Administrator access required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/colab/allocations:
+    post:
+      operationId: resources_colab_cancel_wait
+      tags:
+      - capabilities
+      summary: Cancel a background Colab capacity wait
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Colab capacity wait cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '403':
+          description: Administrator access required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/credentials:
+    get:
+      operationId: resources_credentials_list
+      tags:
+      - capabilities
+      summary: List owner-scoped shared resource credentials (redacted summaries and linked resources, never plaintext secrets)
+      parameters: []
+      responses:
+        '200':
+          description: Redacted shared resource credentials
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - capabilities
+      x-tofu-http-response-contract: tofu.api/v4
+    post:
+      operationId: resources_credentials_create
+      tags:
+      - capabilities
+      summary: Create a reusable Fernet-sealed shared resource credential for Resource Center resources
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Created shared resource credential
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Administrator access required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/credentials/{credential_id}:
+    patch:
+      operationId: resources_credentials_patch
+      tags:
+      - capabilities
+      summary: Rename, annotate, or rotate the secret of a shared resource credential once for all linked resources
+      parameters:
+      - name: credential_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Updated shared resource credential
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4
+    delete:
+      operationId: resources_credentials_delete
+      tags:
+      - capabilities
+      summary: Delete a shared resource credential (refuses when still referenced unless force=true)
+      parameters:
+      - name: credential_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Deleted shared resource credential
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Credential is still referenced
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4
   /api/v4/resources/hub:
     get:
       operationId: resources_hub_snapshot
       tags:
       - capabilities
-      summary: Unified Resource Hub snapshot aggregating nodes, compute/Colab, network, cloud drives, workspaces, subscriptions and connectors
+      summary: Unified Resource Hub snapshot aggregating nodes, compute/Colab, network, cloud drives, workspaces, subscriptions, connectors and shared resource credentials
       description: Projects all owner-scoped ToFu resources into one normalized, filterable inventory without leaking credentials.
       parameters:
       - name: category

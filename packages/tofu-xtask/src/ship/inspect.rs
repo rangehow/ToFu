@@ -344,6 +344,21 @@ pub(super) fn check_supervisor_project_allowlist(
     ))
 }
 
+/// Committed-only diff between `base_rev` and `head_rev` without reading dirty
+/// working-tree files or creating a temporary checkout (used by read-only `--plan`).
+pub(super) fn git_changed_files_between_revisions(
+    root: &Path,
+    base_rev: Option<&str>,
+    head_rev: &str,
+) -> Result<Vec<String>, String> {
+    use crate::git_changes::diff;
+    let mut files = BTreeSet::new();
+    if let Some(base) = base_rev.filter(|s| !s.is_empty()) {
+        files.extend(diff(root, &format!("{base}..{head_rev}"))?);
+    }
+    Ok(files.into_iter().collect())
+}
+
 pub(super) fn git_changed_files_since(
     root: &Path,
     base_rev: Option<&str>,

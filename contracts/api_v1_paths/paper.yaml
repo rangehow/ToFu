@@ -7016,3 +7016,347 @@
       security:
       - bearerAuth: []
       x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/paper/campaigns:
+    get:
+      operationId: api_v4_paper_campaigns_list_get
+      tags:
+      - paper
+      summary: Read owner-scoped DDL submission campaigns, smart venue groups, and cross-project paper inventory
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - agents:paper
+      x-tofu-http-response-contract: tofu.api/v4
+    post:
+      operationId: api_v4_paper_campaigns_create_post
+      tags:
+      - paper
+      summary: Create an owner-scoped DDL submission campaign with smart venue collection rules
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - agents:paper
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/paper/campaigns/{campaign_id}:
+    put:
+      operationId: api_v4_paper_campaigns_update_put
+      tags:
+      - paper
+      summary: Update an owner-scoped DDL submission campaign, pins, exclusions, or manuscript submission status
+      parameters:
+      - name: campaign_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - agents:paper
+      x-tofu-http-response-contract: tofu.api/v4
+    delete:
+      operationId: api_v4_paper_campaigns_delete_delete
+      tags:
+      - paper
+      summary: Delete an owner-scoped DDL submission campaign
+      parameters:
+      - name: campaign_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - agents:paper
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/paper/campaigns/{campaign_id}/export:
+    post:
+      operationId: api_v4_paper_campaigns_export_post
+      tags:
+      - paper
+      summary: Collect and export a campaign's submission artifacts (PDF, clean LaTeX source ZIP, audit receipts, OpenReview card, manifest) to an owner directory
+      parameters:
+      - name: campaign_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - agents:paper
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/paper/campaigns/{campaign_id}/bundle.zip:
+    post:
+      operationId: api_v4_paper_campaigns_bundle_zip_post
+      tags:
+      - paper
+      summary: Download a deterministic ZIP archive containing a campaign's submission artifacts across all collected papers
+      parameters:
+      - name: campaign_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Deterministic ZIP archive
+          content:
+            application/zip:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - agents:paper
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/paper/submissions/export:
+    post:
+      operationId: api_v4_paper_submissions_export_post
+      tags:
+      - paper
+      summary: Collect and export selected manuscripts or a smart venue group to an owner directory
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - agents:paper
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/paper/submissions/bundle.zip:
+    post:
+      operationId: api_v4_paper_submissions_bundle_zip_post
+      tags:
+      - paper
+      summary: Download a deterministic ZIP archive for selected manuscripts or a smart venue group
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Deterministic ZIP archive
+          content:
+            application/zip:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - agents:paper
+      x-tofu-http-response-contract: tofu.api/v4

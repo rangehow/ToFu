@@ -746,17 +746,20 @@ impl<'c> Session<'c> {
     }
 
     /// SQLite single physical writer already serializes every key; PostgreSQL
-    /// acquires a transaction-scoped two-key advisory lock.
-    pub fn lock_key(&self, namespace: &str, key: &str) {
+    /// acquires a transaction-scoped two-key advisory lock and propagates lock
+    /// timeout / deadlock / cancellation errors so the transaction rolls back
+    /// and retries cleanly instead of poisoning subsequent statements with 25P02.
+    pub fn lock_key(&self, namespace: &str, key: &str) -> OpResult<()> {
         if let SessionConn::Postgres(_) = &self.connection {
-            let _ = self.fetch_one_raw(
+            self.fetch_one_raw(
                 "SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?)) AS locked",
                 &params![namespace, key],
-            );
+            )?;
         }
         if let Some(steps) = self.checkpoint_steps.borrow_mut().as_mut() {
             steps.push(serde_json::json!({"kind": "lock", "namespace": namespace, "key": key}));
         }
+        Ok(())
     }
 
     pub fn index_exists(&self, index_name: &str) -> OpResult<bool> {

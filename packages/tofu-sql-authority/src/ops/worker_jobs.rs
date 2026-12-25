@@ -272,18 +272,15 @@ fn worker_job_active_list(session: &Session<'_>, payload: &Payload) -> OpResult<
         let Value::Object(document) = loaded else {
             return internal("'payload' object has no attribute 'get'");
         };
-        let conversation_id = match document.get("conversationId") {
-            Some(Value::String(text)) => text.clone(),
-            _ => String::new(),
-        };
-        projected.push(json!({
-            "taskId": row.require("task_id")?.to_json()?,
-            "userId": row.require("user_id")?.to_json()?,
-            "taskKind": row.require("task_kind")?.to_json()?,
-            "conversationId": conversation_id,
-            "status": row.require("status")?.to_json()?,
-            "createdAtMs": row.require("created_at_ms")?.to_json()?,
-        }));
+        let summary = tofu_contracts::worker_job::WorkerJobActiveSummary::from_row_and_payload(
+            row.require("task_id")?.text_or_empty().to_owned(),
+            row.int("user_id")?,
+            row.require("task_kind")?.text_or_empty().to_owned(),
+            row.require("status")?.text_or_empty().to_owned(),
+            row.int("created_at_ms")?,
+            &document,
+        );
+        projected.push(serde_json::to_value(&summary).map_err(|err| crate::error::Failure::Internal(err.to_string()))?);
     }
     Ok(Value::Array(projected))
 }
@@ -347,7 +344,7 @@ pub(crate) fn worker_job_enqueue_owned(session: &Session<'_>, payload: &Payload)
         "payload": job_payload,
     }))?));
 
-    session.lock_key("worker_job_idempotency", &format!("{user_id}:{idempotency_key}"));
+    session.lock_key("worker_job_idempotency", &format!("{user_id}:{idempotency_key}"))?;
     let existing = session.fetch_one(
         &format!("SELECT {WORKER_JOB_COLUMNS} FROM storage_worker_jobs WHERE user_id = ? AND idempotency_key = ?"),
         &params![user_id, &idempotency_key],
@@ -602,7 +599,7 @@ pub(crate) fn start_timer_check(
     if worker_job_enqueue_owned(session, &body)?["created"] != true {
         return fail("database_conflict", "Timer evaluation Worker already exists");
     }
-    session.lock_key("worker_job", &task_id);
+    session.lock_key("worker_job", &task_id)?;
     let Some(row) = scoped_job_row(session, &task_id, Some(owner), true)? else {
         return fail("database_internal", "Timer evaluation Worker disappeared");
     };
@@ -714,7 +711,7 @@ fn defer_job(session: &Session<'_>, payload: &Payload, router_report: bool) -> O
     if !router_report && !automation_clock && available - now_ms > MAX_CLOCK_SKEW_MS {
         return fail("database_protocol_error", "Worker defer exceeds its scheduling bound");
     }
-    session.lock_key("worker_job", &task_id);
+    session.lock_key("worker_job", &task_id)?;
     let Some(row) = scoped_job_row(session, &task_id, optional_job_owner(payload)?, true)? else {
         return Ok(json!({"ok": false, "error": "stale_fence"}));
     };
@@ -786,7 +783,7 @@ fn worker_job_heartbeat(session: &Session<'_>, payload: &Payload) -> OpResult<Va
     let now_ms = job_now(payload)?;
     let lease_ms = integer(payload, "lease_ms", Some(60_000), Some(10_000), Some(WORKER_LEASE_MAX_MS))?;
     let replay_cursor = integer(payload, "replay_cursor", Some(0), Some(0), None)?;
-    session.lock_key("worker_job", &task_id);
+    session.lock_key("worker_job", &task_id)?;
     let row = scoped_job_row(session, &task_id, optional_job_owner(payload)?, true)?;
     let authority = lease_authority(session)?;
     let authority_now = authority.lease_now_ms;
@@ -841,7 +838,7 @@ pub(crate) fn claimed_job(session: &Session<'_>, task_id: &str, owner: i64, proo
     };
     let worker_id = required_text(proof, "worker_id", 256)?;
     let fence = integer(proof, "fencing_token", None, Some(1), None)?;
-    session.lock_key("worker_job", task_id);
+    session.lock_key("worker_job", task_id)?;
     let row = scoped_job_row(session, task_id, Some(owner), true)?;
     let authority = lease_authority(session)?;
     let Some(current) = row.as_ref() else {
@@ -862,7 +859,7 @@ pub(crate) fn has_live_router_attempt_job(
     turn: &str,
     attempt: &str,
 ) -> OpResult<bool> {
-    session.lock_key("worker_job", task);
+    session.lock_key("worker_job", task)?;
     let Some(row) = scoped_job_row(session, task, Some(owner), true)? else {
         return Ok(false);
     };
@@ -953,7 +950,7 @@ pub(crate) fn retire_recovered_timer(
     poll_id: Option<&str>,
 ) -> OpResult<()> {
     let task = tofu_contracts::timer_management::evaluation_job_id(owner as u64, timer, admission.poll_count);
-    session.lock_key("worker_job", &task);
+    session.lock_key("worker_job", &task)?;
     let Some(row) = scoped_job_row(session, &task, Some(owner), true)? else {
         return fail("database_conflict", "Recovered timer Worker is missing");
     };
@@ -1075,7 +1072,7 @@ pub(crate) fn request_timer_evaluation_cancel(
         evaluation_job_id, evaluation_job_identity, EVALUATION_CANCEL_REASON, EVALUATION_JOB_KIND,
     };
     let task = evaluation_job_id(owner as u64, timer, count);
-    session.lock_key("worker_job", &task);
+    session.lock_key("worker_job", &task)?;
     let Some(row) = scoped_job_row(session, &task, Some(owner), true)? else {
         return Ok(());
     };
@@ -1099,7 +1096,7 @@ pub(crate) fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload
     let user_id = job_owner(payload)?;
     let now_ms = job_now(payload)?;
     let reason = optional_text(payload, "reason", 1000)?;
-    session.lock_key("worker_job", &task_id);
+    session.lock_key("worker_job", &task_id)?;
     let row = session.fetch_one_for_update(
         &format!("SELECT {WORKER_JOB_COLUMNS} FROM storage_worker_jobs WHERE task_id=? AND user_id=?"),
         &params![&task_id, user_id],
@@ -1243,7 +1240,7 @@ fn complete_job_with_claim(session: &Session<'_>, payload: &Payload, recovered_e
     if encoded_error.len() > MAX_ERROR_BYTES {
         return fail("storage_payload_too_large", format!("Worker job error exceeds {MAX_ERROR_BYTES} bytes"));
     }
-    session.lock_key("worker_job", &task_id);
+    session.lock_key("worker_job", &task_id)?;
     let row = scoped_job_row(session, &task_id, optional_job_owner(payload)?, true)?;
     let Some(current) = row.as_ref() else {
         return Ok(json!({"ok":false,"error":"stale_fence_or_cancelled"}));

@@ -231,6 +231,8 @@ pub struct ManagerReleaseSweepReport {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct WorktreeSweepReport {
     pub repos_scanned: usize,
+    pub scanned: usize,
+    pub protected: usize,
     pub removed: usize,
     pub pruned_metadata: usize,
     pub repaired_corrupt_refs: usize,
@@ -704,6 +706,22 @@ pub fn discover_worktree_parent_repos(data_root: &Path, main_checkout: &Path) ->
         NESTED_WORKTREE_SCAN_DEPTH,
         &mut discovered,
     );
+    if let Some(parent) = primary.parent() {
+        scan_worktree_tree_for_repos(
+            &parent.join(".tofu-worktrees"),
+            NESTED_WORKTREE_SCAN_DEPTH,
+            &mut discovered,
+        );
+    }
+    if let Some(data_parent) = canonicalize_lossy(data_root).parent() {
+        let sibling_wt = data_parent.join(".tofu-worktrees");
+        if primary
+            .parent()
+            .is_none_or(|p| p.join(".tofu-worktrees") != sibling_wt)
+        {
+            scan_worktree_tree_for_repos(&sibling_wt, NESTED_WORKTREE_SCAN_DEPTH, &mut discovered);
+        }
+    }
     discovered.remove(&primary);
     let mut out = Vec::with_capacity(discovered.len() + 1);
     out.push(primary);
@@ -739,6 +757,10 @@ fn run_worktree_prune(
     }) {
         Ok(out) if out.status.success() => {
             if let Ok(parsed) = serde_json::from_slice::<Value>(&out.stdout) {
+                report.scanned +=
+                    parsed.get("scanned").and_then(Value::as_u64).unwrap_or(0) as usize;
+                report.protected +=
+                    parsed.get("protected").and_then(Value::as_u64).unwrap_or(0) as usize;
                 report.removed +=
                     parsed.get("removed").and_then(Value::as_u64).unwrap_or(0) as usize;
                 report.pruned_metadata += parsed
@@ -915,15 +937,20 @@ pub fn request_project_sweep(
                     "worktree prune sweep skipped: neither tofu-project-cli nor tofu binary found for {}",
                     project.display()
                 );
-            } else if wt.removed > 0
+            } else if wt.repos_scanned > 0
+                || wt.scanned > 0
+                || wt.protected > 0
+                || wt.removed > 0
                 || wt.pruned_metadata > 0
                 || wt.repaired_corrupt_refs > 0
                 || wt.errors > 0
             {
                 crate::mlog!(
                     Info,
-                    "worktree prune sweep: repos={} removed={} pruned_metadata={} repaired_corrupt_refs={} errors={}",
+                    "worktree prune sweep: repos={} scanned={} protected={} removed={} pruned_metadata={} repaired_corrupt_refs={} errors={}",
                     wt.repos_scanned,
+                    wt.scanned,
+                    wt.protected,
                     wt.removed,
                     wt.pruned_metadata,
                     wt.repaired_corrupt_refs,
@@ -1364,6 +1391,35 @@ mod tests {
         handle.join().unwrap();
         let held = outcome.expect("store_lock_is_held blocked on FIFO");
         assert!(held, "FIFO .lock must be treated conservatively as held");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn discover_worktree_parent_repos_includes_sibling_dot_tofu_worktrees() {
+        let root = temp_root("sibling-tofu-worktrees");
+        let main_checkout = root.join("main-repo");
+        let other_repo = root.join("other-repo");
+        let sibling_wt = root.join(".tofu-worktrees/feature-a");
+        let data_root = main_checkout.join("data");
+        fs::create_dir_all(&data_root).unwrap();
+        fs::create_dir_all(other_repo.join(".git/worktrees/feature-a")).unwrap();
+        fs::create_dir_all(&sibling_wt).unwrap();
+        fs::write(
+            sibling_wt.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                other_repo.join(".git/worktrees/feature-a").display()
+            ),
+        )
+        .unwrap();
+
+        let repos = discover_worktree_parent_repos(&data_root, &main_checkout);
+        let expected_other = canonicalize_lossy(&other_repo);
+        assert!(
+            repos.contains(&expected_other),
+            "expected sibling ../.tofu-worktrees parent repo {expected_other:?} in {repos:?}"
+        );
 
         let _ = fs::remove_dir_all(root);
     }

@@ -240,7 +240,7 @@ fn checker_registered(projection: &Projection, checker_id: &str, version: i64) -
 /// `_project_brain_command`.
 fn project_brain_command(session: &Session<'_>, payload: &Payload, action: &str) -> OpResult<Value> {
     let (owner_user_id, project_key) = project_identity(payload)?;
-    session.lock_key("project_brain.project", &format!("{owner_user_id}:{project_key}"));
+    session.lock_key("project_brain.project", &format!("{owner_user_id}:{project_key}"))?;
     let mut projection = load_projection(session, owner_user_id, &project_key)?;
     let now_ms = integer(payload, "timestamp", Some(now_ms()), Some(0), None)?;
 
@@ -561,7 +561,7 @@ fn delivery_token(owner_user_id: i64, project_key: &str, conversation_id: &str, 
 fn cursor_prepare(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (owner_user_id, project_key) = project_identity(payload)?;
     let conversation_id = required_text(payload, "conversation_id", 256)?;
-    session.lock_key("project_brain.project", &format!("{owner_user_id}:{project_key}"));
+    session.lock_key("project_brain.project", &format!("{owner_user_id}:{project_key}"))?;
     let mut projection = load_projection(session, owner_user_id, &project_key)?;
     let cursors = field(&projection, "cursors");
     let cursors = if truthy(cursors) { cursors.clone() } else { json!({}) };

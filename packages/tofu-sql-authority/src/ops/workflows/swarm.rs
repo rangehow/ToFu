@@ -148,7 +148,7 @@ pub(super) fn session_save(session: &Session<'_>, payload: &Payload) -> OpResult
             return fail("database_conflict", "Swarm key requires exact save mode");
         }
         if !run.is_empty() {
-            lock_run(session, &run);
+            lock_run(session, &run)?;
             if lifecycle_row(session, &run, None)?.is_some()
                 || session
                     .fetch_one(
@@ -197,7 +197,7 @@ pub(super) fn session_save(session: &Session<'_>, payload: &Payload) -> OpResult
     };
     let run = required_text(payload, "task_id", 4096)?;
     let identity = session_identity(&swarm_key, &run, &conversation, &config_val)?;
-    lock_run(session, &run);
+    lock_run(session, &run)?;
     if mode_str == "launch" {
         if header.is_some() {
             return fail("database_conflict", "Existing swarm session requires exact update or teardown");
@@ -307,7 +307,7 @@ pub(super) fn session_save(session: &Session<'_>, payload: &Payload) -> OpResult
 
 pub(super) fn session_terminate(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let swarm_key = required_text(payload, "swarm_key", 512)?;
-    session.lock_key("swarm.session", &swarm_key);
+    session.lock_key("swarm.session", &swarm_key)?;
     let row = session.fetch_one("SELECT task_id FROM swarm_sessions WHERE swarm_key = ?", &params![&swarm_key])?;
     let run = payload.get("run_id").filter(|v| !v.is_null());
     if run.is_none() && key_has_lifecycle(session, &swarm_key)? {
@@ -337,7 +337,7 @@ pub(super) fn session_terminate(session: &Session<'_>, payload: &Payload) -> OpR
 pub(super) fn session_quarantine_ownerless(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let swarm_key = required_text(payload, "swarm_key", 512)?;
     let now_ms = integer(payload, "now_ms", None, Some(0), None)?;
-    session.lock_key("swarm.session", &swarm_key);
+    session.lock_key("swarm.session", &swarm_key)?;
     let item = session
         .fetch_one("SELECT status, config_json FROM swarm_sessions WHERE swarm_key = ?", &params![&swarm_key])?;
     let Some(item) = item else { return Ok(json!({"changed": false})) };
@@ -372,7 +372,7 @@ pub(super) fn session_quarantine_ownerless(session: &Session<'_>, payload: &Payl
 
 pub(super) fn session_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let swarm_key = required_text(payload, "swarm_key", 512)?;
-    session.lock_key("swarm.session", &swarm_key);
+    session.lock_key("swarm.session", &swarm_key)?;
     guard_legacy_delete(session, &swarm_key)?;
     let header = session.fetch_one("SELECT task_id FROM swarm_sessions WHERE swarm_key = ?", &params![&swarm_key])?;
     let Some(header) = header else {
@@ -420,7 +420,7 @@ fn advance_swarm_checkpoint_revision(session: &Session<'_>, swarm_key: &str) -> 
 }
 
 fn guard_swarm_checkpoint_run(session: &Session<'_>, payload: &Payload, swarm_key: &str) -> OpResult<()> {
-    session.lock_key("swarm.session", swarm_key);
+    session.lock_key("swarm.session", swarm_key)?;
     if payload.get("run_id").is_none_or(Value::is_null) && !key_has_lifecycle(session, swarm_key)? {
         return Ok(());
     }
@@ -459,7 +459,7 @@ pub(super) fn agent_save(session: &Session<'_>, payload: &Payload) -> OpResult<V
         Some(_) => return protocol("Invalid swarm delivered flag"),
     };
     let checkpoint_id = optional_text(payload, "checkpoint_id", "", 512, "swarm")?;
-    session.lock_key("swarm.agent", &agent_lock_key(&swarm_key, &agent_id));
+    session.lock_key("swarm.agent", &agent_lock_key(&swarm_key, &agent_id))?;
     let values = params![
         &swarm_key,
         &agent_id,
@@ -537,7 +537,7 @@ pub(super) fn agent_append(session: &Session<'_>, payload: &Payload) -> OpResult
     let rounds_used = integer(payload, "rounds_used", Some(0), Some(0), Some(1_000_000))?;
     let now = integer(payload, "now_ms", None, Some(0), None)?;
     let status = optional_text(payload, "status", "pending", 64, "swarm")?;
-    session.lock_key("swarm.agent", &agent_lock_key(&swarm_key, &agent_id));
+    session.lock_key("swarm.agent", &agent_lock_key(&swarm_key, &agent_id))?;
     let row = session.fetch_one(
         concat!(
             "SELECT role, objective, messages_json, checkpoint_id FROM swarm_agents ",
@@ -609,7 +609,7 @@ pub(super) fn agent_checkpoint_mark(session: &Session<'_>, payload: &Payload) ->
     let mut marker = checkpoint_marker(payload.get("result"))?;
     let rounds_used = integer(payload, "rounds_used", None, Some(0), Some(1_000_000))?;
     let now = integer(payload, "now_ms", None, Some(0), None)?;
-    session.lock_key("swarm.agent", &agent_lock_key(&swarm_key, &agent_id));
+    session.lock_key("swarm.agent", &agent_lock_key(&swarm_key, &agent_id))?;
     if session
         .fetch_one(
             "SELECT 1 AS present FROM swarm_agents WHERE swarm_key = ? AND agent_id = ?",
@@ -689,7 +689,7 @@ fn mark_delivered_rows(session: &Session<'_>, payload: &Payload) -> OpResult<usi
 pub(super) fn agents_acknowledge_results(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (swarm_key, _) = delivery_ids(payload)?;
     let task_id = required_text(payload, "task_id", 4096)?;
-    session.lock_key("swarm.session", &swarm_key);
+    session.lock_key("swarm.session", &swarm_key)?;
     let row = session.fetch_one("SELECT task_id FROM swarm_sessions WHERE swarm_key = ?", &params![&swarm_key])?;
     if row.is_none_or(|row| row.get("task_id").as_str() != Some(task_id.as_str()))
         || !checkpoint_writer_matches(session, payload, &task_id)?
@@ -701,7 +701,7 @@ pub(super) fn agents_acknowledge_results(session: &Session<'_>, payload: &Payloa
 
 pub(super) fn agents_mark_delivered(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (swarm_key, _) = delivery_ids(payload)?;
-    session.lock_key("swarm.session", &swarm_key);
+    session.lock_key("swarm.session", &swarm_key)?;
     if payload.get("task_id").is_none_or(Value::is_null) && !key_has_lifecycle(session, &swarm_key)? {
         return Ok(json!({"changed": mark_delivered_rows(session, payload)?}));
     }
@@ -763,7 +763,7 @@ pub(super) fn session_get(session: &Session<'_>, payload: &Payload) -> OpResult<
         Some(Value::Bool(flag)) => *flag,
         Some(_) => return protocol("Invalid swarm include_agents flag"),
     };
-    session.lock_key("swarm.session", &swarm_key);
+    session.lock_key("swarm.session", &swarm_key)?;
     let item = session.fetch_one(
         concat!(
             "SELECT swarm_key, conv_id, task_id, status, specs_json, config_json, ",
@@ -931,7 +931,7 @@ pub(super) fn agents_page(session: &Session<'_>, payload: &Payload) -> OpResult<
     let swarm_key = required_text(payload, "swarm_key", 512)?;
     let after = optional_text(payload, "after_agent_id", "", 512, "swarm")?;
     let selectors = swarm_page_selectors(payload, &swarm_key, &after)?;
-    session.lock_key("swarm.session", &swarm_key);
+    session.lock_key("swarm.session", &swarm_key)?;
     let cut = match selectors {
         Some(SwarmPageSelectors { run, revision, owner, token }) => {
             Some(swarm_snapshot_cut(session, &swarm_key, &run, revision, owner, token.as_deref())?)

@@ -91,7 +91,7 @@ pub(crate) fn recover(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
         .ok_or_else(|| StorageError::protocol("Invalid retained Coordinator deadline"))?;
     let task_id = &request.task_id;
     let owner = i64::try_from(request.user_id).map_err(|_| invalid())?;
-    session.lock_key("scheduler_task", task_id);
+    session.lock_key("scheduler_task", task_id)?;
     let lookup = json!({"task_id":task_id, "user_id":owner});
     let row = scheduler_get(session, lookup.as_object().expect("retained schedule lookup"))?;
     let unchanged = || Ok(json!({"changed":false}));

@@ -120,10 +120,10 @@ fn record_with_scope(
         )?;
         if let Some(identity) = identity {
             let key = format!("{user_id}:{}", identity.text("conversation_id"));
-            session.lock_key("conversation", &key);
-            session.lock_key("turn_conversation", &key);
+            session.lock_key("conversation", &key)?;
+            session.lock_key("turn_conversation", &key)?;
             if !background_ack.is_null() {
-                session.lock_key("queue-conversation", &key);
+                session.lock_key("queue-conversation", &key)?;
             }
         }
     }
@@ -137,8 +137,8 @@ fn record_with_scope(
         {
             return fail("database_protocol_error", "Unbound fence requires a startup failure");
         }
-        session.lock_key("attempt_dispatch", &attempt_id);
-        session.lock_key("turn_attempt", &attempt_id);
+        session.lock_key("attempt_dispatch", &attempt_id)?;
+        session.lock_key("turn_attempt", &attempt_id)?;
     }
     let flow_root_hint = text(get(payload, "flow_root_attempt_id"));
     let Some(attempt) = session

@@ -236,7 +236,7 @@ fn queue_autopilot_arm(session: &Session<'_>, payload: &Payload) -> OpResult<Val
         Some(_) => return Err(protocol("Invalid autopilot marker config")),
     };
     require_owned_conversation(session, &conv_id, user_id)?;
-    session.lock_key("autopilot_marker", &format!("{user_id}:{conv_id}"));
+    session.lock_key("autopilot_marker", &format!("{user_id}:{conv_id}"))?;
     let current = session.fetch_one(
         "SELECT queue_id, user_id, config_json, created_at_ms \
          FROM storage_autopilot_markers WHERE conv_id = ? AND user_id = ?",
@@ -256,13 +256,19 @@ fn queue_autopilot_arm(session: &Session<'_>, payload: &Payload) -> OpResult<Val
          VALUES (?, ?, ?, ?, ?)",
         &[conv_id.into(), user_id.into(), (&queue_id).into(), dump_param(&config)?, now.into()],
     )?;
-    Ok(json!({"armed": true, "queueId": queue_id, "config": config, "createdAt": now}))
+    Ok(json!({
+        "armed": true,
+        "queueId": queue_id,
+        "userId": user_id,
+        "config": config,
+        "createdAt": now,
+    }))
 }
 
 fn queue_autopilot_clear(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let conv_id = queue_conv_id(payload)?;
     let user_id = queue_owner(payload)?;
-    session.lock_key("autopilot_marker", &format!("{user_id}:{conv_id}"));
+    session.lock_key("autopilot_marker", &format!("{user_id}:{conv_id}"))?;
     let deleted = session.execute(
         "DELETE FROM storage_autopilot_markers WHERE conv_id = ? AND user_id = ?",
         &params![&conv_id, user_id],
@@ -480,7 +486,7 @@ fn queue_enqueue(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         return Err(protocol("Invalid queue document"));
     }
     require_owned_conversation(session, &conv_id, user_id)?;
-    session.lock_key("queue-conversation", &format!("{user_id}:{conv_id}"));
+    session.lock_key("queue-conversation", &format!("{user_id}:{conv_id}"))?;
     let mut rows = queue_rows(session, &conv_id, user_id)?;
     if kind == KIND_REAL {
         let deleted = session.execute(
@@ -681,7 +687,7 @@ fn queue_remove(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         Some(Value::String(value)) if !value.is_empty() && value.chars().count() <= 512 => Some(value.as_str()),
         Some(_) => return Err(protocol("Invalid expected row instance identity")),
     };
-    session.lock_key("queue-conversation", &format!("{user_id}:{conv_id}"));
+    session.lock_key("queue-conversation", &format!("{user_id}:{conv_id}"))?;
     if let Some(expected) = expected_row_instance_id {
         if let Some(current) = session.fetch_one(
             "SELECT row_instance_id FROM storage_queue_items \
@@ -727,7 +733,7 @@ fn queue_injection_ack(session: &Session<'_>, payload: &Payload) -> OpResult<Val
     if ids.is_empty() {
         return Ok(json!({"removed": 0, "removedQueueIds": []}));
     }
-    session.lock_key("queue-conversation", &format!("{user_id}:{conv_id}"));
+    session.lock_key("queue-conversation", &format!("{user_id}:{conv_id}"))?;
     let mut rows = Vec::new();
     for window in ids.chunks(512) {
         let sql = format!(
@@ -793,7 +799,7 @@ fn append_conversation_change(
     change_type: &str,
     payload: Value,
 ) -> OpResult<Value> {
-    session.lock_key("conversation_sync", &format!("{user_id}:{conversation_id}"));
+    session.lock_key("conversation_sync", &format!("{user_id}:{conversation_id}"))?;
     let now = wall_ms();
     let head = session.fetch_one(
         "SELECT sync_sequence FROM storage_conversation_sync_heads \
@@ -890,7 +896,7 @@ fn queue_injection_ack_capture(
 fn queue_clear(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let conv_id = queue_conv_id(payload)?;
     let user_id = queue_owner(payload)?;
-    session.lock_key("queue-conversation", &format!("{user_id}:{conv_id}"));
+    session.lock_key("queue-conversation", &format!("{user_id}:{conv_id}"))?;
     let deleted = session
         .execute("DELETE FROM storage_queue_items WHERE conv_id = ? AND user_id = ?", &params![&conv_id, user_id])?;
     Ok(json!({"cleared": deleted}))
@@ -901,7 +907,7 @@ fn queue_kind_clear(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     let conv_id = queue_conv_id(payload)?;
     let user_id = queue_owner(payload)?;
     let kind = queue_kind(payload)?;
-    session.lock_key("queue-conversation", &format!("{user_id}:{conv_id}"));
+    session.lock_key("queue-conversation", &format!("{user_id}:{conv_id}"))?;
     let deleted = session.execute(
         "DELETE FROM storage_queue_items \
          WHERE conv_id = ? AND user_id = ? AND kind = ?",
@@ -926,7 +932,7 @@ fn queue_dequeue(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = queue_owner(payload)?;
     let now_ms = integer(payload, "now_ms", None, Some(0), None)?;
     let lease_ms = integer(payload, "lease_ms", None, Some(1), Some(3600 * 1000))?;
-    session.lock_key("queue-conversation", &format!("{user_id}:{conv_id}"));
+    session.lock_key("queue-conversation", &format!("{user_id}:{conv_id}"))?;
     let rows = queue_rows(session, &conv_id, user_id)?;
     // A row whose Turn pair already exists runs before every source whose
     // Turn is created at dispatch, earliest pair first.
@@ -976,13 +982,40 @@ fn queue_dequeue(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     Ok(Value::Object(item))
 }
 
+fn optional_row_instance_guard(payload: &Payload) -> OpResult<Option<String>> {
+    for key in ["expected_row_instance_id", "row_instance_id"] {
+        if let Some(value) = payload.get(key).filter(|v| !v.is_null()) {
+            let Value::String(text) = value else {
+                return Err(protocol("Invalid row_instance_id in storage request"));
+            };
+            if text.is_empty() || char_len(text) > 128 {
+                return Err(protocol("Invalid row_instance_id in storage request"));
+            }
+            return Ok(Some(text.clone()));
+        }
+    }
+    Ok(None)
+}
+
 fn queue_lease_release(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let queue_id = required_text(payload, "queue_id", 256)?;
     let user_id = queue_owner(payload)?;
+    let expected_instance = optional_row_instance_guard(payload)?;
+    let Some(existing) = session.fetch_one(
+        "SELECT conv_id, row_instance_id FROM storage_queue_items WHERE id = ? AND user_id = ?",
+        &params![&queue_id, user_id],
+    )?
+    else {
+        return Ok(json!({"released": false}));
+    };
+    let conv_id = existing.text("conv_id");
+    let observed_instance = existing.text("row_instance_id");
+    session.lock_key("queue-conversation", &format!("{user_id}:{conv_id}"))?;
+    let required_instance = expected_instance.as_deref().unwrap_or(&observed_instance);
     let updated = session.execute(
         "UPDATE storage_queue_items SET leased_until_ms = NULL, \
-         lease_task_id = '' WHERE id = ? AND user_id = ?",
-        &params![&queue_id, user_id],
+         lease_task_id = '' WHERE id = ? AND user_id = ? AND conv_id = ? AND row_instance_id = ?",
+        &params![&queue_id, user_id, &conv_id, required_instance],
     )?;
     Ok(json!({"released": updated != 0}))
 }
@@ -1007,17 +1040,36 @@ fn queue_reap(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         "kind != 'autopilot' AND leased_until_ms IS NOT NULL AND leased_until_ms < ?"
     };
     let args: Vec<SqlValue> = if force { Vec::new() } else { vec![now_ms.into()] };
-    let rows = session.fetch_all(
-        &format!(
-            "SELECT DISTINCT user_id, conv_id FROM storage_queue_items WHERE {predicate} ORDER BY user_id, conv_id"
-        ),
-        &args,
-    )?;
-    session.execute(
-        &format!("UPDATE storage_queue_items SET leased_until_ms = NULL, lease_task_id = '' WHERE {predicate}"),
-        &args,
-    )?;
-    let conversations = conversation_refs(&rows)?;
+    let conversations = if session.backend == "postgres" {
+        // Atomic UPDATE ... RETURNING prevents READ COMMITTED drift between
+        // the returned conversation set and the rows actually reaped.
+        let rows = session.fetch_all(
+            &format!(
+                "UPDATE storage_queue_items SET leased_until_ms = NULL, lease_task_id = '' \
+                 WHERE {predicate} RETURNING user_id, conv_id"
+            ),
+            &args,
+        )?;
+        let mut unique = std::collections::BTreeSet::new();
+        for row in &rows {
+            if row.get("conv_id").truthy() {
+                unique.insert((row.int("user_id")?, row.text("conv_id")));
+            }
+        }
+        unique.into_iter().map(|(uid, cid)| json!({"userId": uid, "convId": cid})).collect()
+    } else {
+        let rows = session.fetch_all(
+            &format!(
+                "SELECT DISTINCT user_id, conv_id FROM storage_queue_items WHERE {predicate} ORDER BY user_id, conv_id"
+            ),
+            &args,
+        )?;
+        session.execute(
+            &format!("UPDATE storage_queue_items SET leased_until_ms = NULL, lease_task_id = '' WHERE {predicate}"),
+            &args,
+        )?;
+        conversation_refs(&rows)?
+    };
     // `ok=False` is the storage receipt contract for a clean no-write verdict.
     Ok(json!({"ok": !conversations.is_empty(), "conversations": conversations}))
 }
@@ -1028,10 +1080,22 @@ fn queue_lease_bind(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     let task_id = required_text(payload, "task_id", 256)?;
     let now_ms = integer(payload, "now_ms", None, Some(0), None)?;
     let lease_ms = integer(payload, "lease_ms", None, Some(1), Some(3600 * 1000))?;
+    let expected_instance = optional_row_instance_guard(payload)?;
+    let Some(existing) = session.fetch_one(
+        "SELECT conv_id, row_instance_id FROM storage_queue_items WHERE id = ? AND user_id = ?",
+        &params![&queue_id, user_id],
+    )?
+    else {
+        return Ok(json!({"bound": false}));
+    };
+    let conv_id = existing.text("conv_id");
+    let observed_instance = existing.text("row_instance_id");
+    session.lock_key("queue-conversation", &format!("{user_id}:{conv_id}"))?;
+    let required_instance = expected_instance.as_deref().unwrap_or(&observed_instance);
     let updated = session.execute(
         "UPDATE storage_queue_items SET lease_task_id = ?, \
-         leased_until_ms = ? WHERE id = ? AND user_id = ?",
-        &params![&task_id, now_ms + lease_ms, &queue_id, user_id],
+         leased_until_ms = ? WHERE id = ? AND user_id = ? AND conv_id = ? AND row_instance_id = ?",
+        &params![&task_id, now_ms + lease_ms, &queue_id, user_id, &conv_id, required_instance],
     )?;
     Ok(json!({"bound": updated != 0}))
 }
@@ -1040,7 +1104,7 @@ fn queue_finalize(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let conv_id = queue_conv_id(payload)?;
     let user_id = queue_owner(payload)?;
     let queue_id = required_text(payload, "queue_id", 256)?;
-    session.lock_key("queue-conversation", &format!("{user_id}:{conv_id}"));
+    session.lock_key("queue-conversation", &format!("{user_id}:{conv_id}"))?;
     let deleted = session.execute(
         "DELETE FROM storage_queue_items \
          WHERE id = ? AND conv_id = ? AND user_id = ?",

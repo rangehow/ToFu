@@ -841,7 +841,7 @@ pub fn rate_limit_record_and_check(session: &Session<'_>, payload: &Payload) -> 
          WHERE expires_at_ms <= ? ORDER BY expires_at_ms, event_id LIMIT ?)",
         &params![now, RATE_LIMIT_PRUNE_BATCH],
     )? as i64;
-    session.lock_key("rate_limit_bucket", &format!("{}:{endpoint}{client_key}", char_len(&endpoint)));
+    session.lock_key("rate_limit_bucket", &format!("{}:{endpoint}{client_key}", char_len(&endpoint)))?;
     let row = session.fetch_one(
         "SELECT COUNT(*) AS event_count FROM storage_rate_limit_events \
          WHERE endpoint = ? AND client_key = ? AND occurred_at_ms >= ?",

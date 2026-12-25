@@ -128,6 +128,7 @@ fn boot_heartbeat_grace_seconds() -> f64 {
     std::env::var("TOFU_BOOT_HEARTBEAT_GRACE_SECS")
         .ok()
         .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
         .unwrap_or(DEFAULT_BOOT_HEARTBEAT_GRACE)
         .clamp(60.0, 900.0)
 }
@@ -136,6 +137,7 @@ fn env_float(name: &str) -> Option<f64> {
     std::env::var(name)
         .ok()
         .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
 }
 
 fn value_text(value: &Value) -> String {
@@ -215,6 +217,10 @@ pub struct Inner {
     monitor_error_count: u64,
     last_log_maintenance: Option<Instant>,
     last_scratch_maintenance: Option<Instant>,
+    /// Worker generation `(pid, process_start_ticks)` whose full application
+    /// surface has already been certified. Steady-state 5s monitor ticks skip
+    /// unauthenticated `/api/v4/*` surface probes once certified.
+    certified_surface_worker: Option<(i64, Option<i64>)>,
 }
 
 pub struct LifecycleManager {
@@ -312,6 +318,7 @@ impl LifecycleManager {
                 monitor_error_count: 0,
                 last_log_maintenance: None,
                 last_scratch_maintenance: None,
+                certified_surface_worker: None,
             }),
             #[cfg(windows)]
             worker_control: Mutex::new(None),
@@ -394,5 +401,17 @@ mod tests {
         assert!(!truthy(Some(&json!({}))));
         assert!(truthy(Some(&json!({"a": 1}))));
         assert!(!truthy(Some(&json!(0.0))));
+    }
+
+    #[test]
+    fn env_float_rejects_non_finite_values() {
+        let key = "TOFU_TEST_NON_FINITE_FLOAT_MANAGER";
+        for bad in ["inf", "-inf", "NaN", "infinity"] {
+            std::env::set_var(key, bad);
+            assert_eq!(env_float(key), None, "must reject {bad}");
+        }
+        std::env::set_var(key, "2.5");
+        assert_eq!(env_float(key), Some(2.5));
+        std::env::remove_var(key);
     }
 }

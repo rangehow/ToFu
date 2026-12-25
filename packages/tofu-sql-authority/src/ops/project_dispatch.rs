@@ -192,7 +192,7 @@ fn record_put_encoded(
 ) -> OpResult<Value> {
     check_record_key(key)?;
     let now = now_ms();
-    session.lock_key("record", &format!("{namespace}:{key}"));
+    session.lock_key("record", &format!("{namespace}:{key}"))?;
     let current = session.fetch_one(
         "SELECT version FROM storage_records WHERE namespace = ? AND record_key = ?",
         &params![namespace, key],
@@ -396,7 +396,7 @@ fn require_turn_witnesses(session: &Session<'_>, owner: i64, witnesses: &Value) 
     }
     let conversations: std::collections::BTreeSet<&str> = prepared.keys().map(|(conv, _)| conv.as_str()).collect();
     for conv in conversations {
-        session.lock_key("turn_conversation", &format!("{owner}:{conv}"));
+        session.lock_key("turn_conversation", &format!("{owner}:{conv}"))?;
     }
     for ((conv, turn), expected) in prepared {
         let current = session.fetch_one_for_update(
@@ -531,7 +531,7 @@ fn commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         if headless || version == 0 {
             return Err(invalid_message("Missing coordination binding witness").into());
         }
-        session.lock_key("record", &format!("{namespace}:{key}"));
+        session.lock_key("record", &format!("{namespace}:{key}"))?;
         if record_get(session, namespace, &key)?["version"].as_i64() != Some(version) {
             return fail("database_conflict", "Dispatch coordination binding changed");
         }
@@ -605,8 +605,8 @@ fn require_due_witness(
     let attempt_id = hex::encode(Sha256::digest(witness.source_attempt_id.as_bytes()));
     let source_key = format!("{project_key}:assignments:{source_id}");
     let settlement_key = format!("{project_key}:settlements:{attempt_id}");
-    session.lock_key("record", &format!("{DOCUMENTS}:{source_key}"));
-    session.lock_key("record", &format!("{DOCUMENTS}:{settlement_key}"));
+    session.lock_key("record", &format!("{DOCUMENTS}:{source_key}"))?;
+    session.lock_key("record", &format!("{DOCUMENTS}:{settlement_key}"))?;
     let source = record_get(session, DOCUMENTS, &source_key)?;
     let settlement = record_get(session, DOCUMENTS, &settlement_key)?;
     if !settlement.is_null() || !proposal.source_matches(&source["value"]["record"]) {

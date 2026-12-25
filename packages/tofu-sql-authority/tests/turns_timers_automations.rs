@@ -1176,3 +1176,115 @@ fn turn_create_pair_chains_parent_turn_id_to_lane_tail_when_omitted_and_enforces
 
     harness.close();
 }
+
+#[test]
+fn turn_compact_and_turn_delete_atomically_reset_context_ledger_frame_zero() {
+    let harness = Harness::new();
+    let now = Harness::now_ms();
+    let conv_id = "conv-ledger-reset-parity";
+
+    harness.command(
+        "conversation.create",
+        json!({"conv_id": conv_id, "user_id": 11, "title": "Ledger Reset", "created_at": now, "settings": {}}),
+    );
+    for (id, actor, content) in [
+        ("t-1", "human", "first prompt"),
+        ("t-2", "assistant", "first reply"),
+        ("t-3", "human", "second prompt"),
+        ("t-4", "assistant", "second reply"),
+    ] {
+        harness.command(
+            "turn.append_settled",
+            json!({
+                "conversation_id": conv_id,
+                "user_id": 11,
+                "turn_id": id,
+                "actor": actor,
+                "command_id": format!("cmd-ledger-reset-{id}"),
+                "status": "completed",
+                "projection": {"content": content},
+                "now": now,
+            }),
+        );
+    }
+
+    let seed_ledger = |tag: &str| {
+        harness.command(
+            "turn.ledger.append_group",
+            json!({
+                "owner_user_id": 11,
+                "conversation_id": conv_id,
+                "frame_id": 0,
+                "created_at_ms": now,
+                "spans": [
+                    {"role": "user", "content_text": format!("seeded-before-{tag}")},
+                ],
+                "b_hist_tokens": 20_000,
+            }),
+        );
+        let view = harness.query(
+            "turn.ledger.compile_view",
+            json!({
+                "owner_user_id": 11,
+                "conversation_id": conv_id,
+                "frame_id": 0,
+                "system_prompt": "Sys.",
+            }),
+        );
+        assert!(view["messages"].as_array().unwrap().len() >= 2, "ledger should hold seeded span before {tag}: {view}");
+    };
+
+    // 1. `turn.compact` must atomically reset context ledger frame 0.
+    seed_ledger("compact");
+    let rev = harness.query("turn.list", json!({"conversation_id": conv_id, "user_id": 11})).as_array().unwrap().len();
+    assert_eq!(rev, 4);
+    let compact_raw = harness.command(
+        "turn.compact",
+        json!({
+            "conversation_id": conv_id,
+            "user_id": 11,
+            "expected_conversation_revision": 4,
+            "summary_turn_id": "t-sum-1",
+            "summary_projection": {"content": "compacted summary", "compaction": {"blockId": "compaction", "trigger": "auto"}},
+            "delete_turn_ids": ["t-1", "t-2"],
+            "insert_before_turn_id": "t-3",
+        }),
+    );
+    assert_eq!(commit_value(&compact_raw)["applied"], true);
+    let after_compact = harness.query(
+        "turn.ledger.compile_view",
+        json!({
+            "owner_user_id": 11,
+            "conversation_id": conv_id,
+            "frame_id": 0,
+            "system_prompt": "Sys.",
+        }),
+    );
+    assert_eq!(
+        after_compact["messages"].as_array().unwrap().len(),
+        1,
+        "turn.compact must reset context ledger frame 0 to system prompt only: {after_compact}"
+    );
+
+    // 2. `turn.delete` must atomically reset context ledger frame 0.
+    seed_ledger("delete");
+    let del_raw =
+        harness.command("turn.delete", json!({"conversation_id": conv_id, "user_id": 11, "turn_ids": ["t-4"]}));
+    assert_eq!(commit_value(&del_raw)["deletedTurnIds"], json!(["t-4"]));
+    let after_delete = harness.query(
+        "turn.ledger.compile_view",
+        json!({
+            "owner_user_id": 11,
+            "conversation_id": conv_id,
+            "frame_id": 0,
+            "system_prompt": "Sys.",
+        }),
+    );
+    assert_eq!(
+        after_delete["messages"].as_array().unwrap().len(),
+        1,
+        "turn.delete must reset context ledger frame 0 to system prompt only: {after_delete}"
+    );
+
+    harness.close();
+}

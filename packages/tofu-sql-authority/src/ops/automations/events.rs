@@ -195,7 +195,7 @@ pub fn event_settle(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     if clock_ahead(now, storage_schema()["x-limits"]["clockSkewMs"].as_i64().unwrap_or(0)) {
         return protocol("Invalid event settlement clock");
     }
-    session.lock_key("worker_job", &job_id);
+    session.lock_key("worker_job", &job_id)?;
     let job = super::py::worker_job_get(session, &json!(job_id), &json!(owner))?;
     let failure_key = format!("{}{job_id}", owner_prefix(&json!(owner), &tenant));
     if job.is_null() {

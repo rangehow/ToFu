@@ -193,7 +193,7 @@ fn create(session: &Session<'_>, payload: &Payload, system_key: &str) -> OpResul
         required_text(payload, key, if key == "command" { 20000 } else { 512 })?;
     }
     let config = tools_config(payload)?;
-    session.lock_key("scheduler_task", &task_id);
+    session.lock_key("scheduler_task", &task_id)?;
     if session.fetch_one("SELECT 1 FROM storage_scheduled_tasks WHERE id=?", &params![&task_id])?.is_some() {
         return fail("database_conflict", "Scheduled task already exists");
     }
@@ -267,7 +267,7 @@ fn scheduler_ensure(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     if reconcile_enabled {
         definition.push(("enabled", Value::from(flag(payload, "enabled", true) as i64)));
     }
-    session.lock_key("scheduler_system_task", &format!("{user_id}:{system_key}"));
+    session.lock_key("scheduler_system_task", &format!("{user_id}:{system_key}"))?;
     let columns = columns();
     let mut row = session.fetch_one(
         &format!("SELECT {columns} FROM storage_scheduled_tasks WHERE user_id=? AND system_key=?"),
@@ -355,7 +355,7 @@ pub(crate) fn scheduler_update(session: &Session<'_>, payload: &Payload) -> OpRe
     }
     let task_id = task_id(payload)?;
     let user_id = owner(payload)?;
-    session.lock_key("scheduler_task", &task_id);
+    session.lock_key("scheduler_task", &task_id)?;
     let owner_fields = if payload.contains_key(tofu_contracts::scheduler_owner_control::OWNER_CONTROL) {
         let Some(control) = tofu_contracts::scheduler_owner_control::OwnerControl::parse(payload) else {
             return fail("database_protocol_error", "Invalid scheduled owner control");
@@ -426,7 +426,7 @@ fn scheduler_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     }
     let task_id = task_id(payload)?;
     let user_id = owner(payload)?;
-    session.lock_key("scheduler_task", &task_id);
+    session.lock_key("scheduler_task", &task_id)?;
     let present = session.fetch_one(
         "SELECT 1 AS present FROM storage_scheduled_tasks WHERE id=? AND user_id=?",
         &params![&task_id, user_id],
@@ -443,7 +443,7 @@ fn scheduler_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
 fn scheduler_record_result(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let task_id = task_id(payload)?;
     let user_id = owner(payload)?;
-    session.lock_key("scheduler_task", &task_id);
+    session.lock_key("scheduler_task", &task_id)?;
     let now = required_text(payload, "now", 64)?;
     let success = flag(payload, "success", false);
     let Some(current) = session.fetch_one(
@@ -495,7 +495,7 @@ fn scheduler_claim_due(session: &Session<'_>, payload: &Payload) -> OpResult<Val
     let minimum_interval =
         integer(payload, "minimum_interval_seconds", Some(DUE_CLAIM_INTERVAL_SECONDS), Some(1), Some(3600))?;
     let last_column = if lane == "poll" { "last_poll_at" } else { "last_run" };
-    session.lock_key("scheduler_task", &task_id);
+    session.lock_key("scheduler_task", &task_id)?;
     let row = session.fetch_one(
         &format!("SELECT enabled, {last_column} AS last_claim FROM storage_scheduled_tasks WHERE id=? AND user_id=?"),
         &params![&task_id, user_id],
@@ -536,7 +536,7 @@ fn scheduler_poll_append(session: &Session<'_>, payload: &Payload) -> OpResult<V
     {
         return fail("database_not_found", "Scheduled task not found");
     }
-    session.lock_key("scheduler_poll_log", "global");
+    session.lock_key("scheduler_poll_log", "global")?;
     let row = session.fetch_one("SELECT COALESCE(MAX(id),0) AS max_id FROM storage_proactive_poll_log", &[])?;
     let Some(row) = row else { return internal("'NoneType' object is not subscriptable") };
     let ident = row.int("max_id")? + 1;

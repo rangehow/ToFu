@@ -338,6 +338,7 @@ DEPLOY_RECEIPT_LIVE_FRONTEND="$LIVE_FRONTEND_MANIFEST_SHA"
 # `TOFU_RECEIPT_SERVING=off` turns the probe off for a whole run.
 DEPLOY_RECEIPT_SERVING_SCOPE=off
 if [ "$COMMAND" = show ]; then
+    DEPLOY_RECEIPT_SERVING_SCOPE=""
     if [ -n "$SERVING_MODE" ]; then
         case "$SERVING_MODE" in
             live) DEPLOY_RECEIPT_SERVING_SCOPE=live ;;
@@ -355,7 +356,7 @@ if [ "$COMMAND" = show ]; then
             # THIS project's release tree.
             LIVE_SLOT="$(cd "${RELEASE_DIR:-$RELEASE_ROOT/current}" 2>/dev/null && pwd -P || true)"
             if [ -n "$LIVE_SLOT" ] && [ "${LIVE_SLOT#"$PROJECT/data/releases"/}" != "$LIVE_SLOT" ]; then
-                DEPLOY_RECEIPT_SERVING_SCOPE=live
+                DEPLOY_RECEIPT_SERVING_SCOPE=auto-live
             fi
         fi
     fi
@@ -369,6 +370,29 @@ if [ "$DEPLOY_RECEIPT_SERVING_SCOPE" = live ]; then
     # Read-only: a GET, three seconds, no retry, and a failure is evidence too
     # (an unreachable manager measured nothing, and says so).
     DEPLOY_RECEIPT_SERVING="$(curl -fsS --max-time 3 "${SUPERVISOR_URL%/}/health" 2>/dev/null || true)"
+elif [ "$DEPLOY_RECEIPT_SERVING_SCOPE" = auto-live ]; then
+    # Auto-probed default `show` on this project's own release tree: measure the
+    # live supervisor ONLY when it answers for THIS project, so a throwaway
+    # fixture tree is never misjudged against an unrelated host supervisor.
+    AUTO_SERVING="$(curl -fsS --max-time 3 "${SUPERVISOR_URL%/}/health" 2>/dev/null || true)"
+    if [ -n "$AUTO_SERVING" ] && node -e '
+const fs = require("node:fs");
+const project = fs.realpathSync(process.argv[1]);
+let reply = null;
+try { reply = JSON.parse(process.argv[2]); } catch { process.exit(1); }
+if (!reply || typeof reply !== "object" || Array.isArray(reply)) process.exit(1);
+if (!Array.isArray(reply.projects)) process.exit(0);
+const matches = reply.projects.some((entry) => {
+  if (typeof entry !== "string" || !entry.trim()) return false;
+  try { return fs.realpathSync(entry) === project; } catch { return entry.replace(/\/+$/, "") === project.replace(/\/+$/, ""); }
+});
+process.exit(matches ? 0 : 1);
+' "$PROJECT" "$AUTO_SERVING" 2>/dev/null; then
+        DEPLOY_RECEIPT_SERVING_SCOPE=live
+        DEPLOY_RECEIPT_SERVING="$AUTO_SERVING"
+    else
+        DEPLOY_RECEIPT_SERVING_SCOPE=off
+    fi
 fi
 export DEPLOY_RECEIPT_PROJECT DEPLOY_RECEIPT_SERVER DEPLOY_RECEIPT_SUPERVISOR \
     DEPLOY_RECEIPT_SMOKE DEPLOY_RECEIPT_PROVER DEPLOY_RECEIPT_EXECUTION_SERVICE \
@@ -1888,8 +1912,9 @@ if (command === "reverify") {
     }
   };
 
-  const runScript = (file, args) => {
-    const result = childProcess.spawnSync(file, args, { encoding: "utf8", env: process.env });
+  const runScript = (file, args, extraEnv = null) => {
+    const env = extraEnv ? { ...process.env, ...extraEnv } : process.env;
+    const result = childProcess.spawnSync(file, args, { encoding: "utf8", env });
     return {
       status: result.status === null ? (result.error ? 127 : 1) : result.status,
       stdout: String(result.stdout || ""),
@@ -1956,6 +1981,48 @@ if (command === "reverify") {
       }
     };
   })();
+
+  // Measure the live `/static/vite/manifest.json` bytes directly from the
+  // serving server so `reverify` can never promote a release serving a
+  // different frontend bundle than the one recorded in the receipt.
+  const readLiveFrontendManifest = () => {
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), "tofu-reverify-fe-"));
+    const bodyFile = path.join(work, "manifest.json");
+    try {
+      const result = childProcess.spawnSync(
+        curlBinary,
+        ["-sS", "-m", "10", "-o", bodyFile, "-w", "%{http_code}", `${serverUrl}/static/vite/manifest.json`],
+        { encoding: "utf8", env: process.env },
+      );
+      if (result.error) {
+        return { ok: false, detail: `curl could not run (${result.error.message})` };
+      }
+      const status = String(result.stdout || "").trim();
+      if (result.status !== 0) {
+        return {
+          ok: false,
+          detail: `curl exited ${result.status} for ${serverUrl}/static/vite/manifest.json`
+            + `${result.stderr ? ` (${String(result.stderr).trim()})` : ""}`,
+        };
+      }
+      if (status !== "200") {
+        return { ok: false, detail: `GET ${serverUrl}/static/vite/manifest.json -> HTTP ${status || "none"}` };
+      }
+      let bytes;
+      try {
+        bytes = fs.readFileSync(bodyFile);
+      } catch (error) {
+        return { ok: false, detail: `could not read downloaded manifest.json (${error.message})` };
+      }
+      if (!bytes.length) {
+        return { ok: false, detail: `GET ${serverUrl}/static/vite/manifest.json returned an empty body` };
+      }
+      const digest = crypto.createHash("sha256").update(bytes).digest("hex");
+      return { ok: true, digest };
+    } finally {
+      fs.rmSync(work, { recursive: true, force: true });
+    }
+  };
 
   const existing = readReceipt(dir);
   if (!existing.document) {
@@ -2228,11 +2295,56 @@ if (command === "reverify") {
     gates["manager-identity"] = { ok: true, skipped: "this release published no manager" };
   }
 
+  // Gate: live frontend manifest must match the receipt's recorded frontend
+  // bundle (when the receipt records one), and the same digest is handed to
+  // `smoke_server.sh` via `TOFU_SMOKE_FRONTEND_MANIFEST_SHA256` so a swap
+  // between this check and smoke still fails.
+  const recordedFrontend = (document.frontend && typeof document.frontend === "object")
+    ? document.frontend
+    : (document.build && document.build.frontend && typeof document.build.frontend === "object"
+      ? document.build.frontend
+      : null);
+  let expectedFrontendManifest = "";
+  let liveFrontendManifest = "";
+  if (recordedFrontend) {
+    expectedFrontendManifest = str(recordedFrontend.manifestSha256).trim().toLowerCase();
+    const recordedSource = str(recordedFrontend.source).trim();
+    if (!/^[0-9a-f]{64}$/.test(expectedFrontendManifest) || !recordedSource) {
+      refuse(
+        "frontend-identity",
+        "the receipt's frontend block does not name a valid 64-hex manifestSha256 and source",
+      );
+    }
+    const liveFe = readLiveFrontendManifest();
+    if (!liveFe.ok) {
+      refuse("frontend-identity", liveFe.detail);
+    }
+    if (liveFe.digest !== expectedFrontendManifest) {
+      refuse(
+        "frontend-identity",
+        `live /static/vite/manifest.json digest ${shortSlot(liveFe.digest)} does not match `
+        + `the receipt's recorded ${shortSlot(expectedFrontendManifest)} (source '${recordedSource}')`,
+      );
+    }
+    liveFrontendManifest = liveFe.digest;
+    gates["frontend-identity"] = {
+      ok: true,
+      published: expectedFrontendManifest,
+      live: liveFrontendManifest,
+      server: serverUrl,
+    };
+  } else {
+    gates["frontend-identity"] = { ok: true, skipped: "this receipt records no frontend manifest" };
+  }
+
   // Gate: the smoke suite, re-run now against the live server.
   if (!fs.existsSync(smokeScript)) {
     refuse("smoke", `the smoke gate is missing: ${smokeScript}`);
   }
-  const smoke = runScript(smokeScript, [serverUrl]);
+  const smokeEnv = liveFrontendManifest
+    ? { TOFU_SMOKE_FRONTEND_MANIFEST_SHA256: liveFrontendManifest }
+    : null;
+  const smoke = runScript(smokeScript, [serverUrl], smokeEnv);
   if (smoke.status !== 0) {
     refuse("smoke", `${smokeScript} ${serverUrl} exited ${smoke.status}: ${tail(smoke.stdout + smoke.stderr)}`);
   }
@@ -2291,6 +2403,7 @@ if (command === "reverify") {
     managerPublishedSha256: managerPublishedSha,
     managerExecutingSha256: managerExecutingSha,
     sourceRevision: receiptRevision,
+    ...(liveFrontendManifest ? { frontendManifestSha256: liveFrontendManifest } : {}),
   };
   const note = detail || (
     `reverified from live gates: server ${shortSlot(publishedServerSha)} serving, `
@@ -2306,6 +2419,7 @@ if (command === "reverify") {
   const extra = {
     finishedAt: at,
     liveDigest: health.digest,
+    ...(liveFrontendManifest ? { liveFrontendManifestSha256: liveFrontendManifest } : {}),
     smoke: {
       ran: true,
       ok: true,

@@ -10,9 +10,9 @@ use crate::test_behavior::load_workspace_graph;
 
 use super::inspect::{
     build_frontend_stage, check_revision_guard, check_supervisor_project_allowlist,
-    git_changed_files_since, git_head, inspect_live, measure_frontend_at,
-    read_regular_nofollow_to_string_bounded, run_smoke_gate, sha256_file, short_hash, TempDirDrop,
-    DEFAULT_SERVER_PORT, DEFAULT_SUPERVISOR_PORT,
+    git_changed_files_between_revisions, git_changed_files_since, git_head, inspect_live,
+    measure_frontend_at, read_regular_nofollow_to_string_bounded, run_smoke_gate, sha256_file,
+    short_hash, TempDirDrop, DEFAULT_SERVER_PORT, DEFAULT_SUPERVISOR_PORT,
 };
 use super::planner::{
     compute_ship_plan, LiveSnapshot, ProbeOutcome, ProbeSpec, ShipMode, ShipPlan, VerifyCmdOutcome,
@@ -215,9 +215,13 @@ pub(super) fn acquire_ship_lock_if_needed(
 }
 
 // Private index and HEAD; share Git objects without registering a worktree.
-pub(super) fn ship_source(root: &Path, revision: &str) -> Result<tempfile::TempDir, String> {
-    let parent = root.join("data/scratch/ship");
-    fs::create_dir_all(&parent).map_err(|e| format!("ship source parent: {e}"))?;
+fn ship_source_in(
+    root: &Path,
+    revision: &str,
+    parent: &Path,
+    link_node_modules: bool,
+) -> Result<tempfile::TempDir, String> {
+    fs::create_dir_all(parent).map_err(|e| format!("ship source parent: {e}"))?;
     let dir = tempfile::Builder::new()
         .prefix("source-")
         .tempdir_in(parent)
@@ -251,11 +255,51 @@ pub(super) fn ship_source(root: &Path, revision: &str) -> Result<tempfile::TempD
         return Err(format!("ship source does not match {revision}"));
     }
     #[cfg(unix)]
-    if root.join("node_modules").is_dir() {
+    if link_node_modules && root.join("node_modules").is_dir() {
         std::os::unix::fs::symlink(root.join("node_modules"), src.join("node_modules"))
             .map_err(|e| format!("link ship dependencies: {e}"))?;
     }
     Ok(dir)
+}
+
+pub(super) fn ship_source(root: &Path, revision: &str) -> Result<tempfile::TempDir, String> {
+    ship_source_in(root, revision, &root.join("data/scratch/ship"), true)
+}
+
+fn has_dirty_workspace_manifests(root: &Path) -> bool {
+    let out = Command::new("git")
+        .args([
+            "-C",
+            &root.to_string_lossy(),
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=no",
+            "--",
+            "Cargo.lock",
+            ":(glob)**/Cargo.toml",
+        ])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => !o.stdout.is_empty(),
+        _ => true,
+    }
+}
+
+/// Resolve the source tree to inspect for planning. Dry-run `--plan` NEVER
+/// touches `data/scratch/ship/`: when workspace manifests are clean it inspects
+/// `root` directly with zero disk writes, and otherwise stages an ephemeral
+/// read-only clone under `$TMPDIR`.
+pub(super) fn prepare_plan_source(
+    root: &Path,
+    revision: &str,
+) -> Result<(Option<tempfile::TempDir>, PathBuf), String> {
+    if !has_dirty_workspace_manifests(root) {
+        return Ok((None, root.to_path_buf()));
+    }
+    let tmp_parent = std::env::temp_dir();
+    let dir = ship_source_in(root, revision, &tmp_parent, false)?;
+    let path = dir.path().to_path_buf();
+    Ok((Some(dir), path))
 }
 
 pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String> {
@@ -355,8 +399,14 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
             eprintln!("[ship] warning: failed to update {SHIP_LOCK_REL_PATH} metadata: {err}");
         }
     }
-    let snapshot = ship_source(root, &head_at_start)?;
-    let source = snapshot.path();
+    let (_snapshot, source_buf) = if plan_only {
+        prepare_plan_source(root, &head_at_start)?
+    } else {
+        let dir = ship_source(root, &head_at_start)?;
+        let path = dir.path().to_path_buf();
+        (Some(dir), path)
+    };
+    let source = source_buf.as_path();
     let (live, graph) = std::thread::scope(|scope| {
         let live_handle = scope.spawn(|| inspect_live(root, &server_url, &supervisor_url));
         let graph_res = load_workspace_graph(source);
@@ -369,7 +419,15 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
     let (revision_guard, changed_files) = std::thread::scope(|scope| {
         let rev_handle = scope
             .spawn(|| check_revision_guard(root, &head_at_start, live.running_revision.as_deref()));
-        let changed_res = git_changed_files_since(source, live.running_revision.as_deref());
+        let changed_res = if plan_only {
+            git_changed_files_between_revisions(
+                root,
+                live.running_revision.as_deref(),
+                &head_at_start,
+            )
+        } else {
+            git_changed_files_since(source, live.running_revision.as_deref())
+        };
         let rev_guard = rev_handle
             .join()
             .expect("check_revision_guard thread must not panic");
@@ -901,6 +959,15 @@ pub(super) fn execute_in_place_ship_with(
             )
         }
         ShipMode::ReverifyOnly => {
+            let slot_matches_live = ctx.live.server_up
+                && ctx.live.running_binary_sha.is_some()
+                && ctx.live.running_binary_sha == ctx.live.release_slot_sha;
+            if !slot_matches_live {
+                return Err(
+                    "refusing ReverifyOnly: live server is down or serving a different binary than current release slot"
+                        .to_owned(),
+                );
+            }
             let FrontendRefreshHooks {
                 measure_frontend,
                 run_smoke,
@@ -914,15 +981,16 @@ pub(super) fn execute_in_place_ship_with(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
+            // Always run smoke_server.sh inside ReverifyOnly regardless of any
+            // prior receipt's verified flag so a stale receipt can never bypass live checks.
+            let expected_manifest = (!manifest_sha.is_empty()).then_some(manifest_sha.as_str());
+            let (smoke_ok, _, _, smoke_tail) =
+                run_smoke(ctx.root, ctx.server_url, expected_manifest, ctx.scratch);
+            if !smoke_ok {
+                return Err(format!("reverify smoke failed:\n{smoke_tail}"));
+            }
             // If frontend on disk drifted cleanly while binaries stayed identical, attest it first.
             if ctx.live.live_frontend_degraded && !manifest_sha.is_empty() {
-                let (smoke_ok, _, _, smoke_tail) =
-                    run_smoke(ctx.root, ctx.server_url, Some(&manifest_sha), ctx.scratch);
-                if !smoke_ok {
-                    return Err(format!(
-                        "smoke failed before frontend attestation:\n{smoke_tail}"
-                    ));
-                }
                 let fe_json = fe_info.to_string();
                 if run_script_checked(
                     ctx.root,
@@ -947,16 +1015,14 @@ pub(super) fn execute_in_place_ship_with(
                     }
                 }
             }
-            if !ctx.live.release_slot_verified {
-                reverify_release_slot(
-                    ctx.root,
-                    ctx.receipt_script,
-                    &slot_dir,
-                    ctx.server_url,
-                    ctx.supervisor_url,
-                    ctx.scratch,
-                )?;
-            }
+            reverify_release_slot(
+                ctx.root,
+                ctx.receipt_script,
+                &slot_dir,
+                ctx.server_url,
+                ctx.supervisor_url,
+                ctx.scratch,
+            )?;
             let probe_results = run_probes(ctx.server_url, ctx.probes);
             let cmd_results = run_verify_cmds(
                 ctx.root,

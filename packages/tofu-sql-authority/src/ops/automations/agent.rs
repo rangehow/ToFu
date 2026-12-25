@@ -28,7 +28,7 @@ pub(crate) fn authorize_queue(
     let binding: AttemptBinding = serde_json::from_value(binding.clone())
         .map_err(|_| StorageError::new("database_protocol_error", "Invalid automation Attempt binding"))?;
     let ids = binding.attempt_ids(|bytes| format!("{:x}", Sha256::digest(bytes)));
-    session.lock_key("automation_run", &binding.run_key);
+    session.lock_key("automation_run", &binding.run_key)?;
     let Some(parent) = super::runs::record(session, "run", &binding.run_key)? else {
         return fail("database_conflict", "Automation parent run is missing");
     };

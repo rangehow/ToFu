@@ -438,7 +438,7 @@ fn tray_command_propagates_supervisor_port_and_logs_dir() {
         &project,
         &binary,
         "http://127.0.0.1:15000",
-        "secret-tok",
+        Some("secret-tok"),
         15042,
         &logs,
         WindowMode::App,
@@ -488,6 +488,36 @@ fn tray_command_propagates_supervisor_port_and_logs_dir() {
         Some("/opt/tofu-workspace/data/app-shell")
     );
     assert!(envs.contains_key("TOFU_DESKTOP_LAUNCHER_BIN"));
+
+    // Adopted worker without inherited token must omit --local-server and clear token env.
+    let adopted_cmd = build_tray_command(
+        &project,
+        &binary,
+        "http://127.0.0.1:15000",
+        None,
+        15042,
+        &logs,
+        WindowMode::App,
+    );
+    let adopted_args: Vec<String> = adopted_cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(adopted_args, vec!["--tray"]);
+    let adopted_envs: std::collections::BTreeMap<String, Option<String>> = adopted_cmd
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.map(|val| val.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        adopted_envs.get("TOFU_DESKTOP_AGENT_TOKEN"),
+        Some(&None),
+        "adopted worker without shared token must explicitly remove TOFU_DESKTOP_AGENT_TOKEN"
+    );
 }
 
 #[test]
@@ -534,7 +564,14 @@ fn desktop_stop_calls_recorded_manager_port_and_cleans_meta_on_drop() {
         DesktopInstanceState::AlreadyRunning { .. } => panic!("expected fresh lock"),
     };
     lock.publish_url("http://127.0.0.1:15000");
-    lock.publish_meta(&project, "http://127.0.0.1:15000", 15000, mgr_port);
+    lock.publish_meta(
+        &project,
+        "http://127.0.0.1:15000",
+        15000,
+        mgr_port,
+        Some(4321),
+        None,
+    );
     assert!(project.join("data/.desktop-launcher.meta.json").is_file());
     // Release lock asynchronously right after /stop arrives, simulating real launcher exit.
     drop(lock);
@@ -552,12 +589,98 @@ fn desktop_stop_calls_recorded_manager_port_and_cleans_meta_on_drop() {
     )
     .expect("write meta");
 
-    let rc = stop_running_desktop_instance(&project);
+    let rc = stop_running_desktop_instance_with_wait(&project, Duration::from_secs(2));
     assert_eq!(rc, 0);
     srv.join().expect("server thread");
     assert!(
         seen_stop.load(Ordering::SeqCst),
         "expected POST /stop on recorded managerPort"
+    );
+}
+
+#[test]
+fn desktop_stop_signals_sentinel_to_release_lock_and_fails_nonzero_if_stuck() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let project = dir.path().to_path_buf();
+
+    // Case 1: active launcher polls stop_requested(), tears down, and releases lock.
+    let lock = match try_acquire_desktop_instance(&project).expect("acquire") {
+        DesktopInstanceState::Acquired(l) => l,
+        DesktopInstanceState::AlreadyRunning { .. } => panic!("expected fresh lock"),
+    };
+    let watcher = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if lock.stop_requested() {
+                drop(lock);
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    });
+    let rc = stop_running_desktop_instance_with_wait(&project, Duration::from_secs(2));
+    assert_eq!(
+        rc, 0,
+        "stop should succeed once launcher observes sentinel and releases lock"
+    );
+    assert!(
+        watcher.join().expect("watcher"),
+        "launcher must observe stop sentinel"
+    );
+    assert!(
+        !project.join("data/.desktop-launcher.stop").exists(),
+        "stop sentinel must be cleaned up once lock is released"
+    );
+
+    // Case 2: wedged launcher keeps holding the lock -> stop must return non-zero (1).
+    let held_lock = match try_acquire_desktop_instance(&project).expect("re-acquire") {
+        DesktopInstanceState::Acquired(l) => l,
+        DesktopInstanceState::AlreadyRunning { .. } => panic!("expected re-acquire"),
+    };
+    let stuck_rc = stop_running_desktop_instance_with_wait(&project, Duration::from_millis(250));
+    assert_eq!(
+        stuck_rc, 1,
+        "must return non-zero when launcher lock stays held"
+    );
+    assert!(held_lock.stop_requested(), "stop sentinel must be written");
+    drop(held_lock);
+}
+
+#[test]
+fn resolve_desktop_entry_executable_prefers_tofu_entry_and_never_returns_bare_cli() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("bin")).expect("mkdir bin");
+    let cli_name = format!("tofu{}", std::env::consts::EXE_SUFFIX);
+    let desktop_name = format!("Tofu{}", std::env::consts::EXE_SUFFIX);
+    let cli_path = root.join("bin").join(&cli_name);
+    fs::write(&cli_path, b"cli").expect("write bin/tofu");
+
+    // Without a Tofu/tofu-desktop binary, never return bare bin/tofu.
+    assert_eq!(
+        resolve_desktop_entry_executable_with_current(root, Some(&cli_path)),
+        None
+    );
+
+    // With <root>/Tofu present, resolve it even when invoked via <root>/bin/tofu.
+    let desktop_path = root.join(&desktop_name);
+    fs::write(&desktop_path, b"desktop").expect("write Tofu");
+    assert_eq!(
+        resolve_desktop_entry_executable_with_current(root, Some(&cli_path)),
+        Some(desktop_path.clone())
+    );
+
+    // macOS bundle layout: Contents/Resources project resolves Contents/MacOS/Tofu.
+    let app_contents = root.join("Tofu.app").join("Contents");
+    let resources = app_contents.join("Resources");
+    let macos_bin = app_contents.join("MacOS").join(&desktop_name);
+    fs::create_dir_all(&resources).expect("mkdir Resources");
+    fs::create_dir_all(macos_bin.parent().unwrap()).expect("mkdir MacOS");
+    fs::write(&macos_bin, b"macos-desktop").expect("write MacOS/Tofu");
+    assert_eq!(
+        resolve_desktop_entry_executable_with_current(&resources, None),
+        Some(macos_bin)
     );
 }
 

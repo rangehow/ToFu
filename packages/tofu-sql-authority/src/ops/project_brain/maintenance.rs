@@ -140,7 +140,7 @@ pub fn recovery_snapshot(session: &Session<'_>, payload: &Payload) -> OpResult<V
 /// `_project_brain_rebuild`.
 pub fn rebuild(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (owner_user_id, project_key) = project_identity(payload)?;
-    session.lock_key("project_brain.project", &format!("{owner_user_id}:{project_key}"));
+    session.lock_key("project_brain.project", &format!("{owner_user_id}:{project_key}"))?;
     let rows = session.fetch_all(
         "SELECT project_sequence,event_json FROM storage_events WHERE owner_user_id=? AND project_key=? AND project_sequence>0 ORDER BY project_sequence",
         &params![owner_user_id, project_key.as_str()],

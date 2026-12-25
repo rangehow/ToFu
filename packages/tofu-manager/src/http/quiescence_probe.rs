@@ -361,7 +361,7 @@ impl Server {
         let decision = await_restart_quiescence(
             source,
             source,
-            restart_quiesce_max_wait_s(),
+            restart_quiesce_budget().requested_s,
             std::time::Duration::from_secs_f64(restart_quiesce_poll_s()),
             || Self::observe_worker_live_attempts(manager, requester_pid),
         );

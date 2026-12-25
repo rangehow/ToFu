@@ -872,7 +872,7 @@ fn knowledge_document_patch(session: &Session<'_>, payload: &Payload) -> OpResul
     if normalized.is_empty() {
         return Err(protocol_error("Knowledge document update is empty"));
     }
-    session.lock_key("knowledge.document", &format!("{user_id}:{document_id}"));
+    session.lock_key("knowledge.document", &format!("{user_id}:{document_id}"))?;
     if payload.contains_key("expected_scope") || payload.contains_key("expected_sha256") {
         let expected_scope = required_text(payload, "expected_scope", 32)?;
         let digest = required_text(payload, "expected_sha256", 64)?.to_ascii_lowercase();
@@ -958,7 +958,7 @@ pub(crate) fn knowledge_document_find_digest(session: &Session<'_>, payload: &Pa
 pub(crate) fn knowledge_document_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = owner_id(payload)?;
     let document = validated_document(payload)?;
-    session.lock_key("knowledge.digest", &format!("{user_id}:{}", document.sha256));
+    session.lock_key("knowledge.digest", &format!("{user_id}:{}", document.sha256))?;
     let existing = session.fetch_one(
         "SELECT id FROM storage_knowledge_documents WHERE user_id=? AND sha256=?",
         &params![user_id, &document.sha256],
@@ -991,7 +991,7 @@ fn knowledge_document_replace(session: &Session<'_>, payload: &Payload) -> OpRes
     let user_id = owner_id(payload)?;
     let mut document = validated_document(payload)?;
     let document_id = document.id.as_str();
-    session.lock_key("knowledge.document", &format!("{user_id}:{document_id}"));
+    session.lock_key("knowledge.document", &format!("{user_id}:{document_id}"))?;
     let current = session.fetch_one(
         "SELECT * FROM storage_knowledge_documents WHERE user_id=? AND id=?",
         &params![user_id, document_id],
@@ -1077,7 +1077,7 @@ pub(super) fn retain_turn_attachments(
     lock_order.sort_unstable();
     lock_order.dedup();
     for id in lock_order {
-        session.lock_key("knowledge.document", &format!("{user_id}:{id}"));
+        session.lock_key("knowledge.document", &format!("{user_id}:{id}"))?;
     }
     let unavailable = || Failure::from(StorageError::new("database_conflict", kind.unavailable_message()));
     ids.into_iter()
@@ -1105,7 +1105,7 @@ pub(super) fn retain_turn_attachments(
 fn knowledge_document_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = owner_id(payload)?;
     let document_id = required_text(payload, "document_id", 128)?;
-    session.lock_key("knowledge.document", &format!("{user_id}:{document_id}"));
+    session.lock_key("knowledge.document", &format!("{user_id}:{document_id}"))?;
     let Some(mut document) = document_metadata_by_id(session, user_id, &document_id)? else {
         return Ok(json!({"deleted": false, "document": null}));
     };
@@ -1174,7 +1174,7 @@ fn knowledge_settings_get(session: &Session<'_>, payload: &Payload) -> OpResult<
 fn knowledge_settings_patch(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = owner_id(payload)?;
     // Consent changes and claims mutate the same owner-scoped asset state.
-    session.lock_key("knowledge.enrichment", &user_id.to_string());
+    session.lock_key("knowledge.enrichment", &user_id.to_string())?;
     let (mut enabled, mut visual_enrichment) = settings_get(session, payload)?;
     for (field, slot) in [("enabled", &mut enabled), ("visual_enrichment", &mut visual_enrichment)] {
         if let Some(value) = payload.get(field) {
@@ -1299,7 +1299,7 @@ fn knowledge_enrichment_owners(session: &Session<'_>, payload: &Payload) -> OpRe
 
 fn knowledge_asset_claim(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = owner_id(payload)?;
-    session.lock_key("knowledge.enrichment", &user_id.to_string());
+    session.lock_key("knowledge.enrichment", &user_id.to_string())?;
     if !settings_get(session, payload)?.1 {
         return Ok(Value::Null);
     }
@@ -1357,7 +1357,7 @@ fn knowledge_asset_update(session: &Session<'_>, payload: &Payload) -> OpResult<
         }
         normalized.push((field.as_str(), value.clone()));
     }
-    session.lock_key("knowledge.enrichment", &user_id.to_string());
+    session.lock_key("knowledge.enrichment", &user_id.to_string())?;
     let Some(current) = asset_get(session, payload)? else {
         return Ok(json!({"updated": false}));
     };
@@ -1447,7 +1447,7 @@ fn knowledge_asset_update(session: &Session<'_>, payload: &Payload) -> OpResult<
 
 fn knowledge_assets_mark_no_vision(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = owner_id(payload)?;
-    session.lock_key("knowledge.enrichment", &user_id.to_string());
+    session.lock_key("knowledge.enrichment", &user_id.to_string())?;
     let changed = session.execute(
         "UPDATE storage_knowledge_assets SET enrichment_status='no_vision',\
          enrichment_error='No configured vision model',updated_at=? \
@@ -1733,7 +1733,7 @@ fn knowledge_search_candidates(session: &Session<'_>, payload: &Payload) -> OpRe
 
 fn knowledge_owner_clear(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = owner_id(payload)?;
-    session.lock_key("knowledge.owner", &user_id.to_string());
+    session.lock_key("knowledge.owner", &user_id.to_string())?;
     let row = session
         .fetch_one("SELECT COUNT(*) AS count FROM storage_knowledge_documents WHERE user_id=?", &params![user_id])?;
     let deleted_documents = match &row {

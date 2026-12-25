@@ -1143,7 +1143,7 @@ pub(super) fn conversation_create(session: &Session<'_>, payload: &Payload) -> O
     let now = now_ms();
     let created_at = integer(payload, "created_at", Some(now), Some(0), None)?;
     let updated_at = integer(payload, "updated_at", Some(created_at), Some(0), None)?;
-    session.lock_key("conversation", &format!("{user_id}:{conv_id}"));
+    session.lock_key("conversation", &format!("{user_id}:{conv_id}"))?;
     let active_id =
         session.fetch_one("SELECT 1 AS present FROM storage_conversations WHERE id=?", &params![conv_id.as_str()])?;
     let trashed_id = session.fetch_one(
@@ -1188,7 +1188,7 @@ fn conversation_settings_update(session: &Session<'_>, payload: &Payload) -> OpR
     if replace && !expected_settings.is_object() {
         return protocol("Replacing conversation settings requires expected_settings");
     }
-    session.lock_key("conversation", &format!("{user_id}:{conv_id}"));
+    session.lock_key("conversation", &format!("{user_id}:{conv_id}"))?;
     let Some(row) = session.fetch_one(
         "SELECT settings_json, rev FROM storage_conversations \
          WHERE id = ? AND user_id = ?",
@@ -1261,7 +1261,7 @@ fn conversation_metadata_update(session: &Session<'_>, payload: &Payload) -> OpR
             _ => return protocol("Invalid update timestamp"),
         },
     };
-    session.lock_key("conversation", &format!("{user_id}:{conv_id}"));
+    session.lock_key("conversation", &format!("{user_id}:{conv_id}"))?;
     let Some(row) = session.fetch_one(
         "SELECT rev, title FROM storage_conversations WHERE id=? AND user_id=?",
         &params![conv_id.as_str(), user_id],
@@ -1414,7 +1414,7 @@ fn messages_or_empty(value: &SqlValue) -> OpResult<SqlValue> {
 
 fn conversation_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (conv_id, user_id) = conversation_identity(payload)?;
-    session.lock_key("conversation", &format!("{user_id}:{conv_id}"));
+    session.lock_key("conversation", &format!("{user_id}:{conv_id}"))?;
     let identity = params![conv_id.as_str(), user_id];
     let Some(header) = session.fetch_one(
         "SELECT title,messages_json,created_at_ms,updated_at_ms,settings_json,\
@@ -1501,7 +1501,7 @@ fn conversation_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Val
 
 fn conversation_restore(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (conv_id, user_id) = conversation_identity(payload)?;
-    session.lock_key("conversation", &format!("{user_id}:{conv_id}"));
+    session.lock_key("conversation", &format!("{user_id}:{conv_id}"))?;
     let active_owner = session
         .fetch_one("SELECT user_id FROM storage_conversations WHERE id=?", &params![conv_id.as_str()])?
         .map(|row| row.int("user_id"))
@@ -1575,7 +1575,7 @@ fn conversation_clone(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
 
 fn conversation_purge(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (conv_id, user_id) = conversation_identity(payload)?;
-    session.lock_key("conversation", &format!("{user_id}:{conv_id}"));
+    session.lock_key("conversation", &format!("{user_id}:{conv_id}"))?;
     Ok(json!({"purged": purge_conversation_identity(session, &conv_id, user_id)?}))
 }
 
@@ -1592,7 +1592,7 @@ fn conversation_trash_prune(session: &Session<'_>, payload: &Payload) -> OpResul
     for row in &rows {
         let conv_id = py_str(row.get("conversation_id"));
         let user_id = py_int(row.get("user_id"))?;
-        session.lock_key("conversation", &format!("{user_id}:{conv_id}"));
+        session.lock_key("conversation", &format!("{user_id}:{conv_id}"))?;
         purged += purge_conversation_identity(session, &conv_id, user_id)? as i64;
     }
     let remaining = session

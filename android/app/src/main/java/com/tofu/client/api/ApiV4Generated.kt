@@ -34,8 +34,8 @@ fun desktopBuildIsCompatible(
     val minimum = numericBuild(minimumBuild)
     val length = maxOf(current.size, minimum.size)
     for (index in 0 until length) {
-        val difference = current.getOrElse(index) { 0 } - minimum.getOrElse(index) { 0 }
-        if (difference != 0) return difference > 0
+        val comparison = current.getOrElse(index) { 0L }.compareTo(minimum.getOrElse(index) { 0L })
+        if (comparison != 0) return comparison > 0
     }
     return true
 }
@@ -68,10 +68,15 @@ fun requireAndroidApiCompatibility(
     return meta
 }
 
-private fun numericBuild(build: String): List<Int> {
-    val components = build.split('.')
+private fun numericBuild(build: String): List<Long> {
+    val core = build.substringBefore('+').substringBefore('-')
+    val components = core.split('.')
     require(components.isNotEmpty() && components.all { component ->
-        component.isNotEmpty() && component.all(Char::isDigit)
+        component.isNotEmpty() && component.all { ch -> ch in '0'..'9' }
     }) { "build must contain only dotted numeric components" }
-    return components.map { component -> component.toInt() }
+    return components.map { component ->
+        requireNotNull(component.toLongOrNull()) {
+            "build contains a numeric component out of range"
+        }
+    }
 }

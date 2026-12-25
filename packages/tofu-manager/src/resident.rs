@@ -20,7 +20,9 @@ use std::collections::BTreeSet;
 #[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek};
+#[cfg(any(test, not(unix)))]
+use std::io::{BufRead, BufReader};
+use std::io::{Read, Seek};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
@@ -1054,6 +1056,7 @@ pub(crate) fn prefix_console_line(line: &[u8], epoch: f64, source: &str) -> Vec<
 /// line through [`prefix_console_line`] and appending under the managed log
 /// lock. A write failure is logged and the pipe keeps draining so the child
 /// never blocks on a full pipe.
+#[cfg(any(test, not(unix)))]
 pub(crate) fn relay_console_reader<R: Read>(
     reader: R,
     log_path: &Path,
@@ -1101,47 +1104,92 @@ pub struct ConsoleRelayEntry {
 pub const INHERITED_CONSOLE_RELAYS_ENV: &str = "TOFU_MANAGER_INHERITED_CONSOLE_RELAYS";
 
 #[cfg(unix)]
-static CONSOLE_RELAY_REGISTRY: Mutex<Vec<ConsoleRelayEntry>> = Mutex::new(Vec::new());
+struct ActiveConsoleRelay {
+    entry: ConsoleRelayEntry,
+    wake_write_fd: i32,
+    handle: Option<std::thread::JoinHandle<bool>>,
+}
 
 #[cfg(unix)]
-fn register_console_relay(entry: ConsoleRelayEntry) {
-    let mut registry = CONSOLE_RELAY_REGISTRY
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    registry.retain(|existing| existing.fd != entry.fd);
-    registry.push(entry);
-}
+static CONSOLE_RELAY_REGISTRY: Mutex<Vec<ActiveConsoleRelay>> = Mutex::new(Vec::new());
 
 #[cfg(unix)]
 fn deregister_console_relay(fd: i32) {
     let mut registry = CONSOLE_RELAY_REGISTRY
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    registry.retain(|existing| existing.fd != fd);
+    let mut i = 0;
+    while i < registry.len() {
+        if registry[i].entry.fd == fd {
+            let removed = registry.swap_remove(i);
+            if removed.wake_write_fd >= 0 {
+                unsafe {
+                    libc::close(removed.wake_write_fd);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn console_relay_registry_snapshot() -> Vec<ConsoleRelayEntry> {
     CONSOLE_RELAY_REGISTRY
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()
+        .iter()
+        .map(|relay| relay.entry.clone())
+        .collect()
 }
 
-/// Mark active console relay read ends to survive this supervisor's own exec.
+/// Pause and join active console-relay threads, then mark surviving read ends
+/// to survive this supervisor's own exec.
 ///
-/// Supervisor reload replaces the process image (`execve`). The relay read ends
-/// are pipe fds created with CLOEXEC so they do not leak into unrelated spawned
-/// children; without this retention `execve` closes them and the still-running
-/// child process (engine/worker) gets EPIPE on its next stderr/stdout write,
-/// which Rust surfaces as `failed printing to stderr: Broken pipe` and aborts.
+/// Pausing and joining every relay thread before clearing `FD_CLOEXEC` closes
+/// the race where a live relay thread hits EOF, drops its `File` (closing the
+/// FD), and another thread opens an unrelated file on that exact FD number
+/// before `execve`. Relays that already reached EOF before the pause are
+/// excluded and their descriptors are never modified.
 #[cfg(unix)]
 pub fn prepare_console_relays_for_exec() -> Vec<ConsoleRelayEntry> {
-    let entries = console_relay_registry_snapshot();
-    for entry in &entries {
+    let active = {
+        let mut registry = CONSOLE_RELAY_REGISTRY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let active = std::mem::take(&mut *registry);
+        for relay in &active {
+            if relay.wake_write_fd >= 0 {
+                let byte = 1u8;
+                unsafe {
+                    libc::write(
+                        relay.wake_write_fd,
+                        &byte as *const u8 as *const libc::c_void,
+                        1,
+                    );
+                    libc::close(relay.wake_write_fd);
+                }
+            }
+        }
+        active
+    };
+    let mut surviving = Vec::new();
+    for relay in active {
+        let kept_open = relay
+            .handle
+            .map(|handle| handle.join().unwrap_or(false))
+            .unwrap_or(false);
+        if kept_open {
+            surviving.push(relay.entry);
+        }
+    }
+    let _registry = CONSOLE_RELAY_REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for entry in &surviving {
         retain_across_exec(entry.fd);
     }
-    entries
+    surviving
 }
 
 #[cfg(not(unix))]
@@ -1239,6 +1287,96 @@ pub fn apply_console_relay_env(cmd: &mut std::process::Command) {
 }
 
 #[cfg(unix)]
+fn flush_console_lines(pending: &mut Vec<u8>, log_path: &Path, source: &str, flush_partial: bool) {
+    while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+        let line: Vec<u8> = pending.drain(..=pos).collect();
+        let out = prefix_console_line(&line, crate::timing::now(), source);
+        if let Err(error) = crate::log_retention::append_bytes_locked(log_path, &out, LOG_FILE_MODE)
+        {
+            crate::mlog!(
+                Warning,
+                "console relay source={source} could not append to {}: {error}",
+                log_path.display()
+            );
+        }
+    }
+    if flush_partial && !pending.is_empty() {
+        let line = std::mem::take(pending);
+        let out = prefix_console_line(&line, crate::timing::now(), source);
+        if let Err(error) = crate::log_retention::append_bytes_locked(log_path, &out, LOG_FILE_MODE)
+        {
+            crate::mlog!(
+                Warning,
+                "console relay source={source} could not append to {}: {error}",
+                log_path.display()
+            );
+        }
+    }
+}
+
+/// Drain `fd` until EOF or until `wake_read_fd` signals an exec handoff pause.
+/// Returns `true` when paused for exec (caller keeps `fd` open), `false` on EOF/error.
+#[cfg(unix)]
+fn relay_console_fd_pausable(fd: i32, wake_read_fd: i32, log_path: &Path, source: &str) -> bool {
+    let mut pending = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let mut fds = [
+            libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            crate::mlog!(
+                Warning,
+                "{}",
+                console_relay_failure_line(log_path, source, "poll", &err)
+            );
+            flush_console_lines(&mut pending, log_path, source, true);
+            return false;
+        }
+        if (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            flush_console_lines(&mut pending, log_path, source, true);
+            return true;
+        }
+        if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n > 0 {
+                pending.extend_from_slice(&buf[..n as usize]);
+                flush_console_lines(&mut pending, log_path, source, false);
+            } else if n == 0 {
+                flush_console_lines(&mut pending, log_path, source, true);
+                return false;
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                crate::mlog!(
+                    Warning,
+                    "{}",
+                    console_relay_failure_line(log_path, source, "read", &err)
+                );
+                flush_console_lines(&mut pending, log_path, source, true);
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn spawn_console_relay<R: Read + std::os::unix::io::AsRawFd + Send + 'static>(
     reader: R,
     log_path: PathBuf,
@@ -1247,31 +1385,78 @@ pub(crate) fn spawn_console_relay<R: Read + std::os::unix::io::AsRawFd + Send + 
     let thread_path = log_path.clone();
     let source_owned = source.to_string();
     let fd = reader.as_raw_fd();
-    register_console_relay(ConsoleRelayEntry {
-        fd,
-        log_path: log_path.clone(),
-        source: source_owned.clone(),
-    });
+    let wake_fds = match procfs::cloexec_pipe() {
+        Ok(fds) => fds,
+        Err(error) => {
+            crate::mlog!(
+                Warning,
+                "{}",
+                console_relay_failure_line(&thread_path, &source_owned, "wake-pipe", &error)
+            );
+            return;
+        }
+    };
+    let wake_read_fd = wake_fds[0];
+    let wake_write_fd = wake_fds[1];
+    let mut registry = CONSOLE_RELAY_REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut i = 0;
+    while i < registry.len() {
+        if registry[i].entry.fd == fd {
+            let old = registry.swap_remove(i);
+            if old.wake_write_fd >= 0 {
+                unsafe {
+                    libc::close(old.wake_write_fd);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
     let thread_source = source_owned.clone();
-    if let Err(error) = std::thread::Builder::new()
+    match std::thread::Builder::new()
         .name(format!("console-relay-{source_owned}"))
         .spawn(move || {
-            if let Err(error) = relay_console_reader(reader, &log_path, &thread_source) {
-                crate::mlog!(
-                    Warning,
-                    "{}",
-                    console_relay_failure_line(&log_path, &thread_source, "read", &error)
-                );
+            let paused_for_exec =
+                relay_console_fd_pausable(fd, wake_read_fd, &log_path, &thread_source);
+            unsafe {
+                libc::close(wake_read_fd);
             }
-            deregister_console_relay(fd);
-        })
-    {
-        deregister_console_relay(fd);
-        crate::mlog!(
-            Warning,
-            "{}",
-            console_relay_failure_line(&thread_path, &source_owned, "spawn", &error)
-        );
+            if paused_for_exec {
+                // Keep `fd` open so `execve` hands it to the new supervisor image.
+                std::mem::forget(reader);
+                true
+            } else {
+                // Remove from registry while `reader` still keeps `fd` open so
+                // `fd` cannot close and be recycled before deregistration.
+                deregister_console_relay(fd);
+                drop(reader);
+                false
+            }
+        }) {
+        Ok(handle) => {
+            registry.push(ActiveConsoleRelay {
+                entry: ConsoleRelayEntry {
+                    fd,
+                    log_path: thread_path,
+                    source: source_owned,
+                },
+                wake_write_fd,
+                handle: Some(handle),
+            });
+        }
+        Err(error) => {
+            unsafe {
+                libc::close(wake_read_fd);
+                libc::close(wake_write_fd);
+            }
+            crate::mlog!(
+                Warning,
+                "{}",
+                console_relay_failure_line(&thread_path, &source_owned, "spawn", &error)
+            );
+        }
     }
 }
 
@@ -1301,6 +1486,71 @@ pub(crate) fn spawn_console_relay<R: Read + Send + 'static>(
             "{}",
             console_relay_failure_line(&thread_path, &source_owned, "spawn", &error)
         );
+    }
+}
+
+/// Async-signal-safe helper called immediately after `fork()` in the child
+/// process to close every inherited descriptor `>= 3` not in `keep`.
+///
+/// Releasing unrelated `O_CLOEXEC` descriptors (such as `flock` leases held by
+/// concurrent threads) BEFORE waiting on the pre-publish readiness pipe
+/// prevents forked children from transiently holding another thread's file
+/// locks across disk `fsync`/`rename`.
+#[cfg(unix)]
+unsafe fn close_non_kept_fds_after_fork(keep: &[i32]) {
+    let mut sorted = [i32::MAX; 8];
+    let mut count = 0usize;
+    for &fd in keep {
+        if fd >= 3 && count < sorted.len() && !sorted[..count].contains(&fd) {
+            sorted[count] = fd;
+            count += 1;
+        }
+    }
+    // Insertion sort over at most 8 stack elements (zero allocation).
+    let mut i = 1;
+    while i < count {
+        let key = sorted[i];
+        let mut j = i;
+        while j > 0 && sorted[j - 1] > key {
+            sorted[j] = sorted[j - 1];
+            j -= 1;
+        }
+        sorted[j] = key;
+        i += 1;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut start: u32 = 3;
+        let mut ok = true;
+        let mut idx = 0;
+        while idx < count {
+            let k = sorted[idx] as u32;
+            if start < k && libc::syscall(libc::SYS_close_range, start, k - 1, 0u32) != 0 {
+                ok = false;
+                break;
+            }
+            start = k.saturating_add(1);
+            idx += 1;
+        }
+        if ok && libc::syscall(libc::SYS_close_range, start, u32::MAX, 0u32) == 0 {
+            return;
+        }
+    }
+
+    // Portable fallback for non-Linux Unix (macOS/BSD) or kernels without close_range.
+    let mut limit: libc::rlimit = std::mem::zeroed();
+    let max_fd = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur > 0 {
+        limit.rlim_cur.min(65_536) as i32
+    } else {
+        1024
+    };
+    let mut fd = 3;
+    while fd < max_fd {
+        if !sorted[..count].contains(&fd) {
+            libc::close(fd);
+        }
+        fd += 1;
     }
 }
 
@@ -1369,36 +1619,21 @@ where
         .map(|file| file.as_raw_fd())
         .unwrap_or(-1);
 
-    let mut ready_fds = [0i32; 2];
-    if unsafe { libc::pipe2(ready_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(ServiceError::Failed(format!(
-            "ready pipe failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
+    let ready_fds = procfs::cloexec_pipe()
+        .map_err(|error| ServiceError::Failed(format!("ready pipe failed: {error}")))?;
     let mut ready_r = RawFdGuard(ready_fds[0]);
     let mut ready_w = RawFdGuard(ready_fds[1]);
 
-    let mut err_fds = [0i32; 2];
-    if unsafe { libc::pipe2(err_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(ServiceError::Failed(format!(
-            "exec error pipe failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
+    let err_fds = procfs::cloexec_pipe()
+        .map_err(|error| ServiceError::Failed(format!("exec error pipe failed: {error}")))?;
     let mut err_r = RawFdGuard(err_fds[0]);
     let mut err_w = RawFdGuard(err_fds[1]);
 
     let mut out_r = None;
     let mut out_w = None;
     if console_source.is_some() {
-        let mut out_fds = [0i32; 2];
-        if unsafe { libc::pipe2(out_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return Err(ServiceError::Failed(format!(
-                "console pipe failed: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
+        let out_fds = procfs::cloexec_pipe()
+            .map_err(|error| ServiceError::Failed(format!("console pipe failed: {error}")))?;
         out_r = Some(RawFdGuard(out_fds[0]));
         out_w = Some(RawFdGuard(out_fds[1]));
     }
@@ -1420,12 +1655,24 @@ where
         let relayed = console_source.is_some();
         let child_out_r = out_r.as_ref().map(RawFdGuard::fd).unwrap_or(-1);
         let child_out_w = out_w.as_ref().map(RawFdGuard::fd).unwrap_or(-1);
+        let child_stdin_src = stdin_fd.unwrap_or(dev_null_fd);
+        let child_output = if relayed { child_out_w } else { direct_log_fd };
         unsafe {
             libc::close(child_ready_w);
             libc::close(child_err_r);
             if relayed {
                 libc::close(child_out_r);
             }
+            // Drop every unrelated inherited FD (including other threads' flock
+            // leases) immediately after fork, BEFORE blocking on child_ready_r.
+            close_non_kept_fds_after_fork(&[
+                child_ready_r,
+                child_err_w,
+                lease_fd,
+                reader_fd,
+                child_stdin_src,
+                child_output,
+            ]);
             libc::setsid();
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
 
@@ -1454,12 +1701,8 @@ where
                     libc::dup2(src, dst) >= 0
                 }
             };
-            let stdin_ok = match stdin_fd {
-                Some(fd) => redirect(fd, 0),
-                None => redirect(dev_null_fd, 0),
-            };
-            let output = if relayed { child_out_w } else { direct_log_fd };
-            if !stdin_ok || !redirect(output, 1) || !redirect(output, 2) {
+            let stdin_ok = redirect(child_stdin_src, 0);
+            if !stdin_ok || !redirect(child_output, 1) || !redirect(child_output, 2) {
                 let code = std::io::Error::last_os_error()
                     .raw_os_error()
                     .unwrap_or(libc::EIO);
@@ -2067,13 +2310,8 @@ impl ResidentService {
     ) -> Result<String, ServiceError> {
         let lease = acquire_service_lock(&self.lock_path)?;
         close_manager_control(record);
-        let mut fds = [0i32; 2];
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return Err(ServiceError::Failed(format!(
-                "pipe failed: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
+        let fds = procfs::cloexec_pipe()
+            .map_err(|error| ServiceError::Failed(format!("pipe failed: {error}")))?;
         let (reader, writer) = (unsafe { File::from_raw_fd(fds[0]) }, fds[1]);
         let mut published = false;
         let result = (|| {
@@ -2169,10 +2407,17 @@ impl ResidentService {
                     Some(ManagedChild(raw_pid));
                 self.wait_for_rust_ready(raw_pid as i64, &service_id)?;
                 if let Err(error) = self.verify_running_binary(raw_pid as i64, plan) {
-                    unsafe {
-                        libc::kill(raw_pid, libc::SIGKILL);
+                    if let Some(child) = self
+                        .process
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        unsafe {
+                            libc::kill(raw_pid, libc::SIGKILL);
+                        }
+                        child.wait_blocking();
                     }
-                    self.reap_process();
                     if self.record().str_of("serviceId") == service_id {
                         let _ = std::fs::remove_file(&self.state_path);
                     }
@@ -2591,7 +2836,29 @@ impl ResidentService {
                         } else {
                             detail
                         };
-                        self.reap_process();
+                        let exit_deadline = Deadline::after(2.0);
+                        while !exit_deadline.expired() && self.try_reap_status().is_none() {
+                            sleep(0.02);
+                        }
+                        if let Some(child) = self
+                            .process
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                        {
+                            #[cfg(unix)]
+                            {
+                                unsafe {
+                                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                                }
+                                child.wait_blocking();
+                            }
+                            #[cfg(windows)]
+                            {
+                                let _ = pid;
+                                child.kill_and_wait();
+                            }
+                        }
                         return Err(ServiceError::Failed(format!(
                             "{} host failed to start: {detail}",
                             self.service_name()
@@ -3228,14 +3495,7 @@ impl ResidentService {
         {
             return false;
         }
-        if record.obj_of("plan").str_of("backend") == "sqlite" {
-            return lease.i64_of("pid") == record.i64_of("pid");
-        }
-        lease
-            .i64_of("pid")
-            .and_then(procfs::stat_fields)
-            .and_then(|fields| fields[1].parse::<i64>().ok())
-            == record.i64_of("pid")
+        lease.i64_of("pid").is_some() && lease.i64_of("pid") == record.i64_of("pid")
     }
 
     /// `ExecutionService.readiness_error`: a live API is ready only with a ready executor.
@@ -3265,7 +3525,11 @@ impl ResidentService {
 pub fn close_inherited_descriptors_on_exec() {
     #[cfg(unix)]
     {
-        let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+        #[cfg(target_os = "linux")]
+        let fd_dir = "/proc/self/fd";
+        #[cfg(not(target_os = "linux"))]
+        let fd_dir = "/dev/fd";
+        let Ok(entries) = std::fs::read_dir(fd_dir) else {
             return;
         };
         let descriptors: Vec<i32> = entries
@@ -3291,1210 +3555,5 @@ pub fn retain_across_exec(_fd: i32) {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use crate::write_executable;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn temp_dir(label: &str) -> PathBuf {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let id = SEQ.fetch_add(1, Ordering::SeqCst);
-        let dir =
-            std::env::temp_dir().join(format!("tofu-resident-{label}-{}-{id}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn explicit_env_validates_and_selects_the_native_binary() {
-        let root = temp_dir("explicit-env");
-        let project = root.join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let bin = root.join("bin/tofu-engine");
-        write_executable(&bin, "#!/bin/sh\nexit 0\n");
-
-        let mut env = Env::new();
-        env.insert(
-            EXECUTION_ENGINE_BIN_ENV.into(),
-            bin.to_string_lossy().into_owned(),
-        );
-        assert_eq!(
-            resolve_execution_runtime(&project, None, &env).unwrap(),
-            std::fs::canonicalize(&bin).unwrap()
-        );
-
-        let non_exec = root.join("not-executable");
-        std::fs::write(&non_exec, "not a binary").unwrap();
-        env.insert(
-            EXECUTION_ENGINE_BIN_ENV.into(),
-            non_exec.to_string_lossy().into_owned(),
-        );
-        let err = resolve_execution_runtime(&project, None, &env).unwrap_err();
-        assert!(err.contains(EXECUTION_ENGINE_BIN_ENV), "{err}");
-
-        env.insert(
-            EXECUTION_ENGINE_BIN_ENV.into(),
-            root.join("missing-bin").to_string_lossy().into_owned(),
-        );
-        let err = resolve_execution_runtime(&project, None, &env).unwrap_err();
-        assert!(err.contains(EXECUTION_ENGINE_BIN_ENV), "{err}");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn explicit_sql_authority_env_selects_the_prepared_generation() {
-        let root = temp_dir("sql-authority-env");
-        let project = root.join("project");
-        std::fs::create_dir_all(project.join("target/release")).unwrap();
-        let local = project.join("target/release/tofu-sql-authority");
-        write_executable(&local, "#!/bin/sh\nexit 0\n");
-        let prepared = root.join("generation/tofu-sql-authority");
-        write_executable(&prepared, "#!/bin/sh\nexit 0\n");
-
-        let mut env = Env::new();
-        env.insert(
-            "TOFU_SQL_AUTHORITY_BIN".into(),
-            prepared.to_string_lossy().into_owned(),
-        );
-        assert_eq!(
-            resolve_sql_authority(&project, &env).unwrap(),
-            std::fs::canonicalize(&prepared).unwrap()
-        );
-
-        env.insert(
-            "TOFU_SQL_AUTHORITY_BIN".into(),
-            root.join("missing").to_string_lossy().into_owned(),
-        );
-        let error = resolve_sql_authority(&project, &env).unwrap_err();
-        assert!(error.contains("TOFU_SQL_AUTHORITY_BIN"), "{error}");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn new_service_id_produces_unique_uuidv4_hex() {
-        let first = new_service_id().unwrap();
-        let second = new_service_id().unwrap();
-        assert_eq!(first.len(), 32);
-        assert_eq!(second.len(), 32);
-        assert_ne!(first, second);
-        assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert_eq!(&first[12..13], "4");
-        assert!(matches!(&first[16..17], "8" | "9" | "a" | "b"));
-    }
-
-    #[test]
-    fn auto_discovery_uses_native_execution_for_each_storage_backend() {
-        let root = temp_dir("auto-discover");
-        let source = root.join("source");
-        let source_bin = source.join("target/release/tofu-engine");
-        write_executable(&source_bin, "#!/bin/sh\nexit 0\n");
-
-        let mut env = Env::new();
-        env.insert("PATH".into(), String::new());
-
-        let project = root.join("project");
-        for backend in ["tofudb", "sqlite", "postgres"] {
-            env.insert("TOFU_PERSONAL_STORAGE_BACKEND".into(), backend.into());
-            assert_eq!(
-                resolve_execution_runtime(&project, Some(&source), &env).unwrap(),
-                std::fs::canonicalize(&source_bin).unwrap(),
-                "{backend}"
-            );
-        }
-
-        // Project-local release binary takes precedence over source_root.
-        let local_bin = project.join("target/release/tofu-engine");
-        write_executable(&local_bin, "#!/bin/sh\nexit 0\n");
-        assert_eq!(
-            resolve_execution_runtime(&project, Some(&source), &env).unwrap(),
-            std::fs::canonicalize(&local_bin).unwrap()
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn ensure_refuses_legacy_and_incomplete_launch_plans() {
-        let project = temp_dir("invalid-launch-plan");
-        let service = ResidentService::new(Kind::Execution, &project);
-        let legacy = json!({"implementation": "python", "python": "python3"});
-        let error = service.ensure(&legacy, &Env::new()).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("must select a native Rust binary"));
-        let incomplete = json!({"implementation": "rust"});
-        let error = service.ensure(&incomplete, &Env::new()).unwrap_err();
-        assert!(error.to_string().contains("plan has no binary"));
-        assert!(!service.state_path.exists());
-        assert!(!service.lock_path.exists());
-        let _ = std::fs::remove_dir_all(project);
-    }
-
-    #[test]
-    fn external_storage_readiness_uses_its_selected_connection_document() {
-        let project = temp_dir("external-storage");
-        std::fs::create_dir_all(project.join("data")).unwrap();
-        let managed = ResidentService::new(Kind::Storage, &project);
-        write_private_atomic(
-            &managed.state_path,
-            &json!({
-                "format": managed.record_format(),
-                "projectPath": project,
-                "state": "failed",
-                "error": "fixture"
-            }),
-        )
-        .unwrap();
-        let external = project.join("data/sql-storage-connection.json");
-        write_private_atomic(&external, &json!({"port": 14567})).unwrap();
-        write_private_atomic(&managed.connection_path(), &json!({"port": 14568})).unwrap();
-        write_executable(&project.join("tofu-engine"), "#!/bin/sh\nexit 0\n");
-        let env = Env::from([
-            (EXECUTION_ENGINE_BIN_ENV.into(), "tofu-engine".into()),
-            (
-                "TOFU_STORAGE_CONNECTION_FILE".into(),
-                "data/sql-storage-connection.json".into(),
-            ),
-        ]);
-        let execution = ResidentService::new(Kind::Execution, &project);
-        let plan = execution.prepare(&env).unwrap().unwrap();
-        assert_eq!(plan["storageConfig"], json!(external));
-        let selected = Path::new(plan["storageConfig"].as_str().unwrap());
-        assert!(wait_for_storage_config(&project, selected).is_ok());
-        let error = wait_for_storage_config(&project, &managed.connection_path()).unwrap_err();
-        assert!(error.to_string().contains("fixture"));
-        let _ = std::fs::remove_dir_all(project);
-    }
-
-    #[test]
-    fn rust_engine_lifecycle_prepublishes_before_exec_and_stops_cleanly() {
-        let root = temp_dir("rust-lifecycle");
-        let project = root.join("project");
-        std::fs::create_dir_all(project.join("data")).unwrap();
-        std::fs::create_dir_all(project.join("logs")).unwrap();
-        let storage_cfg = project.join("data/native-storage-connection.json");
-        std::fs::write(
-            &storage_cfg,
-            json!({"host": "127.0.0.1", "port": 15432, "ownerId": 1, "token": "0123456789abcdef0123456789abcdef"}).to_string(),
-        )
-        .unwrap();
-
-        let fake_engine = root.join("tofu-engine");
-        let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/resident_engine.rs");
-        let build =
-            std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
-                .arg("--edition=2021")
-                .arg(fixture)
-                .arg("-o")
-                .arg(&fake_engine)
-                .output()
-                .unwrap();
-        assert!(
-            build.status.success(),
-            "{}",
-            String::from_utf8_lossy(&build.stderr)
-        );
-
-        let mut env = Env::new();
-        env.insert(
-            EXECUTION_ENGINE_BIN_ENV.into(),
-            fake_engine.to_string_lossy().into_owned(),
-        );
-        env.insert(
-            "TOFU_STORAGE_CONNECTION_FILE".into(),
-            storage_cfg.to_string_lossy().into_owned(),
-        );
-        if let Ok(path) = std::env::var("PATH") {
-            env.insert("PATH".into(), path);
-        }
-
-        let service = ResidentService::new(Kind::Execution, &project);
-        let plan = service.prepare(&env).unwrap().unwrap();
-        assert_eq!(plan["implementation"], "rust");
-        assert_eq!(plan["binarySha256"].as_str().unwrap().len(), 64);
-
-        let result_path = service.ensure(&plan, &env).unwrap();
-        assert_eq!(result_path, service.state_path.to_string_lossy());
-
-        let record = service.record();
-        assert_eq!(record.str_of("implementation"), "rust");
-        assert_eq!(record.str_of("state"), "ready");
-        assert!(service.host_matches(&record));
-        assert!(!service.needs_replacement(Some(&plan), false));
-        assert!(service.exec_retained_descriptor().is_some());
-
-        // Second ensure with identical plan reuses the running process!
-        let pid_before = record.i64_of("pid").unwrap();
-        service.ensure(&plan, &env).unwrap();
-        assert_eq!(service.record().i64_of("pid").unwrap(), pid_before);
-
-        // The engine confirms clean exit before a fork copy of its lease closes.
-        std::thread::scope(|threads| {
-            let (completed, result) = std::sync::mpsc::channel();
-            let service = &service;
-            threads.spawn(move || completed.send(service.stop(10.0, false)).unwrap());
-            let deadline = Deadline::after(10.0);
-            while (service.record().str_of("state") != "stopped"
-                || procfs::pid_is_alive(pid_before))
-                && !deadline.expired()
-            {
-                sleep(0.02);
-            }
-            let stopped = service.record().str_of("state") == "stopped";
-            let still_leased = matches!(
-                acquire_service_lock(&service.lock_path),
-                Err(ServiceError::Draining(_))
-            );
-            let before_release = result.recv_timeout(std::time::Duration::from_millis(100));
-            std::fs::write(
-                service.state_path.with_file_name("release-engine-lease"),
-                [],
-            )
-            .unwrap();
-            assert!(stopped, "the engine did not publish a clean stop");
-            assert!(!procfs::pid_is_alive(pid_before), "the engine did not exit");
-            assert!(still_leased, "the fork fixture did not retain its lease");
-            assert!(
-                matches!(before_release, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
-                "the manager returned before the closed engine's lease became available: {before_release:?}"
-            );
-            assert_eq!(result.recv().unwrap().unwrap(), "");
-        });
-        assert!(service.record().is_empty());
-        assert!(!procfs::pid_is_alive(pid_before));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-    #[test]
-    fn storage_plan_targets_the_managed_engine_and_private_paths() {
-        let root = temp_dir("storage-plan");
-        let project = root.join("project");
-        let authority = project.join("data/tofudb-authority");
-        std::fs::create_dir_all(&authority).unwrap();
-        std::fs::write(authority.join("CONTROL"), "fixture control").unwrap();
-        let engine = project.join("target/release/tofu-db");
-        write_executable(&engine, "#!/bin/sh\nexit 0\n");
-
-        let mut env = Env::new();
-        env.insert("TOFU_PERSONAL_STORAGE_BACKEND".into(), "tofudb".into());
-        env.insert("TOFU_DATA_LAYOUT".into(), "intree".into());
-        env.insert("TOFUDB_OWNER_ID".into(), "7".into());
-        env.insert("TOFUDB_TENANT_ID".into(), "3".into());
-
-        let plan = prepare_rust_storage_plan(&project, &env).unwrap().unwrap();
-        assert_eq!(plan["implementation"], "rust");
-        assert_eq!(plan["ownerId"], 7);
-        assert_eq!(plan["tenantId"], 3);
-        assert_eq!(plan["binarySha256"].as_str().unwrap().len(), 64);
-        assert_eq!(
-            plan["dataDirectory"].as_str().unwrap(),
-            project.join("data/tofudb-authority").to_string_lossy()
-        );
-        assert!(std::path::Path::new(plan["searchProjectionDirectory"].as_str().unwrap()).is_dir());
-        assert!(std::path::Path::new(plan["backupDirectory"].as_str().unwrap()).is_dir());
-        assert!(plan["storageConfig"]
-            .as_str()
-            .unwrap()
-            .ends_with("data/native-storage-connection.json"));
-
-        // A damaged slot must fail before a probe or live start can run it.
-        let staged = Path::new(plan["binary"].as_str().unwrap());
-        assert_ne!(staged, engine);
-        let replacement = project.join("tampered");
-        write_executable(&replacement, "#!/bin/sh\necho ran > tampered-ran\nexit 1\n");
-        std::fs::rename(replacement, staged).unwrap();
-        let service = ResidentService::new(Kind::Storage, &project);
-        assert!(verify_storage_binary(&plan).is_err());
-        assert!(service
-            .probe_generation(Some(&plan), &env)
-            .unwrap_err()
-            .contains("engine changed"));
-        assert!(service
-            .ensure(&plan, &env)
-            .unwrap_err()
-            .to_string()
-            .contains("engine changed"));
-        assert!(!project.join("tampered-ran").exists());
-        assert!(!service.state_path.exists());
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn storage_without_a_digest_cannot_skip_the_probe_or_launch() {
-        let project = temp_dir("storage-no-digest");
-        let engine = project.join("tofu-db");
-        write_executable(&engine, "#!/bin/sh\necho ran > unprepared-ran\nexit 1\n");
-        let service = ResidentService::new(Kind::Storage, &project);
-        let plan = json!({
-            "implementation": "rust",
-            "binary": engine,
-            "dataDirectory": project.join("authority"),
-        });
-        let probe = service.probe_generation(Some(&plan), &Env::new());
-        let launch = service.ensure(&plan, &Env::new());
-        assert!(!project.join("unprepared-ran").exists());
-        assert!(probe.unwrap_err().contains("SHA-256"));
-        assert!(launch.unwrap_err().to_string().contains("SHA-256"));
-        assert!(!service.state_path.exists());
-        std::fs::remove_dir_all(project).unwrap();
-    }
-
-    #[test]
-    fn storage_launch_refuses_an_engine_missing_features_written_after_preflight() {
-        let project = temp_dir("storage-feature-at-launch");
-        let engine = project.join("tofu-db");
-        let source = "a".repeat(64);
-        write_executable(
-            &engine,
-            &format!(
-                r#"#!/bin/sh
-case "$1" in
-    --build-info) echo '{{"format":"tofu-db-build.v1","source_sha256":"{source}"}}' ;;
-    *) echo ran > "$0.invoked"; exit 1 ;;
-esac
-"#
-            ),
-        );
-        let data_dir = project.join("selected-runtime/data");
-        let authority = data_dir.join("tofudb-authority");
-        let marker = authority.join("blocks-overflow");
-        let plan = json!({
-            "implementation": "rust",
-            "binary": engine,
-            "binarySha256": crate::certification::sha256_file(&engine).unwrap(),
-            "dataRoot": data_dir,
-            "dataDirectory": authority,
-        });
-        verify_storage_binary(&plan).unwrap();
-        std::fs::create_dir_all(&marker).unwrap();
-
-        let service = ResidentService::new(Kind::Storage, &project);
-        let error = service.ensure(&plan, &Env::new()).unwrap_err().to_string();
-        assert!(!engine.with_extension("invoked").exists());
-        assert!(error.contains("loose-overflow-v1"), "{error}");
-        assert!(error.contains(marker.to_str().unwrap()), "{error}");
-        assert!(!service.state_path.exists());
-        std::fs::remove_dir_all(project).unwrap();
-    }
-
-    #[test]
-    fn storage_launch_verifies_the_engine_again_after_the_feature_probe() {
-        let project = temp_dir("storage-feature-probe-digest");
-        let engine = project.join("tofu-db");
-        let source = "a".repeat(64);
-        write_executable(
-            &engine,
-            &format!(
-                r#"#!/bin/sh
-if [ "$1" = --build-info ]; then
-    mv -- "$0.next" "$0"
-    echo '{{"format":"tofu-db-build.v1","source_sha256":"{source}","store_features":["loose-overflow-v1"]}}'
-fi
-"#
-            ),
-        );
-        write_executable(
-            &engine.with_extension("next"),
-            "#!/bin/sh\necho ran > \"$0.invoked\"\nexit 1\n",
-        );
-        let data_dir = project.join("runtime/data");
-        let authority = data_dir.join("tofudb-authority");
-        std::fs::create_dir_all(authority.join("blocks-overflow")).unwrap();
-        let plan = json!({
-            "implementation": "rust",
-            "binary": engine,
-            "binarySha256": crate::certification::sha256_file(&engine).unwrap(),
-            "dataRoot": data_dir,
-            "dataDirectory": authority,
-        });
-
-        let service = ResidentService::new(Kind::Storage, &project);
-        let error = service.ensure(&plan, &Env::new()).unwrap_err().to_string();
-        assert!(error.contains("Prepared storage engine changed"), "{error}");
-        assert!(!engine.with_extension("next").exists());
-        assert!(!engine.with_extension("invoked").exists());
-        assert!(!service.state_path.exists());
-        std::fs::remove_dir_all(project).unwrap();
-    }
-
-    #[test]
-    fn storage_launch_uses_the_probed_bytes_after_cargo_replaces_the_engine() {
-        let project = temp_dir("storage-replaced");
-        let authority = project.join("data/tofudb-authority");
-        std::fs::create_dir_all(&authority).unwrap();
-        std::fs::write(authority.join("CONTROL"), "fixture control").unwrap();
-        let engine = project.join("target/release/tofu-db");
-        write_executable(
-            &engine,
-            r#"#!/bin/bash
-if [ "$1" = init ]; then exit 0; fi
-exec -a "$0" /bin/bash -c '
-    echo "{\"type\":\"storage.ready\",\"protocol\":2,\"backend\":\"tofudb\",\"port\":12345}"
-    while read -r line; do :; done
-' "$@"
-"#,
-        );
-        let env = Env::from([
-            ("TOFU_PERSONAL_STORAGE_BACKEND".into(), "tofudb".into()),
-            ("TOFU_DATA_LAYOUT".into(), "intree".into()),
-        ]);
-        let service = ResidentService::new(Kind::Storage, &project);
-        let plan = prepare_rust_storage_plan(&project, &env).unwrap().unwrap();
-        service.probe_generation(Some(&plan), &env).unwrap();
-
-        let replacement = engine.with_extension("new");
-        write_executable(
-            &replacement,
-            "#!/bin/sh\necho ran > replacement-ran\nexit 1\n",
-        );
-        std::fs::rename(replacement, &engine).unwrap();
-        assert_ne!(sha256_file(&engine).unwrap(), plan["binarySha256"]);
-        let started = service.ensure(&plan, &env);
-        assert!(!project.join("replacement-ran").exists(), "{started:?}");
-        started.unwrap();
-        assert!(service.host_matches(&service.record()));
-        assert_eq!(service.stop(2.0, false).unwrap(), "");
-        std::fs::remove_dir_all(project).unwrap();
-    }
-
-    #[test]
-    fn storage_connection_document_carries_the_private_attachment() {
-        let root = temp_dir("storage-connection");
-        let project = root.join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let engine = project.join("tofu-db");
-        write_executable(&engine, "#!/bin/sh\nexit 0\n");
-        let digest = sha256_file(&engine).unwrap();
-        let plan = json!({
-            "binary": engine.to_string_lossy(),
-            "binarySha256": digest,
-            "dataDirectory": project.join("data/tofudb-authority").to_string_lossy(),
-            "searchProjectionDirectory": project.join("data/projections").to_string_lossy(),
-            "ownerId": 1,
-            "tenantId": null,
-        });
-        let ready = StorageReady::from_record(
-            &json!({
-                "protocol": 2, "backend": "tofudb", "port": 41234,
-            }),
-            "tofudb",
-        )
-        .unwrap();
-        let pid = std::process::id() as i64;
-        let document = storage_connection_document(
-            &project,
-            &plan,
-            &ready,
-            "a".repeat(64).as_str(),
-            pid,
-            "service",
-        )
-        .unwrap();
-        assert_eq!(document["format"], "tofu.storage-connection/v2");
-        assert_eq!(document["protocol"], 2);
-        assert_eq!(document["backend"], "tofudb");
-        assert_eq!(document["port"], 41234);
-        assert_eq!(document["pid"], pid);
-        assert_eq!(document["serviceId"], "service");
-        assert_eq!(document["projectPath"], project.to_string_lossy().as_ref());
-        assert!(document["tenantId"].is_null());
-        assert!(document["processStartTime"].as_i64().unwrap() > 0);
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn sqlite_storage_plan_uses_the_selected_data_root_and_v1_wire_contract() {
-        let root = temp_dir("sqlite-storage-plan");
-        let project = root.join("project");
-        let binary = project.join("target/release/tofu-sql-authority");
-        write_executable(&binary, "#!/bin/sh\nexit 0\n");
-        let data = root.join("selected/data");
-        let env = Env::from([
-            ("TOFU_PERSONAL_STORAGE_BACKEND".into(), "sqlite".into()),
-            ("TOFU_DATA_DIR".into(), data.to_string_lossy().into_owned()),
-        ]);
-        let plan = prepare_rust_storage_plan(&project, &env).unwrap().unwrap();
-        assert_eq!(plan["backend"], "sqlite");
-        assert_eq!(plan["dataDirectory"], json!(data));
-        let args = storage_arguments(&binary, &plan).unwrap();
-        assert_eq!(
-            args[1..],
-            [
-                "serve",
-                "--root",
-                data.parent().unwrap().to_str().unwrap(),
-                "--backend",
-                "sqlite",
-            ]
-        );
-        assert!(StorageReady::from_record(
-            &json!({"protocol":2,"backend":"sqlite","port":40000}),
-            "sqlite"
-        )
-        .is_err());
-        let ready = StorageReady::from_record(
-            &json!({"protocol":"storage.v1","backend":"sqlite","port":40000}),
-            "sqlite",
-        )
-        .unwrap();
-        let connection = storage_connection_document(
-            &project,
-            &plan,
-            &ready,
-            &"b".repeat(64),
-            i64::from(std::process::id()),
-            "test",
-        )
-        .unwrap();
-        assert_eq!(connection["protocol"], "storage.v1");
-        assert_eq!(connection["backend"], "sqlite");
-        assert_eq!(connection["dataDirectory"], json!(data));
-        assert!(connection.get("format").is_none());
-        assert!(!project.join("data/tofudb-authority").exists());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn managed_storage_shutdown_checks_exit_status_after_stdin_eof_and_manager_exec() {
-        let project = temp_dir("storage-eof");
-        let binary = project.join("tofu-db");
-        write_executable(
-            &binary,
-            r#"#!/bin/bash
-exec -a "$0" /bin/bash -c '
-    trap "exit 72" TERM
-    if [ -n "$TOFU_TEST_STORAGE_LEASE_RELEASE" ]; then
-        (while [ ! -f "$TOFU_TEST_STORAGE_LEASE_RELEASE" ]; do /bin/sleep 0.02; done) </dev/null >/dev/null 2>&1 &
-    fi
-    echo "{\"type\":\"storage.ready\",\"protocol\":2,\"backend\":\"tofudb\",\"port\":12345}"
-    while read -r line; do :; done
-    if [ -n "$TOFU_TEST_STORAGE_GATE" ]; then
-        while [ ! -f "$TOFU_TEST_STORAGE_GATE" ]; do /bin/sleep 0.02; done
-    fi
-    exit "${TOFU_TEST_STORAGE_EXIT_CODE:-0}"
-' "$@"
-"#,
-        );
-        let service = ResidentService::new(Kind::Storage, &project);
-        let plan = json!({
-            "implementation": "rust",
-            "binary": binary,
-            "binarySha256": sha256_file(&binary).unwrap(),
-            "dataDirectory": project.join("authority"),
-        });
-        service.ensure(&plan, &Env::new()).unwrap();
-        let record = service.record();
-        assert!(service.host_matches(&record));
-        let pid = record.i64_of("pid").unwrap();
-
-        // An exec retains the recorded control descriptor but loses the in-memory child handle.
-        let reloaded = ResidentService::new(Kind::Storage, &project);
-        assert_eq!(reloaded.stop(2.0, false).unwrap(), "");
-        assert!(!procfs::pid_is_alive(pid));
-        assert!(reloaded.record().is_empty());
-        assert!(!reloaded.connection_path().exists());
-
-        let env = Env::from([("TOFU_TEST_STORAGE_EXIT_CODE".into(), "47".into())]);
-        reloaded.ensure(&plan, &env).unwrap();
-        let failure = reloaded.stop(2.0, false).unwrap_err().to_string();
-        assert!(failure.contains("47"), "{failure}");
-        assert_eq!(reloaded.record().str_of("state"), "draining");
-        assert_eq!(reloaded.stop(2.0, false).unwrap_err().to_string(), failure);
-        assert_eq!(reloaded.stop(2.0, true).unwrap(), failure);
-        assert!(reloaded.record().is_empty());
-        assert!(!reloaded.connection_path().exists());
-
-        let gate = project.join("finish-drain");
-        let env = Env::from([(
-            "TOFU_TEST_STORAGE_GATE".into(),
-            gate.to_string_lossy().into_owned(),
-        )]);
-        reloaded.ensure(&plan, &env).unwrap();
-        let interrupted_stop = reloaded.stop(0.0, false);
-        let during_drain = reloaded.record();
-        let reuse = reloaded.ensure(&plan, &env);
-        std::fs::write(gate, []).unwrap();
-        assert_eq!(reloaded.stop(2.0, false).unwrap(), "");
-        assert!(matches!(interrupted_stop, Err(ServiceError::Draining(_))));
-        assert_eq!(during_drain.str_of("state"), "draining");
-        assert!(reuse.is_err());
-        assert!(reloaded.record().is_empty());
-
-        let release = project.join("release-inherited-lease");
-        let env = Env::from([(
-            "TOFU_TEST_STORAGE_LEASE_RELEASE".into(),
-            release.to_string_lossy().into_owned(),
-        )]);
-        reloaded.ensure(&plan, &env).unwrap();
-        std::thread::scope(|threads| {
-            let (completed_tx, completed_rx) = std::sync::mpsc::channel();
-            let service = &reloaded;
-            threads.spawn(move || {
-                completed_tx
-                    .send(service.stop(NATIVE_SERVICE_STOP_SECONDS, false))
-                    .unwrap();
-            });
-            let deadline = Deadline::after(NATIVE_SERVICE_STOP_SECONDS);
-            while reloaded.record().str_of("state") != "stopped" && !deadline.expired() {
-                sleep(0.02);
-            }
-            let stopped = reloaded.record().str_of("state") == "stopped";
-            let inherited = matches!(
-                acquire_service_lock(&reloaded.lock_path),
-                Err(ServiceError::Draining(_))
-            );
-            let before_release = completed_rx.recv_timeout(std::time::Duration::from_millis(100));
-            std::fs::write(release, []).unwrap();
-            assert!(
-                stopped,
-                "native process exit must be published before lease cleanup"
-            );
-            assert!(
-                inherited,
-                "the fixture must retain the native process lease"
-            );
-            assert!(
-                matches!(
-                    before_release,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                ),
-                "native stop completed while the old lease was still held: {before_release:?}"
-            );
-            assert_eq!(completed_rx.recv().unwrap().unwrap(), "");
-        });
-        assert!(reloaded.record().is_empty());
-
-        // A concurrent fork can retain a copy of the manager's final cleanup
-        // descriptor until exec. The completed stop must release its flock.
-        let cleanup = reloaded.acquire_released_lease(None).unwrap();
-        let duplicate = unsafe { libc::fcntl(cleanup.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-        assert!(duplicate >= 0);
-        let _fork_copy = RawFdGuard(duplicate);
-        drop(cleanup);
-        assert!(
-            acquire_service_lock(&reloaded.lock_path).is_ok(),
-            "a fork copy kept the completed cleanup lease locked"
-        );
-        let _ = std::fs::remove_dir_all(project);
-    }
-    #[test]
-    fn probe_generation_accepts_a_candidate_that_serves_the_protocol() {
-        let root = temp_dir("engine-probe");
-        let project = root.join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let engine = root.join("tofu-db");
-        write_executable(
-            &engine,
-            concat!(
-                "#!/bin/sh\nif [ \"$1\" = init ]; then exit 0; fi\n",
-                "echo '{ \"type\": \"storage.ready\", \"protocol\": 2, \"backend\": \"tofudb\", \"port\": 12345 }'\n",
-                "echo '{\"nested\":{\"type\":\"storage.ready\"}}'\n",
-                "exec /bin/cat >/dev/null\n"
-            ),
-        );
-        let service = ResidentService::new(Kind::Storage, &project);
-        let plan = json!({
-            "binary": engine.to_string_lossy(),
-            "binarySha256": sha256_file(&engine).unwrap(),
-        });
-        service
-            .probe_generation(Some(&plan), &Env::new())
-            .expect("candidate should pass the protocol probe");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn probe_and_managed_start_reject_a_ready_record_without_a_listening_port() {
-        let root = temp_dir("engine-probe-invalid-port");
-        let project = root.join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let engine = root.join("tofu-db");
-        write_executable(
-            &engine,
-            concat!(
-                "#!/bin/sh\nif [ \"$1\" = init ]; then exit 0; fi\n",
-                "echo '{\"type\":\"storage.ready\",\"protocol\":2,\"backend\":\"tofudb\",\"port\":0}'\n",
-                "exec /bin/cat >/dev/null\n"
-            ),
-        );
-        let service = ResidentService::new(Kind::Storage, &project);
-        let plan = json!({
-            "implementation": "rust",
-            "binary": engine.to_string_lossy(),
-            "binarySha256": sha256_file(&engine).unwrap(),
-            "dataDirectory": project.join("authority"),
-        });
-        let environment = Env::new();
-        let probe = service.probe_generation(Some(&plan), &environment);
-        let launch = service.ensure(&plan, &environment);
-        assert!(!service.connection_path().exists());
-        assert!(!service.state_path.exists());
-        assert!(!service.has_live_child());
-        let _ = std::fs::remove_dir_all(&root);
-        for error in [probe.unwrap_err(), launch.unwrap_err().to_string()] {
-            assert!(error.contains("storage.ready has no valid port"), "{error}");
-        }
-    }
-
-    #[test]
-    fn probe_generation_init_preserves_env_clear_and_times_out() {
-        let root = temp_dir("engine-probe-init");
-        let authority = root.join("authority");
-        let engine = root.join("tofu-db");
-        assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
-        write_executable(
-            &engine,
-            concat!(
-                "#!/bin/sh\n",
-                "echo 'noisy stdout'\n",
-                "if [ -n \"${CARGO_PKG_NAME:-}\" ] || [ -n \"${HOME:-}\" ] || [ \"${KEEP:-}\" != \"yes\" ]; then echo 'bad env' >&2; exit 1; fi\n",
-                "echo 'init boom' >&2\n",
-                "exit 2\n",
-            ),
-        );
-        let env = Env::from([("KEEP".into(), "yes".into())]);
-        let error =
-            probe_init_authority(engine.to_str().unwrap(), &authority, &env, 5.0).unwrap_err();
-        assert_eq!(error, "candidate engine init failed: init boom");
-
-        let hanging = root.join("tofu-db-hang");
-        write_executable(&hanging, "#!/bin/sh\nsleep 60 &\nwait\n");
-        let started = std::time::Instant::now();
-        let timeout_err =
-            probe_init_authority(hanging.to_str().unwrap(), &authority, &env, 0.25).unwrap_err();
-        assert!(started.elapsed().as_secs_f64() < 5.0);
-        assert!(timeout_err.contains("timed out"), "{timeout_err}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn open_log_file_nofollow_enforces_private_mode_and_rejects_symlinks_and_fifos() {
-        use std::io::Write;
-        use std::os::unix::fs::symlink;
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        let root = temp_dir("open-log-nofollow");
-
-        // Newly created files in both append and truncate modes are mode 0600.
-        for (name, truncate) in [("new-append.log", false), ("new-truncate.log", true)] {
-            let path = root.join(name);
-            let mut file = open_log_file_nofollow(&path, truncate).unwrap();
-            file.write_all(b"hello\n").unwrap();
-            let mode = std::fs::symlink_metadata(&path)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o7777;
-            assert_eq!(mode, 0o600, "{name} must be created mode 0600");
-            assert_eq!(std::fs::read(&path).unwrap(), b"hello\n");
-        }
-
-        // Existing regular files preserve append semantics, truncate when requested,
-        // and have overly broad modes tightened to 0600.
-        let append_existing = root.join("existing-append.log");
-        std::fs::write(&append_existing, b"first\n").unwrap();
-        std::fs::set_permissions(&append_existing, std::fs::Permissions::from_mode(0o664)).unwrap();
-        {
-            let mut file = open_log_file_nofollow(&append_existing, false).unwrap();
-            file.write_all(b"second\n").unwrap();
-        }
-        assert_eq!(std::fs::read(&append_existing).unwrap(), b"first\nsecond\n");
-        assert_eq!(
-            std::fs::symlink_metadata(&append_existing)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o7777,
-            0o600
-        );
-
-        let truncate_existing = root.join("existing-truncate.log");
-        std::fs::write(&truncate_existing, b"stale-data\n").unwrap();
-        std::fs::set_permissions(&truncate_existing, std::fs::Permissions::from_mode(0o664))
-            .unwrap();
-        {
-            let mut file = open_log_file_nofollow(&truncate_existing, true).unwrap();
-            file.write_all(b"fresh\n").unwrap();
-        }
-        assert_eq!(std::fs::read(&truncate_existing).unwrap(), b"fresh\n");
-        assert_eq!(
-            std::fs::symlink_metadata(&truncate_existing)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o7777,
-            0o600
-        );
-
-        // Symlinks (live and dangling) are rejected without touching the victim.
-        let victim = root.join("victim.txt");
-        std::fs::write(&victim, b"do-not-touch").unwrap();
-        let link = root.join("linked.log");
-        symlink(&victim, &link).unwrap();
-        for truncate in [false, true] {
-            assert!(
-                open_log_file_nofollow(&link, truncate).is_err(),
-                "symlink must be rejected (truncate={truncate})"
-            );
-            assert_eq!(std::fs::read(&victim).unwrap(), b"do-not-touch");
-        }
-
-        let dangling_target = root.join("dangling-target.txt");
-        let dangling = root.join("dangling.log");
-        symlink(&dangling_target, &dangling).unwrap();
-        for truncate in [false, true] {
-            assert!(
-                open_log_file_nofollow(&dangling, truncate).is_err(),
-                "dangling symlink must be rejected (truncate={truncate})"
-            );
-            assert!(!dangling_target.exists());
-        }
-
-        // FIFOs (both without and with a reader) are rejected without blocking.
-        let fifo = root.join("pipe.log");
-        let mkfifo = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap();
-        assert!(mkfifo.success());
-        for truncate in [false, true] {
-            let fifo_clone = fifo.clone();
-            let (tx, rx) = mpsc::channel();
-            let handle = std::thread::spawn(move || {
-                let res = open_log_file_nofollow(&fifo_clone, truncate).map(|_| ());
-                let _ = tx.send(res);
-            });
-            match rx.recv_timeout(Duration::from_secs(2)) {
-                Ok(res) => {
-                    handle.join().unwrap();
-                    assert!(
-                        res.is_err(),
-                        "readerless FIFO must be rejected (truncate={truncate})"
-                    );
-                }
-                Err(_) => {
-                    let _unblock = OpenOptions::new()
-                        .read(true)
-                        .custom_flags(libc::O_NONBLOCK)
-                        .open(&fifo);
-                    let _ = handle.join();
-                    panic!(
-                        "open_log_file_nofollow blocked on readerless FIFO (truncate={truncate})"
-                    );
-                }
-            }
-        }
-        let _reader = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&fifo)
-            .unwrap();
-        for truncate in [false, true] {
-            assert!(
-                open_log_file_nofollow(&fifo, truncate).is_err(),
-                "FIFO with active reader must be rejected (truncate={truncate})"
-            );
-        }
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn resident_log_storage_ensure_rejects_symlink_and_creates_private_log() {
-        use std::os::unix::fs::symlink;
-
-        let root = temp_dir("resident-log-ensure");
-        let project = root.join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let engine = root.join("tofu-db");
-        let ran_marker = root.join("engine-ran");
-        write_executable(
-            &engine,
-            &format!(
-                "#!/bin/sh\ntouch '{}'\necho 'startup-line'\nexit 1\n",
-                ran_marker.display()
-            ),
-        );
-        let service = ResidentService::new(Kind::Storage, &project);
-        let plan = json!({
-            "implementation": "rust",
-            "binary": engine.to_string_lossy(),
-            "binarySha256": sha256_file(&engine).unwrap(),
-            "dataDirectory": project.join("authority"),
-        });
-        let env = Env::new();
-
-        std::fs::create_dir_all(&service.logs_dir).unwrap();
-        let victim = root.join("victim.txt");
-        std::fs::write(&victim, b"preserve-me").unwrap();
-        let storage_log = service.logs_dir.join("native-storage-host.log");
-        symlink(&victim, &storage_log).unwrap();
-        assert!(service.ensure(&plan, &env).is_err());
-        assert_eq!(std::fs::read(&victim).unwrap(), b"preserve-me");
-        assert!(
-            !ran_marker.exists(),
-            "engine must not start with symlink log"
-        );
-
-        std::fs::remove_file(&storage_log).unwrap();
-        std::fs::write(&storage_log, b"prior-generation-evidence\n").unwrap();
-        let _ = service.ensure(&plan, &env);
-        let mode = std::fs::symlink_metadata(&storage_log)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o7777;
-        assert_eq!(mode, 0o600, "native-storage-host.log must be mode 0600");
-        assert!(
-            std::fs::read_to_string(&storage_log)
-                .unwrap()
-                .contains("startup-line"),
-            "child output must reach native-storage-host.log"
-        );
-        let after_restart = std::fs::read_to_string(&storage_log).unwrap();
-        assert!(
-            after_restart.contains("prior-generation-evidence"),
-            "storage spawn must not truncate prior generations: {after_restart:?}"
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    fn wait_for_log_contains(path: &Path, needle: &str) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            let written = std::fs::read_to_string(path).unwrap_or_default();
-            if written.contains(needle) {
-                return;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for log {} to contain {:?}, got {:?}",
-                path.display(),
-                needle,
-                written
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    }
-
-    #[test]
-    fn console_relay_read_end_survives_supervisor_exec_handoff() {
-        // Regression: supervisor hot reload re-execs the manager process. Console
-        // relay read ends were CLOEXEC pipes owned by relay threads; exec() closed
-        // them, so the still-running child (engine/worker) hit EPIPE on the next
-        // stderr/stdout write and Rust aborted with
-        // "failed printing to stderr: Broken pipe (os error 32)".
-        let root = temp_dir("relay-exec-retain");
-        let log = root.join("server-console.log");
-        let mut fds = [0i32; 2];
-        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-        assert_eq!(rc, 0, "pipe2 failed: {}", std::io::Error::last_os_error());
-        let read_end = unsafe { File::from_raw_fd(fds[0]) };
-        let mut write_end = unsafe { File::from_raw_fd(fds[1]) };
-
-        spawn_console_relay(read_end, log.clone(), CONSOLE_SOURCE_ENGINE);
-
-        let retained = prepare_console_relays_for_exec();
-        assert!(
-            retained.iter().any(|entry| entry.fd == fds[0]),
-            "relay read fd must be registered for exec retention: {retained:?}"
-        );
-        let env_val = serialize_inherited_console_relays(&retained);
-        let parsed = parse_inherited_console_relays(&env_val);
-        assert!(
-            parsed
-                .iter()
-                .any(|entry| entry.fd == fds[0] && entry.source == CONSOLE_SOURCE_ENGINE),
-            "exec handoff env must round-trip relay metadata: {env_val:?} -> {parsed:?}"
-        );
-        for entry in &retained {
-            let flags = unsafe { libc::fcntl(entry.fd, libc::F_GETFD) };
-            assert!(flags >= 0, "fcntl(F_GETFD) failed for fd {}", entry.fd);
-            assert_eq!(
-                flags & libc::FD_CLOEXEC,
-                0,
-                "relay read fd {} must survive supervisor exec (CLOEXEC would close it)",
-                entry.fd
-            );
-        }
-
-        use std::io::Write;
-        write_end
-            .write_all(b"engine still alive after supervisor reload\n")
-            .unwrap();
-        drop(write_end);
-
-        wait_for_log_contains(&log, "engine still alive after supervisor reload");
-
-        // Cleanup: remove only our fd from the global registry (other tests may run).
-        deregister_console_relay(fds[0]);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn adopt_inherited_console_relays_drains_inherited_pipe() {
-        let root = temp_dir("relay-adopt");
-        let log = root.join("server-console.log");
-        let mut fds = [0i32; 2];
-        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-        assert_eq!(rc, 0, "pipe2 failed: {}", std::io::Error::last_os_error());
-        let read_fd = fds[0];
-        let mut write_end = unsafe { File::from_raw_fd(fds[1]) };
-
-        let env_val = format!("{read_fd}\t{}\t{CONSOLE_SOURCE_ENGINE}", log.display());
-        adopt_inherited_console_relays(&env_val);
-
-        use std::io::Write;
-        write_end.write_all(b"adopted relay line\n").unwrap();
-        drop(write_end);
-
-        wait_for_log_contains(&log, "adopted relay line");
-        deregister_console_relay(read_fd);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn adopt_inherited_console_relays_skips_invalid_fd() {
-        let root = temp_dir("relay-adopt-invalid");
-        let log = root.join("server-console.log");
-        let bogus_fd = 999_999i32;
-        let flags = unsafe { libc::fcntl(bogus_fd, libc::F_GETFD) };
-        if flags >= 0 {
-            let _ = std::fs::remove_dir_all(&root);
-            return;
-        }
-        let env_val = format!("{bogus_fd}\t{}\t{CONSOLE_SOURCE_ENGINE}", log.display());
-        adopt_inherited_console_relays(&env_val);
-        let snapshot = console_relay_registry_snapshot();
-        assert!(
-            !snapshot.iter().any(|entry| entry.fd == bogus_fd),
-            "invalid fd must not be registered: {snapshot:?}"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn adopt_inherited_console_relays_from_env_clears_stale_env() {
-        let key = INHERITED_CONSOLE_RELAYS_ENV;
-        std::env::set_var(key, "999999\t/tmp/nope.log\tengine");
-        adopt_inherited_console_relays_from_env();
-        assert!(
-            std::env::var_os(key).is_none(),
-            "startup must remove inherited console relay env to prevent stale cross-generation adoption"
-        );
-    }
-
-    #[test]
-    fn apply_console_relay_env_removes_stale_var_when_empty() {
-        let key = INHERITED_CONSOLE_RELAYS_ENV;
-        let mut cmd = std::process::Command::new("true");
-        cmd.env(key, "stale");
-        let before = console_relay_registry_snapshot();
-        apply_console_relay_env(&mut cmd);
-        let vars: std::collections::HashMap<std::ffi::OsString, Option<std::ffi::OsString>> = cmd
-            .get_envs()
-            .map(|(k, v)| (k.to_os_string(), v.map(|v| v.to_os_string())))
-            .collect();
-        let val = vars.get(std::ffi::OsStr::new(key)).cloned().flatten();
-        assert_ne!(
-            val.as_deref(),
-            Some(std::ffi::OsStr::new("stale")),
-            "stale handoff env must never survive reload"
-        );
-        if before.is_empty() {
-            assert!(
-                val.is_none(),
-                "empty relay registry must remove stale handoff env: {vars:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn console_relay_prefixes_raw_and_multiline_payloads_once() {
-        let epoch = 1_700_000_000.25;
-        let rendered = |payload: &str, source: &str| {
-            String::from_utf8(prefix_console_line(payload.as_bytes(), epoch, source)).unwrap()
-        };
-        let stamp = crate::log::asctime(epoch);
-        assert_eq!(
-            rendered("raw engine line\n", CONSOLE_SOURCE_ENGINE),
-            format!("{stamp} INFO [tofu-engine] raw engine line\n")
-        );
-        let stamped = "2026-12-18 12:05:58,301 WARNING [server_manager] already stamped\n";
-        assert_eq!(
-            rendered(stamped, CONSOLE_SOURCE_WORKER),
-            stamped,
-            "a full manager prefix must not be stamped twice"
-        );
-        assert!(has_manager_prefix(stamped.as_bytes()));
-        assert!(!has_manager_prefix(b"2026-12-18 12:05:58,301 nope\n"));
-        assert!(!has_manager_prefix(b"tofu-engine serve: raw\n"));
-
-        let root = temp_dir("console-relay");
-        let log = root.join("server-console.log");
-        let payload = format!("raw-one\n[weird] raw-two\n{stamped}");
-        relay_console_reader(payload.as_bytes(), &log, CONSOLE_SOURCE_WORKER).unwrap();
-        let written = std::fs::read_to_string(&log).unwrap();
-        let lines: Vec<&str> = written.lines().collect();
-        assert_eq!(lines.len(), 3, "{written:?}");
-        assert!(has_manager_prefix(lines[0].as_bytes()), "{written:?}");
-        assert!(lines[0].ends_with(" INFO [tofu-server] raw-one"));
-        assert!(has_manager_prefix(lines[1].as_bytes()), "{written:?}");
-        assert!(lines[1].ends_with(" INFO [tofu-server] [weird] raw-two"));
-        assert_eq!(lines[2], stamped.trim_end_matches('\n'));
-        let failure = console_relay_failure_line(
-            &log,
-            CONSOLE_SOURCE_ENGINE,
-            "read",
-            &std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe closed"),
-        );
-        assert!(failure.contains("source=tofu-engine"), "{failure}");
-        assert!(failure.contains("stage=read"), "{failure}");
-        assert!(
-            failure.contains(&format!("path={}", log.display())),
-            "{failure}"
-        );
-        assert!(failure.contains("error=pipe closed"), "{failure}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn storage_readiness_ignores_a_stale_ready_record_from_a_previous_boot() {
-        let root = temp_dir("storage-stale-ready");
-        let log = root.join("native-storage-host.log");
-        std::fs::write(
-            &log,
-            "{\"type\":\"storage.ready\",\"protocol\":2,\"backend\":\"tofudb\",\"port\":1111}\n",
-        )
-        .unwrap();
-        let log_offset = storage_log_offset(&log);
-        let accepted = await_storage_ready(&log, "tofudb", 0.2, log_offset, || Ok(None)).is_ok();
-        assert!(
-            !accepted,
-            "a retained storage.ready from a previous boot must not satisfy readiness"
-        );
-
-        let writer_log = log.clone();
-        let writer = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            let mut file = OpenOptions::new().append(true).open(&writer_log).unwrap();
-            use std::io::Write;
-            writeln!(
-                file,
-                "{{\"type\":\"storage.ready\",\"protocol\":2,\"backend\":\"tofudb\",\"port\":2222}}"
-            )
-            .unwrap();
-        });
-        let ready = await_storage_ready(&log, "tofudb", 2.0, log_offset, || Ok(None)).unwrap();
-        writer.join().unwrap();
-        assert_eq!(ready.port, 2222);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
+#[path = "resident_tests.rs"]
+mod tests;

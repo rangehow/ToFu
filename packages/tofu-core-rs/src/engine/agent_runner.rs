@@ -1392,6 +1392,14 @@ impl InMemoryContextLedgerPort {
         guard.config = config;
     }
 
+    pub fn current_config(&self) -> LedgerStorageConfig {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .clone()
+    }
+
     fn frame_payload(config: &LedgerStorageConfig, frame: &LedgerFrame) -> Map<String, Value> {
         let mut payload = Map::new();
         payload.insert("owner_user_id".to_owned(), json!(frame.owner_user_id));
@@ -1838,6 +1846,28 @@ impl ContextLedgerPort for InMemoryContextLedgerPort {
         self.settle_cold_resume(frame, compact_token)?;
         let compiled = self.compile_round_context(frame, system_prompt)?;
         Ok((!compiled.is_empty()).then_some(compiled))
+    }
+
+    fn reconfigure_for_model(
+        &self,
+        context_window: u64,
+        max_output_tokens: u64,
+        fixed_overhead_tokens: u64,
+        model_id: &str,
+        provider_id: Option<&str>,
+    ) {
+        if context_window == 0 {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.config = guard.config.reconfigure_for_model(
+            context_window,
+            max_output_tokens,
+            fixed_overhead_tokens,
+            model_id,
+            provider_id,
+            false,
+        );
     }
 }
 

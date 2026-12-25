@@ -406,6 +406,10 @@ struct Loop<'a> {
     cancel: &'a CancelToken,
     emitter: Emitter,
     fallback: FallbackState,
+    /// Active context budget for the currently executing model. Starts from
+    /// `runtime.context_budget` and dynamically reconfigures on model failover
+    /// so a dead 32K primary never traps a 200K/1M fallback in 15K amnesia.
+    active_context_budget: Option<ContextBudgetConfig>,
     ledger: SteerLedger,
     settlement: TurnSettlement,
     pending_events: Vec<Value>,
@@ -597,6 +601,7 @@ pub fn run_with_runtime(
             runtime.initial_event_seq.max(1),
         ),
         fallback,
+        active_context_budget: runtime.context_budget.clone(),
         ledger: SteerLedger::default(),
         settlement: TurnSettlement::new(),
         pending_events: Vec::new(),
@@ -724,7 +729,7 @@ impl Loop<'_> {
             }
             let mut compacted = false;
             if self.runtime.ledger.is_some() {
-                if let Some(budget_cfg) = self.runtime.context_budget.as_ref() {
+                if let Some(budget_cfg) = self.active_context_budget.as_ref() {
                     let admission_budget = budget_cfg.admission_budget();
                     if budget_cfg.tool_schema_tokens >= admission_budget.hard_ceiling {
                         let refusal = super::compaction::Refusal::ToolSchemaFloor {
@@ -746,14 +751,12 @@ impl Loop<'_> {
                     .scheduled_summary
                     .filter(|_| canonical_text_retry && applied_scheduled_request.is_none())
                     .and_then(ScheduledSummarySource::claim);
+                let active_budget_snapshot = self.active_context_budget.clone();
                 let budgets = [
                     scheduled
                         .as_ref()
                         .map(|summary| (&summary.budget, Some(summary))),
-                    self.runtime
-                        .context_budget
-                        .as_ref()
-                        .map(|budget| (budget, None)),
+                    active_budget_snapshot.as_ref().map(|budget| (budget, None)),
                 ];
                 for (budget_cfg, scheduled) in budgets.into_iter().flatten() {
                     let active_model = self.fallback.model_for_request(false).to_owned();
@@ -2000,7 +2003,7 @@ impl Loop<'_> {
                 round,
             };
             let fact_input = if self.ports.tools.has_working_facts() {
-                let headroom = match self.runtime.context_budget.as_ref() {
+                let headroom = match self.active_context_budget.as_ref() {
                     Some(cfg) => {
                         let budget = cfg.admission_budget();
                         let used = super::context::estimate_messages_tokens(&request.messages)
@@ -2402,8 +2405,7 @@ impl Loop<'_> {
                         let mut estimated_any = false;
                         if !has_provider_input {
                             let schema_tokens = self
-                                .runtime
-                                .context_budget
+                                .active_context_budget
                                 .as_ref()
                                 .map_or(0, |cfg| cfg.tool_schema_tokens);
                             let est_in =
@@ -2526,8 +2528,7 @@ impl Loop<'_> {
                         && self.runtime.tool_schemas.is_some_and(|s| !s.is_empty());
                     let estimated_request_tokens =
                         super::context::estimate_messages_tokens(&request.messages).saturating_add(
-                            self.runtime
-                                .context_budget
+                            self.active_context_budget
                                 .as_ref()
                                 .map_or(0, |b| b.tool_schema_tokens),
                         );
@@ -2601,8 +2602,7 @@ impl Loop<'_> {
                             .get(&request.model)
                             .copied()
                             .or_else(|| {
-                                self.runtime
-                                    .context_budget
+                                self.active_context_budget
                                     .as_ref()
                                     .map(|b| b.context_window)
                             })
@@ -2750,8 +2750,7 @@ impl Loop<'_> {
                 request.allow_tools && self.runtime.tool_schemas.is_some_and(|s| !s.is_empty());
             let estimated_request_tokens =
                 super::context::estimate_messages_tokens(&request.messages).saturating_add(
-                    self.runtime
-                        .context_budget
+                    self.active_context_budget
                         .as_ref()
                         .map_or(0, |b| b.tool_schema_tokens),
                 );
@@ -3054,8 +3053,7 @@ impl Loop<'_> {
         // 2. Synchronous L2 summary compaction with strict progress invariant:
         //    estimated tokens MUST strictly decrease before re-dispatch.
         let conv_id = self
-            .runtime
-            .context_budget
+            .active_context_budget
             .as_ref()
             .map(|cfg| cfg.conversation_id.clone())
             .or_else(|| {
@@ -3066,13 +3064,11 @@ impl Loop<'_> {
             })
             .unwrap_or_else(|| self.config.turn_id.clone());
         let checklist = self
-            .runtime
-            .context_budget
+            .active_context_budget
             .as_ref()
             .and_then(|cfg| cfg.checklist.as_ref());
         let tool_schema_tokens = self
-            .runtime
-            .context_budget
+            .active_context_budget
             .as_ref()
             .map_or(0, |cfg| cfg.tool_schema_tokens);
 
@@ -3461,6 +3457,34 @@ impl Loop<'_> {
         }
         if event.to_provider.is_none() {
             event.to_provider = to_provider.clone();
+        }
+        if let Some(&new_window) = self
+            .runtime
+            .model_context_windows
+            .get(&event.fallback_model)
+            .filter(|&&w| w > 0)
+        {
+            let (max_out, fixed_overhead) =
+                if let Some(budget) = self.active_context_budget.as_mut() {
+                    budget.context_window = new_window;
+                    budget.model_id = Some(event.fallback_model.clone());
+                    budget.provider_id = to_provider.clone();
+                    (budget.max_output_tokens, budget.tool_schema_tokens)
+                } else {
+                    (0, 0)
+                };
+            if let Some(binding) = self.runtime.ledger.as_ref() {
+                binding.port.reconfigure_for_model(
+                    new_window,
+                    max_out,
+                    fixed_overhead,
+                    &event.fallback_model,
+                    to_provider.as_deref(),
+                );
+                self.request_messages = None;
+                self.cached_ledger_watermark = None;
+                self.ledger_unmarked_tail = None;
+            }
         }
         self.trace.fallbacks.push(FallbackRecord {
             from: event.fallback_from.clone(),
@@ -4395,8 +4419,7 @@ impl Loop<'_> {
         let mut compaction_meta: Option<(i64, i64, i64, i64)> = None;
         if let Some(offloader) = self.runtime.artifact_offloader {
             let max_inline = self
-                .runtime
-                .context_budget
+                .active_context_budget
                 .as_ref()
                 .map_or(DEFAULT_MAX_INLINE_TOOL_CHARS, |c| c.max_inline_tool_chars);
             // A bounded `read_file` result already comes from an on-disk file and
@@ -7978,6 +8001,7 @@ mod streaming_delta_tests {
             cancel: &cancel,
             emitter: Emitter::new("t", "a"),
             fallback: FallbackState::new("m", ""),
+            active_context_budget: runtime.context_budget.clone(),
             ledger: SteerLedger::default(),
             settlement: TurnSettlement::new(),
             pending_events: Vec::new(),
@@ -8145,6 +8169,7 @@ mod streaming_delta_tests {
             cancel: &cancel,
             emitter: Emitter::new("t", "a"),
             fallback: FallbackState::new("m", ""),
+            active_context_budget: runtime.context_budget.clone(),
             ledger: SteerLedger::default(),
             settlement: TurnSettlement::new(),
             pending_events: events.clone(),
@@ -13449,6 +13474,188 @@ mod session_shape_guard_tests {
             fast_dur < 150.0,
             "fast sibling tool must record its own completion tEnd (~0ms), not the 250ms slow sibling's tEnd: fast_dur={fast_dur}ms slow_dur={slow_dur}ms"
         );
+    }
+
+    #[test]
+    fn post_failover_reconfigures_context_budget_and_ledger_window() {
+        use super::super::agent_runner::InMemoryContextLedgerPort;
+        use super::super::ledger_runtime::LedgerStorageConfig;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FailoverThenReplyProvider {
+            calls: AtomicUsize,
+            seen_models: Mutex<Vec<String>>,
+        }
+        impl ProviderPort for FailoverThenReplyProvider {
+            fn stream(
+                &self,
+                request: &ProviderRequest,
+                on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                self.seen_models.lock().unwrap().push(request.model.clone());
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    ProviderOutcome::HttpError {
+                        status: 503,
+                        partial_text: String::new(),
+                        detail: "connection refused on local 32K primary".into(),
+                    }
+                } else {
+                    on_item(StreamItem::Text("ok after failover".into()));
+                    ProviderOutcome::Completed {
+                        text: "ok after failover".into(),
+                        reasoning_blocks: Vec::new(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".into(),
+                        usage: json!({"prompt_tokens": 200, "completion_tokens": 12}),
+                    }
+                }
+            }
+        }
+
+        struct EmptyTools;
+        impl ToolPort for EmptyTools {
+            fn effect_class(&self, _name: &str) -> EffectClass {
+                EffectClass::ReadOnly
+            }
+            fn run(&self, _call: &ToolCall, _cancel: &CancelToken) -> ToolRun {
+                ToolRun::Finished {
+                    output: String::new(),
+                    is_error: false,
+                }
+            }
+        }
+
+        struct NullStore;
+        impl DurableStore for NullStore {
+            fn commit_tool_intent(&self, _event: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn commit_tool_settlement(&self, _event: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn save_checkpoint(&self, _checkpoint: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn record_events(&self, _events: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn settle_terminal(
+                &self,
+                _terminal: &Value,
+                _projection: &Value,
+            ) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
+                Ok(Vec::new())
+            }
+            fn confirm_steers(&self, _steers: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn requeue_steers(&self, _steers: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+        }
+
+        struct NullSink;
+        impl EventSink for NullSink {
+            fn publish(&self, _event: &Value) {}
+        }
+
+        // Start on a dead 32K primary (`qwen2.5-7b-instruct`), with a 1M fallback
+        // (`deepseek-v4.1-flash-1214`) in `model_context_windows`.
+        let initial_ledger_cfg = LedgerStorageConfig::select_for_model(
+            Some(32_768),
+            16_384,
+            1_000,
+            None,
+            Some("task_worker_l2"),
+            0,
+            false,
+            true,
+            Some("qwen2.5-7b-instruct"),
+            Some("auto_vllm_8000"),
+        );
+        assert!(
+            initial_ledger_cfg.b_hist_tokens < 20_000,
+            "32K primary should start clamped (~14K): {}",
+            initial_ledger_cfg.b_hist_tokens
+        );
+        let ledger_port = InMemoryContextLedgerPort::new(initial_ledger_cfg);
+        let provider = FailoverThenReplyProvider {
+            calls: AtomicUsize::new(0),
+            seen_models: Mutex::new(Vec::new()),
+        };
+        let tools = EmptyTools;
+        let store = NullStore;
+        let sink = NullSink;
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let cfg = SessionConfig {
+            task_id: "t-failover-win".into(),
+            attempt_id: "a-failover-win".into(),
+            turn_id: "turn-failover-win".into(),
+            owner_user_id: 1,
+            primary_model: "qwen2.5-7b-instruct".into(),
+            fallback_model: Some("deepseek-v4.1-flash-1214".into()),
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let mut budget = ContextBudgetConfig::new("conv-failover-win", 32_768, 16_384)
+            .with_model("qwen2.5-7b-instruct", Some("auto_vllm_8000".into()));
+        budget.tool_schema_tokens = 1_000;
+        let runtime = RuntimeOptions {
+            context_budget: Some(budget),
+            model_context_windows: HashMap::from([
+                ("qwen2.5-7b-instruct".into(), 32_768),
+                ("deepseek-v4.1-flash-1214".into(), 1_000_000),
+            ]),
+            ledger: Some(LedgerBinding {
+                port: &ledger_port,
+                worker: None,
+                conversation_id: "conv-failover-win".into(),
+                frame_id: 0,
+                append_initial: true,
+                cold_resume: false,
+            }),
+            ..RuntimeOptions::default()
+        };
+        let outcome = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "hello after local dead")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &tools,
+                store: &store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &runtime,
+            &CancelToken::new(),
+        );
+        assert!(
+            outcome.terminal_committed,
+            "turn must finish after failover"
+        );
+        assert_eq!(
+            *provider.seen_models.lock().unwrap(),
+            vec![
+                "qwen2.5-7b-instruct".to_owned(),
+                "deepseek-v4.1-flash-1214".to_owned()
+            ]
+        );
+        // After failing over to the 1M fallback, the ledger budget must expand
+        // immediately out of the dead 32K primary's ~14K amnesia clamp!
+        let reconfigured = ledger_port.current_config();
+        assert!(
+            reconfigured.b_hist_tokens > 200_000,
+            "ledger b_hist_tokens must expand to fallback's 1M window, got {}",
+            reconfigured.b_hist_tokens
+        );
+        assert_eq!(reconfigured.policy, "subagent_swarm");
     }
 }
 

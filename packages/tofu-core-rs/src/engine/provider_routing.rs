@@ -1076,6 +1076,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             entry: CapabilityEntry,
             cheap_tier_rank: u8,
             priority: u64,
+            is_auto_admitted: bool,
             offering_id: String,
             model_id: String,
         }
@@ -1226,6 +1227,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 entry,
                 cheap_tier_rank,
                 priority,
+                is_auto_admitted,
                 offering_id: offering_id.to_owned(),
                 model_id: model_id.to_owned(),
             });
@@ -1243,11 +1245,14 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 .then_with(|| a.priority.cmp(&b.priority))
                 .then_with(|| a.offering_id.cmp(&b.offering_id))
         });
-        let mut ranked: Vec<(String, Vec<ResolvedProviderRoute>)> = Vec::new();
-        let mut index_by_model: HashMap<String, usize> = HashMap::new();
+        let mut ranked_owner: Vec<(String, Vec<ResolvedProviderRoute>)> = Vec::new();
+        let mut index_owner: HashMap<String, usize> = HashMap::new();
+        let mut ranked_auto: Vec<(String, Vec<ResolvedProviderRoute>)> = Vec::new();
+        let mut index_auto: HashMap<String, usize> = HashMap::new();
         for cand in candidates {
             let offering_id = cand.offering_id;
             let model_id = cand.model_id;
+            let is_auto = cand.is_auto_admitted;
             let lookup = RouteLookup {
                 tenant_id: tenant_id.to_owned(),
                 offering_id: Some(offering_id),
@@ -1267,6 +1272,11 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     routes
                 };
                 if !healthy.is_empty() {
+                    let (ranked, index_by_model) = if is_auto {
+                        (&mut ranked_auto, &mut index_auto)
+                    } else {
+                        (&mut ranked_owner, &mut index_owner)
+                    };
                     if let Some(&pos) = index_by_model.get(&model_id) {
                         let existing = &mut ranked[pos].1;
                         for route in healthy {
@@ -1287,7 +1297,14 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 }
             }
         }
-        Ok(ranked)
+        // Prefer owner-enabled healthy cheap routes over silently `auto_admitted`
+        // local endpoints (such as `auto_vllm_8000`) whenever any owner-enabled
+        // healthy cheap route exists, matching `traversal.rs` and `resolve_diverse_review_panel_routes`.
+        Ok(if !ranked_owner.is_empty() {
+            ranked_owner
+        } else {
+            ranked_auto
+        })
     }
 
     /// Resolve a genuinely diverse panel of enabled chat models across distinct

@@ -4044,4 +4044,136 @@ mod delivery_safety_tests {
             .count();
         assert_eq!(reported_count, 1);
     }
+
+    #[test]
+    fn circuit_breaker_blocks_403_permission_and_dead_loopback_without_force_probing() {
+        let now = Arc::new(AtomicU64::new(1_798_156_800_000));
+        let now_clk = Arc::clone(&now);
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || now_clk.load(Ordering::Relaxed)),
+        );
+        let observed = Arc::new(Mutex::new(Vec::<(u64, String, String)>::new()));
+        let obs_clone = Arc::clone(&observed);
+        cb.set_failure_observer(Some(Arc::new(move |owner, target, verdict| {
+            obs_clone.lock().unwrap().push((
+                owner,
+                target.provider_id.clone(),
+                format!("{:?}", verdict.class),
+            ));
+        })));
+
+        // 1. Sole endpoint returning HTTP 403 (`bailian_token_plan`):
+        //    recorded immediately into `SupplyHealthAuthority` even with no
+        //    siblings, and `select_available_for_owner` returns EMPTY (never
+        //    force-dispatches another 403).
+        let bailian = WireEndpointTarget {
+            wire_model_id: "deepseek-v4.1-flash-1214".into(),
+            base_url: "https://token-plan.cn-beijing.maas.aliyuncs.com/v1".into(),
+            api_key: "sk-bailian".into(),
+            protocol: Protocol::OpenAi,
+            provider_id: "bailian_token_plan".into(),
+            credential_id: "cred-bailian".into(),
+            ..WireEndpointTarget::default()
+        };
+        let verdict = cb.record_supply_failure_for_owner(
+            1,
+            &bailian,
+            "deepseek-v4.1-flash-1214",
+            Some(403),
+            Some("permission"),
+            r#"{"error":{"code":"AccessDenied","message":"Model not permitted"}}"#,
+            false,
+        );
+        assert_eq!(
+            verdict.class,
+            tofu_model_routing::resilience::FailureClass::PermissionOrRegion
+        );
+        assert_eq!(
+            cb.state_for_target_for_owner(1, &bailian),
+            CircuitState::Open
+        );
+        assert!(
+            cb.select_available_for_owner(1, std::slice::from_ref(&bailian))
+                .is_empty(),
+            "403 PermissionOrRegion endpoint must NOT be force-probed when sole candidate"
+        );
+        assert!(cb.all_targets_hard_blocked_for_owner(1, std::slice::from_ref(&bailian)));
+        let synth = build_all_unavailable_outcome(
+            "deepseek-v4.1-flash-1214",
+            std::slice::from_ref(&bailian),
+            &cb,
+            1,
+            now.load(Ordering::Relaxed),
+        )
+        .expect("synthetic 403 outcome");
+        assert!(
+            matches!(synth, ProviderOutcome::HttpError { status: 403, .. }),
+            "expected synthetic 403, got {synth:?}"
+        );
+
+        // 2. Dead loopback endpoint (`auto_vllm_8000`, keyless `http://127.0.0.1:8000/v1`):
+        //    tripping TransportOrUpstream cools it down along the backoff ladder,
+        //    notifies `failure_observer`, and hard-blocks force-dispatch while cooling.
+        let vllm = WireEndpointTarget {
+            wire_model_id: "qwen2.5-7b-instruct".into(),
+            base_url: "http://127.0.0.1:8000/v1".into(),
+            protocol: Protocol::OpenAi,
+            provider_id: "auto_vllm_8000".into(),
+            ..WireEndpointTarget::default()
+        };
+        assert!(is_loopback_base_url(&vllm.base_url));
+        assert!(!is_loopback_base_url(&bailian.base_url));
+        let vllm_verdict = cb.record_supply_failure_for_owner(
+            1,
+            &vllm,
+            "qwen2.5-7b-instruct",
+            None,
+            Some("endpoint_unreachable"),
+            "connection refused (os error 111)",
+            false,
+        );
+        assert_eq!(
+            vllm_verdict.class,
+            tofu_model_routing::resilience::FailureClass::TransportOrUpstream
+        );
+        assert!(
+            cb.select_available_for_owner(1, std::slice::from_ref(&vllm))
+                .is_empty(),
+            "dead loopback endpoint must NOT be force-probed while cooling down"
+        );
+        assert!(
+            observed.lock().unwrap().iter().any(|(o, pid, cls)| *o == 1
+                && pid == "auto_vllm_8000"
+                && cls == "TransportOrUpstream"),
+            "failure_observer must be notified for dead loopback auto_vllm_8000: {:?}",
+            observed.lock().unwrap()
+        );
+        let synth_vllm = build_all_unavailable_outcome(
+            "qwen2.5-7b-instruct",
+            std::slice::from_ref(&vllm),
+            &cb,
+            1,
+            now.load(Ordering::Relaxed),
+        )
+        .expect("synthetic 503 outcome for dead loopback");
+        assert!(
+            matches!(synth_vllm, ProviderOutcome::HttpError { status: 503, .. }),
+            "expected synthetic 503, got {synth_vllm:?}"
+        );
+
+        // Once the backoff ladder expires, `state_for_target_for_owner` transitions
+        // to `HalfOpen` so a restarted local vLLM recovers automatically.
+        now.fetch_add(60_000, Ordering::Relaxed);
+        assert_eq!(
+            cb.state_for_target_for_owner(1, &vllm),
+            CircuitState::HalfOpen
+        );
+        assert_eq!(
+            cb.select_available_for_owner(1, std::slice::from_ref(&vllm))
+                .len(),
+            1
+        );
+    }
 }

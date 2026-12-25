@@ -184,6 +184,122 @@ pub(in crate::engine) fn build_all_open_error_detail(
     )
 }
 
+/// Build an immediate synthetic [`ProviderOutcome::HttpError`] when every target
+/// for `model` is blocked in either legacy exact-reset quota maps or the unified
+/// [`tofu_model_routing::resilience::SupplyHealthAuthority`] (e.g. persistent
+/// 401/403/404 `NeedsAttention` or dead loopback `TransportOrUpstream` cooling).
+pub(in crate::engine) fn build_all_unavailable_outcome(
+    model: &str,
+    targets: &[WireEndpointTarget],
+    cb: &ProviderCircuitBreaker,
+    owner_user_id: u64,
+    now_ms: u64,
+) -> Option<ProviderOutcome> {
+    if let Some(detail_json) =
+        build_all_open_error_detail(model, targets, cb, owner_user_id, now_ms)
+    {
+        return Some(ProviderOutcome::HttpError {
+            status: 429,
+            partial_text: String::new(),
+            detail: detail_json,
+        });
+    }
+    if targets.is_empty() {
+        return None;
+    }
+    use tofu_model_routing::resilience::{FailureClass, RouteAvailability};
+    let authority = cb.authority();
+    let mut sources = Vec::new();
+    let mut best_status: Option<u16> = None;
+    let mut best_class: Option<FailureClass> = None;
+    let mut earliest_wake: Option<u64> = None;
+    let mut first_detail: Option<String> = None;
+    for target in targets {
+        let route = target.to_route_identity(model, 0);
+        let RouteAvailability::Unavailable {
+            failure_class,
+            earliest_wake_at_ms,
+            detail,
+            ..
+        } = authority.evaluate_route("", owner_user_id, &route, 0, now_ms)
+        else {
+            return None;
+        };
+        let status = match failure_class {
+            Some(FailureClass::QuotaExhausted | FailureClass::RateLimitBurst) => 429,
+            Some(FailureClass::AuthInvalid) => 401,
+            Some(FailureClass::PermissionOrRegion) => 403,
+            Some(FailureClass::ModelUnsupported) => 404,
+            Some(FailureClass::TransportOrUpstream) | None => 503,
+            Some(FailureClass::EmptyOrMalformed) => 502,
+            Some(FailureClass::RequestInvalid) => 400,
+            Some(FailureClass::ContentPolicy) => 450,
+            Some(FailureClass::ContextOverflow) => 413,
+        };
+        let kind = match failure_class {
+            Some(FailureClass::QuotaExhausted) => "quota",
+            Some(FailureClass::RateLimitBurst) => "ratelimit",
+            Some(FailureClass::AuthInvalid) => "unauthorized",
+            Some(FailureClass::PermissionOrRegion) => "permission",
+            Some(FailureClass::ModelUnsupported) => "not_found",
+            _ => "unavailable",
+        };
+        if best_status.is_none() {
+            best_status = Some(status);
+            best_class = failure_class;
+        }
+        if let Some(wake) = earliest_wake_at_ms.filter(|&ms| ms > now_ms) {
+            earliest_wake = Some(earliest_wake.map_or(wake, |prev| prev.min(wake)));
+        }
+        if first_detail.is_none() {
+            first_detail = detail
+                .as_deref()
+                .and_then(unwrap_provider_error_message)
+                .or(detail);
+        }
+        sources.push(build_failed_source_entry(
+            target,
+            status,
+            kind,
+            now_ms,
+            earliest_wake_at_ms,
+        ));
+    }
+    let status = best_status.unwrap_or(503);
+    let (err_type, err_code) = match best_class {
+        Some(FailureClass::QuotaExhausted) => ("insufficient_quota", "insufficient_quota"),
+        Some(FailureClass::RateLimitBurst) => ("rate_limit_error", "rate_limit_exceeded"),
+        Some(FailureClass::AuthInvalid) => ("authentication_error", "unauthorized"),
+        Some(FailureClass::PermissionOrRegion) => ("permission_error", "forbidden"),
+        Some(FailureClass::ModelUnsupported) => ("not_found_error", "model_not_found"),
+        _ => ("endpoint_unreachable", "endpoint_unreachable"),
+    };
+    let source_names: Vec<String> = targets.iter().map(target_source_label).collect();
+    let message = first_detail.unwrap_or_else(|| {
+        format!(
+            "All configured sources for model `{model}` ({}) are currently unavailable ({err_code}).",
+            source_names.join(", ")
+        )
+    });
+    let mut err_obj = serde_json::Map::new();
+    err_obj.insert("type".to_owned(), json!(err_type));
+    err_obj.insert("code".to_owned(), json!(err_code));
+    if let Some(wake) = earliest_wake {
+        err_obj.insert("resets_at".to_owned(), json!(wake / 1000));
+        err_obj.insert(
+            "retry_after_seconds".to_owned(),
+            json!(wake.saturating_sub(now_ms).div_ceil(1000)),
+        );
+    }
+    err_obj.insert("sources".to_owned(), Value::Array(sources));
+    err_obj.insert("message".to_owned(), json!(message));
+    Some(ProviderOutcome::HttpError {
+        status,
+        partial_text: String::new(),
+        detail: json!({ "error": err_obj }).to_string(),
+    })
+}
+
 pub(in crate::engine) fn enrich_rate_limit_error_detail(
     status: u16,
     model: &str,

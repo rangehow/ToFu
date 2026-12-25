@@ -262,69 +262,116 @@ impl LazyCompactionSummarizer {
                 for (cheap_model, routes) in cheap_candidates {
                     push_routes(cheap_model, routes, &mut routes_map, &mut ordered_models);
                 }
+                let q = json!({
+                    "owner_user_id": self.owner_user_id,
+                    "tenant_id": tenant,
+                });
+                let authority_doc = self
+                    .client
+                    .query("model_routing.get", q.as_object(), None, None)
+                    .ok()
+                    .and_then(|row| row.get("document").cloned());
+                let compiled_auth_opt = authority_doc.as_ref().and_then(|doc| {
+                    tofu_model_routing::selection::CompiledAuthority::from_normalized(doc.clone())
+                        .ok()
+                });
+                let main_market_price = compiled_auth_opt
+                    .as_ref()
+                    .and_then(|auth| resolve_model_market_weighted_price(auth, &self.model, None))
+                    .or_else(|| {
+                        super::super::cost::lookup_model_pricing(&self.model, None)
+                            .map(|p| 0.85 * p.input_per_million + 0.15 * p.output_per_million)
+                    })
+                    .filter(|&p| p > 0.0);
+                let main_is_cheap_tagged = compiled_auth_opt
+                    .as_ref()
+                    .is_some_and(|auth| model_has_cheap_capability(auth, &self.model, None));
+                let main_is_expensive_flagship =
+                    main_market_price.is_some() && !main_is_cheap_tagged;
+                let allow_self_compaction = self.explicit_model.as_deref()
+                    == Some(self.model.as_str())
+                    || !main_is_expensive_flagship;
+
                 let main_is_healthy = !capped_fallbacks.is_empty()
                     && self
                         .circuit_breaker
                         .has_available_target_for_owner(self.owner_user_id, &capped_fallbacks);
                 // When no strictly cheaper model exists and the main model is
-                // itself healthy (e.g. a cheap/flash main model), keep the main
-                // model ahead of broader catalog fallbacks so we do not upgrade
-                // to a pricier model. Otherwise put all cheaper/healthy models
-                // first and keep the main model strictly last as a last resort.
+                // itself cheap/free (or unpriced) and healthy, keep it ahead of
+                // broader catalog fallbacks so we never upgrade to a pricier
+                // model. Expensive flagship models (e.g. `gpt-6.3-astra`) never
+                // self-compact at 0% cache hit; when no strictly cheaper healthy
+                // summarizer exists, the ledger degrades to zero-cost
+                // deterministic episode sealing (`fallback_deterministic: true`).
                 if !had_cheap_candidates
+                    && allow_self_compaction
                     && main_is_healthy
                     && !routes_map.contains_key(&self.model)
                 {
                     routes_map.insert(self.model.clone(), capped_fallbacks.clone());
                     ordered_models.push(self.model.clone());
                 }
-                let q = json!({
-                    "owner_user_id": self.owner_user_id,
-                    "tenant_id": tenant,
-                });
-                if let Ok(row) = self
-                    .client
-                    .query("model_routing.get", q.as_object(), None, None)
-                {
-                    if let Some(doc) = row.get("document") {
-                        let exclude = ordered_models
-                            .first()
-                            .map(String::as_str)
-                            .unwrap_or(self.model.as_str());
-                        let mut extra =
-                            super::super::supply_broker::resolve_healthy_fallback_models(
-                                &resolver,
-                                doc,
-                                self.owner_user_id,
-                                &tenant,
-                                exclude,
-                                "",
-                                None,
-                                true,
-                                vec!["text".to_owned()],
-                                2048,
-                                &self.circuit_breaker,
-                            );
-                        for fb in &mut extra {
-                            for target in &mut fb.targets {
-                                target.max_tokens =
-                                    super::super::ledger_runtime::compaction_target_max_tokens(
-                                        Some(target.max_tokens),
-                                        target.inference_profile.as_ref(),
-                                    );
-                            }
-                        }
-                        // Keep `self.model` at the very end when cheaper or
-                        // alternate healthy models are being tried first.
-                        extra.retain(|fb| fb.model_id != self.model);
-                        let added = super::super::supply_broker::extend_routes_with_fallbacks(
-                            &mut routes_map,
-                            extra,
+                if let Some(doc) = authority_doc.as_ref() {
+                    let exclude = ordered_models
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or(self.model.as_str());
+                    let mut extra =
+                        super::super::supply_broker::resolve_healthy_fallback_models(
+                            &resolver,
+                            doc,
+                            self.owner_user_id,
+                            &tenant,
+                            exclude,
+                            "",
+                            None,
+                            true,
+                            vec!["text".to_owned()],
+                            2048,
+                            &self.circuit_breaker,
                         );
-                        ordered_models.extend(added);
+                    // Enforce strict savings ceiling on extra compaction
+                    // fallbacks so a cheap/flash model never upgrades
+                    // compaction onto a flagship subscription route.
+                    extra.retain(|fb| {
+                        if fb.model_id == self.model {
+                            return false;
+                        }
+                        if let Some(main_p) = main_market_price {
+                            let fb_price = compiled_auth_opt
+                                .as_ref()
+                                .and_then(|auth| {
+                                    resolve_model_market_weighted_price(auth, &fb.model_id, None)
+                                })
+                                .or_else(|| {
+                                    super::super::cost::lookup_model_pricing(&fb.model_id, None)
+                                        .map(|p| {
+                                            0.85 * p.input_per_million + 0.15 * p.output_per_million
+                                        })
+                                });
+                            return fb_price.is_some_and(|p| p < main_p);
+                        }
+                        true
+                    });
+                    for fb in &mut extra {
+                        for target in &mut fb.targets {
+                            target.max_tokens =
+                                super::super::ledger_runtime::compaction_target_max_tokens(
+                                    Some(target.max_tokens),
+                                    target.inference_profile.as_ref(),
+                                );
+                        }
                     }
+                    let added = super::super::supply_broker::extend_routes_with_fallbacks(
+                        &mut routes_map,
+                        extra,
+                    );
+                    ordered_models.extend(added);
                 }
-                if !capped_fallbacks.is_empty() && !routes_map.contains_key(&self.model) {
+                if allow_self_compaction
+                    && !capped_fallbacks.is_empty()
+                    && !routes_map.contains_key(&self.model)
+                {
                     routes_map.insert(self.model.clone(), capped_fallbacks);
                     ordered_models.push(self.model.clone());
                 }
@@ -1855,22 +1902,260 @@ pub(super) fn build_provider_with_routing_store(
     )
 }
 
-/// Whether automatic fallback compilation for this turn should optimize for
-/// lowest unit price ahead of model quality/recency. Only explicitly declared
-/// low-cost background workloads (`_routerWatchdog`, `workClass = "bulk_free"`)
-/// opt into cheapest-first ranking; interactive chat, Coordinator, and normal
-/// Worker turns preserve quality-and-recency-first failover regardless of
-/// whether the primary model carries the `"cheap"` catalog capability tag.
-fn fallback_prefers_cheap_fast(attempt_config: &Map<String, Value>) -> bool {
+/// True when this attempt is a delegated background Worker (`_delegatedWorkerScope`
+/// or `sessionRole == "task_worker_l2"`).
+fn is_delegated_worker_attempt(attempt_config: &Map<String, Value>) -> bool {
+    attempt_config
+        .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+        .is_some()
+        || attempt_config
+            .get("sessionRole")
+            .or_else(|| attempt_config.get("session_role"))
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.eq_ignore_ascii_case("task_worker_l2"))
+}
+
+/// True when this attempt is the Router Watchdog monitor session.
+fn is_watchdog_attempt(attempt_config: &Map<String, Value>) -> bool {
     attempt_config
         .get("_routerWatchdog")
         .and_then(Value::as_bool)
         .unwrap_or(false)
         || attempt_config
-            .get("workClass")
-            .or_else(|| attempt_config.get("work_class"))
+            .get("sessionRole")
+            .or_else(|| attempt_config.get("session_role"))
             .and_then(Value::as_str)
-            .is_some_and(|wc| wc.eq_ignore_ascii_case("bulk_free"))
+            .is_some_and(|r| r.eq_ignore_ascii_case("watchdog"))
+}
+
+fn attempt_work_class(attempt_config: &Map<String, Value>) -> Option<&str> {
+    attempt_config
+        .get("workClass")
+        .or_else(|| attempt_config.get("work_class"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Whether automatic fallback compilation for this turn should optimize for
+/// lowest unit price ahead of model quality/recency. Watchdog, `bulk_free`,
+/// and `local_private` workloads opt into cheapest-first ranking; interactive
+/// chat and Coordinators preserve quality-and-recency-first failover even when
+/// the primary model carries the `"cheap"` catalog capability tag.
+fn fallback_prefers_cheap_fast(attempt_config: &Map<String, Value>) -> bool {
+    is_watchdog_attempt(attempt_config)
+        || attempt_work_class(attempt_config).is_some_and(|wc| {
+            wc.eq_ignore_ascii_case("bulk_free") || wc.eq_ignore_ascii_case("local_private")
+        })
+}
+
+/// Resolve a model's factual input-weighted market price (`0.85*in + 0.15*out`
+/// USD/1M), normalizing `$0` subscription overrides to positive `list_pricing`
+/// or the static pricing table (`cost::lookup_model_pricing`) so flagship
+/// subscriptions (e.g. `oauth_codex` `gpt-6.3-astra`) never masquerade as free.
+fn resolve_model_market_weighted_price(
+    compiled_auth: &tofu_model_routing::selection::CompiledAuthority,
+    model_id: &str,
+    creator_hint: Option<&str>,
+) -> Option<f64> {
+    let model_row = compiled_auth
+        .models
+        .iter()
+        .find(|(mref, _)| {
+            (mref.model_id == model_id || model_id.ends_with(&format!("/{}", mref.model_id)))
+                && creator_hint.is_none_or(|c| c == mref.creator_id)
+        })
+        .map(|(mref, val)| (mref, val.as_object()));
+    let mut best_positive: Option<f64> = None;
+    let mut saw_zero = false;
+    if let Some((mref, m_obj)) = model_row {
+        if let Some(offs) = compiled_auth.offerings_by_model.get(mref) {
+            for off in offs {
+                let Some(off_obj) = off.as_object() else {
+                    continue;
+                };
+                if off_obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
+                if let Some(p) = tofu_model_routing::capability_rank::extract_weighted_usd_price(
+                    Some(off_obj),
+                    m_obj,
+                ) {
+                    if p > 0.0 {
+                        best_positive = Some(best_positive.map_or(p, |prev| prev.min(p)));
+                    } else if off_obj.get("free_tier").and_then(Value::as_bool) == Some(true)
+                        || off_obj.get("service_tier").and_then(Value::as_str) == Some("free")
+                    {
+                        return Some(0.0);
+                    } else {
+                        saw_zero = true;
+                    }
+                }
+            }
+        }
+        if let Some(p) = best_positive {
+            return Some(p);
+        }
+        if let Some(p) =
+            tofu_model_routing::capability_rank::extract_weighted_usd_price(None, m_obj)
+        {
+            if p > 0.0 {
+                return Some(p);
+            }
+            saw_zero = true;
+        }
+    }
+    if let Some(pricing) = super::super::cost::lookup_model_pricing(model_id, None) {
+        let weighted = 0.85 * pricing.input_per_million + 0.15 * pricing.output_per_million;
+        if weighted > 0.0 {
+            return Some(weighted);
+        }
+    }
+    saw_zero.then_some(0.0)
+}
+
+fn model_has_cheap_capability(
+    compiled_auth: &tofu_model_routing::selection::CompiledAuthority,
+    model_id: &str,
+    creator_hint: Option<&str>,
+) -> bool {
+    let Some((mref, m_val)) = compiled_auth.models.iter().find(|(mref, _)| {
+        (mref.model_id == model_id || model_id.ends_with(&format!("/{}", mref.model_id)))
+            && creator_hint.is_none_or(|c| c == mref.creator_id)
+    }) else {
+        return false;
+    };
+    if m_val
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|c| c.as_str() == Some("cheap")))
+    {
+        return true;
+    }
+    compiled_auth
+        .offerings_by_model
+        .get(mref)
+        .is_some_and(|offs| {
+            offs.iter().any(|off| {
+                off.get("enabled").and_then(Value::as_bool) != Some(false)
+                    && (off.get("free_tier").and_then(Value::as_bool) == Some(true)
+                        || off.get("service_tier").and_then(Value::as_str) == Some("free")
+                        || off
+                            .get("capabilities")
+                            .and_then(Value::as_array)
+                            .is_some_and(|arr| arr.iter().any(|c| c.as_str() == Some("cheap"))))
+            })
+        })
+}
+
+/// Zero-hyperparameter unsolicited failover cost-tier ceiling for background
+/// fan-out workloads (delegated Workers on non-`deep_reasoning` work classes
+/// and the Router Watchdog). Prevents a quota exhaustion on cheap/bulk supply
+/// (e.g. `opencode_go` `deepseek-v4.1-flash-1214`) from silently promoting
+/// dozens of concurrent Workers onto a flagship subscription (`oauth_codex`
+/// `gpt-6.3-astra`), letting `execute_job`'s durable supply-recovery successor
+/// wait for the exact upstream reset instead.
+#[derive(Clone, Debug)]
+struct UnsolicitedFailoverCeiling {
+    local_only: bool,
+    max_market_price: Option<f64>,
+    require_cheap_or_free: bool,
+}
+
+impl UnsolicitedFailoverCeiling {
+    fn resolve(
+        attempt_config: &Map<String, Value>,
+        compiled_auth: &tofu_model_routing::selection::CompiledAuthority,
+        primary_model: &str,
+        creator_hint: Option<&str>,
+    ) -> Option<Self> {
+        let wc = attempt_work_class(attempt_config);
+        let is_local_private = wc.is_some_and(|w| w.eq_ignore_ascii_case("local_private"));
+        let is_bulk_free = wc.is_some_and(|w| w.eq_ignore_ascii_case("bulk_free"));
+        let is_deep_reasoning = wc.is_some_and(|w| w.eq_ignore_ascii_case("deep_reasoning"));
+        let is_watchdog = is_watchdog_attempt(attempt_config);
+        let is_worker = is_delegated_worker_attempt(attempt_config);
+        if !is_watchdog && !is_local_private && !(is_worker && !is_deep_reasoning) {
+            return None;
+        }
+        let primary_price =
+            resolve_model_market_weighted_price(compiled_auth, primary_model, creator_hint);
+        let primary_is_cheap =
+            model_has_cheap_capability(compiled_auth, primary_model, creator_hint);
+        Some(Self {
+            local_only: is_local_private,
+            max_market_price: primary_price.filter(|&p| p > 0.0),
+            require_cheap_or_free: is_watchdog
+                || is_bulk_free
+                || primary_is_cheap
+                || primary_price == Some(0.0),
+        })
+    }
+
+    fn admits_candidate(
+        &self,
+        cand_model_id: &str,
+        cand_provider_id: &str,
+        cand_protocol: &str,
+        cand_offering: Option<&Map<String, Value>>,
+        cand_model_obj: Option<&Map<String, Value>>,
+        cand_caps: &[String],
+    ) -> bool {
+        if self.local_only {
+            let base_url = cand_offering
+                .and_then(|o| o.get("base_url"))
+                .and_then(Value::as_str);
+            return cand_protocol.eq_ignore_ascii_case("local_serve")
+                || tofu_resource_fabric::supply::is_local_hosted_provider(
+                    cand_provider_id,
+                    base_url,
+                );
+        }
+        let cand_free_tier = cand_offering.is_some_and(|o| {
+            o.get("free_tier").and_then(Value::as_bool) == Some(true)
+                || o.get("service_tier").and_then(Value::as_str) == Some("free")
+        });
+        let cand_price = tofu_model_routing::capability_rank::extract_weighted_usd_price(
+            cand_offering,
+            cand_model_obj,
+        )
+        .filter(|&p| p > 0.0 || cand_free_tier)
+        .or_else(|| {
+            super::super::cost::lookup_model_pricing(cand_model_id, None)
+                .map(|p| 0.85 * p.input_per_million + 0.15 * p.output_per_million)
+                .filter(|&p| p > 0.0)
+        })
+        .or_else(|| {
+            tofu_model_routing::capability_rank::extract_weighted_usd_price(
+                cand_offering,
+                cand_model_obj,
+            )
+        });
+        let cand_is_cheap_or_free =
+            cand_free_tier || cand_price == Some(0.0) || cand_caps.iter().any(|c| c == "cheap");
+
+        if self.require_cheap_or_free {
+            // Cheap/bulk workers and Watchdog may cross-failover to any other
+            // cheap/free peer, or to a model priced at or below the primary;
+            // they must never silently escalate to a non-cheap flagship model.
+            if cand_is_cheap_or_free {
+                return true;
+            }
+            return match (self.max_market_price, cand_price) {
+                (Some(max_p), Some(cp)) => cp <= max_p,
+                _ => false,
+            };
+        }
+
+        if let Some(max_p) = self.max_market_price {
+            match cand_price {
+                Some(cp) if cp > max_p => return false,
+                None if !cand_is_cheap_or_free => return false,
+                _ => {}
+            }
+        }
+        true
+    }
 }
 
 /// Derive required media capabilities (`text`, plus `vision` / `video` when
@@ -2119,6 +2404,23 @@ pub(super) fn build_provider_with_routing_store_and_health(
                         });
                     if let Some(doc) = auth_doc {
                         context.model_routing_authority = Some(doc.clone());
+                        let startup_compiled =
+                            tofu_model_routing::selection::CompiledAuthority::from_normalized(
+                                doc.clone(),
+                            )
+                            .ok();
+                        let startup_ceiling = startup_compiled.as_ref().and_then(|auth| {
+                            UnsolicitedFailoverCeiling::resolve(
+                                attempt_config,
+                                auth,
+                                model,
+                                primary_lookup.creator_id.as_deref(),
+                            )
+                        });
+                        let startup_prefer_cheap = fallback_prefers_cheap_fast(attempt_config)
+                            || startup_ceiling
+                                .as_ref()
+                                .is_some_and(|c| c.require_cheap_or_free);
                         let mut fallbacks =
                             super::super::supply_broker::resolve_healthy_fallback_models(
                                 &resolver,
@@ -2128,11 +2430,54 @@ pub(super) fn build_provider_with_routing_store_and_health(
                                 model,
                                 "",
                                 fallback_model,
-                                false,
+                                startup_prefer_cheap,
                                 required_turn_media_capabilities(attempt_config),
                                 default_max_tokens,
                                 &ctx.circuit_breaker,
                             );
+                        if let (Some(ceiling), Some(auth)) =
+                            (startup_ceiling.as_ref(), startup_compiled.as_ref())
+                        {
+                            fallbacks.retain(|fb| {
+                                if fallback_model.is_some_and(|explicit| explicit == fb.model_id) {
+                                    return true;
+                                }
+                                let cand_model_entry = auth
+                                    .models
+                                    .iter()
+                                    .find(|(mref, _)| mref.model_id == fb.model_id);
+                                let cand_model_obj =
+                                    cand_model_entry.and_then(|(_, v)| v.as_object());
+                                let cand_offering = cand_model_entry
+                                    .and_then(|(mref, _)| auth.offerings_by_model.get(mref))
+                                    .and_then(|offs| {
+                                        offs.iter().find(|o| {
+                                            o.get("enabled").and_then(Value::as_bool) != Some(false)
+                                        })
+                                    })
+                                    .and_then(Value::as_object);
+                                let cand_caps: Vec<String> = cand_model_obj
+                                    .and_then(|m| m.get("capabilities"))
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(Value::as_str)
+                                            .map(str::to_owned)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let proto =
+                                    fb.targets.first().map(|t| t.protocol.name()).unwrap_or("");
+                                ceiling.admits_candidate(
+                                    &fb.model_id,
+                                    &fb.primary_provider_id,
+                                    proto,
+                                    cand_offering,
+                                    cand_model_obj,
+                                    &cand_caps,
+                                )
+                            });
+                        }
                         if context.reasoning_active {
                             fallbacks
                                 .sort_by_key(|f| usize::from(f.reasoning_supported != Some(true)));
@@ -2402,6 +2747,21 @@ pub(super) fn build_provider_with_routing_store_and_health(
             let mut grouped_windows: HashMap<String, u64> = HashMap::new();
             let mut grouped_reasoning: HashMap<String, bool> = HashMap::new();
             let required_capabilities = required_turn_media_capabilities(attempt_config);
+            // Interactive chat, Coordinators, and explicit `deep_reasoning`
+            // Workers preserve unrestricted failover (`None`). Delegated
+            // non-`deep_reasoning` Workers, `local_private`, and Watchdog
+            // enforce an objective market-price failover ceiling on BOTH
+            // inherited `fallbackModel` and catalog failover candidates so
+            // global `server_config.json` defaults or cheap-pool 429s never
+            // silently escalate background fan-out onto flagship subscriptions.
+            let failover_ceiling = compiled_auth_opt.as_ref().and_then(|compiled_auth| {
+                UnsolicitedFailoverCeiling::resolve(
+                    attempt_config,
+                    compiled_auth,
+                    &effective_model,
+                    primary_lookup.creator_id.as_deref(),
+                )
+            });
 
             // Resolve and filter explicit `fallback_model` lazily from the
             // revision-cached `CompiledAuthority` after hydrating
@@ -2445,6 +2805,36 @@ pub(super) fn build_provider_with_routing_store_and_health(
                                     dialect,
                                     &plan_subscription_ids,
                                 );
+                                if let Some(ref ceiling) = failover_ceiling {
+                                    let cand_caps: Vec<String> = cand
+                                        .model
+                                        .as_ref()
+                                        .and_then(|m| m.get("capabilities"))
+                                        .and_then(Value::as_array)
+                                        .filter(|arr| !arr.is_empty())
+                                        .or_else(|| {
+                                            cand.offering
+                                                .get("capabilities")
+                                                .and_then(Value::as_array)
+                                        })
+                                        .map(|arr| {
+                                            arr.iter()
+                                                .filter_map(Value::as_str)
+                                                .map(str::to_owned)
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    if !ceiling.admits_candidate(
+                                        fb,
+                                        &provider_id,
+                                        proto,
+                                        cand.offering.as_object(),
+                                        cand.model.as_ref().and_then(Value::as_object),
+                                        &cand_caps,
+                                    ) {
+                                        continue;
+                                    }
+                                }
                                 if ctx
                                     .circuit_breaker
                                     .state_for_target_for_owner(ctx.owner_user_id, &probe)
@@ -2518,13 +2908,14 @@ pub(super) fn build_provider_with_routing_store_and_health(
                             if !fb_probes.is_empty()
                                 && capabilities_satisfy_required(&fb_caps, &required_capabilities)
                             {
-                                let effective_fb_win =
-                                    fb_all_have_window.then_some(fb_window).flatten();
-                                if let Some(w) = effective_fb_win {
+                                // Record the fallback's exact context window in
+                                // `model_context_windows` without shrinking the
+                                // primary model's `context.window`: `session.rs`
+                                // dynamically reconfigures budget & ledger
+                                // `b_hist_tokens` whenever failover actually
+                                // switches models.
+                                if let Some(w) = fb_all_have_window.then_some(fb_window).flatten() {
                                     grouped_windows.insert(fb.to_owned(), w);
-                                    context.window = context.window.map(|a| a.min(w));
-                                } else {
-                                    context.window = None;
                                 }
                                 model_order.push(fb.to_owned());
                                 grouped_specs.insert(
@@ -2569,7 +2960,6 @@ pub(super) fn build_provider_with_routing_store_and_health(
                             if let Some(fb_win) = fb_window {
                                 context.model_context_windows.insert(fb.to_owned(), fb_win);
                             }
-                            context.window = context.window.zip(fb_window).map(|(a, b)| a.min(b));
                             let mut fb_targets: Vec<WireEndpointTarget> =
                                 admissible.into_iter().map(|(target, _)| target).collect();
                             if !primary_provider_id.is_empty() {
@@ -2596,13 +2986,10 @@ pub(super) fn build_provider_with_routing_store_and_health(
                                     .is_none_or(|c| c == mref.creator_id)
                         })
                         .cloned();
-                    // Only explicitly low-cost background workloads (watchdog or
-                    // `bulk_free`) should invert failover ranking to cheapest-first.
-                    // Main chat / Coordinator / standard Worker turns keep
-                    // quality-and-recency-first failover even when the primary
-                    // model carries the `"cheap"` catalog capability tag (e.g.
-                    // `deepseek-v4.1-flash-1214`, `gemini-4-carbon`, `gpt-6.1-sol`).
-                    let prefer_cheap_fast = fallback_prefers_cheap_fast(attempt_config);
+                    let prefer_cheap_fast = fallback_prefers_cheap_fast(attempt_config)
+                        || failover_ceiling
+                            .as_ref()
+                            .is_some_and(|c| c.require_cheap_or_free);
                     let failed_sel = tofu_model_routing::domain::NativeModelSelection {
                         model: primary_ref.clone(),
                         provider_offering: None,
@@ -2704,6 +3091,18 @@ pub(super) fn build_provider_with_routing_store_and_health(
                                 dialect,
                                 &plan_subscription_ids,
                             );
+                            if let Some(ref ceiling) = failover_ceiling {
+                                if !ceiling.admits_candidate(
+                                    cand_model_id,
+                                    &provider_id,
+                                    proto,
+                                    cand.offering.as_object(),
+                                    cand_model_obj.as_object(),
+                                    &cand_caps,
+                                ) {
+                                    continue;
+                                }
+                            }
                             if ctx
                                 .circuit_breaker
                                 .state_for_target_for_owner(ctx.owner_user_id, &probe)
@@ -4879,7 +5278,17 @@ mod attended_usage_tests {
             .map(|t| t.credential_id.as_str())
             .collect();
         assert_eq!(split_creds, vec!["cred-healthy"]);
-        assert_eq!(route_ctx_split.window, Some(64_000));
+        // Primary's 128K window is preserved at startup (no premature clamping
+        // to fallback's smaller 64K window); fallback's exact 64K window is
+        // tracked in `model_context_windows` for dynamic post-failover sizing.
+        assert_eq!(route_ctx_split.window, Some(128_000));
+        assert_eq!(
+            route_ctx_split
+                .model_context_windows
+                .get("model-fallback-split")
+                .copied(),
+            Some(64_000)
+        );
 
         drop(ctx_dead);
         drop(ctx_split);
@@ -6427,7 +6836,10 @@ pub(in crate::engine::serve) mod mock_storage_tests {
         let touched_w = Arc::clone(&touched);
         let mock = MockStorage::start("no-pid-live-registry", move |_req, _| {
             touched_w.store(true, Ordering::SeqCst);
-            MockReply::Err("unexpected", "live missing-PID attempt must not touch storage")
+            MockReply::Err(
+                "unexpected",
+                "live missing-PID attempt must not touch storage",
+            )
         });
         let _live_guard = mock
             .ctx()
@@ -6468,7 +6880,8 @@ pub(in crate::engine::serve) mod mock_storage_tests {
     }
 
     #[test]
-    fn recover_crashed_running_attempt_recovers_missing_pid_suspended_orphan_without_live_registry() {
+    fn recover_crashed_running_attempt_recovers_missing_pid_suspended_orphan_without_live_registry()
+    {
         // 缺PID + suspended + attempt running, no live registry, valid claim:
         // dead/orphaned attempt can be recovered (no in-process liveness proof).
         let saw_cause = Arc::new(Mutex::new(Option::<String>::None));
@@ -7552,5 +7965,180 @@ pub(in crate::engine::serve) mod mock_storage_tests {
         });
         let kept = sanitize_successor_config(caller.as_object().unwrap());
         assert!(kept.get("tools").is_some());
+    }
+
+    #[test]
+    fn unsolicited_failover_ceiling_blocks_worker_and_watchdog_flagship_escalation() {
+        let doc = json!({
+            "contract_version": crate::engine::provider_routing::MODEL_ROUTING_CONTRACT_VERSION,
+            "revision": 1,
+            "creators": [
+                {"creator_id": "deepseek", "name": "DeepSeek"},
+                {"creator_id": "moonshot", "name": "Moonshot"},
+                {"creator_id": "openai", "name": "OpenAI"}
+            ],
+            "models": [
+                {
+                    "creator_id": "deepseek",
+                    "model_id": "deepseek-v4.1-flash-1214",
+                    "capabilities": ["text", "cheap"],
+                    "list_pricing": {"input_per_million": 0.15, "output_per_million": 0.6}
+                },
+                {
+                    "creator_id": "moonshot",
+                    "model_id": "kimi-k3.2-flash",
+                    "capabilities": ["text", "cheap"],
+                    "list_pricing": {"input_per_million": 0.3, "output_per_million": 1.2}
+                },
+                {
+                    "creator_id": "openai",
+                    "model_id": "gpt-6.3-astra",
+                    "capabilities": ["text", "thinking"],
+                    "list_pricing": {"input_per_million": 8.0, "output_per_million": 40.0}
+                }
+            ],
+            "providers": [
+                {"provider_id": "opencode_go", "name": "OpenCode Go", "enabled": true},
+                {"provider_id": "oauth_codex", "name": "Codex", "enabled": true}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa-og", "provider_id": "opencode_go", "enabled": true},
+                {"provider_access_id": "pa-cx", "provider_id": "oauth_codex", "enabled": true}
+            ],
+            "connections": [],
+            "credentials": [],
+            "offerings": [],
+            "deployments": []
+        });
+        let compiled = tofu_model_routing::selection::CompiledAuthority::from_normalized(doc)
+            .expect("compile");
+
+        // Flagship subscription offering with `$0` actual_pricing override.
+        let codex_offering = json!({
+            "actual_pricing": {"input_per_million": 0.0, "output_per_million": 0.0},
+            "capabilities": ["text", "thinking"]
+        });
+        let astra_model = json!({
+            "model_id": "gpt-6.3-astra",
+            "capabilities": ["text", "thinking"],
+            "list_pricing": {"input_per_million": 8.0, "output_per_million": 40.0}
+        });
+        let kimi_offering = json!({
+            "actual_pricing": {"input_per_million": 0.0, "output_per_million": 0.0},
+            "capabilities": ["text", "cheap"]
+        });
+        let kimi_model = json!({
+            "model_id": "kimi-k3.2-flash",
+            "capabilities": ["text", "cheap"],
+            "list_pricing": {"input_per_million": 0.3, "output_per_million": 1.2}
+        });
+
+        // 1. Delegated worker (`task_worker_l2`, coding_impl) refuses flagship escalation
+        //    even when `oauth_codex` advertises `$0` actual_pricing, while admitting cheap peers.
+        let worker_cfg = json!({
+            "sessionRole": "task_worker_l2",
+            "workClass": "coding_impl",
+            "_delegatedWorkerScope": {"project_path": "/tmp/p"}
+        });
+        let worker_ceiling = UnsolicitedFailoverCeiling::resolve(
+            worker_cfg.as_object().unwrap(),
+            &compiled,
+            "deepseek-v4.1-flash-1214",
+            Some("deepseek"),
+        )
+        .expect("delegated non-deep worker must carry a failover ceiling");
+        assert!(
+            !worker_ceiling.admits_candidate(
+                "gpt-6.3-astra",
+                "oauth_codex",
+                "responses",
+                codex_offering.as_object(),
+                astra_model.as_object(),
+                &["text".into(), "thinking".into()],
+            ),
+            "delegated cheap worker must NEVER silently escalate to $0-subscription gpt-6.3-astra"
+        );
+        assert!(worker_ceiling.admits_candidate(
+            "kimi-k3.2-flash",
+            "opencode_go",
+            "openai",
+            kimi_offering.as_object(),
+            kimi_model.as_object(),
+            &["text".into(), "cheap".into()],
+        ));
+
+        // 2. Watchdog refuses flagship escalation and admits cheap peers.
+        let wd_cfg = json!({"sessionRole": "watchdog"});
+        let wd_ceiling = UnsolicitedFailoverCeiling::resolve(
+            wd_cfg.as_object().unwrap(),
+            &compiled,
+            "deepseek-v4.1-flash-1214",
+            Some("deepseek"),
+        )
+        .expect("watchdog must carry a failover ceiling");
+        assert!(!wd_ceiling.admits_candidate(
+            "gpt-6.3-astra",
+            "oauth_codex",
+            "responses",
+            codex_offering.as_object(),
+            astra_model.as_object(),
+            &["text".into(), "thinking".into()],
+        ));
+        assert!(wd_ceiling.admits_candidate(
+            "kimi-k3.2-flash",
+            "opencode_go",
+            "openai",
+            kimi_offering.as_object(),
+            kimi_model.as_object(),
+            &["text".into(), "cheap".into()],
+        ));
+
+        // 3. `local_private` only admits local-hosted endpoints.
+        let priv_cfg = json!({"workClass": "local_private"});
+        let priv_ceiling = UnsolicitedFailoverCeiling::resolve(
+            priv_cfg.as_object().unwrap(),
+            &compiled,
+            "qwen2.5-7b-instruct",
+            None,
+        )
+        .expect("local_private must carry a failover ceiling");
+        assert!(!priv_ceiling.admits_candidate(
+            "kimi-k3.2-flash",
+            "opencode_go",
+            "openai",
+            kimi_offering.as_object(),
+            kimi_model.as_object(),
+            &["text".into(), "cheap".into()],
+        ));
+        assert!(priv_ceiling.admits_candidate(
+            "qwen2.5-14b-instruct",
+            "auto_ollama",
+            "openai",
+            None,
+            None,
+            &["text".into()],
+        ));
+
+        // 4. Interactive chat, Coordinator, and explicit `deep_reasoning` worker stay unrestricted.
+        for cfg in [
+            json!({"chatMode": "chat"}),
+            json!({"sessionRole": "project_coordinator_l1"}),
+            json!({
+                "sessionRole": "task_worker_l2",
+                "workClass": "deep_reasoning",
+                "_delegatedWorkerScope": {"project_path": "/tmp/p"}
+            }),
+        ] {
+            assert!(
+                UnsolicitedFailoverCeiling::resolve(
+                    cfg.as_object().unwrap(),
+                    &compiled,
+                    "deepseek-v4.1-flash-1214",
+                    Some("deepseek"),
+                )
+                .is_none(),
+                "unexpected ceiling for {cfg}"
+            );
+        }
     }
 }

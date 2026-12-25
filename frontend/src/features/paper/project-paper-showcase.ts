@@ -27,6 +27,7 @@ import {
   getCachedPaperProjects,
   getCachedPdfThumbnail,
   getCachedProjectPaperOverview,
+  manuscriptPdfRevision,
   recordPaperSubmissionOverride,
   renderPdfCoverThumbnail,
   resolvePaperAssetUrl,
@@ -483,7 +484,7 @@ export function createProjectPaperShowcase(
     });
 
     const coverStage = el('div', 'pps-cover-stage', coverBtn);
-    const coverRevision = `${ms.compiled_at_ms ?? ''}:${ms.page_count}:${ms.check_health.paper_hash ?? ''}:${ms.pdf_is_stale ? 'stale' : 'fresh'}`;
+    const coverRevision = manuscriptPdfRevision(ms);
     const cachedThumb = resolvedPdf ? getCachedPdfThumbnail(resolvedPdf, coverRevision) : null;
     if (cachedThumb) {
       const img = el('img', 'pps-cover-img', coverStage);
@@ -718,6 +719,7 @@ export function createProjectPaperShowcase(
     strip.setAttribute('role', 'group');
     strip.setAttribute('aria-label', t('paper.showcase.figureStripLabel'));
     const lazy = createLazyVisibilityTrigger(signal);
+    const revision = manuscriptPdfRevision(ms);
 
     for (const fig of figures) {
       const label = t('paper.fastRead.figureLabel', { index: fig.index });
@@ -732,6 +734,7 @@ export function createProjectPaperShowcase(
         widthPx: 200,
         compact: true,
         signal,
+        revision,
         imageClassName: 'pps-fig-thumb-img',
         onObserve: (node, start) => lazy.observe(node, start),
       });

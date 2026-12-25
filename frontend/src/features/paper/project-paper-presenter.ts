@@ -728,6 +728,7 @@ export function mountVisualAssetPreview(
     compact?: boolean;
     eager?: boolean;
     signal?: AbortSignal;
+    revision?: string | number | null;
     observer?: IntersectionObserver | null;
     imageClassName?: string;
     onObserve?: (el: HTMLElement, start: () => void) => void;
@@ -760,7 +761,7 @@ export function mountVisualAssetPreview(
   }
 
   if (isPdfAssetUrl(resolved)) {
-    const cached = getCachedPdfThumbnail(resolved);
+    const cached = getCachedPdfThumbnail(resolved, options.revision);
     if (cached) {
       showImg(cached, true);
       return;
@@ -769,7 +770,7 @@ export function mountVisualAssetPreview(
     const startRender = () => {
       if (options.signal?.aborted || !stage.isConnected) return;
       stage.dataset.previewState = 'loading';
-      void renderPdfCoverThumbnail(resolved, options.widthPx, options.signal).then(dataUrl => {
+      void renderPdfCoverThumbnail(resolved, options.widthPx, options.signal, options.revision).then(dataUrl => {
         if (options.signal?.aborted || !stage.isConnected) return;
         if (dataUrl) showImg(dataUrl, true);
         else stage.dataset.previewState = 'fallback';

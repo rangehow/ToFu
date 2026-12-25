@@ -7,6 +7,7 @@ pub mod deck_composer;
 pub mod export_helpers;
 pub mod export_pptx;
 pub mod figure_pptx;
+pub(crate) mod html_sanitize;
 pub mod import_pptx;
 pub mod layout_qa;
 pub mod material;

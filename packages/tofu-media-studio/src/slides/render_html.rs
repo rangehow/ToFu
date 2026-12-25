@@ -8,28 +8,21 @@ use std::f64::consts::PI;
 use std::sync::OnceLock;
 
 use super::components::expand_page_components;
+use super::html_sanitize::{
+    sanitize_css_border_style, sanitize_css_color, sanitize_css_media_url, sanitize_css_object_fit,
+    sanitize_css_text_align, sanitize_rich_html,
+};
 use super::pptd::{
     cell_content, chart_series_palette, element_backdrop_color, readable_text_colors,
     resolve_color, resolve_media, shared_value_max, table_rows, table_style, text_style,
     DEFAULT_HEIGHT, DEFAULT_WIDTH,
 };
-use super::richtext::{has_rich_markup, plain_paragraphs};
 
 pub const ARROWHEAD_LENGTH: f64 = 8.0;
 
 fn safe_font_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9 _-]+$").expect("valid regex"))
-}
-
-fn hex8_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^#[0-9a-fA-F]{8}$").expect("valid regex"))
-}
-
-fn token_in_style_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\$([A-Za-z0-9_-]+)").expect("valid regex"))
 }
 
 fn font_family_in_html_re() -> &'static Regex {
@@ -80,14 +73,7 @@ fn bounds_4(el: &Value) -> Option<[f64; 4]> {
 
 fn css_color(value: &Value, theme: &Value, default: &str) -> String {
     let v = resolve_color(value, theme, default);
-    if hex8_re().is_match(&v) {
-        let r = u8::from_str_radix(&v[1..3], 16).unwrap_or(0);
-        let g = u8::from_str_radix(&v[3..5], 16).unwrap_or(0);
-        let b = u8::from_str_radix(&v[5..7], 16).unwrap_or(0);
-        let a = u8::from_str_radix(&v[7..9], 16).unwrap_or(255) as f64 / 255.0;
-        return format!("rgba({r},{g},{b},{a:.3})");
-    }
-    v
+    sanitize_css_color(&v, default)
 }
 
 pub fn gradient_css(fill: &Value, theme: &Value) -> String {
@@ -129,11 +115,8 @@ fn fill_css(fill: &Value, theme: &Value, deck_root: &str) -> Result<String, Stri
         Some("image") => {
             let raw_src = py_str_or_empty(obj.get("src"));
             let src = resolve_media(deck_root, &Value::String(raw_src)).map_err(|e| e.message)?;
-            if src.starts_with("http") || src.starts_with("data:") {
-                Ok(format!("url(\"{src}\")"))
-            } else {
-                Ok(format!("url(\"file://{src}\")"))
-            }
+            let url = sanitize_css_media_url(&src)?;
+            Ok(format!("url(\"{}\")", html_escape(&url, true)))
         }
         _ => Ok(String::new()),
     }
@@ -144,11 +127,7 @@ fn background_css(fill: &Value, theme: &Value, deck_root: &str) -> Result<String
         if obj.get("type").and_then(Value::as_str) == Some("image") {
             let raw_src = py_str_or_empty(obj.get("src"));
             let src = resolve_media(deck_root, &Value::String(raw_src)).map_err(|e| e.message)?;
-            let url = if src.starts_with("http") || src.starts_with("data:") {
-                src
-            } else {
-                format!("file://{src}")
-            };
+            let url = sanitize_css_media_url(&src)?;
             let mode = obj
                 .get("fit")
                 .and_then(|f| f.get("mode"))
@@ -185,14 +164,16 @@ fn shadow_css(shadow: &Value, theme: &Value, is_text: bool) -> String {
     };
     let blur = val_f64(obj.get("blur").unwrap_or(&json!(0)), 0.0);
     let offset = obj.get("offset").and_then(Value::as_array);
-    let ox = offset
-        .and_then(|a| a.first())
-        .map(py_str)
-        .unwrap_or_else(|| "0".to_string());
-    let oy = offset
-        .and_then(|a| a.get(1))
-        .map(py_str)
-        .unwrap_or_else(|| "0".to_string());
+    let ox = py_float_str(
+        offset
+            .and_then(|a| a.first())
+            .map_or(0.0, |v| val_f64(v, 0.0)),
+    );
+    let oy = py_float_str(
+        offset
+            .and_then(|a| a.get(1))
+            .map_or(0.0, |v| val_f64(v, 0.0)),
+    );
     let color = css_color(
         obj.get("color").unwrap_or(&Value::Null),
         theme,
@@ -206,23 +187,8 @@ fn shadow_css(shadow: &Value, theme: &Value, is_text: bool) -> String {
     }
 }
 
-fn resolve_inline_tokens(text: &str, theme: &Value) -> String {
-    token_in_style_re()
-        .replace_all(text, |caps: &regex::Captures| {
-            let full = caps.get(0).map(|m| m.as_str()).unwrap_or_default();
-            resolve_color(&Value::String(full.to_string()), theme, full)
-        })
-        .into_owned()
-}
-
 pub fn rich_html(raw: &str, theme: &Value) -> String {
-    let resolved = resolve_inline_tokens(raw, theme);
-    if has_rich_markup(&resolved) {
-        return resolved;
-    }
-    plain_paragraphs(&resolved)
-        .map(|line| format!("<p>{}</p>", html_escape(line, true)))
-        .collect()
+    sanitize_rich_html(raw, theme)
 }
 
 fn lookup_canonical_font(raw: &str, font_map: &HashMap<String, String>) -> String {
@@ -286,7 +252,14 @@ fn text_div(
     let fs = val_f64(st.get("fontSize").unwrap_or(&json!(18)), 18.0);
     let fs_eff = if fs == 0.0 { 18.0 } else { fs };
     let lh_str = match st.get("lineHeight") {
-        Some(v) if val_truthy(v) => py_str(v),
+        Some(v) if val_truthy(v) => {
+            let lh = val_f64(v, 1.0);
+            if lh.is_finite() && lh > 0.0 {
+                py_float_str(lh)
+            } else {
+                "1".to_string()
+            }
+        }
         _ => "1".to_string(),
     };
     let mut style = vec![
@@ -563,11 +536,7 @@ fn svg_fill_defs(
         Some("image") => {
             let raw_src = py_str_or_empty(obj.get("src"));
             let src = resolve_media(deck_root, &Value::String(raw_src)).map_err(|e| e.message)?;
-            let href = if src.starts_with("http") || src.starts_with("data:") {
-                src
-            } else {
-                format!("file://{src}")
-            };
+            let href = sanitize_css_media_url(&src)?;
             Ok((
                 format!(
                     "<pattern id=\"{gid}\" width=\"100%\" height=\"100%\" patternContentUnits=\"objectBoundingBox\"><image href=\"{}\" width=\"1\" height=\"1\" preserveAspectRatio=\"xMidYMid slice\"/></pattern>",
@@ -590,14 +559,8 @@ fn shape_div(el: &Value, deck_root: &str, theme: &Value, idx: usize) -> Result<S
         .unwrap_or("rect");
     let (path, view_box) = if name == "custom" {
         let vb = el.get("viewBox").and_then(Value::as_array);
-        let vb0 = vb
-            .and_then(|a| a.first())
-            .map(py_str)
-            .unwrap_or_else(|| py_float_str(w));
-        let vb1 = vb
-            .and_then(|a| a.get(1))
-            .map(py_str)
-            .unwrap_or_else(|| py_float_str(h));
+        let vb0 = py_float_str(vb.and_then(|a| a.first()).map_or(w, |v| val_f64(v, w)));
+        let vb1 = py_float_str(vb.and_then(|a| a.get(1)).map_or(h, |v| val_f64(v, h)));
         (py_str_or_empty(el.get("path")), format!("0 0 {vb0} {vb1}"))
     } else {
         let adj: Option<Vec<f64>> = el
@@ -709,14 +672,8 @@ fn line_div(el: &Value, theme: &Value, idx: usize) -> Result<String, String> {
     let eid = html_escape(&py_str_or_empty(el.get("elementId")), true);
     let [x, y, w, h] = bounds_4(el).ok_or_else(|| "missing bounds".to_string())?;
     let vb = el.get("viewBox").and_then(Value::as_array);
-    let vb0 = vb
-        .and_then(|a| a.first())
-        .map(py_str)
-        .unwrap_or_else(|| py_float_str(w));
-    let vb1 = vb
-        .and_then(|a| a.get(1))
-        .map(py_str)
-        .unwrap_or_else(|| py_float_str(h));
+    let vb0 = py_float_str(vb.and_then(|a| a.first()).map_or(w, |v| val_f64(v, w)));
+    let vb1 = py_float_str(vb.and_then(|a| a.get(1)).map_or(h, |v| val_f64(v, h)));
     let mut pts = Vec::new();
     for tok in py_str_or_empty(el.get("points")).split_whitespace() {
         if let Some((a, b)) = tok.split_once(',') {
@@ -785,16 +742,13 @@ fn image_div(el: &Value, deck_root: &str, theme: &Value) -> Result<String, Strin
     let [x, y, w, h] = bounds_4(el).ok_or_else(|| "missing bounds".to_string())?;
     let raw_src = py_str_or_empty(el.get("src"));
     let src = resolve_media(deck_root, &Value::String(raw_src)).map_err(|e| e.message)?;
-    let url = if src.starts_with("http") || src.starts_with("data:") {
-        src
-    } else {
-        format!("file://{src}")
-    };
-    let fit = el
-        .get("fit")
-        .and_then(|f| f.get("mode"))
-        .and_then(Value::as_str)
-        .unwrap_or("cover");
+    let url = sanitize_css_media_url(&src)?;
+    let fit = sanitize_css_object_fit(
+        el.get("fit")
+            .and_then(|f| f.get("mode"))
+            .and_then(Value::as_str)
+            .unwrap_or("cover"),
+    );
     let mut vb = String::new();
     if let Some(crop) = el.get("crop").and_then(Value::as_object) {
         if !crop.is_empty() {
@@ -843,10 +797,12 @@ fn image_div(el: &Value, deck_root: &str, theme: &Value) -> Result<String, Strin
     if let Some(border) = el.get("border").and_then(Value::as_object) {
         if !border.is_empty() {
             let bw = py_float_str(val_f64(border.get("width").unwrap_or(&json!(1)), 1.0));
-            let bs = border
-                .get("style")
-                .and_then(Value::as_str)
-                .unwrap_or("solid");
+            let bs = sanitize_css_border_style(
+                border
+                    .get("style")
+                    .and_then(Value::as_str)
+                    .unwrap_or("solid"),
+            );
             let bc = css_color(border.get("color").unwrap_or(&Value::Null), theme, "#000");
             style.push(format!("border:{bw}px {bs} {bc}"));
         }
@@ -1108,15 +1064,23 @@ fn table_div(el: &Value, deck_root: &str, theme: &Value) -> Result<String, Strin
             let st = cell_style(cell, ri, ci, n_rows, n_cols, &tstyle, theme);
             let fs_val = val_f64(st.get("fontSize").unwrap_or(&json!(14)), 14.0);
             let fs = if fs_val == 0.0 { 14.0 } else { fs_val };
-            let align0 = st
-                .get("align")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(Value::as_str)
-                .unwrap_or("center");
+            let align0 = sanitize_css_text_align(
+                st.get("align")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                    .unwrap_or("center"),
+            );
             let rh_i = rh.get(ri).copied().unwrap_or(0.0);
             let lh_str = match st.get("lineHeight") {
-                Some(v) if val_truthy(v) => py_str(v),
+                Some(v) if val_truthy(v) => {
+                    let lh = val_f64(v, 1.2);
+                    if lh.is_finite() && lh > 0.0 {
+                        py_float_str(lh)
+                    } else {
+                        "1.2".to_string()
+                    }
+                }
                 _ => "1.2".to_string(),
             };
             let mut css = vec![
@@ -1154,7 +1118,9 @@ fn table_div(el: &Value, deck_root: &str, theme: &Value) -> Result<String, Strin
                 Some(Value::String(s)) if s == "null" => {}
                 Some(Value::Object(b)) => {
                     let bw = py_float_str(val_f64(b.get("width").unwrap_or(&json!(1)), 1.0));
-                    let bs = b.get("style").and_then(Value::as_str).unwrap_or("solid");
+                    let bs = sanitize_css_border_style(
+                        b.get("style").and_then(Value::as_str).unwrap_or("solid"),
+                    );
                     let bc = css_color(b.get("color").unwrap_or(&Value::Null), theme, "#000");
                     css.push(format!("border:{bw}px {bs} {bc}"));
                 }
@@ -1170,7 +1136,9 @@ fn table_div(el: &Value, deck_root: &str, theme: &Value) -> Result<String, Strin
                         if let Some(b) = side_val.as_object() {
                             let bw =
                                 py_float_str(val_f64(b.get("width").unwrap_or(&json!(1)), 1.0));
-                            let bs = b.get("style").and_then(Value::as_str).unwrap_or("solid");
+                            let bs = sanitize_css_border_style(
+                                b.get("style").and_then(Value::as_str).unwrap_or("solid"),
+                            );
                             let bc =
                                 css_color(b.get("color").unwrap_or(&Value::Null), theme, "#000");
                             css.push(format!("border-{side_name}:{bw}px {bs} {bc}"));
@@ -1182,7 +1150,7 @@ fn table_div(el: &Value, deck_root: &str, theme: &Value) -> Result<String, Strin
             let cc = cell_content(cell);
             if let Some(align) = cc.get("align").and_then(Value::as_array) {
                 if let Some(a0) = align.first().and_then(Value::as_str) {
-                    css.push(format!("text-align:{a0}"));
+                    css.push(format!("text-align:{}", sanitize_css_text_align(a0)));
                 }
             }
             let rs = cell
@@ -1268,8 +1236,13 @@ fn chart_div(
         return Ok(String::new());
     }
     let opts = el.get("options").unwrap_or(&Value::Null);
-    let pal = chart_series_palette(theme, backdrop);
-    let (ink, muted) = readable_text_colors(theme, backdrop);
+    let pal: Vec<String> = chart_series_palette(theme, backdrop)
+        .into_iter()
+        .map(|c| sanitize_css_color(&c, "#16283C"))
+        .collect();
+    let (raw_ink, raw_muted) = readable_text_colors(theme, backdrop);
+    let ink = sanitize_css_color(&raw_ink, "#1B2430");
+    let muted = sanitize_css_color(&raw_muted, "#6B7280");
     let hair = css_color(&json!("$hairline"), theme, "#D8D5CE");
     let colors: Vec<String> = series
         .iter()
@@ -1801,168 +1774,5 @@ a {{ color:inherit; }}\n\
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preview_preserves_blank_paragraphs() {
-        assert_eq!(rich_html("A\n\nB", &Value::Null), "<p>A</p><p></p><p>B</p>");
-        assert_eq!(
-            rich_html("\r\nA & B\r\n  \r\n\r\n", &Value::Null),
-            "<p></p><p>A &amp; B</p><p>  </p><p></p><p></p>"
-        );
-        let rich = "<ul><li>One<br/>continued</li><li>Two</li></ul>\n<p></p><p>• Three</p>";
-        assert_eq!(rich_html(rich, &Value::Null), rich);
-
-        let page = json!({"elements": [
-            {"elementId": "box", "elementType": "text", "bounds": [0, 0, 200, 40],
-             "content": {"text": "A\n\nB", "fontSize": 20, "fit": "shrink"}},
-            {"elementId": "grid", "elementType": "table", "bounds": [0, 80, 200, 80],
-             "rows": [[{"text": "<p>A</p><p></p><p>B</p>"}]]}
-        ]});
-        let rendered = render_page_html(320, 200, "", &Value::Null, &page, &HashMap::new(), "", "");
-        let html = rendered["html"].as_str().unwrap();
-        assert!(html.contains("min-block-size:1lh"));
-        assert_eq!(html.matches("<p>A</p><p></p><p>B</p>").count(), 2);
-    }
-
-    #[test]
-    fn rich_html_escapes_plain_text_xss_and_resolves_theme_tokens() {
-        let theme = json!({"colors": {"accent": "#C0652B"}});
-
-        // Plain text with script payload has no allowed rich markup -> escaped safely.
-        let escaped = rich_html("<script>alert(\"xss\")</script>\nLine & 2", &theme);
-        assert_eq!(
-            escaped,
-            "<p>&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;</p><p>Line &amp; 2</p>"
-        );
-
-        // Rich markup preserves allowed tags and resolves $accent token inline.
-        let rich = rich_html(
-            "<p>Gain <span style=\"color:$accent\">+12%</span></p>",
-            &theme,
-        );
-        assert_eq!(
-            rich,
-            "<p>Gain <span style=\"color:#C0652B\">+12%</span></p>"
-        );
-    }
-
-    #[test]
-    fn css_hygiene_rejects_injected_font_names_and_formats_gradients_cleanly() {
-        let font_map = HashMap::from([("Inter".to_string(), "InterDisplay".to_string())]);
-        assert_eq!(lookup_canonical_font("Inter", &font_map), "InterDisplay");
-        // CSS injection attempt falls back to MiSans.
-        assert_eq!(
-            lookup_canonical_font("Arial'; background:url(evil)", &font_map),
-            "MiSans"
-        );
-
-        let theme = json!({"colors": {"primary": "#16283C", "accent": "#C0652B80"}});
-        let grad = gradient_css(
-            &json!({
-                "gradientType": "linear",
-                "angle": 45,
-                "stops": [
-                    {"color": "$primary", "position": 0.0},
-                    {"color": "$accent", "position": 1.0}
-                ]
-            }),
-            &theme,
-        );
-        assert_eq!(
-            grad,
-            "linear-gradient(135.0deg, #16283C 0.0%, rgba(192,101,43,0.502) 100.0%)"
-        );
-
-        let radial = gradient_css(
-            &json!({"gradientType": "radial", "stops": [{"color": "#000000", "position": 0.5}]}),
-            &theme,
-        );
-        assert_eq!(radial, "radial-gradient(circle, #000000 50.0%)");
-    }
-
-    #[test]
-    fn collect_raw_families_and_render_page_html_handle_elements_and_refuse_media_escape() {
-        let deck = json!({
-            "theme": {
-                "colors": {"bg": "#FFFFFF", "ink": "#111111"},
-                "textStyles": {
-                    "title": {"fontFamily": "Source Han Sans"},
-                    "evil": {"fontFamily": "Bad\"; } body { display:none"}
-                }
-            },
-            "pages": [{
-                "elements": [
-                    {
-                        "elementId": "t1",
-                        "elementType": "text",
-                        "bounds": [40, 40, 500, 80],
-                        "content": {
-                            "text": "<p><span style=\"font-family:'JetBrains Mono'\">x</span></p>",
-                            "fontFamily": {"ea": "Noto Sans SC", "latin": "Inter"}
-                        }
-                    }
-                ]
-            }]
-        });
-        let families = collect_raw_families(&deck);
-        assert_eq!(
-            families,
-            vec![
-                "JetBrains Mono",
-                "MiSans",
-                "Noto Sans SC",
-                "Source Han Sans"
-            ]
-        );
-
-        let page = json!({
-            "background": {"type": "solid", "color": "$bg"},
-            "elements": [
-                {
-                    "elementId": "txt\"<x>",
-                    "elementType": "text",
-                    "bounds": [40, 40, 400, 60],
-                    "content": {"text": "Safe <img src=x onerror=alert(1)>"}
-                },
-                {
-                    "elementId": "bad-img",
-                    "elementType": "image",
-                    "bounds": [40, 120, 200, 200],
-                    "src": "../../etc/passwd"
-                }
-            ]
-        });
-        let deck_root = std::env::temp_dir().to_string_lossy().to_string();
-        let rendered = render_page_html(
-            1280,
-            720,
-            &deck_root,
-            &deck["theme"],
-            &page,
-            &HashMap::new(),
-            "MiSans",
-            "",
-        );
-        let html = rendered["html"].as_str().expect("html");
-        assert!(
-            html.contains("data-element-id=\"txt&quot;&lt;x&gt;\""),
-            "{html}"
-        );
-        assert!(
-            html.contains("&lt;img src=x onerror=alert(1)&gt;"),
-            "{html}"
-        );
-        assert!(!html.contains("<img src=x onerror=alert(1)>"), "{html}");
-        let warnings = rendered["warnings"].as_array().expect("warnings");
-        assert_eq!(warnings.len(), 1);
-        assert!(
-            warnings[0]
-                .as_str()
-                .unwrap()
-                .contains("escapes the deck directory"),
-            "{warnings:?}"
-        );
-    }
-}
+#[path = "render_html_tests.rs"]
+mod tests;

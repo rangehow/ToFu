@@ -122,3 +122,28 @@ fn keeps_old_records_and_refuses_to_invent_a_terminal_for_abandoned_work() {
     );
     assert_eq!(legacy.manifest(), manifest);
 }
+
+#[test]
+fn write_manifest_succeeds_even_with_stale_dot_job_tmp_file_present() {
+    let film = Film::new();
+    // Simulate a crashed process that left behind the legacy fixed `.job.json.tmp` file.
+    let stale_tmp = film.0.join(".job.json.tmp");
+    write_file(&stale_tmp, b"stale crash remnant").unwrap();
+
+    // Subsequent write_manifest and settle_film_failure must succeed without locking out!
+    let mut updated = film.manifest();
+    updated["state"] = json!("running");
+    updated["note"] = json!("recovered");
+    write_manifest(&film.0, &updated).expect("write_manifest must use unique temp path");
+    assert_eq!(film.manifest()["note"], "recovered");
+
+    assert!(settle_film_failure(&film.0, 23, "17", false)
+        .expect("settle_film_failure must succeed despite stale .job.json.tmp")
+        .is_none());
+    assert_eq!(film.manifest()["state"], "error");
+    assert_eq!(
+        fs::read(&stale_tmp).unwrap(),
+        b"stale crash remnant",
+        "pre-existing unrelated file must not be clobbered"
+    );
+}

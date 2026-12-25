@@ -7,14 +7,14 @@ use reqwest::header::{
 use reqwest::Method;
 
 use crate::passages::select_relevant_passages;
-use crate::pyurl;
 use crate::readability::{decode_html_bytes, extract_readable_document, parse_charset_from_ct};
 use crate::safety::{
-    check_url_fetchable_async, is_text_asset_ct, looks_like_text_asset, normalize_code_hosting_url,
+    check_url_fetchable_async, check_url_host_safe_async, is_text_asset_ct, looks_like_text_asset,
+    normalize_code_hosting_url, parse_http_url_strict, validate_url_authority_and_controls,
 };
 
 use super::config::*;
-use super::SearchRuntime;
+use super::{SearchRuntime, SsrfBlockedError};
 
 /// A loopback HTTP proxy is the local network authority: it resolves the
 /// destination hostname inside the tunnel. Resolving it first on this host is
@@ -22,6 +22,10 @@ use super::SearchRuntime;
 /// `en.wikipedia.org` returns NXDOMAIN while the proxy reaches it). Remote
 /// proxies keep the local preflight so a proxy cannot be used to reach a
 /// private address chosen by the model.
+///
+/// Note: literal private/loopback/link-local/metadata IPs and reserved local
+/// hostnames (`localhost`, `.local`, `.internal`, etc.) are STILL rejected
+/// unconditionally even when this returns `true`.
 pub(super) fn loopback_proxy_resolves_dns(proxy_url: Option<&str>) -> bool {
     proxy_url
         .and_then(|value| reqwest::Url::parse(value).ok())
@@ -32,6 +36,119 @@ pub(super) fn loopback_proxy_resolves_dns(proxy_url: Option<&str>) -> bool {
                 "127.0.0.1" | "localhost" | "::1"
             )
         })
+}
+
+pub(super) fn is_sensitive_header(name: &str, value: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "api-key"
+            | "x-auth-token"
+            | "x-access-token"
+            | "x-csrf-token"
+            | "x-xsrf-token"
+            | "x-session-token"
+            | "x-secret"
+            | "x-client-secret"
+            | "x-github-token"
+            | "x-gitlab-token"
+            | "private-token"
+            | "ocp-apim-subscription-key"
+            | "x-flyai-sign"
+    ) {
+        return true;
+    }
+    if lower.contains("auth")
+        || lower.contains("cookie")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("api_key")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("credential")
+        || lower.contains("session")
+        || lower.contains("signature")
+    {
+        return true;
+    }
+    let val_lower = value.trim().to_ascii_lowercase();
+    val_lower.starts_with("bearer ") || val_lower.starts_with("basic ")
+}
+
+pub(super) fn should_strip_sensitive_headers_on_redirect(
+    from: &reqwest::Url,
+    to: &reqwest::Url,
+) -> bool {
+    from.origin() != to.origin() || (from.scheme() == "https" && to.scheme() != "https")
+}
+
+pub(super) fn build_request_headers(
+    user_agent: &str,
+    custom_headers: &[(String, String)],
+    extra_headers: &[(String, String)],
+    strip_sensitive: bool,
+) -> HeaderMap {
+    let mut hdrs = HeaderMap::new();
+    if let Ok(ua) = HeaderValue::from_str(user_agent) {
+        hdrs.insert(USER_AGENT, ua);
+    }
+    hdrs.insert(
+        ACCEPT,
+        HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+    );
+    hdrs.insert(
+        ACCEPT_LANGUAGE,
+        HeaderValue::from_static("en-US,en;q=0.9,zh-CN;q=0.8"),
+    );
+    for (k, v) in custom_headers {
+        if strip_sensitive && is_sensitive_header(k, v) {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            hdrs.insert(hn, hv);
+        }
+    }
+    for (k, v) in extra_headers {
+        if strip_sensitive && is_sensitive_header(k, v) {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            hdrs.insert(hn, hv);
+        }
+    }
+    hdrs
+}
+
+fn is_ssrf_blocked_error(err: &dyn std::error::Error) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = err.source();
+    while let Some(src) = cur {
+        if src.is::<SsrfBlockedError>() {
+            return true;
+        }
+        if let Some(io_err) = src.downcast_ref::<std::io::Error>() {
+            if io_err
+                .get_ref()
+                .is_some_and(|inner| inner.is::<SsrfBlockedError>())
+            {
+                return true;
+            }
+        }
+        cur = src.source();
+    }
+    false
 }
 
 fn redact_parsed_url(url: &reqwest::Url) -> String {
@@ -137,24 +254,25 @@ impl SearchRuntime {
         if !enforce_fetch_skip {
             policy.fetch_skip_domains.clear();
         }
+        let trust_proxy_dns = loopback_proxy_resolves_dns(self.config.proxy_url.as_deref());
+        let mut strip_sensitive_headers = false;
 
         for hop in 0..=MAX_REDIRECTS {
-            // Validate every hop against blocklist + SSRF guard BEFORE connecting!
-            if enforce_fetch_skip {
-                if let Err(refusal) = check_url_fetchable_async(
-                    &current_url,
-                    &policy,
-                    loopback_proxy_resolves_dns(self.config.proxy_url.as_deref()),
-                )
-                .await
+            // Validate every hop against blocklist + SSRF guard BEFORE connecting,
+            // parsing target URLs consistently with WHATWG `reqwest::Url`.
+            let parsed_url = if enforce_fetch_skip {
+                if let Err(refusal) =
+                    check_url_fetchable_async(&current_url, &policy, trust_proxy_dns).await
                 {
                     return Err((refusal.reason, refusal.detail));
                 }
+                parse_http_url_strict(&current_url)
+                    .map_err(|refusal| (refusal.reason, refusal.detail))?
             } else {
                 // Still enforce skip_domains + SSRF on API/provider calls.
                 let mut api_policy = policy.clone();
                 api_policy.fetch_skip_domains.clear();
-                let Ok(parsed) = pyurl::urlsplit(&current_url, "") else {
+                let Ok(parsed) = parse_http_url_strict(&current_url) else {
                     return Err((
                         "bad_url".into(),
                         format!(
@@ -163,17 +281,10 @@ impl SearchRuntime {
                         ),
                     ));
                 };
-                if !matches!(parsed.scheme.as_str(), "http" | "https") || parsed.netloc.is_empty() {
-                    return Err((
-                        "bad_url".into(),
-                        format!(
-                            "Invalid HTTP(S) URL: {}",
-                            redact_url_for_error(&current_url)
-                        ),
-                    ));
-                }
                 if let Some(entry) =
-                    crate::safety::blocked_url(&current_url, &api_policy.skip_domains)
+                    crate::safety::blocked_url(&current_url, &api_policy.skip_domains).or_else(
+                        || crate::safety::blocked_url(parsed.as_str(), &api_policy.skip_domains),
+                    )
                 {
                     return Err((
                         "skip_domain".into(),
@@ -186,60 +297,35 @@ impl SearchRuntime {
                         .searxng_url
                         .as_deref()
                         .and_then(|url| reqwest::Url::parse(url).ok())
-                        .zip(reqwest::Url::parse(&current_url).ok())
-                        .is_some_and(|(configured, requested)| {
-                            configured.origin() == requested.origin()
-                        });
+                        .is_some_and(|configured| configured.origin() == parsed.origin());
                 if api_policy.block_private_addresses
                     && !same_configured_metasearch
-                    && !loopback_proxy_resolves_dns(self.config.proxy_url.as_deref())
+                    && !check_url_host_safe_async(
+                        &parsed,
+                        &api_policy.allow_private_hosts,
+                        trust_proxy_dns,
+                    )
+                    .await
                 {
-                    let host = pyurl::hostname(&parsed.netloc).unwrap_or_default();
-                    if !crate::safety::check_host_safe_async(&host, &api_policy.allow_private_hosts)
-                        .await
-                    {
-                        return Err((
-                            "ssrf_blocked".into(),
-                            format!("Blocked by SSRF guard: unresolvable or private host '{host}'"),
-                        ));
-                    }
+                    let host = parsed.host_str().unwrap_or_default();
+                    return Err((
+                        "ssrf_blocked".into(),
+                        format!("Blocked by SSRF guard: unresolvable or private host '{host}'"),
+                    ));
                 }
-            }
+                parsed
+            };
 
-            let mut hdrs = HeaderMap::new();
-            if let Ok(ua) = HeaderValue::from_str(&self.config.user_agent) {
-                hdrs.insert(USER_AGENT, ua);
-            }
-            hdrs.insert(
-                ACCEPT,
-                HeaderValue::from_static(
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                ),
+            let hdrs = build_request_headers(
+                &self.config.user_agent,
+                &self.config.custom_headers,
+                extra_headers,
+                strip_sensitive_headers,
             );
-            hdrs.insert(
-                ACCEPT_LANGUAGE,
-                HeaderValue::from_static("en-US,en;q=0.9,zh-CN;q=0.8"),
-            );
-            for (k, v) in &self.config.custom_headers {
-                if let (Ok(hn), Ok(hv)) = (
-                    HeaderName::from_bytes(k.as_bytes()),
-                    HeaderValue::from_str(v),
-                ) {
-                    hdrs.insert(hn, hv);
-                }
-            }
-            for (k, v) in extra_headers {
-                if let (Ok(hn), Ok(hv)) = (
-                    HeaderName::from_bytes(k.as_bytes()),
-                    HeaderValue::from_str(v),
-                ) {
-                    hdrs.insert(hn, hv);
-                }
-            }
 
             let mut req = self
                 .client
-                .request(current_method.clone(), &current_url)
+                .request(current_method.clone(), parsed_url)
                 .headers(hdrs)
                 .timeout(timeout);
             if hop == 0 && !query_params.is_empty() {
@@ -257,6 +343,15 @@ impl SearchRuntime {
                 transport.send(request).await
             } else {
                 self.client.execute(request).await.map_err(|e| {
+                    if is_ssrf_blocked_error(&e) {
+                        return (
+                            "ssrf_blocked".to_string(),
+                            format!(
+                                "Blocked by SSRF guard ({})",
+                                redact_parsed_url(&request_url)
+                            ),
+                        );
+                    }
                     let (reason, label) = if e.is_timeout() {
                         ("timeout", "Request timed out")
                     } else if e.is_connect() {
@@ -285,15 +380,22 @@ impl SearchRuntime {
                         format!("HTTP {status} without Location header"),
                     ));
                 };
+                let loc_trimmed = loc.trim();
+                if validate_url_authority_and_controls(loc_trimmed).is_err() {
+                    return Err(("bad_url".into(), "Invalid redirect target.".into()));
+                }
                 let next = request_url
-                    .join(loc.trim())
+                    .join(loc_trimmed)
                     .map_err(|_| ("bad_url".into(), "Invalid redirect target.".into()))?;
-                if self.transport.is_some() && request_url.origin() != next.origin() {
-                    return Err((
-                        "redirect_refused".into(),
-                        "Cross-origin redirect refused for a provider or credentialed request."
-                            .into(),
-                    ));
+                if should_strip_sensitive_headers_on_redirect(&request_url, &next) {
+                    strip_sensitive_headers = true;
+                    if self.transport.is_some() {
+                        return Err((
+                            "redirect_refused".into(),
+                            "Cross-origin redirect refused for a provider or credentialed request."
+                                .into(),
+                        ));
+                    }
                 }
                 current_url = next.to_string();
                 if matches!(status, 301..=303) && current_method == Method::POST {

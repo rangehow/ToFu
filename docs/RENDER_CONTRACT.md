@@ -78,6 +78,12 @@ Check evidence belongs to the individual call, not a Turn-wide verdict in the
 header, file summary or footer. Unchecked edits retain the verification action.
 The footer reports confirmed reasoning depth only; a request is not proof of use.
 
+Command rows render only recorded command evidence: native live/history
+arguments or a recoverable display query. When an ACP history/live round carries
+only a prompt-only title (`$`) or a serialized argument preview, the row shows
+an explicit unavailable-details note instead of a bare `$` prompt or raw
+argument JSON, and any recorded output stays visible.
+
 A routine `send_agent_message` row collapses to its first authored line.
 Failed and unconfirmed sends open by default, and the fold stays reader-owned
 across receipt repaints. Type ramp: 15px prose at 1.65, 14px tables, 13px rows

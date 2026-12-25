@@ -1242,4 +1242,110 @@ describe('Rust-to-Frontend Golden Streaming E2E Contract & Real DOM Suite', () =
       replay.cleanup();
     }
   });
+
+  it('real runtime renders explicit missing details for ACP live/history rounds without fabricating a $ prompt', () => {
+    const renderRound = (round: Record<string, unknown>, status: 'running' | 'completed'): string => {
+      const turn = {
+        turnId: 'turn-missing-details',
+        status,
+        attemptId: 'attempt-missing-details',
+        taskId: 'task-missing-details',
+        source: {
+          conversationId: 'conversation-missing-details',
+          projection: { toolRounds: [round] },
+          settlement: {},
+        },
+      };
+      const block = {
+        kind: 'tool',
+        blockId: round.toolCallId,
+        toolCallId: round.toolCallId,
+        name: round.toolName,
+        input: undefined,
+        result: undefined,
+        round,
+      };
+      return realToolRuntime.renderToolBlockHtml(block as never, turn as never);
+    };
+    const missingDetails = t('tool.detailsUnavailable');
+    const missingCommand = t('toolCommandExecution.commandUnavailable');
+
+    // ACP external runtime: history and live rounds carry only a prompt-only
+    // title (`$`) and no structured arguments. The row must say so plainly and
+    // keep any recorded output.
+    for (const status of ['running', 'completed'] as const) {
+      const acpRound = {
+        toolName: 'external_tool',
+        toolCallId: `ext-${status}`,
+        status: status === 'running' ? 'searching' : 'done',
+        query: '$',
+        roundNum: 1,
+        llmRound: 0,
+        ...(status === 'completed'
+          ? { toolContent: 'recorded ACP output', results: [{}] }
+          : {}),
+      };
+      const html = renderRound(acpRound, status);
+      expect(html).toContain(missingDetails);
+      expect(html).not.toMatch(/<span class="ptool-text">\$\s*<\/span>/);
+      if (status === 'completed') expect(html).toContain('recorded ACP output');
+    }
+
+    // Native command paths keep real recorded evidence across live and history.
+    const nativeLive = renderRound({
+      toolName: 'run_command',
+      toolCallId: 'native-live',
+      status: 'searching',
+      query: '$ echo live',
+      toolArgs: '{"command":"echo live"}',
+      roundNum: 1,
+      llmRound: 0,
+    }, 'running');
+    expect(nativeLive).toContain('$ echo live');
+    expect(nativeLive).not.toContain(missingCommand);
+
+    const nativeHistory = renderRound({
+      toolName: 'run_command',
+      toolCallId: 'native-history',
+      status: 'done',
+      query: '$ echo history',
+      toolArgs: '{"command":"echo history"}',
+      toolContent: 'history\n[exit code: 0]',
+      results: [{ exitCode: 0, output: 'history' }],
+      roundNum: 2,
+      llmRound: 1,
+    }, 'completed');
+    expect(nativeHistory).toContain('$ echo history');
+    expect(nativeHistory).not.toContain(missingCommand);
+
+    // ACP MCP-bridge command rounds carry a serialized ARGUMENT preview only.
+    const acpBridgeHistory = renderRound({
+      toolName: 'run_command',
+      toolCallId: 'tofu-mcp-1',
+      status: 'done',
+      query: '{"command":"ls -la"}',
+      toolContent: 'bridge output\n[exit code: 0]',
+      results: [{ exitCode: 0, output: 'bridge output' }],
+      roundNum: 3,
+      llmRound: 2,
+    }, 'completed');
+    expect(acpBridgeHistory).toContain(missingCommand);
+    expect(acpBridgeHistory).toContain('bridge output');
+    expect(acpBridgeHistory).not.toContain('&quot;command&quot;');
+    expect(acpBridgeHistory).not.toContain('$ {');
+
+    const missingNative = renderRound({
+      toolName: 'run_command',
+      toolCallId: 'native-missing',
+      status: 'done',
+      query: '$',
+      toolContent: 'still recorded output\n[exit code: 0]',
+      results: [{ exitCode: 0, output: 'still recorded output' }],
+      roundNum: 4,
+      llmRound: 3,
+    }, 'completed');
+    expect(missingNative).toContain(missingCommand);
+    expect(missingNative).toContain('still recorded output');
+    expect(missingNative).not.toMatch(/<code>\$\s*<\/code>/);
+  });
 });

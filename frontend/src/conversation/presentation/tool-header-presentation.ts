@@ -15,6 +15,7 @@ import type { Translator } from '../../i18n';
 import { renderToolArtifactHeaderHtml } from './tool-artifact-presentation';
 import { renderRepoMapHeaderHtml } from './tool-repo-map-presentation';
 import { toolEffectOutcome, toolEffectReturned } from './tool-effect-presentation';
+import { commandFromQuery, recordedCommandText, shellPromptOnly } from './tool-payload-values';
 import type { WriteGateRefusalPresentation } from './write-gate-refusal';
 
 type UnknownRecord = Readonly<Record<string, unknown>>;
@@ -187,11 +188,32 @@ function recoverReadFileQuery(round: UnknownRecord, singleFullPath: boolean): st
   return `Read ${order.length} file${order.length === 1 ? '' : 's'}: ${parts.join('; ')}${suffix}`;
 }
 
+/** Recorded command evidence from the tool's own arguments, if any. */
+function recordedCommandFromArgs(round: UnknownRecord): string {
+  let args: unknown = round.toolArgs;
+  if (typeof args === 'string') {
+    if (args.length > TOOL_HEADER_PRESENTATION_LIMITS.argumentsUnits) return '';
+    try { args = JSON.parse(args) as unknown; } catch { return ''; }
+  }
+  const fields = record(args);
+  return recordedCommandText(text(fields.command)) || recordedCommandText(text(fields.code));
+}
+
 /** Recognize the old producer's complete heading, never regex-edit a user path. */
-function queryText(roundValue: unknown): string {
+function queryText(roundValue: unknown, translate: Translator): string {
   const round = record(roundValue);
   const query = text(round.query);
   const name = text(round.toolName);
+  if (name === 'run_command' || name === 'code_exec') {
+    if (!commandFromQuery(query)) {
+      const argsCommand = recordedCommandFromArgs(round);
+      return argsCommand
+        ? `$ ${argsCommand}`
+        : translate('toolCommandExecution.commandUnavailable');
+    }
+  }
+  if (shellPromptOnly(query)) return translate('tool.detailsUnavailable');
+  if (name === 'external_tool' && !query.trim()) return translate('tool.detailsUnavailable');
   if ((name === 'read_file' && (!query || query === 'Read file'))
     || (name === 'read_files' && (!query || query === 'Read files (empty)'))) {
     const recovered = recoverReadFileQuery(round, name === 'read_file');
@@ -356,7 +378,7 @@ export function createToolHeaderPresentation(
   }
 
   return Object.freeze({
-    queryText,
+    queryText: (round: unknown) => queryText(round, translate),
     artifactHeaderHtml: (round: unknown) => renderToolArtifactHeaderHtml(round, translate),
     repoMapHeaderHtml: (round: unknown) => renderRepoMapHeaderHtml(round, translate),
     renderBadgeHtml,

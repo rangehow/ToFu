@@ -103,9 +103,12 @@ for tool in python3 python uv node npm git cargo rustc java docker nvidia-smi; d
   fi
 done
 if command -v nvidia-smi >/dev/null 2>&1; then
-  nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader,nounits 2>/dev/null | while IFS=, read -r gname gtot gfree; do
-    [ -n "$gname" ] && printf "gpu=%s|%s|%s\n" "$gname" "$gtot" "$gfree"
-  done
+  gpu_csv=$(nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader,nounits 2>/dev/null) || gpu_csv=
+  if [ -n "$gpu_csv" ]; then
+    printf "%s\n" "$gpu_csv" | while IFS=, read -r gname gtot gfree; do
+      [ -n "$gname" ] && printf "gpu=%s|%s|%s\n" "$gname" "$gtot" "$gfree"
+    done
+  fi
 fi
 index=0
 for encoded in "$@"; do
@@ -864,17 +867,19 @@ fn discover_registered(
         .map_err(|error| TransportError::Refused {
             detail: error.message,
         })?;
-    let time = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| TransportError::Refused {
-            detail: "System time unavailable".into(),
-        })?;
-    transport.discover_with_roots(
-        name,
-        time.as_secs_f64(),
-        crate::discovery::MANIFEST_TTL_SECONDS,
-        roots,
-    )
+    transport.discover_with_roots(name, None, crate::discovery::MANIFEST_TTL_SECONDS, roots)
+}
+
+fn parse_gpu_mib(raw: &str) -> Option<f64> {
+    let value = raw.trim().parse::<f64>().ok()?;
+    (value.is_finite() && value >= 0.0 && value <= u64::MAX as f64).then_some(value)
+}
+
+fn parse_gpu_total_mib(raw: &str) -> Option<u64> {
+    parse_gpu_mib(raw)
+        .filter(|mib| *mib > 0.0)
+        .map(|mib| mib.round() as u64)
+        .filter(|mib| *mib > 0)
 }
 
 /// Parse the key=value stdout emitted by `DISCOVER_SCRIPT` into a basic
@@ -898,10 +903,11 @@ pub fn parse_discovery_output(
     let mut cpu_cores: Option<u32> = None;
     let mut memory_gib: Option<f64> = None;
     let mut toolchains: BTreeMap<String, ToolchainFact> = BTreeMap::new();
-    let mut has_gpu = false;
-    let mut gpu_groups: BTreeMap<(String, u64), u32> = BTreeMap::new();
+    let mut gpu_groups: BTreeMap<(String, Option<u64>), u32> = BTreeMap::new();
     let mut total_free_vram_mib: f64 = 0.0;
-    let mut observed_free_vram = false;
+    let mut gpu_rows_present = false;
+    let mut free_vram_complete = true;
+    let mut saw_probe_fact = false;
 
     for raw_line in stdout.lines() {
         let line = raw_line.trim();
@@ -910,9 +916,20 @@ pub fn parse_discovery_output(
         };
         let value = value.trim();
         match key {
-            "os" if !value.is_empty() => platform = value.to_string(),
-            "arch" if !value.is_empty() => architecture = value.to_string(),
+            "os" => {
+                saw_probe_fact = true;
+                if !value.is_empty() {
+                    platform = value.to_string();
+                }
+            }
+            "arch" => {
+                saw_probe_fact = true;
+                if !value.is_empty() {
+                    architecture = value.to_string();
+                }
+            }
             "cpus" => {
+                saw_probe_fact = true;
                 if let Ok(n) = value.parse::<u32>() {
                     if n >= 1 {
                         cpu_cores = Some(n);
@@ -920,19 +937,21 @@ pub fn parse_discovery_output(
                 }
             }
             "mem_kb" => {
+                saw_probe_fact = true;
                 if let Ok(kb) = value.parse::<u64>() {
                     if kb > 0 {
                         memory_gib = Some(((kb as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0);
                     }
                 }
             }
-            "tool" if !value.is_empty() => {
+            "tool" => {
+                saw_probe_fact = true;
+                if value.is_empty() {
+                    continue;
+                }
                 let canonical = match value {
                     "python3" | "python" => "python",
-                    "nvidia-smi" => {
-                        has_gpu = true;
-                        "cuda"
-                    }
+                    "nvidia-smi" => "cuda",
                     other => other,
                 };
                 toolchains.insert(
@@ -943,55 +962,64 @@ pub fn parse_discovery_output(
                     },
                 );
             }
-            "gpu" if !value.is_empty() => {
-                let mut parts = value.splitn(3, '|');
-                let model = parts.next().unwrap_or("").trim().to_owned();
-                let tot_mib = parts
-                    .next()
-                    .and_then(|v| v.trim().parse::<f64>().ok())
-                    .map(|m| m.round() as u64)
-                    .unwrap_or(0);
-                if let Some(free_mib) = parts.next().and_then(|v| v.trim().parse::<f64>().ok()) {
-                    if free_mib.is_finite() && free_mib >= 0.0 {
-                        total_free_vram_mib += free_mib;
-                        observed_free_vram = true;
+            "gpu" => {
+                saw_probe_fact = true;
+                gpu_rows_present = true;
+                let mut row_complete = false;
+                let parts: Vec<&str> = value.split('|').collect();
+                if parts.len() == 3 {
+                    let model = parts[0].trim();
+                    if !model.is_empty() {
+                        let total_mib = parse_gpu_total_mib(parts[1]);
+                        let free_mib = parse_gpu_mib(parts[2])
+                            .filter(|free| total_mib.is_none_or(|total| *free <= total as f64));
+                        let has_evidence =
+                            total_mib.is_some() || free_mib.is_some_and(|free_mib| free_mib > 0.0);
+                        if has_evidence {
+                            *gpu_groups.entry((model.to_owned(), total_mib)).or_insert(0) += 1;
+                        }
+                        if has_evidence {
+                            if let Some(free_mib) = free_mib {
+                                total_free_vram_mib += free_mib;
+                                row_complete = true;
+                            }
+                        }
                     }
                 }
-                if !model.is_empty() {
-                    has_gpu = true;
-                    *gpu_groups.entry((model, tot_mib)).or_insert(0) += 1;
+                if !row_complete {
+                    free_vram_complete = false;
                 }
+            }
+            "storage" => {
+                saw_probe_fact = true;
             }
             _ => {}
         }
     }
+    if !saw_probe_fact {
+        return Err(FabricError::new(
+            codes::INVALID,
+            "SSH discovery output contained no recognizable probe facts",
+        ));
+    }
 
     let mut accelerators = Vec::new();
-    if !gpu_groups.is_empty() {
-        for ((model, mem_mib), count) in gpu_groups {
-            accelerators.push(AcceleratorFact {
-                kind: "gpu".into(),
-                model: Some(model),
-                count,
-                memory_gib_per_device: (mem_mib > 0)
-                    .then(|| ((mem_mib as f64 / 1024.0) * 10.0).round() / 10.0),
-            });
-        }
-    } else if has_gpu {
+    for ((model, mem_mib), count) in gpu_groups {
         accelerators.push(AcceleratorFact {
             kind: "gpu".into(),
-            model: None,
-            count: 1,
-            memory_gib_per_device: None,
+            model: Some(model),
+            count,
+            memory_gib_per_device: mem_mib.map(|mib| ((mib as f64 / 1024.0) * 10.0).round() / 10.0),
         });
     }
-    let dynamic_state = observed_free_vram.then(|| crate::discovery::DynamicState {
-        cpu_load_1m: None,
-        memory_available_gib: None,
-        accelerator_free_gib: Some(((total_free_vram_mib / 1024.0) * 10.0).round() / 10.0),
-        active_tasks: None,
-        observed_at: collected_at,
-    });
+    let dynamic_state =
+        (gpu_rows_present && free_vram_complete).then(|| crate::discovery::DynamicState {
+            cpu_load_1m: None,
+            memory_available_gib: None,
+            accelerator_free_gib: Some(((total_free_vram_mib / 1024.0) * 10.0).round() / 10.0),
+            active_tasks: None,
+            observed_at: collected_at,
+        });
     let manifest = NodeManifest {
         schema: MANIFEST_SCHEMA.into(),
         protocol: None,
@@ -1656,13 +1684,23 @@ impl SshTransport {
         collected_at: f64,
         ttl_seconds: f64,
     ) -> std::result::Result<crate::discovery::NodeManifest, TransportError> {
-        self.discover_with_roots(name, collected_at, ttl_seconds, &[])
+        self.discover_with_roots(name, Some(collected_at), ttl_seconds, &[])
+    }
+
+    /// Discover through one probe and stamp the observation when the probe
+    /// completes, so a slow SSH session does not backdate manifest freshness.
+    pub fn discover_now(
+        &self,
+        name: &str,
+        ttl_seconds: f64,
+    ) -> std::result::Result<crate::discovery::NodeManifest, TransportError> {
+        self.discover_with_roots(name, None, ttl_seconds, &[])
     }
 
     fn discover_with_roots(
         &self,
         name: &str,
-        collected_at: f64,
+        collected_at: Option<f64>,
         ttl_seconds: f64,
         roots: &[RootProjection],
     ) -> std::result::Result<crate::NodeManifest, TransportError> {
@@ -1685,6 +1723,15 @@ impl SshTransport {
         };
         let (code, stdout, stderr) = self.run(&operation, None)?;
         map_exit(code, &stderr, false)?;
+        let collected_at = match collected_at {
+            Some(collected_at) => collected_at,
+            None => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs_f64())
+                .map_err(|_| TransportError::Refused {
+                    detail: "System time unavailable".into(),
+                })?,
+        };
         let text = String::from_utf8_lossy(&stdout);
         let mut manifest =
             parse_discovery_output(self.node_id.clone(), name, &text, collected_at, ttl_seconds)
@@ -1728,7 +1775,11 @@ fn observed_storage(
         });
         let total = fields.next().and_then(|value| value.parse::<u64>().ok());
         let free = fields.next().and_then(|value| value.parse::<u64>().ok());
-        capacities.insert(filesystem_id.clone(), total.zip(free));
+        if let (Some(total), Some(free)) = (total, free) {
+            if total > 0 && free <= total {
+                capacities.insert(filesystem_id.clone(), (total, free));
+            }
+        }
         storage.roots.push(DiscoveredRoot {
             id,
             name: Some(root.name.clone()),
@@ -1744,7 +1795,7 @@ fn observed_storage(
         });
     }
     if capacities.len() == 1 {
-        if let Some((total, free)) = capacities.into_values().next().flatten() {
+        if let Some((total, free)) = capacities.into_values().next() {
             const KIB_PER_GIB: f64 = (1024 * 1024) as f64;
             storage.disk_total_gib = Some(total as f64 / KIB_PER_GIB);
             storage.disk_free_gib = Some(free as f64 / KIB_PER_GIB);
@@ -2128,6 +2179,30 @@ mod tests {
             crate::discovery::DiscoveryState::Basic
         );
         assert!(manifest.protocol.is_none());
+    }
+
+    #[test]
+    fn observed_storage_ignores_zero_or_inverted_df_capacities() {
+        let node = NodeId::parse("ssh-box").unwrap();
+        let roots = vec![RootProjection {
+            resource_id: Some(ResourceId::parse("data-root").unwrap()),
+            name: "Data".into(),
+            path: "/srv/data".into(),
+            filesystem_id: None,
+            read_only: true,
+            capabilities: Default::default(),
+        }];
+        for output in [
+            "storage=0 7 0 0\n",
+            "storage=0 7 100 200\n",
+            "storage=0 7\n",
+            "storage=0 unknown 0 0\n",
+        ] {
+            let storage = observed_storage(&node, &roots, output).unwrap();
+            assert_eq!(storage.roots.len(), 1, "{output}");
+            assert_eq!(storage.disk_total_gib, None, "{output}");
+            assert_eq!(storage.disk_free_gib, None, "{output}");
+        }
     }
 
     #[cfg(unix)]

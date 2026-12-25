@@ -556,11 +556,13 @@ fn dispatch(command: &str, raw: &str) -> Result<Value> {
                     }))
                 }
                 "discover" => {
-                    let now = clock(input.now)?;
                     let name = input.name.unwrap_or_else(|| "SSH Host".into());
-                    let manifest = transport
-                        .discover(&name, now, input.ttl_seconds.unwrap_or(300.0))
-                        .map_err(map_err)?;
+                    let ttl = input.ttl_seconds.unwrap_or(300.0);
+                    let manifest = match input.now {
+                        Some(now) => transport.discover(&name, clock(Some(now))?, ttl),
+                        None => transport.discover_now(&name, ttl),
+                    }
+                    .map_err(map_err)?;
                     Ok(json!({"ok": true, "manifest": manifest}))
                 }
                 other => Err(FabricError::new(

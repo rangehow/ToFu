@@ -4544,6 +4544,7 @@ impl Loop<'_> {
             result_obj.insert("llmRound".into(), json!(llm_round));
             result_obj.insert("toolCallId".into(), json!(call.id));
             result_obj.insert("toolName".into(), json!(call.name));
+            result_obj.insert("toolArgs".into(), json!(call.arguments));
             result_obj.insert("query".into(), json!(effective_query));
             result_obj.insert(
                 "results".into(),
@@ -4572,6 +4573,8 @@ impl Loop<'_> {
         complete_obj.insert("llmRound".into(), json!(llm_round));
         complete_obj.insert("toolCallId".into(), json!(call.id));
         complete_obj.insert("toolName".into(), json!(call.name));
+        complete_obj.insert("toolArgs".into(), json!(call.arguments));
+        complete_obj.insert("query".into(), json!(effective_query));
         complete_obj.insert("toolContent".into(), json!(result));
         complete_obj.insert("isError".into(), json!(is_error));
         complete_obj.insert("status".into(), json!(status));
@@ -13418,6 +13421,12 @@ mod session_shape_guard_tests {
             .iter()
             .find(|e| e["type"] == "tool_complete" && e["toolCallId"] == "call_slow")
             .expect("call_slow tool_complete");
+        assert_eq!(fast_complete["toolArgs"], json!(r#"{"path":"a.rs"}"#));
+        assert_eq!(slow_complete["toolArgs"], json!(r#"{"query":"x"}"#));
+        for complete in [fast_complete, slow_complete] {
+            let query = complete["query"].as_str().expect("tool_complete query");
+            assert!(!query.trim().is_empty() && query != "$", "query={query:?}");
+        }
         let fast_dur =
             fast_complete["tEnd"].as_f64().unwrap() - fast_complete["tStart"].as_f64().unwrap();
         let slow_dur =

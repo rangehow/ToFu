@@ -22,7 +22,7 @@ use crate::registry::{
     find_cli_executable_in_env, find_spec_by_driver, AcpModelSelectMethod, ExternalProtocol,
     ExternalRuntimeSpec,
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 #[cfg(test)]
@@ -1128,12 +1128,53 @@ fn notification(
             }
         }
         Some("tool_call" | "tool_call_update") => {
+            let mut payload = Map::new();
+            payload.insert(
+                "tool_call_id".into(),
+                json!(update
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()),
+            );
+            payload.insert(
+                "title".into(),
+                json!(update
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()),
+            );
+            payload.insert(
+                "status".into(),
+                json!(update
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()),
+            );
+            for (field, key) in [
+                ("tool_name", "name"),
+                ("tool_name", "tool_name"),
+                ("kind", "kind"),
+            ] {
+                if let Some(value) = update.get(key).and_then(Value::as_str) {
+                    if !value.trim().is_empty() {
+                        payload
+                            .entry(field.to_owned())
+                            .or_insert_with(|| json!(value));
+                    }
+                }
+            }
+            for (field, key) in [
+                ("raw_input", "rawInput"),
+                ("raw_output", "rawOutput"),
+                ("content", "content"),
+            ] {
+                if let Some(value) = update.get(key).filter(|value| !value.is_null()) {
+                    payload.insert(field.to_owned(), value.clone());
+                }
+            }
             events(
-                &RuntimeEvent::new(EventKind::ToolCall, turn_id, *sequence).with_payload(json!({
-                    "tool_call_id": update.get("toolCallId").and_then(Value::as_str).unwrap_or_default(),
-                    "title": update.get("title").and_then(Value::as_str).unwrap_or_default(),
-                    "status": update.get("status").and_then(Value::as_str).unwrap_or_default(),
-                })),
+                &RuntimeEvent::new(EventKind::ToolCall, turn_id, *sequence)
+                    .with_payload(Value::Object(payload)),
             );
         }
         Some("plan") => {
@@ -1990,5 +2031,37 @@ done"#,
         let rpc_lines = std::fs::read_to_string(&rpc_log).unwrap();
         assert!(rpc_lines.contains("\"method\":\"session/set_config_option\""));
         assert!(rpc_lines.contains("\"method\":\"session/resume\""));
+    }
+    #[test]
+    fn acp_tool_updates_forward_raw_input_output_and_content() {
+        let mut text = String::new();
+        let mut seq = 0u64;
+        let mut usage = None;
+        let mut events = Vec::new();
+        let mut push = |event: &RuntimeEvent| events.push(event.clone());
+        let call = json!({"method":"session/update","params":{"sessionId":"s-1","update":{
+            "sessionUpdate":"tool_call","toolCallId":"tc-1","title":"$","kind":"execute",
+            "status":"in_progress","rawInput":{"command":"echo hi"}
+        }}});
+        notification(
+            &call, "s-1", "turn-1", &mut text, &mut seq, &mut usage, &mut push,
+        );
+        let done = json!({"method":"session/update","params":{"sessionId":"s-1","update":{
+            "sessionUpdate":"tool_call_update","toolCallId":"tc-1","title":"$",
+            "status":"completed",
+            "content":[{"type":"content","content":{"type":"text","text":"hi\n"}}],
+            "rawOutput":{"output":"hi\n","isError":false}
+        }}});
+        notification(
+            &done, "s-1", "turn-1", &mut text, &mut seq, &mut usage, &mut push,
+        );
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].payload["raw_input"]["command"], json!("echo hi"));
+        assert_eq!(events[0].payload["kind"], json!("execute"));
+        assert_eq!(events[1].payload["raw_output"]["output"], json!("hi\n"));
+        assert_eq!(
+            events[1].payload["content"][0]["content"]["text"],
+            json!("hi\n")
+        );
     }
 }

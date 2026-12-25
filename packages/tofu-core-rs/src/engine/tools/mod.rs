@@ -4752,6 +4752,7 @@ impl ProductionToolPort {
             res_obj.insert("llmRound".into(), json!(llm_round_i64));
             res_obj.insert("toolCallId".into(), json!(child_call_id));
             res_obj.insert("toolName".into(), json!(child_name));
+            res_obj.insert("toolArgs".into(), json!(args_str));
             res_obj.insert("query".into(), json!(effective_query));
             res_obj.insert(
                 "results".into(),
@@ -4779,6 +4780,8 @@ impl ProductionToolPort {
         comp_obj.insert("llmRound".into(), json!(llm_round_i64));
         comp_obj.insert("toolCallId".into(), json!(child_call_id));
         comp_obj.insert("toolName".into(), json!(child_name));
+        comp_obj.insert("toolArgs".into(), json!(args_str));
+        comp_obj.insert("query".into(), json!(effective_query));
         comp_obj.insert("toolContent".into(), json!(output));
         comp_obj.insert("isError".into(), json!(is_error));
         comp_obj.insert("status".into(), json!(status));
@@ -5541,7 +5544,10 @@ mod tenant_id_tests {
         let ToolRun::Finished { output, .. } = port.run(&call, &CancelToken::new()) else {
             panic!("expected program result");
         };
-        assert!(output.contains("Dispatch-only") && output.contains("paper_compile"), "{output}");
+        assert!(
+            output.contains("Dispatch-only") && output.contains("paper_compile"),
+            "{output}"
+        );
         assert!(!output.contains("figure asset not found"));
     }
 

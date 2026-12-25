@@ -33,6 +33,7 @@
   "tEnd": 1.5,
   "tStart": 1.5,
   "taskId": "s",
+  "toolArgs": "s",
   "toolCallId": "s",
   "toolName": "s",
   "toolSearchFailOpen": true,

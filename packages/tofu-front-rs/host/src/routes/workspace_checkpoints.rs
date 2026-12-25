@@ -45,10 +45,10 @@ use crate::routes::database_panel::{
 };
 use crate::routes::{
     optional_bool, optional_list_str, optional_str, parse_json_body, parse_query_pairs,
-    percent_decode_segment, query_param, read_json_file_bounded, require_owner_id,
-    require_principal, sha256_hex, tenant_id_str, v4_bad_request, v4_conditional_read_response,
-    v4_forbidden, v4_internal_error, v4_json_response, v4_not_found, v4_problem_with_code,
-    v4_storage_problem, v4_unauthorized, FileMutexLease, NativeRoutes,
+    percent_decode_segment, query_param, require_owner_id, require_principal, sha256_hex,
+    tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_internal_error,
+    v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
+    FileMutexLease, NativeRoutes,
 };
 use crate::BoxBody;
 
@@ -181,7 +181,10 @@ struct CheckpointRecord {
     insertions: usize,
     #[serde(default)]
     deletions: usize,
-    #[serde(default)]
+    /// Populated for the immediate capture receipt; the shared workspace
+    /// manifest persists only checkpoint metadata so its size never scales
+    /// with the number of changed files per turn.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Vec::is_empty")]
     files: Vec<CheckpointFileStat>,
 }
 
@@ -834,16 +837,20 @@ fn compute_tree_diff_stats(
 
 fn load_manifest(store_dir: &Path) -> Result<Vec<CheckpointRecord>, CheckpointOpError> {
     let manifest_path = store_dir.join("checkpoints.json");
-    let raw = match read_json_file_bounded(&manifest_path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+    let file = match open_regular_nofollow(&manifest_path) {
+        Ok(file) => file,
+        Err(BoundedReadError::NotFound) => return Ok(Vec::new()),
         Err(err) => {
             return Err(CheckpointOpError::Internal(format!(
                 "failed reading checkpoint manifest: {err}"
             )));
         }
     };
-    Ok(serde_json::from_str(&raw).unwrap_or_default())
+    // Local state, not an HTTP body: stream-parse instead of applying the
+    // 2 MiB JSON-store cap. Legacy manifests may still carry per-file `files`
+    // arrays, which serde skips without retaining them.
+    serde_json::from_reader(std::io::BufReader::new(file))
+        .map_err(|err| CheckpointOpError::Internal(format!("invalid checkpoint manifest: {err}")))
 }
 
 fn save_manifest(store_dir: &Path, records: &[CheckpointRecord]) -> Result<(), String> {
@@ -950,7 +957,9 @@ fn capture_checkpoint_locked(
         deletions,
         files,
     };
-    records.push(record.clone());
+    let mut persisted = record.clone();
+    persisted.files.clear();
+    records.push(persisted);
     save_manifest(store_dir, records).map_err(CheckpointOpError::Internal)?;
     Ok(record)
 }
@@ -2408,6 +2417,12 @@ mod tests {
             false,
         )
         .unwrap();
+        let manifest_raw = fs::read_to_string(store_dir.join("checkpoints.json")).unwrap();
+        assert!(
+            !manifest_raw.contains("\"files\""),
+            "manifest must persist checkpoint metadata without per-file lists"
+        );
+        assert!(!cp1.files.is_empty() && !cp2.files.is_empty());
         (cp1, cp2)
     }
 
@@ -2919,15 +2934,11 @@ mod tests {
         );
         fs::remove_file(store_dir.join("checkpoints.json")).unwrap();
 
-        // Oversized manifest is rejected by the bounded reader.
-        let oversized = fs::File::create(store_dir.join("checkpoints.json")).unwrap();
-        oversized
-            .set_len(crate::MAX_NATIVE_JSON_BODY_BYTES as u64 + 1)
-            .unwrap();
-        drop(oversized);
+        // Corrupt manifests are surfaced instead of silently resetting history.
+        fs::write(store_dir.join("checkpoints.json"), b"[{\"id\":\"broken\"").unwrap();
         assert!(
             load_manifest(&store_dir).is_err(),
-            "load_manifest must reject oversized checkpoints.json"
+            "load_manifest must surface malformed checkpoints.json"
         );
         fs::remove_file(store_dir.join("checkpoints.json")).unwrap();
 
@@ -2951,6 +2962,61 @@ mod tests {
             ensure_shadow_repo(&canon_ws, &store_dir).is_err(),
             "ensure_shadow_repo must reject symlinked shadow exclude file"
         );
+    }
+
+    #[test]
+    fn legacy_manifest_above_json_cap_loads_and_compacts_on_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_dir = tmp.path().join("store");
+        fs::create_dir_all(&store_dir).unwrap();
+        let legacy_files: Vec<Value> = (0..9000)
+            .map(|i| {
+                json!({
+                    "path": format!("src/generated/module-{i:05}-{}.rs", "x".repeat(160)),
+                    "status": "modified",
+                    "insertions": 1,
+                    "deletions": 0,
+                })
+            })
+            .collect();
+        let legacy = json!([{
+            "id": "cp-0001-legacy",
+            "seq": 1,
+            "label": "legacy",
+            "turn_id": "turn-1",
+            "timestamp_ms": 1,
+            "tree_oid": EMPTY_TREE_OID,
+            "commit_oid": EMPTY_TREE_OID,
+            "file_count": 9000,
+            "changed_files": 9000,
+            "parent_id": null,
+            "summary": "legacy manifest",
+            "insertions": 9000,
+            "deletions": 0,
+            "files": legacy_files,
+        }]);
+        let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+        assert!(legacy_bytes.len() > crate::MAX_NATIVE_JSON_BODY_BYTES);
+        let manifest_path = store_dir.join("checkpoints.json");
+        fs::write(&manifest_path, &legacy_bytes).unwrap();
+
+        let records = load_manifest(&store_dir).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, "cp-0001-legacy");
+        assert_eq!(records[0].changed_files, 9000);
+        assert!(
+            records[0].files.is_empty(),
+            "legacy per-file lists must be skipped on load"
+        );
+
+        save_manifest(&store_dir, &records).unwrap();
+        let compact = fs::read(&manifest_path).unwrap();
+        assert!(
+            compact.len() < 4096,
+            "manifest should shrink to metadata only: {} bytes",
+            compact.len()
+        );
+        assert!(!String::from_utf8_lossy(&compact).contains("src/generated/module-"));
     }
 
     #[test]

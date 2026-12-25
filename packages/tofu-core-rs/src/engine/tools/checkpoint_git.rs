@@ -77,7 +77,10 @@ pub struct CheckpointRecord {
     pub insertions: usize,
     #[serde(default)]
     pub deletions: usize,
-    #[serde(default)]
+    /// Populated for the immediate capture receipt; the workspace manifest
+    /// persists only checkpoint metadata so its size never scales with the
+    /// number of changed files per turn.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<CheckpointFileStat>,
 }
 
@@ -2148,7 +2151,11 @@ fn build_checkpoint(
         deletions,
         files,
     };
-    records.push(record.clone());
+    // Persist metadata only: reloaded records derive file details from the
+    // shadow git trees, while the capture receipt returns the populated list.
+    let mut persisted = record.clone();
+    persisted.files.clear();
+    records.push(persisted);
     let bytes = serde_json::to_vec_pretty(&records)
         .map_err(|err| format!("failed serializing checkpoint manifest: {err}"))?;
     Ok((record, Some(bytes)))
@@ -2707,6 +2714,60 @@ mod tests {
         assert_eq!((repeat.file_count, repeat.changed_files), (4, 0));
         assert_eq!(repeat.parent_id.as_ref(), Some(&second.id));
         assert_eq!(repeat.tree_oid, second.tree_oid);
+        let _ = fs::remove_dir_all(ws);
+        let _ = fs::remove_dir_all(store);
+    }
+
+    #[test]
+    fn manifest_persists_metadata_only_and_reads_legacy_file_lists() {
+        let ws = make_temp_dir("checkpoint-compact-manifest");
+        let store = make_temp_dir("checkpoint-compact-store");
+        let canonical = fs::canonicalize(&ws).unwrap();
+        let store_dir = shadow_store_dir(&canonical, Some(&store));
+        let service = ShadowGitCheckpointService::new(Some(store.clone()));
+        fs::write(ws.join("a.txt"), "a\n").unwrap();
+        fs::write(ws.join("b.txt"), "b\n").unwrap();
+
+        let first = service
+            .capture_checkpoint(&ws, "first", None, false)
+            .unwrap();
+        assert_eq!(
+            first.files.len(),
+            2,
+            "capture receipt still returns file stats"
+        );
+        let manifest_path = store_dir.join("checkpoints.json");
+        let raw = fs::read_to_string(&manifest_path).unwrap();
+        assert!(
+            !raw.contains("\"files\""),
+            "manifest must stay metadata-only: {raw}"
+        );
+
+        let legacy = format!(
+            "[{{\"id\":\"cp-0001-legacy\",\"seq\":1,\"label\":\"legacy\",\"turn_id\":null,\"timestamp_ms\":1,\"tree_oid\":\"{}\",\"commit_oid\":\"{}\",\"file_count\":2,\"changed_files\":2,\"parent_id\":null,\"summary\":null,\"insertions\":2,\"deletions\":0,\"files\":[{{\"path\":\"legacy/a.txt\",\"status\":\"added\",\"insertions\":1,\"deletions\":0}},{{\"path\":\"legacy/b.txt\",\"status\":\"added\",\"insertions\":1,\"deletions\":0}}]}}]",
+            first.tree_oid, first.commit_oid
+        );
+        fs::write(&manifest_path, legacy).unwrap();
+        let loaded = service.list_checkpoints(&ws).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "cp-0001-legacy");
+        assert_eq!(loaded[0].changed_files, 2);
+        assert!(
+            loaded[0].files.is_empty(),
+            "legacy file lists are dropped on load"
+        );
+
+        fs::write(ws.join("a.txt"), "changed\n").unwrap();
+        let second = service
+            .capture_checkpoint(&ws, "second", None, false)
+            .unwrap();
+        assert_eq!(second.changed_files, 1);
+        let rewritten = fs::read_to_string(&manifest_path).unwrap();
+        assert!(
+            !rewritten.contains("\"files\""),
+            "rewrite must drop legacy lists: {rewritten}"
+        );
+        assert_eq!(service.list_checkpoints(&ws).unwrap().len(), 2);
         let _ = fs::remove_dir_all(ws);
         let _ = fs::remove_dir_all(store);
     }

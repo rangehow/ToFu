@@ -272,6 +272,7 @@ static/js/.i18n-*.js
 # ── Minified stylesheets (auto-generated at startup from frontend sources) ──
 static/styles-*.css
 static/settings-*.css
+static/project-integration-*.css
 
 # ── Frontend type-check harness (tsc --checkJs) ──
 # No trailing slash: worktrees and lanes link node_modules as a symlink.

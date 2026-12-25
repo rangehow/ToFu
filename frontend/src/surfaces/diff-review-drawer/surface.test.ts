@@ -579,6 +579,81 @@ describe('diff-review-drawer surface', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('shows snapshot-list failures with the real cause, DOM fallback, and a working retry', async () => {
+    document.body.innerHTML = `
+      <div class="conversation-block conversation-block--file-changes">
+        <div class="fc-file">
+          <span class="fc-path">notes.md</span>
+          <span class="fc-action">written</span>
+        </div>
+      </div>
+    `;
+    let attempts = 0;
+    const listCheckpoints = vi.fn(async (): Promise<WorkspaceCheckpointListResponse> => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error('failed reading checkpoint manifest: JSON store exceeds maximum size: 2097152 bytes');
+      }
+      return {
+        conversationId: 'conv-42',
+        workspace: '/repo',
+        hasWorkspace: true,
+        count: 1,
+        checkpoints: [SAMPLE_CP_2],
+      };
+    });
+    const getCheckpointDiff = vi.fn(async () => SAMPLE_DIFF_CP2_PARENT);
+    openDiffReviewDrawer({
+      document,
+      lang: () => 'en',
+      convId: 'conv-42',
+      checkpointClient: {
+        listCheckpoints,
+        getCheckpointDiff,
+        revertFile: vi.fn(),
+        rewind: vi.fn(),
+      },
+    });
+    await flushMicrotasks(12);
+
+    const dialog = document.querySelector('dialog.drd-dialog')!;
+    const banner = dialog.querySelector('.drd-banner--error');
+    expect(banner?.textContent).toContain('JSON store exceeds maximum size');
+    expect(dialog.querySelector('[data-drd-action="retry-checkpoints"]')).not.toBeNull();
+    expect(dialog.querySelectorAll('.drd-file-item')).toHaveLength(1);
+    expect(dialog.querySelector('.drd-file-name')?.textContent).toContain('notes.md');
+    expect(getCheckpointDiff).not.toHaveBeenCalled();
+
+    dialog.querySelector<HTMLButtonElement>('[data-drd-action="retry-checkpoints"]')!.click();
+    await flushMicrotasks(12);
+    expect(listCheckpoints).toHaveBeenCalledTimes(2);
+    expect(dialog.querySelector('.drd-banner--error')).toBeNull();
+    expect(getCheckpointDiff).toHaveBeenCalledWith(
+      'conv-42',
+      SAMPLE_CP_2.id,
+      'parent',
+      expect.anything(),
+    );
+    expect(dialog.querySelectorAll('.drd-file-item')).toHaveLength(2);
+  });
+
+  it('styles the dialog host flex chain, footer shortcuts, kbd chips, and live empty stages', async () => {
+    const { readFileSync } = await vi.importActual<{
+      readFileSync(path: string, encoding: 'utf8'): string;
+    }>('node:fs');
+    const { fileURLToPath } = await vi.importActual<{ fileURLToPath(url: string): string }>('node:url');
+    const here = fileURLToPath(import.meta.url).replace(/[^/]+$/, '');
+    const css = readFileSync(`${here}surface.css`, 'utf8');
+
+    expect(css).toMatch(/\.drd-host\s*\{[^}]*flex:\s*1/s);
+    expect(css).toMatch(/\.drd-shell\s*\{[^}]*flex:\s*1/s);
+    expect(css).toMatch(/\.drd-footer\s*\{[^}]*flex-shrink:\s*0/s);
+    expect(css).toMatch(/\.drd-kbd\s*\{[^}]*font-family:\s*var\(--font-mono\)/s);
+    expect(css).toMatch(/\.drd-stage\s*>\s*\.drd-empty\s*,\s*\.drd-empty--stage\s*\{[^}]*flex:\s*1/s);
+    expect(css).toMatch(/\.drd-file-list\s*>\s*\.drd-empty\s*\{[^}]*flex:\s*1/s);
+    expect(css).toMatch(/\.drd-btn\s*\{[^}]*text-decoration:\s*none/s);
+  });
+
   it('shows a readable error with retry when the snapshot diff fails to load', async () => {
     let calls = 0;
     const client: WorkspaceCheckpointClient = {

@@ -559,6 +559,11 @@ fn conversation_catalog_page(session: &Session<'_>, payload: &Payload) -> OpResu
     let settings_keys = settings_keys(payload)?;
     let folder_id =
         if payload.contains_key("folder_id") { Some(required_text(payload, "folder_id", 512)?) } else { None };
+    let exclude_workers = match payload.get("exclude_workers") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return protocol("Invalid conversation worker filter"),
+    };
     let before_updated_at = match get(payload, "before_updated_at") {
         Value::Null => None,
         value => match strict_int(value) {
@@ -579,6 +584,9 @@ fn conversation_catalog_page(session: &Session<'_>, payload: &Payload) -> OpResu
     if let Some(folder) = folder_id {
         base_where.push("json_extract(settings_json, '$.folderId') = ?".into());
         base_params.push(SqlValue::from(folder));
+    }
+    if exclude_workers {
+        base_where.push("substr(id, 1, 7) != 'worker-'".into());
     }
     let count_row = session.fetch_one(
         &format!("SELECT COUNT(*) AS c FROM storage_conversations WHERE {}", base_where.join(" AND ")),
@@ -1691,6 +1699,64 @@ mod tests {
             .query(|session| (list_spec.handler)(session, list_payload.as_object().unwrap()), deadline())
             .unwrap();
         assert_eq!(listed.as_array().unwrap().len(), 1);
+
+        // Catalog pages with exclude_workers=true must skip worker-* rows and
+        // report the exact non-worker total_count.
+        let create_worker = json!({
+            "conv_id": "worker-abc1234567890000",
+            "user_id": 11,
+            "title": "Delegated Worker",
+            "created_at": 2_000_000_i64,
+            "settings": {"folderId": "f1"},
+        });
+        let worker_digest = "b".repeat(64);
+        backend
+            .command(
+                "conversation.create",
+                &worker_digest,
+                Some("create-worker-1"),
+                &|session| (create_spec.handler)(session, create_worker.as_object().unwrap()),
+                deadline(),
+                create_spec.receipt_required,
+                create_spec.transaction_timeout_s,
+            )
+            .unwrap();
+        let all_page = backend
+            .query(
+                |session| {
+                    (list_spec.handler)(
+                        session,
+                        json!({"user_id": 11, "catalog_page": true, "include_messages": false, "limit": 10})
+                            .as_object()
+                            .unwrap(),
+                    )
+                },
+                deadline(),
+            )
+            .unwrap();
+        assert_eq!(all_page["total_count"], 2);
+        let filtered_page = backend
+            .query(
+                |session| {
+                    (list_spec.handler)(
+                        session,
+                        json!({
+                            "user_id": 11,
+                            "catalog_page": true,
+                            "include_messages": false,
+                            "limit": 10,
+                            "exclude_workers": true
+                        })
+                        .as_object()
+                        .unwrap(),
+                    )
+                },
+                deadline(),
+            )
+            .unwrap();
+        assert_eq!(filtered_page["total_count"], 1);
+        assert_eq!(filtered_page["has_more"], false);
+        assert_eq!(filtered_page["items"][0]["metadata"]["id"], "c1");
     }
 
     #[test]

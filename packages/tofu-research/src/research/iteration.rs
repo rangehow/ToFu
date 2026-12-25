@@ -528,6 +528,8 @@ pub struct MultiModelPanelReceipt {
     pub next_action: IterationAction,
     pub rollback_stage: RollbackStage,
     pub rationale: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategic_pivot_diagnosis: Option<StrategicPivotDiagnosis>,
     pub reviewers: Vec<PanelReviewerVerdict>,
     pub area_chair: AreaChairSynthesis,
 }
@@ -641,6 +643,7 @@ impl IterationLedger {
 #[serde(rename_all = "snake_case")]
 pub enum StrategicPivotMode {
     CraftVisualOrCurrencyFirst,
+    MetricConsistencyAndReconciliationFirst,
     ProofRepairFirst,
     ThesisReanchorToProvenDriver,
     BaselineFidelityAndIsoCost,
@@ -685,15 +688,32 @@ pub fn diagnose_strategic_pivot(
     let has_proof_counterexample = proof_unsound
         || low.contains("counterexample")
         || low.contains("theorem ") && (low.contains("false") || low.contains("fails"));
+    let has_metric_contradiction = receipt
+        .blocking_gaps
+        .iter()
+        .any(|g| g.starts_with("reconcile."))
+        || low.contains("endpoint inconsistency")
+        || low.contains("inconsistent with the reported evidence")
+        || (low.contains("table 1") && low.contains("table a") && low.contains("contradict"));
     let has_inert_mechanism = low.contains("ties fifo")
         || low.contains("fifo tie")
         || low.contains("identical to fifo")
         || low.contains("ties uniform")
         || low.contains("empirically inert")
-        || low.contains("not causally responsible");
+        || low.contains("not causally responsible")
+        || low.contains("pareto-dominated")
+        || low.contains("abstains to")
+        || low.contains("supports a narrower contribution")
+        || low.contains("strongest contribution is")
+        || low.contains("strongest evidence supports")
+        || low.contains("headline mechanism claims are not isolated")
+        || low.contains("operationally indistinguishable")
+        || low.contains("undercuts the scheduler thesis")
+        || low.contains("does not justify the deployed");
     let has_baseline_or_isocost_gap = low.contains("official code")
         || low.contains("official implementation")
         || low.contains("reimplementation")
+        || low.contains("custom reproductions")
         || low.contains("equalize inference tokens")
         || low.contains("latency") && (low.contains("slower") || low.contains("cost trade-off"));
 
@@ -708,6 +728,18 @@ pub fn diagnose_strategic_pivot(
             recommended_concrete_steps: vec![
                 "Run `paper_audit(action='verify_proofs')` to stress-test every theorem/proposition against small counterexamples before another full panel review.".to_string(),
                 "Repair or scope each broken theorem (or demote unsupported theoretical claims to explicitly scoped design heuristics) and verify a fresh sound `.tofu/proof_audit.json` receipt.".to_string(),
+            ],
+        });
+    }
+
+    if has_metric_contradiction {
+        return Some(StrategicPivotDiagnosis {
+            mode: StrategicPivotMode::MetricConsistencyAndReconciliationFirst,
+            craft_ready_but_science_blocked: craft_ready,
+            headline_diagnosis: "Cross-section or table-vs-appendix numerical contradiction blocks empirical credibility.".to_string(),
+            recommended_concrete_steps: vec![
+                "Lock the single canonical experiment summary JSONs via `paper_audit(action='lock_metrics')` and reconcile Abstract, Main Tables, Figures, and Appendix Tables to one shared protocol.".to_string(),
+                "Re-run `paper_compile` + `paper_audit` with zero `reconcile.*` errors/warnings before spending another multi-model panel review.".to_string(),
             ],
         });
     }
@@ -727,10 +759,10 @@ pub fn diagnose_strategic_pivot(
         return Some(StrategicPivotDiagnosis {
             mode: StrategicPivotMode::ThesisReanchorToProvenDriver,
             craft_ready_but_science_blocked: true,
-            headline_diagnosis: "Craft, visuals, and currency pass, but reviewers flag that the named headline mechanism ties a trivial substitute (e.g., FIFO/uniform).".to_string(),
+            headline_diagnosis: "Craft, visuals, and currency pass, but reviewers flag a headline-vs-evidence mismatch: the named method is tied/dominated or unisolated while a stronger verified empirical finding already exists.".to_string(),
             recommended_concrete_steps: vec![
-                "Path A (Thesis Re-Anchoring): Reframe title, abstract, and contributions around the component whose ablation actually drives the verified empirical gain, demoting the tied sub-mechanism to an honest secondary ablation.".to_string(),
-                "Path B (Algorithmic Upgrade): Return to Research Foundry to design and evaluate a new mechanism that strictly outperforms both FIFO/uniform and baseline execution cost under matched latency/token budgets.".to_string(),
+                "Path A (Thesis Re-Anchoring): Reframe title, abstract, and contributions around the component or diagnostic discovery whose controlled evidence actually clears the bar, demoting any tied/dominated sub-mechanism to an honest ablation or negative result.".to_string(),
+                "Path B (Algorithmic Upgrade): Return to Research Foundry to design and evaluate a mechanism that strictly outperforms matched baselines under iso-cost latency/token budgets.".to_string(),
             ],
         });
     }
@@ -955,19 +987,50 @@ pub fn evaluate_multi_model_panel(
         .filter(|r| is_hard_reject(&r.decision))
         .count();
 
+    let consensus_decision = normalize_ccfa_decision(Some(&area_chair.decision))
+        .unwrap_or_else(|| decision_from_venue_score(venue, area_chair.venue_overall))
+        .to_string();
+
+    // Adjudicated fatal flaws: include every SAC-confirmed fatal flaw plus any
+    // reviewer fatal flaw independently corroborated by >= 2 reviewers (or all
+    // reviewer flaws in 1-reviewer mode, or when a rejecting SAC omitted fatal_flaws).
+    // A lone uncorroborated reviewer flaw dismissed by the SAC stays visible in
+    // `reviewers[i].fatal_flaws` without granting a unilateral veto over the panel.
     let mut fatal_flaws: Vec<String> = Vec::new();
-    for flaw in area_chair
-        .fatal_flaws
-        .iter()
-        .chain(reviewers.iter().flat_map(|r| r.fatal_flaws.iter()))
-    {
-        let clean = flaw.trim();
+    let push_unique_flaw = |dest: &mut Vec<String>, raw: &str| {
+        let clean = raw.trim();
         if !clean.is_empty()
-            && !fatal_flaws
+            && !dest
                 .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(clean))
+                .any(|existing| issues_semantically_overlap(existing, clean))
         {
-            fatal_flaws.push(clean.to_string());
+            dest.push(clean.to_string());
+        }
+    };
+    for flaw in &area_chair.fatal_flaws {
+        push_unique_flaw(&mut fatal_flaws, flaw);
+    }
+    let sac_rejected_without_listing =
+        !is_positive_decision(&consensus_decision) && area_chair.fatal_flaws.is_empty();
+    if reviewers.len() <= 1 || sac_rejected_without_listing {
+        for flaw in reviewers.iter().flat_map(|r| r.fatal_flaws.iter()) {
+            push_unique_flaw(&mut fatal_flaws, flaw);
+        }
+    } else {
+        for (idx, rev) in reviewers.iter().enumerate() {
+            for flaw in &rev.fatal_flaws {
+                let corroborated = reviewers.iter().enumerate().any(|(other_idx, other)| {
+                    other_idx != idx
+                        && other
+                            .fatal_flaws
+                            .iter()
+                            .chain(other.major_weaknesses.iter())
+                            .any(|w| issues_semantically_overlap(flaw, w))
+                });
+                if corroborated {
+                    push_unique_flaw(&mut fatal_flaws, flaw);
+                }
+            }
         }
     }
 
@@ -982,10 +1045,6 @@ pub fn evaluate_multi_model_panel(
             missing_references.push(clean.to_string());
         }
     }
-
-    let consensus_decision = normalize_ccfa_decision(Some(&area_chair.decision))
-        .unwrap_or_else(|| decision_from_venue_score(venue, area_chair.venue_overall))
-        .to_string();
 
     let mut blocking_gaps: Vec<String> = Vec::new();
     if reviewers.is_empty() {
@@ -1168,6 +1227,7 @@ pub fn evaluate_multi_model_panel(
         next_action,
         rollback_stage,
         rationale: area_chair.rationale.clone(),
+        strategic_pivot_diagnosis: None,
         reviewers,
         area_chair,
     }
@@ -1207,10 +1267,14 @@ pub fn decide_next_iteration(
     }
 
     // 2. If stalled across consecutive rounds with severe structural deficits, escalate
-    // instead of spinning in superficial prose edits.
+    // to targeted reframing or experiments rather than crying wolf with full restart
+    // unless a novelty kill-switch or severe collapse (< 4.0) was triggered.
     if prior_stalled {
-        if mean_dims.novelty_and_thesis < 6.0 || fatal_novelty_votes > 0 {
+        if fatal_novelty_votes > 0 || mean_dims.novelty_and_thesis < 4.0 {
             return IterationAction::RestartFromScratch;
+        }
+        if mean_dims.novelty_and_thesis < 6.0 {
+            return IterationAction::ReframeNoveltyAndMethod;
         }
         if mean_dims.experimental_rigor < 6.0 || mean_dims.technical_soundness < 6.0 {
             return IterationAction::RunExperimentsOrDeepAnalysis;
@@ -1300,6 +1364,7 @@ pub fn panel_receipt_summary_json(receipt: &MultiModelPanelReceipt) -> Value {
         "weakest_sections": receipt.weakest_sections,
         "next_action": receipt.next_action,
         "rollback_stage": receipt.rollback_stage,
+        "strategic_pivot_diagnosis": receipt.strategic_pivot_diagnosis,
         "blocking_gaps": receipt.blocking_gaps,
         "fatal_flaws": receipt.fatal_flaws,
         "missing_references_count": receipt.missing_references.len(),
@@ -1317,6 +1382,7 @@ pub enum PaperIssueStatus {
     Resolved,
     PartiallyResolved,
     UnresolvedCosmetic,
+    Superseded,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1326,6 +1392,8 @@ pub struct PaperIssueItem {
     pub summary: String,
     pub opened_in_pdf_sha256: String,
     pub opened_at_ms: i64,
+    #[serde(default)]
+    pub last_seen_at_ms: i64,
     pub status: PaperIssueStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_author_response: Option<String>,
@@ -1333,6 +1401,89 @@ pub struct PaperIssueItem {
     pub last_reviewer_verdict_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_in_pdf_sha256: Option<String>,
+}
+
+fn issue_content_tokens(text: &str) -> HashSet<String> {
+    const STOP: &[&str] = &[
+        "this",
+        "that",
+        "with",
+        "from",
+        "have",
+        "were",
+        "been",
+        "they",
+        "their",
+        "them",
+        "does",
+        "only",
+        "also",
+        "into",
+        "over",
+        "than",
+        "when",
+        "what",
+        "which",
+        "while",
+        "where",
+        "there",
+        "these",
+        "those",
+        "such",
+        "more",
+        "most",
+        "some",
+        "many",
+        "very",
+        "still",
+        "remain",
+        "remains",
+        "paper",
+        "manuscript",
+        "section",
+        "table",
+        "figure",
+        "results",
+        "method",
+        "claim",
+        "claims",
+        "claimed",
+        "reported",
+        "evidence",
+        "study",
+    ];
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 4 && !STOP.contains(w))
+        .map(str::to_string)
+        .collect()
+}
+
+/// True when two issue summaries describe the same underlying defect (exact prefix
+/// match or >= 55% content-token containment over the shorter summary).
+pub fn issues_semantically_overlap(a: &str, b: &str) -> bool {
+    let a_low = a.trim().to_ascii_lowercase();
+    let b_low = b.trim().to_ascii_lowercase();
+    if a_low.is_empty() || b_low.is_empty() {
+        return false;
+    }
+    if a_low == b_low {
+        return true;
+    }
+    let a_pref: String = a_low.chars().take(48).collect();
+    let b_pref: String = b_low.chars().take(48).collect();
+    if a_pref.len() >= 24 && (a_low.starts_with(&b_pref) || b_low.starts_with(&a_pref)) {
+        return true;
+    }
+    let ta = issue_content_tokens(&a_low);
+    let tb = issue_content_tokens(&b_low);
+    let min_len = ta.len().min(tb.len());
+    if min_len < 3 {
+        return false;
+    }
+    let inter = ta.intersection(&tb).count();
+    // >= 55% overlap over the shorter token set catches paraphrased duplicates across rounds.
+    inter * 100 >= min_len * 55
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1367,7 +1518,12 @@ impl PaperIssueLedger {
     pub fn open_issues(&self) -> Vec<&PaperIssueItem> {
         self.issues
             .iter()
-            .filter(|i| !matches!(i.status, PaperIssueStatus::Resolved))
+            .filter(|i| {
+                !matches!(
+                    i.status,
+                    PaperIssueStatus::Resolved | PaperIssueStatus::Superseded
+                )
+            })
             .collect()
     }
 
@@ -1381,34 +1537,186 @@ impl PaperIssueLedger {
         }
     }
 
-    /// Apply independent reviewer diff-bound resolution verdicts and return blocking
-    /// gap messages for any issue judged `UnresolvedCosmetic` (surface-only edit).
+    /// Apply independent reviewer diff-bound resolution verdicts using panel consensus
+    /// (preventing a single reviewer's misread from overriding a resolving majority)
+    /// and return blocking gap messages for issues confirmed `UnresolvedCosmetic`.
     pub fn apply_resolutions(
         &mut self,
         verdicts: &[IssueResolutionVerdict],
         current_pdf_sha256: &str,
     ) -> Vec<String> {
-        let mut cosmetic_blocks = Vec::new();
+        let mut by_id: BTreeMap<&str, Vec<&IssueResolutionVerdict>> = BTreeMap::new();
         for v in verdicts {
-            if let Some(item) = self.issues.iter_mut().find(|i| i.id == v.id) {
-                item.status = v.status;
-                if !v.evidence_note.trim().is_empty() {
-                    item.last_reviewer_verdict_note = Some(v.evidence_note.trim().to_string());
-                }
-                if v.status == PaperIssueStatus::Resolved {
-                    item.resolved_in_pdf_sha256 = Some(current_pdf_sha256.to_string());
-                } else if v.status == PaperIssueStatus::UnresolvedCosmetic {
-                    cosmetic_blocks.push(format!(
-                        "rebuttal.unresolved_cosmetic ({}): '{}' — reviewer verified edit was cosmetic/superficial ({})",
-                        item.id, item.summary, v.evidence_note
-                    ));
-                }
+            by_id.entry(v.id.as_str()).or_default().push(v);
+        }
+        let mut cosmetic_blocks = Vec::new();
+        for (id, group) in by_id {
+            let Some(item) = self.issues.iter_mut().find(|i| i.id == id) else {
+                continue;
+            };
+            let total = group.len();
+            let resolved_votes = group
+                .iter()
+                .filter(|v| v.status == PaperIssueStatus::Resolved)
+                .count();
+            let cosmetic_votes = group
+                .iter()
+                .filter(|v| v.status == PaperIssueStatus::UnresolvedCosmetic)
+                .count();
+            let partial_votes = group
+                .iter()
+                .filter(|v| v.status == PaperIssueStatus::PartiallyResolved)
+                .count();
+
+            let merged_note = group
+                .iter()
+                .map(|v| v.evidence_note.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            if !merged_note.is_empty() {
+                item.last_reviewer_verdict_note = Some(merged_note.clone());
+            }
+
+            if resolved_votes * 2 > total {
+                item.status = PaperIssueStatus::Resolved;
+                item.resolved_in_pdf_sha256 = Some(current_pdf_sha256.to_string());
+            } else if cosmetic_votes * 2 >= total {
+                item.status = PaperIssueStatus::UnresolvedCosmetic;
+                cosmetic_blocks.push(format!(
+                    "rebuttal.unresolved_cosmetic ({}): '{}' — panel verified edit was cosmetic/superficial ({}/{total} votes: {merged_note})",
+                    item.id, item.summary, cosmetic_votes
+                ));
+            } else if partial_votes > 0 || resolved_votes > 0 {
+                item.status = PaperIssueStatus::PartiallyResolved;
+            } else {
+                item.status = PaperIssueStatus::Open;
             }
         }
         cosmetic_blocks
     }
 
-    /// Register new fatal flaws, major weaknesses, and weak sections (`< 6.5`) from a panel receipt.
+    /// Retire obsolete prior-round issues when a newly compiled PDF has been reviewed
+    /// and neither the SAC nor reviewers echoed those old issues (nor voted them unresolved).
+    pub fn reconcile_stale_issues(
+        &mut self,
+        receipt: &MultiModelPanelReceipt,
+        presented_ids: &[String],
+        verdicts: &[IssueResolutionVerdict],
+    ) -> usize {
+        if self.last_pdf_sha256.is_empty() || self.last_pdf_sha256 == receipt.pdf_sha256 {
+            return 0;
+        }
+        let presented_set: HashSet<&str> = presented_ids.iter().map(String::as_str).collect();
+        let active_voted: HashSet<&str> = verdicts
+            .iter()
+            .filter(|v| {
+                matches!(
+                    v.status,
+                    PaperIssueStatus::Open
+                        | PaperIssueStatus::PartiallyResolved
+                        | PaperIssueStatus::UnresolvedCosmetic
+                )
+            })
+            .map(|v| v.id.as_str())
+            .collect();
+
+        let mut current_corpus: Vec<&str> = Vec::new();
+        for f in &receipt.fatal_flaws {
+            current_corpus.push(f.as_str());
+        }
+        for f in &receipt.area_chair.fatal_flaws {
+            current_corpus.push(f.as_str());
+        }
+        for r in &receipt.reviewers {
+            for f in &r.fatal_flaws {
+                current_corpus.push(f.as_str());
+            }
+            for w in &r.major_weaknesses {
+                current_corpus.push(w.as_str());
+            }
+        }
+
+        let mut retired = 0usize;
+        for item in &mut self.issues {
+            if matches!(
+                item.status,
+                PaperIssueStatus::Resolved | PaperIssueStatus::Superseded
+            ) {
+                continue;
+            }
+            if item.opened_in_pdf_sha256 == receipt.pdf_sha256 {
+                continue;
+            }
+            if active_voted.contains(item.id.as_str()) {
+                item.last_seen_at_ms = receipt.evaluated_at_ms;
+                continue;
+            }
+            let still_echoed = current_corpus
+                .iter()
+                .any(|c| issues_semantically_overlap(&item.summary, c));
+            if still_echoed {
+                item.last_seen_at_ms = receipt.evaluated_at_ms;
+                continue;
+            }
+            // Presented in this round with zero active votes, OR unreferenced historical issue
+            // no longer raised by any reviewer or SAC on the new PDF -> supersede cleanly.
+            if presented_set.contains(item.id.as_str())
+                || item.opened_in_pdf_sha256 != receipt.pdf_sha256
+            {
+                item.status = PaperIssueStatus::Superseded;
+                item.resolved_in_pdf_sha256 = Some(receipt.pdf_sha256.clone());
+                retired += 1;
+            }
+        }
+        retired
+    }
+
+    /// Deterministically deduplicate open issues and supersede historical issues absent
+    /// from the latest panel receipt's active flaws/weaknesses (for `action='triage_ledger'`).
+    pub fn triage_stale_issues(
+        &mut self,
+        latest_receipt: Option<&MultiModelPanelReceipt>,
+    ) -> usize {
+        let mut active_corpus: Vec<String> = Vec::new();
+        if let Some(rec) = latest_receipt {
+            active_corpus.extend(rec.fatal_flaws.iter().cloned());
+            active_corpus.extend(rec.area_chair.fatal_flaws.iter().cloned());
+            for rev in &rec.reviewers {
+                active_corpus.extend(rev.fatal_flaws.iter().cloned());
+                active_corpus.extend(rev.major_weaknesses.iter().take(4).cloned());
+            }
+        }
+        // Keep newest duplicate when two open issues semantically overlap.
+        let mut kept_summaries: Vec<String> = Vec::new();
+        let mut retired = 0usize;
+        for item in self.issues.iter_mut().rev() {
+            if matches!(
+                item.status,
+                PaperIssueStatus::Resolved | PaperIssueStatus::Superseded
+            ) {
+                continue;
+            }
+            let is_dup = kept_summaries
+                .iter()
+                .any(|k| issues_semantically_overlap(&item.summary, k));
+            let is_obsolete = latest_receipt.is_some()
+                && !active_corpus.is_empty()
+                && !active_corpus
+                    .iter()
+                    .any(|c| issues_semantically_overlap(&item.summary, c));
+            if is_dup || is_obsolete {
+                item.status = PaperIssueStatus::Superseded;
+                retired += 1;
+            } else {
+                kept_summaries.push(item.summary.clone());
+            }
+        }
+        retired
+    }
+
+    /// Register new fatal flaws, major weaknesses, and weak sections (`< support_axis_min_10`)
+    /// from a panel receipt using semantic deduplication so ledgers stay focused and bounded.
     pub fn sync_from_panel_receipt(&mut self, receipt: &MultiModelPanelReceipt) {
         self.last_pdf_sha256 = receipt.pdf_sha256.clone();
         let mut push_if_new = |severity: &str, summary: &str| {
@@ -1416,16 +1724,16 @@ impl PaperIssueLedger {
             if norm.is_empty() {
                 return;
             }
-            let lc = norm.to_ascii_lowercase();
-            let prefix: String = lc.chars().take(48).collect();
-            let already = self.issues.iter().any(|existing| {
-                !matches!(existing.status, PaperIssueStatus::Resolved)
-                    && existing
-                        .summary
-                        .to_ascii_lowercase()
-                        .starts_with(prefix.as_str())
-            });
-            if already {
+            if let Some(existing) = self.issues.iter_mut().find(|existing| {
+                !matches!(
+                    existing.status,
+                    PaperIssueStatus::Resolved | PaperIssueStatus::Superseded
+                ) && issues_semantically_overlap(&existing.summary, norm)
+            }) {
+                existing.last_seen_at_ms = receipt.evaluated_at_ms;
+                if severity == "fatal" && existing.severity != "fatal" {
+                    existing.severity = "fatal".to_string();
+                }
                 return;
             }
             let id = format!("ISS-{:03}", self.next_issue_seq);
@@ -1436,6 +1744,7 @@ impl PaperIssueLedger {
                 summary: norm.to_string(),
                 opened_in_pdf_sha256: receipt.pdf_sha256.clone(),
                 opened_at_ms: receipt.evaluated_at_ms,
+                last_seen_at_ms: receipt.evaluated_at_ms,
                 status: PaperIssueStatus::Open,
                 last_author_response: None,
                 last_reviewer_verdict_note: None,
@@ -1451,29 +1760,54 @@ impl PaperIssueLedger {
                 push_if_new("major", w);
             }
         }
-        for sec in &receipt.weakest_sections {
-            if let Some(&score) = receipt.section_mean_scores.get(sec) {
-                if score < 6.5 {
-                    push_if_new(
-                        "section_gap",
-                        &format!("Section '{sec}' scored {score:.2}/10 (< 6.5 CCF-A bar)"),
-                    );
-                }
+        let sec_bar = receipt.acceptance_bar.support_axis_min_10;
+        for (sec, &score) in &receipt.section_mean_scores {
+            if score < sec_bar {
+                push_if_new(
+                    "section_gap",
+                    &format!("Section '{sec}' scored {score:.2}/10 (< {sec_bar:.1} CCF-A bar)"),
+                );
             }
         }
     }
 
-    /// Format open issues + author point-by-point responses + diff summary for reviewer prompt injection.
-    pub fn format_rebuttal_prompt_block(&self, diff_summary: &str) -> String {
-        let open = self.open_issues();
+    /// Format active open issues (prioritizing most-recent fatal flaws first, NEVER stale
+    /// Round-1 fossils) + author point-by-point responses + diff summary for reviewer verification.
+    pub fn format_rebuttal_prompt_block_with_ids(
+        &self,
+        diff_summary: &str,
+    ) -> (String, Vec<String>) {
+        let mut open = self.open_issues();
         if open.is_empty() {
-            return String::new();
+            return (String::new(), Vec::new());
         }
+        let sev_rank = |sev: &str| match sev {
+            "fatal" => 0u8,
+            "major" => 1u8,
+            _ => 2u8,
+        };
+        // Prioritize fatal flaws first, then NEWEST active issues (by last_seen_at_ms / opened_at_ms)
+        // so reviewers verify the current active frontier rather than obsolete Round-1 issues.
+        open.sort_by(|a, b| {
+            sev_rank(&a.severity)
+                .cmp(&sev_rank(&b.severity))
+                .then_with(|| {
+                    b.last_seen_at_ms
+                        .max(b.opened_at_ms)
+                        .cmp(&a.last_seen_at_ms.max(a.opened_at_ms))
+                })
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        let selected: Vec<&PaperIssueItem> = open.into_iter().take(10).collect();
+        let presented_ids: Vec<String> = selected.iter().map(|i| i.id.clone()).collect();
         let mut out = String::from(
-            "\n--- OPEN ISSUE LEDGER & DIFF-BOUND REBUTTAL AUDIT (FROM PREVIOUS ROUND) ---\n\
-             Verify each open issue below against the ACTUAL manuscript/diff evidence. Mark an issue `unresolved_cosmetic` if the authors only tweaked wording without fixing the underlying technical, experimental, or visual flaw.\n",
+            "\n--- PRIOR-ROUND ISSUE VERIFICATION LEDGER (VERIFY AGAINST CURRENT MANUSCRIPT ABOVE) ---\n\
+             Form your independent assessment of the CURRENT manuscript FIRST, then check each prior issue below against actual current evidence/diff.\n\
+             - Mark `resolved` if the current manuscript substantively fixed the issue OR if revised framing/experiments rendered the old objection obsolete.\n\
+             - Mark `partially_resolved` if real evidence was added but a concrete gap remains.\n\
+             - Mark `unresolved_cosmetic` ONLY if the authors merely tweaked surface prose without addressing the underlying technical/empirical/visual issue.\n",
         );
-        for item in open.iter().take(12) {
+        for item in selected {
             out.push_str(&format!(
                 "- [{} | {} | {:?}] {}\n",
                 item.id, item.severity, item.status, item.summary
@@ -1483,11 +1817,15 @@ impl PaperIssueLedger {
             }
         }
         if !diff_summary.trim().is_empty() {
-            out.push_str("Observed Git/Source Diff Since Previous Reviewed PDF:\n");
+            out.push_str("Observed Manuscript Diff Since Previous Reviewed PDF:\n");
             out.push_str(diff_summary);
             out.push('\n');
         }
-        out
+        (out, presented_ids)
+    }
+
+    pub fn format_rebuttal_prompt_block(&self, diff_summary: &str) -> String {
+        self.format_rebuttal_prompt_block_with_ids(diff_summary).0
     }
 }
 
@@ -1504,6 +1842,7 @@ mod tests {
             summary: "Missing retry-matched LLMCompiler baseline".into(),
             opened_in_pdf_sha256: "aaa".into(),
             opened_at_ms: 1,
+            last_seen_at_ms: 1,
             status: PaperIssueStatus::Open,
             last_author_response: None,
             last_reviewer_verdict_note: None,
@@ -1854,5 +2193,142 @@ mod tests {
         let d_craft =
             diagnose_strategic_pivot(&rec_fifo, &ledger, false, true, false, false).unwrap();
         assert_eq!(d_craft.mode, StrategicPivotMode::CraftVisualOrCurrencyFirst);
+
+        // 4. Cross-table / reconcile contradiction -> MetricConsistencyAndReconciliationFirst
+        let mut rec_drift = rec_fifo.clone();
+        rec_drift
+            .blocking_gaps
+            .push("reconcile.abstract_metric_drift: 53.64%".into());
+        let d_drift =
+            diagnose_strategic_pivot(&rec_drift, &ledger, true, true, true, false).unwrap();
+        assert_eq!(
+            d_drift.mode,
+            StrategicPivotMode::MetricConsistencyAndReconciliationFirst
+        );
+    }
+
+    #[test]
+    fn issue_ledger_consensus_adjudication_retires_stale_and_prevents_unilateral_cosmetic_veto() {
+        let mut ledger = PaperIssueLedger::new("paper/main.pdf");
+        ledger.last_pdf_sha256 = "sha_v1".into();
+        ledger.issues.push(PaperIssueItem {
+            id: "ISS-001".into(),
+            severity: "fatal".into(),
+            summary: "No ToolHop factorial evaluation is included in experiments.".into(),
+            opened_in_pdf_sha256: "sha_v1".into(),
+            opened_at_ms: 100,
+            last_seen_at_ms: 100,
+            status: PaperIssueStatus::Open,
+            last_author_response: None,
+            last_reviewer_verdict_note: None,
+            resolved_in_pdf_sha256: None,
+        });
+        ledger.issues.push(PaperIssueItem {
+            id: "ISS-002".into(),
+            severity: "fatal".into(),
+            summary: "Table 1 accuracy contradicts Appendix Table A10.".into(),
+            opened_in_pdf_sha256: "sha_v1".into(),
+            opened_at_ms: 200,
+            last_seen_at_ms: 200,
+            status: PaperIssueStatus::Open,
+            last_author_response: None,
+            last_reviewer_verdict_note: None,
+            resolved_in_pdf_sha256: None,
+        });
+
+        // Newest issue (ISS-002) must be ordered ahead of older ISS-001 in prompt injection.
+        let (blk, presented) = ledger.format_rebuttal_prompt_block_with_ids("diff");
+        assert_eq!(
+            presented,
+            vec!["ISS-002".to_string(), "ISS-001".to_string()]
+        );
+        assert!(blk.contains("ISS-002"));
+
+        // 2/3 reviewers say ISS-001 is resolved, 1/3 says unresolved_cosmetic -> consensus resolves!
+        let blocks = ledger.apply_resolutions(
+            &[
+                IssueResolutionVerdict {
+                    id: "ISS-001".into(),
+                    status: PaperIssueStatus::UnresolvedCosmetic,
+                    evidence_note: "R1 missed Table 3".into(),
+                },
+                IssueResolutionVerdict {
+                    id: "ISS-001".into(),
+                    status: PaperIssueStatus::Resolved,
+                    evidence_note: "R2 verified ToolHop factorial in Table 3".into(),
+                },
+                IssueResolutionVerdict {
+                    id: "ISS-001".into(),
+                    status: PaperIssueStatus::Resolved,
+                    evidence_note: "R3 verified ToolHop factorial".into(),
+                },
+            ],
+            "sha_v2",
+        );
+        assert!(
+            blocks.is_empty(),
+            "2-to-1 resolved majority must not trigger cosmetic block"
+        );
+        assert_eq!(ledger.issues[0].status, PaperIssueStatus::Resolved);
+
+        // Stale ISS-002 not echoed in new clean review gets superseded cleanly on new PDF sha.
+        let r1 = reviewer("r1", "gpt-6.3-astra", "openai", 4.0, "accept");
+        let r2 = reviewer("r2", "deepseek-v4.1", "deepseek", 4.0, "accept");
+        let ac = AreaChairSynthesis {
+            model_id: "claude-sonnet-5-5".into(),
+            creator_family: "anthropic".into(),
+            decision: "accept".into(),
+            venue_overall: 4.0,
+            rationale: "Clean acceptance.".into(),
+            fatal_flaws: vec![],
+            revision_plan: vec![],
+            recommended_action: Some(IterationAction::AcceptReady),
+        };
+        let rec = evaluate_multi_model_panel(
+            "acl",
+            "sha_v2",
+            "paper/main.pdf",
+            500,
+            None,
+            vec![r1, r2],
+            ac,
+            false,
+        );
+        let retired = ledger.reconcile_stale_issues(&rec, &presented, &[]);
+        assert_eq!(retired, 1);
+        assert_eq!(ledger.issues[1].status, PaperIssueStatus::Superseded);
+        assert!(ledger.open_issues().is_empty());
+    }
+
+    #[test]
+    fn lone_uncorroborated_reviewer_fatal_flaw_dismissed_by_sac_does_not_veto_accept() {
+        let mut r1 = reviewer("r1", "gpt-6.3-astra", "openai", 3.5, "borderline_accept");
+        r1.fatal_flaws
+            .push("Misread Table 2 assuming no seed variance.".into());
+        let r2 = reviewer("r2", "deepseek-v4.1", "deepseek", 4.0, "accept");
+        let r3 = reviewer("r3", "claude-sonnet-5-5", "anthropic", 4.0, "accept");
+        let ac = AreaChairSynthesis {
+            model_id: "gemini-4-helium".into(),
+            creator_family: "google".into(),
+            decision: "accept".into(),
+            venue_overall: 4.0,
+            rationale: "Table 2 explicitly reports bootstrap CIs; R1 objection dismissed.".into(),
+            fatal_flaws: vec![],
+            revision_plan: vec![],
+            recommended_action: Some(IterationAction::AcceptReady),
+        };
+        let rec = evaluate_multi_model_panel(
+            "acl",
+            "sha_clean",
+            "paper/main.pdf",
+            999,
+            None,
+            vec![r1, r2, r3],
+            ac,
+            false,
+        );
+        assert!(rec.fatal_flaws.is_empty(), "{:?}", rec.fatal_flaws);
+        assert!(rec.accepted_ccfa, "{:?}", rec.blocking_gaps);
+        assert_eq!(rec.reviewers[0].fatal_flaws.len(), 1);
     }
 }

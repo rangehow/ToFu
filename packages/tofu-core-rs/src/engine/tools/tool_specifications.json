@@ -3609,10 +3609,15 @@
               "review",
               "blind_figure_check",
               "status",
+              "triage_ledger",
               "study_exemplars",
               "pivot",
               "restart_from_scratch"
             ]
+          },
+          "force": {
+            "type": "boolean",
+            "description": "Force a fresh panel review even if main.pdf bytes are identical to the existing verified panel receipt."
           },
           "responses": {
             "type": "object",

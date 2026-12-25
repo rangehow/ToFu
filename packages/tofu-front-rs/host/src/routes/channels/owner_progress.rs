@@ -194,6 +194,15 @@ pub(crate) struct OwnerFleetSnapshot {
     pub owner_actionable_faults: Vec<Value>,
 }
 
+/// Active conversation job kinds monitored for owner fleet liveness
+/// (matches `office_facts.rs`, `supervision.rs`, and
+/// `tofu_contracts::conversation_dispatch`).
+const OWNER_FLEET_ACTIVE_TASK_KINDS: &[&str] = &[
+    tofu_contracts::conversation_dispatch::CONVERSATION_JOB_KIND,
+    tofu_contracts::conversation_dispatch::PLANNER_JOB_KIND,
+    "conversation-plan",
+];
+
 pub(crate) async fn collect_owner_fleet_snapshot(
     routes: &NativeRoutes,
     owner: i64,
@@ -204,12 +213,29 @@ pub(crate) async fn collect_owner_fleet_snapshot(
     // 1. Inspect active worker jobs to know which coordinators/workers are live.
     let mut active_jobs_payload = Map::new();
     active_jobs_payload.insert("user_id".to_owned(), json!(owner));
+    active_jobs_payload.insert(
+        "task_kinds".to_owned(),
+        json!(OWNER_FLEET_ACTIVE_TASK_KINDS),
+    );
     let active_jobs: Vec<Value> = match routes
         .query("worker_job.active.list", active_jobs_payload)
         .await
     {
         Ok(Value::Array(rows)) => rows,
-        _ => Vec::new(),
+        Ok(Value::Null) => Vec::new(),
+        Ok(other) => {
+            eprintln!(
+                "[owner_progress] WARN owner={owner} unexpected worker_job.active.list payload: {other}"
+            );
+            Vec::new()
+        }
+        Err(err) => {
+            eprintln!(
+                "[owner_progress] WARN owner={owner} worker_job.active.list failed ({}): {}",
+                err.code, err.message
+            );
+            Vec::new()
+        }
     };
     let mut global_router_busy = false;
     let mut active_non_router_jobs = 0usize;
@@ -217,6 +243,7 @@ pub(crate) async fn collect_owner_fleet_snapshot(
     for job in &active_jobs {
         let conv_id = job
             .get("conversationId")
+            .or_else(|| job.get("conversation_id"))
             .or_else(|| job.get("convId"))
             .or_else(|| job.pointer("/payload/conversationId"))
             .and_then(Value::as_str)
@@ -926,6 +953,8 @@ mod tests {
     struct MockStore {
         records: Mutex<BTreeMap<(String, String), (Value, i64)>>,
         active_jobs: Mutex<Vec<Value>>,
+        active_job_queries: Mutex<Vec<Map<String, Value>>>,
+        conversations: Mutex<BTreeMap<String, Value>>,
     }
 
     impl MockStore {
@@ -983,9 +1012,42 @@ mod tests {
                     Ok(Value::Array(rows))
                 }
                 "worker_job.active.list" => {
+                    self.active_job_queries
+                        .lock()
+                        .unwrap()
+                        .push(payload.clone());
+                    let valid_kinds = payload
+                        .get("task_kinds")
+                        .and_then(Value::as_array)
+                        .is_some_and(|kinds| {
+                            !kinds.is_empty()
+                                && kinds
+                                    .iter()
+                                    .all(|k| k.as_str().is_some_and(|s| !s.is_empty()))
+                        });
+                    if !valid_kinds {
+                        return Err(RouteStorageError::new(
+                            "database_protocol_error",
+                            "Invalid task_kinds in storage request",
+                            false,
+                            None,
+                            Some("worker_job.active.list".to_owned()),
+                        ));
+                    }
                     Ok(Value::Array(self.active_jobs.lock().unwrap().clone()))
                 }
-                "conversation.get" => Ok(json!({"settings": {"uiLang": "zh"}})),
+                "conversation.get" => {
+                    let conv_id = payload
+                        .get("conv_id")
+                        .or_else(|| payload.get("conversation_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if let Some(doc) = self.conversations.lock().unwrap().get(conv_id).cloned() {
+                        Ok(doc)
+                    } else {
+                        Ok(json!({"settings": {"uiLang": "zh"}}))
+                    }
+                }
                 _ => Ok(Value::Null),
             }
         }
@@ -1404,5 +1466,94 @@ mod tests {
             "last_seen_ms must participate in causal anti-duplication when Global Router already spoke"
         );
         assert_eq!(store.outbox_items().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn collect_owner_fleet_snapshot_sends_task_kinds_and_counts_router_and_worker_jobs() {
+        let store = Arc::new(MockStore::default());
+        let routes = NativeRoutes::with_store(store.clone());
+        let owner = 7i64;
+        let router_conv = "conv-global-router-7";
+        let router_home = crate::routes::router::router_home_location(&routes, owner);
+        let binding_key = format!("{owner}:{}", sha256_hex(router_home.as_bytes()));
+        store.put(
+            "project.coordination.binding.v1",
+            &binding_key,
+            json!({
+                "user_id": owner,
+                "projectPath": router_home,
+                "conversationId": router_conv,
+            }),
+        );
+        store.conversations.lock().unwrap().insert(
+            router_conv.to_owned(),
+            json!({
+                "settings": {"uiLang": "zh"},
+                "metadata": {
+                    "settings": {
+                        "uiLang": "zh",
+                        "projectPath": router_home,
+                    }
+                }
+            }),
+        );
+        *store.active_jobs.lock().unwrap() = vec![
+            json!({
+                "taskId": "task-router",
+                "taskKind": tofu_contracts::conversation_dispatch::CONVERSATION_JOB_KIND,
+                "conversationId": router_conv,
+                "status": "running",
+            }),
+            json!({
+                "taskId": "task-worker-1",
+                "taskKind": tofu_contracts::conversation_dispatch::CONVERSATION_JOB_KIND,
+                "conversationId": "conv-worker-alpha",
+                "status": "running",
+            }),
+            json!({
+                "taskId": "task-planner-2",
+                "taskKind": tofu_contracts::conversation_dispatch::PLANNER_JOB_KIND,
+                "conversationId": "conv-worker-beta",
+                "status": "queued",
+            }),
+        ];
+
+        let snap = collect_owner_fleet_snapshot(&routes, owner).await;
+        let queries = store.active_job_queries.lock().unwrap().clone();
+        assert_eq!(queries.len(), 1);
+        assert_eq!(queries[0].get("user_id"), Some(&json!(owner)));
+        let task_kinds = queries[0]
+            .get("task_kinds")
+            .and_then(Value::as_array)
+            .expect("worker_job.active.list must send task_kinds array");
+        assert!(!task_kinds.is_empty());
+        assert!(task_kinds.contains(&json!(
+            tofu_contracts::conversation_dispatch::CONVERSATION_JOB_KIND
+        )));
+        assert!(task_kinds.contains(&json!(
+            tofu_contracts::conversation_dispatch::PLANNER_JOB_KIND
+        )));
+
+        assert!(
+            snap.global_router_busy,
+            "active job on Global Router conversation must mark global_router_busy"
+        );
+        assert!(snap.activity.active);
+        assert!(
+            snap.activity.stage.contains('2'),
+            "expected 2 non-router active jobs in activity stage, got: {}",
+            snap.activity.stage
+        );
+
+        // When only non-router jobs are active, global_router_busy must be false.
+        store.active_jobs.lock().unwrap().remove(0);
+        let snap_workers_only = collect_owner_fleet_snapshot(&routes, owner).await;
+        assert!(!snap_workers_only.global_router_busy);
+        assert!(snap_workers_only.activity.active);
+        assert!(
+            snap_workers_only.activity.stage.contains('2'),
+            "expected 2 non-router active jobs, got: {}",
+            snap_workers_only.activity.stage
+        );
     }
 }

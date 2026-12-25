@@ -15,7 +15,6 @@ use crate::routes::{
 };
 use base64::Engine as _;
 use http::header::{HeaderName, CONTENT_SECURITY_POLICY, X_CONTENT_TYPE_OPTIONS};
-use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use tofu_paper::project_overview::{
@@ -180,13 +179,7 @@ fn validate_git_status_digest(canon_root: &Path) -> Option<[u8; 32]> {
     git_tracked_status_digest(canon_root)
 }
 
-fn digest_retained_builds(retained_builds: &[RetainedBuildHint]) -> [u8; 32] {
-    if retained_builds.is_empty() {
-        return Sha256::digest(b"[]").into();
-    }
-    let bytes = serde_json::to_vec(retained_builds).unwrap_or_default();
-    Sha256::digest(&bytes).into()
-}
+use super::retained_builds_digest::digest_retained_builds;
 
 type PaperProjectSlotKey = (i64, String, PathBuf);
 

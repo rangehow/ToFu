@@ -496,15 +496,11 @@ async fn execute_regular_text(
     let req = HeadlessTextRequest {
         tenant_id: tenant.to_owned(),
         lineage: lineage.to_owned(),
-        target: HeadlessTextTarget {
-            model_id: target.model_id.clone(),
-            wire_model: target.wire_model.clone(),
-            provider_id: target.provider_id.clone(),
-            base_url: target.base_url.clone(),
-            protocol,
-            api_key: target.api_key.clone(),
-            extra_headers: target.extra_headers.clone(),
-        },
+        target: HeadlessTextTarget::from_resolved(
+            target,
+            Some(&protocol),
+            &format!("headless:{lineage}:{owner}:{tenant}"),
+        ),
         system_prompt: None,
         messages: messages.to_vec(),
         temperature: Some(0.0),

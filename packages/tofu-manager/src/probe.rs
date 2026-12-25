@@ -21,6 +21,10 @@ pub const HTTP_PROBE_RESPONSE_LIMIT: usize = 64 * 1024;
 /// The SPA shell is HTML and can exceed the JSON envelope bound (the index is
 /// roughly 300 KiB). Read a bounded prefix large enough to contain its head.
 pub const HTTP_PROBE_TEXT_LIMIT: usize = 1024 * 1024;
+/// Distinct `User-Agent` sent by loopback readiness probes so `tofu-front-host`
+/// can quiet expected unauthenticated surface-existence `401`s without ever
+/// bypassing authn/authz or hiding real unauthorized client requests.
+pub const MANAGER_PROBE_USER_AGENT: &str = "tofu-manager-probe";
 
 /// Why a loopback probe produced no answer.
 ///
@@ -232,7 +236,7 @@ fn get_status_over_proof(
     let mut stream = connect_stream(port, timeout, scheme)?;
     let duration = Duration::from_secs_f64(timeout.max(0.05));
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: {MANAGER_PROBE_USER_AGENT}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
     stream
         .write_all(request.as_bytes())
@@ -334,7 +338,7 @@ fn read_response(
 ) -> Result<(u16, Vec<u8>), ProbeFailure> {
     let duration = Duration::from_secs_f64(timeout.max(0.05));
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: {accept}\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: {MANAGER_PROBE_USER_AGENT}\r\nAccept: {accept}\r\nConnection: close\r\n\r\n"
     );
     stream
         .write_all(request.as_bytes())
@@ -436,18 +440,15 @@ fn value_text(value: &Value) -> String {
     }
 }
 
-fn auth_mode_from_body(body: &str) -> String {
-    let Ok(parsed) = serde_json::from_str::<Value>(body) else {
-        return String::new();
-    };
+fn auth_mode_from_body(body: &str) -> Option<String> {
+    let parsed = serde_json::from_str::<Value>(body).ok()?;
     parsed
         .get("data")
         .and_then(|d| d.get("mode"))
         .or_else(|| parsed.get("mode"))
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
+        .map(|mode| mode.trim().to_ascii_lowercase())
+        .filter(|mode| !mode.is_empty())
 }
 
 /// Verify the application surface behind a ready lifecycle, not just the
@@ -469,7 +470,7 @@ fn probe_application_surface(port: u16, scheme: &str, timeout: f64) -> Result<()
             Err(error) => failures.push(format!("{route} probe failed: {error}")),
         }
     }
-    let auth_mode = match get_body_over(
+    let auth_mode: Option<String> = match get_body_over(
         port,
         "/api/v4/auth/mode",
         timeout,
@@ -478,40 +479,45 @@ fn probe_application_surface(port: u16, scheme: &str, timeout: f64) -> Result<()
         HTTP_PROBE_RESPONSE_LIMIT,
     ) {
         Ok((status, body)) if (200..300).contains(&status) => {
-            auth_mode_from_body(&String::from_utf8_lossy(&body))
+            let parsed = auth_mode_from_body(&String::from_utf8_lossy(&body));
+            if parsed.is_none() {
+                failures.push("/api/v4/auth/mode did not return a valid mode".to_owned());
+            }
+            parsed
         }
         Ok((status, _)) => {
             failures.push(format!("/api/v4/auth/mode -> HTTP {status}"));
-            String::new()
+            None
         }
         Err(error) => {
             failures.push(format!("/api/v4/auth/mode probe failed: {error}"));
-            String::new()
+            None
         }
     };
-    let requires_auth = matches!(auth_mode.as_str(), "private" | "multi-user");
-    if requires_auth {
-        match root_probe {
-            Ok((401 | 302 | 303, _)) => {}
-            Ok((status, _)) => failures.push(format!(
-                "/ -> HTTP {status} (expected 401/302/303 auth challenge in {auth_mode} mode)"
-            )),
-            Err(error) => failures.push(format!("/ probe failed: {error}")),
-        }
-        match get_text_over(port, "/admin", timeout, scheme) {
-            Ok((status, body)) => {
-                if !(200..300).contains(&status) {
-                    failures.push(format!("/admin -> HTTP {status}"));
-                } else if !body.contains("<script type=\"module\"")
-                    || !body.contains("static/vite/")
-                {
-                    failures.push("/admin did not include the Vite application entry".to_owned());
-                }
+    match auth_mode.as_deref() {
+        Some(mode) if matches!(mode, "private" | "multi-user") => {
+            match root_probe {
+                Ok((401 | 302 | 303, _)) => {}
+                Ok((status, _)) => failures.push(format!(
+                    "/ -> HTTP {status} (expected 401/302/303 auth challenge in {mode} mode)"
+                )),
+                Err(error) => failures.push(format!("/ probe failed: {error}")),
             }
-            Err(error) => failures.push(format!("/admin probe failed: {error}")),
+            match get_text_over(port, "/admin", timeout, scheme) {
+                Ok((status, body)) => {
+                    if !(200..300).contains(&status) {
+                        failures.push(format!("/admin -> HTTP {status}"));
+                    } else if !body.contains("<script type=\"module\"")
+                        || !body.contains("static/vite/")
+                    {
+                        failures
+                            .push("/admin did not include the Vite application entry".to_owned());
+                    }
+                }
+                Err(error) => failures.push(format!("/admin probe failed: {error}")),
+            }
         }
-    } else {
-        match root_probe {
+        Some(_) => match root_probe {
             Ok((status, body)) => {
                 if !(200..300).contains(&status) {
                     failures.push(format!("/ -> HTTP {status}"));
@@ -526,6 +532,13 @@ fn probe_application_surface(port: u16, scheme: &str, timeout: f64) -> Result<()
                 }
             }
             Err(error) => failures.push(format!("/ probe failed: {error}")),
+        },
+        None => {
+            // `/api/v4/auth/mode` failure is already recorded above; do not
+            // assume open mode and falsely flag a normal 302/303/401 on `/`.
+            if let Err(error) = root_probe {
+                failures.push(format!("/ probe failed: {error}"));
+            }
         }
     }
     if failures.is_empty() {
@@ -1035,5 +1048,104 @@ mod tests {
             "{detail}"
         );
         hold.join().unwrap();
+    }
+
+    #[test]
+    fn auth_mode_timeout_with_root_303_does_not_report_spurious_root_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let immediate = [
+                reply("{\"ok\":true,\"ready\":true,\"pid\":42,\"state\":\"ready\"}"),
+                reply_status(303, ""),
+                reply_status(401, "{\"code\":\"unauthorized\"}"),
+                reply_status(401, "{\"code\":\"unauthorized\"}"),
+            ];
+            for response in immediate {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buffer = [0u8; 1024];
+                    let _ = stream.read(&mut buffer);
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            }
+            // Hold `/api/v4/auth/mode` past the 0.1s probe timeout.
+            if let Ok((stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_millis(350));
+                drop(stream);
+            }
+        });
+        let result = probe_application_readiness(port, Some(42), "http", 0.1);
+        server.join().unwrap();
+        assert_eq!(result["liveness"], json!(true));
+        assert_eq!(result["ready"], json!(false));
+        let detail = result["readinessError"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("/api/v4/auth/mode probe failed"),
+            "expected auth/mode timeout in readinessError: {detail}"
+        );
+        assert!(
+            !detail.contains("/ -> HTTP 303"),
+            "must not emit spurious / -> HTTP 303 when auth/mode failed: {detail}"
+        );
+    }
+
+    #[test]
+    fn auth_mode_http_error_with_root_303_does_not_report_spurious_root_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        serve_once(
+            listener,
+            vec![
+                reply("{\"ok\":true,\"ready\":true,\"pid\":42,\"state\":\"ready\"}"),
+                reply_status(303, ""),
+                reply_status(401, "{\"code\":\"unauthorized\"}"),
+                reply_status(401, "{\"code\":\"unauthorized\"}"),
+                reply_status(500, "{\"error\":\"unavailable\"}"),
+            ],
+        );
+        let result = probe_application_readiness(port, Some(42), "http", 2.0);
+        assert_eq!(result["ready"], json!(false));
+        let detail = result["readinessError"].as_str().unwrap_or_default();
+        assert!(detail.contains("/api/v4/auth/mode -> HTTP 500"), "{detail}");
+        assert!(
+            !detail.contains("/ -> HTTP 303"),
+            "must not emit spurious / -> HTTP 303 when auth/mode returned 500: {detail}"
+        );
+    }
+
+    #[test]
+    fn surface_probes_send_manager_probe_user_agent() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_clone = std::sync::Arc::clone(&captured);
+        let responses = ready_surface(
+            "<script type=\"module\" src=\"static/vite/assets/main-abc.js\"></script>",
+            reply_status(401, "{\"code\":\"unauthorized\"}"),
+        );
+        let server = std::thread::spawn(move || {
+            for response in responses {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buffer = [0u8; 2048];
+                    let n = stream.read(&mut buffer).unwrap_or(0);
+                    captured_clone
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buffer[..n]).into_owned());
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            }
+        });
+        let result = probe_application_readiness(port, Some(42), "http", 2.0);
+        server.join().unwrap();
+        assert_eq!(result["ready"], json!(true));
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 5);
+        for req in reqs.iter() {
+            assert!(
+                req.contains(&format!("User-Agent: {MANAGER_PROBE_USER_AGENT}\r\n")),
+                "expected manager probe User-Agent in request:\n{req}"
+            );
+        }
     }
 }

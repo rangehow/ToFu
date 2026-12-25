@@ -66,6 +66,7 @@ mod media_caches;
 mod notes_review;
 mod poll_lookup;
 mod project_overview;
+mod retained_builds_digest;
 mod submission_ledger;
 mod synctex;
 

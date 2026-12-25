@@ -12,7 +12,7 @@
 
 1. **三篇独立稿件的实际模型覆盖远小于仓库里存在的证据**：
    - Know-A（`paper/main.tex`）：2 个编码器（`gte-multilingual-base`、`BAAI/bge-large-en-v1.5`）+ 2 个读者/跨族判官（`Qwen/Qwen2.5-7B-Instruct` ↔ `meta-llama/Meta-Llama-3.1-8B-Instruct`）。
-   - Know-B（`paper/allocation/main.tex`）：`Qwen3-0.6B-Base`（231 runs）+ Google `Gemma-2B`（2.51B，15 runs）+ `Qwen2.5-7B`（自述 196 个 cross-scale macro cells，但本机无 cell 级证据；7B×wiki200 来自既有 `8×H200` 运行——与正文 “all 442 runs on single RTX 3090” 矛盾；7B×c200 未跑）。
+   - Know-B（`paper/allocation/main.tex`）：`Qwen3-0.6B-Base`（231 runs）+ Google `Gemma-2B`（2.51B，15 runs）+ `Qwen2.5-7B`（**196 未证**：论文自述 196 个 cross-scale macro cells，本机只有 108 行预注册/98 行 scored pairs，无 cell 级证据；7B×wiki200 来自既有 `8×H200` 运行，**442 runs 口径待核**——哪些 run 计入、是否含这些 7B 结转与 196 macro cells 尚无法从本机数据核对；7B×c200 未跑）。
    - Know-C / ULP-Scope（`paper/mechanism/main.tex`）：`Qwen3-0.6B-Base`、`Qwen2.5-1.5B`、Google `Gemma-2B`（2.506B）；方法本身（ULP-Scope online/midrun/SR）只在 `Qwen3-0.6B` 与 `Gemma-2B` 上测过；`Qwen2.5-1.5B` 只有基线/对照臂（bf16、bf16_fp32opt、fp32、kahan、remat100、sr，6 支；均无 `ulp_scope*` 臂）。
 2. **ULP-Scope 的"同族放大"与"跨代对照"都是缺口，而不是已覆盖的轴**：
    - 论文摘要/贡献声称 "`3` model scales (`0.6B`–`2.5B`), `2` architecture families (`Qwen` and `Gemma`)"，但这三个模型把**规模、代际、家族**三者绑在一起：`Qwen3-0.6B`（Qwen3 代）vs `Qwen2.5-1.5B`（Qwen2.5 代）既跨代又不同规模；`Gemma-2B` 又换家族且规模再变。不存在同族等条件放大序列，也不存在同规模跨代对照。
@@ -76,11 +76,11 @@
 |---|---|---|
 | `Qwen3-0.6B-Base` | 231 runs（micro-allocation、3×2 decoupling、DWA、Kendall、K=3 multi-domain、N=1,000 Wiki） | 摘要/§+ `paper/allocation/main.tex:369`：442 runs 分解 = 231 Qwen3-0.6B-Base + 15 Gemma-2B + 196 cross-scale macro cells；`paper/allocation/data/` 冻结 244 个 `MANIFEST.json`（84 个 `model_path=/mnt/rangehow/models/Qwen3-0.6B-Base`） |
 | Google `Gemma-2B`（2.51B） | 15 runs（wide-bound DoReMi-Retention 等） | `paper/allocation/main.tex:236-256`；`paper/allocation/data/` 中 `gemma2b` 相关 15 个 manifest（如 `gen6_decouple_k3_gemma/gemma2b_ships200_doremi_retention_wide_s{1,2}`，各含 `overall_em 0.748` 等）；本机 `/mnt/rangehow/models/gemma-2b` 5.01 GB |
-| `Qwen2.5-7B` | 自述 196 cross-scale macro cells（本机无 cell 级证据，仅 108 行预注册/98 行 scored pairs，见 §2.2）；7B×wiki200 的 108 行预注册测试（94 decisive + 4 tie = 98/108 resolved；10 unresolved）；7B×c200 未跑 | `paper/allocation/data/matrix_cells.csv`；`status_report.md`；`directions/B_supervision/results/grid/CAPACITY_REQUEST_7B_c200.json`；本机 HF hub `models--Qwen--Qwen2.5-7B` 15.23 GB（snapshot `d149729398…`） |
-| 硬件 | 正文称全部运行在单张 RTX 3090 (24 GiB)（`batch 8` for K=2 / `9` for K=3；BF16 compute + FP32 master + AdamW） | `paper/allocation/main.tex:369`；**与 7B×wiki200 的 `8×H200` 来源矛盾（见下）** |
+| `Qwen2.5-7B` | 自述 196 cross-scale macro cells（**未证**：本机无 cell 级证据，仅 108 行预注册/98 行 scored pairs，见 §2.2）；7B×wiki200 的 108 行预注册测试（94 decisive + 4 tie = 98/108 resolved；10 unresolved）；7B×c200 未跑 | `paper/allocation/data/matrix_cells.csv`；`status_report.md`；`directions/B_supervision/results/grid/CAPACITY_REQUEST_7B_c200.json`；本机 HF hub `models--Qwen--Qwen2.5-7B` 15.23 GB（snapshot `d149729398…`） |
+| 硬件 | 正文称全部运行在单张 RTX 3090 (24 GiB)（`batch 8` for K=2 / `9` for K=3；BF16 compute + FP32 master + AdamW） | `paper/allocation/main.tex:369`；**442 口径待核（7B×wiki200 来源为 `8×H200`，见下）** |
 
-- **论文内部矛盾（硬件）**：`paper/allocation/main.tex:369` 称 “All $442$ controlled runs … execute … on single NVIDIA RTX 3090 (24 GiB) GPUs”，但同篇 7B×wiki200 的数据来源明确是 `full 8×H200 nodes`（`paper/allocation/data/status_report.md:56-57`，`root.shxs_training_cluster.hadoop-aipnlp.h800_elastic`）。两者不能同时成立；若 196 个 macro cells 含这些 7B 运行，也不属于“单卡 3090”。
-- **196 cells 不可证**：`main.tex:369` 的 `196 cross-scale macro cells` 在本机冻结数据中无法复算——本地仅有 `predictions_preregistered.csv` 108 行（文件 109 行含表头）、`scored_pairs.csv` 98 行（94 decisive + 4 tie）、`dispositions.csv` 108 行；`knowb_gen3_macro_audit.json` 只有 `7b_wiki200`/`06b_synth`/`7b_crossover_intervals` 聚合；244 个 `MANIFEST.json` 中没有 7B 的 `model_path`/运行目录（仅 q06b/gemma2b/decouple/k3/deconfounded）。故 196 只是论文自述计数，缺少本机 cell 级证据。
+- **442 runs 范围待核（非既定矛盾）**：`paper/allocation/main.tex:369` 称 “All $442$ controlled runs … execute … on single NVIDIA RTX 3090 (24 GiB) GPUs”，但同篇 7B×wiki200 的数据来源是 `full 8×H200 nodes`（`paper/allocation/data/status_report.md:56-57`，`root.shxs_training_cluster.hadoop-aipnlp.h800_elastic`）。**442 的统计范围尚无法从本机冻结数据核对**：若 442 含这些 7B 结转运行，则“单卡 3090”表述不成立；若不含，需说明 442 的构成与 7B 结转/196 macro cells 的边界；故标为**待核**，不当作已证矛盾。
+- **196 cells 未证**：`main.tex:369` 的 `196 cross-scale macro cells` 在本机冻结数据中无 cell 级证据（未验证）——本地仅有 `predictions_preregistered.csv` 108 行（文件 109 行含表头）、`scored_pairs.csv` 98 行（94 decisive + 4 tie）、`dispositions.csv` 108 行；`knowb_gen3_macro_audit.json` 只有 `7b_wiki200`/`06b_synth`/`7b_crossover_intervals` 聚合；244 个 `MANIFEST.json` 中没有 7B 的 `model_path`/运行目录（仅 q06b/gemma2b/decouple/k3/deconfounded）。故 196 只是论文自述计数，**未证**。
 - 7B wiki200 数值是**从既有集群运行结转**（`/mnt/dolphinfs` 已不存在：`ls /mnt/dolphinfs` → `No such file or directory`），只有冻结 CSV（`paper/allocation/data/{scored_pairs,dispositions,predictions_preregistered}.csv`）支撑，不能在本机重算。
 - 语料可用性（`reports/bc_experiment_plan_20261213/verify.json`）：`c200` (`fictional_v2_200`)、`ships200`、`natural_wiki` 存在；`c400`、`s500` **不存在**；`wiki200` 原版缺失（`data_rebuild/data/wiki200` 明确"NOT the paper's"且不同源）；`wiki415` 原版路径未在检查表内、仅在 `data_rebuild/data/wiki415` 存在重建版。
 
@@ -111,6 +111,10 @@
     - `q06b` +2：`q06b_ships200_remat10_s1`（原 excluded 之一）、`q06b_ships200_remat25_s1`（`DONE` 21:08）。
   - 原快照/`freeze_ccfa_ext.py` **完全未覆盖**的 Gen-3 目录：`experiments/results/ccfa_ext_q06b_ulpscope/`（18 个 complete cell：`q06b_ships200_ulp_scope_{online,midrun}_s{1,2,3}` + `q06b_natural_wiki_{bf16,kahan_bf16,ulp_scope_online,ulp_scope_midrun}_s{1,2,3}`）与 `experiments/results/ccfa_ext_llama8b/`（1 个 incomplete：仅 epoch0）；`freeze_ccfa_ext.py` 的 `SRC` 要覆盖它们必须显式扩展。
 - **原快照 vs 新版边界**：原快照只覆盖“seed-1、ships200、旧基线臂”那 14 行，不是 Gen-3 方法/多家族证据；Gen-3 新数据（ULP-Scope 臂、`kahan_bf16`、第二 seed、`natural_wiki`、35-run SR-drift）存在于已提交 raw `experiments/results/`（`ccfa_ext_q06b_ulpscope` 18 cells、`ccfa_ext_gemma2b` 20 cells、`ccfa_ext_q06b` 10 complete、`knowc_gen3_sr_drift` 40 DONE），但**未进任何 `paper/mechanism/data` 冻结 json / snapshot txt**。`check_artifacts.py` 只从旧冻结 `ccfa_ext.json` 的 `families` 派生 `ext.*`（14 arms），不检查其 `excluded` 与 manifest 摘要，也不读 18-cell `q06b_ulpscope` 目录。
+- **per-seed 入库 vs 派生快照过期（关键区分）**：
+  - **per-seed 入库**：Gen-3 的逐 seed 运行目录已提交进仓库（`git ls-files`：`ccfa_ext_q06b_ulpscope` 194 文件 / 18 metrics / 18 DONE / 18 MANIFEST；`ccfa_ext_gemma2b` 190 / 20 / 20 / 20；`ccfa_ext_q06b` 176 / 10 / 10 / 10；`knowc_gen3_sr_drift` 240 文件 / 40 DONE，逐 seed 为 `RESULT.json` + generations，无 metrics/MANIFEST；`ccfa_ext_llama8b` 5 文件 / 0 DONE），均随 `98912d9`（2026-12-22 11:05:40 +0800）入库；两个原 `excluded` cell 的 DONE/MANIFEST/generations 也已入库。
+  - **派生快照过期**：`paper/mechanism/data/ccfa_ext.json` 是 20:41:25 生成、随 `97015f6`（2026-12-21 20:49:13 +0800）提交的旧派生聚合；14 条 frozen digest 仍匹配，但 `families`/`excluded` 未随 per-seed 入库重跑（2 excluded 已完成、漏 16 个已完成 cell、不含 18-cell `q06b_ulpscope`）；`numbers_ext.json`/`tab_ext.tex` 同属旧派生。
+  - **结论**：不是 per-seed 数据缺失，而是**派生快照停在上一次 freeze**；Gen-3 per-seed 数据在 repo 内可重算（§8 shell 复核），只需重跑派生冻结。`knowc_gen3_sr_drift` 是 **per-seed 已入库、派生快照从未存在（absent，不是 stale）**。
 
 #### 2.3.2 `paper/mechanism/data` 其余冻结链只读复核（均未写盘）
 
@@ -270,8 +274,8 @@
 - 见 §4。要点：ULP-Scope 方法只测 0.6B(Qwen3) 与 Gemma-2B；1.5B 无方法臂；3B 旧基线/机制基线数据被 Gen-3 正文删除（**非方法证据**）；7B 无结果；Llama-3.1-8B 仅 epoch0；无同规模跨代对。
 - 若按论文的 "multi-family evaluation" 声称审计，这是 claim–evidence 的范围缺口（generality），不是单纯资源不足：至少 1.5B 上的 ULP-Scope 方法臂是低成本可补的；同族 3B 只能纳入旧基线行（不得写成方法证据），方法意义的 3B 需新跑。
 
-### P2 — 冻结数据快照未覆盖 Gen-3 新实验；`ccfa_ext.json` 的 excluded 记录已陈旧
-- `paper/mechanism/data/*.json` 无 `ulp_scope`（0 命中）；`freeze_ccfa_ext.py` 的 `SRC` 只含 `ccfa_ext_gemma2b` 与 `ccfa_ext_q06b`，不含 `ccfa_ext_q06b_ulpscope`、`ccfa_ext_llama8b`、`knowc_gen3_sr_drift`；`experiments/configs/natural15b.json` 的 1.5B natural 9 cells 已冻结（`natural_docs_15b.json`）但 `ccfa_ext_gemma2b/gemma2b_natural_wiki_*` 6 cells 未冻结。
+### P2 — 派生快照过期（per-seed 已入库）；`ccfa_ext.json` 的 excluded 记录已陈旧
+- **per-seed 已入库、派生快照未重生成**（见 §2.3.1）：`paper/mechanism/data/*.json` 无 `ulp_scope`（0 命中）；`freeze_ccfa_ext.py` 的 `SRC` 只含 `ccfa_ext_gemma2b` 与 `ccfa_ext_q06b`，不含 `ccfa_ext_q06b_ulpscope`、`ccfa_ext_llama8b`、`knowc_gen3_sr_drift`；`experiments/configs/natural15b.json` 的 1.5B natural 9 cells 已冻结（`natural_docs_15b.json`）但 `ccfa_ext_gemma2b/gemma2b_natural_wiki_*` 6 cells 未冻结。per-seed 数据本身已在 git（1894+ 文件），缺的是派生冻结重跑。
 - `ccfa_ext.json`（原快照 20:41:25）的 `excluded` 两 cell 均已完成（remat10 20:49、gemma selective_attn 20:57）；若重跑 freeze 将得 30 complete/1 excluded（`q06b_ships200_remat50_s1`，原快照未列）；原快照遗漏 16 个已完成 cell（gemma +14、q06b +2）且不含 18-cell `q06b_ulpscope`。逐项见 §2.3.1。
 - 其余冻结链（`natural_docs*.json`、`repl_collapse.json`、`sevenB_evidence.json`、`repl_summary/runs/frequency_bins/launch_config/REPORT/config`、`repl_arms.json`、`repl_cluster_ci.json`）本次只读复核的 digest 全部 match；`cells.json`/`summary_{cuda,npu}.json` 无 per-file 哈希且源 `/mnt/dolphinfs` 已不可读（见 §2.3.2）。
 - 结果：Table 1 的 ULP-Scope / natural 部分、Table 2 的 SR-drift 数值只能对 `experiments/results/*` raw 目录复算（本次已抽验吻合），但不在 paper 的 digest/重算机制内。
@@ -282,9 +286,9 @@
 - 12-13 硬件快照（8 on bus / 7 driver-bound / 6 NVML，`a1:00.0` dead）到 12-20/21 已恢复为 7 设备全 PASS；文档引用旧状态时需注意日期。
 - 最新 12-21 探针显示 7 卡均被 python 进程占用（探针无 argv/cwd，**归属未记录**，不能断言是哪方任务）；`7B fp32` 需 6 卡、`bf16` 需 5 卡的容量结论只在 2 卡分区测试过；整机当前是否空闲未在本次实时测量。
 
-### P2 — Know-B 硬件表述矛盾与 196 cells 不可证
-- `paper/allocation/main.tex:369` 的 “All $442$ controlled runs … on single NVIDIA RTX 3090 (24 GiB)” 与同篇 7B×wiki200 的 `full 8×H200 nodes`（`paper/allocation/data/status_report.md:56-57`）不一致；7B×c200 未跑。
-- 196 cross-scale macro cells 无本机 cell 级冻结：只有 `predictions_preregistered.csv`（108 行）、`scored_pairs.csv`（98 行，94 decisive + 4 tie）、`dispositions.csv`（108 行）与 `knowb_gen3_macro_audit.json` 聚合；244 个 manifest 无 7B 记录。
+### P2 — Know-B 442 runs 口径待核与 196 cells 未证
+- `paper/allocation/main.tex:369` 的 “All 442 controlled runs … single NVIDIA RTX 3090 (24 GiB)” 与同篇 7B×wiki200 的 `full 8×H200 nodes`（`paper/allocation/data/status_report.md:56-57`）口径不一致；**442 的范围（是否含 7B 结转/196 macro cells）待核**；7B×c200 未跑。
+- 196 cross-scale macro cells **未证**：无本机 cell 级冻结，只有 `predictions_preregistered.csv`（108 行）、`scored_pairs.csv`（98 行，94 decisive + 4 tie）、`dispositions.csv`（108 行）与 `knowb_gen3_macro_audit.json` 聚合；244 个 manifest 无 7B 记录。
 
 ### P2 — 语料/原始数据缺口
 - Know-B：`c400`、`s500`、原 `wiki200` 缺失（verify.json）；7B wiki200 数据为既有集群结转，不可本机重算（`/mnt/dolphinfs` 不存在）。
@@ -314,7 +318,9 @@
 
 ---
 
-## 8. 本次只读复核命令与结果（结果摘要；关键项附可执行校验）
+## 8. 本次只读复核命令与结果（结果摘要；关键项附无 Python 的可执行校验）
+
+说明：本仓库（ToFu）为 Rust-only，**不新增任何 `.py`/Python 脚本**。以下可执行复核只用 host 既有合规命令：POSIX/coreutils（`sha256sum`、`awk`、`sed`、`find`、`tail`、`grep`、`stat`、`wc`）与 `jq`。`校验器` 一节的 6 条 `python3 scripts/...` 行是**目标项目 knowledge-restored 自带只读校验器**的历史执行记录（非本仓库新增文件或脚本）。
 
 ```text
 # 稿件身份 / 模型覆盖 / 数据冻结
@@ -326,7 +332,7 @@ pdfinfo paper/allocation/main.pdf          # e1b87bb 基线: 14 pp (HEAD f9cd747
 pdfinfo paper/mechanism/main.pdf           # e1b87bb 基线: 14 pp (HEAD 8e34d0a7…; 当时工作树 d7920cf8… 现已不存在)
 # e46d2b9 现场 (2026-12-25 09:00): A 6de900c0… 17pp / B 41a965a4… 14pp / C 57e8febd… 15pp (§1.1)
 
-# 校验器（只读，均无写文件操作）
+# 校验器（目标项目 knowledge-restored 自带只读脚本的历史执行记录；本仓库未新增 Python）
 cd paper/mechanism && python3 scripts/check_numbers.py     # rc=1, 456 problems
 cd paper/mechanism && python3 scripts/check_artifacts.py   # rc=1, FAIL: 488 problem(s)
 cd paper/mechanism && python3 scripts/check_7b_evidence.py # rc=1, 10 FAIL
@@ -334,89 +340,119 @@ cd paper/figs && python3 check_numbers.py                  # rc=1, FileNotFoundE
 cd paper/allocation && python3 scripts/check_numbers.py    # rc=1, CHECK FAILED...
 python3 review/check_shipped.py                            # rc=1, 6 failure(s)
 
-# 冻结链复核（只读；逐条 sha256 对盘，不写盘；均用 python3 -B 避免 __pycache__）
-python3 -B - <<'PY'
-import glob, hashlib, json, os, re
-sha = lambda p: hashlib.sha256(open(p, 'rb').read()).hexdigest()
-# --- ccfa_ext.json: frozen digests + in-memory re-freeze ---
-ext = json.load(open('paper/mechanism/data/ccfa_ext.json'))
-src = {'gemma2b': 'experiments/results/ccfa_ext_gemma2b',
-       'q06b': 'experiments/results/ccfa_ext_q06b'}
-bad = [c['tag'] for fam, cs in ext['families'].items() for c in cs
-       if sha(f"{src[fam]}/{c['tag']}/MANIFEST.json") != c['manifest_sha256']
-       or sha(f"{src[fam]}/{c['tag']}/config.json") != c['config_sha256']]
-now = {fam: {'complete': len(glob.glob(s + '/*/MANIFEST.json')),
-             'dirs': len([d for d in glob.glob(s + '/*') if os.path.isdir(d)]),
-             'excluded': [os.path.basename(d) for d in glob.glob(s + '/*')
-                          if os.path.isdir(d) and not os.path.exists(d + '/MANIFEST.json')]}
-       for fam, s in src.items()}
-print('frozen', sum(len(v) for v in ext['families'].values()), 'digest_bad', bad, 'now', now)
-# expected: frozen 14 digest_bad [] now {'gemma2b': {'complete': 20, 'dirs': 20, 'excluded': []},
-#           'q06b': {'complete': 10, 'dirs': 11, 'excluded': ['q06b_ships200_remat50_s1']}}
-# --- digest-first snapshots: natural_docs, natural_docs_15b, sevenB ---
-D = 'paper/mechanism/data'
-def check_digest_first(txt, bases):
-    ok = bad = miss = skip = 0
-    for ln in open(f'{D}/{txt}'):
-        m = re.match(r'^([0-9a-f]{64})\s+(\S+)', ln.strip())
-        if not m: continue
-        dig, path = m.groups()
-        if '(not copied)' in ln: skip += 1; continue
-        hit = next((os.path.join(b, path) for b in bases if os.path.exists(os.path.join(b, path))), None)
-        if hit is None: miss += 1
-        elif sha(hit) == dig: ok += 1
-        else: bad += 1
-    print(txt, 'ok', ok, 'diff', bad, 'miss', miss, 'skip_notcopied', skip)
-check_digest_first('NATURAL_DOCS_SNAPSHOT.txt', ['results/paper_c_evidence/natural_wiki','results/paper_c_evidence','paper/mechanism/data'])
-check_digest_first('NATURAL_DOCS_15B_SNAPSHOT.txt', ['experiments/results/natural15b','paper/mechanism/data'])
-check_digest_first('SEVENB_EVIDENCE.txt', ['paper/mechanism/data','results/paper_c_evidence'])
-# expected: NATURAL_DOCS ok 12 / 0 / 0; NATURAL_DOCS_15B ok 14 / 0 / miss 2 (two path-form lines below); SEVENB ok 7 skip 4
-for p, d in [('experiments/natural_docs/data/natural_wiki/MANIFEST.json','30422fde867b6b3d319232cc065d02556f6e56ab7436ff248c64d9a639df8175'),
-             ('experiments/configs/natural15b.json','5e72893a2a8a2a1da7b09dafb5d61c93ca43bc7629322cfcad5689c5c850bbf1')]:
-    print('natural15b pathform', p, sha(p) == d)   # expected both True
-for name, hexd in [('natural_docs.json','fb0398804773d11338295742ac89c2d30b24381ec5976df1a1ba3d04add308e1'),
-                   ('natural_docs_15b.json','614062ef7e78d6859e54ecc02f8a60f062dc2b9c485101127adac0fa359e3659'),
-                   ('repl_collapse.json','f7e1a007c31c23566f71ea14754cff2b754820b6f326fdae7bad967ecf4dfc7b'),
-                   ('sevenB_evidence.json','7084b9b51f49d7dc68998e2017fe13a1936db545dbc9220dab656a6a3da8753f')]:
-    print('data digest', name, sha(f'{D}/{name}') == hexd)   # expected all True
-# --- COLLAPSE corpora/cells; REPLICATION source/file pairs; repl_arms; repl_cluster_ci ---
-s = open(f'{D}/COLLAPSE_SNAPSHOT.txt').read()
-print('collapse corpora', all(sha(f"directions/C_fast_acquisition/data/{'ships200' if c=='ships200' else 'fictional_v2_200'}/qa.jsonl") == d
-      for c, d in re.findall(r'^\s*(\w+): qa\.jsonl ([0-9a-f]{64})', s, re.M)))   # True
-print('collapse cells', sum(sha(f'experiments/results/{t}/generations-inject-epoch30-heldout.json') == d
-      for t, d in re.findall(r'^\s*(\S+): [\d.]+ [\d.]+ [\d.]+ \d+/\d+\s+([0-9a-f]{64})', s, re.M)), '/12')  # 12 /12
-r = open(f'{D}/REPLICATION_SNAPSHOT.txt').read()
-for rel, dst, sd, fd in re.findall(r'^(\S+) -> (\S+)\s+source ([0-9a-f]{64})\s+file ([0-9a-f]{64})', r, re.M):
-    srcp = next((p for p in [f'experiments/{rel}', f'scratch/paper_c_refreeze_20261216/{os.path.basename(rel)}']
-                 if os.path.exists(p) and sha(p) == sd), None)
-    print('repl', rel, 'src', bool(srcp), 'dst', sha(f'paper/mechanism/{dst}') == fd)  # all True True
-a = json.load(open(f'{D}/repl_arms.json')); ci = json.load(open(f'{D}/repl_cluster_ci.json'))
-print('repl_arms inputs', all(sha(f'{D}/{k}') == v['sha256'] for k, v in a['provenance']['inputs'].items()),
-      'rows', a['provenance']['inputs']['repl_runs.csv']['row_count'])   # True 33
-print('cluster_ci', all(sha(v['path']) == v['sha256'] for v in ci['inputs'].values()), len(ci['inputs']))  # True 18
-# expected summary from this run: frozen 14 digest_bad []; NATURAL_DOCS ok 12; NATURAL_DOCS_15B ok 14 miss 2;
-#   SEVENB ok 7 skip 4; collapse corpora True; collapse cells 12 /12; 6 repl pairs all True True;
-#   repl_arms inputs True rows 33; cluster_ci True 18; 4 data digests True.
-# cells.json/summary_{cuda,npu}.json: SNAPSHOT.txt has no per-file hashes; /mnt/dolphinfs absent; len(cells.json)=88
-PY
+# 冻结链复核（POSIX/coreutils + jq；无 Python；只读）
+# --- ccfa_ext.json：14 frozen cell 的 manifest/config sha256 对盘；当前目录计数 ---
+jq -r '.families | to_entries[] | .key as $fam | .value[] | [$fam, .tag, .manifest_sha256, .config_sha256] | @tsv' \
+  paper/mechanism/data/ccfa_ext.json |
+while IFS=$'\t' read -r fam tag msha csha; do
+  d="experiments/results/ccfa_ext_${fam}/${tag}"
+  [ "$(sha256sum "$d/MANIFEST.json" | cut -d' ' -f1)" = "$msha" ] && \
+  [ "$(sha256sum "$d/config.json" | cut -d' ' -f1)" = "$csha" ] || echo "MISMATCH $fam/$tag"
+done
+# expected: 无 MISMATCH（14/14 digest match）
+for fam in gemma2b q06b; do
+  s=experiments/results/ccfa_ext_$fam
+  echo "$fam dirs=$(find "$s" -mindepth 1 -maxdepth 1 -type d | wc -l) complete=$(find "$s" -mindepth 2 -maxdepth 2 -name MANIFEST.json | wc -l) excluded=[$(for d in "$s"/*/; do [ -f "$d/MANIFEST.json" ] || basename "$d"; done | tr '\n' ' ')]"
+done
+# expected: gemma2b dirs=20 complete=20 excluded=[] ; q06b dirs=11 complete=10 excluded=[q06b_ships200_remat50_s1 ]
+jq -r '.excluded[].tag' paper/mechanism/data/ccfa_ext.json | while read -r tag; do
+  for fam in gemma2b q06b; do d=experiments/results/ccfa_ext_$fam/$tag
+    [ -d "$d" ] && echo "$tag DONE=$([ -f "$d/DONE" ] && echo yes || echo no) MANIFEST=$([ -f "$d/MANIFEST.json" ] && echo yes || echo no)"
+  done
+done
+# expected: 两个原 excluded tag 均 DONE=yes MANIFEST=yes（即 excluded 记录已过期）
 
-# 冻结 vs raw（抽验；实际重算代码）
-python3 -B - <<'PY'
-import glob, json, statistics
-def last(f): return json.loads(open(f).read().strip().split('\n')[-1])
-def mean(pat): return round(statistics.mean(last(f)['heldout_em'] for f in sorted(glob.glob(pat))), 4)
-q = 'experiments/results/ccfa_ext_q06b_ulpscope/'
-g = 'experiments/results/ccfa_ext_gemma2b/'
-print('q06b ships200 online/midrun', mean(q+'q06b_ships200_ulp_scope_online_s*/metrics.jsonl'), mean(q+'q06b_ships200_ulp_scope_midrun_s*/metrics.jsonl'))
-print('q06b natural bf16/online/kahan', mean(q+'q06b_natural_wiki_bf16_s*/metrics.jsonl'), mean(q+'q06b_natural_wiki_ulp_scope_online_s*/metrics.jsonl'), mean(q+'q06b_natural_wiki_kahan_bf16_s*/metrics.jsonl'))
-print('gemma natural bf16/online/kahan', mean(g+'gemma2b_natural_wiki_bf16_s*/metrics.jsonl'), mean(g+'gemma2b_natural_wiki_ulp_scope_online_s*/metrics.jsonl'), mean(g+'gemma2b_natural_wiki_kahan_bf16_s*/metrics.jsonl'))
+# --- NATURAL_DOCS_SNAPSHOT（12 inputs）---
+awk '/^[0-9a-f]{64}  /{print $1"  "$2}' paper/mechanism/data/NATURAL_DOCS_SNAPSHOT.txt |
+while read -r s p; do
+  case "$p" in probe_7b_capacity.json) f=results/paper_c_evidence/$p;; *) f=results/paper_c_evidence/natural_wiki/$p;; esac
+  [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$s" ] || echo "MISMATCH $p"
+done
+# expected: 无 MISMATCH（12/12）
+
+# --- NATURAL_DOCS_15B_SNAPSHOT（16 inputs；path-form 两行由 case 映射）---
+awk '/^[0-9a-f]{64}  /{print $1"  "$2}' paper/mechanism/data/NATURAL_DOCS_15B_SNAPSHOT.txt |
+while read -r s p; do
+  case "$p" in
+    corpus/MANIFEST.json) f=experiments/natural_docs/data/natural_wiki/MANIFEST.json;;
+    experiments/configs/*) f="$p";;
+    *) f=experiments/results/natural15b/$p;;
+  esac
+  [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$s" ] || echo "MISMATCH $p"
+done
+# expected: 无 MISMATCH（16/16）
+
+# --- SEVENB_EVIDENCE（7 copied inputs；4 条 (not copied) 跳过）---
+awk '/^[0-9a-f]{64}  / && !/\(not copied\)/{print $1"  "$2}' paper/mechanism/data/SEVENB_EVIDENCE.txt |
+while read -r s p; do
+  [ "$(sha256sum "paper/mechanism/data/$p" | cut -d' ' -f1)" = "$s" ] || echo "MISMATCH $p"
+done
+# expected: 无 MISMATCH（7/7；另 4 条 (not copied)）
+
+# --- COLLAPSE_SNAPSHOT（2 corpora + 12 cells）---
+for c in c200 ships200; do
+  want=$(awk -v c="$c" '$1==c":" && $2=="qa.jsonl"{print $3}' paper/mechanism/data/COLLAPSE_SNAPSHOT.txt)
+  case $c in c200) f=directions/C_fast_acquisition/data/fictional_v2_200/qa.jsonl;; ships200) f=directions/C_fast_acquisition/data/ships200/qa.jsonl;; esac
+  [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$want" ] || echo "MISMATCH $c"
+done
+awk '/^  [^ ]+: / && $NF ~ /^[0-9a-f]{64}$/{tag=$1; sub(":$","",tag); print tag, $NF}' \
+  paper/mechanism/data/COLLAPSE_SNAPSHOT.txt |
+while read -r tag want; do
+  [ "$(sha256sum "experiments/results/$tag/generations-inject-epoch30-heldout.json" | cut -d' ' -f1)" = "$want" ] || echo "MISMATCH $tag"
+done
+# expected: 无 MISMATCH（2/2 corpora + 12/12 cells）
+
+# --- REPLICATION_SNAPSHOT（6 source/file pairs）---
+awk '/ -> / && / source / && / file /{print $1, $3, $5, $7}' paper/mechanism/data/REPLICATION_SNAPSHOT.txt |
+while read -r rel dst sd fd; do
+  src=""
+  for cand in "experiments/$rel" "scratch/paper_c_refreeze_20261216/$(basename "$rel")"; do
+    [ "$(sha256sum "$cand" 2>/dev/null | cut -d' ' -f1)" = "$sd" ] && src="$cand"
+  done
+  [ -n "$src" ] && [ "$(sha256sum "paper/mechanism/$dst" | cut -d' ' -f1)" = "$fd" ] || echo "MISMATCH $rel -> $dst"
+done
+# expected: 无 MISMATCH（6/6；summary/runs/frequency_bins 的 source 匹配 scratch/paper_c_refreeze_20261216/）
+
+# --- repl_arms + repl_cluster_ci（jq 读内嵌 inputs）---
+jq -r '.provenance.inputs | to_entries[] | [.key, .value.sha256] | @tsv' paper/mechanism/data/repl_arms.json |
+while IFS=$'\t' read -r k h; do
+  [ "$(sha256sum "paper/mechanism/data/$k" | cut -d' ' -f1)" = "$h" ] || echo "MISMATCH $k"
+done
+# expected: 无 MISMATCH（4/4 inputs；rows=33）
+jq -r '.provenance.inputs["repl_runs.csv"].row_count' paper/mechanism/data/repl_arms.json   # 33
+jq -r '.inputs | to_entries[] | [.value.path, .value.sha256] | @tsv' paper/mechanism/data/repl_cluster_ci.json |
+while IFS=$'\t' read -r p h; do
+  [ "$(sha256sum "$p" | cut -d' ' -f1)" = "$h" ] || echo "MISMATCH $p"
+done
+# expected: 无 MISMATCH（18/18 cluster_ci inputs）
+
+# --- 4 个被引 data digest（sha256sum 直接输出，与上文预期比对）---
+sha256sum paper/mechanism/data/natural_docs.json paper/mechanism/data/natural_docs_15b.json \
+          paper/mechanism/data/repl_collapse.json paper/mechanism/data/sevenB_evidence.json
+# expected: fb039880… / 614062ef… / f7e1a007… / 7084b9b5…
+
+# 冻结 vs raw（POSIX/coreutils：逐 seed heldout_em 末行均值；无 Python）
+avg() { for f in $1; do tail -1 "$f" | grep -o '"heldout_em": *[0-9.eE-]*' | awk '{print $2}'; done | awk '{s+=$1; n++} END{printf "%.4f\n", s/n}'; }
+q=experiments/results/ccfa_ext_q06b_ulpscope; g=experiments/results/ccfa_ext_gemma2b
+echo "q06b ships200 online=$(avg "$q/q06b_ships200_ulp_scope_online_s*/metrics.jsonl") midrun=$(avg "$q/q06b_ships200_ulp_scope_midrun_s*/metrics.jsonl")"
+echo "q06b natural bf16=$(avg "$q/q06b_natural_wiki_bf16_s*/metrics.jsonl") online=$(avg "$q/q06b_natural_wiki_ulp_scope_online_s*/metrics.jsonl") kahan=$(avg "$q/q06b_natural_wiki_kahan_bf16_s*/metrics.jsonl")"
+echo "gemma natural bf16=$(avg "$g/gemma2b_natural_wiki_bf16_s*/metrics.jsonl") online=$(avg "$g/gemma2b_natural_wiki_ulp_scope_online_s*/metrics.jsonl") kahan=$(avg "$g/gemma2b_natural_wiki_kahan_bf16_s*/metrics.jsonl")"
 # expected: 0.8111 0.8187 / 0.0632 0.1321 0.1589 / 0.0531 0.1125 0.1594
-PY
 grep -rl "ulp_scope\|ULPRes\|ulp_scope_online\|ulp_scope_midrun" paper/mechanism/data/*.json  # 0 files
 git ls-files experiments/results/ccfa_ext_q06b_ulpscope | wc -l   # 194
 git ls-files experiments/results/ccfa_ext_gemma2b | wc -l         # 190
 git ls-files experiments/results/knowc_gen3_sr_drift | wc -l      # 240
 git ls-files experiments/results/ccfa_ext_llama8b | wc -l         # 5
+
+# per-seed 入库（git tracked）vs 派生快照（时间戳）
+for d in ccfa_ext_q06b_ulpscope ccfa_ext_gemma2b ccfa_ext_q06b knowc_gen3_sr_drift ccfa_ext_llama8b; do
+  p=experiments/results/$d
+  printf "%-24s tracked=%-4s metrics=%-3s done=%-3s manifest=%s\n" "$d" "$(git ls-files $p | wc -l)" "$(git ls-files $p | grep -c 'metrics.jsonl')" "$(git ls-files $p | grep -c '/DONE$')" "$(git ls-files $p | grep -c 'MANIFEST.json')"
+done
+# expected: ccfa_ext_q06b_ulpscope 194/18/18/18; ccfa_ext_gemma2b 190/20/20/20; ccfa_ext_q06b 176/10/10/10;
+#           knowc_gen3_sr_drift 240/0/40/0; ccfa_ext_llama8b 5/0/0/0
+git log -1 --format='%h %ci %s' -- paper/mechanism/data/ccfa_ext.json            # 97015f6 2026-12-21 20:49:13
+git log -1 --format='%h %ci %s' -- experiments/results/ccfa_ext_q06b_ulpscope  # 98912d9 2026-12-22 11:05:40
 
 # 运行目录完整性（[结果摘要] 目录枚举 + DONE/MANIFEST 存在计数）
 # ccfa_ext_q06b_ulpscope: 18 dirs / 18 DONE / 18 MANIFEST
@@ -427,15 +463,11 @@ git ls-files experiments/results/ccfa_ext_llama8b | wc -l         # 5
 # knowc_gen3_sr_drift:   41 dirs / 40 DONE (缺 ulp_scope_res_lr2e-5_s2)
 # knowc_gen3_qwen7b:      2 dirs / 0 files (untracked empty)
 
-# GPU 资源发现证据（读取已落盘探针，不实时调用 nvidia-smi）
-python3 -B - <<'PY'
-import json
-d = json.load(open('reports/gpu_probe/20261221T100650Z.json'))
-print({k: d[k] for k in ('hostname','cuInit','cuda_available','device_count','verdict')})
-print('\n'.join(d['nvidia_smi_query']['stdout'].splitlines()[:8]))  # includes memory.used per GPU
-# expected dict: hostname good3090, cuInit 0, cuda_available True, device_count 7, verdict PASS
+# GPU 资源发现证据（jq 读已落盘探针 JSON，不实时调用 nvidia-smi）
+jq '{hostname, cuInit, cuda_available, device_count, verdict}' reports/gpu_probe/20261221T100650Z.json
+jq -r '.nvidia_smi_query.stdout' reports/gpu_probe/20261221T100650Z.json | head -8
+# expected: hostname good3090, cuInit 0, cuda_available true, device_count 7, verdict PASS
 # expected table: 7 GPUs with used 19140/2766/7094/8758/21344/14794/15586 MiB
-PY
 nvidia-smi --query-gpu=index,name,memory.total,memory.used,utilization.gpu --format=csv,noheader
 # -> Failed to initialize NVML: Unknown Error   (worker sandbox; 需 reports/gpu_env.sh 的 venue)
 ls /mnt/dolphinfs        # -> No such file or directory

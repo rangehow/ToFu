@@ -46,3 +46,24 @@ Regeneration notes (run in a scratch directory, then copy the emitted log):
 Do not hand-edit the wrapping in these files: tests assert the real physical
 line breaks (for example `"' on\n page"` and width-column prefixes of long
 keys) are present.
+
+## Synthetic mid-line fixtures (marked boundary)
+
+The `synthetic_*.log.txt` files are **hand-built external-log shapes**, not
+pdflatex output. Real LaTeX/natbib warnings go through
+`\GenericWarning`/`\PackageWarning`, whose write starts with `^^J` newline
+(`/usr/share/texlive/texmf-dist/tex/latex/base/latex.ltx` 6993-6998), so
+standard real TeX transcript warnings begin at column 0; every warning in the
+non-synthetic fixtures above was verified to start at column 0. A warning
+appearing mid-line after a file-stack token (`(./main.tex ...LaTeX Warning:
+Reference ...`) models a merged/preprocessed external transcript, and
+`parse_compile_logs` still rejoins it only when the prefix is a TeX
+file-stack token sequence (`(`path / `)`), never arbitrary prose.
+
+| Fixture | Shape | Covers |
+| --- | --- | --- |
+| `synthetic_midline_file_prefix_wrapped_79.log.txt` | synthetic, 79-col hard wrap | `(./main.tex ` + spaces + `LaTeX Warning: Reference `foo'...` wrapped before `undefined`; old parser returned clean/empty |
+| `synthetic_midline_file_prefix_unwrapped.log.txt` | synthetic, same line unwrapped | control showing the same mid-line warning already parsed when not wrapped |
+| `synthetic_midline_long_keys_wrapped_79.log.txt` | synthetic, 79-col hard wrap | mid-line long reference key and natbib citation key crossing the 79-col boundary |
+| `synthetic_midline_adjacent_records_79.log.txt` | synthetic, 79-col hard wrap | truncated mid-line warning followed by a wrapped warning record; next record must survive and the truncated line makes the log uncertain |
+| `synthetic_ordinary_text.log.txt` | synthetic, ordinary transcript text | parentheses/file tokens and prose mentioning `Warning:` must stay clean and must not be stitched into keys |

@@ -3907,6 +3907,113 @@ Latency is 12.3 ms.
     }
 
     #[test]
+    fn compile_log_parser_rejoins_synthetic_midline_file_prefix_wrapped_warning() {
+        let wrapped = include_str!(
+            "../../tests/fixtures/compile_logs/synthetic_midline_file_prefix_wrapped_79.log.txt"
+        );
+        let unwrapped = include_str!(
+            "../../tests/fixtures/compile_logs/synthetic_midline_file_prefix_unwrapped.log.txt"
+        );
+        assert!(
+            wrapped
+                .lines()
+                .any(|line| line.len() == 79 && line.ends_with("undefin")),
+            "fixture must hard-wrap the mid-line warning before `undefined`"
+        );
+        assert!(unwrapped.contains("LaTeX Warning: Reference `foo'"));
+        let parsed_unwrapped = parse_compile_logs(unwrapped, None, None);
+        assert_eq!(
+            string_list(&parsed_unwrapped["undefined_references"]),
+            vec!["foo".to_string()]
+        );
+        let parsed = parse_compile_logs(wrapped, None, None);
+        assert_eq!(
+            string_list(&parsed["undefined_references"]),
+            vec!["foo".to_string()],
+            "mid-line file prefix wrap must recover foo: {parsed}"
+        );
+        assert_eq!(parsed["clean"], false, "{parsed}");
+        assert_eq!(parsed["parse_uncertain"], false, "{parsed}");
+    }
+
+    #[test]
+    fn compile_log_parser_rejoins_synthetic_midline_long_keys_wrapped() {
+        let log = include_str!(
+            "../../tests/fixtures/compile_logs/synthetic_midline_long_keys_wrapped_79.log.txt"
+        );
+        let parsed = parse_compile_logs(log, None, None);
+        assert_eq!(
+            string_list(&parsed["undefined_references"]),
+            vec![digits_key(80)],
+            "{parsed}"
+        );
+        assert_eq!(
+            string_list(&parsed["undefined_citations"]),
+            vec![author_year_key(60)],
+            "{parsed}"
+        );
+        assert_eq!(parsed["clean"], false, "{parsed}");
+        assert_eq!(parsed["parse_uncertain"], false, "{parsed}");
+
+        // A mid-line duplicate label wraps the same way as references/citations.
+        let duplicate_key = author_year_key(80);
+        let logical = format!("(./main.tex LaTeX Warning: Label `{duplicate_key}' multiply defined.");
+        let log = format!(
+            "This is pdfTeX, Version 3.141592653\n{}\n",
+            wrap_tex_line(79, &logical)
+        );
+        let parsed = parse_compile_logs(&log, None, None);
+        assert_eq!(
+            string_list(&parsed["duplicate_labels"]),
+            vec![duplicate_key],
+            "{parsed}"
+        );
+        assert_eq!(parsed["parse_uncertain"], false, "{parsed}");
+    }
+
+    #[test]
+    fn compile_log_parser_synthetic_midline_adjacent_records_keep_next_warning() {
+        let log = include_str!(
+            "../../tests/fixtures/compile_logs/synthetic_midline_adjacent_records_79.log.txt"
+        );
+        let expected_key = digits_key(60);
+        let parsed = parse_compile_logs(log, None, None);
+        assert_eq!(
+            string_list(&parsed["undefined_references"]),
+            vec![expected_key],
+            "truncated mid-line warning must not swallow the next wrapped warning: {parsed}"
+        );
+        for key in string_list(&parsed["undefined_references"]) {
+            assert!(!key.contains("LaTeX Warning"), "{key}");
+            assert!(!key.contains("xxxxxxxx"), "{key}");
+        }
+        assert_eq!(parsed["parse_uncertain"], true, "{parsed}");
+        assert_eq!(parsed["clean"], false, "{parsed}");
+    }
+
+    #[test]
+    fn compile_log_parser_synthetic_ordinary_text_not_misjudged() {
+        let log = include_str!(
+            "../../tests/fixtures/compile_logs/synthetic_ordinary_text.log.txt"
+        );
+        let parsed = parse_compile_logs(log, None, None);
+        assert!(string_list(&parsed["undefined_references"]).is_empty());
+        assert!(string_list(&parsed["undefined_citations"]).is_empty());
+        assert_eq!(parsed["parse_uncertain"], false, "{parsed}");
+        assert_eq!(parsed["clean"], true, "{parsed}");
+
+        // Prose after a file token is not a warning start, even if it quotes a
+        // warning prefix followed by ordinary text.
+        let prose = "This is pdfTeX, Version 3.141592653\n\
+                     (./main.tex ordinary prose with LaTeX Warning: Reference `not-a-warning\n\
+                     still ordinary text\n";
+        let parsed = parse_compile_logs(prose, None, None);
+        assert!(string_list(&parsed["undefined_references"]).is_empty());
+        assert_eq!(parsed["parse_uncertain"], false, "{parsed}");
+        assert_eq!(parsed["clean"], true, "{parsed}");
+    }
+
+    #[test]
     fn bib_years_corpus_blocks_volume_and_page_numbers_from_sourcing_prose_metrics() {
         let bib = "@inproceedings{li2024,\n  title={SnapKV},\n  author={Li, Yuhong},\n  volume={37},\n  pages={120--145},\n  year={2024}\n}\n";
         let years_only = extract_bib_years_corpus(bib);

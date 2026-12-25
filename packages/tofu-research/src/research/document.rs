@@ -2224,10 +2224,8 @@ pub fn review_badness(critique: &Value) -> (i64, i64, i64, i64) {
 /// continuing a wrapped warning. Guards against a truncated warning absorbing
 /// the next diagnostic line when its own line happens to end at the wrap column.
 fn starts_new_log_record(line: &str) -> bool {
-    const RECORD_PREFIXES: [&str; 13] = [
+    const RECORD_PREFIXES: [&str; 11] = [
         "LaTeX Warning:",
-        "Package ",
-        "Class ",
         "LaTeX Font ",
         "LaTeX Info:",
         "LaTeX2e ",
@@ -2239,9 +2237,21 @@ fn starts_new_log_record(line: &str) -> bool {
         "This is ",
         "! ",
     ];
-    RECORD_PREFIXES
+    if RECORD_PREFIXES
         .iter()
         .any(|prefix| line.starts_with(prefix))
+    {
+        return true;
+    }
+    if line.starts_with("Package: ") || line.starts_with("Class: ") {
+        return true;
+    }
+    // A wrapped key may legitimately continue with text starting "Package "
+    // (keys may contain spaces), so require the structured record marker.
+    (line.starts_with("Package ") || line.starts_with("Class "))
+        && [" Warning:", " Info:", " Error:", " Note:"]
+            .iter()
+            .any(|kind| line.contains(kind))
 }
 
 /// TeX refuses `max_print_line < 60` at startup ("Ouch---my internal
@@ -2327,6 +2337,30 @@ fn warning_matcher_for_line<'a>(
             search = pos + 1;
             if search >= line.len() {
                 break;
+            }
+        }
+    }
+    // A log cut off at EOF can end exactly at a warning header without the
+    // trailing space that starts its key; it is still an unresolved warning,
+    // never a clean log. Prose before the header is not accepted.
+    const TRUNCATED_HEADERS: [(&str, usize); 4] = [
+        ("LaTeX Warning: Reference", 0),
+        ("LaTeX Warning: Citation", 1),
+        ("Package natbib Warning: Citation", 1),
+        ("LaTeX Warning: Label", 2),
+    ];
+    for (header, kind) in TRUNCATED_HEADERS {
+        if let Some(prefix) = line.strip_suffix(header) {
+            if prefix.is_empty() || is_tex_file_stack_prefix(prefix) {
+                let re = match kind {
+                    0 => re_ref,
+                    1 => re_cite,
+                    _ => re_dup_lbl,
+                };
+                let pos = prefix.len();
+                if best.is_none_or(|(best_pos, _)| pos < best_pos) {
+                    best = Some((pos, re));
+                }
             }
         }
     }
@@ -4160,8 +4194,7 @@ Latency is 12.3 ms.
         for width in [60usize, 79, 100, 120] {
             let first = format!("LaTeX Warning: Reference `{}", "k".repeat(width - 26));
             assert_eq!(first.len(), width);
-            let next_ref =
-                "LaTeX Warning: Reference `real' on page 1 undefined on input line 6.";
+            let next_ref = "LaTeX Warning: Reference `real' on page 1 undefined on input line 6.";
 
             // A real warning record after the truncated line must stay separate.
             let package_warning =

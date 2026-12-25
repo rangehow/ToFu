@@ -1228,6 +1228,15 @@ pub(super) async fn collect_retained_build_hints(
     let Ok(Value::Object(proj)) = routes.query("paper.document.current", q).await else {
         return Vec::new();
     };
+    retained_build_hints_from_current(&proj)
+}
+
+/// Project the `paper.document.current` storage record onto the immutable build
+/// hint consumed by the overview scanner. The storage document status is
+/// `idle|pending|ready|failed|interrupted`; the retained receipt itself owns
+/// the build outcome (`success|failed|cancelled`), `completed_at`, and
+/// `document.pdf` artifact.
+fn retained_build_hints_from_current(proj: &Map<String, Value>) -> Vec<RetainedBuildHint> {
     let source = proj
         .get("source")
         .and_then(Value::as_object)
@@ -1247,19 +1256,35 @@ pub(super) async fn collect_retained_build_hints(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    let status = proj
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_owned();
     let receipt = proj.get("receipt").and_then(Value::as_object);
+    let status = receipt
+        .and_then(|r| r.get("status"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            match proj
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+            {
+                "pending" => "building",
+                "ready" => "success",
+                "failed" | "interrupted" => "failed",
+                other => other,
+            }
+            .to_owned()
+        });
     let build_id = receipt
         .and_then(|r| r.get("build_id"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
     let compiled_at_ms = receipt
-        .and_then(|r| r.get("finished_at_ms").or_else(|| r.get("created_at_ms")))
+        .and_then(|r| {
+            r.get("completed_at")
+                .or_else(|| r.get("finished_at_ms"))
+                .or_else(|| r.get("created_at_ms"))
+        })
         .and_then(Value::as_i64);
     let page_count = receipt
         .and_then(|r| r.get("page_count"))
@@ -1270,11 +1295,11 @@ pub(super) async fn collect_retained_build_hints(
         .and_then(Value::as_array)
         .is_some_and(|arr| {
             arr.iter()
-                .any(|a| a.get("name").and_then(Value::as_str) == Some("main.pdf"))
+                .any(|a| a.get("name").and_then(Value::as_str) == Some("document.pdf"))
         });
     let pdf_url = if has_pdf && !document_id.is_empty() && !build_id.is_empty() {
         Some(format!(
-            "/api/v4/paper/builds/{}/{}/artifacts/main.pdf",
+            "/api/v4/paper/builds/{}/{}/artifacts/document.pdf",
             percent_encode_component(&document_id),
             percent_encode_component(&build_id),
         ))
@@ -1589,21 +1614,31 @@ pub(super) async fn handle_paper_projects_list(
     let owned = resolve_owned_projects(routes, owner_id).await;
     let now_ms = now_millis();
 
-    let scan_tasks = owned.into_iter().map(|project| {
-        let tenant_for_task = tenant_id.clone();
-        let input = PaperOverviewInput {
-            project_id: project.id.clone(),
-            project_path: project.canon_path.clone(),
-            project_name: project.name.clone(),
-            asset_url_prefix: asset_url_prefix_for(&project),
-            retained_builds: Vec::new(),
-            cached_review: None,
-            now_ms,
-        };
-        crate::spawn_blocking(move || {
-            load_or_analyze_paper_summary_sync(owner_id, tenant_for_task, input)
-        })
-    });
+    let retained = futures_util::future::join_all(
+        owned
+            .iter()
+            .map(|project| collect_retained_build_hints(routes, owner_id, &project.display_path)),
+    )
+    .await;
+
+    let scan_tasks = owned
+        .into_iter()
+        .zip(retained)
+        .map(|(project, retained_builds)| {
+            let tenant_for_task = tenant_id.clone();
+            let input = PaperOverviewInput {
+                project_id: project.id.clone(),
+                project_path: project.canon_path.clone(),
+                project_name: project.name.clone(),
+                asset_url_prefix: asset_url_prefix_for(&project),
+                retained_builds,
+                cached_review: None,
+                now_ms,
+            };
+            crate::spawn_blocking(move || {
+                load_or_analyze_paper_summary_sync(owner_id, tenant_for_task, input)
+            })
+        });
     let mut summaries: Vec<PaperProjectSummary> = futures_util::future::join_all(scan_tasks)
         .await
         .into_iter()
@@ -2579,6 +2614,69 @@ mod tests {
             *store.queried.lock().unwrap(),
             vec!["review:acl:en", "review:acl:zh"]
         );
+    }
+
+    #[test]
+    fn retained_build_hints_read_the_current_receipt_contract() {
+        let doc_id = "a".repeat(64);
+        let build_id = "b".repeat(32);
+        let proj = json!({
+            "document_id": doc_id,
+            "status": "ready",
+            "source": {
+                "source": "local",
+                "path": "main.tex",
+                "project_root": "/papers/demo",
+                "main_file": "main.tex",
+                "label": "main.tex"
+            },
+            "receipt": {
+                "schema_version": 1,
+                "build_id": build_id,
+                "document_id": doc_id,
+                "owner_user_id": 1,
+                "target": "host",
+                "source_digest": "c".repeat(64),
+                "version_verified": true,
+                "main_file": "main.tex",
+                "engine": "pdflatex",
+                "toolchain": "texlive",
+                "status": "success",
+                "started_at": 1000,
+                "completed_at": 2000,
+                "artifacts": [{
+                    "name": "document.pdf",
+                    "sha256": "d".repeat(64),
+                    "size_bytes": 12
+                }],
+                "diagnostics": []
+            }
+        });
+        let hints = retained_build_hints_from_current(proj.as_object().expect("projection"));
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].status, "success");
+        assert_eq!(hints[0].compiled_at_ms, Some(2000));
+        assert_eq!(
+            hints[0].pdf_url,
+            Some(format!(
+                "/api/v4/paper/builds/{doc_id}/{build_id}/artifacts/document.pdf"
+            ))
+        );
+
+        let legacy_artifact = json!({
+            "document_id": doc_id,
+            "status": "ready",
+            "source": {"main_file": "main.tex"},
+            "receipt": {
+                "build_id": build_id,
+                "status": "success",
+                "completed_at": 2000,
+                "artifacts": [{"name": "main.pdf"}]
+            }
+        });
+        let hints =
+            retained_build_hints_from_current(legacy_artifact.as_object().expect("projection"));
+        assert_eq!(hints[0].pdf_url, None);
     }
 
     #[test]

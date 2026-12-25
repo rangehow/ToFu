@@ -468,3 +468,132 @@ async fn paper_submission_override_persists_force_submit_and_keeps_honest_verdic
         serde_json::from_slice(&cleared.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert!(cleared_body["data"]["user_override"].is_null());
 }
+
+#[tokio::test]
+async fn retained_document_pdf_is_selected_consistently_by_overview_and_project_list() {
+    struct RetainedStore {
+        canon: PathBuf,
+        document_current: Value,
+    }
+
+    impl ApiStoragePort for RetainedStore {
+        fn query(
+            &self,
+            operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            let path = self.canon.to_string_lossy().into_owned();
+            match operation {
+                "project.recent.list" => Ok(json!([{ "path": path }])),
+                "record.get" => Ok(json!({
+                    "version": 1,
+                    "value": {
+                        "user_id": 42,
+                        "projectPath": path,
+                        "conversationId": "conv-coord"
+                    }
+                })),
+                "conversation.get" => Ok(json!({
+                    "settings": { "projectPath": path }
+                })),
+                "paper.document.current" => Ok(self.document_current.clone()),
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    let paper_dir = tempfile::tempdir().unwrap();
+    build_sample_paper_dir(paper_dir.path());
+    let canon = std::fs::canonicalize(paper_dir.path()).unwrap();
+    let canon_str = canon.to_string_lossy().into_owned();
+    let paper_id = stable_project_id(canon_str.trim_end_matches('/'));
+    let doc_id = "a".repeat(64);
+    let build_id = "b".repeat(32);
+    let expected = format!("/api/v4/paper/builds/{doc_id}/{build_id}/artifacts/document.pdf");
+    let current = json!({
+        "document_id": doc_id,
+        "status": "ready",
+        "source": {
+            "source": "local",
+            "path": "main.tex",
+            "project_root": canon_str,
+            "main_file": "main.tex",
+            "label": "main.tex"
+        },
+        "receipt": {
+            "schema_version": 1,
+            "build_id": build_id,
+            "document_id": doc_id,
+            "owner_user_id": 42,
+            "target": "host",
+            "source_digest": "c".repeat(64),
+            "version_verified": true,
+            "main_file": "main.tex",
+            "engine": "pdflatex",
+            "toolchain": "texlive",
+            "status": "success",
+            "started_at": 1000,
+            "completed_at": 4_102_444_800_000_i64,
+            "artifacts": [{
+                "name": "document.pdf",
+                "sha256": "d".repeat(64),
+                "size_bytes": 12
+            }],
+            "diagnostics": []
+        }
+    });
+    let routes = NativeRoutes::with_store(Arc::new(RetainedStore {
+        canon,
+        document_current: current,
+    }));
+    let auth = owner_principal(42);
+    let headers = HeaderMap::new();
+
+    let overview = routes
+        .handle(
+            &Method::GET,
+            &format!("/api/v4/projects/{paper_id}/paper-overview"),
+            None,
+            &headers,
+            Bytes::new(),
+            Some(&auth),
+            "req-overview-retained",
+        )
+        .await
+        .expect("overview handled");
+    assert_eq!(overview.status(), StatusCode::OK);
+    let overview_body: Value =
+        serde_json::from_slice(&overview.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(overview_body["data"]["manuscripts"][0]["pdf_url"], expected);
+
+    let list = routes
+        .handle(
+            &Method::GET,
+            "/api/v4/paper/projects",
+            None,
+            &headers,
+            Bytes::new(),
+            Some(&auth),
+            "req-list-retained",
+        )
+        .await
+        .expect("projects list handled");
+    assert_eq!(list.status(), StatusCode::OK);
+    let list_body: Value =
+        serde_json::from_slice(&list.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let listed = &list_body["data"]["projects"][0];
+    assert_eq!(listed["pdf_url"], expected);
+    assert_eq!(
+        listed["manuscript_id"],
+        overview_body["data"]["primary_manuscript_id"]
+    );
+}

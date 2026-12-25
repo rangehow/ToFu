@@ -281,10 +281,25 @@ export function renderPaperWorkbench(failed = false): void {
 export async function openPaperWorkbench(load: () => Promise<void>): Promise<void> {
   const token = ++generation;
   const paper = String(state()._activePaperId || '');
+  const before = getActiveProjectManuscript();
   renderPaperWorkbench();
   if (getActiveProjectManuscript() && state()._reportView?.('review')?.stream?.status === 'done') {
     const refreshed = await refreshActiveProjectPaper();
-    if (refreshed && token === generation) renderPaperWorkbench();
+    if (refreshed && token === generation) {
+      const after = getActiveProjectManuscript();
+      if (before && after && (
+        before.id !== after.id
+        || before.pdf_url !== after.pdf_url
+        || before.compiled_at_ms !== after.compiled_at_ms
+        || before.page_count !== after.page_count
+        || before.pdf_rel_path !== after.pdf_rel_path
+        || before.pdf_is_stale !== after.pdf_is_stale
+      )) {
+        bindProjectManuscript(after);
+        if (after.pdf_url) void state()._loadPaperPdf?.(after.pdf_url);
+      }
+      renderPaperWorkbench();
+    }
     return;
   }
   if (!state()._paperHash && !state()._paperParsedText) return;

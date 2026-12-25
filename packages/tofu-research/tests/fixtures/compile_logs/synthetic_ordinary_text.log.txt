@@ -1,0 +1,3 @@
+This is pdfTeX, Version 3.141592653
+(./main.tex This is ordinary transcript text with (parentheses) and no diagnostic.
+(./main.tex Ordinary prose mentioning Warning: but not a key diagnostic.

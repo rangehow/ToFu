@@ -972,7 +972,7 @@ pub fn mq_empty_doc() -> Value {
     json!({"version": 1, "records": {}})
 }
 
-fn mq_parse_doc(bytes: &[u8]) -> Result<Value, String> {
+pub(crate) fn mq_parse_doc(bytes: &[u8]) -> Result<Value, String> {
     let payload: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if !payload.is_object() || !payload.get("records").is_some_and(Value::is_object) {
         return Err("the merge queue record has an unknown shape".into());

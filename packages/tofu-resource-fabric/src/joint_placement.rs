@@ -43,7 +43,7 @@ pub struct JointPlacementRequest {
     /// Required toolchains from `NodeManifest.runtime` (e.g. `["python", "cuda"]`).
     #[serde(default)]
     pub required_runtimes: BTreeSet<String>,
-    /// Minimum required free GPU accelerator memory in GiB for execution placement.
+    /// Minimum observed free GiB across the node, not a single-device fit guarantee.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_accelerator_free_gib: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,30 +117,26 @@ pub fn check_accelerator_vram(
     let Some(required_gib) = min_free_gib.filter(|v| v.is_finite() && *v > 0.0) else {
         return Ok(());
     };
-    let manifest = inventory
+    // A delta can renew the manifest without replacing its dynamic sample.
+    let observed_free = inventory
         .manifest(node)
-        .filter(|manifest| !manifest.is_expired(now));
-    let observed_free = manifest
-        .and_then(|m| m.dynamic_state.as_ref())
-        .and_then(|ds| ds.accelerator_free_gib)
-        .or_else(|| {
-            manifest
-                .and_then(|m| m.compute.as_ref())
-                .map(|c| {
-                    c.accelerators
-                        .iter()
-                        .filter_map(|a| a.memory_gib_per_device.map(|g| g * a.count as f64))
-                        .sum::<f64>()
-                })
-                .filter(|total| *total > 0.0)
-        });
+        .filter(|manifest| !manifest.is_expired(now))
+        .and_then(|manifest| {
+            let sample = manifest.dynamic_state.as_ref()?;
+            let expires_at = sample.observed_at + manifest.inventory.ttl_seconds;
+            if !expires_at.is_finite() || sample.observed_at > now || now > expires_at {
+                return None;
+            }
+            sample.accelerator_free_gib
+        })
+        .filter(|free| free.is_finite() && *free >= 0.0);
     match observed_free {
-        Some(avail) if avail + f64::EPSILON >= required_gib => Ok(()),
+        Some(avail) if avail >= required_gib => Ok(()),
         Some(avail) => Err(format!(
             "node {node} has {avail:.1} GiB free accelerator VRAM, below required {required_gib:.1} GiB"
         )),
         None => Err(format!(
-            "node {node} has no accelerator VRAM telemetry (required {required_gib:.1} GiB)"
+            "node {node} has no accelerator VRAM telemetry valid now (required {required_gib:.1} GiB)"
         )),
     }
 }
@@ -344,7 +340,71 @@ mod tests {
     }
 
     #[test]
-    fn runtime_and_accelerator_vram_checks_respect_dynamic_state_static_fallback_and_expiry() {
+    fn joint_execution_requires_fresh_node_free_vram_only_when_requested() {
+        let mut inv = fixture_inventory();
+        let mut manifest = backend_manifest(now(), None);
+        manifest.compute.as_mut().unwrap().accelerators[0].count = 2;
+        inv.manifests.push(manifest);
+        let mut request: JointPlacementRequest = serde_json::from_value(serde_json::json!({
+            "execution": {
+                "policy": {"mode": "pinned", "node_id": "backend-server"},
+                "operation": "execute", "workspace_id": inv.workspaces[0].id, "path": "backend/"
+            }
+        }))
+        .unwrap();
+        let backend = NodeId::parse("backend-server").unwrap();
+        assert_eq!(
+            place_joint(&inv, &request, now())
+                .unwrap()
+                .execution
+                .unwrap()
+                .node_id,
+            backend
+        );
+        request.min_accelerator_free_gib = Some(32.0);
+        let refused = |inv: &Inventory, at, reason: &str| {
+            let err = place_joint(inv, &request, at).unwrap_err();
+            assert_eq!(err.code, codes::NO_CANDIDATE);
+            assert!(err.reasons.iter().any(|r| r.contains(reason)), "{err:?}");
+        };
+        // Two installed 24 GiB cards say nothing about current free memory.
+        let unknown = "no accelerator VRAM telemetry";
+        refused(&inv, now(), unknown);
+        let mut sample = backend_manifest(now(), Some(0.0)).dynamic_state.unwrap();
+        for (value, reason) in [
+            (None, unknown),
+            (Some(0.0), "0.0 GiB free accelerator VRAM"),
+            (Some(16.0), "16.0 GiB free accelerator VRAM"),
+            (Some(-1.0), unknown),
+            (Some(f64::INFINITY), unknown),
+        ] {
+            sample.accelerator_free_gib = value;
+            inv.manifests[0].dynamic_state = Some(sample.clone());
+            refused(&inv, now(), reason);
+        }
+        // The reported node aggregate is compared once, not per card.
+        sample.accelerator_free_gib = Some(32.0);
+        sample.observed_at = now() + 1.0;
+        inv.manifests[0].dynamic_state = Some(sample.clone());
+        refused(&inv, now(), unknown);
+        sample.observed_at = now();
+        inv.manifests[0].dynamic_state = Some(sample);
+        assert_eq!(
+            place_joint(&inv, &request, now() + 120.0)
+                .unwrap()
+                .execution
+                .unwrap()
+                .node_id,
+            backend
+        );
+        refused(&inv, now() + 121.0, unknown);
+        // A manifest-only delta must not refresh an old observation.
+        inv.manifests[0].inventory.collected_at = now() + 121.0;
+        refused(&inv, now() + 121.0, unknown);
+    }
+
+    #[test]
+    fn runtime_and_accelerator_vram_checks_respect_dynamic_state_and_expiry() {
         let mut inv = fixture_inventory();
         let backend = NodeId::parse("backend-server").unwrap();
         let req_py = BTreeSet::from(["python".to_string()]);
@@ -370,13 +430,6 @@ mod tests {
         assert!(check_accelerator_vram(&inv, &backend, Some(16.0), now())
             .unwrap_err()
             .contains("12.0 GiB free accelerator VRAM"));
-
-        // Static compute fallback when dynamic_state is absent uses 24.0 GiB total.
-        inv.manifests[0] = backend_manifest(now(), None);
-        assert_eq!(
-            check_accelerator_vram(&inv, &backend, Some(24.0), now()),
-            Ok(())
-        );
 
         // Expired manifest (now + 200 > ttl 120) no longer satisfies requirements.
         assert!(

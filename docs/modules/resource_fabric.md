@@ -138,6 +138,19 @@ Every node manifest separates five layers across seven resource dimensions
 5. **Authorization**: stays external (Home ceilings, grants, exports) and is
    never trusted from node self-reports.
 
+The node's local GPU probe runs the documented selective `nvidia-smi` device
+query and never infers a device from a version banner or driver string alone.
+A missing executable or a successful query (including an empty device list for
+a host with zero cards) stays cached in the link's `InventoryTracker`; a
+non-zero exit, timeout, or malformed report is transient, is never presented
+as a genuine zero-card inventory, and is re-probed on the next poll until it
+recovers. A manifest resync invalidates the cached compute facts so a newly
+installed or repaired tool is measured again. Unknown results omit
+`accelerators` and mark discovery `partial`; a successful zero-card query
+sends an empty array with `complete` discovery. Only detected cards trigger
+free-memory sampling; a measured zero is valid. Accelerator facts remain
+observational and never cap or refuse work.
+
 ### Registered SSH storage and native reachability
 
 The SSH adapter enables connection reuse only when a verified private
@@ -183,7 +196,9 @@ response.
 - On a generation gap or `boot_id` change, Rust `apply_delta` returns
   `ResyncRequired`, the bridge reports `manifest_resync_required: true`, and
   `tofu-node`'s `InventoryTracker` resends a full manifest snapshot on the next
-  poll without dropping the session.
+  poll without dropping the session. Because incremental deltas do not carry
+  compute facts, a refreshed compute result (including a recovered GPU probe)
+  is also published in a full manifest snapshot.
 - On SQLite, the bridge publishes observations with the current node key and
   expected record version. Resource inventory reads the same owner's config,
   native manifests and SSH observation pages. The SQL transport checks the
@@ -574,7 +589,15 @@ Contract: `contracts/resource_graph_v1.schema.json` (`tofu.resource-graph/v1`).
    local-only/private codebases → `data_residency_denied`).
 2. **Execution**: selects a node satisfying placement policy (`pinned`,
    `workspace_affinity`, `preferred`, `any_eligible`), grants, labels, and
-   required runtime toolchains (`runtime_requirements`).
+   required runtime toolchains (`required_runtimes`). A positive explicit
+   `min_accelerator_free_gib` compares the reported node aggregate in
+   `dynamic_state.accelerator_free_gib` once. It neither guarantees a fit on
+   one device nor multiplies the reading by device count. Static capacity
+   cannot establish free memory. Both the manifest and the sample (from
+   `observed_at` through the manifest TTL) must be current: a manifest-only
+   delta does not renew the sample. Missing or invalid readings are unknown;
+   measured zero is known and insufficient. This optional placement query
+   does not change work admission; ordinary placement advice leaves it unset.
 3. **Storage**: resolves the `tofu://` logical target and `filesystem_id`.
 4. **Network**: resolves direct or authorized single-hop reachability for every
    required external/internal target.

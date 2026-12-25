@@ -1,0 +1,318 @@
+This is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex 2026.6.30)  25 DEC 2026 16:18
+entering extended mode
+ restricted \write18 enabled.
+ %&-line parsing enabled.
+**main.tex
+(./main.tex
+LaTeX2e <2023-11-01> patch level 1
+L3 programming layer <2024-01-22>
+(/usr/share/texlive/texmf-dist/tex/latex/base/article.cls
+Document Class: article 2023/05/17 v1.4n Standard LaTeX document class
+(/usr/share/texlive/texmf-dist/tex/latex/base/size10.clo
+File: size10.clo 2023/05/17 v1.4n Standard LaTeX file (size option)
+)
+\c@part=\count187
+\c@section=\count188
+\c@subsection=\count189
+\c@subsubsection=\count190
+\c@paragraph=\count191
+\c@subparagraph=\count192
+\c@figure=\count193
+\c@table=\count194
+\abovecaptionskip=\skip48
+\belowcaptionskip=\skip49
+\bibindent=\dimen140
+)
+(/usr/share/texlive/texmf-dist/tex/latex/natbib/natbib.sty
+Package: natbib 2010/09/13 8.31b (PWD, AO)
+\bibhang=\skip50
+\bibsep=\skip51
+LaTeX Info: Redefining \cite on input line 694.
+\c@NAT@ctr=\count195
+)
+(/usr/share/texlive/texmf-dist/tex/latex/l3backend/l3backend-pdftex.def
+File: l3backend-pdftex.def 2024-01-04 L3 backend support: PDF output (pdfTeX)
+\l__color_backend_stack_int=\count196
+\l__pdf_internal_box=\box51
+)
+No file main.aux.
+\openout1 = `main.aux'.
+
+LaTeX Font Info:    Checking defaults for OML/cmm/m/it on input line 3.
+LaTeX Font Info:    ... okay on input line 3.
+LaTeX Font Info:    Checking defaults for OMS/cmsy/m/n on input line 3.
+LaTeX Font Info:    ... okay on input line 3.
+LaTeX Font Info:    Checking defaults for OT1/cmr/m/n on input line 3.
+LaTeX Font Info:    ... okay on input line 3.
+LaTeX Font Info:    Checking defaults for T1/cmr/m/n on input line 3.
+LaTeX Font Info:    ... okay on input line 3.
+LaTeX Font Info:    Checking defaults for TS1/cmr/m/n on input line 3.
+LaTeX Font Info:    ... okay on input line 3.
+LaTeX Font Info:    Checking defaults for OMX/cmex/m/n on input line 3.
+LaTeX Font Info:    ... okay on input line 3.
+LaTeX Font Info:    Checking defaults for U/cmr/m/n on input line 3.
+LaTeX Font Info:    ... okay on input line 3.
+
+LaTeX Warning: Reference `0' on page 1 undefined on input line 4.
+
+
+Package natbib Warning: Citation `0' on page 1 undefined on input line 5.
+
+
+LaTeX Warning: Reference `s' on page 1 undefined on input line 6.
+
+
+Package natbib Warning: Citation `s' on page 1 undefined on input line 7.
+
+
+LaTeX Warning: Reference `0123456789012' on page 1 undefined on input line 8.
+
+
+Package natbib Warning: Citation `0123456789012' on page 1 undefined on input line 9.
+
+
+LaTeX Warning: Reference `smith2020abcd' on page 1 undefined on input line 10.
+
+
+Package natbib Warning: Citation `smith2020abcd' on page 1 undefined on input line 11.
+
+
+LaTeX Warning: Reference `012345678901234567890123456789012345' on page 1 undefined on input line 12
+.
+
+
+Package natbib Warning: Citation `012345678901234567890123456789012345' on page 1 undefined on input
+ line 13.
+
+
+LaTeX Warning: Reference `smith2020abcdefghijklmnopqrstuvwxyza' on page 1 undefined on input line 14
+.
+
+
+Package natbib Warning: Citation `smith2020abcdefghijklmnopqrstuvwxyza' on page 1 undefined on input
+ line 15.
+
+
+LaTeX Warning: Reference `012345678901234567890123456789012345678901234' on page 1 undefined on inpu
+t line 16.
+
+
+Package natbib Warning: Citation `012345678901234567890123456789012345678901234' on page 1 undefined
+ on input line 17.
+
+
+LaTeX Warning: Reference `smith2020abcdefghijklmnopqrstuvwxyzabcdefghij' on page 1 undefined on inpu
+t line 18.
+
+
+Package natbib Warning: Citation `smith2020abcdefghijklmnopqrstuvwxyzabcdefghij' on page 1 undefined
+ on input line 19.
+
+
+LaTeX Warning: Reference `0123456789012345678901234567890123456789012345' on page 1 undefined on inp
+ut line 20.
+
+
+Package natbib Warning: Citation `0123456789012345678901234567890123456789012345' on page 1 undefine
+d on input line 21.
+
+
+LaTeX Warning: Reference `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijk' on page 1 undefined on inp
+ut line 22.
+
+
+Package natbib Warning: Citation `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijk' on page 1 undefine
+d on input line 23.
+
+
+LaTeX Warning: Reference `01234567890123456789012345678901234567890123456789012' on page 1 undefined
+ on input line 24.
+
+
+Package natbib Warning: Citation `01234567890123456789012345678901234567890123456789012' on page 1 u
+ndefined on input line 25.
+
+
+LaTeX Warning: Reference `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqr' on page 1 undefined
+ on input line 26.
+
+
+Package natbib Warning: Citation `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqr' on page 1 u
+ndefined on input line 27.
+
+
+LaTeX Warning: Reference `012345678901234567890123456789012345678901234567890123' on page 1 undefine
+d on input line 28.
+
+
+Package natbib Warning: Citation `012345678901234567890123456789012345678901234567890123' on page 1 
+undefined on input line 29.
+
+
+LaTeX Warning: Reference `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrs' on page 1 undefine
+d on input line 30.
+
+
+Package natbib Warning: Citation `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrs' on page 1 
+undefined on input line 31.
+
+
+LaTeX Warning: Reference `012345678901234567890123456789012345678901234567890123456789' on page 1 un
+defined on input line 32.
+
+
+Package natbib Warning: Citation `012345678901234567890123456789012345678901234567890123456789' on p
+age 1 undefined on input line 33.
+
+
+LaTeX Warning: Reference `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxy' on page 1 un
+defined on input line 34.
+
+
+Package natbib Warning: Citation `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxy' on p
+age 1 undefined on input line 35.
+
+
+LaTeX Warning: Reference `01234567890123456789012345678901234567890123456789012345678901' on page 1 
+undefined on input line 36.
+
+
+Package natbib Warning: Citation `01234567890123456789012345678901234567890123456789012345678901' on
+ page 1 undefined on input line 37.
+
+
+LaTeX Warning: Reference `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyza' on page 1 
+undefined on input line 38.
+
+
+Package natbib Warning: Citation `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyza' on
+ page 1 undefined on input line 39.
+
+
+LaTeX Warning: Reference `012345678901234567890123456789012345678901234567890123456789012345' on pag
+e 1 undefined on input line 40.
+
+
+Package natbib Warning: Citation `012345678901234567890123456789012345678901234567890123456789012345
+' on page 1 undefined on input line 41.
+
+
+LaTeX Warning: Reference `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcde' on pag
+e 1 undefined on input line 42.
+
+
+Package natbib Warning: Citation `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcde
+' on page 1 undefined on input line 43.
+
+
+LaTeX Warning: Reference `0123456789012345678901234567890123456789012345678901234567890123456' on pa
+ge 1 undefined on input line 44.
+
+
+Package natbib Warning: Citation `012345678901234567890123456789012345678901234567890123456789012345
+6' on page 1 undefined on input line 45.
+
+
+LaTeX Warning: Reference `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdef' on pa
+ge 1 undefined on input line 46.
+
+
+Package natbib Warning: Citation `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcde
+f' on page 1 undefined on input line 47.
+
+
+LaTeX Warning: Reference `01234567890123456789012345678901234567890123456789012345678901234567890123
+' on page 1 undefined on input line 48.
+
+
+Package natbib Warning: Citation `012345678901234567890123456789012345678901234567890123456789012345
+67890123' on page 1 undefined on input line 49.
+
+
+LaTeX Warning: Reference `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklm
+' on page 1 undefined on input line 50.
+
+
+Package natbib Warning: Citation `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcde
+fghijklm' on page 1 undefined on input line 51.
+
+
+LaTeX Warning: Reference `01234567890123456789012345678901234567890123456789012345678901234567890123
+4' on page 1 undefined on input line 52.
+
+
+Package natbib Warning: Citation `012345678901234567890123456789012345678901234567890123456789012345
+678901234' on page 1 undefined on input line 53.
+
+
+LaTeX Warning: Reference `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklm
+n' on page 1 undefined on input line 54.
+
+
+Package natbib Warning: Citation `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcde
+fghijklmn' on page 1 undefined on input line 55.
+
+
+LaTeX Warning: Reference `01234567890123456789012345678901234567890123456789012345678901234567890123
+456789' on page 1 undefined on input line 56.
+
+
+Package natbib Warning: Citation `012345678901234567890123456789012345678901234567890123456789012345
+67890123456789' on page 1 undefined on input line 57.
+
+
+LaTeX Warning: Reference `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklm
+nopqrs' on page 1 undefined on input line 58.
+
+
+Package natbib Warning: Citation `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcde
+fghijklmnopqrs' on page 1 undefined on input line 59.
+
+
+LaTeX Warning: Reference `01234567890123456789012345678901234567890123456789012345678901234567890123
+456789012345678901234' on page 1 undefined on input line 60.
+
+
+Package natbib Warning: Citation `012345678901234567890123456789012345678901234567890123456789012345
+67890123456789012345678901234' on page 1 undefined on input line 61.
+
+
+LaTeX Warning: Reference `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklm
+nopqrstuvwxyzabcdefgh' on page 1 undefined on input line 62.
+
+
+Package natbib Warning: Citation `smith2020abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcde
+fghijklmnopqrstuvwxyzabcdefgh' on page 1 undefined on input line 63.
+
+
+Package natbib Warning: There were undefined citations.
+
+[1
+
+{/var/lib/texmf/fonts/map/pdftex/updmap/pdftex.map}] (./main.aux)
+ ***********
+LaTeX2e <2023-11-01> patch level 1
+L3 programming layer <2024-01-22>
+ ***********
+
+
+LaTeX Warning: There were undefined references.
+
+ ) 
+Here is how much of TeX's memory you used:
+ 806 strings out of 474222
+ 14203 string characters out of 5748733
+ 1923975 words of memory out of 5000000
+ 23138 multiletter control sequences out of 15000+600000
+ 558377 words of font info for 37 fonts, out of 8000000 for 9000
+ 1141 hyphenation exceptions out of 8191
+ 35i,5n,50p,212b,109s stack positions out of 10000i,1000n,20000p,200000b,200000s
+</usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts/cm/cmbx10.pfb></usr/share/texlive/texmf
+-dist/fonts/type1/public/amsfonts/cm/cmr10.pfb>
+Output written on main.pdf (1 page, 19172 bytes).
+PDF statistics:
+ 18 PDF objects out of 1000 (max. 8388607)
+ 10 compressed objects within 1 object stream
+ 0 named destinations out of 1000 (max. 500000)
+ 1 words of extra memory for PDF output out of 10000 (max. 10000000)
+

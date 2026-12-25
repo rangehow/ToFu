@@ -2250,13 +2250,97 @@ fn starts_new_log_record(line: &str) -> bool {
 /// incomplete warning line therefore cannot be a real TeX wrap.
 const TEX_MIN_MAX_PRINT_LINE: usize = 60;
 
+/// True when `prefix` is a sequence of TeX transcript file-stack tokens
+/// (`(` path or `)`) separated by whitespace and ending in whitespace, so a
+/// warning may plausibly begin immediately after it in a merged external
+/// transcript. Arbitrary prose before a warning-like substring is rejected.
+fn is_tex_file_stack_prefix(prefix: &str) -> bool {
+    if !prefix.ends_with(|c: char| c.is_ascii_whitespace()) {
+        return false;
+    }
+    let bytes = prefix.as_bytes();
+    let mut saw_token = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b if b.is_ascii_whitespace() => i += 1,
+            b')' => {
+                saw_token = true;
+                i += 1;
+            }
+            b'(' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && bytes[i] != b'('
+                    && bytes[i] != b')'
+                {
+                    i += 1;
+                }
+                if i == start {
+                    return false;
+                }
+                saw_token = true;
+            }
+            _ => return false,
+        }
+    }
+    saw_token
+}
+
+/// Pick the structured warning regex for a physical line. Real LaTeX/natbib
+/// warnings normally start at column 0 (`\GenericWarning` writes a leading
+/// newline), while merged external transcripts may place one immediately after
+/// TeX file-stack tokens on the same physical line. Complete warnings anywhere
+/// in a line are still found by the final regex scans; this matcher only
+/// decides which lines are eligible for wrap reassembly and uncertainty
+/// accounting.
+fn warning_matcher_for_line<'a>(
+    line: &'a str,
+    re_ref: &'a Regex,
+    re_cite: &'a Regex,
+    re_dup_lbl: &'a Regex,
+) -> Option<&'a Regex> {
+    const PREFIXES: [(&str, usize); 4] = [
+        ("LaTeX Warning: Reference ", 0),
+        ("LaTeX Warning: Citation ", 1),
+        ("Package natbib Warning: Citation ", 1),
+        ("LaTeX Warning: Label ", 2),
+    ];
+    let mut best: Option<(usize, &Regex)> = None;
+    for (prefix, kind) in PREFIXES {
+        let re = match kind {
+            0 => re_ref,
+            1 => re_cite,
+            _ => re_dup_lbl,
+        };
+        let mut search = 0usize;
+        while let Some(relative) = line[search..].find(prefix) {
+            let pos = search + relative;
+            if pos == 0 || is_tex_file_stack_prefix(&line[..pos]) {
+                if best.is_none_or(|(best_pos, _)| pos < best_pos) {
+                    best = Some((pos, re));
+                }
+                break;
+            }
+            search = pos + 1;
+            if search >= line.len() {
+                break;
+            }
+        }
+    }
+    best.map(|(_, re)| re)
+}
+
 /// Rejoin TeX log warning lines wrapped at the installed `max_print_line`
 /// width. TeX breaks such lines at a fixed column count with no continuation
 /// marker, splitting even keys and their suffixes; the width is not recorded
 /// in the log, so it is inferred from the first incomplete physical warning
 /// line and every non-final chunk must repeat that exact width. Only
-/// structured warnings we parse are rejoined, never across the start of a new
-/// transcript record, and a line that cannot be resolved is counted as
+/// structured warnings we parse are rejoined (including synthetic mid-line
+/// warnings directly after TeX file-stack tokens), never across the start of
+/// a new transcript record, and a line that cannot be resolved is counted as
 /// uncertain rather than silently dropped.
 fn rejoin_wrapped_warning_lines(
     log: &str,
@@ -2270,17 +2354,7 @@ fn rejoin_wrapped_warning_lines(
     let mut idx = 0usize;
     while idx < lines.len() {
         let line = lines[idx];
-        let matcher = if line.starts_with("LaTeX Warning: Reference ") {
-            Some(re_ref)
-        } else if line.starts_with("LaTeX Warning: Citation ")
-            || line.starts_with("Package natbib Warning: Citation ")
-        {
-            Some(re_cite)
-        } else if line.starts_with("LaTeX Warning: Label ") {
-            Some(re_dup_lbl)
-        } else {
-            None
-        };
+        let matcher = warning_matcher_for_line(line, re_ref, re_cite, re_dup_lbl);
         let Some(re) = matcher else {
             repaired.push_str(line);
             repaired.push('\n');
@@ -3780,6 +3854,8 @@ Latency is 12.3 ms.
                 string_list(&parsed["undefined_references"]).is_empty(),
                 "width {width}: {parsed}"
             );
+            assert_eq!(parsed["parse_uncertain"], false, "width {width}: {parsed}");
+            assert_eq!(parsed["clean"], true, "width {width}: {parsed}");
         }
 
         // Adjacent wrapped warnings stay separate and preserve exact keys at
@@ -3934,6 +4010,23 @@ Latency is 12.3 ms.
         );
         assert_eq!(parsed["clean"], false, "{parsed}");
         assert_eq!(parsed["parse_uncertain"], false, "{parsed}");
+
+        // Nested TeX file-stack tokens before the mid-line warning also count.
+        let nested_logical = "(./main.tex (./sections/intro.tex LaTeX Warning: Reference `foo' on page 1 undefined on input line 4.";
+        let nested = format!(
+            "This is pdfTeX, Version 3.141592653\n{}\n",
+            wrap_tex_line(79, nested_logical)
+        );
+        assert!(nested
+            .lines()
+            .any(|line| line.len() == 79 && !line.contains("undefined")));
+        let parsed = parse_compile_logs(&nested, None, None);
+        assert_eq!(
+            string_list(&parsed["undefined_references"]),
+            vec!["foo".to_string()],
+            "{parsed}"
+        );
+        assert_eq!(parsed["parse_uncertain"], false, "{parsed}");
     }
 
     #[test]
@@ -3957,7 +4050,8 @@ Latency is 12.3 ms.
 
         // A mid-line duplicate label wraps the same way as references/citations.
         let duplicate_key = author_year_key(80);
-        let logical = format!("(./main.tex LaTeX Warning: Label `{duplicate_key}' multiply defined.");
+        let logical =
+            format!("(./main.tex LaTeX Warning: Label `{duplicate_key}' multiply defined.");
         let log = format!(
             "This is pdfTeX, Version 3.141592653\n{}\n",
             wrap_tex_line(79, &logical)
@@ -3993,9 +4087,7 @@ Latency is 12.3 ms.
 
     #[test]
     fn compile_log_parser_synthetic_ordinary_text_not_misjudged() {
-        let log = include_str!(
-            "../../tests/fixtures/compile_logs/synthetic_ordinary_text.log.txt"
-        );
+        let log = include_str!("../../tests/fixtures/compile_logs/synthetic_ordinary_text.log.txt");
         let parsed = parse_compile_logs(log, None, None);
         assert!(string_list(&parsed["undefined_references"]).is_empty());
         assert!(string_list(&parsed["undefined_citations"]).is_empty());

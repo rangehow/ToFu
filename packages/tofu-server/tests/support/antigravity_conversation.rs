@@ -79,6 +79,13 @@ while IFS= read -r line; do
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call","toolCallId":"call-empty","title":"$","kind":"execute","status":"in_progress","rawInput":{"command":"true"}}}}'
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-sparse","title":"$","status":"in_progress"}}}'
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-secret","title":"$","status":"in_progress"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call","toolCallId":"call-dup","title":"$","kind":"execute","status":"in_progress","rawInput":{"command":"echo dup"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-dup","title":"$","status":"completed","content":[{"type":"content","content":{"type":"text","text":"dup\n"}}],"rawOutput":{"output":"dup\n","isError":false}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-dup","title":"$","kind":"execute","name":"run_command","status":"completed","rawInput":{"command":"echo dup"},"content":[{"type":"content","content":{"type":"text","text":"dup\n"}}],"rawOutput":{"output":"dup\n","isError":false}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call","toolCallId":"call-same","title":"$","kind":"execute","status":"in_progress","rawInput":{"command":"echo same"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-same","title":"$","status":"completed","content":[{"type":"content","content":{"type":"text","text":"same-first\n"}}],"rawOutput":{"output":"same-first\n","isError":false}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call","toolCallId":"call-same","title":"$","kind":"execute","status":"in_progress","rawInput":{"command":"echo same"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-same","title":"$","status":"completed","content":[{"type":"content","content":{"type":"text","text":"same-second\n"}}],"rawOutput":{"output":"same-second\n","isError":false}}}}'
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call","toolCallId":"call-reuse","title":"$","kind":"execute","status":"in_progress","rawInput":{"command":"echo first"}}}}'
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-reuse","title":"$","status":"completed","content":[{"type":"content","content":{"type":"text","text":"first\n"}}],"rawOutput":{"output":"first\n","isError":false}}}}'
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call","toolCallId":"call-reuse","title":"$","kind":"read","status":"in_progress","rawInput":{"path":"AGENTS.md"}}}}'
@@ -325,9 +332,16 @@ done
             &sparse_turn,
         )
         .unwrap();
-        let all_rows = ["call-sparse", "call-secret", "call-empty", "call-reuse"]
-            .iter()
-            .all(|cid| tool_row(&record, cid).is_some());
+        let all_rows = [
+            "call-sparse",
+            "call-secret",
+            "call-empty",
+            "call-dup",
+            "call-same",
+            "call-reuse",
+        ]
+        .iter()
+        .all(|cid| tool_row(&record, cid).is_some());
         let reuse_switched =
             tool_row(&record, "call-reuse").is_some_and(|row| row["toolName"] == "read_file");
         if progress_witness.exists() && all_rows && reuse_switched {
@@ -350,6 +364,18 @@ done
     assert_eq!(live_empty["toolName"], "run_command", "{live_empty}");
     assert_eq!(live_empty["query"], "$ true", "{live_empty}");
     assert_eq!(tool_args(&live_empty), json!({"command": "true"}));
+    let live_dup = tool_row(&live_record, "call-dup").unwrap();
+    assert_eq!(live_dup["status"], "done", "{live_dup}");
+    assert_eq!(live_dup["toolName"], "run_command", "{live_dup}");
+    assert_eq!(live_dup["query"], "$ echo dup", "{live_dup}");
+    assert_eq!(tool_args(&live_dup), json!({"command": "echo dup"}));
+    assert_eq!(live_dup["toolContent"], "dup\n", "{live_dup}");
+    let live_same = tool_row(&live_record, "call-same").unwrap();
+    assert_eq!(live_same["status"], "done", "{live_same}");
+    assert_eq!(live_same["toolName"], "run_command", "{live_same}");
+    assert_eq!(live_same["query"], "$ echo same", "{live_same}");
+    assert_eq!(tool_args(&live_same), json!({"command": "echo same"}));
+    assert_eq!(live_same["toolContent"], "same-second\n", "{live_same}");
     let live_secret = tool_row(&live_record, "call-secret").unwrap();
     assert_eq!(live_secret["status"], "searching", "{live_secret}");
     assert_eq!(live_secret["toolName"], "run_command", "{live_secret}");
@@ -390,6 +416,18 @@ done
     assert_eq!(stored_empty["query"], "$ true", "{stored_empty}");
     assert_eq!(tool_args(&stored_empty), json!({"command": "true"}));
     assert_eq!(stored_empty["toolContent"], "", "{stored_empty}");
+    let stored_dup = tool_row(&sparse_stored, "call-dup").unwrap();
+    assert_eq!(stored_dup["status"], "done", "{stored_dup}");
+    assert_eq!(stored_dup["toolName"], "run_command", "{stored_dup}");
+    assert_eq!(stored_dup["query"], "$ echo dup", "{stored_dup}");
+    assert_eq!(tool_args(&stored_dup), json!({"command": "echo dup"}));
+    assert_eq!(stored_dup["toolContent"], "dup\n", "{stored_dup}");
+    let stored_same = tool_row(&sparse_stored, "call-same").unwrap();
+    assert_eq!(stored_same["status"], "done", "{stored_same}");
+    assert_eq!(stored_same["toolName"], "run_command", "{stored_same}");
+    assert_eq!(stored_same["query"], "$ echo same", "{stored_same}");
+    assert_eq!(tool_args(&stored_same), json!({"command": "echo same"}));
+    assert_eq!(stored_same["toolContent"], "same-second\n", "{stored_same}");
     let stored_secret = tool_row(&sparse_stored, "call-secret").unwrap();
     assert_eq!(stored_secret["status"], "done", "{stored_secret}");
     assert_eq!(stored_secret["toolName"], "run_command", "{stored_secret}");
@@ -479,6 +517,69 @@ done
                 && event["toolName"] == "read_file"
                 && event["toolContent"] == "second\n"),
         "{reuse_call:?}"
+    );
+    let dup_call = call_events("call-dup");
+    let dup_starts: Vec<&Value> = dup_call
+        .iter()
+        .copied()
+        .filter(|event| event["type"] == "tool_start")
+        .collect();
+    assert_eq!(dup_starts.len(), 1, "{dup_call:?}");
+    let dup_round = dup_starts[0]["roundNum"].as_i64().unwrap();
+    assert!(
+        dup_call
+            .iter()
+            .all(|event| event["roundNum"].as_i64() == Some(dup_round)),
+        "{dup_call:?}"
+    );
+    assert_eq!(live_dup["roundNum"].as_i64(), Some(dup_round));
+    assert_eq!(stored_dup["roundNum"].as_i64(), Some(dup_round));
+    assert!(
+        dup_call
+            .iter()
+            .any(|event| event["type"] == "tool_complete" && event["toolContent"] == "dup\n"),
+        "{dup_call:?}"
+    );
+    let same_call = call_events("call-same");
+    let same_starts: Vec<&Value> = same_call
+        .iter()
+        .copied()
+        .filter(|event| event["type"] == "tool_start")
+        .collect();
+    assert_eq!(same_starts.len(), 2, "{same_call:?}");
+    let same_rounds: std::collections::BTreeSet<i64> = same_starts
+        .iter()
+        .map(|event| event["roundNum"].as_i64().unwrap())
+        .collect();
+    assert_eq!(same_rounds.len(), 2, "{same_call:?}");
+    for event in &same_starts {
+        assert_eq!(event["toolName"], "run_command", "{event}");
+        assert_eq!(event["query"], "$ echo same", "{event}");
+        assert_eq!(
+            serde_json::from_str::<Value>(event["toolArgs"].as_str().unwrap()).unwrap(),
+            json!({"command": "echo same"}),
+            "{event}"
+        );
+    }
+    let second_same_round = same_starts
+        .iter()
+        .map(|event| event["roundNum"].as_i64().unwrap())
+        .max()
+        .unwrap();
+    assert_eq!(live_same["roundNum"].as_i64(), Some(second_same_round));
+    assert_eq!(stored_same["roundNum"].as_i64(), Some(second_same_round));
+    assert!(
+        same_call
+            .iter()
+            .any(|event| event["type"] == "tool_complete"
+                && event["toolContent"] == "same-first\n"),
+        "{same_call:?}"
+    );
+    assert!(
+        same_call.iter().any(
+            |event| event["type"] == "tool_complete" && event["toolContent"] == "same-second\n"
+        ),
+        "{same_call:?}"
     );
 
     let mut slow = input.clone();

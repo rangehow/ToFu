@@ -3177,7 +3177,8 @@ pub(super) fn recover_crashed_running_attempt(
 
     // Fail closed if the original worker execution witness names a live PID
     // (foreign process still running, OR the exact attempt is still live in
-    // this process's `ActiveTurnRegistry`).
+    // this process's `ActiveTurnRegistry`). Missing PID is not evidence of
+    // death: a live in-process attempt must still never be retired.
     if let Some(pid) = recorded_pid {
         if !same_pid {
             if let Err(err) = verify_process_dead(pid) {
@@ -3190,6 +3191,9 @@ pub(super) fn recover_crashed_running_attempt(
             eprintln!("tofu-engine serve: refusing takeover of live same-pid attempt {attempt_id}");
             return;
         }
+    } else if ctx.registry.has_live_attempt(attempt_id) {
+        eprintln!("tofu-engine serve: refusing takeover of live no-pid attempt {attempt_id}");
+        return;
     }
 
     // Same-PID re-entry (e.g. `worker.deferred` after a transient storage
@@ -6412,6 +6416,232 @@ pub(in crate::engine::serve) mod mock_storage_tests {
         assert_eq!(
             saw_job_code.lock().unwrap().as_deref(),
             Some("deferred_terminal_recovery_retired")
+        );
+    }
+
+    #[test]
+    fn recover_crashed_running_attempt_refuses_missing_pid_live_registry_attempt() {
+        // 缺PID + suspended + attempt running, but attempt is still live in this
+        // process registry: real in-flight must NOT be prematurely retired.
+        let touched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let touched_w = Arc::clone(&touched);
+        let mock = MockStorage::start("no-pid-live-registry", move |_req, _| {
+            touched_w.store(true, Ordering::SeqCst);
+            MockReply::Err("unexpected", "live missing-PID attempt must not touch storage")
+        });
+        let _live_guard = mock
+            .ctx()
+            .registry
+            .register(crate::engine::resident::ActiveTurnRegistration {
+                owner_user_id: 7,
+                task_id: "task-nopid-live".into(),
+                conversation_id: "conv-1".into(),
+                turn_id: "turn-1".into(),
+                attempt_id: "att-nopid-live".into(),
+                status: "running".into(),
+                cancel: CancelToken::new(),
+                pid: Some(std::process::id()),
+            })
+            .unwrap();
+        assert!(mock.ctx().registry.has_live_attempt("att-nopid-live"));
+        recover_crashed_running_attempt(
+            mock.ctx(),
+            &json!({"status": "suspended"}),
+            "task-nopid-live",
+            &WorkerClaim {
+                worker_id: "w-1".into(),
+                fencing_token: 3,
+            },
+            &json!({
+                "attemptId": "att-nopid-live",
+                "status": "running",
+                "config": {}
+            }),
+            "conv-1",
+            "turn-1",
+            "att-nopid-live",
+        );
+        assert!(
+            !touched.load(Ordering::SeqCst),
+            "real in-flight missing-PID attempt must not be prematurely retired"
+        );
+    }
+
+    #[test]
+    fn recover_crashed_running_attempt_recovers_missing_pid_suspended_orphan_without_live_registry() {
+        // 缺PID + suspended + attempt running, no live registry, valid claim:
+        // dead/orphaned attempt can be recovered (no in-process liveness proof).
+        let saw_cause = Arc::new(Mutex::new(Option::<String>::None));
+        let saw_job_code = Arc::new(Mutex::new(Option::<String>::None));
+        let saw_cause_w = Arc::clone(&saw_cause);
+        let saw_job_code_w = Arc::clone(&saw_job_code);
+        let mock = MockStorage::start("no-pid-orphan-recover", move |req, _| {
+            match req.operation.as_str() {
+                "turn.attempt.get" => MockReply::Ok(json!({
+                    "attemptId": "att-orphan",
+                    "conversationId": "conv-1",
+                    "turnId": "turn-1",
+                    "taskId": "task-orphan",
+                    "status": "running",
+                })),
+                "turn.get" => MockReply::Ok(json!({
+                    "turnId": "turn-1",
+                    "currentAttemptId": "att-orphan",
+                    "projectionRevision": 2,
+                    "projection": {},
+                    "settlement": {"outcome": "interrupted", "resumeOptions": []},
+                })),
+                "worker_job.claim_state" => MockReply::Ok(json!({"ok": true})),
+                "event.list" => MockReply::Ok(json!([])),
+                "turn.event.record" => {
+                    let cause = req.payload["settlement"]["cause"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+                    *saw_cause_w.lock().unwrap() = Some(cause);
+                    MockReply::Ok(json!({"applied": true}))
+                }
+                "turn.resume.plan.read" => MockReply::Ok(json!({
+                    "status": "source_pinned",
+                    "conversationId": "conv-1",
+                    "turnId": "turn-1",
+                    "attemptId": "att-orphan",
+                    "projectionRevision": 2,
+                    "sourceStatus": "interrupted",
+                })),
+                "worker_job.complete" => {
+                    let code = req.payload["error"]["code"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+                    *saw_job_code_w.lock().unwrap() = Some(code);
+                    MockReply::Ok(json!({"ok": true, "job": {"status": "cancelled"}}))
+                }
+                "queue.list" | "queue.dequeue" | "compaction_archive.list" => {
+                    MockReply::Ok(json!([]))
+                }
+                _other => MockReply::Err("not_found", "unexpected storage op"),
+            }
+        });
+        recover_crashed_running_attempt(
+            mock.ctx(),
+            &json!({"status": "suspended"}),
+            "task-orphan",
+            &WorkerClaim {
+                worker_id: "w-1".into(),
+                fencing_token: 3,
+            },
+            &json!({
+                "attemptId": "att-orphan",
+                "status": "running",
+                "config": {}
+            }),
+            "conv-1",
+            "turn-1",
+            "att-orphan",
+        );
+        assert_eq!(
+            saw_cause.lock().unwrap().as_deref(),
+            Some("deferred_terminal_recovery"),
+            "suspended no-PID orphan should recover via deferred_terminal_recovery, not server_restart"
+        );
+        assert_eq!(
+            saw_job_code.lock().unwrap().as_deref(),
+            Some("deferred_terminal_recovery_retired")
+        );
+    }
+
+    #[test]
+    fn recover_crashed_running_attempt_storage_fault_does_not_replay_or_fake_success() {
+        // 缺PID + claimed (not suspended) + attempt running, no live registry, valid claim.
+        // Storage fault during retirement: no side-effect replay, no fake success.
+        // Re-read shows attempt already terminal => close job as failed with storage error.
+        let attempt_gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempt_gets_w = Arc::clone(&attempt_gets);
+        let saw_job_code = Arc::new(Mutex::new(Option::<String>::None));
+        let saw_job_status = Arc::new(Mutex::new(Option::<String>::None));
+        let saw_job_code_w = Arc::clone(&saw_job_code);
+        let saw_job_status_w = Arc::clone(&saw_job_status);
+        let event_record_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let event_record_calls_w = Arc::clone(&event_record_calls);
+        let mock = MockStorage::start("no-pid-storage-fault", move |req, _| {
+            match req.operation.as_str() {
+                "turn.attempt.get" => {
+                    let n = attempt_gets_w.fetch_add(1, Ordering::SeqCst);
+                    let status = if n == 0 { "running" } else { "interrupted" };
+                    MockReply::Ok(json!({
+                        "attemptId": "att-fault",
+                        "conversationId": "conv-1",
+                        "turnId": "turn-1",
+                        "taskId": "task-fault",
+                        "status": status,
+                        "config": {}
+                    }))
+                }
+                "turn.get" => MockReply::Ok(json!({
+                    "turnId": "turn-1",
+                    "currentAttemptId": "att-fault",
+                    "projectionRevision": 2,
+                    "projection": {},
+                    "settlement": {"outcome": "interrupted", "resumeOptions": []},
+                })),
+                "worker_job.claim_state" => MockReply::Ok(json!({"ok": true})),
+                "event.list" => MockReply::Ok(json!([])),
+                "turn.event.record" => {
+                    event_record_calls_w.fetch_add(1, Ordering::SeqCst);
+                    MockReply::Err("unavailable", "injected storage fault")
+                }
+                "turn.resume.plan.read" => MockReply::Ok(json!({
+                    "status": "source_pinned",
+                    "conversationId": "conv-1",
+                    "turnId": "turn-1",
+                    "attemptId": "att-fault",
+                    "projectionRevision": 2,
+                    "sourceStatus": "interrupted",
+                })),
+                "worker_job.complete" => {
+                    *saw_job_status_w.lock().unwrap() =
+                        req.payload["terminal_status"].as_str().map(str::to_owned);
+                    *saw_job_code_w.lock().unwrap() =
+                        req.payload["error"]["code"].as_str().map(str::to_owned);
+                    MockReply::Ok(json!({"ok": true, "job": {"status": "failed"}}))
+                }
+                "queue.list" | "queue.dequeue" | "compaction_archive.list" => {
+                    MockReply::Ok(json!([]))
+                }
+                _other => MockReply::Err("not_found", "unexpected storage op"),
+            }
+        });
+        recover_crashed_running_attempt(
+            mock.ctx(),
+            &json!({"status": "claimed"}),
+            "task-fault",
+            &WorkerClaim {
+                worker_id: "w-1".into(),
+                fencing_token: 3,
+            },
+            &json!({
+                "attemptId": "att-fault",
+                "status": "running",
+                "config": {}
+            }),
+            "conv-1",
+            "turn-1",
+            "att-fault",
+        );
+        assert!(
+            event_record_calls.load(Ordering::SeqCst) >= 1,
+            "retirement should have been attempted"
+        );
+        assert_eq!(
+            saw_job_status.lock().unwrap().as_deref(),
+            Some("failed"),
+            "storage fault with non-live source must not fake success"
+        );
+        assert_eq!(
+            saw_job_code.lock().unwrap().as_deref(),
+            Some("storage_failure"),
+            "error should surface storage failure, not replay side effects"
         );
     }
 

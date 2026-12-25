@@ -2306,10 +2306,224 @@ pub fn review_badness(critique: &Value) -> (i64, i64, i64, i64) {
     (failed, -overall, -rubric_sum, findings)
 }
 
+/// Whether a physical line begins a new TeX transcript record rather than
+/// continuing a wrapped warning. Guards against a truncated warning absorbing
+/// the next diagnostic line when its own line happens to end at the wrap column.
+fn starts_new_log_record(line: &str) -> bool {
+    const RECORD_PREFIXES: [&str; 11] = [
+        "LaTeX Warning:",
+        "LaTeX Font ",
+        "LaTeX Info:",
+        "LaTeX2e ",
+        "Missing character:",
+        "Overfull \\",
+        "Underfull \\",
+        "Output written on ",
+        "Transcript written on ",
+        "This is ",
+        "! ",
+    ];
+    if RECORD_PREFIXES
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+    {
+        return true;
+    }
+    if line.starts_with("Package: ") || line.starts_with("Class: ") {
+        return true;
+    }
+    // A wrapped key may legitimately continue with text starting "Package "
+    // (keys may contain spaces), so require the structured record marker.
+    (line.starts_with("Package ") || line.starts_with("Class "))
+        && [" Warning:", " Info:", " Error:", " Note:"]
+            .iter()
+            .any(|kind| line.contains(kind))
+}
+
+/// TeX refuses `max_print_line < 60` at startup ("Ouch---my internal
+/// constants have been clobbered!---case 2"); `tex.web` documents the value as
+/// "width of longest text lines output; should be at least 60". A shorter
+/// incomplete warning line therefore cannot be a real TeX wrap.
+const TEX_MIN_MAX_PRINT_LINE: usize = 60;
+
+/// True when `prefix` is a sequence of TeX transcript file-stack tokens
+/// (`(` path or `)`) separated by whitespace and ending in whitespace, so a
+/// warning may plausibly begin immediately after it in a merged external
+/// transcript. Arbitrary prose before a warning-like substring is rejected.
+fn is_tex_file_stack_prefix(prefix: &str) -> bool {
+    if !prefix.ends_with(|c: char| c.is_ascii_whitespace()) {
+        return false;
+    }
+    let bytes = prefix.as_bytes();
+    let mut saw_token = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b if b.is_ascii_whitespace() => i += 1,
+            b')' => {
+                saw_token = true;
+                i += 1;
+            }
+            b'(' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && bytes[i] != b'('
+                    && bytes[i] != b')'
+                {
+                    i += 1;
+                }
+                if i == start {
+                    return false;
+                }
+                saw_token = true;
+            }
+            _ => return false,
+        }
+    }
+    saw_token
+}
+
+/// Pick the structured warning regex for a physical line. Real LaTeX/natbib
+/// warnings normally start at column 0 (`\GenericWarning` writes a leading
+/// newline), while merged external transcripts may place one immediately after
+/// TeX file-stack tokens on the same physical line. Complete warnings anywhere
+/// in a line are still found by the final regex scans; this matcher only
+/// decides which lines are eligible for wrap reassembly and uncertainty
+/// accounting.
+fn warning_matcher_for_line<'a>(
+    line: &'a str,
+    re_ref: &'a Regex,
+    re_cite: &'a Regex,
+    re_dup_lbl: &'a Regex,
+) -> Option<&'a Regex> {
+    const PREFIXES: [(&str, usize); 4] = [
+        ("LaTeX Warning: Reference ", 0),
+        ("LaTeX Warning: Citation ", 1),
+        ("Package natbib Warning: Citation ", 1),
+        ("LaTeX Warning: Label ", 2),
+    ];
+    let mut best: Option<(usize, &Regex)> = None;
+    for (prefix, kind) in PREFIXES {
+        let re = match kind {
+            0 => re_ref,
+            1 => re_cite,
+            _ => re_dup_lbl,
+        };
+        let mut search = 0usize;
+        while let Some(relative) = line[search..].find(prefix) {
+            let pos = search + relative;
+            if pos == 0 || is_tex_file_stack_prefix(&line[..pos]) {
+                if best.is_none_or(|(best_pos, _)| pos < best_pos) {
+                    best = Some((pos, re));
+                }
+                break;
+            }
+            search = pos + 1;
+            if search >= line.len() {
+                break;
+            }
+        }
+    }
+    // A log cut off at EOF can end exactly at a warning header without the
+    // trailing space that starts its key; it is still an unresolved warning,
+    // never a clean log. Prose before the header is not accepted.
+    const TRUNCATED_HEADERS: [(&str, usize); 4] = [
+        ("LaTeX Warning: Reference", 0),
+        ("LaTeX Warning: Citation", 1),
+        ("Package natbib Warning: Citation", 1),
+        ("LaTeX Warning: Label", 2),
+    ];
+    for (header, kind) in TRUNCATED_HEADERS {
+        if let Some(prefix) = line.strip_suffix(header) {
+            if prefix.is_empty() || is_tex_file_stack_prefix(prefix) {
+                let re = match kind {
+                    0 => re_ref,
+                    1 => re_cite,
+                    _ => re_dup_lbl,
+                };
+                let pos = prefix.len();
+                if best.is_none_or(|(best_pos, _)| pos < best_pos) {
+                    best = Some((pos, re));
+                }
+            }
+        }
+    }
+    best.map(|(_, re)| re)
+}
+
+/// Rejoin TeX log warning lines wrapped at the installed `max_print_line`
+/// width. TeX breaks such lines at a fixed column count with no continuation
+/// marker, splitting even keys and their suffixes; the width is not recorded
+/// in the log, so it is inferred from the first incomplete physical warning
+/// line and every non-final chunk must repeat that exact width. Only
+/// structured warnings we parse are rejoined (including synthetic mid-line
+/// warnings directly after TeX file-stack tokens), never across the start of
+/// a new transcript record, and a line that cannot be resolved is counted as
+/// uncertain rather than silently dropped.
+fn rejoin_wrapped_warning_lines(
+    log: &str,
+    re_ref: &Regex,
+    re_cite: &Regex,
+    re_dup_lbl: &Regex,
+) -> (String, usize) {
+    let lines: Vec<&str> = log.lines().collect();
+    let mut repaired = String::with_capacity(log.len());
+    let mut uncertain = 0usize;
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let line = lines[idx];
+        let matcher = warning_matcher_for_line(line, re_ref, re_cite, re_dup_lbl);
+        let Some(re) = matcher else {
+            repaired.push_str(line);
+            repaired.push('\n');
+            idx += 1;
+            continue;
+        };
+        let wrap_width = line.len();
+        let mut joined = line.to_owned();
+        let mut consumed = 1usize;
+        let mut resolved = false;
+        loop {
+            if re.is_match(&joined) {
+                resolved = true;
+                break;
+            }
+            if wrap_width < TEX_MIN_MAX_PRINT_LINE {
+                break;
+            }
+            let previous = lines[idx + consumed - 1];
+            if previous.len() != wrap_width {
+                break;
+            }
+            let Some(next) = lines.get(idx + consumed) else {
+                break;
+            };
+            if starts_new_log_record(next) {
+                break;
+            }
+            joined.push_str(next);
+            consumed += 1;
+        }
+        if resolved {
+            repaired.push_str(&joined);
+            idx += consumed;
+        } else {
+            repaired.push_str(line);
+            idx += 1;
+            uncertain += 1;
+        }
+        repaired.push('\n');
+    }
+    (repaired, uncertain)
+}
+
 /// Parse pdflatex `.log`, `.aux`, and BibTeX `.blg` diagnostics:
 /// overfull hbox/vbox warnings (both `>1pt` severe and ALL TeX kernel boxes `>0.1pt`),
 /// `Float too large for page`, duplicate labels, missing font characters,
-/// undefined references & citations, BibTeX errors, and body page count from
+/// undefined references & citations (rejoined across TeX `max_print_line` log
+/// wraps), BibTeX errors, and body page count from
 /// `\newlabel{tofu-pipeline-body-end}`.
 pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Option<&str>) -> Value {
     // If `log_text` is a multi-pass `latexmk` transcript, analyze ONLY the final TeX pass
@@ -2342,11 +2556,11 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
             .expect("valid static regex: tex_overfull")
     });
     let re_ref = RE_UNDEF_REF.get_or_init(|| {
-        Regex::new(r"LaTeX Warning: Reference `([^']+)' on page \d+ undefined")
+        Regex::new(r"LaTeX Warning: Reference `([^'\n]+)' on page \d+ undefined")
             .expect("valid static regex: tex_undef_ref")
     });
     let re_cite = RE_UNDEF_CITE.get_or_init(|| {
-        Regex::new(r"(?:LaTeX|Package natbib) Warning: Citation `([^']+)' on page \d+ undefined")
+        Regex::new(r"(?:LaTeX|Package natbib) Warning: Citation `([^'\n]+)' on page \d+ undefined")
             .expect("valid static regex: tex_undef_cite")
     });
     let re_bib = RE_BIB_ERR.get_or_init(|| {
@@ -2361,12 +2575,20 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
             .expect("valid static regex: tex_float_large")
     });
     let re_dup_lbl = RE_DUP_LABEL.get_or_init(|| {
-        Regex::new(r"LaTeX Warning: Label `([^']+)' multiply defined")
+        Regex::new(r"LaTeX Warning: Label `([^'\n]+)' multiply defined")
             .expect("valid static regex: tex_dup_label")
     });
     let re_missing_char = RE_MISSING_CHAR.get_or_init(|| {
         Regex::new(r"(?m)^Missing character:.*$").expect("valid static regex: tex_missing_char")
     });
+
+    // Rejoin warnings TeX wrapped at its configured max_print_line before
+    // scanning, but only inside the final pass so early-pass warnings can
+    // never leak in.
+    let (rejoined_log, unresolved_warning_lines) =
+        rejoin_wrapped_warning_lines(final_pass_log, re_ref, re_cite, re_dup_lbl);
+    let parse_uncertain = unresolved_warning_lines > 0;
+    let final_pass_log = rejoined_log.as_str();
 
     // Walk `final_pass_log` line-by-line while tracking TeX's `(...file.tex` / `)` open-file
     // stack so every `Overfull \hbox` / `\vbox` reports the exact owning `.tex` file!
@@ -2562,10 +2784,12 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
         && missing_characters.is_empty()
         && undef_refs.is_empty()
         && undef_cites.is_empty()
-        && bib_errors.is_empty();
+        && bib_errors.is_empty()
+        && !parse_uncertain;
 
     json!({
         "clean": clean,
+        "parse_uncertain": parse_uncertain,
         "overfull_count": overfull.len(),
         "overfull_boxes": overfull,
         "all_overfull_count": all_overfull.len(),
@@ -2657,5 +2881,7 @@ pub fn parse_xy_csv(text: &str) -> Vec<(String, f64, f64)> {
     rows
 }
 
+#[cfg(test)]
+mod compile_log_tests;
 #[cfg(test)]
 mod tests;

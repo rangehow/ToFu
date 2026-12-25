@@ -356,7 +356,13 @@ Mirror the Antigravity catalog, do not invent a second one:
   (`GET https://opencode.ai/inference/v1/models`, `cost.text.input.price==0`)
   at probe time. Prefix or `-free` suffix heuristics are not labeling
   authority — signed-in Console catalogs also contain paid `opencode/*`
-  models. Unknown cost ⇒ not labeled free.
+  models. Unknown cost ⇒ not labeled free. Among external CLIs, only
+  OpenCode models carrying this authoritative marker may enter free supply:
+  installation, health, cached catalogs, model-name suffixes, zero prices,
+  or an existing vendor CLI quota (for example Antigravity's personal quota)
+  never classify another CLI model as free. Antigravity, Command Code, Kiro,
+  Copilot, Gemini, Codex, Claude, Qwen, and custom ACP stay explicit
+  authorized non-free paths.
 - The picker already renders runtime models generically; each OpenCode model
   row carries `external_runtime:{runtime:"opencode_acp",subscription:"opencode"}`
   and the full ACP model id (e.g. `opencode/big-pickle`).

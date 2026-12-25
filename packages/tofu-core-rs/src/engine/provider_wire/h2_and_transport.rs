@@ -448,6 +448,9 @@ pub(in crate::engine) fn send_on_h2(
     request: &SealedRequest,
     trace_id: &str,
     cancel: &CancelToken,
+    h2_pool: &Arc<H2Pool>,
+    pool_key: &KeepAliveKey,
+    conn_id: u64,
 ) -> Result<StreamingHttpBody, H2SendError> {
     if cancel.is_cancelled() {
         return Err(H2SendError::Cancelled);
@@ -457,9 +460,8 @@ pub(in crate::engine) fn send_on_h2(
         Err(TransportFailure::Internal(detail)) => return Err(H2SendError::Internal(detail)),
         Err(TransportFailure::Cancelled) => return Err(H2SendError::Cancelled),
         Err(TransportFailure::NotDelivered(detail))
-        | Err(TransportFailure::DeliveryUnknown(detail)) => {
-            return Err(H2SendError::Dropped(detail))
-        }
+        | Err(TransportFailure::DeliveryUnknown(detail))
+        | Err(TransportFailure::StreamAborted(detail)) => return Err(H2SendError::Dropped(detail)),
         Err(TransportFailure::RouteUnavailable(reason)) => {
             return Err(H2SendError::Internal(reason.detail()))
         }
@@ -476,6 +478,8 @@ pub(in crate::engine) fn send_on_h2(
     let cancel_task = Arc::clone(&cancel_notify);
     let cancel_token_task = cancel.clone();
     let cancel_clone = cancel.clone();
+    let evict_pool = Arc::clone(h2_pool);
+    let evict_key = pool_key.clone();
     h2_io_handle().spawn(async move {
         let Some(ready_res) = race_cancel(&cancel_task, &cancel_token_task, send.ready()).await
         else {
@@ -589,7 +593,20 @@ pub(in crate::engine) fn send_on_h2(
         let response = match resp_res {
             Ok(resp) => resp,
             Err(err) => {
-                let _ = head_tx.send(Err(if body_complete {
+                // RFC 9113 §6.8 (remote GOAWAY delivered only to streams with
+                // stream_id > last_stream_id) and §8.1.4 (remote
+                // RST_STREAM(REFUSED_STREAM)) prove the peer performed zero
+                // application processing for this stream; evict and retry
+                // cleanly instead of surfacing false delivery_unknown.
+                let provably_unprocessed = (err.is_remote() && err.is_go_away())
+                    || (err.is_remote()
+                        && err.is_reset()
+                        && err.reason() == Some(h2::Reason::REFUSED_STREAM));
+                let _ = head_tx.send(Err(if provably_unprocessed {
+                    H2SendError::StaleBeforeSend(format!(
+                        "h2 stream refused before processing: {err}"
+                    ))
+                } else if body_complete {
                     // The full request body was buffered/sent, but no response
                     // head or provider output arrived. Delivery is unknown, so
                     // evict this connection and let the caller classify it as
@@ -637,6 +654,9 @@ pub(in crate::engine) fn send_on_h2(
                             break;
                         }
                         Some(Err(err)) => {
+                            if err.is_io() || err.is_go_away() {
+                                evict_pool.evict_if_conn(&evict_key, conn_id);
+                            }
                             let _ = chunk_tx
                                 .send(Err(io::Error::other(format!("h2 body read failed: {err}"))));
                             return;
@@ -965,7 +985,9 @@ impl HttpStreamingTransport {
                 let Some(h2_res) = race_cancel(
                     &cancel_notify,
                     &cancel_token_dial,
-                    h2::client::Builder::new().handshake::<_, Bytes>(tls_stream),
+                    h2::client::Builder::new()
+                        .enable_push(false)
+                        .handshake::<_, Bytes>(tls_stream),
                 )
                 .await
                 else {
@@ -1157,7 +1179,16 @@ impl HttpStreamingTransport {
                 match self.h2_pool.acquire_or_claim_dial(&pool_key, cancel)? {
                     H2Acquire::Http1Only => break,
                     H2Acquire::Ready { conn_id, send, .. } => {
-                        match send_on_h2(send, target, request, trace_id, cancel) {
+                        match send_on_h2(
+                            send,
+                            target,
+                            request,
+                            trace_id,
+                            cancel,
+                            &self.h2_pool,
+                            &pool_key,
+                            conn_id,
+                        ) {
                             Ok(body) => return Ok(body),
                             Err(H2SendError::StaleBeforeSend(_)) => {
                                 self.h2_pool.evict_if_conn(&pool_key, conn_id);
@@ -1191,7 +1222,16 @@ impl HttpStreamingTransport {
                         {
                             AlpnDialOutcome::H2(send) => {
                                 let _ = dial_guard.finish_h2(send.clone());
-                                match send_on_h2(send, target, request, trace_id, cancel) {
+                                match send_on_h2(
+                                    send,
+                                    target,
+                                    request,
+                                    trace_id,
+                                    cancel,
+                                    &self.h2_pool,
+                                    &pool_key,
+                                    conn_id,
+                                ) {
                                     Ok(body) => return Ok(body),
                                     Err(H2SendError::StaleBeforeSend(detail)) => {
                                         self.h2_pool.evict_if_conn(&pool_key, conn_id);
@@ -1555,7 +1595,16 @@ impl StreamingTransportPort for HttpStreamingTransport {
                             send,
                             drop_reported,
                         } => {
-                            match send_on_h2(send, &target, request, trace_id, cancel) {
+                            match send_on_h2(
+                                send,
+                                &target,
+                                request,
+                                trace_id,
+                                cancel,
+                                &self.h2_pool,
+                                &pool_key,
+                                conn_id,
+                            ) {
                                 Ok(body) => {
                                     received(&body);
                                     return Ok(body);
@@ -1606,7 +1655,16 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                 Ok(AlpnDialOutcome::H2(send)) => {
                                     let (_conn_id, drop_reported) =
                                         dial_guard.finish_h2(send.clone());
-                                    match send_on_h2(send, &target, request, trace_id, cancel) {
+                                    match send_on_h2(
+                                        send,
+                                        &target,
+                                        request,
+                                        trace_id,
+                                        cancel,
+                                        &self.h2_pool,
+                                        &pool_key,
+                                        conn_id,
+                                    ) {
                                         Ok(body) => {
                                             received(&body);
                                             return Ok(body);

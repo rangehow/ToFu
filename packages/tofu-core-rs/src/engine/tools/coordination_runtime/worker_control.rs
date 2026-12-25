@@ -302,10 +302,22 @@ pub(in crate::engine::tools) fn tool_dispatch_project_assignment(
     let project_path = doc["project_path"].as_str().unwrap_or("").to_owned();
     let assignment_id = doc["assignment_id"].as_str().unwrap_or(&key).to_owned();
     let read_only = doc["read_only"].as_bool().unwrap_or(false);
-    let model = args
-        .get("model")
+    let native_hint = doc
+        .get("native_fallback_model")
         .and_then(Value::as_str)
-        .map(str::to_owned)
+        .or_else(|| {
+            doc.pointer("/pending_launch/native_fallback_model")
+                .and_then(Value::as_str)
+        });
+    let stored_external_runtime = doc
+        .get("external_runtime")
+        .filter(|v| v.is_object())
+        .cloned();
+    let explicit_native_override =
+        explicit_native_model_overriding_auto_cli(doc.get("route_decision"), native_hint);
+    let model = explicit_native_override
+        .clone()
+        .or_else(|| args.get("model").and_then(Value::as_str).map(str::to_owned))
         .or_else(|| doc["model"].as_str().map(str::to_owned))
         .unwrap_or_else(|| "default".to_owned());
 
@@ -317,8 +329,10 @@ pub(in crate::engine::tools) fn tool_dispatch_project_assignment(
     cfg.insert("canonicalProjectPath".into(), json!(project_path));
     cfg.insert("codeExecEnabled".into(), json!(!read_only));
     cfg.insert("workerReadOnly".into(), json!(read_only));
-    if let Some(ext) = doc.get("external_runtime").filter(|v| v.is_object()) {
-        cfg.insert("externalRuntime".into(), ext.clone());
+    if explicit_native_override.is_none() {
+        if let Some(ext) = stored_external_runtime.as_ref() {
+            cfg.insert("externalRuntime".into(), ext.clone());
+        }
     }
     cfg.insert(
         DELEGATED_WORKER_SCOPE_KEY.into(),
@@ -340,29 +354,31 @@ pub(in crate::engine::tools) fn tool_dispatch_project_assignment(
         .to_owned();
     let role_label = doc["role"].as_str().unwrap_or("implementer");
     let tier = doc["tier"].as_str().unwrap_or("standard");
-    let native_hint = doc
-        .get("native_fallback_model")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            doc.pointer("/pending_launch/native_fallback_model")
-                .and_then(Value::as_str)
-        });
-    let route_admission = match apply_worker_external_runtime_admission(
-        &mut cfg,
-        native_hint,
-        cc.storage.client,
-        cc.storage.owner_user_id,
-        &[parent_conversation_id.as_str(), worker_conv.as_str()],
-        role_label,
-        tier,
-        cc.data_root,
-    ) {
-        Ok(skipped) => skipped,
-        Err(err) => {
-            return ToolRun::Finished {
-                output: format!("Error dispatching follow-up to worker {worker_conv}: {err}"),
-                is_error: true,
-            };
+    let route_admission = if let Some(ref native_model) = explicit_native_override {
+        let admission =
+            explicit_native_route_admission(stored_external_runtime.as_ref(), native_model);
+        doc["model"] = json!(native_model);
+        doc["external_runtime"] = Value::Null;
+        doc["runtime"] = json!("tofu");
+        Some(admission)
+    } else {
+        match apply_worker_external_runtime_admission(
+            &mut cfg,
+            native_hint,
+            cc.storage.client,
+            cc.storage.owner_user_id,
+            &[parent_conversation_id.as_str(), worker_conv.as_str()],
+            role_label,
+            tier,
+            cc.data_root,
+        ) {
+            Ok(skipped) => skipped,
+            Err(err) => {
+                return ToolRun::Finished {
+                    output: format!("Error dispatching follow-up to worker {worker_conv}: {err}"),
+                    is_error: true,
+                };
+            }
         }
     };
 

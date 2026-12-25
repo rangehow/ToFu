@@ -219,6 +219,8 @@ fn emit_refused_event_probe() {
         ledger_unmarked_tail: None,
         checkpoint_cache: CheckpointMessageCache::new(),
         history: Vec::new(),
+        prior_turn_tool_count: 0,
+        prior_turn_tool_call_ids: std::collections::HashSet::new(),
         turn_retries: 0,
         stall_nudges: 0,
         live_text: String::new(),

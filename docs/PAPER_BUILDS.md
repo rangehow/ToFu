@@ -220,26 +220,26 @@ gate is read-only and runs no compiler, model or network.
 ## HTTP surface
 
 [`paper_build_v1.schema.json`](../contracts/paper_build_v1.schema.json) owns
-paper-build requests, receipts, artifacts and locations. `POST /api/v1/paper/builds`
+paper-build requests, receipts, artifacts and locations. `POST /api/v4/paper/builds`
 returns HTTP 202 with the generic task ID, document ID and viewer subscription.
 Requests require an owned conversation and stable request/subscriber identities.
 The `paper-build` TaskRuntime supplies ordinary task polling, events and abort.
-`POST /api/v1/paper/builds/tasks/{id}/detach` releases one viewer; `/renew`
+`POST /api/v4/paper/builds/tasks/{id}/detach` releases one viewer; `/renew`
 extends an existing subscription. All operations require the `tasks` scope.
 
-`POST /api/v1/paper/builds/{document_id}/{build_id}/viewers` accepts the canonical
+`POST /api/v4/paper/builds/{document_id}/{build_id}/viewers` accepts the canonical
 viewer ID and `retain`, `renew` or `release` operation. Its result reports whether
 the reservation is retained and its remaining lifetime. Renewal cannot recreate
 a released or expired reservation. IDs grant no authority across owners/builds.
 
-`GET /api/v1/paper/builds/{document_id}/{build_id}/artifacts/{name}` serves
+`GET /api/v4/paper/builds/{document_id}/{build_id}/artifacts/{name}` serves
 immutable owner-scoped bytes with Range support and a read lease. Responses
 are private and require revalidation. `POST` to the same build's `/location`
 resolves a manifest source line using that build's verified SyncTeX. No query
 recompiles a project. Queue/cache pressure returns 503; unavailable owned
 resources return 404. 
 
-`POST /api/v1/paper/builds/{document_id}/{build_id}/location/inverse` maps a
+`POST /api/v4/paper/builds/{document_id}/{build_id}/location/inverse` maps a
 PDF point (page + bp coordinates) back to the nearest owned source line with
 the same verified SyncTeX; toolchain package boxes never win, and a point with
 no owned box returns an explicit empty mapping. `POST` to the build's
@@ -248,12 +248,12 @@ computed from the build's own artifacts; section titles are read from the live
 tree only when the file sha256 matches the frozen manifest, so a drifted edit
 yields pages without titles rather than wrong titles.
 
-`POST /api/v1/paper/documents/source` reads one owned source file for the
+`POST /api/v4/paper/documents/source` reads one owned source file for the
 browser's read-only code view. Authority comes from the durable document
 binding, reads stay inside the snapshot root with the contract's
 `source_view_bytes` cap, and binary members fail as typed `source_binary`.
 
-`POST /api/v1/paper/documents/arxiv/import` downloads one arXiv e-print source
+`POST /api/v4/paper/documents/arxiv/import` downloads one arXiv e-print source
 archive (bounded), extracts it atomically into a fresh `arxiv-<id>/` directory
 inside an owned conversation root, discovers TeX candidates and persists the
 selection when one candidate wins. A read-only root is refused; nothing
@@ -263,9 +263,9 @@ budget) for dropped archives, returning the extracted tree and TeX candidates.
 
 ## Document discovery and selection
 
-`POST /api/v1/paper/documents/discover` reads the authenticated owner's
+`POST /api/v4/paper/documents/discover` reads the authenticated owner's
 conversation roots and Overleaf grants, plus the existing connected capability
-catalog. `POST /api/v1/paper/documents/select` validates and stores
+catalog. `POST /api/v4/paper/documents/select` validates and stores
 one `paperDocument` descriptor through the conversation-settings CAS. Both
 require `tasks` scope. Neither endpoint starts a compiler or writes source.
 The build contract owns the local/Overleaf document union and request/result
@@ -392,7 +392,7 @@ call so the Stop does not cancel cleanup. A Stop observed before retention
 abandons the matching document generation. If the manifest never reaches the
 host, the exporter still owns lease expiration.
 
-`POST /api/v1/paper/documents/overleaf/select` stores an owned project/server,
+`POST /api/v4/paper/documents/overleaf/select` stores an owned project/server,
 optional main file and validated capability contracts in conversation settings;
 `/remove` revokes that binding. Selection does not compile. The adapter checks
 ownership and the actual input/output schemas again before execution and
@@ -660,11 +660,11 @@ generation's first terminal receipt can publish; exact retries return its
 recorded outcome. Successful publication pins the sealed artifact and receipt
 in the same transaction. Reading-state CAS has a separate revision.
 
-`POST /api/v1/paper/documents/open` requires an owned conversation and returns
+`POST /api/v4/paper/documents/open` requires an owned conversation and returns
 `document: null` or an owned saved record with an immutable build URL, reading
 state and compile-availability hint. It neither discovers sources nor compiles;
 missing roots and offline devices leave saved manuscript access intact. Actual
-builds revalidate source authority. `POST /api/v1/paper/documents/{id}/reading`
+builds revalidate source authority. `POST /api/v4/paper/documents/{id}/reading`
 requires the authenticated document owner, expected reading revision, writer ID
 and sequence. Within one writer, a newer sequence may arrive first and older
 saves cannot move the reader backwards. Another window must match the current
@@ -846,7 +846,7 @@ of guessing.
 
 ## Source editing and AI edit proposals
 
-The browser source view is editable. `POST /api/v1/paper/documents/source/edit`
+The browser source view is editable. `POST /api/v4/paper/documents/source/edit`
 (`PaperDocumentSourceEditRequestV1`) takes a document_id + path (resolved
 against the same main-file-parent base as the read route, through the same
 symlink-refusing helpers, restricted to the contract's text source suffixes)
@@ -868,12 +868,12 @@ against the live files with the write tools' own matching logic
 (`_compute_diff`, replayed sequentially per file so hunk N sees hunk N-1's
 result). Hunks that no longer match stay in the proposal marked `failed`.
 The tool verdict's first line carries `proposal_id: <hex>` for the preview
-panel, which fetches it via `POST /api/v1/paper/proposals/get` and renders
-every hunk as an accept/reject diff. `POST /api/v1/paper/proposals/accept`
+panel, which fetches it via `POST /api/v4/paper/proposals/get` and renders
+every hunk as an accept/reject diff. `POST /api/v4/paper/proposals/accept`
 re-runs each selected `pending` hunk through `tool_apply_diff` against the
 document base — re-validating drifted files and journaling one undo
 transition per file — and returns the updated proposal plus per-hunk
-`results`; `POST /api/v1/paper/proposals/reject` only marks. Proposal status
+`results`; `POST /api/v4/paper/proposals/reject` only marks. Proposal status
 folds hunk states into `pending | applied | partial | rejected`.
 
 The proposal store (`packages/tofu-paper/src/build_runner/`) is process-local and

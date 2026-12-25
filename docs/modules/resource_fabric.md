@@ -2222,8 +2222,37 @@ retirement, silent timeouts) without halting delegated work.
   `cloudflare`, `ovhcloud` alongside `openrouter`, `gemini`, `groq`, `cerebras`,
   `sambanova`, `nvidia`, `siliconflow`, `modelscope`, `huggingface`) and Zhipu
   `glm-4-flash`/`glm-4.5-flash` zero-cost detection, and auto-chain `FreeFirst`
-  workers across OpenCode Free -> verified Antigravity CLI -> native supply
-  tiers with lossless failover.
+  workers across OpenCode's authoritative free models -> native supply tiers
+  with lossless failover.
+- **Authoritative free CLI classification (2026-12-25)**:
+  only OpenCode models with the authoritative `free: true` marker from its
+  vendor cost-evidence catalog enter `SupplyTier::Free` and the free-pool
+  rotation (`resource_brief`, `delegate_project_work`, and Swarm external
+  runtime selection). Installation, health, cached catalog presence, vendor
+  CLI quota, model-name suffixes, and zero prices never classify another CLI
+  model as free. Antigravity models (including Neon), Command Code, Kiro,
+  Copilot, Gemini, Codex, Claude, Qwen, and custom ACP remain independent
+  authorized non-free paths (`SupplyTier::Subscription`; explicit
+  `runtime="acp"` etc.) and are never auto-selected as free. Unmarked, unknown,
+  and subscription OpenCode models are not free either. Explicit model
+  priority stays unchanged; an explicit OpenCode non-free model is selected as
+  an authorized subscription route rather than labeled free. `resource_brief`
+  reports Antigravity as non-free (`free: false`), no Antigravity unit appears
+  in the Free tier, and its provider/model subscription units remain.
+- **Explicit native Worker model precedence (2026-12-25)**: a concrete
+  R5-resolved native Worker model (for example an explicit backend DeepSeek
+  model) remains the primary route. On new dispatch, the charter's automatic
+  OpenCode free-CLI selection is suppressed whenever an admitted CLI would
+  otherwise demote that model to `nativeFallbackModel` (unadmitted hosts keep
+  the admission-skip audit record); explicit runtime choices still win. On
+  follow-up dispatch, review rework, and dependent launch, a persisted
+  charter-auto route (`opencode_free_charter_auto`, or legacy
+  `antigravity_cli_charter_auto`) carrying a concrete `native_fallback_model`
+  is rewritten to that native model with `externalRuntime` cleared and
+  `dispatch_route_admission.reason = "explicit_native_model_overrides_auto_cli"`;
+  explicit runtime selections (`opencode_free_pool`,
+  `opencode_authorized_cli_model`, `antigravity_cli_pool`, explicit CLI
+  drivers) are preserved.
 
 **Alternatives considered.** Injecting live cooldown timestamps or quota
 percentages directly into the Layer-1 system prompt (rejected: invalidates

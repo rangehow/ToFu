@@ -1814,7 +1814,7 @@ pub fn build_saved_document_record(payload: &Value) -> PaperResult<Value> {
     let build = if let Some(rec) = receipt {
         let doc_id = rec.get("document_id").and_then(Value::as_str).unwrap_or("");
         let build_id = rec.get("build_id").and_then(Value::as_str).unwrap_or("");
-        let pdf_url = format!("/api/v1/paper/builds/{doc_id}/{build_id}/artifacts/document.pdf");
+        let pdf_url = format!("/api/v4/paper/builds/{doc_id}/{build_id}/artifacts/document.pdf");
         json!({
             "receipt": rec,
             "superseded": false,
@@ -3824,5 +3824,34 @@ mod tests {
             assert_eq!(fifo_err.code(), Some("source_path"));
             assert_eq!(fifo_err.message, "Paper inputs must be regular files");
         }
+    }
+
+    #[test]
+    fn saved_document_build_links_the_v4_retained_document_pdf() {
+        let doc_id = "a".repeat(64);
+        let build_id = "b".repeat(32);
+        let record = build_saved_document_record(&json!({
+            "can_compile": true,
+            "record": {
+                "document_id": doc_id,
+                "source": {
+                    "source": "local",
+                    "path": "main.tex",
+                    "project_root": "/tmp/project",
+                    "main_file": "main.tex",
+                    "label": "main.tex"
+                },
+                "receipt": {
+                    "document_id": doc_id,
+                    "build_id": build_id,
+                    "status": "success"
+                }
+            }
+        }))
+        .expect("saved document record");
+        assert_eq!(
+            record["build"]["pdf_url"],
+            format!("/api/v4/paper/builds/{doc_id}/{build_id}/artifacts/document.pdf")
+        );
     }
 }

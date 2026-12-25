@@ -27,6 +27,7 @@ import {
   getCachedPaperProjects,
   getCachedPdfThumbnail,
   getCachedProjectPaperOverview,
+  manuscriptPdfRevision,
   recordPaperSubmissionOverride,
   renderPdfCoverThumbnail,
   resolvePaperAssetUrl,
@@ -483,7 +484,8 @@ export function createProjectPaperShowcase(
     });
 
     const coverStage = el('div', 'pps-cover-stage', coverBtn);
-    const cachedThumb = resolvedPdf ? getCachedPdfThumbnail(resolvedPdf) : null;
+    const coverRevision = manuscriptPdfRevision(ms);
+    const cachedThumb = resolvedPdf ? getCachedPdfThumbnail(resolvedPdf, coverRevision) : null;
     if (cachedThumb) {
       const img = el('img', 'pps-cover-img', coverStage);
       img.src = cachedThumb;
@@ -496,7 +498,7 @@ export function createProjectPaperShowcase(
         el('span', 'pps-cover-sheet-authors', sheet).textContent = ms.authors.slice(0, 3).join(', ');
       }
       if (resolvedPdf && ms.compile_status !== 'error') {
-        void renderPdfCoverThumbnail(resolvedPdf, 240, signal).then(dataUrl => {
+        void renderPdfCoverThumbnail(resolvedPdf, 240, signal, coverRevision).then(dataUrl => {
           if (signal.aborted || !dataUrl || !coverStage.isConnected) return;
           coverStage.replaceChildren();
           const img = el('img', 'pps-cover-img', coverStage);
@@ -717,6 +719,7 @@ export function createProjectPaperShowcase(
     strip.setAttribute('role', 'group');
     strip.setAttribute('aria-label', t('paper.showcase.figureStripLabel'));
     const lazy = createLazyVisibilityTrigger(signal);
+    const revision = manuscriptPdfRevision(ms);
 
     for (const fig of figures) {
       const label = t('paper.fastRead.figureLabel', { index: fig.index });
@@ -731,6 +734,7 @@ export function createProjectPaperShowcase(
         widthPx: 200,
         compact: true,
         signal,
+        revision,
         imageClassName: 'pps-fig-thumb-img',
         onObserve: (node, start) => lazy.observe(node, start),
       });

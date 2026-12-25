@@ -70,6 +70,14 @@ pub enum TransportFailure {
     /// request. Automatic replay is forbidden; callers must surface the
     /// ambiguity instead of double-sending.
     DeliveryUnknown(String),
+    /// HTTP response headers arrived (delivery is known), then reading the
+    /// response stream failed mid-flight (for example HTTP/2
+    /// `RST_STREAM(INTERNAL_ERROR)`, TLS unexpected EOF, or chunked body drop).
+    /// Distinct from `DeliveryUnknown`: non-metered pre-first-token stream
+    /// aborts can retry cleanly, while mid-output drops enter `Session`'s
+    /// continuation-prefix / `premature_close` recovery without ever replaying
+    /// inside `ResilientStreamingProvider`.
+    StreamAborted(String),
     Cancelled,
     Internal(String),
     RouteUnavailable(RouteAvailabilityFailure),
@@ -99,9 +107,10 @@ impl TransportFailure {
 
     pub fn detail(&self) -> &str {
         match self {
-            Self::NotDelivered(detail) | Self::DeliveryUnknown(detail) | Self::Internal(detail) => {
-                detail
-            }
+            Self::NotDelivered(detail)
+            | Self::DeliveryUnknown(detail)
+            | Self::StreamAborted(detail)
+            | Self::Internal(detail) => detail,
             Self::Cancelled => "cancelled",
             Self::RouteUnavailable(reason) => match reason {
                 RouteAvailabilityFailure::NotConfigured => {
@@ -313,7 +322,8 @@ pub(in crate::engine) enum FinishReasonAction {
     /// Provider refused or safety-filtered the output.
     ContentFilter,
     /// Provider closed the stream with an abnormal/interrupted upstream status
-    /// (e.g. DeepSeek `insufficient_system_resource`, gateway `error`/`abort`).
+    /// (e.g. DeepSeek `insufficient_system_resource`, gateway `error`/`abort`,
+    /// or vLLM repetition-detection `repetition`).
     AbnormalDrop,
     /// Unrecognized finish reason outside the engine contract.
     Unsupported,
@@ -366,7 +376,8 @@ pub(in crate::engine) fn classify_finish_reason(raw: &str) -> FinishReasonAction
         | "too_many_tool_calls"
         | "language"
         | "no_image"
-        | "image_other" => FinishReasonAction::AbnormalDrop,
+        | "image_other"
+        | "repetition" => FinishReasonAction::AbnormalDrop,
         _ => FinishReasonAction::Unsupported,
     }
 }
@@ -676,6 +687,10 @@ pub fn decode(
         Some(TransportFailure::DeliveryUnknown(detail)) => ProviderOutcome::Dropped {
             partial_text,
             detail: delivery_unknown_outcome_detail(detail.clone()),
+        },
+        Some(TransportFailure::StreamAborted(detail)) => ProviderOutcome::Dropped {
+            partial_text,
+            detail: detail.clone(),
         },
         Some(TransportFailure::Internal(detail)) => ProviderOutcome::Internal {
             detail: detail.clone(),

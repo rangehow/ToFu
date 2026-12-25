@@ -604,8 +604,9 @@ export function setActivePaperId(id?: string | null): void {
 export function bindProjectManuscript(ms: PaperManuscriptOverview | null): void {
   openGeneration += 1;
   const shared = state();
-  // A new compilation may replace the PDF at precisely the same project URL.
-  if (ms?.pdf_url || !ms) shared._destroyPaperPdfViewer?.();
+  // Any binding replaces the displayed bytes: revisions may reuse the same
+  // URL, and a refresh can remove the compiled PDF entirely.
+  shared._destroyPaperPdfViewer?.();
   shared._resetAllReportViews?.();
   setActivePaperId('');
   shared._paperQAHistory = [];

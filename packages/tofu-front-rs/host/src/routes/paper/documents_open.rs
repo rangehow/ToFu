@@ -770,7 +770,7 @@ pub(super) async fn handle_document_open(
             "receipt": receipt,
             "superseded": false,
             "retained": true,
-            "pdf_url": format!("/api/v1/paper/builds/{r_doc}/{r_bid}/artifacts/document.pdf"),
+            "pdf_url": format!("/api/v4/paper/builds/{r_doc}/{r_bid}/artifacts/document.pdf"),
         })
     } else {
         Value::Null

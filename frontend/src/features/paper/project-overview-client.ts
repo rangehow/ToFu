@@ -355,8 +355,34 @@ export function getCachedPaperProjects(): PaperProjectSummary[] | null {
   return cachedProjectList;
 }
 
-export function getCachedPdfThumbnail(pdfUrl: string): string | null {
-  return thumbnailCache.get(pdfUrl) ?? null;
+function pdfThumbnailCacheKey(
+  pdfUrl: string,
+  revision?: string | number | null,
+): string {
+  if (revision === null || revision === undefined || revision === '') return pdfUrl;
+  return `${pdfUrl}#revision=${revision}`;
+}
+
+/** Version fingerprint for PDF-derived previews of one manuscript revision. */
+export function manuscriptPdfRevision(
+  ms: PaperManuscriptOverview | null | undefined,
+): string {
+  if (!ms) return '';
+  return [
+    ms.compile_status,
+    ms.compiled_at_ms ?? '',
+    ms.page_count,
+    ms.check_health?.paper_hash ?? '',
+    ms.pdf_rel_path ?? '',
+    ms.pdf_is_stale ? 'stale' : 'fresh',
+  ].join(':');
+}
+
+export function getCachedPdfThumbnail(
+  pdfUrl: string,
+  revision?: string | number | null,
+): string | null {
+  return thumbnailCache.get(pdfThumbnailCacheKey(pdfUrl, revision)) ?? null;
 }
 
 /** Record or clear one manuscript's submission override through the backend owner. */
@@ -616,15 +642,17 @@ export async function renderPdfCoverThumbnail(
   rawPdfUrl: string,
   targetWidthPx = 220,
   signal?: AbortSignal,
+  revision?: string | number | null,
 ): Promise<string | null> {
   if (!rawPdfUrl || signal?.aborted) return null;
   const url = resolvePaperAssetUrl(rawPdfUrl);
-  const cached = thumbnailCache.get(url);
+  const cacheKey = pdfThumbnailCacheKey(url, revision);
+  const cached = thumbnailCache.get(cacheKey);
   if (cached) return cached;
-  const existing = thumbnailInflight.get(url);
+  const existing = thumbnailInflight.get(cacheKey);
   if (existing && !existing.controller.signal.aborted) {
     return awaitSharedFlight(existing, signal, null, () => {
-      if (thumbnailInflight.get(url) === existing) thumbnailInflight.delete(url);
+      if (thumbnailInflight.get(cacheKey) === existing) thumbnailInflight.delete(cacheKey);
     });
   }
 
@@ -669,7 +697,7 @@ export async function renderPdfCoverThumbnail(
       if (controller.signal.aborted) return null;
       const dataUrl = canvas.toDataURL('image/png');
       if (dataUrl && dataUrl.startsWith('data:image/')) {
-        thumbnailCache.set(url, dataUrl);
+        thumbnailCache.set(cacheKey, dataUrl);
         return dataUrl;
       }
       return null;
@@ -681,7 +709,7 @@ export async function renderPdfCoverThumbnail(
     } finally {
       controller.signal.removeEventListener('abort', onAbort);
       flight.settled = true;
-      if (thumbnailInflight.get(url) === flight) thumbnailInflight.delete(url);
+      if (thumbnailInflight.get(cacheKey) === flight) thumbnailInflight.delete(cacheKey);
       if (doc) {
         try { await doc.destroy(); } catch { /* best effort cleanup */ }
       } else if (loadingTask?.destroy) {
@@ -690,9 +718,9 @@ export async function renderPdfCoverThumbnail(
     }
   })();
 
-  thumbnailInflight.set(url, flight);
+  thumbnailInflight.set(cacheKey, flight);
   return awaitSharedFlight(flight, signal, null, () => {
-    if (thumbnailInflight.get(url) === flight) thumbnailInflight.delete(url);
+    if (thumbnailInflight.get(cacheKey) === flight) thumbnailInflight.delete(cacheKey);
   });
 }
 

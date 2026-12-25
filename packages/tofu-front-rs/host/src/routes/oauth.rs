@@ -609,21 +609,7 @@ fn run_generic_cli_probe_at(
         },
     };
 
-    let mut models: Vec<Value> = probe
-        .models
-        .iter()
-        .filter(|m| !m.id.trim().is_empty())
-        .map(|m| {
-            let lower = m.id.to_ascii_lowercase();
-            let free =
-                spec.has_free_or_cli_quota && (lower.ends_with("-free") || lower.contains(":free"));
-            json!({
-                "id": m.id,
-                "name": if m.name.trim().is_empty() { m.id.clone() } else { m.name.clone() },
-                "free": free,
-            })
-        })
-        .collect();
+    let mut models = generic_cli_model_rows(&probe.models);
     // CLIs without a live RPC model-list endpoint (e.g. Claude Code `--version`
     // probe) still expose their verified default model when ready so the model
     // picker and routing authority can select the CLI immediately.
@@ -659,6 +645,7 @@ fn run_generic_cli_probe_at(
         "executable_path": exe_str,
         "installed": true,
         "has_free_or_cli_quota": spec.has_free_or_cli_quota,
+        "authoritative_free_models": spec.has_authoritative_free_models(),
         "supports_mode_c": true,
         "install_command": spec.install_command,
         "docs_url": spec.docs_url,
@@ -670,6 +657,27 @@ fn run_generic_cli_probe_at(
         out["issue"] = json!(probe.issue);
     }
     out
+}
+
+/// Project a generic external CLI probe's ACP model list. Generic CLI
+/// catalogs expose no authoritative per-model free marker: installation,
+/// health, model-name suffixes, or an existing vendor CLI quota never make a
+/// model free. Only OpenCode's vendor cost-evidence join in
+/// [`run_opencode_cli_at`] can label models `free: true`.
+fn generic_cli_model_rows(
+    probe_models: &[tofu_agent_runtime::contracts::RuntimeModel],
+) -> Vec<Value> {
+    probe_models
+        .iter()
+        .filter(|m| !m.id.trim().is_empty())
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "name": if m.name.trim().is_empty() { m.id.clone() } else { m.name.clone() },
+                "free": false,
+            })
+        })
+        .collect()
 }
 
 pub(super) async fn run_external_cli_probe(
@@ -693,6 +701,7 @@ pub(super) async fn run_external_cli_probe(
             "executable": spec.executable,
             "installed": false,
             "has_free_or_cli_quota": spec.has_free_or_cli_quota,
+            "authoritative_free_models": spec.has_authoritative_free_models(),
             "supports_mode_c": true,
             "install_command": spec.install_command,
             "docs_url": spec.docs_url,
@@ -831,6 +840,7 @@ async fn build_external_clis_inventory(
             "installed": installed,
             "state": state,
             "has_free_or_cli_quota": spec.has_free_or_cli_quota,
+            "authoritative_free_models": spec.has_authoritative_free_models(),
             "requires_verified_account": spec.requires_verified_account,
             "supports_mode_c": true,
             "install_command": spec.install_command,
@@ -2270,6 +2280,30 @@ mod tests {
     }
 
     #[test]
+    fn generic_cli_probe_models_are_never_labeled_free_by_name_suffix() {
+        let rows = generic_cli_model_rows(&[
+            tofu_agent_runtime::contracts::RuntimeModel {
+                id: "gemini-4-neon-high-free".into(),
+                name: "Gemini 4 Neon High".into(),
+                is_default: false,
+                hidden: false,
+            },
+            tofu_agent_runtime::contracts::RuntimeModel {
+                id: "opencode/paid:free".into(),
+                name: String::new(),
+                is_default: false,
+                hidden: false,
+            },
+        ]);
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter().all(|row| row["free"] == json!(false)),
+            "generic CLI probes must never infer free from model names: {rows:?}"
+        );
+        assert_eq!(rows[1]["name"], json!("opencode/paid:free"));
+    }
+
+    #[test]
     fn read_legacy_agent_id_rejects_symlink_fifo_and_oversized_and_reads_valid() {
         let make_routes = |data_dir: &Path| {
             let store = Arc::new(RecordingRoutingStore {
@@ -2548,6 +2582,7 @@ mod tests {
         assert_eq!(cmd_entry["models"][0]["id"], "glm-5");
         assert_eq!(cmd_entry["supports_mode_c"], true);
         assert_eq!(cmd_entry["has_free_or_cli_quota"], true);
+        assert_eq!(cmd_entry["authoritative_free_models"], false);
 
         // POST probe rejects unknown target with 400
         assert!(claims_mutation(&Method::POST, EXTERNAL_CLIS_PROBE_PATH));

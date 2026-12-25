@@ -4449,6 +4449,8 @@ mod attended_usage_tests {
             archive_id: "ckpt-att-2".into(),
             checkpoint_receipt: json!({}),
             messages: Vec::new(),
+            prior_turn_tool_count: 0,
+            tool_round_count: 0,
             committed_content: String::new(),
             committed_thinking: String::new(),
             attempt_tool_rounds: 0,
@@ -4470,9 +4472,7 @@ mod attended_usage_tests {
             projection_revision: 10,
         };
 
-        // Valid immediate source Attempt 2 events -> returns cumulative 2-hop prior_usage (290 in, 40 out).
-        let ok_view = mk_view(paid_round(1));
-        let usage = attended_recovery_usage(&ok_view).expect("multi-hop attended usage");
+        let usage = attended_recovery_usage(&mk_view(paid_round(1))).unwrap();
         assert_eq!(usage.rounds, 2);
         assert_eq!(usage.input_tokens, 290);
         assert_eq!(usage.output_tokens, 40);
@@ -4481,8 +4481,7 @@ mod attended_usage_tests {
         // Unclosed trailing round on Attempt 2 -> STILL fails closed (`None`).
         let mut bad_events = paid_round(1);
         bad_events.push(round_start(2));
-        let bad_view = mk_view(bad_events);
-        assert_eq!(attended_recovery_usage(&bad_view), None);
+        assert_eq!(attended_recovery_usage(&mk_view(bad_events)), None);
     }
 
     #[test]

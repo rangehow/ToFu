@@ -120,6 +120,9 @@ browser_execute_js round + first result + trusted header slots
 run_command/code_exec round + first result + interaction booleans + trusted slots
   -> presentation/tool-command-execution-presentation.ts
   -> retained timer/interrupt/expansion lifecycle (no parsing/QR/render policy)
+  -> missing command evidence (for example ACP history/live rows with only a
+     prompt-only `$` title or a serialized argument preview) renders an explicit
+     unavailable note; recorded output stays visible and no prompt/JSON is invented
 
 pending write-tool round + approval risk metadata + trusted header slots
   -> presentation/tool-approval-presentation.ts

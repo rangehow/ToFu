@@ -7,6 +7,7 @@
  * Dependencies: view-model block types only; no DOM.
  */
 import type { ConversationBlockViewModel } from './view-model/types';
+import { recordedCommandText, serializedArgumentsPreview, shellPromptOnly } from './tool-payload-values';
 
 export type ToolCategory = 'read' | 'search' | 'edit' | 'run' | 'web' | 'agent' | 'other';
 export type ToolFilterBucket = 'read' | 'run' | 'edit' | 'other';
@@ -150,12 +151,20 @@ export function toolSummaryIdentity(block: ConversationBlockViewModel): { name: 
   const batchTarget = extractBatchTarget(args);
   const moveTarget = text(args.source || args.from) && text(args.destination || args.to)
     ? `${text(args.source || args.from)} → ${text(args.destination || args.to)}` : '';
+  const commandTarget = recordedCommandText(text(args.command))
+    || recordedCommandText(text(args.code))
+    || recordedCommandText(text(meta.command));
   const target = [
     args.path, args.file_path, readPaths, moveTarget, batchTarget,
-    args.command, args.url, args.query, args.pattern, args.describe,
-    args.cwd, args.root, meta.command,
+    commandTarget, args.url, args.query, args.pattern, args.describe,
+    args.cwd, args.root,
   ].map(text).find(Boolean) ?? '';
-  const rawQuery = text(round.query);
+  const rawQueryText = text(round.query);
+  const shellTool = name === 'run_command' || name === 'code_exec';
+  const rawQuery = shellPromptOnly(rawQueryText)
+    || (shellTool && serializedArgumentsPreview(rawQueryText))
+    || (name === 'external_tool' && !rawQueryText.trim())
+    ? '' : rawQueryText;
   const bareReadQuery = (name === 'read_file' && rawQuery === 'Read file')
     || (name === 'read_files' && rawQuery === 'Read files (empty)');
   const intent = text(args.description) || text(meta.description)

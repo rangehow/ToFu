@@ -170,6 +170,28 @@ describe('project manuscript isolation', () => {
     expect(state._paperHash).toBe('');
   });
 
+  it('destroys the old PDF viewer and shows the source-only landing when a refresh removes pdf_url', async () => {
+    const sourceOnly = {
+      ...project.manuscripts[0],
+      pdf_url: null,
+      pdf_rel_path: null,
+      compile_status: 'source_only',
+      compiled_at_ms: 2,
+      page_count: 0,
+    };
+    const overview = { ...project, manuscripts: [sourceOnly] };
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json(overview)));
+    const landing = vi.fn();
+    state._showProjectSourceOnlyLanding = landing;
+    const views = state._reportView as (kind: string) => unknown;
+    state._reportView = (kind: string) => kind === 'review' ? { stream: { status: 'done' } } : views(kind);
+    await openPaperWorkbench(async () => {});
+    expect(state._destroyPaperPdfViewer).toHaveBeenCalledOnce();
+    expect(landing).toHaveBeenCalledWith(sourceOnly);
+    expect(state._loadPaperPdf).not.toHaveBeenCalled();
+    expect(state._paperPdfUrl).toBe('');
+  });
+
   it('cancels an overview refresh on leaving the guide', async () => {
     const fetcher = vi.fn((_url: string, options: RequestInit) =>
       new Promise<Response>((_, reject) => options.signal?.addEventListener('abort', () => reject(options.signal?.reason))));

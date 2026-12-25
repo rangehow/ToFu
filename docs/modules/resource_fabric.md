@@ -2239,6 +2239,20 @@ retirement, silent timeouts) without halting delegated work.
   an authorized subscription route rather than labeled free. `resource_brief`
   reports Antigravity as non-free (`free: false`), no Antigravity unit appears
   in the Free tier, and its provider/model subscription units remain.
+- **Explicit native Worker model precedence (2026-12-25)**: a concrete
+  R5-resolved native Worker model (for example an explicit backend DeepSeek
+  model) remains the primary route. On new dispatch, the charter's automatic
+  OpenCode free-CLI selection is suppressed whenever an admitted CLI would
+  otherwise demote that model to `nativeFallbackModel` (unadmitted hosts keep
+  the admission-skip audit record); explicit runtime choices still win. On
+  follow-up dispatch, review rework, and dependent launch, a persisted
+  charter-auto route (`opencode_free_charter_auto`, or legacy
+  `antigravity_cli_charter_auto`) carrying a concrete `native_fallback_model`
+  is rewritten to that native model with `externalRuntime` cleared and
+  `dispatch_route_admission.reason = "explicit_native_model_overrides_auto_cli"`;
+  explicit runtime selections (`opencode_free_pool`,
+  `opencode_authorized_cli_model`, `antigravity_cli_pool`, explicit CLI
+  drivers) are preserved.
 
 **Alternatives considered.** Injecting live cooldown timestamps or quota
 percentages directly into the Layer-1 system prompt (rejected: invalidates

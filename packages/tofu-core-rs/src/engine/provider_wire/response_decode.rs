@@ -322,7 +322,8 @@ pub(in crate::engine) enum FinishReasonAction {
     /// Provider refused or safety-filtered the output.
     ContentFilter,
     /// Provider closed the stream with an abnormal/interrupted upstream status
-    /// (e.g. DeepSeek `insufficient_system_resource`, gateway `error`/`abort`).
+    /// (e.g. DeepSeek `insufficient_system_resource`, gateway `error`/`abort`,
+    /// or vLLM repetition-detection `repetition`).
     AbnormalDrop,
     /// Unrecognized finish reason outside the engine contract.
     Unsupported,
@@ -375,7 +376,8 @@ pub(in crate::engine) fn classify_finish_reason(raw: &str) -> FinishReasonAction
         | "too_many_tool_calls"
         | "language"
         | "no_image"
-        | "image_other" => FinishReasonAction::AbnormalDrop,
+        | "image_other"
+        | "repetition" => FinishReasonAction::AbnormalDrop,
         _ => FinishReasonAction::Unsupported,
     }
 }

@@ -18,6 +18,7 @@ import { createButton, createDisclosureSummary } from '../../ui';
 import { featureRegistry } from '../../feature-registry';
 import {
   fetchProjectPaperSourceText,
+  manuscriptPdfRevision,
   resolvePaperAssetUrl,
   type PaperManuscriptOverview,
   type PaperProjectOverview,
@@ -673,6 +674,7 @@ function renderFiguresGalleryView(
   const showTables = figureFilter === 'all' || figureFilter === 'table';
   const lazy = createLazyVisibilityTrigger(signal);
   const hasPdf = Boolean(ms.pdf_url);
+  const revision = manuscriptPdfRevision(ms);
   let renderedAny = false;
 
   if (showFigures && figureAssets.length) {
@@ -682,7 +684,7 @@ function renderFiguresGalleryView(
     }
     const grid = el('div', 'pfr-gallery-grid', parent);
     for (const asset of figureAssets) {
-      renderVisualCard(grid, asset, hasPdf, signal, (node, start) => lazy.observe(node, start));
+      renderVisualCard(grid, asset, hasPdf, signal, (node, start) => lazy.observe(node, start), revision);
     }
   }
 
@@ -708,6 +710,7 @@ function renderVisualCard(
   hasPdf: boolean,
   signal: AbortSignal | undefined,
   onObserve: ((el: HTMLElement, start: () => void) => void) | undefined,
+  revision?: string | number | null,
 ): void {
   const card = el('article', 'pfr-gallery-card', grid);
   card.dataset.assetKind = 'figure';
@@ -721,6 +724,7 @@ function renderVisualCard(
     label,
     widthPx: 320,
     signal,
+    revision,
     onObserve,
   });
   const body = el('div', 'pfr-gallery-body', card);

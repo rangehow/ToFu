@@ -363,6 +363,21 @@ function pdfThumbnailCacheKey(
   return `${pdfUrl}#revision=${revision}`;
 }
 
+/** Version fingerprint for PDF-derived previews of one manuscript revision. */
+export function manuscriptPdfRevision(
+  ms: PaperManuscriptOverview | null | undefined,
+): string {
+  if (!ms) return '';
+  return [
+    ms.compile_status,
+    ms.compiled_at_ms ?? '',
+    ms.page_count,
+    ms.check_health?.paper_hash ?? '',
+    ms.pdf_rel_path ?? '',
+    ms.pdf_is_stale ? 'stale' : 'fresh',
+  ].join(':');
+}
+
 export function getCachedPdfThumbnail(
   pdfUrl: string,
   revision?: string | number | null,

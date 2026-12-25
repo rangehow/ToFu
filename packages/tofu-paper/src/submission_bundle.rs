@@ -133,27 +133,58 @@ const KNOWN_VENUE_FAMILIES: &[(&str, &str, &str)] = &[
     ("arxiv", "arxiv", "arXiv"),
 ];
 
-fn extract_year_from_str(raw: &str) -> Option<u32> {
+/// Extract one conference year from a venue label or edition path.
+///
+/// Four-digit years (`ICML 2026`, `acl2027`) take precedence over two-digit
+/// edition suffixes (`ICML'26`, `AAAI-27`, `icml26/`), which expand to
+/// `2000 + n` and must still land in the supported 2020..=2099 window. Both
+/// spellings normalize to the same four-digit year so panel receipts, campaign
+/// matching, and overview venue gates agree.
+pub(crate) fn extract_year_from_str(raw: &str) -> Option<u32> {
     let bytes = raw.as_bytes();
-    if bytes.len() < 4 {
+    if bytes.len() >= 4 {
+        for i in 0..=bytes.len() - 4 {
+            let slice = &bytes[i..i + 4];
+            if !slice.iter().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let prev_is_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+            let next_is_digit = i + 4 < bytes.len() && bytes[i + 4].is_ascii_digit();
+            if prev_is_digit || next_is_digit {
+                continue;
+            }
+            if let Ok(text) = std::str::from_utf8(slice) {
+                if let Ok(year) = text.parse::<u32>() {
+                    if (2020..=2099).contains(&year) {
+                        return Some(year);
+                    }
+                }
+            }
+        }
+    }
+    if bytes.len() < 2 {
         return None;
     }
-    for i in 0..=bytes.len() - 4 {
-        let slice = &bytes[i..i + 4];
+    for i in 0..=bytes.len() - 2 {
+        let slice = &bytes[i..i + 2];
         if !slice.iter().all(|b| b.is_ascii_digit()) {
             continue;
         }
         let prev_is_digit = i > 0 && bytes[i - 1].is_ascii_digit();
-        let next_is_digit = i + 4 < bytes.len() && bytes[i + 4].is_ascii_digit();
-        if prev_is_digit || next_is_digit {
+        let next_is_digit = i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit();
+        let next_is_alpha = i + 2 < bytes.len() && bytes[i + 2].is_ascii_alphabetic();
+        if prev_is_digit || next_is_digit || next_is_alpha {
             continue;
         }
-        if let Ok(text) = std::str::from_utf8(slice) {
-            if let Ok(year) = text.parse::<u32>() {
-                if (2020..=2099).contains(&year) {
-                    return Some(year);
-                }
-            }
+        let Some(text) = std::str::from_utf8(slice).ok() else {
+            continue;
+        };
+        let Ok(suffix) = text.parse::<u32>() else {
+            continue;
+        };
+        let year = 2000 + suffix;
+        if (2020..=2099).contains(&year) {
+            return Some(year);
         }
     }
     None
@@ -1234,6 +1265,52 @@ mod tests {
         ));
         assert_eq!(submission_policy_venue_id("ACL 2027"), Some("acl-arr"));
         assert_eq!(submission_policy_venue_id("ICML 2027"), Some("icml-2027"));
+    }
+
+    #[test]
+    fn two_digit_and_apostrophe_venue_years_normalize_to_four_digits() {
+        let aaai27 = normalize_venue(Some("AAAI-27"), None).expect("aaai27");
+        assert_eq!(aaai27.family, "aaai");
+        assert_eq!(aaai27.year, Some(2027));
+        assert_eq!(aaai27.display, "AAAI 2027");
+        assert_eq!(aaai27.canonical_key, "aaai-2027");
+
+        let icml26 = normalize_venue(Some("ICML'26"), None).expect("icml26");
+        assert_eq!(icml26.family, "icml");
+        assert_eq!(icml26.year, Some(2026));
+        assert_eq!(icml26.display, "ICML 2026");
+        assert_eq!(icml26.canonical_key, "icml-2026");
+
+        // Curly apostrophe, hyphenated path edition, and attached suffix agree.
+        for (raw, path, expected_year) in [
+            ("ICML\u{2019}26", None, 2026),
+            ("ICML", Some("paper/icml26/main.tex"), 2026),
+            ("AAAI-27", Some("paper/aaai27/main.tex"), 2027),
+            ("ICML26", None, 2026),
+        ] {
+            let norm = normalize_venue(Some(raw), path).expect("normalized");
+            assert_eq!(norm.year, Some(expected_year), "{raw}");
+        }
+
+        // Four-digit and two-digit spellings match the same campaign.
+        assert!(venue_matches_campaign(
+            Some("ICML'26"),
+            None,
+            "ICML 2026",
+            &[]
+        ));
+        assert!(venue_matches_campaign(
+            Some("AAAI-27"),
+            None,
+            "AAAI 2027",
+            &[]
+        ));
+        assert!(!venue_matches_campaign(
+            Some("AAAI-27"),
+            None,
+            "AAAI 2026",
+            &[]
+        ));
     }
 
     #[test]

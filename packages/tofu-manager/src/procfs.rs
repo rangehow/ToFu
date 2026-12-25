@@ -1,12 +1,46 @@
-//! Linux process identity from `/proc`, as `server_manager` and
-//! `runtime_guards` read it. Start ticks disambiguate PID reuse.
+//! Process identity helpers (`/proc` on Linux, native OS APIs on macOS/Windows).
+//! Start ticks disambiguate PID reuse.
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::path::PathBuf;
 
-/// Fields after `comm`; index 0 is field 3 (state), 1 the parent PID, 19 start ticks.
+/// Create a POSIX pipe with `FD_CLOEXEC` set on both ends, portably across
+/// Linux (`pipe2(O_CLOEXEC)` for atomic CLOEXEC under concurrent fork) and
+/// macOS/BSD (`pipe` + `fcntl(F_SETFD, FD_CLOEXEC)`).
 #[cfg(unix)]
+pub fn cloexec_pipe() -> std::io::Result<[libc::c_int; 2]> {
+    let mut fds = [0 as libc::c_int; 2];
+    #[cfg(target_os = "linux")]
+    {
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(fds)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        for fd in fds {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } != 0
+            {
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    libc::close(fds[0]);
+                    libc::close(fds[1]);
+                }
+                return Err(err);
+            }
+        }
+        Ok(fds)
+    }
+}
+
+/// Fields after `comm`; index 0 is field 3 (state), 1 the parent PID, 19 start ticks.
+#[cfg(target_os = "linux")]
 pub fn stat_fields(pid: i64) -> Option<Vec<String>> {
     if pid <= 0 {
         return None;
@@ -18,15 +52,20 @@ pub fn stat_fields(pid: i64) -> Option<Vec<String>> {
     (fields.len() > 19).then_some(fields)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 pub fn stat_fields(_pid: i64) -> Option<Vec<String>> {
     None
 }
 
 pub fn start_ticks(pid: i64) -> Option<i64> {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         stat_fields(pid)?.get(19)?.parse().ok()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = pid;
+        None
     }
     #[cfg(windows)]
     {
@@ -36,13 +75,13 @@ pub fn start_ticks(pid: i64) -> Option<i64> {
     }
 }
 
-/// The parent process id from `/proc/<pid>/stat`.
+/// The parent process id from `/proc/<pid>/stat` (`fields[1]`, field 4 = ppid).
 pub fn parent_pid(pid: i64) -> Option<i64> {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
-        stat_fields(pid)?.get(3)?.parse().ok()
+        stat_fields(pid)?.get(1)?.parse().ok()
     }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = pid;
         None
@@ -74,14 +113,43 @@ pub fn pid_is_alive(pid: i64) -> bool {
 }
 
 /// Executable image path for `pid` (`/proc/<pid>/exe` on Linux,
-/// `QueryFullProcessImageNameW` on Windows).
+/// `proc_pidpath` on macOS, `QueryFullProcessImageNameW` on Windows).
 pub fn executable_path(pid: i64) -> Option<PathBuf> {
     if pid <= 0 {
         return None;
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         Some(PathBuf::from(format!("/proc/{pid}/exe")))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn proc_pidpath(
+                pid: libc::c_int,
+                buffer: *mut libc::c_void,
+                buffersize: u32,
+            ) -> libc::c_int;
+        }
+        let pid_i32 = i32::try_from(pid).ok()?;
+        let mut buf = vec![0u8; 4096];
+        let len = unsafe {
+            proc_pidpath(
+                pid_i32,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len() as u32,
+            )
+        };
+        if len <= 0 {
+            return None;
+        }
+        let path_str = String::from_utf8_lossy(&buf[..len as usize]).into_owned();
+        (!path_str.is_empty()).then(|| PathBuf::from(path_str))
+    }
+    #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+    {
+        let _ = pid;
+        None
     }
     #[cfg(windows)]
     {
@@ -93,10 +161,14 @@ pub fn executable_path(pid: i64) -> Option<PathBuf> {
 }
 
 pub fn cmdline_args(pid: i64) -> Option<Vec<Vec<u8>>> {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
         Some(raw.split(|byte| *byte == 0).map(<[u8]>::to_vec).collect())
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        executable_path(pid).map(|p| vec![p.to_string_lossy().into_owned().into_bytes()])
     }
     #[cfg(windows)]
     {
@@ -112,7 +184,7 @@ pub fn cmdline(pid: i64) -> Option<String> {
     if pid <= 0 {
         return None;
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
         let text: Vec<u8> = raw
@@ -120,6 +192,10 @@ pub fn cmdline(pid: i64) -> Option<String> {
             .map(|byte| if *byte == 0 { b' ' } else { *byte })
             .collect();
         Some(String::from_utf8_lossy(&text).trim().to_owned())
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        executable_path(pid).map(|p| p.to_string_lossy().into_owned())
     }
     #[cfg(windows)]
     {
@@ -133,7 +209,7 @@ pub fn cwd(pid: i64) -> Option<String> {
     if pid <= 0 {
         return None;
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let link = fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
         Some(
@@ -143,7 +219,7 @@ pub fn cwd(pid: i64) -> Option<String> {
                 .into_owned(),
         )
     }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = pid;
         None
@@ -154,7 +230,7 @@ pub fn env_value(pid: i64, name: &str) -> Option<String> {
     if pid <= 0 {
         return None;
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let raw = fs::read(format!("/proc/{pid}/environ")).ok()?;
         let prefix = format!("{name}=");
@@ -162,14 +238,14 @@ pub fn env_value(pid: i64, name: &str) -> Option<String> {
             .find(|entry| entry.starts_with(prefix.as_bytes()))
             .map(|entry| String::from_utf8_lossy(&entry[prefix.len()..]).into_owned())
     }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = (pid, name);
         None
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn clock_ticks() -> f64 {
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     if ticks > 0 {
@@ -181,7 +257,7 @@ fn clock_ticks() -> f64 {
 
 /// Wall-clock start of `pid`, from boot time plus its start ticks.
 pub fn start_epoch(pid: i64) -> Option<f64> {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let ticks = start_ticks(pid)? as f64;
         let stat = fs::read_to_string("/proc/stat").ok()?;
@@ -192,6 +268,11 @@ pub fn start_epoch(pid: i64) -> Option<f64> {
             .parse()
             .ok()?;
         Some(boot + ticks / clock_ticks())
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = pid;
+        None
     }
     #[cfg(windows)]
     {
@@ -342,7 +423,7 @@ pub fn reap_exited_child(_pid: i64, _ticks: i64) -> Option<i32> {
 
 /// Reap every exited child (`reap_children_of_previous_image`): a re-exec'd
 /// manager inherits children it never spawned and no other owner waits for.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn reap_zombie_children() {
     let me = std::process::id().to_string();
     let Ok(entries) = fs::read_dir("/proc") else {
@@ -363,7 +444,7 @@ pub fn reap_zombie_children() {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 pub fn reap_zombie_children() {}
 
 #[cfg(test)]
@@ -408,5 +489,28 @@ mod tests {
             Some(7)
         );
         let _ = child.try_wait();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parent_pid_reads_ppid_not_session_id_after_setsid() {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let child_pid = child.id() as i64;
+        let my_pid = std::process::id() as i64;
+        // After setsid(), the child's session ID equals child_pid, while its
+        // ppid (fields[1]) remains my_pid.
+        assert_eq!(parent_pid(child_pid), Some(my_pid));
+        assert_ne!(parent_pid(child_pid), Some(child_pid));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

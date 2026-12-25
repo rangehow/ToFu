@@ -127,9 +127,20 @@ enum RequestTimeout {
     Deadline(Instant),
 }
 
+fn bounded_timeout_duration(seconds: f64) -> Duration {
+    let clamped = if seconds.is_finite() {
+        seconds.clamp(0.05, 3600.0)
+    } else if seconds.is_sign_positive() {
+        3600.0
+    } else {
+        0.05
+    };
+    Duration::from_secs_f64(clamped)
+}
+
 impl RequestTimeout {
     fn from_seconds(seconds: f64) -> Self {
-        Self::PerOperation(Duration::from_secs_f64(seconds.clamp(0.05, 3600.0)))
+        Self::PerOperation(bounded_timeout_duration(seconds))
     }
 
     fn remaining(self) -> io::Result<Duration> {
@@ -408,7 +419,7 @@ pub fn get_raw(
     path: &str,
     timeout_secs: f64,
 ) -> Result<(u16, Vec<u8>), HttpError> {
-    let duration = Duration::from_secs_f64(timeout_secs.clamp(0.05, 3600.0));
+    let duration = bounded_timeout_duration(timeout_secs);
     let mut stream = connect_host(host, port, RequestTimeout::PerOperation(duration))?;
     let _ = stream.set_nodelay(true);
     stream
@@ -1156,5 +1167,22 @@ mod tests {
             io::ErrorKind::InvalidData
         );
         assert_eq!(consumed.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn bounded_timeout_duration_handles_non_finite_floats_without_panicking() {
+        assert_eq!(
+            bounded_timeout_duration(f64::NAN),
+            Duration::from_secs_f64(3600.0)
+        );
+        assert_eq!(
+            bounded_timeout_duration(f64::INFINITY),
+            Duration::from_secs_f64(3600.0)
+        );
+        assert_eq!(
+            bounded_timeout_duration(f64::NEG_INFINITY),
+            Duration::from_secs_f64(0.05)
+        );
+        assert_eq!(bounded_timeout_duration(2.5), Duration::from_secs_f64(2.5));
     }
 }

@@ -29,6 +29,14 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tofu_manager::envpolicy::Env;
 
+#[path = "desktop_launcher_instance.rs"]
+mod instance;
+pub use instance::materialize_bundle_hardlinks;
+use instance::*;
+pub(crate) use instance::{
+    ensure_bundle_hardlinks_for_current_exe, resolve_desktop_entry_executable,
+};
+
 const USAGE: &str = "usage: Tofu desktop [OPTIONS]
 
 Start the packaged Tofu desktop app (lifecycle manager + tray node + app window).
@@ -44,7 +52,6 @@ Start the packaged Tofu desktop app (lifecycle manager + tray node + app window)
   --node PATH      explicit tofu-node binary
   -h, --help       show this help";
 
-const HARDLINKS_MANIFEST_REL: &str = "bin/hardlinks.tsv";
 const WINDOWS_APP_USER_MODEL_ID: &str = "Tofu.Desktop.App";
 #[cfg(windows)]
 const WINDOWS_APP_MUTEX_NAME: &str = r"Local\TofuNativeDesktopInstance";
@@ -189,206 +196,6 @@ fn report_startup_error(
         };
         desktop_shell::show_native_error_dialog(title, &dialog_text);
     }
-}
-
-fn is_safe_bundle_rel(rel: &str) -> bool {
-    !rel.is_empty()
-        && !rel.starts_with('/')
-        && !rel.contains('\\')
-        && !rel.contains(':')
-        && rel
-            .split('/')
-            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
-}
-
-fn join_bundle_rel(root: &Path, rel: &str) -> PathBuf {
-    let mut path = root.to_path_buf();
-    for seg in rel.split('/') {
-        path.push(seg);
-    }
-    path
-}
-
-fn alias_matches_target(alias: &fs::Metadata, target: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        alias.dev() == target.dev() && alias.ino() == target.ino()
-    }
-    #[cfg(not(unix))]
-    {
-        if alias.len() != target.len() {
-            return false;
-        }
-        match (alias.modified(), target.modified()) {
-            (Ok(a), Ok(t)) => a >= t,
-            _ => false,
-        }
-    }
-}
-
-fn copy_atomically(target: &Path, alias: &Path, tmp: &Path) -> io::Result<()> {
-    let _ = fs::remove_file(tmp);
-    fs::copy(target, tmp)?;
-    if let Err(err) = fs::rename(tmp, alias) {
-        let _ = fs::remove_file(tmp);
-        return Err(err);
-    }
-    Ok(())
-}
-
-/// Materialize single-copy multicall/launcher aliases recorded in
-/// `<root>/bin/hardlinks.tsv` via `fs::hard_link` (with atomic `fs::copy`
-/// fallback on filesystems without hardlink support such as FAT32/exFAT).
-///
-/// Windows portable ZIPs cannot store hardlinks; each unique binary ships once
-/// and `tofu` / `Tofu.exe` materializes its aliases idempotently on startup.
-pub fn materialize_bundle_hardlinks(root: &Path) -> Result<usize, String> {
-    let manifest_path = join_bundle_rel(root, HARDLINKS_MANIFEST_REL);
-    let raw = match fs::read_to_string(&manifest_path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(err) => {
-            return Err(format!("could not read {}: {err}", manifest_path.display()));
-        }
-    };
-    let mut created = 0usize;
-    for raw_line in raw.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.split('\t');
-        let (Some(alias_rel), Some(target_rel), None) = (parts.next(), parts.next(), parts.next())
-        else {
-            return Err(format!(
-                "invalid {HARDLINKS_MANIFEST_REL} entry: {raw_line}"
-            ));
-        };
-        if !is_safe_bundle_rel(alias_rel)
-            || !is_safe_bundle_rel(target_rel)
-            || alias_rel == target_rel
-        {
-            return Err(format!(
-                "unsafe {HARDLINKS_MANIFEST_REL} entry: {alias_rel} -> {target_rel}"
-            ));
-        }
-        let target_path = join_bundle_rel(root, target_rel);
-        let alias_path = join_bundle_rel(root, alias_rel);
-        let target_meta = fs::symlink_metadata(&target_path).map_err(|err| {
-            format!(
-                "missing target {target_rel} for alias {alias_rel} ({}): {err}",
-                target_path.display()
-            )
-        })?;
-        if !target_meta.file_type().is_file() {
-            return Err(format!(
-                "refusing to hardlink non-regular target {target_rel} for alias {alias_rel}"
-            ));
-        }
-        let mut alias_exists = false;
-        if let Ok(alias_meta) = fs::symlink_metadata(&alias_path) {
-            if alias_meta.file_type().is_file() && alias_matches_target(&alias_meta, &target_meta) {
-                continue;
-            }
-            alias_exists = true;
-        }
-        let Some(parent) = alias_path.parent() else {
-            return Err(format!("alias path has no parent: {alias_rel}"));
-        };
-        if !parent.is_dir() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
-        }
-        let file_name = alias_path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "alias".to_owned());
-        let tmp_path = parent.join(format!(".{file_name}.link-tmp.{}", std::process::id()));
-        if !alias_exists {
-            match fs::hard_link(&target_path, &alias_path) {
-                Ok(()) => {
-                    created += 1;
-                    continue;
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    if let Ok(alias_meta) = fs::symlink_metadata(&alias_path) {
-                        if alias_meta.file_type().is_file()
-                            && alias_matches_target(&alias_meta, &target_meta)
-                        {
-                            continue;
-                        }
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                    return Err(format!(
-                        "permission denied creating {alias_rel} under {}: {err}",
-                        root.display()
-                    ));
-                }
-                Err(_) => {
-                    copy_atomically(&target_path, &alias_path, &tmp_path).map_err(|err| {
-                        format!(
-                            "could not copy {target_rel} to {alias_rel} under {}: {err}",
-                            root.display()
-                        )
-                    })?;
-                    created += 1;
-                    continue;
-                }
-            }
-        }
-        let _ = fs::remove_file(&tmp_path);
-        match fs::hard_link(&target_path, &tmp_path) {
-            Ok(()) => {
-                if let Err(err) = fs::rename(&tmp_path, &alias_path) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(format!(
-                        "could not update {alias_rel} under {}: {err}",
-                        root.display()
-                    ));
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                return Err(format!(
-                    "permission denied updating {alias_rel} under {}: {err}",
-                    root.display()
-                ));
-            }
-            Err(_) => {
-                copy_atomically(&target_path, &alias_path, &tmp_path).map_err(|err| {
-                    format!(
-                        "could not copy {target_rel} to {alias_rel} under {}: {err}",
-                        root.display()
-                    )
-                })?;
-            }
-        }
-        created += 1;
-    }
-    Ok(created)
-}
-
-/// If the running executable resides inside a deduplicated prebuilt bundle
-/// (either `<root>/Tofu.exe` or `<root>/bin/tofu.exe`), materialize its
-/// `bin/hardlinks.tsv` aliases idempotently.
-pub(crate) fn ensure_bundle_hardlinks_for_current_exe() -> Result<(), String> {
-    let Ok(exe) = std::env::current_exe() else {
-        return Ok(());
-    };
-    let Some(dir) = exe.parent() else {
-        return Ok(());
-    };
-    let candidates = [Some(dir), dir.parent()];
-    for candidate in candidates.into_iter().flatten() {
-        if candidate.join(".tofu-prebuilt").is_file()
-            && join_bundle_rel(candidate, HARDLINKS_MANIFEST_REL).is_file()
-        {
-            materialize_bundle_hardlinks(candidate)?;
-            return Ok(());
-        }
-    }
-    Ok(())
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -684,7 +491,9 @@ pub(crate) fn ensure_background_desktop_running(project: &Path) -> bool {
         Ok(DesktopInstanceState::Acquired(lock)) => drop(lock),
         Err(_) => {}
     }
-    let Ok(exe) = std::env::current_exe() else {
+    let Some(exe) =
+        resolve_desktop_entry_executable(&canonical).or_else(|| std::env::current_exe().ok())
+    else {
         return false;
     };
     let exe = tofu_manager::win32::normalize_path(exe);
@@ -702,213 +511,11 @@ fn discover_manager(project: &Path, explicit: Option<PathBuf>) -> Option<PathBuf
     discover_from_project(project, "tofu-manager", explicit)
 }
 
-fn process_token() -> String {
-    let inherited = std::env::var("TOFU_DESKTOP_AGENT_TOKEN").unwrap_or_default();
-    if !inherited.trim().is_empty() {
-        return inherited.trim().to_owned();
-    }
-    let mut bytes = [0u8; 32];
-    if getrandom::getrandom(&mut bytes).is_err() {
-        // The capability is only a loopback secret; a degraded entropy source
-        // must not make the app unusable. Mix the clock and process identity.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        let pid = std::process::id() as u128;
-        let mixed = now.rotate_left(17) ^ pid.rotate_left(63);
-        bytes[..16].copy_from_slice(&mixed.to_le_bytes());
-        bytes[16..].copy_from_slice(&mixed.rotate_left(64).to_le_bytes());
-    }
-    hex::encode(bytes)
-}
-
 fn command_line(program: &Path) -> Command {
     let mut command = Command::new(program);
     command.stdin(Stdio::null());
     tofu_manager::win32::configure_background_command(&mut command);
     command
-}
-
-/// Exclusive per-runtime-root launcher lock preventing duplicate `Tofu` apps
-/// from racing on the same data directory and port.
-struct DesktopInstanceLock {
-    lock_file: fs::File,
-    url_file: PathBuf,
-    meta_file: PathBuf,
-}
-
-enum DesktopInstanceState {
-    Acquired(DesktopInstanceLock),
-    AlreadyRunning { url: Option<String> },
-}
-
-fn parse_loopback_url_addr(url: &str) -> Option<SocketAddr> {
-    let stripped = url
-        .trim()
-        .strip_prefix("http://")
-        .or_else(|| url.trim().strip_prefix("https://"))?;
-    let host_port = stripped.split('/').next()?;
-    let (host, port_str) = host_port.rsplit_once(':')?;
-    let port = port_str.parse::<u16>().ok()?;
-    let ip = match host {
-        "127.0.0.1" | "localhost" => [127, 0, 0, 1],
-        _ => return None,
-    };
-    Some(SocketAddr::from((ip, port)))
-}
-
-fn try_acquire_desktop_instance(runtime_root: &Path) -> io::Result<DesktopInstanceState> {
-    let data_dir = runtime_root.join("data");
-    fs::create_dir_all(&data_dir)?;
-    let lock_path = data_dir.join(".desktop-launcher.lock");
-    let url_file = data_dir.join(".desktop-launcher.url");
-    let meta_file = data_dir.join(".desktop-launcher.meta.json");
-    let lock_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)?;
-    #[cfg(unix)]
-    let acquired = {
-        use std::os::unix::io::AsRawFd;
-        if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            true
-        } else {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::WouldBlock {
-                false
-            } else {
-                return Err(err);
-            }
-        }
-    };
-    #[cfg(windows)]
-    let acquired = match tofu_manager::win32::lock_file(&lock_file, true, true) {
-        Ok(()) => true,
-        Err(err) if err.kind() == io::ErrorKind::WouldBlock || err.raw_os_error() == Some(33) => {
-            false
-        }
-        Err(err) => return Err(err),
-    };
-    #[cfg(not(any(unix, windows)))]
-    let acquired = true;
-
-    if acquired {
-        let _ = fs::remove_file(&url_file);
-        let _ = fs::remove_file(&meta_file);
-        Ok(DesktopInstanceState::Acquired(DesktopInstanceLock {
-            lock_file,
-            url_file,
-            meta_file,
-        }))
-    } else {
-        let url = fs::read_to_string(&url_file)
-            .ok()
-            .map(|raw| raw.trim().to_owned())
-            .filter(|raw| !raw.is_empty());
-        Ok(DesktopInstanceState::AlreadyRunning { url })
-    }
-}
-
-impl DesktopInstanceLock {
-    fn publish_url(&self, url: &str) {
-        let _ = fs::write(&self.url_file, format!("{url}\n"));
-    }
-
-    fn publish_meta(&self, project: &Path, url: &str, app_port: u16, manager_port: u16) {
-        let payload = json!({
-            "pid": std::process::id(),
-            "projectPath": project.to_string_lossy(),
-            "url": url,
-            "appPort": app_port,
-            "managerPort": manager_port,
-        });
-        let _ = fs::write(&self.meta_file, payload.to_string());
-    }
-}
-
-impl Drop for DesktopInstanceLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.url_file);
-        let _ = fs::remove_file(&self.meta_file);
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            unsafe {
-                libc::flock(self.lock_file.as_raw_fd(), libc::LOCK_UN);
-            }
-        }
-        #[cfg(windows)]
-        {
-            let _ = tofu_manager::win32::unlock_file(&self.lock_file);
-        }
-    }
-}
-
-/// Gracefully stop a running Tofu desktop instance for `project` (used by the
-/// Windows installer before in-place upgrade/uninstall so TofuDB flushes cleanly
-/// before any forceful cleanup).
-fn stop_running_desktop_instance(project: &Path) -> i32 {
-    let canonical = tofu_manager::win32::canonical_path(project);
-    let runtime_root = resolve_runtime_root_for_project(&canonical);
-    let meta_path = runtime_root
-        .join("data")
-        .join(".desktop-launcher.meta.json");
-    let mut candidate_ports: Vec<u16> = Vec::new();
-    let mut target_project = canonical.clone();
-    if let Ok(raw) = fs::read_to_string(&meta_path) {
-        if let Ok(meta) = serde_json::from_str::<Value>(&raw) {
-            if let Some(port) = meta
-                .get("managerPort")
-                .and_then(Value::as_u64)
-                .and_then(|p| u16::try_from(p).ok())
-                .filter(|&p| p > 0)
-            {
-                candidate_ports.push(port);
-            }
-            if let Some(proj) = meta
-                .get("projectPath")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            {
-                target_project = PathBuf::from(proj);
-            }
-        }
-    }
-    if let Ok(env_port) = std::env::var("TOFU_SUPERVISOR_PORT") {
-        if let Ok(port) = env_port.trim().parse::<u16>() {
-            if port > 0 && !candidate_ports.contains(&port) {
-                candidate_ports.push(port);
-            }
-        }
-    }
-    if !candidate_ports.contains(&15001) {
-        candidate_ports.push(15001);
-    }
-    for port in candidate_ports {
-        let body = json!({
-            "projectPath": target_project.to_string_lossy(),
-            "source": "installer-stop",
-        });
-        let _ = http_client::post_json("127.0.0.1", port, "/stop", &body, 3.0);
-    }
-    // Wait briefly for the launcher lock to clear after graceful drain.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        match try_acquire_desktop_instance(&runtime_root) {
-            Ok(DesktopInstanceState::Acquired(lock)) => {
-                drop(lock);
-                return 0;
-            }
-            Ok(DesktopInstanceState::AlreadyRunning { .. }) => {
-                std::thread::sleep(Duration::from_millis(150));
-            }
-            Err(_) => break,
-        }
-    }
-    0
 }
 
 fn desktop_app_shell_profile_dir(runtime_root: &Path) -> PathBuf {
@@ -1481,17 +1088,23 @@ fn build_tray_command(
     project: &Path,
     binary: &Path,
     url: &str,
-    token: &str,
+    token: Option<&str>,
     manager_port: u16,
     logs: &Path,
     window_mode: WindowMode,
 ) -> Command {
     let mut command = command_line(binary);
+    command.arg("--tray");
+    if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
+        command
+            .args(["--local-server", url])
+            .env("TOFU_DESKTOP_AGENT_TOKEN", tok);
+    } else {
+        command.env_remove("TOFU_DESKTOP_AGENT_TOKEN");
+    }
     command
-        .args(["--tray", "--local-server", url])
         .current_dir(project)
         .env("TOFU_PROJECT_PATH", project)
-        .env("TOFU_DESKTOP_AGENT_TOKEN", token)
         .env("TOFU_SUPERVISOR_PORT", manager_port.to_string())
         .env("TOFU_LOGS_DIR", logs)
         .env(
@@ -1523,7 +1136,7 @@ fn spawn_tray(
     project: &Path,
     binary: &Path,
     url: &str,
-    token: &str,
+    token: Option<&str>,
     manager_port: u16,
     logs: &Path,
     window_mode: WindowMode,
@@ -1558,7 +1171,7 @@ struct RunningDesktop {
     manager_port: u16,
     app_port: u16,
     url: String,
-    token: String,
+    token: Option<String>,
 }
 
 fn attempt_desktop_startup(
@@ -1634,7 +1247,7 @@ fn attempt_desktop_startup(
         .and_then(|value| value.trim().parse::<u16>().ok())
         .filter(|port| *port > 0 && *port != app_port)
         .unwrap_or_else(|| free_loopback_port_excluding(15001, &[app_port]));
-    let token = process_token();
+    let (token, inherited_token) = process_token()?;
     desktop_log!(
         "[desktop] starting {} (app :{}, manager :{}, root {})",
         manager_binary.display(),
@@ -1675,6 +1288,7 @@ fn attempt_desktop_startup(
     // grabbed the chosen port in the TOCTOU window (and `--port` wasn't forced),
     // automatically pick another open port and retry immediately.
     let mut start_attempt = 0usize;
+    let mut adopted_existing = false;
     loop {
         if let Some(s) = splash {
             s.set_detail(if s.lang().is_zh() {
@@ -1686,6 +1300,7 @@ fn attempt_desktop_startup(
         match start_worker(host, manager_port, project, app_port) {
             Ok(outcome) => {
                 if outcome.already_running {
+                    adopted_existing = true;
                     if let Some(live_port) = outcome.port.filter(|&p| p > 0 && p != app_port) {
                         desktop_log!(
                             "[desktop] adopted existing worker already running on http://127.0.0.1:{live_port} (requested :{app_port})"
@@ -1746,12 +1361,25 @@ fn attempt_desktop_startup(
             }
         };
 
+    // When adopting an already-running worker without an inherited shared token,
+    // our freshly generated token does not match the running worker's process
+    // capability. Omit `--local-server` on the tray node so it does not enter an
+    // infinite 401 polling loop against the adopted worker.
+    let tray_token = if adopted_existing && !inherited_token {
+        desktop_log!(
+            "[desktop] adopted existing worker without inherited TOFU_DESKTOP_AGENT_TOKEN; omitting mismatched local-server token for tray node"
+        );
+        None
+    } else {
+        Some(token)
+    };
+
     Ok(RunningDesktop {
         manager,
         manager_port,
         app_port,
         url,
-        token,
+        token: tray_token,
     })
 }
 
@@ -1818,11 +1446,13 @@ pub fn run(args: &[String]) -> i32 {
     let lang = desktop_shell::detect_lang();
     let window_mode = desktop_shell::configured_window_mode(options.browser_tab);
 
-    // Ensure `tofu://` custom URL protocol is registered for this executable
-    // (per-user HKCU on Windows; no-op on Unix where bundle metadata owns it)
-    // so portable installs and moved folders still support one-click server join.
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = tofu_manager::win32::ensure_url_protocol_registered("tofu", &exe);
+    let project = tofu_manager::win32::canonical_path(&options.project);
+
+    // Ensure `tofu://` custom URL protocol is registered for the packaged `Tofu`
+    // desktop entry executable (never bare `bin/tofu`, which cannot accept a
+    // top-level `tofu://` URI argument).
+    if let Some(desktop_exe) = resolve_desktop_entry_executable(&project) {
+        let _ = tofu_manager::win32::ensure_url_protocol_registered("tofu", &desktop_exe);
     }
 
     // Hold a named Win32 mutex while active so Inno Setup upgrades detect a
@@ -1830,7 +1460,6 @@ pub fn run(args: &[String]) -> i32 {
     #[cfg(windows)]
     let _app_mutex = tofu_manager::win32::NamedMutex::create(WINDOWS_APP_MUTEX_NAME).ok();
 
-    let project = tofu_manager::win32::canonical_path(&options.project);
     let initial_logs = if writable_project(&project) {
         let logs = project.join("logs");
         configure_desktop_log(logs.join("desktop.log"));
@@ -2046,7 +1675,14 @@ pub fn run(args: &[String]) -> i32 {
     desktop_log!("[desktop] application ready at {url} (app :{app_port}, manager :{manager_port})");
     if let Some(ref mut lock) = instance_lock {
         lock.publish_url(&url);
-        lock.publish_meta(&project, &url, app_port, manager_port);
+        lock.publish_meta(
+            &project,
+            &url,
+            app_port,
+            manager_port,
+            Some(manager.id()),
+            None,
+        );
     }
 
     if options.open_browser {
@@ -2106,7 +1742,7 @@ pub fn run(args: &[String]) -> i32 {
                     &project,
                     &binary,
                     &url,
-                    &token,
+                    token.as_deref(),
                     manager_port,
                     &logs,
                     window_mode,
@@ -2115,6 +1751,16 @@ pub fn run(args: &[String]) -> i32 {
                         #[cfg(windows)]
                         if let Some(job) = tofu_manager::win32::process_job() {
                             let _ = job.assign_child(&child);
+                        }
+                        if let Some(ref lock) = instance_lock {
+                            lock.publish_meta(
+                                &project,
+                                &url,
+                                app_port,
+                                manager_port,
+                                Some(manager.id()),
+                                Some(child.id()),
+                            );
                         }
                         desktop_log!("[desktop] tray node started: {}", binary.display());
                         Some(child)
@@ -2137,6 +1783,13 @@ pub fn run(args: &[String]) -> i32 {
     let mut manager_status = None;
     let mut tray_status = None;
     while !STOP.load(Ordering::SeqCst) {
+        if instance_lock
+            .as_ref()
+            .is_some_and(DesktopInstanceLock::stop_requested)
+        {
+            STOP.store(true, Ordering::SeqCst);
+            break;
+        }
         if manager_status.is_none() {
             manager_status = manager.try_wait().ok().flatten();
         }
@@ -2159,6 +1812,7 @@ pub fn run(args: &[String]) -> i32 {
         terminate(child);
     }
     terminate(&mut manager);
+    drop(instance_lock);
 
     if let Some(status) = tray_status {
         desktop_log!("[desktop] tray exited; application stopped");

@@ -1181,8 +1181,12 @@ Our method reaches 0.6367 EM on HotpotQA-2k.
             "C:\\Windows\\win.ini".to_string(),
             "C:results/summary.json".to_string(),
         ] {
-            let err = build_metrics_lock(&project, &[bad.clone()], "generated_metrics.tex")
-                .expect_err("traversal path must be rejected");
+            let err = build_metrics_lock(
+                &project,
+                std::slice::from_ref(&bad),
+                "generated_metrics.tex",
+            )
+            .expect_err("traversal path must be rejected");
             assert!(
                 err.contains("unsafe") || err.contains("invalid"),
                 "bad={bad:?}, err={err}"

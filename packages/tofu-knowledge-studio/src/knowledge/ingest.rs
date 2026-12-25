@@ -1004,7 +1004,7 @@ pub fn op_open_document_text(payload: &Value) -> StudioResult<Value> {
                                 .trim()
                                 .parse::<i64>()
                                 .ok()
-                                .map_or(1usize, |v| v.max(1).min(256) as usize);
+                                .map_or(1usize, |v| v.clamp(1, 256) as usize);
                             pending_empty_cols =
                                 pending_empty_cols.saturating_add(raw_rep.min(rem));
                             if cells.len().saturating_add(pending_empty_cols) >= 256 {

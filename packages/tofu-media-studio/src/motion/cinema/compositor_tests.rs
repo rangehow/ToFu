@@ -155,11 +155,12 @@ fn assert_cue_switch(fps: f64, cut: usize, boundary: &str, end: &str) {
         pixel(2, [0, 0, 255, 255]),
     ));
     let mut transition_tail = None;
-    let mut render = |shot: &CutShot, local, global| {
+    let mut render = |shot: &CutShot, shot_idx, local, global| {
         let arc = ShotArcModel::from_lock(None, &cutlist, shot);
         render_single_shot_frame(
             &source,
             shot,
+            shot_idx,
             local,
             global,
             &cutlist,
@@ -170,11 +171,11 @@ fn assert_cue_switch(fps: f64, cut: usize, boundary: &str, end: &str) {
         )
         .into_owned()
     };
-    let tail = render(&cutlist.shots[0], cut - 1, cut - 1);
+    let tail = render(&cutlist.shots[0], 0, cut - 1, cut - 1);
     assert_eq!(tail.get(0, 0), [1.0, 0.0, 0.0]);
     assert_eq!(tail.get(0, 1), [0.0, 0.0, 1.0]);
     for local in 0..=2 {
-        let frame = render(&cutlist.shots[1], local, cut + local);
+        let frame = render(&cutlist.shots[1], 1, local, cut + local);
         assert_eq!(
             frame.get(0, 0),
             [0.0; 3],

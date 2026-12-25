@@ -66,20 +66,20 @@ fn find_tag_close(bytes: &[u8], open_lt: usize) -> Option<usize> {
 /// delimiter so quotes/tags inside it are skipped without entering attribute scanning.
 fn skip_non_element_markup(html: &str, lt: usize) -> Option<usize> {
     let rest = &html[lt..];
-    if rest.starts_with("<!--") {
-        return Some(match rest[4..].find("-->") {
+    if let Some(after) = rest.strip_prefix("<!--") {
+        return Some(match after.find("-->") {
             Some(rel) => lt + 4 + rel + 3,
             None => html.len(),
         });
     }
-    if rest.starts_with("<![CDATA[") {
-        return Some(match rest[9..].find("]]>") {
+    if let Some(after) = rest.strip_prefix("<![CDATA[") {
+        return Some(match after.find("]]>") {
             Some(rel) => lt + 9 + rel + 3,
             None => html.len(),
         });
     }
-    if rest.starts_with("<?") {
-        return Some(match rest[2..].find("?>") {
+    if let Some(after) = rest.strip_prefix("<?") {
+        return Some(match after.find("?>") {
             Some(rel) => lt + 2 + rel + 2,
             None => html.len(),
         });

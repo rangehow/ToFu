@@ -679,14 +679,10 @@ fn preserve_balanced_braces(raw: &str) -> String {
             i += 2;
             continue;
         }
-        match chars[i] {
-            '{' => stack.push(i),
-            '}' => {
-                if stack.pop().is_none() {
-                    keep[i] = false;
-                }
-            }
-            _ => {}
+        if chars[i] == '{' {
+            stack.push(i);
+        } else if chars[i] == '}' && stack.pop().is_none() {
+            keep[i] = false;
         }
         i += 1;
     }
@@ -1710,20 +1706,14 @@ fn extract_tabular_column_spec(block: &str) -> Option<&str> {
                                     i = end_env + 1;
                                     continue;
                                 }
-                                let Some(end_w) = find_matching_delim(bytes, cur, b'{', b'}')
-                                else {
-                                    return None;
-                                };
+                                let end_w = find_matching_delim(bytes, cur, b'{', b'}')?;
                                 cur = end_w + 1;
                                 while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
                                     cur += 1;
                                 }
                             }
                             if cur < bytes.len() && bytes[cur] == b'[' {
-                                let Some(end_opt) = find_matching_delim(bytes, cur, b'[', b']')
-                                else {
-                                    return None;
-                                };
+                                let end_opt = find_matching_delim(bytes, cur, b'[', b']')?;
                                 cur = end_opt + 1;
                                 while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
                                     cur += 1;

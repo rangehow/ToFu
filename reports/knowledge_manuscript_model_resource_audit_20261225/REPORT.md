@@ -1,7 +1,7 @@
 # 只读审查：三篇独立稿件的模型覆盖、训练资源发现机制与"可用 / 在用 / 缺数据"证据
 
 - 审查对象：`/mnt/rangehow/github-recovery-2026-11/knowledge-restored`（现场只读）
-- 审查基线：`HEAD = e1b87bb`（`2026-12-23 11:10:03 +0800`，`polish(know-c)`），工作树有 58 条未提交变更（28 M + 30 ??；含三份 `main.pdf` 于 `2026-12-24 02:18–02:23` 被再次生成）。**会话期间现场另由其他 Worker 推进到 `e46d2b9`（2026-12-25 09:00:39 +0800）；delta 与影响见 §1.1。**
+- 审查基线：`HEAD = e1b87bb`（`2026-12-23 11:10:03 +0800`，`polish(know-c)`）；**当时现场观测**：工作树有 58 条未提交变更（28 M + 30 ??；含三份 `main.pdf` 于 `2026-12-24 02:18–02:23` 被再次生成）——该 58 条历史计数与 Dec-24 工作树 PDF 哈希现已不可从当前树复原（当前仅 12 条 untracked）。**会话期间现场另由其他 Worker 推进到 `e46d2b9`（2026-12-25 09:00:39 +0800）；delta 与影响见 §1.1。**
 - 本报告落盘：ToFu 独立树 `worker/asgn-e4c8365461f2`（已先合并 `main = b0e9a00ff0`），不改动 knowledge-restored、ToFu 数据库、部署或任何其他工作区。
 - 只读约束执行情况：未启动任何实例/训练/渲染/部署；未查询任何数据库；未访问外网或付费接口；未重放历史操作；模型文件只读取目录与 `.safetensors` 字节大小，不加载权重、不下载。
 - 现场沙箱内直接运行 `nvidia-smi --query-gpu=...` 返回 `Failed to initialize NVML: Unknown Error`，因此"在用"GPU 证据取自已落盘的最新探针 `reports/gpu_probe/20261221T100650Z.*`，不是本次实时测量（见 §3.4）。
@@ -12,21 +12,21 @@
 
 1. **三篇独立稿件的实际模型覆盖远小于仓库里存在的证据**：
    - Know-A（`paper/main.tex`）：2 个编码器（`gte-multilingual-base`、`BAAI/bge-large-en-v1.5`）+ 2 个读者/跨族判官（`Qwen/Qwen2.5-7B-Instruct` ↔ `meta-llama/Meta-Llama-3.1-8B-Instruct`）。
-   - Know-B（`paper/allocation/main.tex`）：`Qwen3-0.6B-Base`（231 runs）+ Google `Gemma-2B`（2.51B，15 runs）+ `Qwen2.5-7B`（196 个 cross-scale macro cells；其中 7B×wiki200 来自既有 8×H200 运行，7B×c200 未跑）。
-   - Know-C / ULP-Scope（`paper/mechanism/main.tex`）：`Qwen3-0.6B-Base`、`Qwen2.5-1.5B`、Google `Gemma-2B`（2.506B）；方法本身（ULP-Scope online/midrun/SR）只在 `Qwen3-0.6B` 与 `Gemma-2B` 上测过，`Qwen2.5-1.5B` 只有 bf16/fp32/kahan/sr 基线。
+   - Know-B（`paper/allocation/main.tex`）：`Qwen3-0.6B-Base`（231 runs）+ Google `Gemma-2B`（2.51B，15 runs）+ `Qwen2.5-7B`（自述 196 个 cross-scale macro cells，但本机无 cell 级证据；7B×wiki200 来自既有 `8×H200` 运行——与正文 “all 442 runs on single RTX 3090” 矛盾；7B×c200 未跑）。
+   - Know-C / ULP-Scope（`paper/mechanism/main.tex`）：`Qwen3-0.6B-Base`、`Qwen2.5-1.5B`、Google `Gemma-2B`（2.506B）；方法本身（ULP-Scope online/midrun/SR）只在 `Qwen3-0.6B` 与 `Gemma-2B` 上测过；`Qwen2.5-1.5B` 只有基线/对照臂（bf16、bf16_fp32opt、fp32、kahan、remat100、sr，6 支；均无 `ulp_scope*` 臂）。
 2. **ULP-Scope 的"同族放大"与"跨代对照"都是缺口，而不是已覆盖的轴**：
    - 论文摘要/贡献声称 "`3` model scales (`0.6B`–`2.5B`), `2` architecture families (`Qwen` and `Gemma`)"，但这三个模型把**规模、代际、家族**三者绑在一起：`Qwen3-0.6B`（Qwen3 代）vs `Qwen2.5-1.5B`（Qwen2.5 代）既跨代又不同规模；`Gemma-2B` 又换家族且规模再变。不存在同族等条件放大序列，也不存在同规模跨代对照。
    - **同族放大**：`Qwen2.5-3B` 的**旧基线（机制基线）证据**已冻结在 `paper/mechanism/data/cells.json`（25 个 q3b cell：cuda 3 seeds × bf16/fp32/kahan/lr5x/sr；npu 2 seeds × bf16/fp32/kahan/sr + bf16_fp32opt 2）和 `paper/mechanism/data/evalprec_2x2.md`（1 seed：bf16 0.044 vs fp32 0.887）——**这些是旧基线臂，不是 ULP-Scope 方法证据（无任何 `ulp_scope` 臂）**；且**现行 shipped 的 `paper/mechanism/main.tex` 对 "3B" 的提及为 0 次**——Gen-3 重写把这条同族 rung 从正文删掉了（生成表 `tab_em3b.tex`/`tab_arms.tex`/`tab_evalprec.tex` 和校验器仍在）。`Qwen2.5-7B` 只有 2×24GiB 上的容量失败记录（`sevenB_evidence.json`）和两个**空目录** `experiments/results/knowc_gen3_qwen7b/{bf16_lr1e-5_s1,ulp_scope_res_lr1e-5_s1}`；同族 7B 没有结果。
    - **跨代/跨族对照**：`Meta-Llama-3.1-8B` 的 `ccfa_ext_llama8b` run 只有 **epoch-0 基线生成文件**（4 个 generations JSON + config；无 `metrics.jsonl`、无 `MANIFEST.json`、无 `DONE`），不是结果；`Qwen2.5-7B` 同样无结果。
    - **可用但未用的候选**（文件系统上有完整权重，只读统计）：同族放大 `Qwen2.5-3B`（6.17 GB，HF hub）、`Qwen2.5-7B`（15.23 GB，HF hub）、`gemma-2-9b-it`（18.48 GB）、`Qwen3-8B`（16.38 GB）；跨代/对照 `Qwen2.5-0.5B`（0.99 GB）、`Qwen3.5-9B`（19.31 GB，12-23 新增）、`Olmo-3-7B-Instruct`（14.60 GB，12-23 新增）、`Meta-Llama-3.1-8B`（16.06 GB）。
 3. **训练资源发现机制存在且可审计**，分两层：GPU 场地发现（`reports/gpu_env.sh` → `systemd-run --user` 瞬时 unit；`reports/gpu_probe/gpu_probe.py`；`experiments/launch.py` 的 `nvidia-smi --query-gpu=index,memory.free` + `pick_gpus` + `--min-free-mb`；`results/posthoc_a/paperA_cells_runner.py` 的 `--allow-uuids --min-free-mib`）与模型/语料发现（`experiments/configs/*.json` 硬编码 HF snapshot 路径；`reports/bc_experiment_plan_20261213/verify.py` 扫描两个 HF hub 的 `*.safetensors`；`directions/*/code/cells.py` 仍指向已不存在的 `/mnt/dolphinfs`）。
-4. **7B 的"不可行"只在 2 卡分区成立，不是整机结论**：`results/paper_c_evidence/probe_7b_capacity.json` 给出 fp32 `min_gpus_at_24Gb_zero3 = 6`、bf16 `= 5`；最新探针 `20261221T100650Z` 显示本机 `7` 张 3090 全部 `cuInit=0`、7/7 matmul 通过（12-13 的 `8 on bus / 7 bound / 6 NVML` 已恢复），但**同一快照里 7 张卡均被其他 python 进程占用**（19.1/2.8/7.1/8.8/21.3/14.8/15.6 GiB used）——卡是"可用但当时不在空闲"。
+4. **7B 的"不可行"只在 2 卡分区成立，不是整机结论**：`results/paper_c_evidence/probe_7b_capacity.json` 给出 fp32 `min_gpus_at_24Gb_zero3 = 6`、bf16 `= 5`；最新探针 `20261221T100650Z` 显示本机 `7` 张 3090 全部 `cuInit=0`、7/7 matmul 通过（12-13 的 `8 on bus / 7 bound / 6 NVML` 已恢复），但**同一快照里 7 张卡均被 python 进程占用（探针只记 PID/进程名/显存，未记 argv/cwd，归属未记录）**（19.1/2.8/7.1/8.8/21.3/14.8/15.6 GiB used）——只能说明探针时卡非空闲，不能断言占用方是谁。
 5. **Gen-3/Gen-6 重写后，三篇论文的数值校验链全部失效，且 live gate 记录与 shipped PDF 不一致**（与"缺数据证据/数值对照"直接相关，属于跨条目发现）：
    - 三篇 `main.tex`/sections 的 `\nm{` 宏计数均为 **0**（全部改成硬编码数字）。
    - `paper/mechanism`: `check_numbers.py` rc=1（456 problems；"0 macros used in main.tex"）；`check_artifacts.py` rc=1（488 problems）；`check_7b_evidence.py` rc=1（10 FAIL）。
    - `paper/figs/check_numbers.py`（Know-A）直接崩溃：`FileNotFoundError: .../paper/sections/analysis.tex`（Gen-3 重写删除了 `analysis.tex`，但校验器仍读它）。
    - `paper/allocation/scripts/check_numbers.py`（Know-B）rc=1（"CHECK FAILED ... main.tex does not state ..."）。
-   - `review/check_shipped.py` rc=1：`6 failure(s): 3 shipped PDF(s) not named by a live record, 3 orphan pin(s)`；live record（`gate_20261220T203151Z...`）仍钉 `A=33bb3457… / B=fc83746b… / C=7d4841f7…`，而当前 HEAD PDF 为 `A=bf718060… / B=f9cd7470… / C=8e34d0a7…`（17/14/14 页），工作树（Dec 24 重生成）又分别是 `A=2fb88d13… / B=4a6ab3d7… / C=d7920cf8…`。
+   - `review/check_shipped.py` rc=1：`6 failure(s): 3 shipped PDF(s) not named by a live record, 3 orphan pin(s)`；live record（`gate_20261220T203151Z...`）仍钉 `A=33bb3457… / B=fc83746b… / C=7d4841f7…`，而 e1b87bb HEAD PDF 为 `A=bf718060… / B=f9cd7470… / C=8e34d0a7…`（17/14/14 页），当时工作树（Dec 24 重生成）又分别是 `A=2fb88d13… / B=4a6ab3d7… / C=d7920cf8…`（历史观测，现已不存在）。
 6. **冻结链复核（只读）与 `ccfa_ext.json` 原快照/新版区别**：`ccfa_ext.json`（原快照 20:41:25）的 14 个 frozen cell 摘要全部 match，但其 `excluded` 两 cell 均已于 20:49/20:57 完成（`no MANIFEST.json` 已为假），且遗漏 16 个已完成 cell（gemma +14、q06b +2）+ 未覆盖 18-cell `ccfa_ext_q06b_ulpscope`；当前重跑 freeze 会得 30 complete / 1 excluded（`q06b_ships200_remat50_s1`）。其余冻结链（`natural_docs*`、`repl_collapse`、`sevenB_evidence`、`repl_*`、`repl_arms`、`repl_cluster_ci`）digest 复核均 match；`cells.json`/`summary_{cuda,npu}.json` 无 per-file 哈希、源 `/mnt/dolphinfs` 不可读。详见 §2.3.1–§2.3.2。
 
 ---
@@ -37,21 +37,21 @@
 
 | 代号 | 入口 | 标题（HEAD 源） | HEAD PDF | 页数 |
 |---|---|---|---|---:|
-| Know-A | `paper/main.tex`（107 行，`\input` 7 个 `paper/sections/*.tex`） | *Scale-Calibrated Sub-Kilobyte Document Addressing and Claim-Verified Abstention for Compact Retrieval-Augmented Systems* | `bf718060e84f7bd0…`（工作树 `2fb88d13…`） | 17 |
-| Know-B | `paper/allocation/main.tex`（579 行，自包含） | *When Excess-Loss Mixing Breaks Down: Finite-Corpus Reference-Model Collapse, Rolling-EMA Mirror Descent, and Allocation Trade-Offs in Knowledge Injection* | `f9cd7470549027bd…`（工作树 `4a6ab3d7…`） | 14 |
-| Know-C | `paper/mechanism/main.tex`（637 行，自包含） | *ULP-Scope: Diagnosing Silent BF16 Extraction Collapse, Preventing SR Random-Walk Drift, and Self-Healing Knowledge Injection* | `8e34d0a7c1c7886d…`（工作树 `d7920cf8…`） | 14 |
+| Know-A | `paper/main.tex`（107 行，`\input` 7 个 `paper/sections/*.tex`） | *Scale-Calibrated Sub-Kilobyte Document Addressing and Claim-Verified Abstention for Compact Retrieval-Augmented Systems* | `bf718060e84f7bd0…`（e1b87bb HEAD；当时工作树 Dec-24 再生 `2fb88d13…`，现已不存在） | 17 |
+| Know-B | `paper/allocation/main.tex`（579 行，自包含） | *When Excess-Loss Mixing Breaks Down: Finite-Corpus Reference-Model Collapse, Rolling-EMA Mirror Descent, and Allocation Trade-Offs in Knowledge Injection* | `f9cd7470549027bd…`（e1b87bb HEAD；当时工作树 `4a6ab3d7…`，现已不存在） | 14 |
+| Know-C | `paper/mechanism/main.tex`（637 行，自包含） | *ULP-Scope: Diagnosing Silent BF16 Extraction Collapse, Preventing SR Random-Walk Drift, and Self-Healing Knowledge Injection* | `8e34d0a7c1c7886d…`（e1b87bb HEAD；当时工作树 `d7920cf8…`，现已不存在） | 14 |
 
 其他非当前稿件：`paper/framings/{A_synthetic_data,B_amortized_hypernetwork,C_selective_training}.tex`（旧立意片段）；`submissions/acl2027_knowledge/{A,C}`（ACL 2027 旧投稿存档）；`supplementary/out/analysis/{allocation,mechanism}/main.tex`（旧补充包副本）。`paper/.tofu/paper_generations/gen_1/mechanism/` 保存着 Gen-3 重写前的 mechanism 全套（`main.tex`/scripts/tables，见 §6）。
 
 ### 1.1 现场基线变化（live delta：e1b87bb → e46d2b9，2026-12-25）
 
-- 审查开始时现场 `HEAD = e1b87bb`（2026-12-23 11:10:03 +0800），工作树 58 条 dirty（28 M + 30 ??）。
+- 审查开始时现场 `HEAD = e1b87bb`（2026-12-23 11:10:03 +0800）；**当时观察**工作树 58 条 dirty（28 M + 30 ??）——属历史观测，当前树已无法复原该计数（现仅余 12 条 untracked）。
 - 本次会话期间（非本 Worker 行为）另一个提交序列把 `main` 推进到 `e46d2b9`（`Merge 'worker/asgn-6bad8f9cae81' into 'main'`，2026-12-25 09:00:39 +0800），共 10 个 commit；与审查直接相关的是 `d750ee7 paper/mechanism: fix Know-C scale/coverage wording after claim audit`：
   - `3 model scales (0.6B–2.5B)` → `3 model settings (0.6B–2.5B; Qwen2.5-1.5B is baseline-only with no ULP-Scope arm)`（`paper/mechanism/main.tex:86`）；
   - Table 1 caption 增加 “`Qwen2.5-1.5B` is a baseline-only replication (no ULP-Scope arm); ULP-Scope is evaluated on `Qwen3-0.6B` and `Gemma-2B`.”（`:217`）；
   - Architectural Sensitivity 段改为实际覆盖：localization sweep = Qwen3-0.6B + Gemma-2B，LR audit = Qwen3-0.6B only；
   - Limitations 增加 “`Qwen3-0.6B` and `Qwen2.5-1.5B` … different Qwen generations, so scale and generation are confounded; … ‘two families’ means Qwen vs. Gemma, not a within-family scaling series”（`:387`）。
-- 该提交**不改数值、不改 `data/`/`scripts/`/`tables/`/`Makefile`**（`git diff e1b87bb..e46d2b9 --stat -- paper/mechanism/{data,scripts,tables,Makefile}` 为空）；`main.tex` 的 `\nm{` 仍为 0；`ccfa_ext.json` 仍为 14 cells + 2 个陈旧 excluded（§2.3.1 结论不变）；`3B` 提及仍为 0 次；`review/check_shipped.py` 仍 rc=1（6 failures）；三份 PDF 现为 `paper/main.pdf 6de900c0…`（17 pp）、`paper/allocation/main.pdf 41a965a4…`（14 pp）、`paper/mechanism/main.pdf 57e8febd…`（15 pp）。工作树 dirty 由 58 降至 12（全为残余 untracked；`b7f79b6` 提交了 tofu-figure-cli 12-24 再生，另有其他 worker 修表格/图）。
+- 该提交**不改数值、不改 `data/`/`scripts/`/`tables/`/`Makefile`**（`git diff e1b87bb..e46d2b9 --stat -- paper/mechanism/{data,scripts,tables,Makefile}` 为空）；此外还改了 `paper/mechanism/figs/make_gen3_knowc_figs.py`（Fig 3(a) 图例 `Qwen (0.6B/1.5B)`→`Qwen3-0.6B`）并重生成 `figs/fig3_mlp_localization_memory.{pdf,svg}` 与 `main.pdf`（已核 diff：无数值改动；上面的 `--stat` 过滤不覆盖 `figs/`）。`main.tex` 的 `\nm{` 仍为 0；`ccfa_ext.json` 仍为 14 cells + 2 个陈旧 excluded（§2.3.1 结论不变）；`3B` 提及仍为 0 次；`review/check_shipped.py` 仍 rc=1（6 failures）；三份 PDF 现为 `paper/main.pdf 6de900c0…`（17 pp）、`paper/allocation/main.pdf 41a965a4…`（14 pp）、`paper/mechanism/main.pdf 57e8febd…`（15 pp）。**当时观察**工作树 dirty 由 58 降至 12（当前仅能验证 12 条全为残余 untracked；`b7f79b6` 提交了 tofu-figure-cli 12-24 再生，另有其他 worker 修表格/图）。
 - **影响**：本报告 §2–§6 分析以 `e1b87bb` 为基线；§0 第 2 条关于 “3 scales / 2 families 混杂”的**文字**问题已在 `e46d2b9` 上由 `d750ee7` 部分修正，但方法覆盖仍只有 0.6B + Gemma-2B、1.5B 仍无方法臂、3B 仍为旧基线非方法证据、7B/8B 仍缺数据；`ccfa_ext`/freeze/校验器结论不受影响。
 
 ---
@@ -67,7 +67,7 @@
 | 读者 + 跨族判官 | `Qwen/Qwen2.5-7B-Instruct` ↔ `meta-llama/Meta-Llama-3.1-8B-Instruct` | `paper/sections/appendix.tex`（"Reader \& Cross-Family Judges"）；`run_cck_2x2_disentangle.py:259-260` 等调用本地 vLLM `http://127.0.0.1:8105/v1`（Qwen2.5-7B-Instruct）与 `:8106/v1`（Meta-Llama-3.1-8B-Instruct）；校准阈值 `τ* = -0.125`（Qwen）/ `-1.249`（Llama），`n_cal=60 / n_test=240`，2,400-eval 5×2，300-QA gate，greedy `T=0, seed 42` |
 | 权重大小 | `/mnt/rangehow/models/Qwen2.5-7B-Instruct` 15.23 GB；`/mnt/rangehow/models/Meta-Llama-3.1-8B-Instruct` 16.06 GB | 只读目录 + safetensors 大小 |
 
-- Know-A **不再声称**注入 store 训练：Gen-3 稿中无 `Qwen3-0.6B` / `Qwen2.5-1.5B` / `3B` store 字样；但仓库里仍有上一代 M8a 3B news store 的冻结行 `paper/figs/data/m8a_gv_3b_row.json`、表 `paper/figs/tables/app_m8a_gv_3b_tab.tex`，且 `paper/figs/check_numbers.py` 有 52 处 `m8a` 期望文本；`paper/figs/data/models.csv` 仍是旧数据（`Qwen2.5-1.5B`、`Qwen2.5-1.5B-Instruct`、`Qwen2.5-3B` 轨迹）。这些属于**数据仍在、正文与校验器错位**，不是现行模型覆盖。
+- Know-A **不再声称**注入 store 训练：Gen-3 稿中无 `Qwen3-0.6B` / `Qwen2.5-1.5B` / `3B` store 字样；但仓库里仍有上一代 M8a 3B news store 的冻结行 `paper/figs/data/m8a_gv_3b_row.json`、表 `paper/figs/tables/app_m8a_gv_3b_tab.tex`，且 `paper/figs/check_numbers.py` 有 52 行（55 处）`m8a` 引用；`paper/figs/data/models.csv` 仍是旧数据（337 行：`Qwen3-0.6B-Base` 195、`Qwen2.5-1.5B-Instruct` 51、`Qwen2.5-1.5B` 45、`qwen3-0.6b` 30、`Qwen2.5-3B` 15、`Qwen2.5-3B-Instruct` 1 等轨迹）。这些属于**数据仍在、正文与校验器错位**，不是现行模型覆盖。
 - 语料侧：`paper/data/knowa_gen5..gen8_*.json` 冻结了规模扫描结果（N 171→956,566，Heaps R²=0.9968）；但百万语料由 `paper/scripts/run_knowa_gen7_1M_and_cckopt.py` 现场 `load_dataset("hotpot_qa","fullwiki")` 等构建（本机 HF hub 未发现 hotpot_qa/squad 数据集目录），不是本地可离线重建的冻结语料。
 
 ### 2.2 Know-B（`paper/allocation/main.tex`）
@@ -76,9 +76,11 @@
 |---|---|---|
 | `Qwen3-0.6B-Base` | 231 runs（micro-allocation、3×2 decoupling、DWA、Kendall、K=3 multi-domain、N=1,000 Wiki） | 摘要/§+ `paper/allocation/main.tex:369`：442 runs 分解 = 231 Qwen3-0.6B-Base + 15 Gemma-2B + 196 cross-scale macro cells；`paper/allocation/data/` 冻结 244 个 `MANIFEST.json`（84 个 `model_path=/mnt/rangehow/models/Qwen3-0.6B-Base`） |
 | Google `Gemma-2B`（2.51B） | 15 runs（wide-bound DoReMi-Retention 等） | `paper/allocation/main.tex:236-256`；`paper/allocation/data/` 中 `gemma2b` 相关 15 个 manifest（如 `gen6_decouple_k3_gemma/gemma2b_ships200_doremi_retention_wide_s{1,2}`，各含 `overall_em 0.748` 等）；本机 `/mnt/rangehow/models/gemma-2b` 5.01 GB |
-| `Qwen2.5-7B` | 196 cross-scale macro cells；7B×wiki200 的 108 行预注册测试（94 decisive + 4 tie = 98/108 resolved；10 unresolved）；7B×c200 未跑 | `paper/allocation/data/matrix_cells.csv`；`status_report.md`；`directions/B_supervision/results/grid/CAPACITY_REQUEST_7B_c200.json`；本机 HF hub `models--Qwen--Qwen2.5-7B` 15.23 GB（snapshot `d149729398…`） |
-| 硬件 | 全部运行在单张 RTX 3090 (24 GiB)（`batch 8` for K=2 / `9` for K=3；BF16 compute + FP32 master + AdamW） | `paper/allocation/main.tex:369` |
+| `Qwen2.5-7B` | 自述 196 cross-scale macro cells（本机无 cell 级证据，仅 108 行预注册/98 行 scored pairs，见 §2.2）；7B×wiki200 的 108 行预注册测试（94 decisive + 4 tie = 98/108 resolved；10 unresolved）；7B×c200 未跑 | `paper/allocation/data/matrix_cells.csv`；`status_report.md`；`directions/B_supervision/results/grid/CAPACITY_REQUEST_7B_c200.json`；本机 HF hub `models--Qwen--Qwen2.5-7B` 15.23 GB（snapshot `d149729398…`） |
+| 硬件 | 正文称全部运行在单张 RTX 3090 (24 GiB)（`batch 8` for K=2 / `9` for K=3；BF16 compute + FP32 master + AdamW） | `paper/allocation/main.tex:369`；**与 7B×wiki200 的 `8×H200` 来源矛盾（见下）** |
 
+- **论文内部矛盾（硬件）**：`paper/allocation/main.tex:369` 称 “All $442$ controlled runs … execute … on single NVIDIA RTX 3090 (24 GiB) GPUs”，但同篇 7B×wiki200 的数据来源明确是 `full 8×H200 nodes`（`paper/allocation/data/status_report.md:56-57`，`root.shxs_training_cluster.hadoop-aipnlp.h800_elastic`）。两者不能同时成立；若 196 个 macro cells 含这些 7B 运行，也不属于“单卡 3090”。
+- **196 cells 不可证**：`main.tex:369` 的 `196 cross-scale macro cells` 在本机冻结数据中无法复算——本地仅有 `predictions_preregistered.csv` 108 行（文件 109 行含表头）、`scored_pairs.csv` 98 行（94 decisive + 4 tie）、`dispositions.csv` 108 行；`knowb_gen3_macro_audit.json` 只有 `7b_wiki200`/`06b_synth`/`7b_crossover_intervals` 聚合；244 个 `MANIFEST.json` 中没有 7B 的 `model_path`/运行目录（仅 q06b/gemma2b/decouple/k3/deconfounded）。故 196 只是论文自述计数，缺少本机 cell 级证据。
 - 7B wiki200 数值是**从既有集群运行结转**（`/mnt/dolphinfs` 已不存在：`ls /mnt/dolphinfs` → `No such file or directory`），只有冻结 CSV（`paper/allocation/data/{scored_pairs,dispositions,predictions_preregistered}.csv`）支撑，不能在本机重算。
 - 语料可用性（`reports/bc_experiment_plan_20261213/verify.json`）：`c200` (`fictional_v2_200`)、`ships200`、`natural_wiki` 存在；`c400`、`s500` **不存在**；`wiki200` 原版缺失（`data_rebuild/data/wiki200` 明确"NOT the paper's"且不同源）；`wiki415` 原版路径未在检查表内、仅在 `data_rebuild/data/wiki415` 存在重建版。
 
@@ -87,7 +89,7 @@
 | 模型 | 现行稿件角色与种子 | 方法覆盖（ULP-Scope） |
 |---|---|---|
 | `Qwen3-0.6B-Base`（0.596B，Qwen3ForCausalLM） | ships200 3 seeds core；natural_wiki 3 seeds；35-run SR-drift audit | 有：ULP-Res online/ midrun / ULP-SR |
-| `Qwen2.5-1.5B`（1.54B，Qwen2ForCausalLM） | ships200 / c200 / natural_wiki 各 3 seeds | **无**：只有 bf16 / bf16_fp32opt / sr / fp32 / kahan 基线（`repl_arms.json`、`natural_docs_15b.json`） |
+| `Qwen2.5-1.5B`（1.54B，Qwen2ForCausalLM） | ships200 / c200 / natural_wiki 各 3 seeds | **无**：`repl_arms.json` 的 6 个基线/对照臂（bf16、bf16_fp32opt、fp32、kahan、remat100、sr；33 cells）与 `natural_docs_15b.json` 的 3 臂（fp32、bf16、kahan；9 cells）均无 `ulp_scope*` 臂 |
 | Google `Gemma-2B`（2.506B，GemmaForCausalLM） | ships200 2 seeds core；natural_wiki 2 seeds core | 有：ULP-Res online；midrun（15 ep 剩 10 ep） |
 | （未进正文）`Qwen2.5-3B` | **旧基线 / 机制基线证据（非 ULP-Scope 方法证据）**：`cells.json` 25 cells（cuda 3 seeds × bf16/fp32/kahan/lr5x/sr；npu 2 seeds × bf16/fp32/kahan/sr + bf16_fp32opt 2）；`evalprec_2x2.md` 1 seed（bf16 0.031–0.044 vs fp32 0.887，20 ep） | **无**：没有任何 `ulp_scope_online/midrun/sr` 臂；只有 bf16/bf16_fp32opt/fp32/kahan/sr/lr5x 旧基线 |
 
@@ -129,7 +131,7 @@
   - `q06b_natural_wiki_bf16_s*` → mean **0.0632**；`…ulp_scope_online` → **0.1321**；`…kahan_bf16` → **0.1589**；
   - `ccfa_ext_gemma2b/gemma2b_natural_wiki_bf16_s{1,2}` → **0.0531**；`…ulp_scope_online` → **0.1125**；`…kahan_bf16` → **0.1594**；
   - 这些 raw 目录已提交（`git ls-files`：`ccfa_ext_q06b_ulpscope` 194 个、`ccfa_ext_gemma2b` 190 个、`knowc_gen3_sr_drift` 240 个、`ccfa_ext_llama8b` 5 个），但**未被任何冻结脚本 digest 化**，也不被 `check_artifacts.py` 重算。
-- SR-drift 审计：`experiments/results/knowc_gen3_sr_drift/` 共 41 个目录、40 个 `DONE`（缺 `ulp_scope_res_lr2e-5_s2/DONE`），模型均为 `/mnt/rangehow/models/Qwen3-0.6B-Base`；论文引用 "35 runs" = 5 臂 × (3 seeds@5e-6 + 3@1e-5 + paired s1@2e-5)，另有 5 个未引用的 s2 high-LR 目录（其中 4 个有 DONE）。`paper/mechanism/data/*.json` 无任何 `sr_drift`/`dormant_drift` 字段，Table 2 数值只能对 raw `RESULT.json` 复算。
+- SR-drift 审计：`experiments/results/knowc_gen3_sr_drift/` 共 41 个目录、40 个 `DONE`（缺 `ulp_scope_res_lr2e-5_s2/DONE`），模型均为 `/mnt/rangehow/models/Qwen3-0.6B-Base`；论文引用 "35 runs" = 5 臂 × (3 seeds@5e-6 + 3@1e-5 + paired s1@2e-5)；另有 6 个未引用目录：5 个 s2 high-LR（`bf16_lr2e-5_s2`、`fp32_lr2e-5_s2`、`sr_lr2e-5_s2`、`ulp_scope_res_lr2e-5_s2`、`ulp_scope_sr_lr2e-5_s2`，其中仅 `ulp_scope_res_lr2e-5_s2` 无 DONE）+ 1 个 `fp32_lr2e-5_s3`（有 DONE）。`paper/mechanism/data/*.json` 无任何 `sr_drift`/`dormant_drift` 字段，Table 2 数值只能对 raw `RESULT.json` 复算。
 
 ---
 
@@ -196,7 +198,7 @@
 - `reports/gpu_probe/20261221T100650Z.{json,log}`（2026-12-21 10:06 UTC）：
   - `hostname=good3090`, `user=rangehow`, `cuInit=0`, `cuda_available=true`, `device_count=7`, `verdict=PASS`；
   - `nvidia-smi -L` 7 张 3090：`22:00.0 / 41:00.0 / 61:00.0 / 81:00.0 / A1:00.0 / C1:00.0 / E1:00.0`（即 12-13 快照里 dead 的 `a1:00.0` 已回归，见 `reports/gpu_link_health_snapshot_20261213.md`）；
-  - `nvidia-smi --query-gpu=index,...,memory.used,utilization.gpu` 显示 7 张卡分别 `19140/2766/7094/8758/21344/14794/15586 MiB` 被 **其他 python 进程** 占用（PIDs 2230808/2230909/2231026/2231026/2237667/2237778/2237856）——即最近一次落盘证据里 7 张卡都在**被其他工作使用**（非 knowledge-restored 的任务）。
+  - `nvidia-smi --query-gpu=index,...,memory.used,utilization.gpu` 显示 7 张卡分别 `19140/2766/7094/8758/21344/14794/15586 MiB` 被 python 进程占用（PIDs 2230808/2230909/2231026/2231026/2237667/2237778/2237856）。探针 JSON/log 只记录进程名 `.../rangehow/miniconda3/bin/python`、PID 与显存，**没有 argv/cwd/user**，故归属未记录；只能说该快照时 7 张卡非空闲，不能断言占用方是谁。
 - 本轮在 worker 沙箱内 `nvidia-smi`：`Failed to initialize NVML: Unknown Error`（所以不能声称更晚状态）。
 - 由此：`7B fp32` 需 6 卡、`7B bf16` 需 5 卡；整机 7 卡可用但当时被占用——"7B 容量不足"是**2 卡分配**下的结论，不等于整机无资源。
 
@@ -212,7 +214,7 @@
 |---|---|---|---|
 | Qwen3 0.6B（论文主模型） | 是（ships200 / natural_wiki；ULP-Scope 全部三臂） | `ccfa_ext_q06b_ulpscope` 18 cells；`knowc_gen3_sr_drift` 40 DONE | **在用** |
 | Qwen3 → `Qwen3-8B` | 否 | `/mnt/rangehow/.cache/huggingface/hub/models--Qwen--Qwen3-8B` 16.38 GB 权重，本机可读；无任何 run | **可用未用** |
-| Qwen2.5 1.5B | 是（基线 5 臂；**无 ULP-Scope 臂**） | `repl_arms.json`（33 cells）、`natural_docs_15b.json`（9 cells）、`repl_collapse.json`（12 cells） | **在用（仅基线）** |
+| Qwen2.5 1.5B | 是（6 个基线/对照臂：bf16、bf16_fp32opt、fp32、kahan、remat100、sr；**无 `ulp_scope*` 臂**） | `repl_arms.json`（33 cells）、`natural_docs_15b.json`（9 cells）、`repl_collapse.json`（12 cells） | **在用（仅基线）** |
 | Qwen2.5 1.5B → 3B | **否（shipped 稿 0 次 3B；方法仅 0.6B/Gemma-2B）** | **旧基线/机制基线证据，非方法证据**：`cells.json` 25 个 `q3b` cell（bf16/bf16_fp32opt/fp32/kahan/sr/lr5x，无 `ulp_scope` 臂；见 §2.3）+ `evalprec_2x2.md` 1 seed（bf16 vs fp32）；生成表 `tab_em3b.tex` / `tab_arms.tex` / `tab_evalprec.tex` 仍在并被 `check_artifacts.py` 引用；`paper/.tofu/paper_generations/gen_1/mechanism` 是 Gen-3 前全套 | **同族放大仅有旧基线数据且被 Gen-3 正文撤回（WITHDRAWN）；无 3B 方法证据** |
 | Qwen2.5 1.5B → 7B | **否** | `sevenB_evidence.json`：2×24GiB 实测 shard 14.185 GiB/card、free 4.136、needed 47.50、shortfall 43.364、fwd+bwd OOM 23.033 GiB（29 MiB free）、fwd-only 19.129 GiB / 0.832 s；`what_would_fit.min_cards_at_this_budget=6`；`probe_7b_capacity.json` fp32=6 / bf16=5；`experiments/results/knowc_gen3_qwen7b/{bf16_lr1e-5_s1,ulp_scope_res_lr1e-5_s1}` 为 0 文件空目录（Dec 22 创建，untracked）；`Qwen2.5-7B` 权重 15.23 GB 在 HF hub 可读 | **缺数据（容量失败 + 空 run）** |
 | Gemma 2B | 是（ships200 2 seeds、natural_wiki 2 seeds；ULP online/midrun） | `ccfa_ext_gemma2b` 20 dirs 全 DONE；`ccfa_ext_gemma2b/gemma2b_natural_wiki_*` 6 cells | **在用** |
@@ -240,9 +242,9 @@
 | 模型 | 可用（本机权重） | 在用（shipped 稿件） | 缺数据 / 备注 |
 |---|---|---|---|
 | `Qwen3-0.6B-Base` | 是（1.19 GB，3 处：`/mnt/rangehow/models`、HF hub、ToFu mcp-cache） | Know-B（231 runs）、Know-C（core+SR audit） | Know-B 无 `wiki200` 原版；Know-C 的 `ulp_scope` data 未冻结、`check_*` 失败 |
-| `Qwen2.5-1.5B` | 是（3.09 GB） | Know-C（基线 5 臂；natural15b 9 cells） | **无 ULP-Scope 臂**；Know-A 旧 `models.csv` 有旧轨迹、现行稿不再提 |
+| `Qwen2.5-1.5B` | 是（3.09 GB） | Know-C（6 个基线/对照臂含 `remat100`；natural15b 3 臂 9 cells） | **无 ULP-Scope 臂**；Know-A 旧 `models.csv` 有旧轨迹、现行稿不再提 |
 | `Gemma-2B` | 是（5.01 GB） | Know-B（15 runs）、Know-C（core 2 seeds + natural 2 seeds） | Know-C ULP online/midrun 与 natural 只对 raw runs 可重算；`ccfa_ext.json`（原快照）把 `gemma2b_ships200_selective_attn_kahan_s1` 记为 excluded（"no MANIFEST.json"），但该目录已在 20:57 完成（DONE+MANIFEST）；实际未完成的是 `q06b_ships200_remat50_s1`（见 §2.3.1） |
-| `Qwen2.5-7B`（base） | 是（HF hub 15.23 GB） | Know-B（196 macro cells，7B×wiki200 结转；7B×c200 缺） | Know-C 7B 只有容量失败/空目录；`/mnt/rangehow/models` 只有 7B-Instruct 无 7B base（HF hub 有） |
+| `Qwen2.5-7B`（base） | 是（HF hub 15.23 GB） | Know-B（自述 196 macro cells，本机无 cell 级证据；7B×wiki200 结转；7B×c200 缺） | Know-C 7B 只有容量失败/空目录；`/mnt/rangehow/models` 只有 7B-Instruct 无 7B base（HF hub 有） |
 | `Qwen2.5-3B` | 是（HF hub 6.17 GB） | **否**（shipped Know-C 0 次 3B；旧冻结数据有 25 个**旧基线/机制基线** cells，非方法证据） | 同族 rung 被 Gen-3 正文撤回；权重/数据都在，但只含 bf16/bf16_fp32opt/fp32/kahan/sr/lr5x 旧臂 |
 | `Meta-Llama-3.1-8B` | 是（16.06 GB） | **否**（`ccfa_ext_llama8b` 仅 epoch0） | 跨族 8B 未完成；缺 metrics/MANIFEST/DONE |
 | `Meta-Llama-3.1-8B-Instruct` | 是（16.06 GB） | Know-A（跨族判官/读者） | 需本地 vLLM 端点 `:8106`（当前未见运行中服务） |
@@ -278,7 +280,11 @@
 - 旧集群路径 `/mnt/dolphinfs` 已消失；`directions/*/code/cells.py`、`paper/mechanism/scripts/snapshot.py` 仍指向它，不能作为当前资源发现入口。
 - 沙箱不能直接 `nvidia-smi`（NVML Unknown Error）；实际入口是 `reports/gpu_env.sh` 的 systemd transient unit + `gpu_probe.py`。
 - 12-13 硬件快照（8 on bus / 7 driver-bound / 6 NVML，`a1:00.0` dead）到 12-20/21 已恢复为 7 设备全 PASS；文档引用旧状态时需注意日期。
-- 最新 12-21 探针显示 7 卡均被其他 python 进程占用（非本次/知识项目）；`7B fp32` 需 6 卡、`bf16` 需 5 卡的容量结论只在 2 卡分区测试过；整机当前是否空闲未在本次实时测量。
+- 最新 12-21 探针显示 7 卡均被 python 进程占用（探针无 argv/cwd，**归属未记录**，不能断言是哪方任务）；`7B fp32` 需 6 卡、`bf16` 需 5 卡的容量结论只在 2 卡分区测试过；整机当前是否空闲未在本次实时测量。
+
+### P2 — Know-B 硬件表述矛盾与 196 cells 不可证
+- `paper/allocation/main.tex:369` 的 “All $442$ controlled runs … on single NVIDIA RTX 3090 (24 GiB)” 与同篇 7B×wiki200 的 `full 8×H200 nodes`（`paper/allocation/data/status_report.md:56-57`）不一致；7B×c200 未跑。
+- 196 cross-scale macro cells 无本机 cell 级冻结：只有 `predictions_preregistered.csv`（108 行）、`scored_pairs.csv`（98 行，94 decisive + 4 tie）、`dispositions.csv`（108 行）与 `knowb_gen3_macro_audit.json` 聚合；244 个 manifest 无 7B 记录。
 
 ### P2 — 语料/原始数据缺口
 - Know-B：`c400`、`s500`、原 `wiki200` 缺失（verify.json）；7B wiki200 数据为既有集群结转，不可本机重算（`/mnt/dolphinfs` 不存在）。
@@ -286,10 +292,10 @@
 - Know-C：3 个语料均本地存在（ships200、fictional_v2_200、natural_wiki 171 docs/420 q）。
 
 ### P3 — Know-A Gen-3 删除 M8a 3B store 内容但保留数据/校验器
-- `paper/figs/data/m8a_gv_3b_row.json`、`paper/figs/tables/app_m8a_gv_3b_tab.tex` 存在、`check_numbers.py` 有 52 处 `m8a` 断言；`paper/sections/*.tex` 与 `paper/main.tex` 中 `m8a` / `3B` store 命中 0。`paper/sections/analysis.tex` 被删，导致 checker 崩溃。
+- `paper/figs/data/m8a_gv_3b_row.json`、`paper/figs/tables/app_m8a_gv_3b_tab.tex` 存在、`check_numbers.py` 有 52 行（55 处）`m8a` 断言；`paper/sections/*.tex` 与 `paper/main.tex` 中 `m8a` / `3B` store 命中 0。`paper/sections/analysis.tex` 被删，导致 checker 崩溃。
 
-### P3 — 当前 PDF 与 HEAD 不一致（现场 58 条 dirty）
-- `git status --short` 显示 `paper/{main,allocation/main,mechanism/main}.pdf` 均 M（Dec 24 重生成），HEAD 与工作树哈希不同；页数均为 17/14/14。knowledge-restored 项目内已记录该 58 条 dirty 的归属问题（见其 `.tofu/memory/STATE.md`），不是本次造成；本次未改、未清理。
+### P3 — e1b87bb 会话初期的 PDF/工作树不一致（历史观测）
+- 当时（e1b87bb）`git status --short` 显示 `paper/{main,allocation/main,mechanism/main}.pdf` 均 M（Dec 24 重生成），HEAD 与工作树哈希不同（工作树 `2fb88d13… / 4a6ab3d7… / d7920cf8…`，页数 17/14/14）；该工作树 PDF 现已不存在，无法再验证。当前只能验证 `e1b87bb` HEAD 哈希（`bf718060… / f9cd7470… / 8e34d0a7…`）与 `e46d2b9` 现哈希（`6de900c0… / 41a965a4… / 57e8febd…`）。当时 58 条 dirty 的计数属历史观测（当前树已因其他 Worker 提交变为 12 条 untracked）；knowledge-restored 项目内 `.tofu/memory/STATE.md` 记录了该 dirty 归属问题，不是本次造成，本次未改、未清理。
 
 ---
 
@@ -308,16 +314,16 @@
 
 ---
 
-## 8. 本次只读复核命令与结果（可复现）
+## 8. 本次只读复核命令与结果（结果摘要；关键项附可执行校验）
 
 ```text
 # 稿件身份 / 模型覆盖 / 数据冻结
 cd /mnt/rangehow/github-recovery-2026-11/knowledge-restored
 git log -1 --format='%h %ci %s'            # 审查基线 e1b87bb 2026-12-23；会话后期现场已到 e46d2b9 2026-12-25 09:00:39
 grep -c '\\nm{' paper/main.tex paper/allocation/main.tex paper/mechanism/main.tex  # 0 0 0
-pdfinfo paper/main.pdf                     # e1b87bb 基线: 17 pp (工作树 2fb88d13…; HEAD bf718060…)
-pdfinfo paper/allocation/main.pdf          # e1b87bb 基线: 14 pp (工作树 4a6ab3d7…; HEAD f9cd7470…)
-pdfinfo paper/mechanism/main.pdf           # e1b87bb 基线: 14 pp (工作树 d7920cf8…; HEAD 8e34d0a7…)
+pdfinfo paper/main.pdf                     # e1b87bb 基线: 17 pp (HEAD bf718060…; 当时工作树 2fb88d13… 现已不存在)
+pdfinfo paper/allocation/main.pdf          # e1b87bb 基线: 14 pp (HEAD f9cd7470…; 当时工作树 4a6ab3d7… 现已不存在)
+pdfinfo paper/mechanism/main.pdf           # e1b87bb 基线: 14 pp (HEAD 8e34d0a7…; 当时工作树 d7920cf8… 现已不存在)
 # e46d2b9 现场 (2026-12-25 09:00): A 6de900c0… 17pp / B 41a965a4… 14pp / C 57e8febd… 15pp (§1.1)
 
 # 校验器（只读，均无写文件操作）
@@ -328,30 +334,83 @@ cd paper/figs && python3 check_numbers.py                  # rc=1, FileNotFoundE
 cd paper/allocation && python3 scripts/check_numbers.py    # rc=1, CHECK FAILED...
 python3 review/check_shipped.py                            # rc=1, 6 failure(s)
 
-# 冻结链复核（只读；逐条 sha256 对盘，不写盘）
-python3 - <<'PY'
-# ccfa_ext.json: families 14 cells -> manifest/config sha256 all match current files (0 mismatch)
-#   excluded 2 tags both now complete (remat10 DONE 20:49; gemma selective_attn DONE 20:57)
-#   current dirs: gemma2b 20 complete / 0 excl; q06b 10 complete / 1 excl (q06b_ships200_remat50_s1)
-#   => in-memory re-freeze would be 30 complete, 1 excluded; frozen snapshot omits 16 completed cells
-# NATURAL_DOCS_SNAPSHOT: 12/12 ok; data digest fb039880... match (cells 5)
-# NATURAL_DOCS_15B_SNAPSHOT: 16/16 ok; data digest 614062ef... match (cells 9)
-# COLLAPSE_SNAPSHOT: 2/2 corpora + 12/12 cell generation hashes ok; data digest f7e1a007... match
-# SEVENB_EVIDENCE: 7/7 copied raw hashes ok (4 not-copied); data digest 7084b9b5... match
-# REPLICATION_SNAPSHOT: 6/6 file digests match data/repl_* copies; source match experiments/ for
-#   launch_config, REPORT.md, configs/replication.json; source match scratch/paper_c_refreeze_20261216/
-#   for summary.json/runs.csv/frequency_bins.csv (in-tree experiments/results/* still the superseded
-#   15-cell digests listed in the header: bf150534..., 46c60864..., 6c4d0b24...)
-# repl_arms.json: 4/4 input sha match (row_count=33, repl_runs.csv e958ca94...); repl_cluster_ci.json: 18/18 match
+# 冻结链复核（只读；逐条 sha256 对盘，不写盘；均用 python3 -B 避免 __pycache__）
+python3 -B - <<'PY'
+import glob, hashlib, json, os, re
+sha = lambda p: hashlib.sha256(open(p, 'rb').read()).hexdigest()
+# --- ccfa_ext.json: frozen digests + in-memory re-freeze ---
+ext = json.load(open('paper/mechanism/data/ccfa_ext.json'))
+src = {'gemma2b': 'experiments/results/ccfa_ext_gemma2b',
+       'q06b': 'experiments/results/ccfa_ext_q06b'}
+bad = [c['tag'] for fam, cs in ext['families'].items() for c in cs
+       if sha(f"{src[fam]}/{c['tag']}/MANIFEST.json") != c['manifest_sha256']
+       or sha(f"{src[fam]}/{c['tag']}/config.json") != c['config_sha256']]
+now = {fam: {'complete': len(glob.glob(s + '/*/MANIFEST.json')),
+             'dirs': len([d for d in glob.glob(s + '/*') if os.path.isdir(d)]),
+             'excluded': [os.path.basename(d) for d in glob.glob(s + '/*')
+                          if os.path.isdir(d) and not os.path.exists(d + '/MANIFEST.json')]}
+       for fam, s in src.items()}
+print('frozen', sum(len(v) for v in ext['families'].values()), 'digest_bad', bad, 'now', now)
+# expected: frozen 14 digest_bad [] now {'gemma2b': {'complete': 20, 'dirs': 20, 'excluded': []},
+#           'q06b': {'complete': 10, 'dirs': 11, 'excluded': ['q06b_ships200_remat50_s1']}}
+# --- digest-first snapshots: natural_docs, natural_docs_15b, sevenB ---
+D = 'paper/mechanism/data'
+def check_digest_first(txt, bases):
+    ok = bad = miss = skip = 0
+    for ln in open(f'{D}/{txt}'):
+        m = re.match(r'^([0-9a-f]{64})\s+(\S+)', ln.strip())
+        if not m: continue
+        dig, path = m.groups()
+        if '(not copied)' in ln: skip += 1; continue
+        hit = next((os.path.join(b, path) for b in bases if os.path.exists(os.path.join(b, path))), None)
+        if hit is None: miss += 1
+        elif sha(hit) == dig: ok += 1
+        else: bad += 1
+    print(txt, 'ok', ok, 'diff', bad, 'miss', miss, 'skip_notcopied', skip)
+check_digest_first('NATURAL_DOCS_SNAPSHOT.txt', ['results/paper_c_evidence/natural_wiki','results/paper_c_evidence','paper/mechanism/data'])
+check_digest_first('NATURAL_DOCS_15B_SNAPSHOT.txt', ['experiments/results/natural15b','paper/mechanism/data'])
+check_digest_first('SEVENB_EVIDENCE.txt', ['paper/mechanism/data','results/paper_c_evidence'])
+# expected: NATURAL_DOCS ok 12 / 0 / 0; NATURAL_DOCS_15B ok 14 / 0 / miss 2 (two path-form lines below); SEVENB ok 7 skip 4
+for p, d in [('experiments/natural_docs/data/natural_wiki/MANIFEST.json','30422fde867b6b3d319232cc065d02556f6e56ab7436ff248c64d9a639df8175'),
+             ('experiments/configs/natural15b.json','5e72893a2a8a2a1da7b09dafb5d61c93ca43bc7629322cfcad5689c5c850bbf1')]:
+    print('natural15b pathform', p, sha(p) == d)   # expected both True
+for name, hexd in [('natural_docs.json','fb0398804773d11338295742ac89c2d30b24381ec5976df1a1ba3d04add308e1'),
+                   ('natural_docs_15b.json','614062ef7e78d6859e54ecc02f8a60f062dc2b9c485101127adac0fa359e3659'),
+                   ('repl_collapse.json','f7e1a007c31c23566f71ea14754cff2b754820b6f326fdae7bad967ecf4dfc7b'),
+                   ('sevenB_evidence.json','7084b9b51f49d7dc68998e2017fe13a1936db545dbc9220dab656a6a3da8753f')]:
+    print('data digest', name, sha(f'{D}/{name}') == hexd)   # expected all True
+# --- COLLAPSE corpora/cells; REPLICATION source/file pairs; repl_arms; repl_cluster_ci ---
+s = open(f'{D}/COLLAPSE_SNAPSHOT.txt').read()
+print('collapse corpora', all(sha(f"directions/C_fast_acquisition/data/{'ships200' if c=='ships200' else 'fictional_v2_200'}/qa.jsonl") == d
+      for c, d in re.findall(r'^\s*(\w+): qa\.jsonl ([0-9a-f]{64})', s, re.M)))   # True
+print('collapse cells', sum(sha(f'experiments/results/{t}/generations-inject-epoch30-heldout.json') == d
+      for t, d in re.findall(r'^\s*(\S+): [\d.]+ [\d.]+ [\d.]+ \d+/\d+\s+([0-9a-f]{64})', s, re.M)), '/12')  # 12 /12
+r = open(f'{D}/REPLICATION_SNAPSHOT.txt').read()
+for rel, dst, sd, fd in re.findall(r'^(\S+) -> (\S+)\s+source ([0-9a-f]{64})\s+file ([0-9a-f]{64})', r, re.M):
+    srcp = next((p for p in [f'experiments/{rel}', f'scratch/paper_c_refreeze_20261216/{os.path.basename(rel)}']
+                 if os.path.exists(p) and sha(p) == sd), None)
+    print('repl', rel, 'src', bool(srcp), 'dst', sha(f'paper/mechanism/{dst}') == fd)  # all True True
+a = json.load(open(f'{D}/repl_arms.json')); ci = json.load(open(f'{D}/repl_cluster_ci.json'))
+print('repl_arms inputs', all(sha(f'{D}/{k}') == v['sha256'] for k, v in a['provenance']['inputs'].items()),
+      'rows', a['provenance']['inputs']['repl_runs.csv']['row_count'])   # True 33
+print('cluster_ci', all(sha(v['path']) == v['sha256'] for v in ci['inputs'].values()), len(ci['inputs']))  # True 18
+# expected summary from this run: frozen 14 digest_bad []; NATURAL_DOCS ok 12; NATURAL_DOCS_15B ok 14 miss 2;
+#   SEVENB ok 7 skip 4; collapse corpora True; collapse cells 12 /12; 6 repl pairs all True True;
+#   repl_arms inputs True rows 33; cluster_ci True 18; 4 data digests True.
 # cells.json/summary_{cuda,npu}.json: SNAPSHOT.txt has no per-file hashes; /mnt/dolphinfs absent; len(cells.json)=88
 PY
 
-# 冻结 vs raw（抽验）
-python3 - <<'PY'  # means from experiments/results/ccfa_ext_q06b_ulpscope & ccfa_ext_gemma2b
-# q06b ships200 ulp_scope_online_s1..3 -> 0.8375/0.7667/0.8292 -> mean 0.8111
-# q06b ships200 ulp_scope_midrun_s1..3 -> 0.8042/0.8042/0.8479 -> mean 0.8187
-# q06b natural bf16 -> 0.0632; ulp_scope_online -> 0.1321; kahan_bf16 -> 0.1589
-# gemma2b natural bf16 -> 0.0531; ulp_scope_online -> 0.1125; kahan_bf16 -> 0.1594
+# 冻结 vs raw（抽验；实际重算代码）
+python3 -B - <<'PY'
+import glob, json, statistics
+def last(f): return json.loads(open(f).read().strip().split('\n')[-1])
+def mean(pat): return round(statistics.mean(last(f)['heldout_em'] for f in sorted(glob.glob(pat))), 4)
+q = 'experiments/results/ccfa_ext_q06b_ulpscope/'
+g = 'experiments/results/ccfa_ext_gemma2b/'
+print('q06b ships200 online/midrun', mean(q+'q06b_ships200_ulp_scope_online_s*/metrics.jsonl'), mean(q+'q06b_ships200_ulp_scope_midrun_s*/metrics.jsonl'))
+print('q06b natural bf16/online/kahan', mean(q+'q06b_natural_wiki_bf16_s*/metrics.jsonl'), mean(q+'q06b_natural_wiki_ulp_scope_online_s*/metrics.jsonl'), mean(q+'q06b_natural_wiki_kahan_bf16_s*/metrics.jsonl'))
+print('gemma natural bf16/online/kahan', mean(g+'gemma2b_natural_wiki_bf16_s*/metrics.jsonl'), mean(g+'gemma2b_natural_wiki_ulp_scope_online_s*/metrics.jsonl'), mean(g+'gemma2b_natural_wiki_kahan_bf16_s*/metrics.jsonl'))
+# expected: 0.8111 0.8187 / 0.0632 0.1321 0.1589 / 0.0531 0.1125 0.1594
 PY
 grep -rl "ulp_scope\|ULPRes\|ulp_scope_online\|ulp_scope_midrun" paper/mechanism/data/*.json  # 0 files
 git ls-files experiments/results/ccfa_ext_q06b_ulpscope | wc -l   # 194
@@ -359,7 +418,7 @@ git ls-files experiments/results/ccfa_ext_gemma2b | wc -l         # 190
 git ls-files experiments/results/knowc_gen3_sr_drift | wc -l      # 240
 git ls-files experiments/results/ccfa_ext_llama8b | wc -l         # 5
 
-# 运行目录完整性
+# 运行目录完整性（[结果摘要] 目录枚举 + DONE/MANIFEST 存在计数）
 # ccfa_ext_q06b_ulpscope: 18 dirs / 18 DONE / 18 MANIFEST
 # ccfa_ext_gemma2b:      20 dirs / 20 DONE / 20 MANIFEST
 # ccfa_ext_q06b:         11 dirs / 10 DONE / 10 MANIFEST (q06b_ships200_remat50_s1 无 DONE，无 MANIFEST)
@@ -368,10 +427,14 @@ git ls-files experiments/results/ccfa_ext_llama8b | wc -l         # 5
 # knowc_gen3_sr_drift:   41 dirs / 40 DONE (缺 ulp_scope_res_lr2e-5_s2)
 # knowc_gen3_qwen7b:      2 dirs / 0 files (untracked empty)
 
-# GPU 资源发现证据
-python3 - <<'PY'  # reports/gpu_probe/20261221T100650Z.json
-# hostname good3090, cuInit 0, cuda_available true, device_count 7, verdict PASS
-# nvidia-smi: 7 GPUs, used 19140/2766/7094/8758/21344/14794/15586 MiB by python PIDs
+# GPU 资源发现证据（读取已落盘探针，不实时调用 nvidia-smi）
+python3 -B - <<'PY'
+import json
+d = json.load(open('reports/gpu_probe/20261221T100650Z.json'))
+print({k: d[k] for k in ('hostname','cuInit','cuda_available','device_count','verdict')})
+print('\n'.join(d['nvidia_smi_query']['stdout'].splitlines()[:8]))  # includes memory.used per GPU
+# expected dict: hostname good3090, cuInit 0, cuda_available True, device_count 7, verdict PASS
+# expected table: 7 GPUs with used 19140/2766/7094/8758/21344/14794/15586 MiB
 PY
 nvidia-smi --query-gpu=index,name,memory.total,memory.used,utilization.gpu --format=csv,noheader
 # -> Failed to initialize NVML: Unknown Error   (worker sandbox; 需 reports/gpu_env.sh 的 venue)
@@ -387,5 +450,5 @@ ls /mnt/dolphinfs        # -> No such file or directory
 - 未运行任何训练、评估、渲染、编译、部署、重启；未修改 knowledge-restored 与任何其他工作区；未查询数据库；未联网（包括未访问 HF/arXiv/OpenAI 等）；未复跑历史任务。
 - 未实时测量当前 GPU；"在用"仅以 2026-12-21 10:06Z 的探针 JSON/log 为准；worker 沙箱中的 `ps` 看不到宿主全部进程，不能据此断言当前空闲/占用。
 - 未加载任何模型权重，权重可用性按目录存在与 `.safetensors` 字节大小统计；未验证权重完整性哈希。
-- 对"当前 shipped"的判定以审查基线 `e1b87bb` 的源码/PDF 与冻结 data 为准，并记录了会话期间现场推进到 `e46d2b9` 的 delta（§1.1）；未对当时 dirty 的 58 项做归属判断。
+- 对"当前 shipped"的判定以审查基线 `e1b87bb` 的源码/PDF 与冻结 data 为准，并记录了会话期间现场推进到 `e46d2b9` 的 delta（§1.1）；未对当时 dirty 的 58 项做归属判断。**历史观测边界**：Dec-24 工作树 PDF 哈希（`2fb88d13…/4a6ab3d7…/d7920cf8…`）与当时 58 条 dirty 计数现已不可从当前树复原；当前可验证的是 `e1b87bb` HEAD 哈希、`e46d2b9` 现哈希及当前 12 条 untracked。
 - 术语"同族放大 / 跨代对照"未在仓库文档中出现，本报告采用 §4 开头显式定义并标注为解释。

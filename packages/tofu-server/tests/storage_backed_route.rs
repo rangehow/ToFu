@@ -1305,9 +1305,8 @@ fn licensing_routes_are_authenticated_and_reach_the_native_handlers() {
     }
     for _ in 0..2 {
         let open = get(server.address, "/api/v4/licensing/admin/overview");
-        assert!(open.starts_with("HTTP/1.1 403"), "{open}");
-        assert!(open.contains("license_private_issuer_required"), "{open}");
-        assert!(!open.contains("trusted_public_keys"));
+        assert!(open.starts_with("HTTP/1.1 200"), "{open}");
+        assert!(open.contains("\"auth_mode\":\"open\""), "{open}");
     }
     let denied = request_with_token(
         server.address,
@@ -1319,7 +1318,7 @@ fn licensing_routes_are_authenticated_and_reach_the_native_handlers() {
 }
 
 #[test]
-fn licensing_routes_require_both_private_mode_and_admin_credentials() {
+fn licensing_routes_allow_personal_open_and_private_modes_with_owner_admin_access() {
     let path = "/api/v4/licensing/admin/overview";
     for mode in ["open", "private"] {
         let root = scratch("licensing-preflight");
@@ -1327,22 +1326,38 @@ fn licensing_routes_require_both_private_mode_and_admin_credentials() {
         let server = start_server_in(root.clone(), authority.port, |_, command| {
             command.env("TOFU_AUTH_MODE", mode);
         });
-        let key = std::fs::read_to_string(root.join("data/config/.first_run_token")).unwrap();
+        let token_path = root.join("data/config/.first_run_token");
+        let ready_deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+        let key = loop {
+            if let Ok(token) = std::fs::read_to_string(&token_path) {
+                if !token.trim().is_empty() {
+                    break token;
+                }
+            }
+            assert!(
+                Instant::now() < ready_deadline,
+                "mode={mode}: .first_run_token never materialized; ready={}",
+                get(server.address, "/api/ready")
+            );
+            thread::sleep(Duration::from_millis(25));
+        };
         for _ in 0..2 {
             let overview = request_with_token(server.address, "GET", path, Some(key.trim()));
             let (status, body) = roundtrip_json(overview.as_bytes());
-            if mode == "open" {
-                assert_eq!(status, 403);
-                assert_eq!(body["code"], "license_private_issuer_required");
-            } else {
-                assert_eq!(status, 200);
-                let check = &body["data"]["preflight"];
-                assert_eq!(check["auth_mode"], "private");
-                assert_eq!(check["issuer"], "missing");
-                assert!(overview
-                    .to_ascii_lowercase()
-                    .contains("cache-control: private, no-store"));
+            assert_eq!(status, 200, "mode={mode}: {overview}");
+            let check = &body["data"]["preflight"];
+            assert_eq!(check["auth_mode"], mode);
+            assert_eq!(check["issuer"], "missing");
+            assert!(overview
+                .to_ascii_lowercase()
+                .contains("cache-control: private, no-store"));
+            if mode == "private" {
                 assert!(get(server.address, path).starts_with("HTTP/1.1 401"));
+            } else {
+                let open_overview = get(server.address, path);
+                let (open_status, open_body) = roundtrip_json(open_overview.as_bytes());
+                assert_eq!(open_status, 200, "mode={mode}: {open_overview}");
+                assert_eq!(open_body["data"]["preflight"]["auth_mode"], "open");
             }
         }
     }

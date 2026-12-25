@@ -20,10 +20,11 @@ issuer operations even for admins. The export gate derives the feature from the
 kind and rejects a conflicting feature.
 
 Issuer responses use `Cache-Control: private, no-store`. An issuer requires
-private auth mode and an authenticated administrator with a valid owner.
-Open or multi-user hosts, synthetic open identities and process agents are
-denied before ledger access (403 `license_private_issuer_required`). A
-verification-only host returns 403 `license_issuer_disabled`. The overview
+either personal `open` mode (loopback/owner-scoped local admin, non-tenant) or
+`private` auth mode with an authenticated human administrator and a valid owner.
+Multi-user hosts, synthetic open identities on a private host, and process
+agents are denied before ledger access (403 `license_private_issuer_required`).
+A verification-only host returns 403 `license_issuer_disabled`. The overview
 includes `as_of` (Unix seconds), `preflight` (mode, signing identity,
 expected verification, merchant and SKU configuration) and `afdian_configured`
 (local checks only, with no credentials). A signing identity mismatch or

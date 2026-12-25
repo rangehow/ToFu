@@ -41,16 +41,20 @@ export function createConversationsEndpoints(ports: EndpointPorts) {
       _idempotentResponseWrite(
         `/api/v4/conversations/${encodeURIComponent(convId)}/settings/resolve`,
         { method: 'PATCH', json: inputs }),
-    // Server-side folder-scoped metadata page.
+    // Server-side folder-scoped metadata page (excludes delegated worker-* rows,
+    // which are loaded on demand by CoordinatorConversationGroups).
     listByFolder: (folderId: string, opts?: EndpointOptions) =>
       get('/api/v4/conversations',
-          { query: Object.assign({ folderId }, (opts && opts.before)
+          { query: Object.assign({ folderId, excludeWorkers: 1 }, (opts && opts.before)
               ? { before: opts.before, before_id: opts.beforeId || '', limit: opts.limit || '' }
               : {}), onError: 'null', coalesce: true }),
     // Keyset-paginated global metadata page.
-    listPage: (before: number, beforeId: string, limit: number) =>
+    listPage: (before: number, beforeId: string, limit: number, opts?: { excludeWorkers?: boolean }) =>
       get('/api/v4/conversations',
-          { query: { before: before || '', before_id: beforeId || '', limit: limit || '' },
+          { query: Object.assign(
+              { before: before || '', before_id: beforeId || '', limit: limit || '' },
+              opts?.excludeWorkers ? { excludeWorkers: 1 } : {},
+            ),
             onError: 'null', coalesce: true }),
     // Manual rename — title-only PATCH. Returns parsed {ok, title} or null.
     setTitle: (convId: string, title: string) =>
@@ -161,7 +165,7 @@ export function createConversationsEndpoints(ports: EndpointPorts) {
           });
         }
       }
-      const q: JsonObject = { meta: 1 };
+      const q: JsonObject = { meta: 1, excludeWorkers: 1 };
       if (opts.prefetch) q.prefetch = opts.prefetch;
       if (opts.window) q.window = opts.window;
       // No onError:'null' — parse:'response' already returns the Response for

@@ -334,6 +334,7 @@ pub enum TransactionIrStep {
         before_id: String,
         limit: usize,
         settings_keys: Option<Vec<String>>,
+        exclude_workers: bool,
         slot: usize,
     },
     ConversationList {

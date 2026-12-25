@@ -334,6 +334,7 @@ pub(super) fn execute_step<F: Fn() -> bool>(
             before_id,
             limit,
             settings_keys,
+            exclude_workers,
             slot,
         } => {
             ctx.slots[*slot] = Some(Some(crate::conversation_header::catalog_page(
@@ -345,6 +346,7 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                     before_id: before_id.clone(),
                     limit: *limit,
                     settings_keys: settings_keys.clone(),
+                    exclude_workers: *exclude_workers,
                 },
                 &mut *ctx.deadline_elapsed,
             )?));

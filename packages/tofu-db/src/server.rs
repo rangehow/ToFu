@@ -634,6 +634,31 @@ impl StorageV2Session {
         self.finish_admitted(admitted, result, notices)
     }
 
+    /// Speculative cache-only fast-path execution: any cold-block miss or error
+    /// returns `None` silently without logging a `request_error`, letting the
+    /// caller fall back to a pinned replica that executes and reports normally.
+    pub(crate) fn dispatch_admitted_cache_only(
+        &self,
+        database: &mut AuthorityDatabase,
+        admitted: crate::semantic::AdmittedRequest<'_>,
+        now_unix_ms: u64,
+        authority_gc_budget: AuthorityGarbageCollectionBudget,
+    ) -> Option<DispatchedResponse> {
+        let mut notices = Vec::new();
+        let result = execute_admitted_request_with_notices(
+            database,
+            admitted,
+            now_unix_ms,
+            authority_gc_budget,
+            &mut notices,
+        );
+        if database.cache_only_missed() || result.is_err() {
+            return None;
+        }
+        let response = self.finish_admitted(admitted, result, notices);
+        (response.status == 0).then_some(response)
+    }
+
     pub(crate) fn dispatch_admitted_compiled(
         &self,
         database: &mut AuthorityDatabase,
@@ -2027,14 +2052,13 @@ fn dispatch_one_request_inner_mode_with_cancel(
                                     let _probe = crate::request_profile::Probe::new(
                                         crate::request_profile::QUERY_EXECUTE,
                                     );
-                                    let response = session.dispatch_admitted(
+                                    let response = session.dispatch_admitted_cache_only(
                                         &mut replica,
                                         admitted,
                                         now,
                                         stores.authority_gc_budget,
-                                    );
-                                    (!replica.cache_only_missed() && response.status == 0)
-                                        .then_some((snapshot, response))
+                                    )?;
+                                    Some((snapshot, response))
                                 })
                             {
                                 view.remember(request, snapshot, &response);

@@ -6314,4 +6314,311 @@ mod tests {
         assert!(!is_loopback_base("http://[::ffff:10.0.0.1]:8000/v1"));
         assert!(!is_loopback_base("https://api.example.com/v1"));
     }
+
+    /// Loopback mock that consumes the complete POST request (headers + body),
+    /// counts the billable dispatch, then closes the connection without writing
+    /// a response (post-POST EOF).
+    async fn spawn_post_then_eof_mock_server() -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        crate::spawn_task(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let hits_c = Arc::clone(&hits_srv);
+                crate::spawn_task(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let head =
+                                    String::from_utf8_lossy(&raw[..pos]).to_ascii_lowercase();
+                                content_len = head
+                                    .lines()
+                                    .find_map(|l| l.strip_prefix("content-length:"))
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                                    .unwrap_or(0);
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if raw.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len() >= end + content_len {
+                            hits_c.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    drop(socket);
+                });
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    fn sample_png_b64() -> String {
+        STANDARD.encode([
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10, 0x08, 0x02, 0x00, 0x00,
+            0x00,
+        ])
+    }
+
+    #[tokio::test]
+    async fn host_http_429_fails_without_fallback_and_preserves_unknown_cost() {
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let ph = Arc::clone(&primary_hits);
+        let primary_url = spawn_mock_http_server(move |_m, _p| {
+            ph.fetch_add(1, Ordering::SeqCst);
+            (
+                429,
+                "application/json",
+                br#"{"error":{"message":"rate limited"}}"#.to_vec(),
+            )
+        })
+        .await;
+
+        let fallback_hits = Arc::new(AtomicUsize::new(0));
+        let fh = Arc::clone(&fallback_hits);
+        let png_b64 = sample_png_b64();
+        let fallback_url = spawn_mock_http_server(move |_m, _p| {
+            fh.fetch_add(1, Ordering::SeqCst);
+            let body = json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [{ "inlineData": { "mimeType": "image/png", "data": png_b64 } }]
+                    }
+                }],
+                "cost_usd": 0.04
+            });
+            (200, "application/json", serde_json::to_vec(&body).unwrap())
+        })
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data_no_fallback_on_429");
+        let routes = NativeRoutes::with_store(Arc::new(FakeRoutingStore {
+            doc: sample_v2_doc(&fallback_url, Some(&primary_url)),
+        }))
+        .with_data_dir(&data_dir);
+        let err = execute_tool_media_generation(
+            &routes,
+            1,
+            "default",
+            "generate_image",
+            &json!({
+                "prompt": "429 must fail without replaying a fallback candidate",
+                "model_id": "gemini-3.1-flash-image-preview"
+            }),
+        )
+        .await
+        .expect_err("HTTP 429 must fail without sending the fallback candidate");
+        assert_eq!(
+            primary_hits.load(Ordering::SeqCst),
+            1,
+            "429 primary candidate must be dispatched exactly once"
+        );
+        assert_eq!(
+            fallback_hits.load(Ordering::SeqCst),
+            0,
+            "single authorized request must NOT send a fallback candidate after 429"
+        );
+        assert!(
+            err.starts_with("media_provider_not_delivered:"),
+            "429 is a provably unbilled rejection: {err}"
+        );
+        assert!(
+            !data_dir
+                .join("media_generations/owner_1/ledger.jsonl")
+                .exists(),
+            "unknown cost failure must not write a spend ledger entry"
+        );
+        let jobs = GenerationStore::open(&data_dir)
+            .list_jobs(1, None, None, None, 20)
+            .unwrap()
+            .0;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status.as_str(), "failed");
+        assert_eq!(
+            jobs[0].actual_cost_usd, None,
+            "429 failure must keep actual cost unknown instead of fabricating an estimate"
+        );
+    }
+
+    #[tokio::test]
+    async fn host_post_post_eof_fails_without_fallback_and_preserves_unknown_cost() {
+        let (primary_url, primary_hits) = spawn_post_then_eof_mock_server().await;
+        let fallback_hits = Arc::new(AtomicUsize::new(0));
+        let fh = Arc::clone(&fallback_hits);
+        let png_b64 = sample_png_b64();
+        let fallback_url = spawn_mock_http_server(move |_m, _p| {
+            fh.fetch_add(1, Ordering::SeqCst);
+            let body = json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [{ "inlineData": { "mimeType": "image/png", "data": png_b64 } }]
+                    }
+                }],
+                "cost_usd": 0.04
+            });
+            (200, "application/json", serde_json::to_vec(&body).unwrap())
+        })
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data_no_fallback_on_post_eof");
+        let routes = NativeRoutes::with_store(Arc::new(FakeRoutingStore {
+            doc: sample_v2_doc(&fallback_url, Some(&primary_url)),
+        }))
+        .with_data_dir(&data_dir);
+        let err = execute_tool_media_generation(
+            &routes,
+            1,
+            "default",
+            "generate_image",
+            &json!({
+                "prompt": "post-POST EOF must not replay another candidate",
+                "model_id": "gemini-3.1-flash-image-preview"
+            }),
+        )
+        .await
+        .expect_err("post-POST EOF must fail without sending the fallback candidate");
+        assert_eq!(
+            primary_hits.load(Ordering::SeqCst),
+            1,
+            "EOF primary candidate must receive the POST exactly once"
+        );
+        assert_eq!(
+            fallback_hits.load(Ordering::SeqCst),
+            0,
+            "single authorized request must NOT send a fallback candidate after post-POST EOF"
+        );
+        assert!(
+            err.starts_with("delivery_unknown:"),
+            "post-POST EOF has unknown billing outcome: {err}"
+        );
+        assert!(
+            !data_dir
+                .join("media_generations/owner_1/ledger.jsonl")
+                .exists(),
+            "ambiguous failure must not write a spend ledger entry"
+        );
+        let jobs = GenerationStore::open(&data_dir)
+            .list_jobs(1, None, None, None, 20)
+            .unwrap()
+            .0;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status.as_str(), "failed");
+        assert_eq!(
+            jobs[0].actual_cost_usd, None,
+            "ambiguous post-POST EOF must preserve unknown cost, never fallback cost"
+        );
+    }
+
+    #[tokio::test]
+    async fn blank_speech_segments_fail_full_precheck_before_any_provider_call() {
+        let mut pcm_bytes = Vec::with_capacity(2400);
+        for i in 0..1200usize {
+            let t = i as f64 / 24_000.0;
+            let sample = (0.35 * (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 32767.0) as i16;
+            pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        let pcm_b64 = STANDARD.encode(&pcm_bytes);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let base_url = spawn_mock_http_server(move |_m, _p| {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let body = json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [{
+                            "inlineData": {
+                                "mimeType": "audio/L16;codec=pcm;rate=24000",
+                                "data": pcm_b64
+                            }
+                        }]
+                    }
+                }]
+            });
+            (200, "application/json", serde_json::to_vec(&body).unwrap())
+        })
+        .await;
+
+        for (label, segments) in [
+            (
+                "blank_second",
+                json!([
+                    { "id": "s1", "text": "Opening narration." },
+                    { "id": "s2", "text": "   \t  " }
+                ]),
+            ),
+            (
+                "blank_first",
+                json!([
+                    { "id": "s1", "text": "\n  " },
+                    { "id": "s2", "text": "Second narration." }
+                ]),
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join(format!("data_{label}"));
+            let routes = NativeRoutes::with_store(Arc::new(FakeRoutingStore {
+                doc: sample_v2_doc(&base_url, None),
+            }))
+            .with_data_dir(&data_dir);
+            let speech_out = tmp.path().join(format!("out_{label}")).join("narration.wav");
+            let err = execute_tool_media_generation(
+                &routes,
+                1,
+                "default",
+                "generate_speech",
+                &json!({
+                    "segments": segments,
+                    "output_path": speech_out.to_string_lossy()
+                }),
+            )
+            .await
+            .expect_err("blank speech segment must fail before any provider send");
+            assert!(
+                err.starts_with("media_provider_not_delivered:"),
+                "case {label}: blank segment is a pre-send rejection: {err}"
+            );
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                0,
+                "case {label}: blank segment precheck must send ZERO provider requests"
+            );
+            assert!(
+                !speech_out.exists(),
+                "case {label}: must not write output wav"
+            );
+            assert!(!speech_out.with_extension("srt").exists());
+            assert!(!speech_out.with_extension("vtt").exists());
+            assert!(
+                !data_dir
+                    .join("media_generations/owner_1/ledger.jsonl")
+                    .exists(),
+                "case {label}: blank precheck must not write ledger"
+            );
+            let jobs = GenerationStore::open(&data_dir)
+                .list_jobs(1, None, None, None, 20)
+                .unwrap()
+                .0;
+            assert!(
+                jobs.is_empty(),
+                "case {label}: blank segment precheck must not create a generation job"
+            );
+        }
+    }
 }

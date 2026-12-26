@@ -371,6 +371,33 @@ port; an unknown result suspends rather than redispatching. Cancellation remains
 `cancelling` until the external result is settled, with the original error kept.
 Agent queued/running results release the worker into durable waiting.
 
+For deterministic decisions use `condition.evaluate` instead of `condition.agent`.
+HTTP publication and domain compilation share the same source-aware input validator.
+The resident checks the frozen action descriptor against the installed catalogue
+before new dispatch. This read uses `automations:execute` and accepts a zero model
+budget. Bind only the required data through `$source`; the existing `when`
+condition language sees that resolved `input` as its local `event`, not the
+ambient run or other steps. Example step after `show`:
+
+```json
+{
+  "id": "verifyZone", "action": "condition.evaluate", "after": ["show"],
+  "arguments": {
+    "input": {"$source": {"from": "steps/show", "pointer": "/timezone"}},
+    "condition": {"source": {"from": "event", "pointer": ""}, "operator": "eq", "value": "UTC"}
+  }
+}
+```
+
+Both `true` and `false` are successful data at `steps/verifyZone` pointer
+`/passed`. Malformed predicates fail the step. No script or model is invoked.
+Unlike a `when` guard this leaves a durable result for multiple downstream steps.
+On fence takeover, cancelled replayable reads and presentations need no external
+receipt. The new owner closes those steps, including old reconciliation waits,
+without losing the cancellation command. Writes and Agent effects still need
+reconciliation. Replaying every interrupted action could duplicate effects;
+waiting for an external receipt for a pure predicate could never finish.
+
 Problem: approval can arrive between a permission wait and worker deferral.
 Decision: `automation.run.approve` proves owner/tenant, current action scopes,
 expected revision and exact request, then atomically commits reviewed argument/

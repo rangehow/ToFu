@@ -7,6 +7,7 @@ mod clock;
 mod event;
 mod flow;
 mod mcp_reads;
+mod native;
 mod responsibility;
 #[cfg(target_os = "linux")]
 mod skill_snapshots;
@@ -185,13 +186,17 @@ fn run(
             let supported =
                 matches!(
                     action,
-                    "task.show_time" | responsibility::ACTION | flow::ACTION | verification::ACTION
+                    "task.show_time"
+                        | native::CONDITION
+                        | responsibility::ACTION
+                        | flow::ACTION
+                        | verification::ACTION
                 ) || tofu_contracts::automation_agent::ConversationAction::from_name(action)
                     .is_some();
             #[cfg(target_os = "linux")]
             let supported =
                 supported || matches!(action, skill_snapshots::CHECK | skill_snapshots::ACTIVATE);
-            if !supported {
+            if !supported || !native::bound(actual, action) {
                 return controller.defer(actual);
             }
         }
@@ -258,6 +263,7 @@ impl Run<'_> {
                 "arguments":run["steps"][step_id]["arguments"],"event":run["trigger"],
             }))
             .map_err(|error| error.message),
+            native::CONDITION => native::condition(&run["steps"][step_id]["arguments"]),
             verification::ACTION => verification::execute(self, run, step_id),
             #[cfg(target_os = "linux")]
             skill_snapshots::CHECK => skill_source::check(self, run, step_id, cancel),

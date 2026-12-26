@@ -53,6 +53,76 @@ fn builtin_action(id: &str) -> Value {
         .clone()
 }
 
+#[test]
+fn takeover_distinguishes_cancelled_reads_from_unresolved_writes() {
+    let mut run = json!({
+        "status":"cancelling", "cancelCommand":{"id":"stop"}, "cancelReason":"owner",
+        "fence":{"jobId":"j","workerId":"old","token":1},
+        "snapshot":{"steps":[{"id":"a","action":"task.show_time"}]},
+        "actions":{"task.show_time":builtin_action("task.show_time")},
+        "steps":{"a":{"status":"dispatching","effectKey":"stable","attempts":1}}
+    });
+    let takeover = |run: &Value| {
+        bind_fence_op(&json!({"now":22.0,"run":run,
+        "fence":{"jobId":"j","workerId":"new","token":2}}))
+        .unwrap()
+    };
+    for status in ["dispatching", "reconciliation_required"] {
+        run["steps"]["a"]["status"] = json!(status);
+        let next = takeover(&run);
+        assert_eq!(next["status"], "cancelled");
+        assert_eq!(next["steps"]["a"]["status"], "cancelled");
+        assert_eq!(next["completedAt"], 22.0);
+        assert_eq!(next["cancelCommand"], run["cancelCommand"]);
+        assert_eq!(next["steps"]["a"]["effectKey"], "stable");
+    }
+    run["steps"]["a"]["status"] = json!("dispatching");
+    let mut external = run.clone();
+    external["snapshot"]["steps"][0]["action"] = json!("demo.notify");
+    external["actions"]["demo.notify"] = custom_write_action();
+    assert_eq!(takeover(&external)["status"], "cancelling");
+    external["actions"]["demo.notify"]["recovery"] = json!("replay");
+    assert_eq!(
+        takeover(&external)["steps"]["a"]["status"],
+        "reconciliation_required"
+    );
+    run["status"] = json!("running");
+    run["cancelCommand"] = Value::Null;
+    let resumed = takeover(&run);
+    assert_eq!(resumed["steps"]["a"]["status"], "pending");
+    assert_eq!(resumed["steps"]["a"]["attempts"], 1);
+    external["status"] = json!("running");
+    external["cancelCommand"] = Value::Null;
+    assert_eq!(takeover(&external)["status"], "reconciliation_required");
+}
+
+#[test]
+fn action_template_checks_literals_alongside_references() {
+    use tofu_business_domains::automations::definitions_and_events::validate_action_template;
+    let doc = builtin_action("condition.evaluate");
+    let mut args =
+        json!({"input":{"$source":{"from":"steps/show","pointer":"/timezone"}},"condition":false});
+    validate_action_template(&doc, &args, "gate").unwrap();
+    args["condition"] = json!("not code");
+    assert!(validate_action_template(&doc, &args, "gate").is_err());
+    args["input"] = json!(0);
+    args["condition"] = json!(true);
+    validate_action_template(&doc, &args, "gate").unwrap();
+}
+
+#[test]
+fn comparison_values_cannot_hide_nested_dependencies() {
+    let args = json!({"source":{"from":"event","pointer":""},"operator":"eq",
+        "value":{"$source":{"from":"steps/other","pointer":"/passed"}}});
+    let mut sources = Vec::new();
+    tofu_business_domains::automations::definitions_and_events::collect_sources(
+        &args,
+        &mut sources,
+    )
+    .unwrap();
+    assert_eq!(sources, vec![&args["source"], &args["value"]["$source"]]);
+}
+
 fn custom_write_action() -> Value {
     json!({
         "id": "demo.notify",

@@ -198,10 +198,11 @@ impl ThreadScheduler {
         &self,
         job: &ScheduledJob,
         alloc: usize,
+        report: impl FnOnce(&BinaryOutcome),
         invoke: impl FnOnce() -> BinaryOutcome + std::panic::UnwindSafe,
     ) {
         let start = Instant::now();
-        let outcome = std::panic::catch_unwind(invoke).unwrap_or_else(|_| BinaryOutcome {
+        let mut outcome = std::panic::catch_unwind(invoke).unwrap_or_else(|_| BinaryOutcome {
             label: job.invocation.label.clone(),
             ok: false,
             status_code: None,
@@ -209,6 +210,13 @@ impl ThreadScheduler {
             stdout: Vec::new(),
             stderr: b"test-parallel worker panicked while running the test binary\n".to_vec(),
         });
+        // Do not lose a completed failure to a later build error or interrupted sibling.
+        if !outcome.ok {
+            report(&outcome);
+        }
+        // Keep timings and status, not every completed binary’s captured streams.
+        outcome.stdout = Vec::new();
+        outcome.stderr = Vec::new();
         self.finish_job(alloc, outcome);
     }
 
@@ -475,17 +483,24 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
                 scope.spawn(move || {
                     while let Some((job, alloc)) = scheduler_ref.next_job() {
                         let injected_threads = scheduler_ref.auto_test_threads.then_some(alloc);
-                        scheduler_ref.run_job(&job, alloc, || {
-                            execute_invocation(
-                                &job.invocation,
-                                test_args_ref,
-                                injected_threads,
-                                &job.bin_env,
-                                job.cert_env.as_deref(),
-                                job.ram_sub.as_deref(),
-                                output_lock_ref,
-                            )
-                        });
+                        scheduler_ref.run_job(
+                            &job,
+                            alloc,
+                            |failure| {
+                                let _ = report_failure(failure, &mut io::stderr().lock());
+                            },
+                            || {
+                                execute_invocation(
+                                    &job.invocation,
+                                    test_args_ref,
+                                    injected_threads,
+                                    &job.bin_env,
+                                    job.cert_env.as_deref(),
+                                    job.ram_sub.as_deref(),
+                                    output_lock_ref,
+                                )
+                            },
+                        );
                     }
                 });
             }
@@ -629,24 +644,6 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
 
     let total = outcomes.len();
     let failed: Vec<&BinaryOutcome> = outcomes.iter().filter(|o| !o.ok).collect();
-    if !failed.is_empty() {
-        let mut stderr = io::stderr().lock();
-        for item in &failed {
-            let _ = writeln!(
-                stderr,
-                "\n=== FAILED {} (exit={:?}, {:.2}s) ===",
-                item.label,
-                item.status_code,
-                item.elapsed.as_secs_f64()
-            );
-            if !item.stdout.is_empty() {
-                let _ = stderr.write_all(&item.stdout);
-            }
-            if !item.stderr.is_empty() {
-                let _ = stderr.write_all(&item.stderr);
-            }
-        }
-    }
 
     let scratch_mode = match &ram_tmp {
         Some(guard) => format!(
@@ -679,6 +676,50 @@ fn is_lib_kind(kind: &str) -> bool {
     )
 }
 
+fn report_failure(item: &BinaryOutcome, out: &mut impl Write) -> io::Result<()> {
+    writeln!(
+        out,
+        "\n=== FAILED {} (exit={:?}, {:.2}s) ===",
+        item.label,
+        item.status_code,
+        item.elapsed.as_secs_f64()
+    )?;
+    out.write_all(&item.stdout)?;
+    out.write_all(&item.stderr)
+}
+
+// Strip live routing only from the test child. Keep build tools, explicit test
+// authorities and per-binary scratch independent of the launching server.
+fn isolate_test_process(cmd: &mut Command) {
+    for key in [
+        "TOFU_DATA_DIR",
+        "TOFU_PROJECT_PATH",
+        "TOFU_STORAGE_PROJECT_ROOT",
+        "TOFU_STORAGE_PARENT_PID",
+        "TOFU_STORAGE_TOKEN",
+        "TOFU_SUPERVISOR_PORT",
+        "TOFU_SUPERVISOR_HOST",
+        "TOFU_SUPERVISOR_PROJECTS",
+        "TOFU_SUPERVISOR_OWNER_PID",
+        "TOFU_MANAGED_BY",
+        "TOFU_SERVER_WORKER",
+        "TOFU_RUNTIME_GENERATION",
+    ] {
+        cmd.env_remove(key);
+    }
+}
+
+// Scratch may live inside the calling checkout. Preserve pre-existing ceilings
+// while letting fixture repos below the scratch root discover their own .git.
+fn bound_git_discovery(cmd: &mut Command, scratch: &Path) {
+    let inherited = std::env::var_os("GIT_CEILING_DIRECTORIES");
+    let paths = std::iter::once(scratch.to_path_buf())
+        .chain(inherited.iter().flat_map(std::env::split_paths));
+    if let Ok(ceilings) = std::env::join_paths(paths) {
+        cmd.env("GIT_CEILING_DIRECTORIES", ceilings);
+    }
+}
+
 fn execute_invocation(
     invocation: &TestInvocation,
     test_args: &[String],
@@ -690,6 +731,8 @@ fn execute_invocation(
 ) -> BinaryOutcome {
     let begin = Instant::now();
     let mut cmd = Command::new(&invocation.executable);
+    isolate_test_process(&mut cmd);
+    bound_git_discovery(&mut cmd, ram_tmpdir.unwrap_or(&std::env::temp_dir()));
     cmd.current_dir(&invocation.manifest_dir)
         .env("CARGO_MANIFEST_DIR", &invocation.manifest_dir)
         .env("CARGO_PKG_NAME", &invocation.pkg_name)
@@ -1089,6 +1132,34 @@ mod tests {
     }
 
     #[test]
+    fn nested_scratch_does_not_adopt_outer_checkout_but_keeps_fixture_repos() {
+        let outer = tempfile::tempdir().unwrap();
+        let scratch = outer.path().join("scratch");
+        let project = scratch.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let init = |dir: &Path| {
+            assert!(Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success())
+        };
+        init(outer.path());
+        let probe = || {
+            let mut git = Command::new("git");
+            bound_git_discovery(&mut git, &scratch);
+            git.current_dir(&project)
+                .args(["rev-parse", "--show-toplevel"])
+                .output()
+                .unwrap()
+        };
+        assert!(!probe().status.success());
+        init(&project);
+        assert!(probe().status.success());
+    }
+
+    #[test]
     fn parses_artifact_events_from_cargo_json_lines() {
         let names = HashMap::from([("opaque-id".into(), "tofu-front-host".into())]);
         let parse = |line: &str| parse_artifact_line(line, &names);
@@ -1214,6 +1285,45 @@ mod tests {
     }
 
     #[test]
+    fn child_tests_drop_live_routes_but_keep_test_authorities() {
+        let mut cmd = Command::new("test-fixture");
+        cmd.env("TOFU_DATA_DIR", "live")
+            .env("TOFU_SUPERVISOR_PORT", "1")
+            .env("TOFU_TEST_SQL_AUTHORITY_BIN", "fixture");
+        isolate_test_process(&mut cmd);
+        let env: BTreeMap<_, _> = cmd.get_envs().collect();
+        for key in [
+            "TOFU_DATA_DIR",
+            "TOFU_SUPERVISOR_PORT",
+            "TOFU_STORAGE_TOKEN",
+            "TOFU_PROJECT_PATH",
+        ] {
+            assert_eq!(env.get(std::ffi::OsStr::new(key)), Some(&None));
+        }
+        assert_eq!(
+            env[std::ffi::OsStr::new("TOFU_TEST_SQL_AUTHORITY_BIN")],
+            Some(std::ffi::OsStr::new("fixture"))
+        );
+    }
+
+    #[test]
+    fn failed_binary_reports_both_streams_without_waiting_for_suite() {
+        let mut log = Vec::new();
+        let failure = BinaryOutcome {
+            label: "probe".into(),
+            ok: false,
+            status_code: Some(101),
+            elapsed: std::time::Duration::ZERO,
+            stdout: b"assertion\n".to_vec(),
+            stderr: b"detail\n".to_vec(),
+        };
+        report_failure(&failure, &mut log).unwrap();
+        let text = String::from_utf8(log).unwrap();
+        assert!(text.contains("FAILED probe"));
+        assert!(text.ends_with("assertion\ndetail\n"));
+    }
+
+    #[test]
     fn detects_caller_test_threads_flag() {
         assert!(caller_sets_test_threads(&[
             "--test-threads".into(),
@@ -1245,11 +1355,19 @@ mod tests {
         });
         scheduler.close();
         let (job, alloc) = scheduler.next_job().unwrap();
-        scheduler.run_job(&job, alloc, || panic!("runner fault"));
+        let mut log = Vec::new();
+        scheduler.run_job(
+            &job,
+            alloc,
+            |failure| report_failure(failure, &mut log).unwrap(),
+            || panic!("runner fault"),
+        );
+        assert!(String::from_utf8(log).unwrap().contains("worker panicked"));
         let outcomes = scheduler.take_outcomes();
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].label, job.invocation.label);
         assert!(!outcomes[0].ok);
+        assert!(outcomes[0].stderr.is_empty());
         assert_eq!(scheduler.state.lock().unwrap().free_slots, 1);
     }
 

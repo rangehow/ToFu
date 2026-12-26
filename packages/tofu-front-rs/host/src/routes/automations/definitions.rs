@@ -372,42 +372,19 @@ fn validate_source_ref(obj: &Map<String, Value>) -> Result<String, AutoErr> {
 }
 
 fn collect_sources(value: &Value, out: &mut Vec<String>) -> Result<(), AutoErr> {
-    match value {
-        Value::Object(map) => {
-            if let Some(src) = map.get("$source") {
-                if map.len() != 1 {
-                    return Err(AutoErr::bad_request(
-                        "invalid_source",
-                        "References cannot contain literal fields",
-                    ));
-                }
-                let Some(src_obj) = src.as_object() else {
-                    return Err(AutoErr::bad_request(
-                        "invalid_definition",
-                        "Invalid $source reference",
-                    ));
-                };
-                out.push(validate_source_ref(src_obj)?);
-            } else if map.contains_key("source") && map.contains_key("operator") {
-                let Some(src_obj) = map.get("source").and_then(Value::as_object) else {
-                    return Err(AutoErr::bad_request(
-                        "invalid_definition",
-                        "Invalid condition source",
-                    ));
-                };
-                out.push(validate_source_ref(src_obj)?);
-            } else {
-                for v in map.values() {
-                    collect_sources(v, out)?;
-                }
-            }
-        }
-        Value::Array(arr) => {
-            for v in arr {
-                collect_sources(v, out)?;
-            }
-        }
-        _ => {}
+    let mut sources = Vec::new();
+    tofu_business_domains::automations::definitions_and_events::collect_sources(
+        value,
+        &mut sources,
+    )
+    .map_err(|_| {
+        AutoErr::bad_request("invalid_source", "References cannot contain literal fields")
+    })?;
+    for source in sources {
+        let object = source.as_object().ok_or_else(|| {
+            AutoErr::bad_request("invalid_definition", "Invalid source reference")
+        })?;
+        out.push(validate_source_ref(object)?);
     }
     Ok(())
 }
@@ -486,23 +463,6 @@ fn validate_condition(cond: &Value) -> Result<(), AutoErr> {
         "invalid_definition",
         "Invalid condition expression",
     ))
-}
-
-fn validate_action_arguments_allowing_sources(
-    action_id: &str,
-    args: &Map<String, Value>,
-) -> Option<bool> {
-    // If any argument contains a `$source` wrapper, substitute a placeholder compatible with schema check,
-    // or verify non-$source fields directly; fall back to existing builtin validator when literal.
-    let has_source = args
-        .values()
-        .any(|v| v.as_object().is_some_and(|o| o.contains_key("$source")));
-    if !has_source {
-        return validate_builtin_action_args(action_id, args);
-    }
-    // Check that all `$source` objects themselves are valid; for complex nested `$source` fall back to builtin check on literals.
-    let mut sources = Vec::new();
-    Some(collect_sources(&Value::Object(args.clone()), &mut sources).is_ok())
 }
 
 pub(super) async fn handle_definition_publish(
@@ -1115,25 +1075,14 @@ async fn publish_definition(
         }
         contracts.insert(action_id.to_owned(), action_doc.clone());
         let args = step.get("arguments").and_then(Value::as_object)?;
-        match validate_action_arguments_allowing_sources(action_id, args) {
-            Some(true) => {}
-            Some(false) => {
-                return Some(
-                    AutoErr::bad_request(
-                        "invalid_action_arguments",
-                        "Invalid automation action arguments",
-                    )
-                    .into_response(method, path, request_id),
-                );
-            }
-            None => {
-                return Some(crate::routes::v4_native_runtime_unavailable(
-                    method,
-                    "Automation action argument validator is unavailable.",
-                    path,
-                    request_id,
-                ));
-            }
+        if validate_action_template(action_doc, &step["arguments"], sid).is_err() {
+            return Some(
+                AutoErr::bad_request(
+                    "invalid_action_arguments",
+                    "Invalid automation action arguments",
+                )
+                .into_response(method, path, request_id),
+            );
         }
         let mut arg_sources = Vec::new();
         if let Err(err) = collect_sources(&Value::Object(args.clone()), &mut arg_sources) {

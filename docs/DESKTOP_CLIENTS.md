@@ -3,6 +3,12 @@
 The [remote execution map](modules/remote_execution.md) owns code routing;
 [installation](INSTALL.md) owns source/runtime environment provisioning.
 
+Desktop shutdown resolves the runtime directory and supervisor fallback ports at
+its production entry point. Tests pass only a private instance directory and
+fixture-owned endpoints: inheriting the host launcher would target the wrong
+lock, process or supervisor. Checkout discovery also supports scratch directories
+nested under an existing source tree.
+
 ## Client roles and capability boundaries
 
 | Client / Component | Responsibility | UI/business authority |

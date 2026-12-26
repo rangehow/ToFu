@@ -27,7 +27,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use tofu_business_domains::automations::contract_and_conditions::storage_schema;
 use tofu_business_domains::automations::definitions_and_events::{
-    validate_action_contract_doc, validate_action_value,
+    validate_action_contract_doc, validate_action_template, validate_action_value,
 };
 
 mod definitions;
@@ -50,7 +50,6 @@ use helpers::{
 };
 use runs::{
     handle_definition_runs, handle_run, handle_run_approve, handle_run_cancel, handle_run_start,
-    validate_builtin_action_args,
 };
 use skill_sources::{
     cached_actions, handle_actions, handle_presentations, handle_project, handle_project_update,

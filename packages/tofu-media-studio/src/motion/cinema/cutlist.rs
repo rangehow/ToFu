@@ -119,6 +119,8 @@ pub enum ShotTransition {
     Cut,
     Crossfade,
     FadeBlack,
+    ZoomDissolve,
+    SoftWipe,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

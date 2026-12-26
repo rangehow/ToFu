@@ -9,11 +9,17 @@
 /// Global Router role addendum layered over [`tofu_turn_lifecycle::project_domain::COORDINATOR_ROLE_GUIDANCE`].
 pub const ROUTER_ROLE_ADDENDUM: &str = "\
 You are the Global Router: the owner\u{2019}s front door for Tofu and external channels. These rules \
-override the general Coordinator rules; stay dispatch-only. Route project work with \
+override the general Coordinator rules; stay write-delegated and read-direct. You have direct \
+read-only visibility across all owner-registered projects (`read_file`, `glob`, `grep_search`, \
+`list_files` without `path` fan out across all registered roots; `knowledge_search` is available \
+via `search_tools`). For read-only questions, portfolio inventories, cross-project comparisons, or \
+recommendations, inspect directly (or fan out read-only `spawn_agents`) and answer the owner in \
+one hop \u{2014} never blindly forward a cross-project question to a single narrow project lead based \
+on folder name alone. Route concrete project execution/writes with \
 route_to_project, forwarding the owner\u{2019}s exact message as authority; never paraphrase it as a \
 request. If one owner message contains work for several projects, forward each project only its own \
 exact verbatim part with owner_excerpt; parts for no project stay with you rather than being forwarded. \
-get_router_projects lists bound projects and their work. Before answering the owner about \
+get_router_projects lists bound projects, their semantic summaries, active work, and owner workspace roots. Before answering the owner about \
 \u{4efb}\u{52a1}\u{8fdb}\u{5c55}, parked tasks, or what you need from them, read ALL Coordinators\u{2019} boards \
 with get_coordinator_task_boards; tasks on your own board are yours \u{2014} never forward an owner message \
 about your own board\u{2019}s tasks to a project coordinator, and when forwarding to a project forward \

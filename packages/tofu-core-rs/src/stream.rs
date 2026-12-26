@@ -597,8 +597,8 @@ fn emit_ready_deltas_from(
         candidates.dedup();
     }
 
-    let max_slot = accumulator.tool_calls.keys().next_back().copied();
     let saw_finish = accumulator.saw_finish_reason;
+    let explicit_close = accumulator.uses_explicit_tool_close();
     let mut ready: Vec<(usize, String, String, String)> = Vec::new();
     for idx in candidates {
         if emitted_tool_slots.contains(&idx) {
@@ -616,19 +616,26 @@ fn emit_ready_deltas_from(
             continue;
         }
         let raw_args = slot_str(slot, "arguments");
-        let closed_by_next_or_finish = accumulator.is_tool_slot_closed(idx)
-            || max_slot.is_some_and(|max| max > idx)
-            || saw_finish;
-        if !closed_by_next_or_finish {
+        let ready_to_emit = if explicit_close {
+            // Explicit-close protocols (Responses / Anthropic / Gemini) signal
+            // exact tool-slot completion; never flush early on `max_slot > idx`
+            // or placeholder `{}` heuristic completion.
+            accumulator.is_tool_slot_closed(idx) || saw_finish
+        } else if saw_finish {
+            true
+        } else {
+            // OpenAI Chat has no explicit per-tool close event: require a
+            // complete valid JSON object before emitting mid-stream even when
+            // a higher slot index has already opened (interleaved tool deltas).
             let candidate_complete = accumulator
                 .tool_arg_states
                 .get(&idx)
                 .is_some_and(ToolArgJsonState::is_candidate_complete_object);
-            if !candidate_complete
-                || !serde_json::from_str::<Value>(raw_args).is_ok_and(|value| value.is_object())
-            {
-                continue;
-            }
+            candidate_complete
+                && serde_json::from_str::<Value>(raw_args).is_ok_and(|value| value.is_object())
+        };
+        if !ready_to_emit {
+            continue;
         }
         let arguments = if py::strip(raw_args).is_empty() {
             "{}".to_owned()
@@ -948,7 +955,11 @@ impl Accumulator {
                 }
                 Translated::SignatureDelta(sig) => {
                     if !sig.is_empty() {
-                        self.signature.push_str(&sig);
+                        if matches!(self.translator, Translator::Gemini(_)) {
+                            self.signature = sig;
+                        } else {
+                            self.signature.push_str(&sig);
+                        }
                     }
                 }
                 Translated::ToolArgDelta { index, arguments } => {
@@ -1113,7 +1124,13 @@ impl Accumulator {
         }
         match delta.get("thinking_signature").filter(|v| truthy(Some(v))) {
             None => {}
-            Some(Value::String(signature)) => self.signature.push_str(signature),
+            Some(Value::String(signature)) => {
+                if matches!(self.translator, Translator::Gemini(_)) {
+                    self.signature = signature.clone();
+                } else {
+                    self.signature.push_str(signature);
+                }
+            }
             Some(_) => self.malformed += 1,
         }
         match delta.get("redacted_thinking").filter(|v| truthy(Some(v))) {
@@ -1355,6 +1372,10 @@ impl Accumulator {
             || !self.mm_buf.is_empty()
     }
 
+    fn uses_explicit_tool_close(&self) -> bool {
+        !matches!(self.translator, Translator::Chat)
+    }
+
     fn is_tool_slot_closed(&self, idx: usize) -> bool {
         let upstream_idx = self
             .tc_index_map
@@ -1521,7 +1542,8 @@ impl Accumulator {
         let model_refusal = match &self.translator {
             Translator::Anthropic(translator) => translator.model_refusal.clone(),
             Translator::Gemini(translator) => translator.model_refusal.clone(),
-            _ => None,
+            Translator::Responses(translator) => translator.model_refusal.clone(),
+            Translator::Chat => None,
         };
         let (responses_reasoning_items, responses_persistent_output) = match &mut self.translator {
             Translator::Responses(t) => (
@@ -1573,132 +1595,5 @@ fn partial_tag_suffix_len(buf: &str, tag: &str) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn minimax_acc() -> Accumulator {
-        Accumulator::new("minimax-m1", "test-mm", Translator::Chat)
-    }
-
-    #[test]
-    fn feed_minimax_handles_split_open_and_close_think_tags_across_chunks() {
-        // Split closing tag `</thi` + `nk>hello` must not swallow reply into thinking.
-        let mut acc = minimax_acc();
-        for chunk in ["<think>reasoning</thi", "nk>hello"] {
-            acc.feed_minimax(chunk);
-        }
-        let finished = acc.finalize().unwrap();
-        assert_eq!(finished.message["reasoning_content"], json!("reasoning"));
-        assert_eq!(finished.message["content"], json!("hello"));
-
-        // Split opening tag `<thi` + `nk>thought</think>answer`.
-        let mut acc = minimax_acc();
-        for chunk in ["<thi", "nk>thought</think>answer"] {
-            acc.feed_minimax(chunk);
-        }
-        let finished = acc.finalize().unwrap();
-        assert_eq!(finished.message["reasoning_content"], json!("thought"));
-        assert_eq!(finished.message["content"], json!("answer"));
-
-        // Character-by-character split including UTF-8 prefix and false `<` angle bracket.
-        let mut acc = minimax_acc();
-        let full = "你好<x><think>深思</think>答案";
-        for ch in full.chars() {
-            let mut buf = [0u8; 4];
-            acc.feed_minimax(ch.encode_utf8(&mut buf));
-        }
-        let finished = acc.finalize().unwrap();
-        assert_eq!(finished.message["reasoning_content"], json!("深思"));
-        assert_eq!(finished.message["content"], json!("你好<x>答案"));
-    }
-
-    #[test]
-    fn feed_translated_trips_consecutive_parse_error_circuit_breaker() {
-        let mut acc = Accumulator::new(
-            "claude-opus-4",
-            "test-anth",
-            Translator::Anthropic(Box::default()),
-        );
-        for _ in 0..(MAX_CONSECUTIVE_PARSE_ERRORS - 1) {
-            assert!(!acc.feed_payload("not-json").unwrap());
-        }
-        let err = acc
-            .feed_payload("not-json")
-            .expect_err("10th consecutive parse error on translated stream must trip breaker");
-        assert!(matches!(err, Stop::Raise(_)));
-    }
-
-    #[test]
-    fn usage_and_gemini_saturating_math_and_tool_index_caps_do_not_overflow() {
-        // Extreme token counts saturate instead of panicking on i64 overflow.
-        let mut gemini = GeminiTranslator::default();
-        let ev = json!({
-            "usageMetadata": {
-                "promptTokenCount": i64::MAX,
-                "candidatesTokenCount": i64::MAX,
-                "thoughtsTokenCount": 100
-            }
-        });
-        let items = gemini.translate(ev.as_object().unwrap()).unwrap();
-        assert_eq!(items.len(), 1);
-
-        let anth_usage = json!({
-            "input_tokens": i64::MAX,
-            "output_tokens": 10,
-            "cache_creation_input_tokens": 100,
-            "cache_read_input_tokens": 200
-        });
-        let converted = usage::convert_anthropic_usage(anth_usage.as_object().unwrap()).unwrap();
-        assert_eq!(converted["prompt_tokens"], json!(i64::MAX));
-        assert_eq!(converted["total_tokens"], json!(i64::MAX));
-
-        // Gemini tool call index cap rejects calls beyond MAX_TOOL_CALL_INDEX.
-        let mut g_cap = GeminiTranslator::default();
-        for _ in 0..=MAX_TOOL_CALL_INDEX {
-            let call = json!({
-                "candidates": [{"content": {"parts": [{"functionCall": {"name": "ping", "args": {}}}]}}]
-            });
-            let _ = g_cap.translate(call.as_object().unwrap()).unwrap();
-        }
-        let over = json!({
-            "candidates": [{"content": {"parts": [{"functionCall": {"name": "ping", "args": {}}}]}}]
-        });
-        let over_items = g_cap.translate(over.as_object().unwrap()).unwrap();
-        assert!(matches!(
-            over_items.first(),
-            Some(Translated::Chunk(v)) if v.get("error").is_some()
-        ));
-
-        // Responses tool call index cap rejects calls beyond MAX_OUTPUT_INDEX.
-        let mut r_cap = ResponsesTranslator::default();
-        for i in 0..=MAX_TOOL_CALL_INDEX {
-            let ev = json!({
-                "type": "response.output_item.added",
-                "output_index": i,
-                "item": {
-                    "type": "function_call",
-                    "id": format!("fc_{i}"),
-                    "call_id": format!("call_{i}"),
-                    "name": "ping",
-                    "arguments": "{}"
-                }
-            });
-            let _ = r_cap.translate(ev.as_object().unwrap()).unwrap();
-        }
-        let over_r = json!({
-            "type": "response.output_item.added",
-            "item": {
-                "type": "function_call",
-                "id": "fc_over",
-                "call_id": "call_over",
-                "name": "ping",
-                "arguments": "{}"
-            }
-        });
-        let over_r_items = r_cap.translate(over_r.as_object().unwrap()).unwrap();
-        assert!(matches!(
-            over_r_items.first(),
-            Some(Translated::Chunk(v)) if v.get("error").is_some()
-        ));
-    }
-}
+#[path = "stream/stream_tests.rs"]
+mod tests;

@@ -88,6 +88,74 @@ pub(in crate::engine) fn count_gemini_archived_prefix_contents(messages: &[Arc<M
     breakpoint_contents.min(total_contents.saturating_sub(1))
 }
 
+/// Documented Google Gemini API explicit `cachedContents` default TTL (1 hour,
+/// `https://ai.google.dev/gemini-api/docs/caching`), used to bound negative
+/// deterministic-4xx memoization without unbounded growth or arbitrary knobs.
+pub(in crate::engine) const GEMINI_CACHED_CONTENT_DEFAULT_TTL: Duration = Duration::from_secs(3600);
+
+/// Deterministic HTTP 4xx rejection on `POST .../cachedContents` that should
+/// be memoized (excludes transient `408`/`429`, `401` auth refresh, and 5xx).
+pub(in crate::engine) fn is_deterministic_gemini_cache_rejection(status: u16) -> bool {
+    (400..500).contains(&status) && !matches!(status, 401 | 408 | 429)
+}
+
+/// Partitioned key isolating Gemini explicit `cachedContents` resources across
+/// owner, credential/account (or hashed secret when unattributed), endpoint
+/// base URL, wire model ID, and prompt-prefix SHA-256 key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GeminiCachePartitionKey {
+    pub owner_user_id: u64,
+    pub credential_scope_key: String,
+    pub base_url: String,
+    pub wire_model_id: String,
+    pub cache_key: String,
+}
+
+impl GeminiCachePartitionKey {
+    pub fn for_target(owner_user_id: u64, target: &WireEndpointTarget, cache_key: String) -> Self {
+        let cred_scope = target.credential_scope_key();
+        let credential_scope_key = if !cred_scope.is_empty() {
+            cred_scope
+        } else {
+            let secret = if !target.api_key.is_empty() {
+                target.api_key.as_str()
+            } else {
+                ""
+            };
+            let bearer = target.bearer_token();
+            let raw = if !secret.is_empty() {
+                secret
+            } else {
+                bearer.as_str()
+            };
+            if raw.is_empty() {
+                String::new()
+            } else {
+                use sha2::{Digest, Sha256};
+                let digest = hex::encode(Sha256::digest(raw.as_bytes()));
+                format!("keysha:{}", &digest[..16])
+            }
+        };
+        Self {
+            owner_user_id,
+            credential_scope_key,
+            base_url: target.base_url.trim_end_matches('/').to_owned(),
+            wire_model_id: target.wire_model_id.clone(),
+            cache_key,
+        }
+    }
+
+    fn legacy(base_url: &str, wire_model_id: &str, cache_key: &str) -> Self {
+        Self {
+            owner_user_id: 0,
+            credential_scope_key: String::new(),
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            wire_model_id: wire_model_id.to_owned(),
+            cache_key: cache_key.to_owned(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(in crate::engine) struct GeminiCachedEntry {
     pub(in crate::engine) name: String,
@@ -95,14 +163,14 @@ pub(in crate::engine) struct GeminiCachedEntry {
 }
 
 /// Process-local exact-expiration cache of active Gemini explicit
-/// `cachedContents` resources keyed by SHA-256 over `(model, systemInstruction,
-/// tools, archived_prefix)`, plus `(endpoint, model, prefix_key)` negative
-/// failure memoization so failing `POST cachedContents` calls never stall
-/// subsequent rounds synchronously.
+/// `cachedContents` resources partitioned by
+/// `(owner_user_id, credential_scope_key, base_url, wire_model_id, cache_key)`,
+/// plus TTL-bounded negative memoization strictly for deterministic 4xx
+/// rejections.
 pub struct GeminiExplicitCacheRegistry {
-    entries: Mutex<HashMap<String, GeminiCachedEntry>>,
-    failed_creates: Mutex<std::collections::HashSet<(String, String, String)>>,
-    in_flight: Mutex<std::collections::HashSet<(String, String, String)>>,
+    entries: Mutex<HashMap<GeminiCachePartitionKey, GeminiCachedEntry>>,
+    failed_creates: Mutex<HashMap<GeminiCachePartitionKey, SystemTime>>,
+    in_flight: Mutex<std::collections::HashSet<GeminiCachePartitionKey>>,
     allow_custom_host: bool,
 }
 
@@ -114,7 +182,7 @@ impl GeminiExplicitCacheRegistry {
         GLOBAL.get_or_init(|| {
             Arc::new(Self {
                 entries: Mutex::new(HashMap::new()),
-                failed_creates: Mutex::new(std::collections::HashSet::new()),
+                failed_creates: Mutex::new(HashMap::new()),
                 in_flight: Mutex::new(std::collections::HashSet::new()),
                 allow_custom_host: false,
             })
@@ -125,7 +193,7 @@ impl GeminiExplicitCacheRegistry {
     pub fn for_test() -> Arc<Self> {
         Arc::new(Self {
             entries: Mutex::new(HashMap::new()),
-            failed_creates: Mutex::new(std::collections::HashSet::new()),
+            failed_creates: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(std::collections::HashSet::new()),
             allow_custom_host: true,
         })
@@ -136,27 +204,54 @@ impl GeminiExplicitCacheRegistry {
     }
 
     pub fn is_create_failed(&self, endpoint: &str, model: &str, prefix_key: &str) -> bool {
-        self.failed_creates
+        let key = GeminiCachePartitionKey::legacy(endpoint, model, prefix_key);
+        self.is_create_failed_partitioned(&key, SystemTime::now())
+    }
+
+    pub fn is_create_failed_partitioned(
+        &self,
+        key: &GeminiCachePartitionKey,
+        now: SystemTime,
+    ) -> bool {
+        let mut failed = self
+            .failed_creates
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&(endpoint.to_owned(), model.to_owned(), prefix_key.to_owned()))
+            .unwrap_or_else(|e| e.into_inner());
+        match failed.get(key) {
+            Some(&expires_at) if now < expires_at => true,
+            Some(_) => {
+                failed.remove(key);
+                false
+            }
+            None => false,
+        }
     }
 
     pub fn record_create_failure(&self, endpoint: &str, model: &str, prefix_key: &str) {
-        self.failed_creates
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((endpoint.to_owned(), model.to_owned(), prefix_key.to_owned()));
+        let key = GeminiCachePartitionKey::legacy(endpoint, model, prefix_key);
+        self.record_create_failure_partitioned(key, SystemTime::now());
     }
 
-    pub(in crate::engine) fn try_begin_create(&self, key: &(String, String, String)) -> bool {
+    pub fn record_create_failure_partitioned(&self, key: GeminiCachePartitionKey, now: SystemTime) {
+        let mut failed = self
+            .failed_creates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        failed.retain(|_, exp| now < *exp);
+        failed.insert(key, now + GEMINI_CACHED_CONTENT_DEFAULT_TTL);
+    }
+
+    pub(in crate::engine) fn try_begin_create_partitioned(
+        &self,
+        key: &GeminiCachePartitionKey,
+    ) -> bool {
         self.in_flight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key.clone())
     }
 
-    pub(in crate::engine) fn finish_create(&self, key: &(String, String, String)) {
+    pub(in crate::engine) fn finish_create_partitioned(&self, key: &GeminiCachePartitionKey) {
         self.in_flight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -164,6 +259,14 @@ impl GeminiExplicitCacheRegistry {
     }
 
     pub fn get_live(&self, key: &str, now: SystemTime) -> Option<String> {
+        self.get_live_partitioned(&GeminiCachePartitionKey::legacy("", "", key), now)
+    }
+
+    pub fn get_live_partitioned(
+        &self,
+        key: &GeminiCachePartitionKey,
+        now: SystemTime,
+    ) -> Option<String> {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let entry = entries.get(key)?;
         if now < entry.expire_time {
@@ -175,6 +278,19 @@ impl GeminiExplicitCacheRegistry {
     }
 
     pub fn insert(&self, key: String, name: String, expire_time: SystemTime) {
+        self.insert_partitioned(
+            GeminiCachePartitionKey::legacy("", "", &key),
+            name,
+            expire_time,
+        );
+    }
+
+    pub fn insert_partitioned(
+        &self,
+        key: GeminiCachePartitionKey,
+        name: String,
+        expire_time: SystemTime,
+    ) {
         let now = SystemTime::now();
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|_, v| now < v.expire_time);
@@ -183,7 +299,19 @@ impl GeminiExplicitCacheRegistry {
 
     pub fn evict(&self, key: &str) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|k, _| k.cache_key != key);
+    }
+
+    pub fn evict_partitioned(&self, key: &GeminiCachePartitionKey) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.remove(key);
+    }
+
+    pub fn failed_creates_len(&self) -> usize {
+        self.failed_creates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     pub fn len(&self) -> usize {

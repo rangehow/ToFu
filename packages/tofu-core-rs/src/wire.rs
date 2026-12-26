@@ -1303,20 +1303,20 @@ fn to_gemini(mut body: Msg, owned_media: bool) -> Result<Msg> {
                         if !id.is_empty() {
                             fc["id"] = Value::String(id);
                         }
+                        let mut part = json!({"functionCall": fc});
                         if let Some(signature) = call_obj
                             .shift_remove("extra_content")
-                            .and_then(|mut extra| {
-                                extra.as_object_mut().and_then(|e| e.shift_remove("google"))
+                            .and_then(|mut e| {
+                                e.as_object_mut().and_then(|o| o.shift_remove("google"))
                             })
-                            .and_then(|mut google| {
-                                google
-                                    .as_object_mut()
-                                    .and_then(|g| g.shift_remove("thought_signature"))
+                            .and_then(|mut g| {
+                                g.as_object_mut()
+                                    .and_then(|o| o.shift_remove("thought_signature"))
                             })
                         {
-                            fc["thoughtSignature"] = signature;
+                            part["thoughtSignature"] = signature;
                         }
-                        parts.push(json!({"functionCall": fc}));
+                        parts.push(part);
                     }
                 }
                 if parts.is_empty() {

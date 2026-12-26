@@ -195,20 +195,41 @@ pub(in crate::engine) fn build_all_unavailable_outcome(
     owner_user_id: u64,
     now_ms: u64,
 ) -> Option<ProviderOutcome> {
-    if let Some(detail_json) =
-        build_all_open_error_detail(model, targets, cb, owner_user_id, now_ms)
-    {
-        return Some(ProviderOutcome::HttpError {
-            status: 429,
-            partial_text: String::new(),
-            detail: detail_json,
-        });
-    }
     if targets.is_empty() {
         return None;
     }
     use tofu_model_routing::resilience::{FailureClass, RouteAvailability};
     let authority = cb.authority();
+    let has_non_429_authority_block = targets.iter().any(|target| {
+        let route = target.to_route_identity(model, 0);
+        matches!(
+            authority.evaluate_route("", owner_user_id, &route, 0, now_ms),
+            RouteAvailability::Unavailable {
+                failure_class: Some(
+                    FailureClass::AuthInvalid
+                        | FailureClass::PermissionOrRegion
+                        | FailureClass::ModelUnsupported
+                        | FailureClass::TransportOrUpstream
+                        | FailureClass::EmptyOrMalformed
+                        | FailureClass::RequestInvalid
+                        | FailureClass::ContentPolicy
+                        | FailureClass::ContextOverflow
+                ),
+                ..
+            }
+        )
+    });
+    if !has_non_429_authority_block {
+        if let Some(detail_json) =
+            build_all_open_error_detail(model, targets, cb, owner_user_id, now_ms)
+        {
+            return Some(ProviderOutcome::HttpError {
+                status: 429,
+                partial_text: String::new(),
+                detail: detail_json,
+            });
+        }
+    }
     let mut sources = Vec::new();
     let mut best_status: Option<u16> = None;
     let mut best_class: Option<FailureClass> = None;
@@ -216,15 +237,25 @@ pub(in crate::engine) fn build_all_unavailable_outcome(
     let mut first_detail: Option<String> = None;
     for target in targets {
         let route = target.to_route_identity(model, 0);
-        let RouteAvailability::Unavailable {
-            failure_class,
-            earliest_wake_at_ms,
-            detail,
-            ..
-        } = authority.evaluate_route("", owner_user_id, &route, 0, now_ms)
-        else {
-            return None;
-        };
+        let (failure_class, earliest_wake_at_ms, detail) =
+            match authority.evaluate_route("", owner_user_id, &route, 0, now_ms) {
+                RouteAvailability::Unavailable {
+                    failure_class,
+                    earliest_wake_at_ms,
+                    detail,
+                    ..
+                } => (failure_class, earliest_wake_at_ms, detail),
+                _ => {
+                    let (reset_ms, _exact, is_quota, prev_detail) =
+                        cb.target_open_until_for_owner(owner_user_id, target)?;
+                    let class = if is_quota {
+                        Some(FailureClass::QuotaExhausted)
+                    } else {
+                        Some(FailureClass::RateLimitBurst)
+                    };
+                    (class, Some(reset_ms), prev_detail)
+                }
+            };
         let status = match failure_class {
             Some(FailureClass::QuotaExhausted | FailureClass::RateLimitBurst) => 429,
             Some(FailureClass::AuthInvalid) => 401,

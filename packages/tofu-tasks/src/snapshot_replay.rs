@@ -231,7 +231,9 @@ impl SnapshotRebuilder {
             let mut base = self.source_baselines.remove(&key).unwrap_or_default();
             let hdr = restore_lineage_core(trace, &mut base);
             let sources = base.items.clone();
-            self.source_baselines.insert(key, base);
+            if hdr.get("degraded") != Some(&Value::Bool(true)) {
+                self.source_baselines.insert(key, base);
+            }
             (hdr, sources)
         } else {
             let srcs = trace.get("sources").and_then(Value::as_array)?;
@@ -242,8 +244,12 @@ impl SnapshotRebuilder {
                 }
             }
             let sources = srcs.clone();
-            self.source_baselines
-                .insert(key, HashedBaseline::from_items(sources.clone()));
+            if hdr.get("degraded") == Some(&Value::Bool(true)) {
+                self.source_baselines.remove(&key);
+            } else {
+                self.source_baselines
+                    .insert(key, HashedBaseline::from_items(sources.clone()));
+            }
             (hdr, sources)
         };
         header.insert("sources".into(), Value::Array(sources));
@@ -921,5 +927,65 @@ mod tests {
             );
             assert_eq!(rebuilt["messages"].as_array().unwrap().len(), 1);
         }
+    }
+
+    #[test]
+    fn degraded_context_lineage_delta_keeps_source_baseline_cleared() {
+        let mut rebuilder = SnapshotRebuilder::default();
+        let initial = json!({
+            "turn": "t-lin",
+            "contextLineage": {
+                "stage": "compile",
+                "sources": [{"id": "s1", "kind": "system"}]
+            }
+        });
+        let first = rebuilder
+            .rebuild(WIRE_PROJECTION_TYPE, initial.as_object().unwrap())
+            .expect("initial lineage");
+        assert!(first["contextLineage"].get("degraded").is_none());
+
+        // Malformed delta (wrong prefixHash) must degrade AND keep source_baselines cleared.
+        let bad_delta = json!({
+            "turn": "t-lin",
+            "contextLineage": {
+                "stage": "compile",
+                "sourceDeltaVersion": 1,
+                "prefixLen": 1,
+                "prefixHash": "0000000000000000",
+                "sourceCount": 2,
+                "newSources": [{"id": "poison", "kind": "injected"}]
+            }
+        });
+        let degraded = rebuilder
+            .rebuild(WIRE_PROJECTION_TYPE, bad_delta.as_object().unwrap())
+            .expect("degraded lineage");
+        assert_eq!(degraded["contextLineage"]["degraded"], json!(true));
+
+        // A subsequent delta referencing prefixLen=2 against the poisoned baseline
+        // must fail cleanly as missing baseline rather than accepting the poison.
+        let poisoned_items = vec![
+            json!({"id": "s1", "kind": "system"}),
+            json!({"id": "poison", "kind": "injected"}),
+        ];
+        let poisoned_hash = short_list_prefix_hash(&poisoned_items, 2);
+        let follow_up = json!({
+            "turn": "t-lin",
+            "contextLineage": {
+                "stage": "compile",
+                "sourceDeltaVersion": 1,
+                "prefixLen": 2,
+                "prefixHash": poisoned_hash,
+                "sourceCount": 3,
+                "newSources": [{"id": "s3", "kind": "user"}]
+            }
+        });
+        let second = rebuilder
+            .rebuild(WIRE_PROJECTION_TYPE, follow_up.as_object().unwrap())
+            .expect("follow-up lineage");
+        assert_eq!(second["contextLineage"]["degraded"], json!(true));
+        assert_eq!(
+            second["contextLineage"]["degradedReason"],
+            json!("context source baseline missing or invalid")
+        );
     }
 }

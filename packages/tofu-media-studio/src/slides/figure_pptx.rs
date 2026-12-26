@@ -179,18 +179,44 @@ pub fn scene_to_pptd_elements(
         }
     };
 
-    for (idx, el) in raw_elements.iter().enumerate() {
-        let kind = el["kind"].as_str().unwrap_or("");
+    let element_id = |idx: usize, el: &Value| {
         let base_id = el["id"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("el_{}", idx + 1));
-        let eid = if id_prefix.is_empty() {
+        if id_prefix.is_empty() {
             base_id
         } else {
             format!("{id_prefix}-{base_id}")
+        }
+    };
+    // Raw scenes can bypass VisualElement deserialization. Check before
+    // writing any assets: PPTD rich sub/sup runs are not Office Math.
+    let marker = |v: &Value| v.as_str().is_some_and(|s| s.contains("{{MATH:"));
+    let row = |v: &Value| v.as_array().is_some_and(|cells| cells.iter().any(marker));
+    for (idx, el) in raw_elements.iter().enumerate() {
+        let unsupported = match el["kind"].as_str() {
+            Some("math_text" | "MathText") => true,
+            Some("text") => marker(&el["text"]),
+            Some("table") => {
+                row(&el["headers"])
+                    || el["rows"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(row))
+            }
+            _ => false,
         };
+        if unsupported {
+            return Err(RpcError::value_error(format!(
+                "Figure math not converted for {}: editable Office Math is unsupported",
+                element_id(idx, el)
+            )));
+        }
+    }
+    for (idx, el) in raw_elements.iter().enumerate() {
+        let kind = el["kind"].as_str().unwrap_or("");
+        let eid = element_id(idx, el);
 
         match kind {
             "shape" => {
@@ -362,6 +388,9 @@ pub fn scene_to_pptd_elements(
                         "lineHeight": line_height
                     }
                 });
+                if el["rotation"].is_number() {
+                    obj["rotation"] = el["rotation"].clone();
+                }
                 if let Some(reg) = el.get("region").and_then(Value::as_str) {
                     obj["region"] = json!(reg);
                 }
@@ -877,6 +906,98 @@ mod tests {
     use super::*;
 
     #[test]
+    fn figure_export_rejects_math_without_writing_assets() {
+        let dir = std::env::temp_dir().join(format!("tofu-figure-refuse-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let scene = json!({"width_pt":200,"height_pt":100,"elements":[
+            {"kind":"image", "bounds_pt":[0,0,40,40], "data_uri":format!("data:image/svg+xml;base64,{}", STANDARD.encode(r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#))},
+            {"kind":"text", "bounds_pt":[0,40,100,24], "text":"{{MATH:x}}"}
+        ]});
+        let pptx = dir.join("fig.pptx");
+        let sidecar = dir.join("fig.pptd.json");
+        for side in [None, Some(sidecar.as_path())] {
+            let err = export_figure_scene_to_pptx(&scene, &pptx, side, 1.0, None).unwrap_err();
+            assert!(err.message.contains("not converted"));
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn figure_math_preserves_editable_rich_scripts_and_plain_unicode() {
+        use crate::slides::ooxml;
+        let dir = std::env::temp_dir().join(format!("tofu-rich-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let pptx = dir.join("fig.pptx");
+        let sidecar = dir.join("fig.pptd.json");
+        let rich = "α<sub>i</sub> + β<sup>2</sup>";
+        let plain = "plain_1 中文 Δ ≤ Ω²";
+        let scene = json!({"width_pt":200,"height_pt":100,"elements":[
+            {"kind":"text","bounds_pt":[0,0,180,24],"text":rich},
+            {"kind":"text","bounds_pt":[0,30,180,24],"text":plain}
+        ]});
+        export_figure_scene_to_pptx(&scene, &pptx, Some(&sidecar), 1., None).unwrap();
+        let (els, _) = embed_pptd_figure_into_slide(
+            &sidecar,
+            [0., 0., 200., 100.],
+            "fig",
+            false,
+            &mut HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(els[0]["content"]["text"], rich);
+        assert_eq!(els[1]["content"]["text"], plain);
+        let bytes = std::fs::read(pptx).unwrap();
+        let entries = ooxml::parse_zip_directory(&bytes).unwrap();
+        let slide = entries
+            .iter()
+            .find(|e| e.name == "ppt/slides/slide1.xml")
+            .unwrap();
+        let xml = String::from_utf8(
+            ooxml::read_zip_entry(&bytes, slide, slide.uncompressed_size).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        for expected in [
+            plain,
+            "α",
+            "β",
+            r#"baseline="-25000""#,
+            r#"baseline="30000""#,
+            "<a:t>i</a:t>",
+            "<a:t>2</a:t>",
+        ] {
+            assert!(xml.contains(expected), "missing {expected}: {xml}");
+        }
+        assert!(!xml.contains("<p:pic>") && !xml.contains("&lt;sub"));
+    }
+
+    #[test]
+    fn figure_math_refuses_unconverted_nodes_and_markers() {
+        for element in [
+            json!({"kind":"math_text", "latex":r"\alpha_i^2"}),
+            json!({"kind":"MathText", "latex":r"\alpha_i^2"}),
+            json!({"kind":"text", "text":r"Loss {{MATH:\alpha_i^2}}"}),
+            json!({"kind":"table", "headers":["{{MATH:x}}"], "rows":[["1"]]}),
+            json!({"kind":"table", "rows":[["{{MATH:x}}"]]}),
+        ] {
+            let mut scene = json!({"width_pt":200,"height_pt":100,"elements":[element]});
+            scene["elements"][0]["bounds_pt"] = json!([0, 0, 100, 24]);
+            let err = scene_to_pptd_elements(
+                &scene,
+                [0., 0., 200., 100.],
+                "fig",
+                false,
+                &std::env::temp_dir(),
+                "media",
+                &mut HashMap::new(),
+            )
+            .unwrap_err();
+            assert!(err.message.contains("fig-el_1") && err.message.contains("not converted"));
+        }
+    }
+
+    #[test]
     fn embedded_image_uris_are_not_dropped_or_misclassified() {
         let dir = std::env::temp_dir().join(format!("tofu-images-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1050,5 +1171,80 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_label_styles_survive_figure_export() {
+        use crate::slides::ooxml::{
+            clark, parse_xml_strict, parse_zip_directory, read_zip_entry, NS_A, NS_P,
+        };
+        let dir = std::env::temp_dir().join(format!("tofu-labels-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pptx = dir.join("labels.pptx");
+        let pptd = dir.join("labels.pptd.json");
+        let scene = json!({"width_pt":400, "height_pt":320, "elements":[
+            {"kind":"text","id":"base","text":"Default","bounds_pt":[40,20,120,30]},
+            {"kind":"text","id":"flat","text":"Flat","bounds_pt":[40,90,120,30],"font_family":"Georgia","font_size_pt":13.25,"rotation":0},
+            {"kind":"text","id":"up","text":"Up","bounds_pt":[40,170,120,30],"font_family":"Courier New","font_size_pt":16.5,"rotation":-30},
+            {"kind":"text","id":"down","text":"Down","bounds_pt":[40,250,120,30],"font_family":"Cambria","font_size_pt":11.75,"rotation":22.5}
+        ]});
+        export_figure_scene_to_pptx(&scene, &pptx, Some(&pptd), 1.0, None).unwrap();
+        let deck: Value = serde_json::from_slice(&std::fs::read(pptd).unwrap()).unwrap();
+        let bytes = std::fs::read(pptx).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let entry = parse_zip_directory(&bytes)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "ppt/slides/slide1.xml")
+            .unwrap();
+        let slide =
+            parse_xml_strict(&read_zip_entry(&bytes, &entry, entry.uncompressed_size).unwrap())
+                .unwrap();
+        let shapes = slide.findall_path(&[
+            &clark(NS_P, "cSld"),
+            &clark(NS_P, "spTree"),
+            &clark(NS_P, "sp"),
+        ]);
+        let labels = deck["pages"][0]["elements"].as_array().unwrap();
+        assert_eq!(labels.len(), 4);
+        assert_eq!(shapes.len(), 4);
+        let mut angles = Vec::new();
+        for (i, source) in scene["elements"].as_array().unwrap().iter().enumerate() {
+            let content = &labels[i]["content"];
+            let node = |name| shapes[i].find_descendant(&clark(NS_A, name)).unwrap();
+            let family = source["font_family"].as_str().unwrap_or("Inter");
+            let size = source["font_size_pt"].as_f64().unwrap_or(8.0);
+            assert_eq!(content["text"], source["text"]);
+            assert_eq!(node("t").text, source["text"]);
+            assert_eq!(content["fontSize"], size);
+            assert_eq!(
+                node("rPr").get_attr("sz").unwrap(),
+                format!("{:.0}", size * 100.0)
+            );
+            for script in ["latin", "ea"] {
+                assert_eq!(content["fontFamily"][script], family);
+                assert_eq!(node(script).get_attr("typeface"), Some(family));
+            }
+            angles.push((labels[i]["rotation"].as_f64(), node("xfrm").get_attr("rot")));
+        }
+        assert_eq!(
+            angles,
+            [
+                (None, None),
+                (Some(0.0), None),
+                (Some(-30.0), Some("-1800000")),
+                (Some(22.5), Some("1350000"))
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_label_rotation_roundtrips_through_visual_scene() {
+        let input = json!({"width_pt":300,"height_pt":200,"elements":[{"kind":"text","id":"axis","text":"Axis","bounds_pt":[60,60,100,30],"color_hex":"#111111","font_family":"Georgia","font_size_pt":12.5,"rotation":-90.0}]});
+        let scene: tofu_visual::scene::VisualScene = serde_json::from_value(input).unwrap();
+        assert_eq!(
+            serde_json::to_value(scene).unwrap()["elements"][0]["rotation"],
+            -90.0
+        );
     }
 }

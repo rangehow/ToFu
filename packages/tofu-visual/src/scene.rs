@@ -194,6 +194,9 @@ pub enum VisualElement {
         bounds_pt: [f64; 4],
         text: String,
         font_family: String,
+        /// Clockwise degrees about the center of the unrotated text bounds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotation: Option<f64>,
         font_size_pt: f64,
         #[serde(default)]
         bold: bool,
@@ -878,6 +881,7 @@ mod tests {
                     bounds_pt: [24.0, 32.0, 160.0, 20.0],
                     text: "Encoder".into(),
                     font_family: "Inter".into(),
+                    rotation: None,
                     font_size_pt: 9.0,
                     bold: true,
                     italic: false,

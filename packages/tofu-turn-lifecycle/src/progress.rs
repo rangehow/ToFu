@@ -12,7 +12,7 @@ use crate::text::{collapse_ws, is_truthy, py_json_dumps, py_repr_str, sha256_hex
 
 const PLAN_STATUSES: &[&str] = &["pending", "in_progress", "completed"];
 const REASON_STATUSES: &[&str] = &["pending", "cancelled"];
-const OPEN_TASK_STATUSES: &[&str] = &["pending", "in_progress"];
+pub(crate) const OPEN_TASK_STATUSES: &[&str] = &["pending", "in_progress"];
 // These phases cannot sustain a live dispatch or dependency wait. An orphaned
 // assignment can resume, so only the current read treats it as inactive.
 const DEAD_DEPENDENCY_PHASES: &[&str] = &[
@@ -145,12 +145,22 @@ pub fn blocker_problem(blocker: &Value, blocker_payloads: &Map<String, Value>) -
 }
 
 pub fn generic_action(action: &str) -> bool {
-    let lower = action.to_lowercase();
+    let trimmed = action.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed
+        .chars()
+        .any(|c| !c.is_ascii() && c.is_alphanumeric())
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
     let words: Vec<&str> = re_ascii_words()
         .find_iter(&lower)
         .map(|m| m.as_str())
         .collect();
-    !words.is_empty() && words.iter().all(|w| NON_ACTION_WORDS.contains(w))
+    words.is_empty() || words.iter().all(|w| NON_ACTION_WORDS.contains(w))
 }
 
 pub fn task_is_limit(task: &Value) -> bool {
@@ -1669,20 +1679,12 @@ pub fn board_from_update_with_orphans(
                         updated.insert(k.clone(), v.clone());
                     }
                     let status_changed = updated.get("status") != old.get("status");
-                    if updated.get("reason").is_some_and(Value::is_null)
-                        || (!ch.contains_key("reason") && status_changed)
-                    {
-                        updated.remove("reason");
-                    }
-                    if updated.get("blocker").is_some_and(Value::is_null)
-                        || (!ch.contains_key("blocker") && status_changed)
-                    {
-                        updated.remove("blocker");
-                    }
-                    if updated.get("evidence").is_some_and(Value::is_null)
-                        || (!ch.contains_key("evidence") && status_changed)
-                    {
-                        updated.remove("evidence");
+                    for field in STATUS_CLEARED_FIELDS {
+                        if updated.get(*field).is_some_and(Value::is_null)
+                            || (!ch.contains_key(*field) && status_changed)
+                        {
+                            updated.remove(*field);
+                        }
                     }
                     tasks[*idx] = Value::Object(updated);
                 }
@@ -1995,6 +1997,23 @@ pub fn board_from_plan(
     todos: &[Value],
     explanation: &str,
 ) -> Result<Option<Value>, RpcError> {
+    board_from_plan_inner(previous, todos, explanation, true)
+}
+
+pub(crate) fn board_from_plan_for_replay(
+    previous: &Value,
+    todos: &[Value],
+    explanation: &str,
+) -> Result<Option<Value>, RpcError> {
+    board_from_plan_inner(previous, todos, explanation, false)
+}
+
+fn board_from_plan_inner(
+    previous: &Value,
+    todos: &[Value],
+    explanation: &str,
+    enforce_completion_evidence: bool,
+) -> Result<Option<Value>, RpcError> {
     let mut notes: HashMap<(String, String), &Value> = HashMap::new();
     let mut dues: HashMap<String, Value> = HashMap::new();
     if let Some(prev_tasks) = previous.get("tasks").and_then(Value::as_array) {
@@ -2040,12 +2059,20 @@ pub fn board_from_plan(
                 }
             }
         }
+        for field in ["evidence", "reason"] {
+            if let Some(val) = item.get(field).filter(|v| !v.is_null()) {
+                task.insert(field.to_owned(), val.clone());
+            }
+        }
         if let Some(due) = dues.get(title) {
             task.insert("due".to_owned(), due.clone());
         }
         tasks.push(Value::Object(task));
     }
     validate_open_rows_retained(previous, &tasks, true, &[])?;
+    if enforce_completion_evidence {
+        validate_completion_evidence(previous, &tasks)?;
+    }
     if !previous.is_null() {
         let summary = previous.get("summary").cloned().unwrap_or(Value::Null);
         return Ok(Some(json!({"summary": summary, "tasks": tasks})));
@@ -2197,191 +2224,10 @@ pub fn attach_board_translation_pure(
 
 // ── coordinator_board_rebase pure logic ─────────────────────────────────
 
-pub fn check_replacement_removals(snapshot: &Value, request: &Value) -> Result<(), RpcError> {
-    let mut before: HashMap<&str, i64> = HashMap::new();
-    if let Some(tasks) = snapshot
-        .get("board")
-        .and_then(|b| b.get("tasks"))
-        .and_then(Value::as_array)
-    {
-        for row in tasks {
-            if let Some(t) = row.get("title").and_then(Value::as_str) {
-                *before.entry(t).or_insert(0) += 1;
-            }
-        }
-    }
-    let mut after: HashMap<&str, i64> = HashMap::new();
-    if let Some(tasks) = request.get("tasks").and_then(Value::as_array) {
-        for row in tasks {
-            if let Some(t) = row.get("title").and_then(Value::as_str) {
-                *after.entry(t).or_insert(0) += 1;
-            }
-        }
-    }
-    let mut removed: HashMap<&str, i64> = HashMap::new();
-    for (t, count) in before {
-        let rem = count - after.get(t).copied().unwrap_or(0);
-        if rem > 0 {
-            removed.insert(t, rem);
-        }
-    }
-    let mut named: HashMap<&str, i64> = HashMap::new();
-    if let Some(arr) = request.get("remove_titles").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(t) = item.as_str() {
-                *named.entry(t).or_insert(0) += 1;
-            }
-        }
-    }
-    if removed != named {
-        return Err(crate::error::value(
-            "For a complete replacement, explicitly list every omitted task title in remove_titles (repeat duplicate titles), or keep those tasks on the board.",
-        ));
-    }
-    Ok(())
-}
-
-pub fn check_checklist_removals(snapshot: &Value, todos: &[Value]) -> Result<(), RpcError> {
-    let mut active: HashMap<&str, i64> = HashMap::new();
-    if let Some(tasks) = snapshot
-        .get("board")
-        .and_then(|b| b.get("tasks"))
-        .and_then(Value::as_array)
-    {
-        for row in tasks {
-            if row.get("status").and_then(Value::as_str) != Some("cancelled") {
-                if let Some(t) = row.get("title").and_then(Value::as_str) {
-                    *active.entry(t).or_insert(0) += 1;
-                }
-            }
-        }
-    }
-    let mut retained: HashMap<&str, i64> = HashMap::new();
-    for row in todos {
-        if let Some(c) = row.get("content").and_then(Value::as_str) {
-            *retained.entry(c).or_insert(0) += 1;
-        }
-    }
-    for (t, count) in active {
-        if count > retained.get(t).copied().unwrap_or(0) {
-            return Err(crate::error::value(
-                "The checklist would remove board tasks. Keep them, or explicitly remove them with update_task_progress after reading the complete board.",
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn find_unique_task<'a>(board: &'a Value, title: &str) -> Result<Option<&'a Value>, RpcError> {
-    let matches: Vec<&Value> = board
-        .get("tasks")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter(|t| t.get("title").and_then(Value::as_str) == Some(title))
-                .collect()
-        })
-        .unwrap_or_default();
-    if matches.len() > 1 {
-        return Err(crate::error::value(format!(
-            "ambiguous open-row task update(s) {}: an update cannot tell which same-title or renamed row is being edited, so an open row could be lost; keep the open row unchanged and give each duplicate a distinct title in a complete replacement (a renamed open row keeps its fields and has exactly one matching new title; list the old title in remove_titles), then edit or close it by exact title; terminal rows need completed with evidence (or `verified-free: <reason>`) or cancelled with a non-empty reason before prune or remove",
-            py_repr_str(title)
-        )));
-    }
-    Ok(matches.first().copied())
-}
-
-// remove_titles consumes occurrences in board order. Compare that order within
-// each requested title so unrelated board edits cannot block cleanup.
-fn removal_rows<'a>(board: &'a Value, titles: &HashSet<&str>) -> HashMap<&'a str, Vec<&'a Value>> {
-    let mut rows = HashMap::<_, Vec<_>>::new();
-    let Some(tasks) = board.get("tasks").and_then(Value::as_array) else {
-        return rows;
-    };
-    for task in tasks {
-        let Some(title) = task.get("title").and_then(Value::as_str) else {
-            continue;
-        };
-        if titles.contains(title) {
-            rows.entry(title).or_default().push(task);
-        }
-    }
-    rows
-}
-
-enum Desired<'a> {
-    NoIntent,
-    Missing,
-    Value(&'a Value),
-}
-
-fn field_changed(before: &Value, current: &Value, field: &str, desired: Desired<'_>) -> bool {
-    let old = before.get(field);
-    let new = current.get(field);
-    if old == new {
-        return false;
-    }
-    match desired {
-        Desired::NoIntent => true,
-        Desired::Missing => new.is_some(),
-        Desired::Value(v) => new != Some(v),
-    }
-}
-
-pub fn check_board_patch_conflict(
-    before: &Value,
-    current: &Value,
-    request: &Value,
-) -> Result<(), RpcError> {
-    if let Some(summary) = request.get("summary") {
-        if field_changed(before, current, "summary", Desired::Value(summary)) {
-            return Err(crate::error::task_board_changed("TaskBoardChanged"));
-        }
-    }
-    if let Some(changes) = request.get("changes").and_then(Value::as_array) {
-        for change in changes {
-            let Some(ch) = change.as_object() else {
-                continue;
-            };
-            let title = ch.get("title").and_then(Value::as_str).unwrap_or("");
-            let old = find_unique_task(before, title)?;
-            let new = find_unique_task(current, title)?;
-            if old.is_none() != new.is_none() {
-                return Err(crate::error::task_board_changed("TaskBoardChanged"));
-            }
-            let (Some(old_t), Some(new_t)) = (old, new) else {
-                continue;
-            };
-            let mut fields: HashSet<&str> = ch
-                .keys()
-                .map(String::as_str)
-                .filter(|&k| k != "title")
-                .collect();
-            fields.insert("status");
-            if ch.contains_key("status") {
-                fields.insert("reason");
-                fields.insert("blocker");
-            }
-            for field in fields {
-                let desired = match ch.get(field) {
-                    None => Desired::NoIntent,
-                    Some(Value::Null) if matches!(field, "reason" | "blocker") => Desired::Missing,
-                    Some(v) => Desired::Value(v),
-                };
-                if field_changed(old_t, new_t, field, desired) {
-                    return Err(crate::error::task_board_changed("TaskBoardChanged"));
-                }
-            }
-        }
-    }
-    if let Some(removals) = request.get("remove_titles").and_then(Value::as_array) {
-        let titles: HashSet<_> = removals.iter().filter_map(Value::as_str).collect();
-        if !titles.is_empty() && removal_rows(before, &titles) != removal_rows(current, &titles) {
-            return Err(crate::error::task_board_changed("TaskBoardChanged"));
-        }
-    }
-    Ok(())
-}
+pub use crate::board_patch::{
+    check_board_patch_conflict, check_checklist_removals, check_replacement_removals,
+    STATUS_CLEARED_FIELDS,
+};
 
 #[cfg(test)]
 mod tests {

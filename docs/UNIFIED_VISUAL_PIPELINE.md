@@ -42,6 +42,7 @@ execution, explicit tenant/user identity):
    - `math.rs`: batched Computer Modern `latex` + `dvisvgm --no-fonts --exact-bbox` SVG engine (`{{MATH:...}}`).
    - `icons.rs` & `icons_extended.rs`: single source of truth for all 304+ curated 24x24 flat duotone icons + legacy `fas:*` aliases (`{{ICON:<name>:<tone|#hex>:<px>}}`).
    - `scene.rs`: unified `VisualScene` IR with native `Table`, semantic `PaletteTokens` (`$bg`/`$ink`/`$primary`/`$accent`/`$hairline`), `data-region` metadata, and WCAG 2.1 contrast math.
+   - Plain figure labels carry `font_family`, `font_size_pt`, and optional `rotation` (clockwise degrees about the center of the unrotated bounds). At unit scale the raw JSON export defaults missing font fields to Inter 8 pt and retains the 4.5 pt minimum. PPTD preserves explicit zero rotation; DrawingML omits zero and encodes other angles in 1/60,000 degrees. The bridge does not infer angles from bounding boxes.
    - `dom_qa.rs`: merged deterministic DOM layout audit (`DomQaPolicy::paper_figure` vs `DomQaPolicy::slide_page`) covering ink collisions, WCAG 2.1 contrast, SVG arrow CTM anchoring, pastel/accent restraint, and real measured whitespace/panel/font telemetry.
    - `grounding.rs`: `ExactDecimal` deterministic numeric provenance (`[0,1]` ↔ `%` scaling) and `audit_no_dropped_numbers` anti-drop guard.
    - `region_patch.rs`: semantic `data-region` extractor/patcher + deterministic zero-LLM CSS auto-repair.
@@ -49,6 +50,7 @@ execution, explicit tenant/user identity):
    - `jury.rs`: shared `VisualJuryPolicy`, `VisualJudgeVerdict`, `VisualConsensus`, monotonic acceptance comparator, and Dual-Channel prompt builders.
 3. **Lossless Vector Bridge & Freeform Slide Diagrams (`packages/tofu-media-studio/src/slides/`)**:
    - `figure_pptx.rs`: maps `VisualScene` `Table` → native OOXML `<a:tbl>`, preserves semantic `PaletteTokens` + `data-region` groups, and provides `embed_pptd_figure_into_slide` (Paper-to-Slide Bridge with automatic light→dark theme-token remapping and region `motion.reveal`).
+   - Figure text supports Unicode and PPTD rich `<sub>`/`<sup>` as editable DrawingML runs, not Office Math equations. Pre-rendered SVG math remains an image. Raw `math_text`/`MathText` nodes and unresolved `{{MATH:` markers in scene text or table cells stop conversion with the element ID before asset writes, rather than silently dropping equations or publishing source markup.
    - `render_html.rs`: wired to `tofu_visual::icons` (304+ duotone icons) and `tofu_visual::math` (`{{MATH:...}}`).
    - `deck_composer/visual_qa.rs` + `layouts.rs` + `mod.rs`: adds `html_diagram` and `figure_embed` semantic layouts (16 layouts total) and wires single-pass CDP `layout_qa` + deterministic zero-LLM auto-repair (`line_break_repairs` + `relayout_repairs`) + `ExactDecimal` grounding into `produce_slides` and `slides_qa`.
 4. **Shared Multi-Model Vision Runtime & Autonomous Workshops (`packages/tofu-core-rs/src/engine/tools/`)**:

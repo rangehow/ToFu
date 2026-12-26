@@ -397,6 +397,14 @@ pub struct StdioAdapterConfig {
 
 type PendingMap = Arc<Mutex<HashMap<i64, mpsc::Sender<Result<Value, RpcError>>>>>;
 
+enum CallbackWork {
+    Health(Health),
+    Events {
+        req_id: Option<Value>,
+        params: Value,
+    },
+}
+
 /// Bidirectional JSON-RPC 2.0 host for one out-of-process `channel_protocol_v1` adapter.
 pub struct StdioAdapterHost {
     channel: String,
@@ -409,6 +417,8 @@ pub struct StdioAdapterHost {
     child: Mutex<Option<Child>>,
     reader_thread: Mutex<Option<JoinHandle<()>>>,
     reader_thread_id: ThreadId,
+    callback_thread: Mutex<Option<JoinHandle<()>>>,
+    callback_thread_id: Option<ThreadId>,
 }
 
 impl StdioAdapterHost {
@@ -420,9 +430,17 @@ impl StdioAdapterHost {
     ) -> Result<Self, RpcError> {
         let mut cmd = Command::new(&config.program);
         cmd.args(&config.args)
+            .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        // Forward only minimal non-secret OS runtime variables so parent server
+        // credentials never leak into out-of-process adapter child environments.
+        for key in ["PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "TERM"] {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
         for (k, v) in &config.secret_env {
             cmd.env(k, v);
         }
@@ -446,12 +464,29 @@ impl StdioAdapterHost {
         let stdin = Arc::new(Mutex::new(Some(child_stdin)));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
 
+        let (cb_tx, cb_rx) = mpsc::channel::<CallbackWork>();
+        let cb_stdin = Arc::clone(&stdin);
+        let cb_callbacks = Arc::clone(&callbacks);
+        let callback_thread = thread::Builder::new()
+            .name(format!("tofu-chan-proto-cb-{}", config.channel))
+            .spawn(move || {
+                run_callback_worker(cb_rx, cb_stdin, cb_callbacks);
+            })
+            .map_err(|err| {
+                RpcError::protocol(
+                    -32603,
+                    format!("Failed to start protocol callback thread: {err}"),
+                    None,
+                )
+            })?;
+        let callback_thread_id = Some(callback_thread.thread().id());
+
         let reader_stdin = Arc::clone(&stdin);
         let reader_pending = Arc::clone(&pending);
         let reader_thread = thread::Builder::new()
             .name(format!("tofu-chan-proto-{}", config.channel))
             .spawn(move || {
-                run_stdout_reader(child_stdout, reader_stdin, reader_pending, callbacks);
+                run_stdout_reader_with_tx(child_stdout, reader_stdin, reader_pending, cb_tx);
             })
             .map_err(|err| {
                 RpcError::protocol(
@@ -503,6 +538,8 @@ impl StdioAdapterHost {
             child: Mutex::new(child_guard.into_inner()),
             reader_thread: Mutex::new(Some(reader_thread)),
             reader_thread_id,
+            callback_thread: Mutex::new(Some(callback_thread)),
+            callback_thread_id,
         };
 
         let offered = supported_versions();
@@ -658,10 +695,11 @@ impl StdioAdapterHost {
     }
 
     pub fn shutdown(&self) {
-        let on_reader = thread::current().id() == self.reader_thread_id;
+        let cur = thread::current().id();
+        let on_internal = cur == self.reader_thread_id || self.callback_thread_id == Some(cur);
         if let Ok((id, rx)) = self.send_request("shutdown", json!({})) {
-            // Skip waiting on the reader thread because it delivers replies itself.
-            if on_reader || rx.recv_timeout(SHUTDOWN_WAIT).is_err() {
+            // Skip waiting when called from the reader or callback thread to avoid blocking teardown.
+            if on_internal || rx.recv_timeout(SHUTDOWN_WAIT).is_err() {
                 self.pending
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -674,7 +712,7 @@ impl StdioAdapterHost {
     fn teardown(&self) {
         // Recover from poisoned mutexes so teardown never leaks the child or
         // leaves pending callers stranded. Release each guard before blocking
-        // on child reaping or joining the reader thread.
+        // on child reaping or joining internal threads.
         let stdin = self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
         drop(stdin);
         let child = self.child.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -685,13 +723,24 @@ impl StdioAdapterHost {
             &self.pending,
             &RpcError::protocol(-32004, "Adapter host shut down before answering", None),
         );
+        let cur = thread::current().id();
         let handle = self
             .reader_thread
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
         if let Some(handle) = handle {
-            if handle.thread().id() != thread::current().id() {
+            if handle.thread().id() != cur {
+                let _ = handle.join();
+            }
+        }
+        let cb_handle = self
+            .callback_thread
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(handle) = cb_handle {
+            if handle.thread().id() != cur {
                 let _ = handle.join();
             }
         }
@@ -723,6 +772,13 @@ impl StdioAdapterHost {
     }
 
     fn call_raw(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        if thread::current().id() == self.reader_thread_id {
+            return Err(RpcError::protocol(
+                -32603,
+                format!("Re-entrant adapter RPC '{method}' from stdout reader thread is forbidden"),
+                None,
+            ));
+        }
         // Normal requests carry no timeout per contracts/channel_protocol_v1.schema.json.
         let (_, rx) = self.send_request(method, params)?;
         rx.recv().map_err(|_| {
@@ -907,11 +963,72 @@ impl Drop for ReaderShutdownGuard<'_> {
     }
 }
 
+fn run_callback_worker(
+    cb_rx: mpsc::Receiver<CallbackWork>,
+    cb_stdin: Arc<Mutex<Option<ChildStdin>>>,
+    cb_callbacks: Arc<dyn ProtocolCallbacks>,
+) {
+    for work in cb_rx {
+        match work {
+            CallbackWork::Health(health) => cb_callbacks.on_health(health),
+            CallbackWork::Events { req_id, params } => {
+                let response = match serde_json::from_value::<EventBatch>(params) {
+                    Ok(batch) => match cb_callbacks.on_events(batch) {
+                        Ok(ack) => json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": ack,
+                        }),
+                        Err(err) => json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32004,
+                                "message": err.message,
+                            }
+                        }),
+                    },
+                    Err(err) => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32602,
+                            "message": format!("Invalid EventBatch: {err}"),
+                        }
+                    }),
+                };
+                if req_id.is_some() {
+                    let _ = write_json_line(&cb_stdin, &response);
+                }
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn run_stdout_reader<R: Read>(
     stdout: R,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     pending: PendingMap,
     callbacks: Arc<dyn ProtocolCallbacks>,
+) {
+    let (cb_tx, cb_rx) = mpsc::channel::<CallbackWork>();
+    let cb_stdin = Arc::clone(&stdin);
+    let cb_worker = thread::Builder::new()
+        .name("tofu-chan-proto-cb".into())
+        .spawn(move || run_callback_worker(cb_rx, cb_stdin, callbacks))
+        .ok();
+    run_stdout_reader_with_tx(stdout, stdin, pending, cb_tx);
+    if let Some(handle) = cb_worker {
+        let _ = handle.join();
+    }
+}
+
+fn run_stdout_reader_with_tx<R: Read>(
+    stdout: R,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    pending: PendingMap,
+    cb_tx: mpsc::Sender<CallbackWork>,
 ) {
     let mut exit_guard = ReaderShutdownGuard {
         stdin: &stdin,
@@ -943,8 +1060,16 @@ fn run_stdout_reader<R: Read>(
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+        let msg = match serde_json::from_str::<Value>(trimmed) {
+            Ok(msg) => msg,
+            Err(err) => {
+                exit_guard.exit_error = RpcError::protocol(
+                    -32700,
+                    format!("Malformed JSON-RPC frame from adapter stdout: {err}"),
+                    None,
+                );
+                break;
+            }
         };
         // Case 1: Adapter -> Core request or notification (has "method")
         if let Some(method) = msg.get("method").and_then(Value::as_str) {
@@ -953,38 +1078,11 @@ fn run_stdout_reader<R: Read>(
             match method {
                 "health" => {
                     if let Ok(health) = serde_json::from_value::<Health>(params) {
-                        callbacks.on_health(health);
+                        let _ = cb_tx.send(CallbackWork::Health(health));
                     }
                 }
                 "events" => {
-                    let response = match serde_json::from_value::<EventBatch>(params) {
-                        Ok(batch) => match callbacks.on_events(batch) {
-                            Ok(ack) => json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "result": ack,
-                            }),
-                            Err(err) => json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "error": {
-                                    "code": -32004,
-                                    "message": err.message,
-                                }
-                            }),
-                        },
-                        Err(err) => json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": {
-                                "code": -32602,
-                                "message": format!("Invalid EventBatch: {err}"),
-                            }
-                        }),
-                    };
-                    if req_id.is_some() {
-                        let _ = write_json_line(&stdin, &response);
-                    }
+                    let _ = cb_tx.send(CallbackWork::Events { req_id, params });
                 }
                 other => {
                     if let Some(id) = req_id {
@@ -1013,6 +1111,7 @@ fn run_stdout_reader<R: Read>(
             }
         }
     }
+    drop(cb_tx);
 }
 
 // ── Constant-time HMAC-SHA256 for signed Webhook protocol adapters ──────────

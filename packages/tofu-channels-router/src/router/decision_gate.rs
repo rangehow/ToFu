@@ -360,22 +360,40 @@ pub fn evaluate_decision_proposal(
             );
 
             // 全局唯一发言人幂等锁：同一议题若已挂起，绝不生成第二张确认卡！
-            // An existing pending card that has already expired is first
-            // settled by its timeout fallback (never a zombie card with a
-            // past expiry), then the fresh proposal suspends anew.
+            // Resolved decisions (by owner or already-settled timeout fallback)
+            // are immutable so answered questions are never overwritten or re-asked.
             if let Some(existing) = decisions.get_mut(&decision_id) {
-                if let DecisionLifecycleState::PendingOwner { expires_at_ms, .. } = existing.state {
-                    if now_ms < expires_at_ms {
-                        return Ok(GateEvaluationOutcome::SuspendNodeForRedline {
-                            decision_id,
-                            deduplicated_existing: true,
-                            expires_at_ms,
+                match &existing.state {
+                    DecisionLifecycleState::PendingOwner { expires_at_ms, .. } => {
+                        if now_ms < *expires_at_ms {
+                            return Ok(GateEvaluationOutcome::SuspendNodeForRedline {
+                                decision_id,
+                                deduplicated_existing: true,
+                                expires_at_ms: *expires_at_ms,
+                            });
+                        }
+                        existing.state = DecisionLifecycleState::AutoResolvedOnTimeout {
+                            applied_fallback: existing.timeout_fallback.clone(),
+                            expired_at_ms: now_ms,
+                        };
+                    }
+                    DecisionLifecycleState::ResolvedByOwner {
+                        chosen_option_id, ..
+                    } => {
+                        return Ok(GateEvaluationOutcome::SilentAutonomousProceed {
+                            audit_id: decision_id,
+                            chosen_solution: chosen_option_id.clone(),
                         });
                     }
-                    existing.state = DecisionLifecycleState::AutoResolvedOnTimeout {
-                        applied_fallback: existing.timeout_fallback.clone(),
-                        expired_at_ms: now_ms,
-                    };
+                    DecisionLifecycleState::AutoResolvedOnTimeout {
+                        applied_fallback, ..
+                    } => {
+                        return Ok(GateEvaluationOutcome::SilentAutonomousProceed {
+                            audit_id: decision_id,
+                            chosen_solution: format!("{applied_fallback:?}"),
+                        });
+                    }
+                    _ => {}
                 }
             }
 
@@ -418,9 +436,43 @@ pub fn resolve_redline_by_owner(
     chosen_option_id: &str,
     now_ms: i64,
 ) -> Result<StoredRedlineDecision, String> {
+    resolve_redline_by_owner_inner(decisions, None, decision_id, chosen_option_id, now_ms)
+}
+
+/// Owner-scoped variant of [`resolve_redline_by_owner`] verifying `rec.owner_id == owner_id`.
+pub fn resolve_redline_by_owner_for(
+    decisions: &mut BTreeMap<String, StoredRedlineDecision>,
+    owner_id: i64,
+    decision_id: &str,
+    chosen_option_id: &str,
+    now_ms: i64,
+) -> Result<StoredRedlineDecision, String> {
+    resolve_redline_by_owner_inner(
+        decisions,
+        Some(owner_id),
+        decision_id,
+        chosen_option_id,
+        now_ms,
+    )
+}
+
+fn resolve_redline_by_owner_inner(
+    decisions: &mut BTreeMap<String, StoredRedlineDecision>,
+    expected_owner_id: Option<i64>,
+    decision_id: &str,
+    chosen_option_id: &str,
+    now_ms: i64,
+) -> Result<StoredRedlineDecision, String> {
     let rec = decisions
         .get_mut(decision_id)
         .ok_or_else(|| format!("Decision '{decision_id}' not found"))?;
+    if let Some(owner_id) = expected_owner_id {
+        if rec.owner_id != owner_id {
+            return Err(format!(
+                "Decision '{decision_id}' does not belong to owner {owner_id}"
+            ));
+        }
+    }
 
     match &rec.state {
         DecisionLifecycleState::PendingOwner { expires_at_ms, .. } => {
@@ -457,9 +509,53 @@ pub fn trigger_optimistic_memo_rework(
     source_router_conv_id: String,
     now_ms: i64,
 ) -> Result<ScopedDirective, String> {
+    trigger_optimistic_memo_rework_inner(
+        memos,
+        None,
+        memo_id,
+        chosen_option_id,
+        source_router_conv_id,
+        now_ms,
+    )
+}
+
+/// Owner-scoped variant of [`trigger_optimistic_memo_rework`] verifying `memo.owner_id == owner_id`.
+pub fn trigger_optimistic_memo_rework_for(
+    memos: &mut BTreeMap<String, OptimisticDecisionMemo>,
+    owner_id: i64,
+    memo_id: &str,
+    chosen_option_id: &str,
+    source_router_conv_id: String,
+    now_ms: i64,
+) -> Result<ScopedDirective, String> {
+    trigger_optimistic_memo_rework_inner(
+        memos,
+        Some(owner_id),
+        memo_id,
+        chosen_option_id,
+        source_router_conv_id,
+        now_ms,
+    )
+}
+
+fn trigger_optimistic_memo_rework_inner(
+    memos: &mut BTreeMap<String, OptimisticDecisionMemo>,
+    expected_owner_id: Option<i64>,
+    memo_id: &str,
+    chosen_option_id: &str,
+    source_router_conv_id: String,
+    now_ms: i64,
+) -> Result<ScopedDirective, String> {
     let memo = memos
         .get_mut(memo_id)
         .ok_or_else(|| format!("Memo '{memo_id}' not found"))?;
+    if let Some(owner_id) = expected_owner_id {
+        if memo.owner_id != owner_id {
+            return Err(format!(
+                "Memo '{memo_id}' does not belong to owner {owner_id}"
+            ));
+        }
+    }
 
     if !matches!(memo.status, MemoStatus::ActiveDefaultApplied) {
         return Err(format!("Memo '{memo_id}' was already superseded"));

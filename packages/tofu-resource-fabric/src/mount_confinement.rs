@@ -107,7 +107,12 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("~/") {
         if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
+            let rel = rest.trim_start_matches('/');
+            return if rel.is_empty() {
+                PathBuf::from(home)
+            } else {
+                PathBuf::from(home).join(rel)
+            };
         }
     } else if trimmed == "~" {
         if let Ok(home) = std::env::var("HOME") {
@@ -1666,5 +1671,14 @@ mod tests {
                 "leftover temp file: {entry:?}"
             );
         }
+    }
+
+    #[test]
+    fn expand_tilde_strips_multiple_leading_slashes_and_never_escapes_home() {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        let expected = PathBuf::from(&home).join("etc/passwd");
+        assert_eq!(expand_tilde("~//etc/passwd"), expected);
+        assert_eq!(expand_tilde("~///etc/passwd"), expected);
+        assert_eq!(expand_tilde("~///"), PathBuf::from(&home));
     }
 }

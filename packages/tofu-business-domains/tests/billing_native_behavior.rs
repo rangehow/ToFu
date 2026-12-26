@@ -1064,3 +1064,90 @@ fn core_ops_cover_pricing_redeem_users_ledger_prompt_estimate_settle_note_and_ja
         json!({"ttl": 1800, "invalid_env": false})
     );
 }
+
+#[test]
+fn billing_overflow_dup_row_bypass_and_delimiter_pricing_lookup_hardening() {
+    // 1. Delimiter-aware prefix matching: `gpt-4` must NOT match `gpt-4o`.
+    let cfg = json!({
+        "models": {
+            "gpt-4": {"input_per_mtok_micro": 30_000_000, "output_per_mtok_micro": 60_000_000},
+        },
+        "default_model": {"input_per_mtok_micro": 1, "output_per_mtok_micro": 2},
+    });
+    let non_delim = core_ops::pricing_lookup_op(&json!({"model": "gpt-4o", "cfg": cfg})).unwrap();
+    assert_eq!(non_delim["used_default"], json!(true));
+    let delim = core_ops::pricing_lookup_op(&json!({"model": "gpt-4-turbo", "cfg": cfg})).unwrap();
+    assert_eq!(delim["used_default"], json!(false));
+    assert_eq!(delim["price"]["matched"], json!("gpt-4"));
+
+    // 2. Overflowing token counts do not panic or wrap negative in invoice checks.
+    let overflow_note = serde_json::to_string(&json!({
+        "schema_version": 1,
+        "request_id": "req-ovf",
+        "owner_user_id": 7,
+        "wallet_user_id": "u-7",
+        "reserved_micro": 100,
+        "prepared_attempt_count": 1,
+        "cost_micro": 10,
+        "quotes": [{
+            "attempt": 1,
+            "provider": "anthropic",
+            "model": "claude-3-5-sonnet",
+            "cost_micro": 10,
+            "usage": {
+                "input_tokens": i64::MAX,
+                "cache_creation_input_tokens": 100,
+                "output_tokens": 10
+            }
+        }]
+    }))
+    .unwrap();
+    let overflow_inv = native_ops::request_invoice_decode_op(&json!({
+        "note": overflow_note,
+        "wallet": "u-7",
+        "request_id": "req-ovf",
+        "owner": 7,
+        "held": 100,
+    }));
+    // Must cleanly return error / incomplete (never panic or wrap negative).
+    assert!(overflow_inv.is_err());
+
+    // 3. Duplicate parent rows in verify_child_retry_op cannot substitute for missing rows.
+    let child_r1 = sample_round_row(1, "child-1", 60, 20, 180, 300, 96);
+    let child_r2 = sample_round_row(2, "child-1", 30, 10, 90, 150, 48);
+    let built = native_ops::build_child_grant_op(&json!({
+        "parent_id": "parent-1",
+        "child_id": "child-1",
+        "owner": 7,
+        "actual_tokens": 120,
+        "rows": [child_r1.clone(), child_r2.clone()],
+        "prefix": [],
+        "model": "fixture-model",
+    }))
+    .unwrap();
+    let child_grant = json!({
+        "kind": "child",
+        "parent_id": "parent-1",
+        "owner": 7,
+        "entries": built["projected_rows"],
+    });
+    let mut dup_parent_row = native_ops::transferred_child_row_op(&json!({
+        "row": child_r1.clone(),
+        "parent_id": "parent-1",
+    }))
+    .unwrap();
+    dup_parent_row["round"] = json!(2);
+    let mut dup_parent_row2 = dup_parent_row.clone();
+    dup_parent_row2["round"] = json!(3);
+    assert!(native_ops::verify_child_retry_op(&json!({
+        "grants": [child_grant],
+        "expected_rows": built["rows"],
+        "expected_prefix_hex": built["prefix_digest_hex"],
+        "child_rows": [child_r1, child_r2],
+        "child_prefix": [],
+        "parent_id": "parent-1",
+        "parent_owner": 7,
+        "parent_rows": [dup_parent_row, dup_parent_row2]
+    }))
+    .is_err());
+}

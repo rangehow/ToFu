@@ -324,6 +324,27 @@ pub(super) async fn s3_probe(
     })
 }
 
+fn strip_s3_base_prefix(entries: Vec<CloudDriveEntry>, base_prefix: &str) -> Vec<CloudDriveEntry> {
+    let bp = base_prefix.trim_matches('/');
+    if bp.is_empty() {
+        return entries;
+    }
+    let bp_slash = format!("/{bp}");
+    entries
+        .into_iter()
+        .map(|mut e| {
+            if e.path == bp_slash {
+                e.path = "/".into();
+            } else if let Some(rest) = e.path.strip_prefix(&bp_slash) {
+                if rest.starts_with('/') {
+                    e.path = rest.to_owned();
+                }
+            }
+            e
+        })
+        .collect()
+}
+
 pub(super) async fn s3_list(
     config: &CloudDriveConfig,
     transport: &dyn CloudHttpTransport,
@@ -376,7 +397,10 @@ pub(super) async fn s3_list(
             message: format!("S3/OSS list returned HTTP {}.", rep.status),
         });
     }
-    Ok(parse_s3_list_objects_v2(&rep.text_lossy(), &full_prefix))
+    Ok(strip_s3_base_prefix(
+        parse_s3_list_objects_v2(&rep.text_lossy(), &full_prefix),
+        &base_prefix,
+    ))
 }
 
 pub(super) async fn s3_search(
@@ -419,11 +443,14 @@ pub(super) async fn s3_search(
         });
     }
     let needle = query.to_lowercase();
-    Ok(parse_s3_list_objects_v2(&rep.text_lossy(), "")
-        .into_iter()
-        .filter(|e| e.path.to_lowercase().contains(&needle))
-        .take(limit)
-        .collect())
+    Ok(strip_s3_base_prefix(
+        parse_s3_list_objects_v2(&rep.text_lossy(), ""),
+        &base_prefix,
+    )
+    .into_iter()
+    .filter(|e| e.path.to_lowercase().contains(&needle))
+    .take(limit)
+    .collect())
 }
 
 fn s3_object_url(ep: &S3Endpoint, path: &str, folder_marker: bool) -> Result<Url, CloudDriveError> {

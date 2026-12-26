@@ -263,8 +263,10 @@ fn write_record(path: &Path, record: &PendingLanding) -> ProjectResult<()> {
 /// but until that first mutation lands the record must not be able to claim an
 /// interruption: nothing is mutated while it still says nothing was mutated, and
 /// this transition runs immediately before the first mutating call.
+/// Publish or transition the recovery record to `interrupted-mid-mutation`
+/// immediately before the first working-tree/index/ref write.
 fn begin_mutation(record_path: &Path, record: &PendingLanding) -> ProjectResult<()> {
-    if record.state == LandingState::InterruptedMidMutation {
+    if record.state == LandingState::InterruptedMidMutation && record_path.exists() {
         return Ok(());
     }
     let mut mutated =
@@ -285,15 +287,18 @@ enum PendingRecord {
     Unreadable,
 }
 
-fn read_pending(index: &Path) -> PendingRecord {
-    let path = pending_path(index);
-    if fs::symlink_metadata(&path).is_err() {
+fn read_pending_at(path: &Path) -> PendingRecord {
+    if fs::symlink_metadata(path).is_err() {
         return PendingRecord::Absent;
     }
-    match read_record(&path) {
+    match read_record(path) {
         Ok(record) => PendingRecord::Record(Box::new(record)),
         Err(_) => PendingRecord::Unreadable,
     }
+}
+
+fn read_pending(index: &Path) -> PendingRecord {
+    read_pending_at(&pending_path(index))
 }
 
 /// What a pending record allows an already planned landing to do.
@@ -318,12 +323,20 @@ fn aborted_before_mutation(
     env: &HashMap<String, String>,
 ) -> bool {
     let root = Path::new(top);
-    if record.branch_ref.is_empty() || record.head.is_empty() {
+    if record.branch_ref.is_empty() {
         return false;
     }
-    match cl_rev(root, &record.branch_ref, env) {
-        Ok(head) if head == record.head => {}
-        _ => return false,
+    if record.head.is_empty() {
+        // Unborn branch: must still be unborn (empty rev) to prove nothing landed.
+        match cl_rev(root, &record.branch_ref, env) {
+            Ok(head) if head.is_empty() => {}
+            _ => return false,
+        }
+    } else {
+        match cl_rev(root, &record.branch_ref, env) {
+            Ok(head) if head == record.head => {}
+            _ => return false,
+        }
     }
     let Ok(live) = read_index(index, true) else {
         return false;
@@ -433,7 +446,7 @@ fn settle_attempt<T>(
     outcome: ProjectResult<T>,
     env: &HashMap<String, String>,
 ) -> ProjectResult<T> {
-    let state = match read_pending(index) {
+    let state = match read_pending_at(record_path) {
         // Absent on Ok: the attempt finished and already withdrew its own record.
         // Absent on Err: the attempt failed before publishing its recovery
         // record (or right after withdrawing it); only note pre-mutation when
@@ -823,7 +836,7 @@ fn finish_inner(
                             .map_err(|error| landing_err(error.to_string()))?;
                         sync_parent(record_path)?;
                         return Ok(json!({
-                            "status": "already-landed",
+                            "status": "already-merged",
                             "commit": head,
                             "previous_head": record.head,
                             "source": record.source,
@@ -920,16 +933,13 @@ fn finish_inner(
     if !changed.is_empty() {
         return Ok(conflicts(changed));
     }
-    // Everything up to here only read the checkout. Publish the recovery record
-    // in `interrupted-mid-mutation` state immediately before the first write:
-    // for fresh publications that avoids a redundant pre-mutation write/fsync
-    // of the full base64 `.git/index`, while `settle_attempt` still withdraws
-    // the record if the first write fails without mutating a byte.
-    if is_fresh {
-        write_record(record_path, record)?;
-    } else {
-        begin_mutation(record_path, record)?;
-    }
+    // Everything up to here only read the checkout. Unconditionally publish or
+    // transition the recovery record to `interrupted-mid-mutation` immediately
+    // before the first working-tree/index/ref write regardless of `is_fresh`,
+    // so mid-mutation failures never leave an `aborted-before-mutation` record
+    // that `settle_attempt` would silently delete.
+    let _ = is_fresh;
+    begin_mutation(record_path, record)?;
 
     // Prove write access once across all planned target directories before
     // applying steps so `cl_apply_steps_prechecked` does not repeat an
@@ -965,18 +975,24 @@ fn finish_inner(
             .unwrap_or(1)
             .min(current_steps.len());
         let chunk_size = current_steps.len().div_ceil(workers);
+        let conflict_abort = std::sync::atomic::AtomicBool::new(false);
         let outcomes: Vec<ProjectResult<Option<String>>> = std::thread::scope(|scope| {
+            let conflict_flag = &conflict_abort;
             let handles: Vec<_> = current_steps
                 .chunks(chunk_size)
                 .map(|chunk| {
                     scope.spawn(move || -> ProjectResult<Option<String>> {
                         for (step, expected) in chunk {
+                            if conflict_flag.load(std::sync::atomic::Ordering::Acquire) {
+                                return Ok(None);
+                            }
                             let path = string(step, "path")?;
                             let observed = cl_read_current(top, path, false)?;
                             let still_missing =
                                 expected["kind"] == "missing" && observed["kind"] == "missing";
                             if !still_missing && observed["fingerprint"] != expected["fingerprint"]
                             {
+                                conflict_flag.store(true, std::sync::atomic::Ordering::Release);
                                 return Ok(Some(path.to_owned()));
                             }
                             cl_apply_steps_prechecked(top, std::slice::from_ref(*step), pid)?;
@@ -1715,7 +1731,7 @@ fn publish_verified_inner(
             {
                 let _ = crate::worktree_prune::reclaim_settled_integration_worktrees_on_land(
                     Path::new(&top),
-                    Some(branch),
+                    Some(&label),
                     Some(source),
                     head_state["head"].as_str(),
                     env,
@@ -2097,7 +2113,7 @@ fn publish_verified_inner(
         }) {
             let _ = crate::worktree_prune::reclaim_settled_integration_worktrees_on_land(
                 Path::new(&top),
-                Some(branch),
+                Some(&label),
                 Some(source),
                 Some(head),
                 env,

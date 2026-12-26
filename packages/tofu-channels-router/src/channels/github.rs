@@ -613,6 +613,11 @@ pub fn issue_event(issue: &Value, thread_str: &str, identity: &Value) -> Result<
     let title = py_str_or_empty(obj.get("title"));
     let body = obj.get("body").and_then(Value::as_str).unwrap_or("");
     let (sender_id, sender_name) = user_pair(obj.get("user"));
+    let sender_kind = if py_str_or_empty(obj.get("user").and_then(|u| u.get("type"))) == "Bot" {
+        "bot"
+    } else {
+        "user"
+    };
     let kind = kind_opening_post();
     let ext = external_id(created, kind, oid)?;
     let text = format!("{title}\n\n{body}").trim().to_string();
@@ -621,6 +626,7 @@ pub fn issue_event(issue: &Value, thread_str: &str, identity: &Value) -> Result<
         "external_id": ext,
         "sender_id": sender_id,
         "sender_name": sender_name,
+        "sender_kind": sender_kind,
         "text": text,
         "sent_at_ms": created,
         "thread_title": title,
@@ -658,12 +664,18 @@ pub fn comment_event(
     let tk = ThreadKey::parse(thread_str)?;
     let body = obj.get("body").and_then(Value::as_str).unwrap_or("");
     let (sender_id, sender_name) = user_pair(obj.get("user"));
+    let sender_kind = if py_str_or_empty(obj.get("user").and_then(|u| u.get("type"))) == "Bot" {
+        "bot"
+    } else {
+        "user"
+    };
     let ext = external_id(created, kind, oid)?;
     Ok(json!({
         "thread": tk.to_json(),
         "external_id": ext,
         "sender_id": sender_id,
         "sender_name": sender_name,
+        "sender_kind": sender_kind,
         "text": body,
         "sent_at_ms": created,
         "thread_title": title,

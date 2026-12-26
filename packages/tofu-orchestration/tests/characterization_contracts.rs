@@ -405,10 +405,24 @@ fn recovery_runtime_continuation_cancel_claim_and_boot_scan_contracts() {
     let req = build_human_request("run-1", "key-1", &node, "ctx", "digest-1", 1000.0);
     let rid = req["request_id"].as_str().unwrap().to_owned();
 
-    // Expired approval cancels & aborts
-    let expired_plan = plan_continuation_resolution(
+    // Late user approval after expiry is rejected without persisting decision_answer
+    let late_user = plan_continuation_resolution(
         &rid,
         &json!(true),
+        "approve",
+        "paused",
+        std::slice::from_ref(&req),
+        1060.0,
+        "deadbeef",
+    );
+    assert_eq!(late_user["action"], "return");
+    assert_eq!(late_user["value"], false);
+    assert_eq!(late_user["expired"], true);
+
+    // System expiry settlement (Value::Null answer) cancels & aborts cleanly
+    let expired_plan = plan_continuation_resolution(
+        &rid,
+        &Value::Null,
         "approve",
         "paused",
         std::slice::from_ref(&req),

@@ -797,6 +797,22 @@ pub fn capability_access(
             format!("resource {} disappeared", path.resource_id),
         )
     })?;
+    if path.read_only
+        && matches!(
+            capability.as_str(),
+            crate::capability::WORKSPACE_WRITE
+                | crate::capability::WORKSPACE_EXEC
+                | crate::capability::WORKSPACE_TEST
+        )
+    {
+        return Err(FabricError::new(
+            codes::UNAUTHORIZED,
+            format!(
+                "workspace {} binding {} is read-only",
+                path.workspace_id, path.alias
+            ),
+        ));
+    }
     let caps = inventory.usable_capabilities_for_path(resource, &path.relative, now)?;
     if !caps.contains(capability) {
         let mut error = FabricError::new(
@@ -812,15 +828,6 @@ pub fn capability_access(
                 }
             ),
         );
-        if capability.as_str() == crate::capability::WORKSPACE_WRITE && path.read_only {
-            error = FabricError::new(
-                codes::UNAUTHORIZED,
-                format!(
-                    "workspace {} binding {} is read-only",
-                    path.workspace_id, path.alias
-                ),
-            );
-        }
         for path_ref in &path.access {
             if let Some(caveat) = &path_ref.caveat {
                 error = error.with_reason(format!("{}: {caveat}", path_ref.kind.as_str()));
@@ -1051,5 +1058,62 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code, codes::UNKNOWN_RESOURCE);
+    }
+
+    #[test]
+    fn read_only_binding_blocks_write_and_exec_even_when_resource_grants_them() {
+        let mut inventory = fixture_inventory();
+        // Grant WORKSPACE_WRITE and WORKSPACE_EXEC on `backend` resource, then set its
+        // workspace binding to ReadOnly.
+        let ws = inventory
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == workspace_id())
+            .unwrap();
+        let binding = ws
+            .bindings
+            .iter_mut()
+            .find(|b| b.alias == "backend")
+            .unwrap();
+        let res_id = binding.resource_id.clone();
+        binding.mode = WorkspaceMode::ReadOnly;
+        for grant in &mut inventory.grants {
+            if grant.resource_id == res_id {
+                grant
+                    .capabilities
+                    .insert(crate::capability::capability(WORKSPACE_WRITE));
+                grant.capabilities.insert(crate::capability::capability(
+                    crate::capability::WORKSPACE_EXEC,
+                ));
+            }
+        }
+        let path = resolve(&inventory, &workspace_id(), "backend/src/main.py", now()).unwrap();
+        assert!(path.read_only);
+        for forbidden in [
+            WORKSPACE_WRITE,
+            crate::capability::WORKSPACE_EXEC,
+            WORKSPACE_TEST,
+        ] {
+            let err = capability_access(
+                &inventory,
+                &path,
+                &crate::capability::capability(forbidden),
+                now(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code,
+                codes::UNAUTHORIZED,
+                "expected UNAUTHORIZED for {forbidden} on ReadOnly binding"
+            );
+        }
+        // Read remains allowed.
+        assert!(capability_access(
+            &inventory,
+            &path,
+            &crate::capability::capability(crate::capability::WORKSPACE_READ),
+            now(),
+        )
+        .is_ok());
     }
 }

@@ -49,13 +49,54 @@ pub fn validate_calendar_schedule(
     if !has_possible_date {
         return Err("Cron expression selects no possible calendar date".to_owned());
     }
-    Ok(CalendarFields {
+    let fields = CalendarFields {
         minutes,
         hours,
         days,
         months,
         weekdays,
-    })
+    };
+    // Verify at least one real wall-clock occurrence exists in `zone`, rejecting
+    // schedules pinned solely to nonexistent DST spring-forward gaps. Check the
+    // 13-year window 2024..=2036 first (covers every non-Feb-29 month/day/weekday
+    // combination within active IANA DST transition tables), falling back to a
+    // full 400-year cycle only when no calendar date occurs in that window (e.g.
+    // a specific Feb 29 weekday).
+    let mut saw_window_date = false;
+    let mut saw_valid_slot = false;
+    let window_start = NaiveDate::from_ymd_opt(2024, 1, 1)
+        .ok_or_else(|| "invalid calendar validation anchor".to_owned())?;
+    let window_end = NaiveDate::from_ymd_opt(2036, 12, 31)
+        .ok_or_else(|| "invalid calendar validation anchor".to_owned())?;
+    fields.visit_dates(window_start, true, |day| {
+        if day > window_end {
+            return false;
+        }
+        saw_window_date = true;
+        if !fields.slots(day, _zone).is_empty() {
+            saw_valid_slot = true;
+            return false;
+        }
+        true
+    });
+    if saw_window_date {
+        if !saw_valid_slot {
+            return Err(format!(
+                "Cron expression selects no valid wall-clock occurrence in timezone {timezone}"
+            ));
+        }
+    } else {
+        let probe_start = Utc
+            .with_ymd_and_hms(2024, 1, 1, 0, 0, 0)
+            .single()
+            .ok_or_else(|| "invalid calendar validation anchor".to_owned())?;
+        if fields.nearest(probe_start, _zone, true).is_none() {
+            return Err(format!(
+                "Cron expression selects no valid wall-clock occurrence in timezone {timezone}"
+            ));
+        }
+    }
+    Ok(fields)
 }
 
 pub fn parse_zone(name: &str) -> Result<Tz, String> {
@@ -549,5 +590,14 @@ mod tests {
 
         assert!(parse_calendar("+5 9 * * *").is_err());
         assert!(parse_calendar(&format!("{} * * * *", "1,".repeat(90))).is_err());
+    }
+
+    #[test]
+    fn validate_calendar_schedule_rejects_nonexistent_dst_gap_only_schedule() {
+        // In America/New_York, the 2nd Sunday of March (always day 8..=14) springs forward
+        // 02:00 -> 03:00 every year, so 02:30 on March 14 Sunday never exists.
+        assert!(validate_calendar_schedule("30 2 14 3 0", "America/New_York").is_err());
+        // The same expression is valid in UTC (no DST).
+        assert!(validate_calendar_schedule("30 2 14 3 0", "UTC").is_ok());
     }
 }

@@ -2,16 +2,328 @@
 //! delivery commit-message formatting helpers.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
+use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
 
 use crate::error::{ProjectError, ProjectResult};
+use crate::fs_compat::read_regular_nofollow_bounded;
+
+fn read_regular_utf8_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let bytes = read_regular_nofollow_bounded(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  Git object maintenance
+//  Shared small utilities (POSIX shlex.quote, path norm/realpath)
+// ═══════════════════════════════════════════════════════════════════════════
+
+fn shlex_quote(s: &str) -> String {
+    if s.is_empty() {
+        return "''".to_owned();
+    }
+    let safe = s.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-'
+            )
+    });
+    if safe {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\"'\"'"))
+    }
+}
+
+fn shlex_join(words: &[String]) -> String {
+    words
+        .iter()
+        .map(|w| shlex_quote(w))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn lexical_normpath(path: &str) -> String {
+    let is_abs = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(&last) = parts.last() {
+                    if last != ".." {
+                        parts.pop();
+                    } else if !is_abs {
+                        parts.push("..");
+                    }
+                } else if !is_abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if is_abs {
+        if parts.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Best-effort Python `os.path.realpath` equivalent (resolves longest existing prefix).
+fn realpath_like(p: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(p) {
+        return c;
+    }
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(p)
+    };
+    let mut cur = abs.as_path();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    let mut base = fs::canonicalize(cur)
+        .unwrap_or_else(|_| PathBuf::from(lexical_normpath(&cur.to_string_lossy())));
+    for part in suffix.into_iter().rev() {
+        base.push(part);
+    }
+    PathBuf::from(lexical_normpath(&base.to_string_lossy()))
+}
+
+fn is_executable_file(p: &Path) -> bool {
+    crate::fs_compat::is_executable_file(p)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  1. portable_sandbox
+// ═══════════════════════════════════════════════════════════════════════════
+
+pub fn ps_which(binary: &str, path_env: &str) -> Option<String> {
+    for dir in path_env.split(':') {
+        let p = if dir.is_empty() {
+            PathBuf::from(binary)
+        } else {
+            Path::new(dir).join(binary)
+        };
+        if is_executable_file(&p) {
+            return Some(p.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+pub fn ps_real_binary(name: &str, path_env: &str) -> Option<String> {
+    let suffix = ".tofu_sandbox/bin";
+    for dir in path_env.split(':') {
+        if dir.ends_with(suffix) {
+            continue;
+        }
+        let p = if dir.is_empty() {
+            PathBuf::from(name)
+        } else {
+            Path::new(dir).join(name)
+        };
+        if is_executable_file(&p) {
+            return Some(p.to_string_lossy().into_owned());
+        }
+    }
+    [format!("/bin/{name}"), format!("/usr/bin/{name}")]
+        .into_iter()
+        .find(|fallback| Path::new(fallback).is_file())
+}
+
+fn render_shim(verb: &str, real: &str) -> String {
+    let real_quoted = shlex_quote(real);
+    format!(
+        "#!/bin/sh\n\
+# Auto-generated portable sandbox shim for restricted agent runs. Refuses to\n\
+# {verb} any path resolving outside the workspace ($TOFU_WS). Do not edit.\n\
+ws=\"${{TOFU_WS:-}}\"\n\
+real={real_quoted}\n\
+if [ -z \"$ws\" ] || [ -z \"$real\" ]; then exec \"$real\" \"$@\"; fi\n\
+ws_real=$(readlink -f -- \"$ws\" 2>/dev/null || printf '%s' \"$ws\")\n\
+while [ \"${{ws_real%/}}\" != \"$ws_real\" ] && [ -n \"${{ws_real%/}}\" ]; do ws_real=${{ws_real%/}}; done\n\
+end_opts=0\n\
+for a in \"$@\"; do\n\
+  if [ \"$end_opts\" -eq 0 ]; then\n\
+    case \"$a\" in\n\
+      --) end_opts=1; continue ;;\n\
+      -*) continue ;;\n\
+    esac\n\
+  fi\n\
+  case \"$a\" in\n\
+    \"~\") cand=\"${{HOME:-}}\" ;;\n\
+    \"~\"/*) cand=\"${{HOME:-}}/${{a#~/}}\" ;;\n\
+    /*) cand=\"$a\" ;;\n\
+    *) cand=\"${{PWD:-$ws_real}}/$a\" ;;\n\
+  esac\n\
+  t=$(readlink -m -- \"$cand\" 2>/dev/null || readlink -f -- \"$cand\" 2>/dev/null || printf '')\n\
+  case \"$t/\" in\n\
+    \"$ws_real\"/*) ;;          # inside workspace -> ok\n\
+    *) echo \"tofu-sandbox: refused to {verb} path outside workspace: $a\" >&2\n\
+       exit 13 ;;\n\
+  esac\n\
+done\n\
+exec \"$real\" \"$@\"\n"
+    )
+}
+
+pub fn ps_ensure_shim_dir(workspace: &str, path_env: &str) -> Value {
+    let shim_dir = Path::new(workspace).join(".tofu_sandbox").join("bin");
+    if let Err(e) = fs::create_dir_all(&shim_dir) {
+        return json!({"shim_dir": Value::Null, "error": e.to_string()});
+    }
+    const SHIMMED: [(&str, &str); 4] = [
+        ("rm", "remove"),
+        ("rmdir", "remove"),
+        ("unlink", "remove"),
+        ("mv", "move"),
+    ];
+    for (name, verb) in SHIMMED {
+        let Some(real) = ps_real_binary(name, path_env) else {
+            continue;
+        };
+        let path = shim_dir.join(name);
+        let body = render_shim(verb, &real);
+        let existing = read_regular_utf8_bounded(&path, MAX_PAYLOAD_BYTES as u64).ok();
+        if existing.as_deref() != Some(body.as_str()) {
+            if let Err(e) = crate::state_file::write_atomic_mode(&path, body.as_bytes(), 0o755) {
+                return json!({"shim_dir": Value::Null, "error": e.to_string()});
+            }
+        }
+    }
+    json!({"shim_dir": shim_dir.to_string_lossy().into_owned(), "error": Value::Null})
+}
+
+pub fn ps_prepare_env(existing_path: &str, workspace: &str, host_path: &str) -> Value {
+    let ws = realpath_like(Path::new(workspace))
+        .to_string_lossy()
+        .into_owned();
+    let mut updates = Map::new();
+    updates.insert("TOFU_WS".to_owned(), Value::String(ws.clone()));
+    updates.insert("HOME".to_owned(), Value::String(ws.clone()));
+    let tmp = Path::new(&ws).join(".tmp");
+    let mut tmp_err: Option<String> = None;
+    match fs::create_dir_all(&tmp) {
+        Ok(()) => {
+            let tmp_s = tmp.to_string_lossy().into_owned();
+            updates.insert("TMPDIR".to_owned(), Value::String(tmp_s.clone()));
+            updates.insert("TMP".to_owned(), Value::String(tmp_s.clone()));
+            updates.insert("TEMP".to_owned(), Value::String(tmp_s));
+        }
+        Err(e) => tmp_err = Some(e.to_string()),
+    }
+    let shim_res = ps_ensure_shim_dir(&ws, host_path);
+    let shim_err = shim_res
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if let Some(shim_dir) = shim_res.get("shim_dir").and_then(Value::as_str) {
+        updates.insert(
+            "PATH".to_owned(),
+            Value::String(format!("{shim_dir}:{existing_path}")),
+        );
+    }
+    json!({
+        "updates": updates,
+        "tmp_error": tmp_err,
+        "shim_error": shim_err,
+    })
+}
+
+pub fn ps_wrap_bwrap(
+    full_command: &str,
+    workspace: &str,
+    writable_cache_dir: Option<&str>,
+    current_uid: u32,
+) -> Value {
+    let ws = realpath_like(Path::new(workspace))
+        .to_string_lossy()
+        .into_owned();
+    let mut inner: Vec<String> = vec![
+        "bwrap".to_owned(),
+        "--ro-bind".to_owned(),
+        "/".to_owned(),
+        "/".to_owned(),
+        "--dev".to_owned(),
+        "/dev".to_owned(),
+        "--bind".to_owned(),
+        ws.clone(),
+        ws.clone(),
+    ];
+    let mut unsafe_cache = false;
+    if let Some(raw_cache) = writable_cache_dir {
+        if !raw_cache.is_empty() {
+            let cache_p = realpath_like(Path::new(raw_cache));
+            let private = fs::symlink_metadata(&cache_p)
+                .map(|m| {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                        cache_p.is_absolute()
+                            && m.file_type().is_dir()
+                            && !m.file_type().is_symlink()
+                            && m.uid() == current_uid
+                            && (m.permissions().mode() & 0o077) == 0
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = current_uid;
+                        cache_p.is_absolute()
+                            && m.file_type().is_dir()
+                            && !m.file_type().is_symlink()
+                    }
+                })
+                .unwrap_or(false);
+            if private {
+                let cs = cache_p.to_string_lossy().into_owned();
+                inner.push("--bind".to_owned());
+                inner.push(cs.clone());
+                inner.push(cs);
+            } else {
+                unsafe_cache = true;
+            }
+        }
+    }
+    inner.extend([
+        "--chdir".to_owned(),
+        ws,
+        "--unshare-all".to_owned(),
+        "--share-net".to_owned(),
+        "sh".to_owned(),
+        "-c".to_owned(),
+        full_command.to_owned(),
+    ]);
+    json!({
+        "command": shlex_join(&inner),
+        "unsafe_cache_dir": unsafe_cache,
+    })
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  2. git_object_maintenance
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn gom_parse_object_counts(stdout: &str) -> Map<String, Value> {

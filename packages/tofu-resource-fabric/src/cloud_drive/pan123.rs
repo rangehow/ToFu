@@ -283,12 +283,22 @@ pub(super) async fn pan123_read(
             message: format!("123Pan download_info failed: {e}"),
         })?;
     let body = rep.json();
+    if !rep.is_success() || body["code"].as_i64().unwrap_or(-1) != 0 {
+        return Err(CloudDriveError::Upstream {
+            status: Some(rep.status),
+            message: format!(
+                "123Pan download_info failed: {}",
+                body["message"].as_str().unwrap_or("error")
+            ),
+        });
+    }
     let dl_url = body["data"]["downloadUrl"]
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| CloudDriveError::NotFound("123Pan returned no downloadUrl.".into()))?;
+    let validated_dl = validate_upstream_transfer_url(dl_url, &[], "123Pan download")?;
     let raw = transport
-        .send(HttpRequest::get(dl_url))
+        .send(HttpRequest::get(validated_dl.as_str()))
         .await
         .map_err(|e| CloudDriveError::Upstream {
             status: None,
@@ -413,7 +423,13 @@ pub(super) async fn pan123_write(
             ok: true,
         });
     }
-    let preupload_id = body["data"]["preuploadID"].as_str().unwrap_or("");
+    let preupload_id = body["data"]["preuploadID"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CloudDriveError::Upstream {
+            status: None,
+            message: "123Pan create upload returned no preuploadID.".into(),
+        })?;
     let url_rep = transport
         .send(
             HttpRequest::post("https://open-api.123pan.com/upload/v1/file/get_upload_url")
@@ -426,7 +442,17 @@ pub(super) async fn pan123_write(
             status: None,
             message: format!("123Pan get_upload_url failed: {e}"),
         })?;
-    let presigned = url_rep.json()["data"]["presignedURL"]
+    let url_json = url_rep.json();
+    if !url_rep.is_success() || url_json["code"].as_i64().unwrap_or(-1) != 0 {
+        return Err(CloudDriveError::Upstream {
+            status: Some(url_rep.status),
+            message: format!(
+                "123Pan get_upload_url failed: {}",
+                url_json["message"].as_str().unwrap_or("error")
+            ),
+        });
+    }
+    let presigned = url_json["data"]["presignedURL"]
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| CloudDriveError::Upstream {
@@ -434,10 +460,11 @@ pub(super) async fn pan123_write(
             message: "123Pan returned no presignedURL.".into(),
         })?
         .to_owned();
+    let validated_up = validate_upstream_transfer_url(&presigned, &[], "123Pan upload")?;
     let put_rep = transport
         .send(HttpRequest {
             method: "PUT".into(),
-            url: presigned,
+            url: validated_up.as_str().to_owned(),
             headers: Vec::new(),
             body: content.to_vec(),
         })
@@ -465,6 +492,15 @@ pub(super) async fn pan123_write(
             message: format!("123Pan upload_complete failed: {e}"),
         })?;
     let comp_json = comp_rep.json();
+    if !comp_rep.is_success() || comp_json["code"].as_i64().unwrap_or(-1) != 0 {
+        return Err(CloudDriveError::Upstream {
+            status: Some(comp_rep.status),
+            message: format!(
+                "123Pan upload_complete failed: {}",
+                comp_json["message"].as_str().unwrap_or("error")
+            ),
+        });
+    }
     Ok(CloudDriveWriteResult {
         path: norm,
         id: comp_json["data"]["fileID"].as_i64().map(|n| n.to_string()),

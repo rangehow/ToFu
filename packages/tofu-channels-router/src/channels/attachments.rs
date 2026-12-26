@@ -153,6 +153,99 @@ pub fn named_kind(name: &str, guessed_mime: Option<&str>) -> (String, String) {
     ("file".to_string(), mime)
 }
 
+/// Validate an outbound attachment path (forbids empty, NUL, control chars,
+/// `..` parent traversal segments, and sensitive credential dotfiles such as
+/// `.env`, `.ssh`, `.aws/credentials`, or private keys).
+pub fn validate_attachment_path(raw: &str) -> Result<(), RpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+        return Err(RpcError::channel(
+            "attachment_path_invalid",
+            "Attachment path must be non-empty without NUL or control characters",
+        ));
+    }
+    for seg in trimmed.split(['/', '\\']) {
+        if seg == ".." {
+            return Err(RpcError::channel(
+                "attachment_path_invalid",
+                format!("{raw}: a path may not contain \"..\""),
+            ));
+        }
+        let lower = seg.to_ascii_lowercase();
+        if lower == ".env"
+            || lower.starts_with(".env.")
+            || lower == ".ssh"
+            || lower == "id_rsa"
+            || lower == "id_ed25519"
+            || lower == "id_ecdsa"
+            || lower == ".npmrc"
+            || lower == ".netrc"
+            || lower.ends_with(".pem")
+            || lower.ends_with(".key")
+            || lower.ends_with(".p12")
+            || lower.ends_with(".pfx")
+        {
+            return Err(RpcError::channel(
+                "attachment_secret",
+                format!("{raw}: refusing to attach sensitive credential file '{seg}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Scan outbound attachment text/bytes for raw secret material (`no_credentials`
+/// policy) and return an `attachment_secret` refusal if credentials are detected.
+pub fn scan_attachment_bytes_for_secrets(name: &str, bytes: &[u8]) -> Result<(), RpcError> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Ok(());
+    };
+    const PEM_MARKERS: &[&str] = &[
+        "BEGIN PRIVATE KEY",
+        "BEGIN RSA PRIVATE KEY",
+        "BEGIN OPENSSH PRIVATE KEY",
+        "BEGIN EC PRIVATE KEY",
+        "BEGIN PGP PRIVATE KEY BLOCK",
+    ];
+    for marker in PEM_MARKERS {
+        if text.contains(marker) {
+            return Err(RpcError::channel(
+                "attachment_secret",
+                format!("{name}: attachment contains private key material ({marker})"),
+            ));
+        }
+    }
+    const PREFIX_MARKERS: &[&str] = &[
+        "sk-ant-",
+        "sk-proj-",
+        "sk-live-",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+        "AIza",
+    ];
+    let raw_bytes = text.as_bytes();
+    for marker in PREFIX_MARKERS {
+        for (pos, _) in text.match_indices(marker) {
+            let boundary_ok = pos == 0
+                || !(raw_bytes[pos - 1].is_ascii_alphanumeric()
+                    || raw_bytes[pos - 1] == b'_'
+                    || raw_bytes[pos - 1] == b'-');
+            let after = pos + marker.len();
+            if boundary_ok && raw_bytes.get(after).is_some_and(u8::is_ascii_alphanumeric) {
+                return Err(RpcError::channel(
+                    "attachment_secret",
+                    format!("{name}: attachment contains credential token prefix '{marker}'"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn build_record(
     name: &str,
     data_size: i64,
@@ -551,7 +644,12 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
             }
             let mut parsed = Vec::with_capacity(entries.len());
             for entry in entries {
-                let obj = entry.as_object().expect("checked object");
+                let Some(obj) = entry.as_object() else {
+                    return Err(RpcError::channel(
+                        "invalid_attachments",
+                        "Each attachment must be an object",
+                    ));
+                };
                 let has_path = obj.contains_key("path");
                 let valid = (obj.len() == 1 && has_path)
                     || (obj.len() == 2
@@ -563,18 +661,19 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                         "Each attachment is {path}, {path, project} or {path, worker}",
                     ));
                 }
+                let raw_path = obj
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                validate_attachment_path(raw_path)?;
                 if obj.contains_key("project") {
                     let p = obj
                         .get("project")
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .unwrap_or("");
-                    let r = obj
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .unwrap_or("");
-                    if p.is_empty() || r.is_empty() {
+                    if p.is_empty() || raw_path.is_empty() {
                         return Err(RpcError::channel(
                             "invalid_attachments",
                             "A project attachment is {path, project} with both non-empty",
@@ -587,12 +686,7 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .unwrap_or("");
-                    let r = obj
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .unwrap_or("");
-                    if w.is_empty() || r.is_empty() {
+                    if w.is_empty() || raw_path.is_empty() {
                         return Err(RpcError::channel(
                             "invalid_attachments",
                             "A Worker attachment is {path, worker} with both non-empty",

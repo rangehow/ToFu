@@ -31,6 +31,7 @@ const STORAGE_INPUT_KINDS: &[&str] = &[
     "eventDeliveryCursor",
     "eventSettle",
     "projectUpdate",
+    "skillSourceUpdate",
 ];
 
 pub fn definition_schema() -> &'static Value {

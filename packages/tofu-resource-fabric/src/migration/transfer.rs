@@ -533,8 +533,7 @@ fn run_helper_with_io(
                     return Err(bad_request());
                 }
                 let operation = serde_json::from_slice(&payload).map_err(|_| bad_request())?;
-                apply_remote_mutation(&directory, root, &request, operation)
-                    .map_err(io::Error::other)?
+                apply_remote_mutation(&directory, root, &request, operation)?
             } else if op == b"upload-file" {
                 let request = serde_json::from_slice(&operand).map_err(|_| bad_request())?;
                 apply_remote_upload(&directory, root, request, BufReader::new(input))?

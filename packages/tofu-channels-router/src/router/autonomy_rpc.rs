@@ -19,8 +19,9 @@ use serde_json::{json, Value};
 
 use crate::error::RpcError;
 use crate::router::decision_gate::{
-    evaluate_decision_proposal, resolve_redline_by_owner, sweep_stale_and_expired_decisions,
-    trigger_optimistic_memo_rework, CallerRole, DecisionProposal, OptimisticDecisionMemo,
+    evaluate_decision_proposal, resolve_redline_by_owner, resolve_redline_by_owner_for,
+    sweep_stale_and_expired_decisions, trigger_optimistic_memo_rework,
+    trigger_optimistic_memo_rework_for, CallerRole, DecisionProposal, OptimisticDecisionMemo,
     ProjectLivenessContext, StoredRedlineDecision,
 };
 use crate::router::scoped_directive::{
@@ -325,8 +326,18 @@ pub fn dispatch_decision(sub_op: &str, payload: &Value) -> Result<Value, RpcErro
             let chosen_option_id = required_str(payload, "chosen_option_id")?;
             let now_ms = required_i64(payload, "now_ms")?;
             let decision =
-                resolve_redline_by_owner(&mut decisions, decision_id, chosen_option_id, now_ms)
-                    .map_err(RpcError::value)?;
+                if let Some(owner_id) = payload.get("owner_id").and_then(Value::as_i64) {
+                    resolve_redline_by_owner_for(
+                        &mut decisions,
+                        owner_id,
+                        decision_id,
+                        chosen_option_id,
+                        now_ms,
+                    )
+                } else {
+                    resolve_redline_by_owner(&mut decisions, decision_id, chosen_option_id, now_ms)
+                }
+                .map_err(RpcError::value)?;
             Ok(json!({ "decision": decision, "decisions": decisions }))
         }
         "sweep" => {
@@ -348,13 +359,25 @@ pub fn dispatch_memo(sub_op: &str, payload: &Value) -> Result<Value, RpcError> {
             let chosen_option_id = required_str(payload, "chosen_option_id")?;
             let source_router_conv_id = required_str(payload, "source_router_conv_id")?.to_owned();
             let now_ms = required_i64(payload, "now_ms")?;
-            let directive = trigger_optimistic_memo_rework(
-                &mut memos,
-                memo_id,
-                chosen_option_id,
-                source_router_conv_id,
-                now_ms,
-            )
+            let directive = if let Some(owner_id) = payload.get("owner_id").and_then(Value::as_i64)
+            {
+                trigger_optimistic_memo_rework_for(
+                    &mut memos,
+                    owner_id,
+                    memo_id,
+                    chosen_option_id,
+                    source_router_conv_id,
+                    now_ms,
+                )
+            } else {
+                trigger_optimistic_memo_rework(
+                    &mut memos,
+                    memo_id,
+                    chosen_option_id,
+                    source_router_conv_id,
+                    now_ms,
+                )
+            }
             .map_err(RpcError::value)?;
             Ok(json!({ "directive": directive, "memos": memos }))
         }

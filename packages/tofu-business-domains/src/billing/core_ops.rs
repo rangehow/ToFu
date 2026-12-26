@@ -411,7 +411,14 @@ pub fn pricing_lookup_op(payload: &Value) -> RpcResult<Value> {
     }
     let mut best_key = "";
     for key in models.keys() {
-        if model.starts_with(key.as_str()) && key.len() > best_key.len() {
+        let delimiter_match = !key.is_empty()
+            && model.starts_with(key.as_str())
+            && (model.len() == key.len()
+                || matches!(
+                    model.as_bytes()[key.len()],
+                    b'-' | b'@' | b':' | b'/' | b'.' | b'_'
+                ));
+        if delimiter_match && key.len() > best_key.len() {
             best_key = key.as_str();
         }
     }

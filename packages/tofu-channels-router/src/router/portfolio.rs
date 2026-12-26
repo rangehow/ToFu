@@ -45,7 +45,7 @@ fn as_f64(val: Option<&Value>) -> f64 {
 }
 
 fn cmp_f64(a: f64, b: f64) -> Ordering {
-    a.partial_cmp(&b).unwrap_or(Ordering::Equal)
+    a.total_cmp(&b)
 }
 
 fn tie_key(candidate: &Value) -> (f64, i64, String) {

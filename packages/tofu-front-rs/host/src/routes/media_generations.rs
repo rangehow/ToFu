@@ -4195,7 +4195,7 @@ mod tests {
         assert_eq!(cross_asset.status(), StatusCode::NOT_FOUND);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn async_video_polls_pushes_events_and_overflows_on_402() {
         let mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec();
         let primary_url = spawn_mock_http_server(|_m, _p| {
@@ -4330,9 +4330,8 @@ mod tests {
             )
             .await
             .unwrap();
-            let v = read_body_json(get_resp).await;
-            final_job = v["data"].clone();
-            if v["data"]["status"] == "ready" || v["data"]["status"] == "failed" {
+            final_job = read_body_json(get_resp).await["data"].clone();
+            if matches!(final_job["status"].as_str(), Some("ready" | "failed")) {
                 break;
             }
         }
@@ -4341,19 +4340,19 @@ mod tests {
         assert_eq!(final_job["assets"][0]["mime_type"], "video/mp4");
         assert!(poll_hits.load(Ordering::SeqCst) >= 2);
 
-        // Verify PushHub received settled event.
         let mut saw_settled = false;
-        while let Some(outgoing) = client.try_next() {
-            if let crate::push::client::Outgoing::Text(frame) = outgoing {
-                if frame.contains("\"media_generation.settled\"") {
-                    saw_settled = true;
+        for _ in 0..40 {
+            while let Some(out) = client.try_next() {
+                if let crate::push::client::Outgoing::Text(f) = out {
+                    saw_settled |= f.contains("\"media_generation.settled\"");
                 }
             }
+            if saw_settled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(
-            saw_settled,
-            "PushHub should deliver media_generation.settled"
-        );
+        assert!(saw_settled, "PushHub missing media_generation.settled");
     }
 
     #[tokio::test]

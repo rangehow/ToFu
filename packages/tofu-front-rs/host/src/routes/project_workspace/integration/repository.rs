@@ -30,7 +30,7 @@ pub(in crate::routes::project_workspace) async fn update_refs(
         .get("path")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let Some(project) = active_project_path_opt(explicit) else {
+    let Some(project) = active_project_path_opt(routes, principal, explicit) else {
         return v4_bad_request(method, "No project path is active", path, request_id);
     };
     let action = if promote {
@@ -105,7 +105,7 @@ pub(in crate::routes::project_workspace) async fn prune(
         .get("path")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let Some(project) = active_project_path_opt(explicit) else {
+    let Some(project) = active_project_path_opt(routes, principal, explicit) else {
         return v4_bad_request(method, "No project path is active", path, request_id);
     };
     let project_for_push = project.to_string_lossy().into_owned();

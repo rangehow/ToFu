@@ -206,17 +206,26 @@ pub(crate) async fn collect_owner_fleet_snapshot(
     active_jobs_payload.insert("user_id".to_owned(), json!(owner));
     active_jobs_payload.insert(
         "task_kinds".to_owned(),
-        json!([
-            "conversation-attempt",
-            tofu_contracts::conversation_dispatch::PLANNER_JOB_KIND,
-        ]),
+        json!(tofu_contracts::worker_job::ALL_CONVERSATION_TASK_KINDS),
     );
     let active_jobs: Vec<Value> = match routes
         .query("worker_job.active.list", active_jobs_payload)
         .await
     {
         Ok(Value::Array(rows)) => rows,
-        _ => Vec::new(),
+        Ok(other) => {
+            eprintln!(
+                "[owner_progress] unexpected worker_job.active.list payload shape owner={owner} shape={other}"
+            );
+            Vec::new()
+        }
+        Err(err) => {
+            eprintln!(
+                "[owner_progress] worker_job.active.list failed owner={owner} code={} detail={}",
+                err.code, err.message
+            );
+            Vec::new()
+        }
     };
     let mut global_router_busy = false;
     let mut active_non_router_jobs = 0usize;

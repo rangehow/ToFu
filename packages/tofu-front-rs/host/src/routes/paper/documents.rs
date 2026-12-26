@@ -50,9 +50,9 @@ pub(super) fn require_tasks_scope(
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct PaperBuildErr {
-    pub(super) code: &'static str,
-    pub(super) message: String,
+pub(in crate::routes) struct PaperBuildErr {
+    pub(in crate::routes) code: &'static str,
+    pub(in crate::routes) message: String,
 }
 
 impl PaperBuildErr {
@@ -399,7 +399,7 @@ pub(in crate::routes) fn expand_user_path(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-pub(super) fn paper_root_dir(reference: &str) -> Result<PathBuf, PaperBuildErr> {
+pub(in crate::routes) fn paper_root_dir(reference: &str) -> Result<PathBuf, PaperBuildErr> {
     if reference.starts_with("remote:") {
         return Err(PaperBuildErr::new(
             "desktop_unavailable",
@@ -452,7 +452,7 @@ pub(super) fn paper_root_dir(reference: &str) -> Result<PathBuf, PaperBuildErr> 
     Ok(resolved)
 }
 
-pub(super) fn paper_safe_path(root: &Path, raw: &str) -> Result<PathBuf, PaperBuildErr> {
+pub(in crate::routes) fn paper_safe_path(root: &Path, raw: &str) -> Result<PathBuf, PaperBuildErr> {
     let rel = Path::new(raw);
     if rel.is_absolute() {
         return Err(PaperBuildErr::new(

@@ -1,9 +1,8 @@
 //! Admit ordinary human text through atomic Turn birth and worker dispatch.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tofu_contracts::document_attachments::submitted_document_ids;
 use tofu_contracts::image_attachments::submitted_image_ids;
@@ -13,10 +12,20 @@ use tofu_conversation_sync::command_policy::{
     ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY,
 };
 use tofu_conversation_sync::execution_identity::{
-    capture_execution_identity, external_runtime_action_for, validate_restore_execution_identity,
-    CapabilityIssuance, IdentityContract,
+    capture_execution_identity, external_runtime_action_for, external_runtime_selection_for_action,
+    validate_restore_execution_identity, CapabilityIssuance, IdentityContract,
 };
-use tofu_conversation_sync::workspace::resolve_workspace_config;
+
+#[cfg(test)]
+mod extra_tests;
+
+#[cfg(test)]
+use crate::routes::conversations::supervision::admission_shared::CanonicalDataDirCache;
+pub(super) use crate::routes::conversations::supervision::admission_shared::{
+    attended_tenant, canonical_data_dir, coordinator_session_role,
+    coordinator_workspace_matches_for_role, protected_except_plan, resolve_and_finalize_workspace,
+    without_project_roots, workspace_runtime_root, AdmissionError,
+};
 
 use super::turn_references::owned_references;
 use super::*;
@@ -36,64 +45,28 @@ pub(super) struct ExternalTurnSelection {
 
 /// Reuses the existing route-level evict-only retention cap (`128`,
 /// matching `PROJECTED_ROUTING_CACHE_CAP` in `model_routing.rs`).
-const TURN_SUBMIT_CACHE_CAP: usize = crate::routes::project_workspace::GITIGNORE_REGISTRY_MAX_BASES;
+pub(super) const TURN_SUBMIT_CACHE_CAP: usize =
+    crate::routes::project_workspace::GITIGNORE_REGISTRY_MAX_BASES;
 
-struct CanonicalDataDirEntry {
-    canonical: PathBuf,
-    last_used_seq: AtomicU64,
-}
-
-#[derive(Default)]
-struct CanonicalDataDirCache {
-    next_seq: AtomicU64,
-    entries: RwLock<HashMap<PathBuf, CanonicalDataDirEntry>>,
-}
-
-impl CanonicalDataDirCache {
-    fn get_or_insert(&self, data_dir: &Path) -> Option<PathBuf> {
-        if let Some(hit) = self
-            .entries
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(data_dir)
-        {
-            hit.last_used_seq.store(
-                self.next_seq.fetch_add(1, Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
-            return Some(hit.canonical.clone());
-        }
-        let canonical = data_dir.canonicalize().ok()?;
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        if !guard.contains_key(data_dir) {
-            while guard.len() >= TURN_SUBMIT_CACHE_CAP {
-                let Some(evict_key) = guard
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.last_used_seq.load(Ordering::Relaxed))
-                    .map(|(k, _)| k.clone())
-                else {
-                    break;
-                };
-                guard.remove(&evict_key);
-            }
-        }
-        guard.insert(
-            data_dir.to_path_buf(),
-            CanonicalDataDirEntry {
-                canonical: canonical.clone(),
-                last_used_seq: AtomicU64::new(seq),
-            },
-        );
-        Some(canonical)
+/// Resolve the true display name for any of the 9 supported CLI external
+/// runtimes from its canonical selection or capability action.
+pub(super) fn external_runtime_display_name(action: &str, selection: &Value) -> &'static str {
+    let driver = selection
+        .get("runtime")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let sub = selection.get("subscription").and_then(Value::as_str);
+    if let Some(spec) = tofu_agent_runtime::registry::resolve_pair(driver, sub) {
+        return spec.display_name;
     }
-}
-
-fn canonical_data_dir(data_dir: &Path) -> Option<PathBuf> {
-    static CACHE: OnceLock<CanonicalDataDirCache> = OnceLock::new();
-    CACHE
-        .get_or_init(CanonicalDataDirCache::default)
-        .get_or_insert(data_dir)
+    if let Some((action_driver, action_sub)) = external_runtime_selection_for_action(action) {
+        if let Some(spec) =
+            tofu_agent_runtime::registry::resolve_pair(action_driver, Some(action_sub))
+        {
+            return spec.display_name;
+        }
+    }
+    "External CLI"
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -281,89 +254,10 @@ use crate::routes::projects::{coordinator_turn_scope, project_error_response};
 pub(super) use tofu_contracts::conversation_dispatch::{meaningful, protected};
 use tofu_contracts::coordinator_report::ATTEMPT_SCOPE as COORDINATOR_REPORT_SCOPE;
 
-/// Project Coordinators stay confined to their single bound root. The Global
-/// Router's router-home binding is a home/mailbox identity, not a project
-/// scope; it may carry extra project/read-only roots without becoming an
-/// attended project coordinator.
-pub(super) fn coordinator_workspace_matches_for_role(
-    settings: &Map<String, Value>,
-    project: &str,
-    stored: bool,
-    allow_extra_roots: bool,
-) -> bool {
-    let mut other = settings.clone();
-    let selected = other.remove("projectPath");
-    let roots = other.remove("projectPaths");
-    let read_only = other.remove("readOnlyPaths");
-    if stored {
-        other.remove("_coordinatorProvision");
-    }
-    !protected("", &other)
-        && selected
-            .as_ref()
-            .filter(|value| meaningful(value))
-            .is_none_or(|path| path == project)
-        && (allow_extra_roots
-            || roots
-                .as_ref()
-                .filter(|value| meaningful(value))
-                .is_none_or(|roots| roots == &json!([project])))
-        && (allow_extra_roots
-            || read_only
-                .as_ref()
-                .is_none_or(|roots| roots.is_null() || roots.as_array().is_some_and(Vec::is_empty)))
-}
-
-pub(super) fn protected_except_plan(conversation: &str, settings: &Map<String, Value>) -> bool {
-    if !settings.contains_key("planMode") {
-        return protected(conversation, settings);
-    }
-    let mut other = settings.clone();
-    other.remove("planMode");
-    protected(conversation, &other)
-}
-
-pub(super) fn without_project_roots(settings: &Map<String, Value>) -> Map<String, Value> {
-    let mut other = settings.clone();
-    other.remove("projectPath");
-    other.remove("projectPaths");
-    other.remove("readOnlyPaths");
-    other
-}
-
 fn has_project_roots(settings: &Map<String, Value>) -> bool {
     ["projectPath", "projectPaths", "readOnlyPaths"]
         .iter()
         .any(|key| settings.get(*key).is_some_and(meaningful))
-}
-
-pub(super) fn coordinator_session_role(
-    routes: &NativeRoutes,
-    owner: i64,
-    scope: &Value,
-) -> &'static str {
-    let project = scope["projectPath"].as_str().unwrap_or("");
-    let router_home = crate::routes::resolve_realpath_lexical(
-        &routes.data_dir().join("router").join(owner.to_string()),
-    )
-    .to_string_lossy()
-    .into_owned();
-    let watchdog_home = crate::routes::resolve_realpath_lexical(
-        &routes
-            .data_dir()
-            .join("router")
-            .join(owner.to_string())
-            .join(".tofu-watchdog"),
-    )
-    .to_string_lossy()
-    .into_owned();
-    if project == router_home {
-        "global_router_l0"
-    } else if project == watchdog_home {
-        "watchdog"
-    } else {
-        "attended_project_coordinator"
-    }
 }
 
 /// An ordinary attended chat may select the owner's project roots (with or
@@ -386,55 +280,6 @@ pub(super) fn ordinary_project_chat(
     has_roots
 }
 
-/// Canonicalize an existing owner-selected workspace and its roots. Managed
-/// conversation workspaces stay under the server data directory and are
-/// created separately; a project path is never created by admission.
-fn canonicalize_project_workspace(config: &mut Map<String, Value>) -> Result<(), AdmissionError> {
-    let canonical_directory = |raw: &str| -> Result<PathBuf, AdmissionError> {
-        let path = Path::new(raw);
-        if !path.is_absolute() {
-            return Err(AdmissionError::BadRequest(
-                "Workspace paths must be absolute",
-            ));
-        }
-        let canonical = path
-            .canonicalize()
-            .map_err(|_| AdmissionError::BadRequest("Workspace path is not available"))?;
-        if !canonical.is_dir() {
-            return Err(AdmissionError::BadRequest(
-                "Workspace path is not a directory",
-            ));
-        }
-        Ok(canonical)
-    };
-    let Some(primary) = config.get("projectPath").and_then(Value::as_str) else {
-        return Err(AdmissionError::Unavailable);
-    };
-    let primary = canonical_directory(primary)?;
-    config.insert(
-        "projectPath".into(),
-        Value::String(primary.to_string_lossy().into_owned()),
-    );
-    for key in ["projectPaths", "readOnlyPaths"] {
-        let Some(values) = config.get(key).and_then(Value::as_array).cloned() else {
-            continue;
-        };
-        let mut canonical_roots = Vec::with_capacity(values.len());
-        for value in values {
-            let Some(raw) = value.as_str() else {
-                return Err(AdmissionError::BadRequest(
-                    "Workspace roots must be path strings",
-                ));
-            };
-            canonical_roots.push(Value::String(
-                canonical_directory(raw)?.to_string_lossy().into_owned(),
-            ));
-        }
-        config.insert(key.into(), Value::Array(canonical_roots));
-    }
-    Ok(())
-}
-
 struct TextInput<'a> {
     text: &'a str,
     quotes: Option<&'a Value>,
@@ -445,6 +290,7 @@ struct TextInput<'a> {
     folder_id: Option<&'a Value>,
     origin: Option<&'a Value>,
     context_snapshot: Option<Value>,
+    has_explicit_context_snapshot: bool,
     turn_intent: Option<&'a Value>,
     answers_question_id: Option<&'a str>,
 }
@@ -505,6 +351,7 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
                 folder_id: None,
                 origin: None,
                 context_snapshot: None,
+                has_explicit_context_snapshot: false,
                 turn_intent: top_intent,
                 answers_question_id: top_answers_qid,
             });
@@ -522,6 +369,7 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
             folder_id: None,
             origin: None,
             context_snapshot: None,
+            has_explicit_context_snapshot: false,
             turn_intent: top_intent,
             answers_question_id: top_answers_qid,
         })
@@ -570,6 +418,12 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
             None if resolved_intent.is_some() => "",
             None => return None,
         };
+        let has_explicit_context_snapshot = input
+            .get("contextSnapshot")
+            .and_then(Value::as_object)
+            .and_then(|c| c.get("snapshot"))
+            .and_then(Value::as_object)
+            .is_some_and(|s| !s.is_empty());
         Some(TextInput {
             text,
             quotes: input.get("replyQuotes").filter(|quotes| !quotes.is_null()),
@@ -580,6 +434,7 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
             folder_id: input.get("folderId").filter(|folder| !folder.is_null()),
             origin: input.get("origin").filter(|origin| origin.is_object()),
             context_snapshot: normalize_submitted_context(input),
+            has_explicit_context_snapshot,
             turn_intent: resolved_intent,
             answers_question_id: resolved_answers_qid,
         })
@@ -641,108 +496,6 @@ pub(super) fn valid_reply_quotes(value: &Value) -> bool {
     value
         .as_array()
         .is_some_and(|quotes| quotes.iter().all(Value::is_string))
-}
-
-fn ensure_managed_directory(root: &Path, directory: &Path) -> std::io::Result<()> {
-    let relative = directory
-        .strip_prefix(root)
-        .map_err(std::io::Error::other)?;
-    let mut current = root.to_path_buf();
-    for part in relative.components() {
-        let Component::Normal(part) = part else {
-            return Err(std::io::Error::other("Invalid workspace path"));
-        };
-        current.push(part);
-        match std::fs::create_dir(&current) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if !std::fs::symlink_metadata(&current)?.is_dir() {
-                    return Err(std::io::Error::other("Invalid workspace directory"));
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
-pub(super) enum AdmissionError {
-    BadRequest(&'static str),
-    TenantMismatch,
-    Unavailable,
-}
-
-impl AdmissionError {
-    pub(super) fn response(
-        self,
-        method: &Method,
-        path: &str,
-        request_id: &str,
-    ) -> Response<BoxBody> {
-        match self {
-            Self::BadRequest(message) => v4_bad_request(method, message, path, request_id),
-            Self::TenantMismatch => v4_forbidden(
-                method,
-                "Conversation tenant differs from the storage scope",
-                path,
-                request_id,
-            ),
-            Self::Unavailable => v4_problem_with_code(
-                method,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "execution_host_unavailable",
-                "Conversation execution scope is unavailable",
-                path,
-                request_id,
-            ),
-        }
-    }
-}
-
-pub(super) fn scoped_tenant(
-    routes: &NativeRoutes,
-    principal: &AuthContext,
-) -> Result<String, AdmissionError> {
-    let authority_tenant = routes.store.bound_tenant_id().map(|id| id.to_string());
-    let principal_tenant =
-        crate::licensing::crypto::normalize_tenant(principal.tenant_id.as_deref());
-    if authority_tenant
-        .as_deref()
-        .zip(principal_tenant)
-        .is_some_and(|(authority, authenticated)| authority != authenticated)
-    {
-        return Err(AdmissionError::TenantMismatch);
-    }
-    // TODO(enterprise): personal single-user TofuDB has `principal.tenant_id == None`
-    // (or blank) and falls back to the bound storage partition for
-    // `_conversationExecutionIdentity` / `_turnPrincipalTenantId`; require explicit
-    // principal tenants once multi-tenant deployments share one storage authority.
-    principal_tenant
-        .map(str::to_owned)
-        .or(authority_tenant)
-        .ok_or(AdmissionError::Unavailable)
-}
-
-/// The SQLite transport binds the owner and cannot assert a tenant.
-pub(super) fn attended_tenant(
-    routes: &NativeRoutes,
-    principal: &AuthContext,
-    owner: i64,
-) -> Result<Option<String>, AdmissionError> {
-    if let Some(bound_owner) = routes.store.bound_sqlite_owner() {
-        let principal_tenant =
-            crate::licensing::crypto::normalize_tenant(principal.tenant_id.as_deref());
-        if u64::try_from(owner).ok() != Some(bound_owner) || principal_tenant.is_some() {
-            return Err(AdmissionError::TenantMismatch);
-        }
-        return Ok(None);
-    }
-    scoped_tenant(routes, principal).map(Some)
-}
-
-fn workspace_runtime_root(root: &Path, tenant: Option<&str>) -> PathBuf {
-    root.join("conversation-tenants")
-        .join(sha256_hex(tenant.unwrap_or_default().as_bytes()))
 }
 
 #[cfg(unix)]
@@ -1474,6 +1227,7 @@ pub(super) fn ordinary_config(
         config,
         stored_settings,
         external,
+        None,
     )
 }
 
@@ -1488,6 +1242,7 @@ fn ordinary_config_with_dirs(
     config: &Map<String, Value>,
     stored_settings: Option<&Map<String, Value>>,
     external: Option<&ExternalTurnSelection>,
+    allowed_bound_coordinator_root: Option<&Path>,
 ) -> Result<Map<String, Value>, AdmissionError> {
     let subject_id = if principal.account_user_id.is_empty() {
         format!("user:{owner}")
@@ -1503,6 +1258,8 @@ fn ordinary_config_with_dirs(
     for key in [
         "model",
         "fallbackModel",
+        "disableModelFallback",
+        "disable_model_fallback",
         "reasoning",
         "reasoningEffort",
         "reasoningEnabled",
@@ -1513,13 +1270,15 @@ fn ordinary_config_with_dirs(
         "systemPromptMode",
         "preferredProviderId",
         "thinkingDepth",
+        "defaultThinkingDepth",
         "thinkingEnabled",
         "autoTranslate",
         "searchMode",
         "fetchEnabled",
         "codeExecEnabled",
         "browserEnabled",
-        "desktopEnabled",
+        "mcpEnabled",
+        "imageGenEnabled",
         "memoryEnabled",
         "disabledTools",
         "autoApply",
@@ -1530,6 +1289,11 @@ fn ordinary_config_with_dirs(
         if let Some(value) = setting(key) {
             ordinary.insert(key.into(), value.clone());
         }
+    }
+    // `desktopEnabled` is owned exclusively by conversation settings — a turn
+    // request cannot enable or override it at submission time.
+    if let Some(value) = stored_settings.and_then(|settings| settings.get("desktopEnabled")) {
+        ordinary.insert("desktopEnabled".into(), value.clone());
     }
     if let Some(profile) = setting("toolProfile").filter(|v| !v.is_null()) {
         ordinary.insert(
@@ -1663,6 +1427,7 @@ fn ordinary_config_with_dirs(
         &identity,
         external.and_then(|e| e.account.as_deref()),
         principal.has_scope("conversations"),
+        allowed_bound_coordinator_root,
     )
 }
 
@@ -1676,25 +1441,16 @@ fn finalize_ordinary_workspace_config(
     identity: &Map<String, Value>,
     external_account: Option<&str>,
     has_conversations_scope: bool,
+    allowed_bound_coordinator_root: Option<&Path>,
 ) -> Result<Map<String, Value>, AdmissionError> {
-    let root = match canonical_data_dir(data_dir) {
-        Some(path) => path,
-        None => return Err(AdmissionError::Unavailable),
-    };
-    let tenant_root = workspace_runtime_root(&root, tenant);
-    let resolved = match resolve_workspace_config(
-        identity,
+    let mut config = resolve_and_finalize_workspace(
+        data_dir,
+        tenant,
+        owner,
         conversation_id,
-        Some(owner),
-        &tenant_root.to_string_lossy(),
-        true,
-    ) {
-        Ok(resolved) => resolved,
-        Err(_) => return Err(AdmissionError::Unavailable),
-    };
-    let Some(mut config) = resolved["config"].as_object().cloned() else {
-        return Err(AdmissionError::Unavailable);
-    };
+        identity,
+        allowed_bound_coordinator_root,
+    )?;
     // Stamp after `capture_execution_identity`, which strips `reservedConfigFields`.
     // Keep normalized `principal.tenant_id` (not `tenant`): personal TofuDB mode
     // depends on `tenant: null` here while `_turnPrincipalTenantId` carries the
@@ -1713,23 +1469,6 @@ fn finalize_ordinary_workspace_config(
     );
     if let Some(account) = external_account {
         config.insert(antigravity::ATTEMPT_ACCOUNT.into(), json!(account));
-    }
-    let Some(workspace) = config.get("projectPath").and_then(Value::as_str) else {
-        return Err(AdmissionError::Unavailable);
-    };
-    if Path::new(workspace).starts_with(&root) {
-        if ensure_managed_directory(&root, Path::new(workspace)).is_err() {
-            return Err(AdmissionError::Unavailable);
-        }
-    } else {
-        // The owner selected an existing project directory. Admission may
-        // verify it, but never creates it and never rewrites it as a managed
-        // conversation workspace. The resident tool host must run in that
-        // directory rather than falling back to the server data root.
-        canonicalize_project_workspace(&mut config)?;
-        if let Some(workspace) = config.get("projectPath").cloned() {
-            config.insert("workspace".into(), workspace);
-        }
     }
     if has_conversations_scope {
         config.insert("_loadOwnedConversationReferences".into(), Value::Bool(true));
@@ -1751,6 +1490,32 @@ pub(super) async fn ordinary_config_async(
     stored_settings: Option<&Map<String, Value>>,
     external: Option<&ExternalTurnSelection>,
 ) -> Result<Map<String, Value>, AdmissionError> {
+    ordinary_config_async_with_bound_root(
+        routes,
+        principal,
+        owner,
+        conversation_id,
+        tenant,
+        config,
+        stored_settings,
+        external,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn ordinary_config_async_with_bound_root(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    owner: i64,
+    conversation_id: &str,
+    tenant: Option<&str>,
+    config: &Map<String, Value>,
+    stored_settings: Option<&Map<String, Value>>,
+    external: Option<&ExternalTurnSelection>,
+    allowed_bound_coordinator_root: Option<&Path>,
+) -> Result<Map<String, Value>, AdmissionError> {
     let data_dir = routes.data_dir();
     let config_dir = routes.config_dir();
     let principal_clone = principal.clone();
@@ -1759,6 +1524,7 @@ pub(super) async fn ordinary_config_async(
     let config = config.clone();
     let stored_settings = stored_settings.cloned();
     let external = external.cloned();
+    let bound_root = allowed_bound_coordinator_root.map(Path::to_path_buf);
     crate::spawn_blocking(move || {
         ordinary_config_with_dirs(
             &data_dir,
@@ -1770,6 +1536,7 @@ pub(super) async fn ordinary_config_async(
             &config,
             stored_settings.as_ref(),
             external.as_ref(),
+            bound_root.as_deref(),
         )
     })
     .await
@@ -1863,6 +1630,7 @@ pub(super) async fn submit(
         folder_id,
         origin: input_origin,
         context_snapshot,
+        has_explicit_context_snapshot,
         turn_intent: raw_turn_intent,
         answers_question_id,
     }) = text_input(&parsed)
@@ -2098,38 +1866,45 @@ pub(super) async fn submit(
     // A declared-owner Turn needs its own binding. An ordinary project chat
     // needs one only when this conversation is that project's bound lead:
     // the binding names exactly one conversation, so it stays the Coordinator
-    // even when its identity does not use the coordinator prefix. Only other
-    // conversations remain ordinary project chats.
-    let coordinator_project = if (coordinator_required || project_ordinary)
-        && principal.has_scope("conversations")
-        && !conversation_id.starts_with("worker-")
-        && parsed.get("laneId").is_none_or(|lane| lane == "main")
-    {
-        let project = stored_settings
-            .and_then(|settings| settings.get("projectPath"))
-            .and_then(Value::as_str)
-            .filter(|project| !project.is_empty())
-            .or_else(|| {
-                raw_settings
-                    .and_then(|settings| settings.get("projectPath"))
-                    .and_then(Value::as_str)
-                    .filter(|project| !project.is_empty())
-            })
-            .or_else(|| {
-                config
-                    .get("projectPath")
-                    .and_then(Value::as_str)
-                    .filter(|project| !project.is_empty())
-            });
-        if project.is_none() && coordinator_required {
+    // even when its identity does not use the coordinator prefix. Always
+    // perform the server-side binding lookup regardless of caller scopes or
+    // `laneId` so a chat-only token or non-main lane cannot bypass coordinator
+    // scope enforcement.
+    let non_main_lane = parsed
+        .get("laneId")
+        .and_then(Value::as_str)
+        .is_some_and(|lane| lane != "main");
+    let has_explicit_parent = parsed
+        .get("parentTurnId")
+        .and_then(Value::as_str)
+        .is_some_and(|parent| !parent.is_empty());
+    let coordinator_project =
+        if (coordinator_required || project_ordinary) && !conversation_id.starts_with("worker-") {
+            let project = stored_settings
+                .and_then(|settings| settings.get("projectPath"))
+                .and_then(Value::as_str)
+                .filter(|project| !project.is_empty())
+                .or_else(|| {
+                    raw_settings
+                        .and_then(|settings| settings.get("projectPath"))
+                        .and_then(Value::as_str)
+                        .filter(|project| !project.is_empty())
+                })
+                .or_else(|| {
+                    config
+                        .get("projectPath")
+                        .and_then(Value::as_str)
+                        .filter(|project| !project.is_empty())
+                });
+            if project.is_none() && coordinator_required {
+                return unsupported("This conversation requires its declared execution owner");
+            }
+            project
+        } else if coordinator_required {
             return unsupported("This conversation requires its declared execution owner");
-        }
-        project
-    } else if coordinator_required {
-        return unsupported("This conversation requires its declared execution owner");
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     let expected_revision = metadata
         .and_then(|meta| meta.get("rev"))
         .and_then(Value::as_u64);
@@ -2146,8 +1921,8 @@ pub(super) async fn submit(
     let coordinator = match coordinator_scope_res {
         None => None,
         Some(Ok(Some(scope))) => {
-            if plan_mode {
-                return unsupported("Plan Mode requires a managed text Turn");
+            if plan_mode || !principal.has_scope("conversations") || non_main_lane {
+                return unsupported("This conversation requires its declared execution owner");
             }
             let Some(canonical) = scope["projectPath"].as_str() else {
                 return unsupported("This conversation requires its declared execution owner");
@@ -2214,7 +1989,11 @@ pub(super) async fn submit(
     {
         return bad_request("A message, attachment or conversation reference is required");
     }
-    let mut config = match ordinary_config_async(
+    let bound_coordinator_root = coordinator
+        .as_ref()
+        .and_then(|scope| scope["projectPath"].as_str())
+        .map(Path::new);
+    let mut config = match ordinary_config_async_with_bound_root(
         routes,
         principal,
         owner,
@@ -2223,6 +2002,7 @@ pub(super) async fn submit(
         config,
         stored_settings,
         external_selection.as_ref(),
+        bound_coordinator_root,
     )
     .await
     {
@@ -2291,7 +2071,7 @@ pub(super) async fn submit(
         ));
     let planning = json!({
         "plan_mode":plan_mode,"output_actor_override":output_actor,"output_kind_override":output_kind,
-        "data":parsed,"config":{},"command_id":command,"request_started_at":request_started_at_ms as f64 / 1000.0,
+        "data":parsed,"config":Value::Object(config.clone()),"command_id":command,"request_started_at":request_started_at_ms as f64 / 1000.0,
         "expected_conversation_revision":expected_revision,"raw_defaults":defaults,"raw_message":{"text":text},
         "private_setting_keys":private.iter().collect::<BTreeSet<_>>(),
     });
@@ -2347,6 +2127,12 @@ pub(super) async fn submit(
     if let Some(context_snapshot) = context_snapshot {
         input_projection["contextSnapshot"] = context_snapshot;
     }
+    let has_non_steerable_rich_input = !attachment_ids.is_empty()
+        || !video_ids.is_empty()
+        || references.as_ref().is_some_and(|refs| !refs.is_empty())
+        || quotes.is_some_and(meaningful)
+        || has_explicit_context_snapshot
+        || plan_mode;
     if let Some(quotes) = quotes.filter(|quotes| meaningful(quotes)) {
         input_projection["replyQuotes"] = quotes.clone();
     }
@@ -2378,12 +2164,57 @@ pub(super) async fn submit(
         );
     }
 
+    let tenant_scope = tenant.as_deref().unwrap_or("");
+
     if inject_mode == Some("queue") {
+        if non_main_lane || has_explicit_parent {
+            return bad_request(
+                "Queued turns only support the main lane without an explicit parentTurnId",
+            );
+        }
+        if document.is_none() {
+            let conv_defaults = plan["conversationDefaults"].as_object();
+            let create_title = conv_defaults
+                .and_then(|d| d.get("title"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("New conversation");
+            let create_settings = conv_defaults
+                .and_then(|d| d.get("settings"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let create_at = conv_defaults
+                .and_then(|d| d.get("createdAt"))
+                .and_then(Value::as_i64)
+                .unwrap_or(request_started_at_ms);
+            let mut create_payload = Map::new();
+            create_payload.insert("conv_id".into(), json!(conversation_id));
+            create_payload.insert("user_id".into(), json!(owner));
+            create_payload.insert("title".into(), json!(create_title));
+            create_payload.insert("created_at".into(), json!(create_at));
+            create_payload.insert("updated_at".into(), json!(create_at));
+            create_payload.insert("settings".into(), create_settings);
+            let create_receipt = format!(
+                "conversation-queue-create:{}",
+                sha256_hex(
+                    format!("{tenant_scope}\n{owner}\n{conversation_id}\n{command}").as_bytes()
+                )
+            );
+            if let Err(err) = routes
+                .command("conversation.create", create_payload, Some(create_receipt))
+                .await
+            {
+                if err.code != "database_conflict" {
+                    return v4_storage_problem(method, &err, path, request_id, false);
+                }
+            }
+        }
         let resp = enqueue_turn_input(
             routes,
             method,
             path,
             request_id,
+            tenant_scope,
             owner,
             conversation_id,
             &command,
@@ -2410,19 +2241,26 @@ pub(super) async fn submit(
         return resp;
     }
 
+    let steer_text_owned = match normalized_turn_intent.as_ref() {
+        Some(intent_doc) => {
+            tofu_core_utils::turn_intent::turn_intent_model_prompt(intent_doc, text)
+                .unwrap_or_else(|_| text.to_owned())
+        }
+        None => text.to_owned(),
+    };
+
     if inject_mode == Some("steer") {
+        if has_non_steerable_rich_input || non_main_lane || has_explicit_parent {
+            return bad_request(
+                "Live steer only supports text and images on the main lane; submit attachments, videos, references, reply quotes, context snapshots, plan mode, or branched turns as a queued or regular turn",
+            );
+        }
         if let Some((attempt_id, task_id)) =
             find_active_steerable_attempt(routes, owner, conversation_id).await
         {
-            let steer_text_owned = match normalized_turn_intent.as_ref() {
-                Some(intent_doc) => {
-                    tofu_core_utils::turn_intent::turn_intent_model_prompt(intent_doc, text)
-                        .unwrap_or_else(|_| text.to_owned())
-                }
-                None => text.to_owned(),
-            };
             if let Ok(result) = commit_live_steer(
                 routes,
+                tenant_scope,
                 owner,
                 conversation_id,
                 &attempt_id,
@@ -2511,7 +2349,7 @@ pub(super) async fn submit(
     ]));
     let receipt_id = format!(
         "conversation-submit:{}",
-        sha256_hex(format!("{conversation_id}\n{command}").as_bytes())
+        sha256_hex(format!("{tenant_scope}\n{owner}\n{conversation_id}\n{command}").as_bytes())
     );
     match routes
         .command("turn.create_pair", payload, Some(receipt_id))
@@ -2570,12 +2408,13 @@ pub(super) async fn submit(
             {
                 if let Ok(result) = commit_live_steer(
                     routes,
+                    tenant_scope,
                     owner,
                     conversation_id,
                     &attempt_id,
                     &task_id,
                     &command,
-                    text,
+                    &steer_text_owned,
                     input_projection.get("images"),
                     turn_origin.as_ref(),
                 )
@@ -2630,6 +2469,7 @@ pub(super) async fn submit(
                 method,
                 path,
                 request_id,
+                tenant_scope,
                 owner,
                 conversation_id,
                 &command,
@@ -2795,7 +2635,7 @@ async fn find_active_steerable_attempt(
         ("user_id".into(), json!(owner)),
         (
             "task_kinds".into(),
-            json!(["conversation-attempt", "conversation-plan"]),
+            json!(tofu_contracts::worker_job::ALL_CONVERSATION_TASK_KINDS),
         ),
     ]);
     let Value::Array(rows) = routes.query("worker_job.active.list", payload).await.ok()? else {
@@ -2843,8 +2683,10 @@ async fn find_active_steerable_attempt(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn commit_live_steer(
     routes: &NativeRoutes,
+    tenant_scope: &str,
     owner: i64,
     conversation_id: &str,
     attempt_id: &str,
@@ -2876,7 +2718,10 @@ async fn commit_live_steer(
     ]);
     let receipt = format!(
         "conversation-steer:{}",
-        sha256_hex(format!("{conversation_id}\n{attempt_id}\n{command_id}").as_bytes())
+        sha256_hex(
+            format!("{tenant_scope}\n{owner}\n{conversation_id}\n{attempt_id}\n{command_id}")
+                .as_bytes()
+        )
     );
     let committed = routes
         .command("turn.steer.commit", payload, Some(receipt))
@@ -2900,11 +2745,13 @@ async fn commit_live_steer(
     Ok(committed)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn enqueue_turn_input(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
     request_id: &str,
+    tenant_scope: &str,
     owner: i64,
     conversation_id: &str,
     command_id: &str,
@@ -2940,7 +2787,10 @@ async fn enqueue_turn_input(
         ("config".into(), Value::Object(config.clone())),
         ("created_at_ms".into(), json!(created_at_ms)),
     ]);
-    let receipt = format!("conversation-queue:{queue_id}");
+    let receipt = format!(
+        "conversation-queue:{}",
+        sha256_hex(format!("{tenant_scope}\n{owner}\n{conversation_id}\n{queue_id}").as_bytes())
+    );
     match routes
         .command("queue.enqueue", payload, Some(receipt))
         .await
@@ -2984,7 +2834,6 @@ async fn enqueue_turn_input(
             if let Some(queue_item) = queue_item {
                 ack.insert("queueItem".to_owned(), queue_item);
             }
-            ack.insert("item".to_owned(), item);
             v4_json_response(method, StatusCode::OK, &Value::Object(ack), request_id)
         }
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
@@ -3014,12 +2863,23 @@ mod tests {
             operation: &str,
             payload: &Map<String, Value>,
         ) -> Result<Value, crate::routes::RouteStorageError> {
-            assert_eq!(operation, "conversation.get");
             assert_eq!(payload["user_id"], 7);
-            if payload["conv_id"] == "new-conversation" {
-                return Ok(Value::Null);
+            match operation {
+                "conversation.get" => {
+                    if payload["conv_id"] == "new-conversation" {
+                        return Ok(Value::Null);
+                    }
+                    Ok(json!({"metadata":{"rev":12,"settings":self.settings}}))
+                }
+                "record.get" => {
+                    assert_eq!(
+                        payload["namespace"],
+                        tofu_contracts::project_dispatch::COORDINATION_BINDING_NAMESPACE
+                    );
+                    Ok(Value::Null)
+                }
+                other => panic!("unexpected query operation: {other}"),
             }
-            Ok(json!({"metadata":{"rev":12,"settings":self.settings}}))
         }
 
         fn command(
@@ -3297,10 +3157,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{response}");
         let writes = store.writes.lock().unwrap();
         assert_eq!(writes.len(), 1);
-        // The Turn runs with the client's resolved toggle...
-        assert_eq!(writes[0].1["config"]["desktopEnabled"], true);
-        // ...but the durable conversation authorization is owned by settings,
-        // so a Turn echo can never re-enable desktop waits the owner disabled.
+        // `desktopEnabled` is owned exclusively by conversation settings:
+        // a caller's Turn payload cannot escalate `desktopEnabled` above the
+        // stored conversation authorization, nor rewrite creation defaults.
+        assert_eq!(writes[0].1["config"]["desktopEnabled"], false);
         assert!(
             writes[0].1["conversation_defaults"]["settings"]
                 .get("desktopEnabled")

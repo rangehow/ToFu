@@ -35,13 +35,19 @@ use crate::engine::subagent_runner::{
     SUBAGENT_ALLOWED_WRITABLE_TOOLS,
 };
 use crate::engine::types::{ProviderOutcome, ToolRun};
-use tofu_bytes_util::{normalize_project_path, sha256_hex};
+use tofu_bytes_util::sha256_hex;
 use tofu_contracts::direct_model_pricing::DirectModelPriceWitness;
 use tofu_contracts::swarm_native_dispatch::{
     NativeSwarmAgent, NativeSwarmLaunch, LAUNCH_MODE, MODEL_OUTCOME_UNCONFIRMED, RUN_CANCELLED,
     WORKER_JOB_CONTRACT,
 };
 use tofu_storage_client::swarm_archive;
+
+#[path = "swarm_admission.rs"]
+mod swarm_admission;
+use swarm_admission::{
+    admit_admitted_swarm_session, format_storage_error_detail, project_canonical_archive_result,
+};
 
 pub(super) const TOOL: &str = "spawn_agents";
 
@@ -295,18 +301,18 @@ pub(super) fn prepare(
 }
 
 #[derive(Debug, Clone)]
-struct ParsedSubagentSpec {
-    agent_id: String,
-    role: String,
-    objective: String,
-    depends_on: Vec<String>,
-    model_tier: String,
-    project_path: Option<String>,
-    isolation: String,
-    auto_land: bool,
-    runtime: String,
-    external_model: Option<String>,
-    verification_command: Option<String>,
+pub(super) struct ParsedSubagentSpec {
+    pub(super) agent_id: String,
+    pub(super) role: String,
+    pub(super) objective: String,
+    pub(super) depends_on: Vec<String>,
+    pub(super) model_tier: String,
+    pub(super) project_path: Option<String>,
+    pub(super) isolation: String,
+    pub(super) auto_land: bool,
+    pub(super) runtime: String,
+    pub(super) external_model: Option<String>,
+    pub(super) verification_command: Option<String>,
 }
 
 impl ParsedSubagentSpec {
@@ -759,232 +765,6 @@ fn fold_subagent_frame(
     );
 }
 
-/// Canonical `RUN_RESULT_FIELDS` projected by `tofu-db::swarm::lifecycle` and
-/// `tofu-sql-authority::swarm_teardown::verify_archives`.
-const CANONICAL_SWARM_RUN_RESULT_FIELDS: &[&str] = &[
-    "status",
-    "final_answer",
-    "error_message",
-    "contract_error",
-    "recovery_reason",
-    "elapsed_seconds",
-    "rounds_used",
-    "tool_calls_made",
-    "prompt_tokens",
-    "completion_tokens",
-    "total_tokens",
-    "cost_usd",
-];
-
-fn project_canonical_archive_result(result: &Value, rounds_used: u64) -> Value {
-    let mut out = serde_json::Map::new();
-    if let Some(obj) = result.as_object() {
-        for field in CANONICAL_SWARM_RUN_RESULT_FIELDS {
-            if let Some(val) = obj.get(*field) {
-                out.insert((*field).to_owned(), val.clone());
-            }
-        }
-    }
-    if rounds_used != 0 || out.contains_key("rounds_used") {
-        out.insert("rounds_used".to_owned(), json!(rounds_used));
-    }
-    Value::Object(out)
-}
-
-/// Build the exact-run identity required by `swarm.session.delete_exact`
-/// (mirroring `tofu-db::swarm::lifecycle::session_identity` and
-/// `tofu-sql-authority::swarm_teardown::delete_exact`).
-fn build_exact_teardown_identity(
-    canonical: &str,
-    owner_user_id: u64,
-    existing: &Value,
-) -> Option<serde_json::Map<String, Value>> {
-    let run_id = existing["task_id"].as_str().filter(|s| !s.is_empty())?;
-    let conv_id = existing["conv_id"].as_str()?;
-    let config = existing["config"].as_object()?;
-    let owner = config
-        .get("user_id")
-        .and_then(Value::as_u64)
-        .filter(|&id| id == owner_user_id)?;
-    let parent = config.get("parent_cfg").and_then(Value::as_object);
-    let project = parent
-        .and_then(|p| {
-            p.get("canonicalProjectPath")
-                .or_else(|| p.get("projectPath"))
-                .and_then(Value::as_str)
-        })
-        .or_else(|| config.get("project_path").and_then(Value::as_str))
-        .unwrap_or("");
-    let tenant = parent
-        .and_then(|p| p.get("_tenant_id"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let mut map = serde_json::Map::new();
-    map.insert("swarm_key".into(), json!(canonical));
-    map.insert("run_id".into(), json!(run_id));
-    map.insert("owner_id".into(), json!(owner));
-    map.insert("tenant_id".into(), json!(tenant));
-    map.insert("conversation_id".into(), json!(conv_id));
-    map.insert(
-        "project_path".into(),
-        json!(normalize_project_path(project)),
-    );
-    Some(map)
-}
-
-/// Verify locally that every agent in `existing` has a matching canonical
-/// `swarm.run_results.v1` archive so `swarm.session.delete_exact` never trips a
-/// predictable `database_conflict` on sessions that intentionally retained
-/// unlanded worktree metadata in their archive record.
-fn terminated_session_archives_ready_for_exact_delete(
-    client: &StorageV2Client,
-    owner_user_id: u64,
-    existing: &Value,
-    identity: &serde_json::Map<String, Value>,
-) -> bool {
-    let Ok(owner_i64) = i64::try_from(owner_user_id) else {
-        return false;
-    };
-    let Some(run_id) = identity.get("run_id").and_then(Value::as_str) else {
-        return false;
-    };
-    let Some(agents) = existing.get("agents").and_then(Value::as_array) else {
-        return false;
-    };
-    for agent in agents {
-        let Some(agent_id) = agent.get("agent_id").and_then(Value::as_str) else {
-            return false;
-        };
-        let rounds = agent
-            .get("rounds_used")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let key = swarm_archive::key(owner_i64, run_id, agent_id);
-        let Ok(row) = client.query(
-            "record.get",
-            json!({
-                "namespace": swarm_archive::NAMESPACE,
-                "key": key,
-                "user_id": owner_i64,
-            })
-            .as_object(),
-            None,
-            None,
-        ) else {
-            return false;
-        };
-        let value = &row["value"];
-        if row.is_null() || !value.is_object() {
-            return false;
-        }
-        let mut expected_result = project_canonical_archive_result(&agent["result"], rounds);
-        expected_result.sort_all_objects();
-        let mut actual_result = value["result"].clone();
-        actual_result.sort_all_objects();
-        if value.get("format") != Some(&json!(swarm_archive::FORMAT))
-            || value.get("agentId") != Some(&json!(agent_id))
-            || value.get("ownerId") != Some(&json!(owner_user_id))
-            || value.get("swarmRunId") != Some(&json!(run_id))
-            || value.get("swarmKey") != identity.get("swarm_key")
-            || value.get("conversationId") != identity.get("conversation_id")
-            || value.get("role") != agent.get("role")
-            || value.get("objective") != agent.get("objective")
-            || value.get("status") != agent.get("status")
-            || actual_result != expected_result
-        {
-            return false;
-        }
-    }
-    true
-}
-
-/// Allocate the durable `swarm_key` for an admitted Swarm run:
-/// - Prefer the canonical `swarm:{owner}:{conv_id}` slot so default `poll` and
-///   UI reads resolve immediately. If a prior run in that slot is already
-///   `terminated` (and inactive locally), retire its session header via exact
-///   `swarm.session.delete_exact` (its per-agent records remain durable in
-///   `swarm.run_results.v1`).
-/// - If another Swarm run is actively executing concurrently on the canonical
-///   slot (or a prior terminated run still holds unlanded worktree metadata),
-///   allocate an isolated sibling key `swarm:{owner}:{conv_id}:{run_tag}` so
-///   both Swarm waves execute cleanly without `database_conflict`.
-fn allocate_admitted_swarm_key(
-    client: &StorageV2Client,
-    swarms: &SwarmSessionRegistry,
-    owner_user_id: u64,
-    conversation_id: &str,
-    attempt_id: &str,
-    run_digest: &str,
-    cmd_prefix: &str,
-) -> String {
-    let scope = if conversation_id.is_empty() {
-        attempt_id
-    } else {
-        conversation_id
-    };
-    let canonical = format!("swarm:{owner_user_id}:{scope}");
-    let sibling = format!("{canonical}:{}", &run_digest[..12]);
-    if swarms.is_swarm_active(owner_user_id, &canonical) {
-        return sibling;
-    }
-    let existing = client
-        .query(
-            "swarm.session.get",
-            json!({
-                "swarm_key": canonical,
-                "user_id": owner_user_id,
-                "include_agents": true,
-            })
-            .as_object(),
-            None,
-            None,
-        )
-        .unwrap_or(Value::Null);
-    if existing.is_null() {
-        return canonical;
-    }
-    if existing["status"].as_str() == Some("terminated") {
-        if let Some(identity) = build_exact_teardown_identity(&canonical, owner_user_id, &existing)
-        {
-            if terminated_session_archives_ready_for_exact_delete(
-                client,
-                owner_user_id,
-                &existing,
-                &identity,
-            ) {
-                let prev_run_id = identity["run_id"].as_str().unwrap_or("");
-                let lifecycle = client
-                    .query("swarm.session.lifecycle.get", Some(&identity), None, None)
-                    .unwrap_or(Value::Null);
-                let writer_epoch = lifecycle
-                    .get("checkpoint_writer_epoch")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let mut delete_payload = identity.clone();
-                delete_payload.insert("disposition".into(), json!("ordinary_retirement"));
-                delete_payload.insert("checkpoint_writer_epoch".into(), json!(writer_epoch));
-                let del_cmd = bounded_swarm_command_id(
-                    format!("{cmd_prefix}:retire-prev"),
-                    "swarm-retire-prev",
-                    owner_user_id,
-                    json!([cmd_prefix, attempt_id, &canonical, prev_run_id]),
-                );
-                if let Ok(reply) = client.command(
-                    "swarm.session.delete_exact",
-                    Some(&delete_payload),
-                    Some(&del_cmd),
-                    None,
-                ) {
-                    if reply["deleted"] == Value::Bool(true) {
-                        return canonical;
-                    }
-                }
-            }
-        }
-    }
-    sibling
-}
-
 impl LaunchPort {
     fn ensure_routes(&self) -> Result<&ResolvedSwarmRoutes, String> {
         self.resolved_routes
@@ -1288,16 +1068,6 @@ impl LaunchPort {
         );
         let run_id = format!("run-{}", &run_digest[..24]);
         let cmd_prefix = format!("swarm-admitted:{}:{}", self.attempt_id, call.id);
-        let swarm_key = allocate_admitted_swarm_key(
-            &self.client,
-            &self.swarms,
-            self.owner_user_id,
-            &self.conversation_id,
-            &self.attempt_id,
-            &run_digest,
-            &cmd_prefix,
-        );
-
         let default_project = canonical_path_string(&self.workspace);
         let session_specs: Vec<Value> = specs
             .iter()
@@ -1331,35 +1101,31 @@ impl LaunchPort {
             "run_id": run_id,
             "primary_model": resolved_routes.primary_model,
         });
-        let session_payload = json!({
-            "swarm_key": swarm_key,
-            "conv_id": self.conversation_id,
-            "task_id": run_id,
-            "status": "running",
-            "specs": session_specs,
-            "config": session_config,
-            "now_ms": now,
-        });
-        let session_cmd_id = bounded_swarm_command_id(
-            format!("{cmd_prefix}:session-start"),
-            "swarm-session-start",
+        let swarm_key = match admit_admitted_swarm_session(
+            &self.client,
+            &self.swarms,
             self.owner_user_id,
-            json!([&cmd_prefix, &self.attempt_id, &call.id]),
-        );
-        if let Err(err) = self.client.command(
-            "swarm.session.save",
-            session_payload.as_object(),
-            Some(&session_cmd_id),
-            None,
+            &self.conversation_id,
+            &self.attempt_id,
+            &call.id,
+            &run_id,
+            &run_digest,
+            &cmd_prefix,
+            &session_specs,
+            &session_config,
+            now,
         ) {
-            return ToolRun::Finished {
-                output: format!(
-                    "Swarm session admission failed ({}: {})",
-                    err.code, err.message
-                ),
-                is_error: true,
-            };
-        }
+            Ok(key) => key,
+            Err(err) => {
+                return ToolRun::Finished {
+                    output: format!(
+                        "Swarm session admission failed ({})",
+                        format_storage_error_detail(&err)
+                    ),
+                    is_error: true,
+                };
+            }
+        };
 
         let session_cancel = CancelToken::new();
         let parent_cancel_clone = session_cancel.clone();
@@ -1410,6 +1176,8 @@ impl LaunchPort {
             );
             let agent_payload = json!({
                 "swarm_key": swarm_key,
+                "run_id": run_id,
+                "checkpoint_writer_epoch": 0,
                 "agent_id": spec.agent_id,
                 "role": spec.role,
                 "objective": spec.objective,
@@ -1437,17 +1205,19 @@ impl LaunchPort {
                 Some(&agent_cmd_id),
                 None,
             ) {
-                // Roll back the newly created Swarm session so partial admission
-                // failure never leaves an orphan `running` session behind.
+                // Roll back the newly created Swarm session with its exact run fence so
+                // partial admission failure never leaves an orphan `running` session behind.
                 let rollback_payload = json!({
                     "swarm_key": swarm_key,
+                    "run_id": run_id,
+                    "checkpoint_writer_epoch": 0,
                     "now_ms": now_unix_ms(),
                 });
                 let rollback_cmd_id = bounded_swarm_command_id(
                     format!("{cmd_prefix}:admission-rollback:{idx}"),
                     "swarm-admission-rollback",
                     self.owner_user_id,
-                    json!([&cmd_prefix, idx]),
+                    json!([&cmd_prefix, &self.attempt_id, &call.id, idx]),
                 );
                 if let Err(term_err) = self.client.command(
                     "swarm.session.terminate",
@@ -1462,8 +1232,9 @@ impl LaunchPort {
                 }
                 return ToolRun::Finished {
                     output: format!(
-                        "Swarm agent '{}' admission failed ({}: {})",
-                        spec.agent_id, err.code, err.message
+                        "Swarm agent '{}' admission failed ({})",
+                        spec.agent_id,
+                        format_storage_error_detail(&err)
                     ),
                     is_error: true,
                 };
@@ -1832,6 +1603,8 @@ impl LaunchPort {
                             );
                             let running_payload = json!({
                                 "swarm_key": swarm_key,
+                                "run_id": run_id,
+                                "checkpoint_writer_epoch": 0,
                                 "agent_id": spec.agent_id,
                                 "role": spec.role,
                                 "objective": spec.objective,
@@ -2298,11 +2071,13 @@ impl LaunchPort {
                 let _ = handle.join();
             }
 
-            // Terminate the durable Swarm session using the canonical `swarm.session.terminate`
-            // operation so TofuDB/SQLite marks the header `terminated` cleanly (individual
-            // agent outcomes remain durable in `swarm.run_results.v1`).
+            // Terminate the durable Swarm session using the exact-run `swarm.session.terminate`
+            // fence so TofuDB/SQLite marks the lifecycle-managed header `terminated` cleanly
+            // (individual agent outcomes remain durable in `swarm.run_results.v1`).
             let term_payload = json!({
                 "swarm_key": bg_swarm_key,
+                "run_id": bg_run_id,
+                "checkpoint_writer_epoch": 0,
                 "now_ms": now_unix_ms(),
             });
             let term_cmd_id = bounded_swarm_command_id(
@@ -2352,7 +2127,7 @@ impl LaunchPort {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn persist_admitted_agent_outcome(
+pub(super) fn persist_admitted_agent_outcome(
     client: &StorageV2Client,
     swarms: &SwarmSessionRegistry,
     registry: &ActiveTurnRegistry,
@@ -2370,6 +2145,8 @@ fn persist_admitted_agent_outcome(
     let now = now_unix_ms();
     let payload = json!({
         "swarm_key": swarm_key,
+        "run_id": run_id,
+        "checkpoint_writer_epoch": 0,
         "agent_id": spec.agent_id,
         "role": spec.role,
         "objective": spec.objective,

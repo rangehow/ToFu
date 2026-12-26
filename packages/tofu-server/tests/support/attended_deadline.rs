@@ -187,8 +187,17 @@ fn verify(
             row["settlement"]["error"]["detail"], "execution_deadline_exceeded",
             "{row}"
         );
-        assert_eq!(row["settlement"]["resumeOptions"], json!([]), "{row}");
     }
+    assert_eq!(
+        expired["settlement"]["resumeOptions"],
+        json!([]),
+        "{expired}"
+    );
+    assert_eq!(
+        active["settlement"]["resumeOptions"],
+        json!([{"operation": "regenerate", "anchor": {"type": "turn_start"}}]),
+        "{active}"
+    );
     assert_eq!(
         active["projection"]["content"], "Before expiry. ",
         "{active}"

@@ -1,10 +1,24 @@
 //! An attended token cap must constrain the model before transport entry.
 use super::swarm_dispatch::{connect_authority, read_request, send, start_swarm_resident, MODEL};
 use super::*;
+use tofu_core_rs::engine::checkpoint::{build_checkpoint, CheckpointInput};
+use tofu_core_rs::engine::ports::{DurableStore, StoreError};
+use tofu_core_rs::engine::serve::LiveProjection;
 use tofu_core_rs::engine::storage_v2::{
     claim_next_worker_job, dispatch_attempt_worker, read_attempt, read_turn_record, start_attempt,
-    WorkerClaim,
+    CheckpointArchive, SteerRequeue, StorageIdentity, StorageV2DurableStore, WorkerClaim,
 };
+use tofu_core_rs::engine::types::{Message as ModelMessage, Role};
+
+struct NoopRequeue;
+impl SteerRequeue for NoopRequeue {
+    fn requeue(&self, _: &StorageIdentity, _: &Value, _: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
+    fn confirm(&self, _: &StorageIdentity, _: &[Value]) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
 
 #[test]
 fn sqlite_attended_token_budget_refuses_before_model_transport() {
@@ -150,6 +164,50 @@ fn verify(
     )
     .unwrap();
     assert_eq!(started["status"], "running", "{started}");
+    let initial = read_turn_record(&client, 1, abandoned.0, &abandoned.1).unwrap();
+    let durable = StorageV2DurableStore::new(
+        Arc::new(connect_authority(&root, &connection)),
+        StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: abandoned.0.to_owned(),
+            task_id: abandoned.3.clone(),
+            turn_id: abandoned.1.clone(),
+            attempt_id: abandoned.2.clone(),
+        },
+        CheckpointArchive {
+            archive_id: format!("ckpt-{}", abandoned.2),
+            created_at_ms: now_ms(),
+        },
+        Arc::new(LiveProjection::new(
+            initial["projectionRevision"].as_u64().unwrap(),
+            1,
+            String::new(),
+            String::new(),
+            Vec::new(),
+        )),
+        Arc::new(NoopRequeue),
+    )
+    .unwrap()
+    .with_publication_fence(old_claim.to_json(), None);
+    let checkpoint = build_checkpoint(
+        &CheckpointInput {
+            turn_id: &abandoned.1,
+            attempt_id: &abandoned.2,
+            messages: &[ModelMessage::text(
+                Role::User,
+                "Abandoned bounded token prompt",
+            )],
+            includes_current_run: true,
+            unverified_inbox_delivery: false,
+            repeatable_cut_call_ids: &[],
+            prior_turn_tool_count: 0,
+            content: "",
+            thinking: "",
+        },
+        None,
+    )
+    .unwrap();
+    durable.save_checkpoint(&checkpoint).unwrap();
 
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     let finished = Arc::new(AtomicBool::new(false));

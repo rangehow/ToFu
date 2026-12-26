@@ -160,10 +160,19 @@ pub fn build_system_context_with_authority(
 
     // 0b. Installed external coding CLI runtimes (static filesystem inventory;
     //     omits volatile cooldown counts so Layer-1 KV prefix stays immutable).
-    let mut cli_labels: Vec<String> = tofu_agent_runtime::registry::discover_installed_clis()
-        .into_iter()
-        .map(|cli| format!("{} (`{}`)", cli.display_name, cli.driver))
-        .collect();
+    //     Gated behind external-runtime admission so non-admitted owners never leak host PATH CLIs.
+    let mut cli_labels: Vec<String> =
+        if crate::engine::tools::coordination_runtime::delegate_external_runtime_admitted(
+            Some(data_root),
+            owner_user_id,
+        ) {
+            tofu_agent_runtime::registry::discover_installed_clis()
+                .into_iter()
+                .map(|cli| format!("{} (`{}`)", cli.display_name, cli.driver))
+                .collect()
+        } else {
+            Vec::new()
+        };
     cli_labels.sort();
     if !cli_labels.is_empty() {
         lines.push(format!(

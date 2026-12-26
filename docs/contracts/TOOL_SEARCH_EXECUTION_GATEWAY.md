@@ -144,6 +144,14 @@ return second.status === "ok" ? await tools.value(second) : second;
 
 **Alternatives rejected:** 直接增删顶层 `tools` 会使长对话中途每次调整都重算整段前缀 KV 缓存；仅靠 prompt 提醒而不从 `executable_tool_catalog` 硬撤销无法阻止模型误调用；把所有新增/停用的 MCP 工具名广播进 `<tool_catalog_delta>` 会违反 2026-11-13 MCP search-only 零泄露约束；在所有兼容 Responses 路由无条件发送 `allowed_tools` 会被不支持该字段的代理拒绝。规格：the owning crate's test suite、`packages/tofu-core-rs/src/tools_catalog/`、`frontend/src/features/conversation-tools/controller.test.ts`。
 
+## 会话角色、工作区与 Plan Mode 策略可见性（2026-12-26）
+
+**Problem:** 当模型在普通交互式会话（`SessionRole::Unspecified`）、仅派发协调角色（`GlobalRouterL0`/`ProjectCoordinatorL1`）、只读 Worker 或 Plan Mode 中按精确名称搜索一个真实存在的内置工具（例如阅读仓库 `AGENTS.md` 后在交互式会话中调用 `search_tools("integration_checkpoint")`），旧路径仅在用户 `disabledTools` 非空时才生成 `capability_availability`，且未清除已解释工具的 `missing_name`；结果只返回裸 `missing_name` 与“目录会在后续轮次刷新”的误导性提示，前端也仅渲染 `本轮工具目录中没有名为 … 的可执行工具`，既无法向模型解释替代路径，又误导用户以为工具丢失。
+
+**Decision:** `ProductionToolPort::search_tools_value_inner`（`packages/tofu-core-rs/src/engine/tools/mod.rs`）复用与 `effective_search_catalog` 同一份角色过滤判定（`is_role_excluded_for_unspecified`、`surface::is_direct_execution_tool`、`tool_role_policy::dag_worker_tool`、`HUMAN_GATE_TOOLS` 与 `plan_mode_soft_revoked`），对缺失的已知内置工具名返回结构化 `capability_availability`（`reason_code` 分别为 `tool_disabled_by_user`、`tool_blocked_in_plan_mode`、`tool_unavailable_for_session_role`、`tool_unavailable_for_workspace`），附明确原因与可操作替代路径（例如交互式会话中的 `integration_checkpoint` 指向 `git commit` + `tofu-project-cli land`，`delegate_project_work` 指向 `spawn_agents`），并按契约从 `missing_name` / `missing_names` 中移除已解释名称、更新 `notice`；真正不存在的未知名称仍保留 `missing_name`。不披露可执行 schema，不放宽任何权限边界。前端沿用既有 `tool_catalog_availability` 投影直接展示原因与替代建议。
+
+**Alternatives rejected:** 向交互式会话开放 `integration_checkpoint`（破坏委托 Worker 专用 worktree 与 merge queue 单一归属）；在前端硬编码特定工具名特判（违反“修底盘不修调用方”并无法让模型获得替代指引）。
+
 ## 搜索结果展示
 
 Previously saved generic cached search rows may recover their presentation from the same round’s successful retained `toolContent` JSON (at most 65,536 characters). This is a bounded, render-only compatibility adapter: native catalog/availability rows and explicit totals take precedence; malformed, oversized, non-search or unfinished rounds are not reinterpreted. It never writes Turn state, changes revisions, or reruns tools. A revision-free server read repair of running Turns was rejected because it would alter the base of subsequent projection patches.

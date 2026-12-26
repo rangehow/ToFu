@@ -2724,7 +2724,7 @@ pub(super) fn tool_manage_agents_with_runtime(
                         .as_ref()
                         .and_then(|m| m.get("objective").and_then(Value::as_str))
                         .unwrap_or("");
-                    let payload = json!({
+                    let mut payload = json!({
                         "swarm_key": target_key,
                         "agent_id": agent_id,
                         "role": role,
@@ -2736,6 +2736,8 @@ pub(super) fn tool_manage_agents_with_runtime(
                         "delivered": false,
                         "now_ms": now,
                     });
+                    let fence = super::swarm_current::resolve_swarm_write_fence(ctx, &target_key);
+                    super::swarm_current::attach_swarm_write_fence(&mut payload, fence.as_ref());
                     let cmd_id = ctx.cmd_id(&format!("tool-swarm-stop-{idx}"));
                     let persisted = ctx
                         .client
@@ -2764,55 +2766,19 @@ pub(super) fn tool_manage_agents_with_runtime(
                 };
             }
             // No agent_id specified: stop/terminate the whole Swarm session (backwards-compatible).
-            let live_abort = live_swarms
-                .map(|reg| reg.abort_owned(ctx.owner_user_id, &resolved_swarm_key));
-            let payload = json!({ "swarm_key": resolved_swarm_key, "now_ms": now });
-            let cmd_id = ctx.cmd_id("tool-swarm-terminate");
-            match ctx.client.command(
-                "swarm.session.terminate",
-                payload.as_object(),
-                Some(&cmd_id),
-                None,
-            ) {
-                Ok(res) => ToolRun::Finished {
-                    output: json!({
-                        "ok": true,
-                        "action": "terminate",
-                        "swarm_key": resolved_swarm_key,
-                        "live": live_abort,
-                        "result": res,
-                    })
-                    .to_string(),
-                    is_error: false,
-                },
-                Err(err) => storage_err_run("manage_agents.terminate", err),
-            }
+            super::swarm_current::terminate_swarm_session_fenced(
+                ctx,
+                live_swarms,
+                &resolved_swarm_key,
+                now,
+            )
         }
-        "terminate" => {
-            let live_abort = live_swarms
-                .map(|reg| reg.abort_owned(ctx.owner_user_id, &resolved_swarm_key));
-            let payload = json!({ "swarm_key": resolved_swarm_key, "now_ms": now });
-            let cmd_id = ctx.cmd_id("tool-swarm-terminate");
-            match ctx.client.command(
-                "swarm.session.terminate",
-                payload.as_object(),
-                Some(&cmd_id),
-                None,
-            ) {
-                Ok(res) => ToolRun::Finished {
-                    output: json!({
-                        "ok": true,
-                        "action": "terminate",
-                        "swarm_key": resolved_swarm_key,
-                        "live": live_abort,
-                        "result": res,
-                    })
-                    .to_string(),
-                    is_error: false,
-                },
-                Err(err) => storage_err_run("manage_agents.terminate", err),
-            }
-        }
+        "terminate" => super::swarm_current::terminate_swarm_session_fenced(
+            ctx,
+            live_swarms,
+            &resolved_swarm_key,
+            now,
+        ),
         "land" => {
             let targets = collect_target_agent_ids(args);
             if targets.is_empty() {
@@ -3026,7 +2992,7 @@ pub(super) fn tool_manage_agents_with_runtime(
                         .or_else(|| state.get("agent").and_then(|agent| agent.get("frame_id")))
                         .and_then(Value::as_u64)
                 });
-            let payload = json!({
+            let mut payload = json!({
                 "swarm_key": resolved_swarm_key,
                 "agent_id": agent_id,
                 "role": args.get("role").and_then(Value::as_str).unwrap_or("worker"),
@@ -3039,6 +3005,8 @@ pub(super) fn tool_manage_agents_with_runtime(
                 "delivered": args.get("delivered").and_then(Value::as_bool).unwrap_or(false),
                 "now_ms": now,
             });
+            let fence = super::swarm_current::resolve_swarm_write_fence(ctx, &resolved_swarm_key);
+            super::swarm_current::attach_swarm_write_fence(&mut payload, fence.as_ref());
             let cmd_id = ctx.cmd_id("tool-swarm-update");
             match ctx
                 .client

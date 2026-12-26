@@ -221,7 +221,7 @@ fn verify_projects(
 
     let report_task_key = "a1111111111111111111111111111111";
     let mut board = json!({
-        "scope":{"owner":1,"projectPath":project,"coordinatorId":"project-router-conv-1","bindingRevision":2},
+        "scope":{"owner":1,"projectPath":project,"coordinatorId":"project-router-conv-stale","bindingRevision":2},
         "board":{"summary":"Review the prototype","revision":7,"updatedAt":2,
             "tasks":[{"title":"Review the prototype","status":"completed"}]},
         "taskKeys":[report_task_key],
@@ -251,6 +251,7 @@ fn verify_projects(
     assert!(stale["data"]["projects"][0]
         .get("openCommitments")
         .is_none());
+    board["scope"]["coordinatorId"] = json!("project-router-conv-1");
     board["scope"]["bindingRevision"] = json!(1);
     write_board(&board, 1, "router-progress-current");
 

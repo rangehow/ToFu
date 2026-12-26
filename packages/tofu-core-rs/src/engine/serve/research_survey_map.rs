@@ -572,15 +572,19 @@ fn prepare_prompt(
     current_claim: impl Fn() -> Result<(), String>,
 ) -> Result<Value, String> {
     if let SurveyReply::Synthesis { evidence, .. } = &mut input.reply {
-        if let Some(cards) = first_map_evidence(ctx, run, &request.direction, current_claim)? {
-            let mut payload = input.payload.clone();
-            payload["evidence_cards"] = json!(cards.cards());
-            payload["evidence_reference_instruction"] = json!("Each gap may include a textual gap field. To cite a provided evidence card, return a top-level evidence_refs array of objects with zero-based gap_index and its exact card_id. A reference identifies a source span. It does not certify support, contradiction, or novelty.");
-            if let Ok(prompt) =
-                survey::request(identity, phase.name(), &payload, PAPER_SURVEY_CONTEXT_CHARS)
-            {
-                *evidence = Some(cards);
-                return Ok(prompt);
+        if let Some((primary_cards, batch1_fallback)) =
+            first_map_evidence(ctx, run, &request.direction, current_claim)?
+        {
+            for cards in std::iter::once(primary_cards).chain(batch1_fallback) {
+                let mut payload = input.payload.clone();
+                payload["evidence_cards"] = json!(cards.cards());
+                payload["evidence_reference_instruction"] = json!("Each gap may include a textual gap field. To cite a provided evidence card, return a top-level evidence_refs array of objects with zero-based gap_index and its exact card_id. A reference identifies a source span. It does not certify support, contradiction, or novelty.");
+                if let Ok(prompt) =
+                    survey::request(identity, phase.name(), &payload, PAPER_SURVEY_CONTEXT_CHARS)
+                {
+                    *evidence = Some(cards);
+                    return Ok(prompt);
+                }
             }
         }
     }
@@ -598,14 +602,21 @@ fn first_map_evidence(
     run: &Value,
     direction: &str,
     current_claim: impl Fn() -> Result<(), String>,
-) -> Result<Option<survey::VerifiedEvidenceCards>, String> {
+) -> Result<
+    Option<(
+        survey::VerifiedEvidenceCards,
+        Option<survey::VerifiedEvidenceCards>,
+    )>,
+    String,
+> {
     let first: State = serde_json::from_value(Phase::Map.retained(run).clone())
         .map_err(|_| "research_survey_unverified_map")?;
     let pins = run["checkpoint"][PLAN]["inputs"]
         .as_array()
         .ok_or("research_survey_unverified_harvest")?;
     // Aggregate evidence cards across ALL harvested pinned papers (not only Map batch 1),
-    // while validating batch-1's hash integrity first when a single batch covers the full corpus.
+    // while validating batch-1's hash integrity first and preserving verified batch-1 cards
+    // as a fallback when the full-corpus card payload exceeds PAPER_SURVEY_CONTEXT_CHARS.
     let mut all_ids: Vec<String> = first.intent.paper_ids.clone();
     let mut seen: std::collections::HashSet<String> = all_ids.iter().cloned().collect();
     for pin in pins {
@@ -646,15 +657,20 @@ fn first_map_evidence(
     if digest != first.intent.evidence_sha256 {
         return Ok(None);
     }
-    let cards = if all_ids.len() == first.intent.paper_ids.len() {
-        batch1_cards
-    } else {
-        survey::stamp_evidence_cards(&prepared)
-    };
-    Ok(survey::VerifiedEvidenceCards::verify(
-        cards,
-        &Value::Object(sources),
-    ))
+    let sources_value = Value::Object(sources);
+    let verified_batch1 = survey::VerifiedEvidenceCards::verify(batch1_cards, &sources_value);
+    if all_ids.len() == first.intent.paper_ids.len() {
+        return Ok(verified_batch1.map(|cards| (cards, None)));
+    }
+    let verified_all = survey::VerifiedEvidenceCards::verify(
+        survey::stamp_evidence_cards(&prepared),
+        &sources_value,
+    );
+    Ok(match (verified_all, verified_batch1) {
+        (Some(all), fallback) => Some((all, fallback)),
+        (None, Some(batch1)) => Some((batch1, None)),
+        (None, None) => None,
+    })
 }
 
 fn frozen_survey_source(ctx: &ServeContext, pin: &Value) -> Result<Value, String> {

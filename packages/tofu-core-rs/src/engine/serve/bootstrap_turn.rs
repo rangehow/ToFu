@@ -4250,21 +4250,18 @@ fn select_restart_resume_operation(
         }
         return None;
     }
-    // `continue` adopts the source Attempt's completed checkpoint in the
-    // resident worker; without one it deterministically settles
-    // `checkpoint_not_found`. Storage can advertise `continue` from the
-    // projection alone when an interrupted attempt produced prose/thinking/tool
-    // starts before its first checkpoint was committed (or a best-effort save
-    // was refused), so never dispatch `continue` without a located completed
-    // checkpoint. Regenerate replays cleanly from the original input when
-    // storage advertises `regenerate` or when the source produced nothing
-    // (including legacy settlements that omitted `regenerate`). A produced
-    // legacy settlement offering only `continue` stands down cleanly.
-    if offers_regenerate || turn_source_unproduced(turn) {
-        Some("regenerate")
-    } else {
-        None
-    }
+    // Without a checkpoint, never dispatch `continue` or auto-`regenerate` over unresolved tool effects.
+    let unresolved = turn["projection"]["toolRounds"]
+        .as_array()
+        .is_some_and(|rs| {
+            rs.iter().any(|r| {
+                matches!(
+                    r["executionEffect"]["state"].as_str(),
+                    Some("unknown" | "entered")
+                )
+            })
+        });
+    (!unresolved && (offers_regenerate || turn_source_unproduced(turn))).then_some("regenerate")
 }
 
 fn attempt_error_detail(attempt: &Value) -> Option<String> {

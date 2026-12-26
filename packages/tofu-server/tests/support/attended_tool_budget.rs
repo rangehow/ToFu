@@ -1,10 +1,24 @@
 //! Exercise a real local file tool and a nested agent request under an attended tool allowance.
 use super::swarm_dispatch::{connect_authority, read_request, send, start_swarm_resident, MODEL};
 use super::*;
+use tofu_core_rs::engine::checkpoint::{build_checkpoint, CheckpointInput};
+use tofu_core_rs::engine::ports::{DurableStore, StoreError};
+use tofu_core_rs::engine::serve::LiveProjection;
 use tofu_core_rs::engine::storage_v2::{
     claim_next_worker_job, dispatch_attempt_worker, read_attempt, read_turn_record, start_attempt,
-    WorkerClaim,
+    CheckpointArchive, SteerRequeue, StorageIdentity, StorageV2DurableStore, WorkerClaim,
 };
+use tofu_core_rs::engine::types::{Message as ModelMessage, Role};
+
+struct NoopRequeue;
+impl SteerRequeue for NoopRequeue {
+    fn requeue(&self, _: &StorageIdentity, _: &Value, _: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
+    fn confirm(&self, _: &StorageIdentity, _: &[Value]) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
 
 #[test]
 fn sqlite_attended_tool_budget_counts_flat_reads_and_blocks_nested_agents() {
@@ -155,6 +169,51 @@ fn verify(
             )
             .unwrap();
             assert_eq!(entered["status"], "running", "{entered}");
+            let turn_id = pair["turn"]["turnId"].as_str().unwrap();
+            let initial = read_turn_record(&client, 1, name, turn_id).unwrap();
+            let durable = StorageV2DurableStore::new(
+                Arc::new(connect_authority(&root, &connection)),
+                StorageIdentity {
+                    owner_user_id: 1,
+                    conversation_id: name.to_owned(),
+                    task_id: prior["taskId"].as_str().unwrap().to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    attempt_id: attempt.clone(),
+                },
+                CheckpointArchive {
+                    archive_id: format!("ckpt-{attempt}"),
+                    created_at_ms: now_ms(),
+                },
+                Arc::new(LiveProjection::new(
+                    initial["projectionRevision"].as_u64().unwrap(),
+                    1,
+                    String::new(),
+                    String::new(),
+                    Vec::new(),
+                )),
+                Arc::new(NoopRequeue),
+            )
+            .unwrap()
+            .with_publication_fence(claim.to_json(), None);
+            let checkpoint = build_checkpoint(
+                &CheckpointInput {
+                    turn_id,
+                    attempt_id: &attempt,
+                    messages: &[ModelMessage::text(
+                        Role::User,
+                        "Abandoned bounded tool prompt",
+                    )],
+                    includes_current_run: true,
+                    unverified_inbox_delivery: false,
+                    repeatable_cut_call_ids: &[],
+                    prior_turn_tool_count: 0,
+                    content: "",
+                    thinking: "",
+                },
+                None,
+            )
+            .unwrap();
+            durable.save_checkpoint(&checkpoint).unwrap();
             expired_claim = Some((attempt.clone(), claim.fencing_token));
         }
         attempts.push((

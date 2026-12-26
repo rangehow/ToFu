@@ -828,7 +828,8 @@ impl ApiStoragePort for Wave3MockStore {
                     .and_then(Value::as_object)
                     .unwrap_or(payload);
                 let owner_id = payload
-                    .get("target_owner_user_id")
+                    .get("owner_user_id")
+                    .or_else(|| payload.get("target_owner_user_id"))
                     .or_else(|| cred.get("owner_user_id"))
                     .cloned()
                     .unwrap_or(Value::Null);

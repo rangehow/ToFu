@@ -684,7 +684,15 @@ pub(super) fn collect_owner_supply_and_credentials_with_authority(
     let mut seen_ids = BTreeSet::new();
 
     // 1. OpenCode free CLI pool & Antigravity CLI pool & installed external CLIs
-    let installed_clis = tofu_agent_runtime::registry::discover_installed_clis();
+    //    Only probe host $PATH CLIs when external runtimes are admitted for this owner/host.
+    let installed_clis = if super::coordination_runtime::delegate_external_runtime_admitted(
+        data_root,
+        owner_user_id,
+    ) {
+        tofu_agent_runtime::registry::discover_installed_clis()
+    } else {
+        Vec::new()
+    };
     if let Some(root) = data_root {
         let cli_present = tofu_oauth::opencode::find_cli().is_some();
         for model_id in read_opencode_free_models(root, owner_user_id) {

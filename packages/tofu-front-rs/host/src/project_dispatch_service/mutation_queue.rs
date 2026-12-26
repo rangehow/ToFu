@@ -381,8 +381,12 @@ where
                                 }
                             }
                             FollowerStep::Committed(committed_snapshot) => {
-                                let (outcome, effects) = last_outcome
-                                    .expect("coalesced follower applied transition before commit");
+                                let Some((outcome, effects)) = last_outcome else {
+                                    return Err(DispatchError::Unavailable(
+                                        "Coalesced follower committed without an applied transition"
+                                            .into(),
+                                    ));
+                                };
                                 return Ok((outcome, *committed_snapshot, effects));
                             }
                             FollowerStep::Failed(err) => return Err(err),

@@ -2,8 +2,8 @@
 
 use super::{
     execute_paper_headless_text, finish_paper_task, has_live_signal, list_owner_paper_tasks,
-    load_paper_task_record, persist_paper_task, push_paper_event, register_live_signal,
-    remove_live_signal, PaperTaskRecord, PaperTaskStopSignal,
+    load_paper_task_record, persist_paper_task, push_paper_event, LivePaperSignalGuard,
+    PaperTaskRecord, PaperTaskStopSignal,
 };
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -262,8 +262,7 @@ pub(super) async fn start(
     let conversation_id = field("conversation_id")
         .or_else(|| field("conversationId"))
         .map(str::to_owned);
-    register_live_signal(owner, &task_id, signal.clone());
-    persist_paper_task(
+    if let Err(err) = persist_paper_task(
         routes,
         &PaperTaskRecord {
             task_id: task_id.clone(),
@@ -284,7 +283,11 @@ pub(super) async fn start(
             updated_at: now,
         },
     )
-    .await;
+    .await
+    {
+        return v4_storage_problem(method, &err, path, request_id, false);
+    }
+    let signal_guard = LivePaperSignalGuard::new(owner, task_id.clone(), signal.clone(), finished);
     let images = cached_report_images(routes, hash);
     let routes_for_task = routes.clone_for_background(
         routes.store_arc(),
@@ -304,6 +307,7 @@ pub(super) async fn start(
     };
     let task = task_id.clone();
     crate::spawn_task(async move {
+        let _signal_guard = signal_guard;
         let outcome = generate(&routes_for_task, &task, generation, &mut stop).await;
         let stop_requested = *signal.requested.borrow();
         let event = finish_paper_task(
@@ -315,9 +319,8 @@ pub(super) async fn start(
             outcome,
         )
         .await;
-        remove_live_signal(owner, &task);
         drop(signal);
-        finished.send_replace(true);
+        drop(_signal_guard);
         if let Some(event) = event {
             push_paper_event(hub.as_ref(), owner, "paper_podcast", &task, event);
         }
@@ -417,11 +420,16 @@ async fn generate(
         };
         task.stage = "publishing".into();
         task.updated_at = now_seconds();
-        persist_paper_task(routes, &task).await;
+        if let Err(err) = persist_paper_task(routes, &task).await {
+            eprintln!(
+                "[paper_pipeline/podcast] failed to persist publishing stage for {}: {} ({})",
+                task.task_id, err.code, err.message
+            );
+        }
         (task.created_at as i64, task.updated_at as i64)
     };
     if let (Some(audio), Some(request)) = (audio, speech) {
-        let owner = key["user_id"].as_i64().expect("authenticated owner");
+        let owner = key["user_id"].as_i64().unwrap_or(owner);
         let job = task_id.to_owned();
         let file = crate::spawn_blocking(move || {
             audio::install(&request.uploads, owner, &hash, &job, audio.wav)

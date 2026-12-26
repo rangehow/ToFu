@@ -3,19 +3,120 @@
 //! classification to the authoritative `tofu-memory` crate):
 //! - `POST` `/api/v4/agents/memory/search` (scope `agents:memory`)
 
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, PERSONAL_USER_ID};
+use crate::auth_mode::AuthMode;
 use crate::routes::{
-    optional_str, parse_json_body, v4_bad_request, v4_internal_error, v4_json_response,
-    NativeRoutes,
+    optional_str, parse_json_body, require_owner_id, tenant_id_str, v4_bad_request,
+    v4_internal_error, v4_json_response, v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use tofu_memory::contracts::{
     lesson_trust_class, MEMORY_SEARCH_BODY_MAX_CHARS, MEMORY_SEARCH_TOP_K_DEFAULT,
     MEMORY_SEARCH_TOP_K_MAX, MEMORY_SEARCH_TOP_K_MIN,
 };
 use tofu_memory::redact::redact_all_secrets;
+
+const OWNER_MEMORY_NAMESPACE: &str = "owner_memory_v1";
+
+fn run_storage_migrations_once(data_dir: &std::path::Path, project_root: &std::path::Path) {
+    static MIGRATED: OnceLock<Mutex<HashSet<(PathBuf, PathBuf)>>> = OnceLock::new();
+    let key = (data_dir.to_path_buf(), project_root.to_path_buf());
+    let set = MIGRATED.get_or_init(|| Mutex::new(HashSet::new()));
+    if set.lock().unwrap_or_else(|p| p.into_inner()).contains(&key) {
+        return;
+    }
+    crate::routes::memory::run_storage_migrations(data_dir, project_root);
+    let mut guard = set.lock().unwrap_or_else(|p| p.into_inner());
+    // Bounded evict-only retention matching route cache caps.
+    if guard.len() >= crate::routes::project_workspace::GITIGNORE_REGISTRY_MAX_BASES {
+        guard.clear();
+    }
+    guard.insert(key);
+}
+
+fn can_read_personal_flat_memories(routes: &NativeRoutes, owner_id: i64, tenant_id: &str) -> bool {
+    // TODO(enterprise): flat `.md` memory directories on disk are single-owner
+    // host state. Restrict them strictly to the personal owner in Open/Private
+    // mode; secondary users and multi-tenant sessions use owner-scoped Storage V2
+    // `owner_memory_v1` records exclusively.
+    owner_id == PERSONAL_USER_ID
+        && tenant_id.trim().is_empty()
+        && matches!(
+            routes.auth_mode_state().mode,
+            AuthMode::Open | AuthMode::Private
+        )
+}
+
+async fn load_owner_storage_memories(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    tenant_id: &str,
+) -> Result<Vec<Map<String, Value>>, crate::routes::RouteStorageError> {
+    let prefix = format!("{owner_id}:");
+    let mut payload = Map::new();
+    payload.insert("namespace".to_owned(), json!(OWNER_MEMORY_NAMESPACE));
+    payload.insert("user_id".to_owned(), json!(owner_id));
+    payload.insert("prefix".to_owned(), json!(prefix));
+    payload.insert("limit".to_owned(), json!(1000));
+    let raw = routes.query("record.list", payload).await?;
+    let rows = match raw {
+        Value::Array(items) => items,
+        Value::Object(obj) => obj
+            .get("records")
+            .or_else(|| obj.get("items"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for row in rows {
+        let Some(val) = row.get("value").and_then(Value::as_object) else {
+            continue;
+        };
+        let row_owner = val
+            .get("owner_user_id")
+            .or_else(|| val.get("owner"))
+            .or_else(|| val.get("user_id"))
+            .and_then(Value::as_i64);
+        if let Some(uid) = row_owner {
+            if uid != owner_id {
+                continue;
+            }
+        }
+        if !tenant_id.is_empty() {
+            if let Some(row_tenant) = val
+                .get("tenant_id")
+                .or_else(|| val.get("tenantId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if row_tenant != tenant_id {
+                    continue;
+                }
+            }
+        }
+        if val.get("enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        if val
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("active")
+            != "active"
+        {
+            continue;
+        }
+        out.push(val.clone());
+    }
+    Ok(out)
+}
 
 pub(crate) use tofu_memory::search::{bm25_rank, memory_tokenize};
 
@@ -175,6 +276,10 @@ async fn handle_inner(
     if *method != Method::POST || path != "/api/v4/agents/memory/search" {
         return None;
     }
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let tenant_id = tenant_id_str(principal);
     let parsed = match parse_json_body(body, headers, false, false, Some(&["query", "top_k"])) {
         Ok(m) => m,
         Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
@@ -219,19 +324,58 @@ async fn handle_inner(
         ));
     }
 
-    let data_dir = routes.data_dir();
-    let project_root = routes.project_root();
-    crate::routes::memory::run_storage_migrations(&data_dir, &project_root);
+    let mut memories: Vec<Map<String, Value>> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
 
-    // Load eligible flat memories (global + project) using `routes::memory` loader.
-    let Some(memories) = crate::routes::memory::load_eligible_flat_memories(routes, None) else {
-        return Some(v4_internal_error(
-            method,
-            "Failed to load eligible memories",
-            path,
-            request_id,
-        ));
-    };
+    if can_read_personal_flat_memories(routes, owner_id, &tenant_id) {
+        let data_dir = routes.data_dir();
+        let project_root = routes.project_root();
+        let bg_routes = NativeRoutes::with_store(routes.store_arc())
+            .with_data_dir(data_dir.clone())
+            .with_project_root(project_root.clone());
+        let flat_res = crate::spawn_blocking(move || {
+            run_storage_migrations_once(&data_dir, &project_root);
+            crate::routes::memory::load_eligible_flat_memories(&bg_routes, None)
+        })
+        .await;
+        match flat_res {
+            Ok(Some(flat)) => {
+                for mem in flat {
+                    if let Some(id) = mem.get("id").and_then(Value::as_str) {
+                        by_id.insert(id.to_owned(), memories.len());
+                    }
+                    memories.push(mem);
+                }
+            }
+            Ok(None) | Err(_) => {
+                return Some(v4_internal_error(
+                    method,
+                    "Failed to load eligible memories",
+                    path,
+                    request_id,
+                ));
+            }
+        }
+    }
+
+    match load_owner_storage_memories(routes, owner_id, &tenant_id).await {
+        Ok(storage_mems) => {
+            for mem in storage_mems {
+                if let Some(id) = mem.get("id").and_then(Value::as_str) {
+                    if by_id.contains_key(id) {
+                        continue;
+                    }
+                    by_id.insert(id.to_owned(), memories.len());
+                }
+                memories.push(mem);
+            }
+        }
+        Err(err) if !can_read_personal_flat_memories(routes, owner_id, &tenant_id) => {
+            return Some(v4_storage_problem(method, &err, path, request_id, false));
+        }
+        Err(_) => {}
+    }
+
     if memories.is_empty() {
         let results = "No memories found. You have no accumulated memories yet.";
         return Some(v4_json_response(

@@ -71,9 +71,15 @@ pub(super) struct DownloadsInspection {
     pub(super) distribution_status: &'static str,
 }
 
-fn sha256_cache() -> &'static Mutex<HashMap<PathBuf, (u64, u128, String)>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, u128, String)>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct BoundedSha256Cache {
+    next_seq: u64,
+    entries: HashMap<PathBuf, (u64, u64, u128, String)>,
+}
+
+fn sha256_cache() -> &'static Mutex<BoundedSha256Cache> {
+    static CACHE: OnceLock<Mutex<BoundedSha256Cache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BoundedSha256Cache::default()))
 }
 
 fn normalize_arch(raw: &str) -> Option<&'static str> {
@@ -186,10 +192,15 @@ fn file_sha256_cached(path: &Path, size: u64) -> Option<String> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let key = path.to_path_buf();
-    if let Ok(guard) = sha256_cache().lock() {
-        if let Some((cached_size, cached_mtime, digest)) = guard.get(&key) {
+    {
+        let mut guard = sha256_cache().lock().unwrap_or_else(|p| p.into_inner());
+        let next_seq = guard.next_seq.wrapping_add(1);
+        if let Some((seq, cached_size, cached_mtime, digest)) = guard.entries.get_mut(&key) {
             if *cached_size == size && *cached_mtime == mtime_nanos {
-                return Some(digest.clone());
+                *seq = next_seq;
+                let hit = digest.clone();
+                guard.next_seq = next_seq;
+                return Some(hit);
             }
         }
     }
@@ -204,8 +215,28 @@ fn file_sha256_cached(path: &Path, size: u64) -> Option<String> {
         hasher.update(&buf[..n]);
     }
     let digest = hex::encode(hasher.finalize());
-    if let Ok(mut guard) = sha256_cache().lock() {
-        guard.insert(key, (size, mtime_nanos, digest.clone()));
+    {
+        let mut guard = sha256_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if !guard.entries.contains_key(&key) {
+            while guard.entries.len()
+                >= crate::routes::project_workspace::GITIGNORE_REGISTRY_MAX_BASES
+            {
+                let Some(evict_key) = guard
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (seq, _, _, _))| *seq)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                guard.entries.remove(&evict_key);
+            }
+        }
+        guard.next_seq = guard.next_seq.wrapping_add(1);
+        let seq = guard.next_seq;
+        guard
+            .entries
+            .insert(key, (seq, size, mtime_nanos, digest.clone()));
     }
     Some(digest)
 }

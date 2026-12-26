@@ -34,8 +34,8 @@ use crate::routes::{
     guess_mime_type, now_millis, now_seconds, parse_json_body, percent_decode_segment,
     percent_encode_component, random_hex, raw_json_response, require_owner_id,
     serve_conditional_file, sha256_hex, sort_json_value, tenant_id_str, v4_bad_request,
-    v4_internal_error, v4_json_response, v4_not_found, v4_status_problem, v4_unauthorized,
-    NativeRoutes,
+    v4_internal_error, v4_json_response, v4_not_found, v4_status_problem, v4_storage_problem,
+    v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use bytes::Bytes;
@@ -160,6 +160,55 @@ pub(super) fn has_live_signal(owner_id: i64, task_id: &str) -> bool {
         .contains_key(&(owner_id, task_id.to_owned()))
 }
 
+/// Strictly validate a loopback-only HTTP override URL (used by local tests
+/// and local paper-service proxies). Rejects authority spoofing such as
+/// `http://localhost.evil.com` or `http://localhost@evil.com`.
+pub(super) fn validated_local_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "http" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    match parsed.host_str()? {
+        "localhost" | "127.0.0.1" | "::1" | "[::1]" => Some(trimmed.to_owned()),
+        _ => None,
+    }
+}
+
+/// RAII cleanup guard for live paper task stop/exit signals so task panic or
+/// abort never leaks an entry in `active_paper_signals` or hangs `stop_paper_task`.
+pub(super) struct LivePaperSignalGuard {
+    owner_id: i64,
+    task_id: String,
+    finished: tokio::sync::watch::Sender<bool>,
+}
+
+impl LivePaperSignalGuard {
+    pub(super) fn new(
+        owner_id: i64,
+        task_id: String,
+        signal: PaperTaskStopSignal,
+        finished: tokio::sync::watch::Sender<bool>,
+    ) -> Self {
+        register_live_signal(owner_id, &task_id, signal);
+        Self {
+            owner_id,
+            task_id,
+            finished,
+        }
+    }
+}
+
+impl Drop for LivePaperSignalGuard {
+    fn drop(&mut self) {
+        remove_live_signal(self.owner_id, &self.task_id);
+        self.finished.send_replace(true);
+    }
+}
+
 pub(super) fn register_live_signal(owner_id: i64, task_id: &str, signal: PaperTaskStopSignal) {
     active_paper_signals()
         .lock()
@@ -191,10 +240,19 @@ fn paper_task_command_id(
     format!("paper-task:{owner_id}:{task_id}:{timestamp_ms}:{digest}")
 }
 
-pub(super) async fn persist_paper_task(routes: &NativeRoutes, rec: &PaperTaskRecord) {
-    let Ok(value) = serde_json::to_value(rec) else {
-        return;
-    };
+pub(super) async fn persist_paper_task(
+    routes: &NativeRoutes,
+    rec: &PaperTaskRecord,
+) -> Result<(), RouteStorageError> {
+    let value = serde_json::to_value(rec).map_err(|err| {
+        RouteStorageError::new(
+            "database_validation",
+            format!("Failed to serialize paper task record: {err}"),
+            false,
+            None,
+            None,
+        )
+    })?;
     let mut payload = Map::new();
     payload.insert(
         "namespace".to_owned(),
@@ -207,7 +265,8 @@ pub(super) async fn persist_paper_task(routes: &NativeRoutes, rec: &PaperTaskRec
     payload.insert("user_id".to_owned(), Value::from(rec.owner_user_id));
     payload.insert("value".to_owned(), value);
     let cmd_id = paper_task_command_id(rec.owner_user_id, &rec.task_id, now_millis(), &payload);
-    let _ = routes.command("record.put", payload, Some(cmd_id)).await;
+    routes.command("record.put", payload, Some(cmd_id)).await?;
+    Ok(())
 }
 
 pub(super) async fn load_paper_task_record(
@@ -346,7 +405,12 @@ pub(crate) async fn abort_paper_task(
     rec.status = "aborted".to_owned();
     rec.stage = "aborted".to_owned();
     rec.updated_at = now_seconds();
-    persist_paper_task(routes, &rec).await;
+    if let Err(err) = persist_paper_task(routes, &rec).await {
+        eprintln!(
+            "[paper_pipeline] failed to persist aborted task {}: {} ({})",
+            rec.task_id, err.code, err.message
+        );
+    }
     true
 }
 
@@ -448,7 +512,12 @@ pub(super) async fn finish_paper_task(
             json!({"type":"error","status":"error","error":error})
         }
     };
-    persist_paper_task(routes, &task).await;
+    if let Err(err) = persist_paper_task(routes, &task).await {
+        eprintln!(
+            "[paper_pipeline] failed to persist settled task {}: {} ({})",
+            task.task_id, err.code, err.message
+        );
+    }
     if let Some(conv_id) = &task.conversation_id {
         routes.notify_conv_changed(owner_id, conv_id, None, false);
     }
@@ -1063,7 +1132,7 @@ async fn spawn_paper_background_task(
     system_prompt: impl Into<String>,
     user_prompt: String,
     fallback_result: Value,
-) -> String {
+) -> Result<String, RouteStorageError> {
     let system_prompt = system_prompt.into();
     let task_id = format!(
         "paper_{}_{}",
@@ -1071,10 +1140,6 @@ async fn spawn_paper_background_task(
         random_hex(8).unwrap_or_else(|_| format!("{}", now_millis()))
     );
     let now = now_seconds();
-    let (requested, cancellation) = tokio::sync::watch::channel(false);
-    let (finished, exited) = tokio::sync::watch::channel(false);
-    let stop_signal = PaperTaskStopSignal { requested, exited };
-    register_live_signal(owner_id, &task_id, stop_signal.clone());
 
     let record = PaperTaskRecord {
         task_id: task_id.clone(),
@@ -1097,7 +1162,13 @@ async fn spawn_paper_background_task(
         created_at: now,
         updated_at: now,
     };
-    persist_paper_task(routes, &record).await;
+    persist_paper_task(routes, &record).await?;
+
+    let (requested, cancellation) = tokio::sync::watch::channel(false);
+    let (finished, exited) = tokio::sync::watch::channel(false);
+    let stop_signal = PaperTaskStopSignal { requested, exited };
+    let signal_guard =
+        LivePaperSignalGuard::new(owner_id, task_id.clone(), stop_signal.clone(), finished);
 
     let store = routes.store_arc();
     let data_dir = routes.data_dir();
@@ -1107,6 +1178,7 @@ async fn spawn_paper_background_task(
     let tid = task_id.clone();
 
     crate::spawn_task(async move {
+        let _signal_guard = signal_guard;
         push_paper_event(
             hub.as_ref(),
             owner_id,
@@ -1158,15 +1230,14 @@ async fn spawn_paper_background_task(
             outcome,
         )
         .await;
-        remove_live_signal(owner_id, &tid);
         drop(stop_signal);
-        finished.send_replace(true);
+        drop(_signal_guard);
         if let Some(event) = event {
             push_paper_event(hub.as_ref(), owner_id, push_channel, &tid, event);
         }
     });
 
-    task_id
+    Ok(task_id)
 }
 
 async fn load_library_paper_text(routes: &NativeRoutes, owner_id: i64, paper_id: &str) -> String {
@@ -1248,7 +1319,7 @@ pub(crate) async fn start_paper_translate_task(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let task_id = spawn_paper_background_task(
+    let task_id = match spawn_paper_background_task(
         routes,
         owner_id,
         tenant,
@@ -1261,7 +1332,11 @@ pub(crate) async fn start_paper_translate_task(
         format!("Target language: {lang}\n\n{text}"),
         json!({"target_lang": lang}),
     )
-    .await;
+    .await
+    {
+        Ok(task_id) => task_id,
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
     v4_json_response(
         method,
         StatusCode::OK,
@@ -1343,7 +1418,7 @@ pub(crate) async fn start_paper_report_task(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let task_id = spawn_paper_background_task(
+    let task_id = match spawn_paper_background_task(
         routes,
         owner_id,
         tenant,
@@ -1356,7 +1431,11 @@ pub(crate) async fn start_paper_report_task(
         user,
         json!({"lang": lang}),
     )
-    .await;
+    .await
+    {
+        Ok(task_id) => task_id,
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
     v4_json_response(
         method,
         StatusCode::OK,
@@ -1747,8 +1826,7 @@ async fn handle_inner(
             let api_base = obj
                 .get("api_base")
                 .and_then(Value::as_str)
-                .filter(|s| s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost"))
-                .map(str::to_owned)
+                .and_then(validated_local_http_url)
                 .unwrap_or_else(arxiv_api_base);
             let meta_url = format!("{api_base}?id_list={}", percent_encode_component(&arxiv_id));
             let meta_entry =
@@ -1763,8 +1841,7 @@ async fn handle_inner(
             let pdf_url = obj
                 .get("pdf_url")
                 .and_then(Value::as_str)
-                .filter(|s| s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost"))
-                .map(str::to_owned)
+                .and_then(validated_local_http_url)
                 .unwrap_or_else(|| format!("https://arxiv.org/pdf/{arxiv_id}.pdf"));
             let pdf_resp =
                 match request_bytes("GET", &pdf_url, &[], None, 60, true, MAX_PDF_DOWNLOAD_BYTES)
@@ -1866,8 +1943,7 @@ async fn handle_inner(
             let api_base = obj
                 .get("api_base")
                 .and_then(Value::as_str)
-                .filter(|s| s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost"))
-                .map(str::to_owned)
+                .and_then(validated_local_http_url)
                 .unwrap_or_else(arxiv_api_base);
             let url = format!(
                 "{api_base}?search_query=all:{}&start=0&max_results={max_results}",
@@ -2101,8 +2177,8 @@ async fn handle_inner(
             let api_base = obj
                 .get("api_base")
                 .and_then(Value::as_str)
-                .filter(|s| s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost"))
-                .unwrap_or("https://api2.openreview.net");
+                .and_then(validated_local_http_url)
+                .unwrap_or_else(|| "https://api2.openreview.net".to_owned());
             let url = format!(
                 "{}/notes?id={}",
                 api_base.trim_end_matches('/'),
@@ -2216,7 +2292,7 @@ async fn handle_inner(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let task_id = spawn_paper_background_task(
+            let task_id = match spawn_paper_background_task(
                 routes,
                 owner_id,
                 tenant_id_str(Some(ctx)),
@@ -2233,7 +2309,11 @@ async fn handle_inner(
                 format!("Translate the following academic paper content into {target_lang}:\n\n{text_body}"),
                 json!({"target_lang": target_lang, "filename": filename, "mode": "pdf"}),
             )
-            .await;
+            .await
+            {
+                Ok(task_id) => task_id,
+                Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+            };
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
@@ -2352,7 +2432,7 @@ async fn handle_inner(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let task_id = spawn_paper_background_task(
+            let task_id = match spawn_paper_background_task(
                 routes,
                 owner_id,
                 tenant_id_str(Some(ctx)),
@@ -2365,7 +2445,11 @@ async fn handle_inner(
                 format!("Question: {question}\n\nPaper context:\n{context}"),
                 json!({"question": question}),
             )
-            .await;
+            .await
+            {
+                Ok(task_id) => task_id,
+                Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+            };
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
@@ -2414,7 +2498,7 @@ async fn handle_inner(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let task_id = spawn_paper_background_task(
+            let task_id = match spawn_paper_background_task(
                 routes,
                 owner_id,
                 tenant_id_str(Some(ctx)),
@@ -2427,7 +2511,11 @@ async fn handle_inner(
                 selection.to_owned(),
                 json!({"selection": selection}),
             )
-            .await;
+            .await
+            {
+                Ok(task_id) => task_id,
+                Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+            };
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
@@ -2483,7 +2571,7 @@ async fn handle_inner(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let task_id = spawn_paper_background_task(
+            let task_id = match spawn_paper_background_task(
                 routes,
                 owner_id,
                 tenant_id_str(Some(ctx)),
@@ -2496,7 +2584,11 @@ async fn handle_inner(
                 format!("Language: {lang}\n\nPaper:\n{text}"),
                 json!({"lang": lang}),
             )
-            .await;
+            .await
+            {
+                Ok(task_id) => task_id,
+                Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+            };
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
@@ -2547,7 +2639,7 @@ async fn handle_inner(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let task_id = spawn_paper_background_task(
+                let task_id = match spawn_paper_background_task(
                     routes,
                     owner_id,
                     tenant_id_str(Some(ctx)),
@@ -2560,7 +2652,13 @@ async fn handle_inner(
                     format!("Find closely related papers for: {title}"),
                     json!({"query": title}),
                 )
-                .await;
+                .await
+                {
+                    Ok(task_id) => task_id,
+                    Err(err) => {
+                        return Some(v4_storage_problem(method, &err, path, request_id, false));
+                    }
+                };
                 return Some(v4_json_response(
                     method,
                     StatusCode::OK,
@@ -2572,8 +2670,7 @@ async fn handle_inner(
             let api_base = obj
                 .get("api_base")
                 .and_then(Value::as_str)
-                .filter(|s| s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost"))
-                .map(str::to_owned)
+                .and_then(validated_local_http_url)
                 .unwrap_or_else(arxiv_api_base);
             let q = if title.is_empty() {
                 paper_hash.as_str()
@@ -2606,394 +2703,4 @@ async fn handle_inner(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extract_arxiv_id_handles_multibyte_chinese_text() {
-        assert_eq!(extract_arxiv_id("hep-th/中文测试123"), None);
-        assert_eq!(
-            extract_arxiv_id("hep-th/9901001"),
-            Some("hep-th/9901001".to_owned())
-        );
-        assert_eq!(
-            extract_arxiv_id("2401.12345v2"),
-            Some("2401.12345v2".to_owned())
-        );
-    }
-
-    struct StubPaperStore {
-        bound_tenant: Option<u64>,
-    }
-
-    #[tokio::test]
-    async fn stop_follows_the_durable_winner_when_the_signal_disappears_during_lookup() {
-        struct FinishingStore {
-            first: std::sync::atomic::AtomicBool,
-            last: Value,
-        }
-        impl crate::routes::ApiStoragePort for FinishingStore {
-            fn query(
-                &self,
-                op: &str,
-                _: &Map<String, Value>,
-            ) -> Result<Value, crate::routes::RouteStorageError> {
-                assert_eq!(op, "record.get");
-                let mut task = json!({
-                    "task_id":"finishing", "kind":"report", "owner_user_id":7, "tenant":"scope",
-                    "paper_hash":"paper", "progress":0.0, "result":null, "created_at":1.0,
-                    "updated_at":1.0, "aborted":false, "stage":"running", "status":"running"
-                });
-                // First read captured a live row before the worker committed
-                // its terminal state and unregistered its signal.
-                if !self.first.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                    for (key, value) in self.last.as_object().unwrap() {
-                        task[key] = value.clone();
-                    }
-                }
-                Ok(json!({"value":task}))
-            }
-
-            fn command(
-                &self,
-                _: &str,
-                _: &Map<String, Value>,
-                _: Option<&str>,
-            ) -> Result<Value, crate::routes::RouteStorageError> {
-                panic!("a stop request must never overwrite the worker's terminal row");
-            }
-        }
-        async fn stop(last: Value) -> PaperTaskStop {
-            let routes = NativeRoutes::with_store(Arc::new(FinishingStore {
-                first: true.into(),
-                last,
-            }));
-            stop_paper_task(
-                &routes,
-                7,
-                "scope",
-                "finishing",
-                CancellablePaperKind::Report,
-            )
-            .await
-        }
-        let aborted = json!({"status":"aborted","aborted":true});
-        assert!(matches!(
-            stop(aborted.clone()).await,
-            PaperTaskStop::Confirmed
-        ));
-        assert!(matches!(
-            stop(json!({"status":"done"})).await,
-            PaperTaskStop::Terminal
-        ));
-        assert!(matches!(stop(json!({})).await, PaperTaskStop::Unavailable));
-        for field in ["tenant", "task_id", "kind"] {
-            let mut wrong = aborted.clone();
-            wrong[field] = json!("other");
-            assert!(!matches!(stop(wrong).await, PaperTaskStop::Confirmed));
-        }
-    }
-
-    impl crate::routes::ApiStoragePort for StubPaperStore {
-        fn bound_tofudb_tenant(&self) -> Option<u64> {
-            self.bound_tenant
-        }
-
-        fn query(
-            &self,
-            _operation: &str,
-            _payload: &Map<String, Value>,
-        ) -> Result<Value, crate::routes::RouteStorageError> {
-            Ok(Value::Null)
-        }
-
-        fn command(
-            &self,
-            _operation: &str,
-            _payload: &Map<String, Value>,
-            _command_id: Option<&str>,
-        ) -> Result<Value, crate::routes::RouteStorageError> {
-            Ok(Value::Null)
-        }
-    }
-
-    #[tokio::test]
-    async fn paper_media_routes_enforce_auth_private_cache_and_reject_symlinks() {
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path().join("data");
-        let uploads_dir = tmp.path().join("uploads");
-        let phash = "abcdef0123456789";
-        let img_dir = data_dir.join("paper_images").join(phash);
-        let pdf_dir = uploads_dir.join("papers");
-        std::fs::create_dir_all(&img_dir).unwrap();
-        std::fs::create_dir_all(&pdf_dir).unwrap();
-        let secret = tmp.path().join("secret.bin");
-        std::fs::write(&secret, b"top-secret").unwrap();
-        std::fs::write(img_dir.join("fig_001.png"), b"\x89PNG\r\n\x1a\nok").unwrap();
-        std::fs::write(pdf_dir.join("sample.pdf"), b"%PDF-1.7\nbody").unwrap();
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&secret, img_dir.join("link.png")).unwrap();
-            std::os::unix::fs::symlink(&secret, pdf_dir.join("link.pdf")).unwrap();
-            std::os::unix::fs::symlink(&img_dir, data_dir.join("paper_images").join("linkedhash"))
-                .unwrap();
-        }
-
-        let routes = NativeRoutes::with_store(Arc::new(StubPaperStore {
-            bound_tenant: Some(42),
-        }))
-        .with_data_dir(&data_dir)
-        .with_uploads_dir(&uploads_dir);
-        let headers = HeaderMap::new();
-        let open_principal = crate::auth::open_mode_admin_context(1, None).unwrap();
-        let matching_tenant = crate::auth::tenant_principal_context(
-            "k-match",
-            "match",
-            std::collections::BTreeSet::from(["agents:paper".to_owned()]),
-            1,
-            "acct-1",
-            "42",
-        )
-        .unwrap();
-        let wrong_tenant = crate::auth::tenant_principal_context(
-            "k-wrong",
-            "wrong",
-            std::collections::BTreeSet::from(["agents:paper".to_owned()]),
-            1,
-            "acct-2",
-            "99",
-        )
-        .unwrap();
-
-        let img_path = format!("/api/paper/images/{phash}/fig_001.png");
-        let pdf_path = "/api/paper/pdf/sample.pdf";
-
-        // Missing principal fails closed with 401.
-        for path in [img_path.as_str(), pdf_path] {
-            let unauth = handle(&routes, &Method::GET, path, &headers, &[], None, "r1")
-                .await
-                .unwrap();
-            assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED, "{path}");
-        }
-
-        // Open-mode local principal and matching tenant receive private, no-store.
-        for principal in [&open_principal, &matching_tenant] {
-            for path in [img_path.as_str(), pdf_path] {
-                let resp = handle(
-                    &routes,
-                    &Method::GET,
-                    path,
-                    &headers,
-                    &[],
-                    Some(principal),
-                    "r2",
-                )
-                .await
-                .unwrap();
-                assert_eq!(resp.status(), StatusCode::OK, "{path}");
-                assert_eq!(
-                    resp.headers()
-                        .get(http::header::CACHE_CONTROL)
-                        .and_then(|v| v.to_str().ok()),
-                    Some("private, no-store"),
-                    "{path}"
-                );
-            }
-        }
-
-        // Mismatched tenant fails closed with 404.
-        for path in [img_path.as_str(), pdf_path] {
-            let resp = handle(
-                &routes,
-                &Method::GET,
-                path,
-                &headers,
-                &[],
-                Some(&wrong_tenant),
-                "r3",
-            )
-            .await
-            .unwrap();
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
-        }
-
-        // Symlinked image, symlinked image directory, and symlinked PDF are rejected with 404.
-        #[cfg(unix)]
-        for path in [
-            format!("/api/paper/images/{phash}/link.png"),
-            "/api/paper/images/linkedhash/fig_001.png".to_owned(),
-            "/api/paper/pdf/link.pdf".to_owned(),
-        ] {
-            let resp = handle(
-                &routes,
-                &Method::GET,
-                &path,
-                &headers,
-                &[],
-                Some(&open_principal),
-                "r4",
-            )
-            .await
-            .unwrap();
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
-        }
-    }
-
-    #[test]
-    fn paper_task_command_id_distinguishes_same_ms_payloads_and_is_canonical() {
-        let mut a = Map::new();
-        a.insert("status".to_owned(), json!("running"));
-        a.insert("progress".to_owned(), json!(0.2));
-
-        let mut a_reordered = Map::new();
-        a_reordered.insert("progress".to_owned(), json!(0.2));
-        a_reordered.insert("status".to_owned(), json!("running"));
-
-        let mut b = Map::new();
-        b.insert("status".to_owned(), json!("running"));
-        b.insert("progress".to_owned(), json!(0.8));
-
-        let id_a = paper_task_command_id(7, "task-1", 1_700_000_000_000, &a);
-        let id_a_reordered = paper_task_command_id(7, "task-1", 1_700_000_000_000, &a_reordered);
-        let id_b = paper_task_command_id(7, "task-1", 1_700_000_000_000, &b);
-
-        assert_eq!(id_a, id_a_reordered);
-        assert_ne!(id_a, id_b);
-        assert!(id_a.starts_with("paper-task:7:task-1:1700000000000:"));
-    }
-
-    #[tokio::test]
-    async fn paper_pipeline_pdf_reads_and_private_writes_reject_symlink_fifo_and_oversize() {
-        use http::header::CONTENT_TYPE;
-        use http::HeaderValue;
-        use std::io::Write as _;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path().join("data");
-        let uploads_dir = tmp.path().join("uploads");
-        let pdf_dir = uploads_dir.join("papers");
-        let outside = tmp.path().join("outside");
-        std::fs::create_dir_all(&pdf_dir).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-
-        let routes = NativeRoutes::with_store(Arc::new(StubPaperStore { bound_tenant: None }))
-            .with_data_dir(&data_dir)
-            .with_uploads_dir(&uploads_dir);
-        let principal = crate::auth::open_mode_admin_context(1, None).unwrap();
-        let mut hdr = HeaderMap::new();
-        hdr.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-
-        let sample_pdf = b"%PDF-1.4\n1 0 obj<</Type/Page>>endobj\n";
-        std::fs::write(pdf_dir.join("ok.pdf"), sample_pdf).unwrap();
-        let outside_pdf = outside.join("outside.pdf");
-        std::fs::write(&outside_pdf, sample_pdf).unwrap();
-        let big_pdf = pdf_dir.join("big.pdf");
-        {
-            let mut f = std::fs::File::create(&big_pdf).unwrap();
-            f.write_all(sample_pdf).unwrap();
-            f.set_len(MAX_PDF_DOWNLOAD_BYTES as u64 + 1).unwrap();
-        }
-
-        let call = |endpoint: &'static str, fname: &str| {
-            let routes = Arc::clone(&routes);
-            let hdr = hdr.clone();
-            let principal = principal.clone();
-            let body = serde_json::to_vec(&json!({ "filename": fname })).unwrap();
-            async move {
-                handle(
-                    &routes,
-                    &Method::POST,
-                    endpoint,
-                    &hdr,
-                    &body,
-                    Some(&principal),
-                    "req-pp",
-                )
-                .await
-                .unwrap()
-                .status()
-            }
-        };
-
-        for ep in ["/api/v4/paper/reparse", "/api/v4/paper/extract-images"] {
-            assert_eq!(call(ep, "ok.pdf").await, StatusCode::OK, "{ep}");
-            assert_eq!(call(ep, "missing.pdf").await, StatusCode::NOT_FOUND, "{ep}");
-            assert_eq!(
-                call(ep, "big.pdf").await,
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "{ep}"
-            );
-        }
-
-        // write_private_paper_file supports creating & overwriting regular files.
-        let out_file = tmp.path().join("fig.jpg");
-        write_private_paper_file(&out_file, b"v1").unwrap();
-        write_private_paper_file(&out_file, b"v2").unwrap();
-        assert_eq!(std::fs::read(&out_file).unwrap(), b"v2");
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            assert_eq!(
-                std::fs::symlink_metadata(&out_file)
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
-
-            std::os::unix::fs::symlink(&outside_pdf, pdf_dir.join("link.pdf")).unwrap();
-            let fifo_pdf = pdf_dir.join("pipe.pdf");
-            crate::test_fs_helpers::make_fifo(&fifo_pdf);
-            for ep in ["/api/v4/paper/reparse", "/api/v4/paper/extract-images"] {
-                assert_eq!(call(ep, "link.pdf").await, StatusCode::NOT_FOUND, "{ep}");
-                let status = crate::test_fs_helpers::run_async_no_fifo_block(
-                    &fifo_pdf,
-                    false,
-                    ep,
-                    call(ep, "pipe.pdf"),
-                )
-                .await;
-                assert_eq!(status, StatusCode::NOT_FOUND, "{ep}");
-            }
-
-            let victim = outside.join("victim.jpg");
-            std::fs::write(&victim, b"keep").unwrap();
-            let live = tmp.path().join("live.jpg");
-            std::os::unix::fs::symlink(&victim, &live).unwrap();
-            assert!(write_private_paper_file(&live, b"evil").is_err());
-            assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
-
-            let missing = outside.join("dangling.jpg");
-            let dangling = tmp.path().join("dangling.jpg");
-            std::os::unix::fs::symlink(&missing, &dangling).unwrap();
-            assert!(write_private_paper_file(&dangling, b"evil").is_err());
-            assert!(!missing.exists());
-
-            let fifo_out = tmp.path().join("out.jpg");
-            crate::test_fs_helpers::make_fifo(&fifo_out);
-            let fo = fifo_out.clone();
-            let rejected = crate::test_fs_helpers::run_sync_no_fifo_block(
-                &fifo_out,
-                true,
-                "write_private_paper_file FIFO",
-                move || write_private_paper_file(&fo, b"evil").is_err(),
-            );
-            assert!(rejected);
-
-            // extract_embedded_jpegs refuses to overwrite a symlinked fig_001.jpg.
-            let img_dir = tmp.path().join("extract_out");
-            std::fs::create_dir_all(&img_dir).unwrap();
-            let fig_victim = outside.join("fig_victim.jpg");
-            std::fs::write(&fig_victim, b"keep-fig").unwrap();
-            std::os::unix::fs::symlink(&fig_victim, img_dir.join("fig_001.jpg")).unwrap();
-            let mut fake_pdf = Vec::from(&b"%PDF-1.4\n\xff\xd8\xff"[..]);
-            fake_pdf.resize(fake_pdf.len() + 1200, 0x11);
-            fake_pdf.extend_from_slice(&[0xff, 0xd9]);
-            let extracted = extract_embedded_jpegs(&fake_pdf, &img_dir, "abcdef0123456789");
-            assert!(extracted.is_empty());
-            assert_eq!(std::fs::read(&fig_victim).unwrap(), b"keep-fig");
-        }
-    }
-}
+mod tests;

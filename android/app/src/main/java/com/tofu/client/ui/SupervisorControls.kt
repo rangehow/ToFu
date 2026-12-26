@@ -21,6 +21,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -46,9 +47,7 @@ import com.tofu.client.session.executeSupervisorCall
 import com.tofu.client.session.isStillCurrent
 import com.tofu.client.ui.theme.TofuButtonShape
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /**
  * Start / Stop / Refresh for the Tofu server behind [profile], driving the
@@ -87,6 +86,13 @@ fun SupervisorControls(
     onServerReady: () -> Unit = {},
 ) {
     val supervisorClient = remember(client) { client ?: SupervisorClient(diagnostics = session.diagnostics) }
+    DisposableEffect(supervisorClient, client) {
+        onDispose {
+            // Only close a locally-allocated fallback client (previews/screenshots);
+            // the ViewModel-owned shared client is closed in MainActivity.releaseGraph().
+            if (client == null) supervisorClient.close()
+        }
+    }
     // The card's identity, as a NAMED type rather than an ad-hoc listOf(...).
     // Editing a profile's URL (which clears cookieHost) or its project path
     // leaves `id` unchanged, so keying on id alone would keep showing the
@@ -146,12 +152,10 @@ fun SupervisorControls(
                     signedIn = ServerLifecycle.isSignedIn(profile),
                     login = { session.login(it) },
                     call = { a, p ->
-                        withContext(Dispatchers.IO) {
-                            when (a) {
-                                SupervisorAction.START -> supervisorClient.start(p)
-                                SupervisorAction.STOP -> supervisorClient.stop(p)
-                                SupervisorAction.STATUS -> supervisorClient.status(p)
-                            }
+                        when (a) {
+                            SupervisorAction.START -> supervisorClient.startCancellable(p)
+                            SupervisorAction.STOP -> supervisorClient.stopCancellable(p)
+                            SupervisorAction.STATUS -> supervisorClient.statusCancellable(p)
                         }
                     },
                     // Reads the ref's CURRENT value, which later compositions

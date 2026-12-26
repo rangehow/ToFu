@@ -45,10 +45,16 @@ public struct HealthProbe: Sendable {
             // cookie header to a different origin.
             let resp = try await http.send(HTTPRequest(
                 url: healthUrl, method: "GET", headers: headers,
-                followRedirects: false
+                followRedirects: false,
+                maximumResponseBytes: GatewayHTTP.maximumResponseBytes,
+                timeoutSeconds: 8
             ))
             return Outcome(
-                verdict: TofuProbe.classify(status: resp.status, body: resp.body),
+                verdict: TofuProbe.classify(
+                    status: resp.status,
+                    body: resp.body,
+                    contentType: resp.header("content-type")
+                ),
                 status: resp.status,
                 detail: String(resp.body.prefix(200))
             )

@@ -42,7 +42,7 @@ public final class SupervisorClient: Sendable {
         await call(profile, SupervisorUrl.start, method: "POST")
     }
 
-    /// POST /stop — runs the project's stop.sh via the supervisor.
+    /// POST /stop — asks tofu-manager to stop the project's managed tofu-server.
     public func stop(_ profile: Profile) async -> SupervisorResult {
         await call(profile, SupervisorUrl.stop, method: "POST")
     }
@@ -71,12 +71,17 @@ public final class SupervisorClient: Sendable {
         do {
             let resp = try await http.send(request)
             let json = Self.jsonObject(resp.body)
+            let msg = (json?["message"] as? String)
             if (200...299).contains(resp.status), (json?["ok"] as? Bool) == true {
-                return .ok(running: (json?["running"] as? Bool) ?? false)
+                let explicitlyRunning = (json?["running"] as? Bool) == true
+                let alreadyRunning = (json?["alreadyRunning"] as? Bool) == true &&
+                    msg?.lowercased() != "startup already in progress"
+                return .ok(running: explicitlyRunning || alreadyRunning)
             }
+            let errorMessage = (json?["error"] as? String) ?? msg ?? "HTTP \(resp.status)"
             return .failed(
                 code: resp.status,
-                message: (json?["error"] as? String) ?? "HTTP \(resp.status)"
+                message: errorMessage
             )
         } catch {
             return .failed(code: 0, message: error.localizedDescription)

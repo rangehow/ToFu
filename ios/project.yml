@@ -28,6 +28,10 @@ targets:
             CFBundleURLSchemes:
               - tofu
         UILaunchScreen: {}
+        # User-entered LAN / self-hosted http:// servers are explicitly supported
+        # (matching Android network_security_config.xml cleartextTrafficPermitted).
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
         # getUserMedia in the hosted SPA (voice input / photo attach).
         NSMicrophoneUsageDescription: Tofu uses the microphone for voice input in conversations.
         NSCameraUsageDescription: Tofu uses the camera to attach photos to conversations.

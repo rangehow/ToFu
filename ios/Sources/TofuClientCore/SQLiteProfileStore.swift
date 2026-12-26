@@ -6,16 +6,14 @@ import CSQLite
 #endif
 
 /// Store-layer failure.
-public enum TofuStoreError: Error, Equatable {
+public enum TofuStoreError: Error, Equatable, Sendable {
     case openFailed(String)
     case execFailed(String)
 }
 
 /// SQLite-backed profile store — the port of Android's Room ProfileDatabase:
-/// table `servers` with the same columns, the same `lastUsedAt DESC`
-/// ordering, and the MIGRATION_1_2 `projectPath` add-column applied to
-/// databases written by an older build. Direct sqlite3 C API: one table,
-/// explicit SQL, no ORM — the schema stays single-source with Entities.kt.
+/// table `servers` with WAL mode, busy_timeout, UNIQUE(alias), checked
+/// sqlite3_prepare_v2/sqlite3_step writes, and lock-protected observation hook.
 public final class SQLiteProfileStore: ProfileStore, @unchecked Sendable {
 
     private static let columns =
@@ -24,9 +22,19 @@ public final class SQLiteProfileStore: ProfileStore, @unchecked Sendable {
 
     private var db: OpaquePointer?
     private let lock = NSLock()
-    /// App-layer hook invoked after any mutation — the Room Flow analogue
-    /// that lets the SwiftUI list re-render.
-    public var onDidChange: (@Sendable () -> Void)?
+    private var _onDidChange: (@Sendable () -> Void)?
+    private var _lastWriteError: TofuStoreError?
+
+    /// App-layer hook invoked after any committed mutation, protected by `lock`.
+    public var onDidChange: (@Sendable () -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onDidChange }
+        set { lock.lock(); defer { lock.unlock() }; _onDidChange = newValue }
+    }
+
+    /// Last SQLite write failure observed on this store, if any.
+    public var lastWriteError: TofuStoreError? {
+        lock.lock(); defer { lock.unlock() }; return _lastWriteError
+    }
 
     public init(path: String) throws {
         if sqlite3_open(path, &db) != SQLITE_OK {
@@ -34,6 +42,10 @@ public final class SQLiteProfileStore: ProfileStore, @unchecked Sendable {
             sqlite3_close(db)
             db = nil
             throw TofuStoreError.openFailed(message)
+        }
+        try exec("PRAGMA busy_timeout = 5000")
+        if path != ":memory:" {
+            try exec("PRAGMA journal_mode = WAL")
         }
         try exec("""
             CREATE TABLE IF NOT EXISTS servers(
@@ -52,6 +64,22 @@ public final class SQLiteProfileStore: ProfileStore, @unchecked Sendable {
         if !hasColumn("projectPath", inTable: "servers") {
             try exec("ALTER TABLE servers ADD COLUMN projectPath TEXT")
         }
+        // Deduplicate any pre-existing legacy rows with duplicate alias
+        // (keeping the most recently used row) before enforcing UNIQUE(alias).
+        try exec("""
+            DELETE FROM servers
+            WHERE id NOT IN (
+                SELECT id FROM (
+                    SELECT id FROM servers s1
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM servers s2
+                        WHERE s2.alias = s1.alias
+                          AND (s2.lastUsedAt > s1.lastUsedAt OR (s2.lastUsedAt = s1.lastUsedAt AND s2.id > s1.id))
+                    )
+                )
+            )
+            """)
+        try exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_servers_alias ON servers(alias)")
     }
 
     deinit { sqlite3_close(db) }
@@ -82,62 +110,100 @@ public final class SQLiteProfileStore: ProfileStore, @unchecked Sendable {
         }.first
     }
 
+    /// Checked insert throwing `TofuStoreError` on any SQLite failure.
     @discardableResult
-    public func insert(_ profile: Profile) -> Int64 {
+    public func insertChecked(_ profile: Profile) throws -> Int64 {
         lock.lock()
         var stmt: OpaquePointer?
         let sql = """
             INSERT INTO servers(alias, instanceUuid, baseUrl, authType, cookieHost, lastUsedAt, projectPath)
             VALUES(?, ?, ?, ?, ?, ?, ?)
             """
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            bindText(stmt, 1, profile.alias)
-            bindText(stmt, 2, profile.instanceUuid)
-            bindText(stmt, 3, profile.baseUrl)
-            bindText(stmt, 4, profile.authType.rawValue)
-            bindText(stmt, 5, profile.cookieHost)
-            sqlite3_bind_int64(stmt, 6, profile.lastUsedAt)
-            bindText(stmt, 7, profile.projectPath)
-            sqlite3_step(stmt)
+        let prepRc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard prepRc == SQLITE_OK else {
+            let err = TofuStoreError.execFailed(currentErrorMessage())
+            _lastWriteError = err
+            sqlite3_finalize(stmt)
+            lock.unlock()
+            throw err
         }
+        bindText(stmt, 1, profile.alias)
+        bindText(stmt, 2, profile.instanceUuid)
+        bindText(stmt, 3, profile.baseUrl)
+        bindText(stmt, 4, profile.authType.rawValue)
+        bindText(stmt, 5, profile.cookieHost)
+        sqlite3_bind_int64(stmt, 6, profile.lastUsedAt)
+        bindText(stmt, 7, profile.projectPath)
+        let stepRc = sqlite3_step(stmt)
         sqlite3_finalize(stmt)
+        guard stepRc == SQLITE_DONE else {
+            let err = TofuStoreError.execFailed(currentErrorMessage())
+            _lastWriteError = err
+            lock.unlock()
+            throw err
+        }
+        _lastWriteError = nil
         let id = sqlite3_last_insert_rowid(db)
         lock.unlock()
         notify()
         return id
     }
 
-    public func update(_ profile: Profile) {
+    @discardableResult
+    public func insert(_ profile: Profile) -> Int64 {
+        (try? insertChecked(profile)) ?? -1
+    }
+
+    /// Checked update throwing `TofuStoreError` on any SQLite failure.
+    public func updateChecked(_ profile: Profile) throws {
         lock.lock()
         var stmt: OpaquePointer?
         let sql = """
             UPDATE servers SET alias=?, instanceUuid=?, baseUrl=?, authType=?,
                 cookieHost=?, lastUsedAt=?, projectPath=? WHERE id=?
             """
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            bindText(stmt, 1, profile.alias)
-            bindText(stmt, 2, profile.instanceUuid)
-            bindText(stmt, 3, profile.baseUrl)
-            bindText(stmt, 4, profile.authType.rawValue)
-            bindText(stmt, 5, profile.cookieHost)
-            sqlite3_bind_int64(stmt, 6, profile.lastUsedAt)
-            bindText(stmt, 7, profile.projectPath)
-            sqlite3_bind_int64(stmt, 8, profile.id)
-            sqlite3_step(stmt)
+        let prepRc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard prepRc == SQLITE_OK else {
+            let err = TofuStoreError.execFailed(currentErrorMessage())
+            _lastWriteError = err
+            sqlite3_finalize(stmt)
+            lock.unlock()
+            throw err
         }
+        bindText(stmt, 1, profile.alias)
+        bindText(stmt, 2, profile.instanceUuid)
+        bindText(stmt, 3, profile.baseUrl)
+        bindText(stmt, 4, profile.authType.rawValue)
+        bindText(stmt, 5, profile.cookieHost)
+        sqlite3_bind_int64(stmt, 6, profile.lastUsedAt)
+        bindText(stmt, 7, profile.projectPath)
+        sqlite3_bind_int64(stmt, 8, profile.id)
+        let stepRc = sqlite3_step(stmt)
+        let changed = sqlite3_changes(db)
         sqlite3_finalize(stmt)
+        guard stepRc == SQLITE_DONE else {
+            let err = TofuStoreError.execFailed(currentErrorMessage())
+            _lastWriteError = err
+            lock.unlock()
+            throw err
+        }
+        _lastWriteError = nil
         lock.unlock()
-        notify()
+        if changed > 0 { notify() }
+    }
+
+    public func update(_ profile: Profile) {
+        try? updateChecked(profile)
     }
 
     public func deleteById(_ id: Int64) {
-        mutate("DELETE FROM servers WHERE id = ?") { stmt in
+        _ = mutate("DELETE FROM servers WHERE id = ?") { stmt in
             sqlite3_bind_int64(stmt, 1, id)
         }
     }
 
     public func touchLastUsed(_ id: Int64, _ at: Int64) {
-        mutate("UPDATE servers SET lastUsedAt = ? WHERE id = ?") { stmt in
+        _ = mutate("UPDATE servers SET lastUsedAt = ? WHERE id = ?") { stmt in
             sqlite3_bind_int64(stmt, 1, at)
             sqlite3_bind_int64(stmt, 2, id)
         }
@@ -155,7 +221,15 @@ public final class SQLiteProfileStore: ProfileStore, @unchecked Sendable {
             bindText(stmt, 3, profile.baseUrl)
             bindText(stmt, 4, profile.alias)
             bindText(stmt, 5, profile.authType.rawValue)
-            matched = sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) == 1
+            let stepRc = sqlite3_step(stmt)
+            if stepRc == SQLITE_DONE {
+                _lastWriteError = nil
+                matched = sqlite3_changes(db) == 1
+            } else {
+                _lastWriteError = .execFailed(currentErrorMessage())
+            }
+        } else {
+            _lastWriteError = .execFailed(currentErrorMessage())
         }
         sqlite3_finalize(stmt)
         lock.unlock()
@@ -165,16 +239,33 @@ public final class SQLiteProfileStore: ProfileStore, @unchecked Sendable {
 
     // MARK: - internals
 
-    private func mutate(_ sql: String, bind: (OpaquePointer?) -> Void) {
+    @discardableResult
+    private func mutate(_ sql: String, bind: (OpaquePointer?) -> Void) -> Bool {
         lock.lock()
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            bind(stmt)
-            sqlite3_step(stmt)
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            _lastWriteError = .execFailed(currentErrorMessage())
+            sqlite3_finalize(stmt)
+            lock.unlock()
+            return false
         }
+        bind(stmt)
+        let stepRc = sqlite3_step(stmt)
+        let changed = sqlite3_changes(db)
         sqlite3_finalize(stmt)
+        guard stepRc == SQLITE_DONE else {
+            _lastWriteError = .execFailed(currentErrorMessage())
+            lock.unlock()
+            return false
+        }
+        _lastWriteError = nil
         lock.unlock()
-        notify()
+        if changed > 0 { notify() }
+        return true
+    }
+
+    private func currentErrorMessage() -> String {
+        db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "sqlite error"
     }
 
     private func readRows(
@@ -233,7 +324,10 @@ public final class SQLiteProfileStore: ProfileStore, @unchecked Sendable {
     }
 
     private func notify() {
-        guard let handler = onDidChange else { return }
+        lock.lock()
+        let handler = _onDidChange
+        lock.unlock()
+        guard let handler else { return }
         DispatchQueue.main.async { handler() }
     }
 }

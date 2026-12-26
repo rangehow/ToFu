@@ -57,7 +57,20 @@ public final class SessionManager: Sendable {
     private func attemptLogin(_ profile: Profile, server: ServerUrl, secret: String) async throws -> Attempt {
         do {
             let gateway = GatewayLogin(transport: transport)
-            switch try await gateway.discover(server) {
+            let existedAtStart = await store.getById(profile.id) != nil
+            let isStillCurrent: @Sendable () async -> Bool = { [store, secrets] in
+                guard let current = await store.getById(profile.id) else { return false }
+                return current.baseUrl == profile.baseUrl &&
+                    current.alias == profile.alias &&
+                    current.authType == profile.authType &&
+                    secrets.secretFor(current.alias) == secret
+            }
+            switch try await gateway.discover(
+                server,
+                enforceCurrencyWithoutCookies: existedAtStart,
+                isCurrent: isStillCurrent
+            ) {
+            case .stale: return Attempt(staleProfileError())
             case .interactive: return Attempt(interactive(profile))
             case .warming(let status): return warming(status)
             case .rateLimited: return rateLimited()
@@ -66,10 +79,9 @@ public final class SessionManager: Sendable {
                 return Attempt(verified ? try await complete(profile, server: server) : interactive(profile))
             case .form(let form):
                 try Task.checkCancellation()
-                guard let current = await store.getById(profile.id), current.baseUrl == profile.baseUrl,
-                      current.alias == profile.alias, current.authType == profile.authType,
-                      secrets.secretFor(current.alias) == secret else { return Attempt(interactive(profile)) }
-                switch try await gateway.submit(form, secret: secret, server: server) {
+                guard await isStillCurrent() else { return Attempt(staleProfileError()) }
+                switch try await gateway.submit(form, secret: secret, server: server, isCurrent: isStillCurrent) {
+                case .stale: return Attempt(staleProfileError())
                 case .accepted: return Attempt(try await complete(profile, server: server))
                 case .rejected: return Attempt(.badCredentials)
                 case .interactive: return Attempt(interactive(profile))
@@ -88,7 +100,7 @@ public final class SessionManager: Sendable {
 
     private func complete(_ profile: Profile, server: ServerUrl) async throws -> LoginResult {
         try Task.checkCancellation()
-        guard await store.setCookieHostIfCurrent(profile, server.host) else { return interactive(profile) }
+        guard await store.setCookieHostIfCurrent(profile, server.host) else { return staleProfileError() }
         try Task.checkCancellation()
         do {
             let response = try await transport.send(server.endpoint(ApiV4Contract.metaPath))
@@ -97,6 +109,10 @@ public final class SessionManager: Sendable {
             if GatewayHTTP.isCancellation(error) { throw CancellationError() }
         }
         return .success(host: server.host)
+    }
+
+    private func staleProfileError() -> LoginResult {
+        .error(message: "This server changed or was deleted. Return to the list and review it again.")
     }
 
     @discardableResult
@@ -131,7 +147,14 @@ public final class SessionManager: Sendable {
             return ReauthResult(login: .error(message: "Invalid server URL or cancelled edit"), persisted: profile)
         }
         if let old = ServerUrl.parse(profile.baseUrl), old.origin != newServer.origin {
-            await cookies.purgeOrigin(old.origin, appURL: profile.baseUrl)
+            // Preserve shared origin cookies/storage when another saved profile
+            // still points at the same host origin (e.g. sibling proxy ports).
+            let siblingUsesOldOrigin = await store.getAllOnce().contains {
+                $0.id != profile.id && ServerUrl.parse($0.baseUrl)?.origin == old.origin
+            }
+            if !siblingUsesOldOrigin {
+                await cookies.purgeOrigin(old.origin, appURL: profile.baseUrl)
+            }
         }
         var updated = profile
         updated.baseUrl = newUrl; updated.instanceUuid = newServer.instanceUuid ?? profile.instanceUuid; updated.cookieHost = nil

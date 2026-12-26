@@ -21,6 +21,8 @@ public struct HTTPRequest: Sendable {
     public var followRedirects: Bool
     /// Optional protocol body bound, enforced while receiving bytes.
     public var maximumResponseBytes: Int?
+    /// Optional per-request timeout overriding the shared URLSession default.
+    public var timeoutSeconds: TimeInterval?
 
     public init(
         url: String,
@@ -28,7 +30,8 @@ public struct HTTPRequest: Sendable {
         headers: [String: String] = [:],
         body: Body? = nil,
         followRedirects: Bool = true,
-        maximumResponseBytes: Int? = nil
+        maximumResponseBytes: Int? = nil,
+        timeoutSeconds: TimeInterval? = nil
     ) {
         self.url = url
         self.method = method
@@ -36,6 +39,7 @@ public struct HTTPRequest: Sendable {
         self.body = body
         self.followRedirects = followRedirects
         self.maximumResponseBytes = maximumResponseBytes
+        self.timeoutSeconds = timeoutSeconds
     }
 }
 

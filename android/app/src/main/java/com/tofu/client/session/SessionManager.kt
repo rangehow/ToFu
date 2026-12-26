@@ -10,6 +10,8 @@ import kotlinx.coroutines.withContext
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import java.io.IOException
+import java.io.OutputStream
+import java.net.Proxy
 import okhttp3.HttpUrl
 import okhttp3.Response
 import kotlinx.coroutines.CancellationException
@@ -73,6 +75,9 @@ class SessionManager(
     // every hop must re-evaluate origin and cookie path before another request.
     private val http = DiagnosticHttp.attach(http ?: defaultClient(), diagnostics, "AuthHttp").newBuilder().followRedirects(false)
         .followSslRedirects(false).cookieJar(CookieJar.NO_COOKIES).build()
+    // LOCAL (127.0.0.1) and SSH (127.0.0.2) loopback traffic must bypass any
+    // device Wi-Fi HTTP proxy so preflight/reports never stall on the proxy.
+    private val loopbackHttp = http.newBuilder().proxy(Proxy.NO_PROXY).build()
 
     /** One repository-graph commit owner; network sign-in never holds this lock. */
     internal val profileMutationMutex = Mutex()
@@ -251,7 +256,7 @@ class SessionManager(
                     return Attempt(interactive(profile), AttemptKind.DEFINITIVE)
                 }
                 if (issuedSession && response.code in setOf(200, 204, 302, 303)) {
-                    return Attempt(if (stamp(profile, server.host)) LoginResult.Success(server.host) else interactive(profile), AttemptKind.DEFINITIVE)
+                    return Attempt(if (stamp(profile, server.host)) LoginResult.Success(server.host) else changedProfile(), AttemptKind.DEFINITIVE)
                 }
                 // HTTP 200 is only a wrong-password verdict when a known
                 // code-server form was re-served. An IdP HTML page is not evidence.
@@ -287,8 +292,89 @@ class SessionManager(
         cookies.cookieHeader(url)?.takeIf { it.isNotBlank() }?.let { header("Cookie", it) }
     }
 
-    private suspend fun execute(request: Request): Response =
-        http.newCall(request).awaitBounded(MAX_RESPONSE_BYTES)
+    private suspend fun execute(request: Request, loopback: Boolean = false): Response =
+        (if (loopback) loopbackHttp else http).newCall(request).awaitBounded(MAX_RESPONSE_BYTES)
+
+    /**
+     * Stream an `http(s)` download inside the app's own OkHttp boundary rather
+     * than exporting session cookies to Android's external `DownloadManager`.
+     * Enforces [LocalKernelCookie.webViewMayLoad], loopback `Proxy.NO_PROXY`,
+     * and same-origin redirect validation (maximum [MAX_GATEWAY_REDIRECTS]).
+     */
+    internal suspend fun downloadToStream(
+        profile: Profile,
+        url: String,
+        output: OutputStream,
+    ): Long = withContext(Dispatchers.IO) {
+        currentCoroutineContext().ensureActive()
+        if (!LocalKernelCookie.webViewMayLoad(profile, url)) {
+            throw IOException("Blocked download from reserved loopback host")
+        }
+        val originServer = ServerUrl.parse(profile.baseUrl)
+            ?: throw IOException("Invalid server URL")
+        var currentUrl = url
+        val client = if (profile.kind != KernelKind.REMOTE_URL) loopbackHttp else http
+        for (hop in 0..MAX_GATEWAY_REDIRECTS) {
+            currentCoroutineContext().ensureActive()
+            if (!LocalKernelCookie.webViewMayLoad(profile, currentUrl)) {
+                throw IOException("Blocked redirect to reserved loopback host")
+            }
+            val parsed = ServerUrl.parse(currentUrl)
+                ?: throw IOException("Unsupported download URL")
+            val requestBuilder = Request.Builder().url(parsed.httpUrl).get()
+            if (originServer.sameOrigin(parsed.httpUrl)) {
+                cookies.cookieHeader(currentUrl)?.takeIf { it.isNotBlank() }?.let {
+                    requestBuilder.header("Cookie", it)
+                }
+            }
+            val call = client.newCall(requestBuilder.build())
+            val response = kotlinx.coroutines.suspendCancellableCoroutine<Response> { cont ->
+                cont.invokeOnCancellation { call.cancel() }
+                call.enqueue(object : okhttp3.Callback {
+                    override fun onFailure(call: okhttp3.Call, e: IOException) {
+                        if (cont.isActive) cont.resumeWith(Result.failure(e))
+                    }
+                    override fun onResponse(call: okhttp3.Call, response: Response) {
+                        if (cont.isActive) cont.resumeWith(Result.success(response))
+                        else response.close()
+                    }
+                })
+            }
+            var nextUrl: String? = null
+            var bytesWritten = -1L
+            response.use { resp ->
+                if (resp.code in REDIRECT_STATUSES) {
+                    val location = resp.header("Location")?.let { parsed.httpUrl.resolve(it) }
+                        ?: throw IOException("Invalid redirect during download")
+                    if (location.username.isNotEmpty() || location.password.isNotEmpty()) {
+                        throw IOException("Refused credential-bearing redirect")
+                    }
+                    nextUrl = location.toString()
+                } else if (!resp.isSuccessful) {
+                    throw IOException("HTTP ${resp.code}")
+                } else {
+                    val body = resp.body ?: throw IOException("Empty download body")
+                    var total = 0L
+                    val buf = ByteArray(16 * 1024)
+                    body.byteStream().use { input ->
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            output.write(buf, 0, n)
+                            total += n
+                        }
+                    }
+                    output.flush()
+                    bytesWritten = total
+                }
+            }
+            if (bytesWritten >= 0L) return@withContext bytesWritten
+            currentUrl = nextUrl ?: throw IOException("Too many redirects")
+            if (hop == MAX_GATEWAY_REDIRECTS) throw IOException("Too many redirects")
+        }
+        throw IOException("Download failed")
+    }
 
     private fun readBounded(response: Response): String = response.readBoundedBody(MAX_RESPONSE_BYTES).orEmpty()
 
@@ -315,7 +401,10 @@ class SessionManager(
         if (result !is LoginResult.Success) return result
         if (!profileIsCurrent(profile)) return changedProfile()
         val verdict = try {
-            execute(cookieRequest(server.endpoint("api/v4/meta")).get().build()).use { response ->
+            execute(
+                cookieRequest(server.endpoint("api/v4/meta")).get().build(),
+                loopback = profile.kind != KernelKind.REMOTE_URL,
+            ).use { response ->
                 val reason = ApiMetaGate.incompatibilityReason(response.code, readBounded(response), appVersionCode)
                 if (reason == null) result else LoginResult.Incompatible(reason)
             }
@@ -437,8 +526,11 @@ class SessionManager(
         if (server == null) return@withContext "Can't send: invalid server URL"
         if (!profileIsCurrent(profile)) return@withContext "Can't send: this server changed or was deleted. Return to the list."
         try {
-            execute(cookieRequest(server.endpoint("api/v4/mobile/client-report"))
-                .post(reportJson.toRequestBody(JSON_MEDIA_TYPE)).build()).use { response ->
+            execute(
+                cookieRequest(server.endpoint("api/v4/mobile/client-report"))
+                    .post(reportJson.toRequestBody(JSON_MEDIA_TYPE)).build(),
+                loopback = profile.kind != KernelKind.REMOTE_URL,
+            ).use { response ->
                 if (response.isSuccessful) "Report sent to ${profile.alias}"
                 else "Server rejected the report (HTTP ${response.code})"
             }

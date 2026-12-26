@@ -45,15 +45,24 @@ public struct SupervisorUrl: Equatable, Sendable {
         return "\(root)?projectPath=\(FormEncoding.component(projectPathForQuery))"
     }
 
+    /// Derived sibling supervisor port (e.g. `"15006"` for `/proxy/15005/`).
+    public var port: String {
+        Rx.group(#"/proxy/(\d+)$"#, in: base) ?? Self.supervisorPort
+    }
+
     /// Turn an opaque supervisor call failure (HTTP status + raw message) into
     /// an ACTIONABLE explanation. The most common failure is a 5xx from the
     /// code-server proxy: nothing listening on the supervisor port, i.e. the
     /// always-on tofu-manager daemon is NOT running on the host (tofu-manager
     /// itself never emits 5xx). The fix lives on the host, so say what to run.
-    public static func explainFailure(code: Int, rawMessage: String) -> String {
+    public static func explainFailure(
+        code: Int,
+        rawMessage: String,
+        port: String = supervisorPort
+    ) -> String {
         if (500...599).contains(code) {
             return "The start/stop daemon isn't responding (HTTP \(code)). This almost " +
-                "always means tofu-manager (proxied on port \(supervisorPort)) is " +
+                "always means tofu-manager (proxied on port \(port)) is " +
                 "not running on the host — a 5xx comes from the proxy when nothing " +
                 "is listening there, not from the supervisor itself. On the host, " +
                 "start it once with:  ./supervisor.sh install  (systemd, keeps it " +
@@ -62,9 +71,13 @@ public struct SupervisorUrl: Equatable, Sendable {
         switch code {
         case 404:
             return "Supervisor endpoint not found (HTTP 404). The daemon may be an " +
-                "older version, or nothing is serving the /proxy/\(supervisorPort) " +
+                "older version, or nothing is serving the /proxy/\(port) " +
                 "path. Check that tofu-manager is running on the host."
         case 403:
+            let lower = rawMessage.lowercased()
+            if lower.contains("lifecycle") || lower.contains("control") || lower.contains("source") {
+                return rawMessage
+            }
             return "This project path isn't allow-listed on the host. Add its absolute " +
                 "path to TOFU_SUPERVISOR_PROJECTS and restart the supervisor " +
                 "(./supervisor.sh install), then try again."

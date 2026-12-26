@@ -224,12 +224,16 @@ final class SessionManagerTests: XCTestCase {
 
     func test_profile_deleted_before_post_never_receives_password() async {
         let rig = await ready()
-        await rig.http.enqueue(makeResponse(200, body: gatewayForm()))
+        await rig.http.enqueue(makeResponse(200, body: gatewayForm(), headers: [
+            "set-cookie": ["code-server-session=stale; Path=/"],
+        ]))
         await rig.http.onSend { _ in await rig.store.deleteById(rig.profile.id) }
         let result = await rig.manager.login(rig.profile)
         let requests = await rig.http.requests
-        XCTAssertEqual(result, .needsInteractiveSso(url: rig.profile.baseUrl))
+        let injected = await rig.cookies.injected
+        guard case .error = result else { return XCTFail("expected stale error, got \(result)") }
         XCTAssertEqual(requests.count, 1)
+        XCTAssertTrue(injected.isEmpty)
     }
 
     func test_profile_changed_during_post_is_not_stamped() async {
@@ -240,8 +244,19 @@ final class SessionManagerTests: XCTestCase {
         }
         let result = await rig.manager.login(rig.profile)
         let saved = await rig.store.getById(rig.profile.id)
-        XCTAssertEqual(result, .needsInteractiveSso(url: rig.profile.baseUrl))
+        let injected = await rig.cookies.injected
+        guard case .error = result else { return XCTFail("expected stale error, got \(result)") }
         XCTAssertNil(saved?.cookieHost)
+        XCTAssertTrue(injected.isEmpty)
+    }
+
+    func test_update_url_preserves_shared_origin_when_sibling_profile_exists() async {
+        let rig = await ready(auth: .none)
+        await rig.store.seed(Profile(id: 2, alias: "sibling", baseUrl: "https://h.example/proxy/15002/", authType: .none))
+        let result = await rig.manager.updateUrlAndReauth(rig.profile, newUrl: "https://new.example/proxy/15000/")
+        let origins = await rig.cookies.purgedOrigins
+        XCTAssertTrue(origins.isEmpty)
+        XCTAssertEqual(result.persisted.baseUrl, "https://new.example/proxy/15000/")
     }
 }
 

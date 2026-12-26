@@ -145,6 +145,7 @@ class ChildStress(
         cancelled: () -> Boolean,
         kernelActive: () -> Boolean,
         onTick: (StressPhase) -> Unit = {},
+        onPidsChanged: (List<TrackedPid>) -> Unit = {},
     ): StressPhase = supervisorScope {
         val launchedAt = clock.elapsedMs()
         var phase = StressPhase(phase = phaseName, status = StepStatus.RUNNING, startedAtMs = 0L)
@@ -199,6 +200,7 @@ class ChildStress(
         var lastUptime = clock.uptimeMs()
         var deepSleep = 0L
         var endReason = COMPLETED
+        var lastPersistedPids: List<TrackedPid> = emptyList()
         try {
             while (true) {
                 while (true) handle(lines.tryReceive().getOrNull() ?: break)
@@ -211,6 +213,13 @@ class ChildStress(
                         startTimes.putIfAbsent(process.pid, stat.startTimeTicks)
                         generation.noteCpu(process.pid, stat.cpuTicks)
                     }
+                }
+                val liveTracked = generation.living().mapNotNull { proc ->
+                    startTimes[proc.pid]?.let { ticks -> TrackedPid(proc.pid, ticks) }
+                }
+                if (liveTracked != lastPersistedPids) {
+                    lastPersistedPids = liveTracked
+                    onPidsChanged(liveTracked)
                 }
                 prootExit?.let { status ->
                     generation.list().filter { it.kind == PROOT_KIND }.forEach {

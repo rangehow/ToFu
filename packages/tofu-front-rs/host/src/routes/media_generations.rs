@@ -1919,6 +1919,8 @@ async fn settle_job_terminal(
             if let Some(outcome) = commit_job_async(store, job).await {
                 *job = outcome.job;
                 if outcome.transitioned_to_terminal {
+                    publish_job_updated(push_hub, job);
+                    publish_job_settled(push_hub, job);
                     if let Some(cost) = job.actual_cost_usd {
                         let store_clone = store.clone();
                         let job_clone = job.clone();
@@ -1927,8 +1929,6 @@ async fn settle_job_terminal(
                         })
                         .await;
                     }
-                    publish_job_updated(push_hub, job);
-                    publish_job_settled(push_hub, job);
                 } else if job.provider_task_id.is_none() {
                     job.provider_task_id = local_task_id;
                 }

@@ -329,10 +329,19 @@ impl<'a> SyncHttpRequest<'a> {
                         next_url.scheme()
                     )));
                 }
+                if current_url.scheme() == "https" && next_url.scheme() == "http" {
+                    return Err(SyncHttpError::Protocol(
+                        "refusing HTTPS to HTTP downgrade redirect".into(),
+                    ));
+                }
                 if !same_origin(&current_url, &next_url) {
                     current_headers.retain(|(name, _)| {
                         !name.eq_ignore_ascii_case("authorization")
+                            && !name.eq_ignore_ascii_case("proxy-authorization")
                             && !name.eq_ignore_ascii_case("cookie")
+                            && !name.eq_ignore_ascii_case("x-api-key")
+                            && !name.eq_ignore_ascii_case("api-key")
+                            && !name.eq_ignore_ascii_case("x-goog-api-key")
                     });
                 }
                 match response.status {
@@ -598,12 +607,12 @@ fn resolve_proxy_for_url(
     }
 }
 
-fn establish_http_connect_tunnel(
-    mut stream: TcpStream,
+fn establish_http_connect_tunnel<S: Read + Write>(
+    mut stream: S,
     proxy: &Url,
     target_host: &str,
     target_port: u16,
-) -> Result<TcpStream, SyncHttpError> {
+) -> Result<S, SyncHttpError> {
     let authority = format_authority_with_port(target_host, target_port);
     let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
     if let Some(auth) = proxy_basic_auth_header(proxy) {
@@ -646,7 +655,10 @@ fn establish_http_connect_tunnel(
     Ok(stream)
 }
 
-fn wrap_tls(stream: TcpStream, host: &str) -> Result<Box<dyn ReadWrite>, SyncHttpError> {
+fn wrap_tls<S: Read + Write + Send + 'static>(
+    stream: S,
+    host: &str,
+) -> Result<Box<dyn ReadWrite>, SyncHttpError> {
     let bare = host.trim_matches(['[', ']']).to_owned();
     let server_name = ServerName::try_from(bare.clone())
         .map_err(|err| SyncHttpError::InvalidUrl(format!("invalid TLS host {bare:?}: {err}")))?;
@@ -678,7 +690,7 @@ fn execute_single_hop(
         Some(ref proxy_url) => {
             if !matches!(proxy_url.scheme(), "http" | "https") {
                 return Err(SyncHttpError::UnsupportedProxy(format!(
-                    "proxy scheme {:?} is not supported by sync_http (use http:// proxy)",
+                    "proxy scheme {:?} is not supported by sync_http (use http:// or https:// proxy)",
                     proxy_url.scheme()
                 )));
             }
@@ -690,14 +702,25 @@ fn execute_single_hop(
                 .ok_or_else(|| SyncHttpError::UnsupportedProxy("proxy missing port".into()))?;
             let tcp = connect_tcp(proxy_host, proxy_port, client.connect_timeout)?;
             apply_timeouts(&tcp, client)?;
+            // Wrap `https://` proxies in TLS BEFORE writing CONNECT or Proxy-Authorization
+            // so proxy credentials are never sent in cleartext.
+            let proxy_stream: Box<dyn ReadWrite> = if proxy_url.scheme() == "https" {
+                wrap_tls(tcp, proxy_host)?
+            } else {
+                Box::new(tcp)
+            };
             if scheme == "https" {
-                let tunneled =
-                    establish_http_connect_tunnel(tcp, proxy_url, target_host, target_port)?;
+                let tunneled = establish_http_connect_tunnel(
+                    proxy_stream,
+                    proxy_url,
+                    target_host,
+                    target_port,
+                )?;
                 wrap_tls(tunneled, target_host)?
             } else {
                 use_absolute_request_uri = true;
                 proxy_auth_for_http = proxy_basic_auth_header(proxy_url);
-                Box::new(tcp)
+                proxy_stream
             }
         }
         None => {
@@ -847,9 +870,10 @@ fn build_body_reader(
             false,
             Some(len),
         ))
-    } else if is_tls {
-        Box::new(TlsEofTolerantReader::new(reader))
     } else {
+        // Close-delimited responses (including over TLS) must propagate
+        // `UnexpectedEof` instead of silently accepting truncated TLS streams.
+        let _ = is_tls;
         Box::new(reader)
     };
 
@@ -871,37 +895,6 @@ fn read_error_snippet(reader: Box<dyn Read + Send>) -> String {
         .take(MAX_ERROR_BODY_BYTES as u64)
         .read_to_end(&mut buf);
     String::from_utf8_lossy(&buf).into_owned()
-}
-
-/// Tolerates a TLS peer closing TCP after a close-delimited HTTP response
-/// without sending a TLS `close_notify` alert (common on CDN/HTTP servers).
-struct TlsEofTolerantReader<R> {
-    inner: R,
-    seen_bytes: bool,
-}
-
-impl<R> TlsEofTolerantReader<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            seen_bytes: false,
-        }
-    }
-}
-
-impl<R: Read> Read for TlsEofTolerantReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self.inner.read(buf) {
-            Ok(n) => {
-                if n > 0 {
-                    self.seen_bytes = true;
-                }
-                Ok(n)
-            }
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof && self.seen_bytes => Ok(0),
-            Err(err) => Err(err),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1565,5 +1558,76 @@ mod tests {
         let mut body = String::new();
         chunked.read_to_string(&mut body).expect("chunked body");
         assert_eq!(body, "hello");
+    }
+
+    #[test]
+    fn cross_origin_redirect_strips_api_key_and_auth_headers() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_port = redirect_listener.local_addr().unwrap().port();
+
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_bg = Arc::clone(&captured);
+        let target_thread = thread::spawn(move || {
+            let (mut stream, _) = target_listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            *captured_bg.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        });
+
+        let redirect_thread = thread::spawn(move || {
+            let (mut stream, _) = redirect_listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let client = SyncHttpClient::new()
+            .direct_only()
+            .timeout(Duration::from_secs(2));
+        let url = format!("http://127.0.0.1:{redirect_port}/start");
+        let resp = client
+            .get(&url)
+            .header("Authorization", "Bearer secret-tok")
+            .header("X-API-Key", "sk-secret")
+            .header("api-key", "azure-secret")
+            .header("x-goog-api-key", "AIzaSecret")
+            .header("Proxy-Authorization", "Basic proxysec")
+            .header("Cookie", "sid=abc")
+            .header("X-Safe-Header", "keep-me")
+            .call()
+            .expect("redirect follows cleanly");
+        assert_eq!(resp.status, 200);
+        redirect_thread.join().unwrap();
+        target_thread.join().unwrap();
+
+        let seen = captured.lock().unwrap().to_ascii_lowercase();
+        for stripped in [
+            "authorization:",
+            "x-api-key:",
+            "api-key:",
+            "x-goog-api-key:",
+            "proxy-authorization:",
+            "cookie:",
+            "secret-tok",
+            "sk-secret",
+            "azure-secret",
+            "aizasecret",
+        ] {
+            assert!(
+                !seen.contains(stripped),
+                "cross-origin redirect leaked {stripped:?} in request:\n{seen}"
+            );
+        }
+        assert!(seen.contains("x-safe-header: keep-me"));
     }
 }

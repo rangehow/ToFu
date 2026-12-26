@@ -277,19 +277,9 @@ pub fn is_quota_exhausted_any_status(status: Option<u16>, detail: &str) -> bool 
     if status == Some(402) {
         return true;
     }
-    let effective_status = match status {
-        Some(402 | 403 | 429) => status.unwrap_or(429),
-        // Inspect non-standard wrapper statuses (200 SSE, 0, None, 400, 500, 502, 503)
-        // with the exact canonical quota classifier.
-        Some(0 | 200 | 400 | 500 | 502 | 503) | None => 429,
-        Some(_) => return false,
-    };
-    if is_quota_exhausted_http_error(effective_status, detail) {
-        return true;
-    }
     let lower = detail.to_ascii_lowercase();
-    // Subscription/SSE-specific quota markers that carry explicit quota semantics.
-    lower.contains("is_subscription_quota\":true")
+    // Explicit subscription/SSE quota markers work across any status.
+    if lower.contains("is_subscription_quota\":true")
         || lower.contains("is_subscription_quota\": true")
         || lower.contains("is_quota\":true")
         || lower.contains("is_quota\": true")
@@ -297,6 +287,31 @@ pub fn is_quota_exhausted_any_status(status: Option<u16>, detail: &str) -> bool 
         || lower.contains("reached your weekly")
         || lower.contains("reached your monthly usage limit")
         || lower.contains("token_plan_exhausted")
+    {
+        return true;
+    }
+    // On HTTP 400 validation errors, avoid false-positiving on generic parameter
+    // limit messages (e.g. "max_tokens exceeds hard limit of 8192"); require
+    // explicit billing/quota/plan phrases.
+    if status == Some(400) {
+        return lower.contains("insufficient_quota")
+            || lower.contains("quota_exceeded")
+            || lower.contains("exceeded your current quota")
+            || lower.contains("credit balance is too low")
+            || lower.contains("insufficient balance")
+            || lower.contains("billing")
+            || lower.contains("usage limit")
+            || detail.contains("余额不足")
+            || detail.contains("欠费");
+    }
+    let effective_status = match status {
+        Some(402 | 403 | 429) => status.unwrap_or(429),
+        // Inspect non-standard wrapper statuses (200 SSE, 0, None, 500, 502, 503)
+        // with the exact canonical quota classifier.
+        Some(0 | 200 | 500 | 502 | 503) | None => 429,
+        Some(_) => return false,
+    };
+    is_quota_exhausted_http_error(effective_status, detail)
 }
 
 /// Burst rate-limit or upstream overload detector independent of HTTP status.
@@ -754,8 +769,19 @@ pub fn classify_supply_signal(sig: &RawFailureSignal<'_>) -> FailureVerdict {
     }
 
     // 11. Transport / Gateway 5xx / DNS / TLS / Stream drop / External CLI crash.
+    // On multi-model aggregator/relay providers (or when the gateway error body
+    // explicitly references an upstream/model failure), scope 502..=504 to
+    // Deployment so one broken backend model does not kill every other model on
+    // the relay connection. Direct provider gateway 502..=504 and transport-level
+    // DNS/TLS/connect/proxy faults scope to Connection.
     let lower = detail_raw.to_ascii_lowercase();
-    let is_connection_fault = matches!(status, Some(502..=504))
+    let is_multi_model_relay = matches!(
+        sig.route.provider_id.as_str(),
+        "openrouter" | "together" | "fireworks" | "siliconflow" | "aihubmix" | "ppio"
+    );
+    let is_model_specific_gateway =
+        is_multi_model_relay || lower.contains("upstream") || lower.contains("model");
+    let is_connection_fault = (matches!(status, Some(502..=504)) && !is_model_specific_gateway)
         || lower.contains("dns")
         || lower.contains("tls")
         || lower.contains("ssl")

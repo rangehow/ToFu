@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 use crate::json_util::{as_plain_object, py_repr_str, py_str};
 
 pub const FORBIDDEN_EXTRA_HEADERS: &[&str] = &[
+    "api-key",
     "authorization",
     "content-length",
     "cookie",
@@ -14,6 +15,7 @@ pub const FORBIDDEN_EXTRA_HEADERS: &[&str] = &[
     "set-cookie",
     "transfer-encoding",
     "x-api-key",
+    "x-goog-api-key",
 ];
 
 pub const MAX_EXTRA_HEADERS: usize = 16;

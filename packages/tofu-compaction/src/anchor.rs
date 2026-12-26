@@ -475,7 +475,7 @@ fn read_files_banner_re() -> &'static Regex {
 fn edit_success_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^(?:Applied|Inserted)\s+(?:[1-9]\d*/\d+\s|diff\b|content\b)")
+        Regex::new(r"^(?:(?:Applied|Inserted)\s+(?:[1-9]\d*/\d+\s|diff\b|content\b)|Edited\s+\S)")
             .expect("valid regex")
     })
 }

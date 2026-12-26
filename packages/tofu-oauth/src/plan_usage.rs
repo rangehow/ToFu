@@ -64,7 +64,8 @@ fn epoch_iso(val: Option<&Value>) -> Option<i64> {
         let stamp = parsed.timestamp();
         return (stamp > 0 && stamp <= MAX_PROTOCOL_UNIX_SECS).then_some(stamp);
     }
-    tofu_model_routing::rate_limit::parse_reset_timestamp_from_text(&raw, 0)
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    tofu_model_routing::rate_limit::parse_reset_timestamp_from_text(&raw, now_ms)
         .map(|ms| (ms / 1000) as i64)
         .filter(|&stamp| stamp > 0 && stamp <= MAX_PROTOCOL_UNIX_SECS)
 }
@@ -610,12 +611,32 @@ pub fn op_summarize_plan_usage(payload: &Value) -> PlanUsageResult {
     {
         return Ok(only.clone());
     }
+    let any_ok = accounts
+        .values()
+        .any(|row| row.get("status").and_then(Value::as_str) == Some("ok"));
     let mut summary = Map::new();
     summary.insert(
         "source".to_owned(),
         Value::String("provider_api".to_owned()),
     );
-    summary.insert("status".to_owned(), Value::String("ok".to_owned()));
+    summary.insert(
+        "status".to_owned(),
+        Value::String(if any_ok { "ok" } else { "unavailable" }.to_owned()),
+    );
+    if !any_ok {
+        let reason = (!default_account_id.is_empty())
+            .then(|| accounts.get(default_account_id))
+            .flatten()
+            .and_then(|row| row.get("reason"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                accounts
+                    .values()
+                    .find_map(|row| row.get("reason").and_then(Value::as_str))
+            })
+            .unwrap_or("unavailable");
+        summary.insert("reason".to_owned(), Value::String(reason.to_owned()));
+    }
     summary.insert("captured_at".to_owned(), json!(now));
     summary.insert("accounts".to_owned(), Value::Object(accounts.clone()));
     if !default_account_id.is_empty() {

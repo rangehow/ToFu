@@ -837,17 +837,17 @@ impl ProjectMemoryStore {
         rules.sort_by(|a, b| a.key.cmp(&b.key));
         let digest = compute_tree_digest(state, rules, items, tombstones);
         let digest_changed = manifest.content_digest != digest;
+        if digest_changed {
+            manifest.content_digest = digest;
+            manifest.revision = manifest.revision.saturating_add(1);
+            manifest.updated_at = now_iso_utc();
+        }
         if write_index || digest_changed {
             let index_md = render_index_markdown(manifest, state, rules, items);
             atomic_write_text(&self.index_path(), &index_md, None, true)
                 .map_err(ProjectMemoryError::Io)?;
         }
-        if digest_changed {
-            manifest.content_digest = digest;
-            manifest.revision = manifest.revision.saturating_add(1);
-            manifest.updated_at = now_iso_utc();
-            self.write_manifest_unlocked(manifest)?;
-        } else if force_write_manifest {
+        if digest_changed || force_write_manifest {
             self.write_manifest_unlocked(manifest)?;
         }
         Ok(())

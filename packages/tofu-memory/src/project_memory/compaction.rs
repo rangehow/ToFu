@@ -233,7 +233,9 @@ impl CrystallizeBatch {
             if let Some(fp) = &item.source_fingerprint {
                 existing_fps.insert(fp.clone());
             }
-            existing_normalized_titles.insert(normalize_fingerprint_text(&item.title));
+            if item.status == super::types::MemoryStatus::Active {
+                existing_normalized_titles.insert(normalize_fingerprint_text(&item.title));
+            }
         }
 
         let tombstones = store.read_tombstones_unlocked()?;

@@ -6,8 +6,10 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use base64::Engine as _;
 use regex::Regex;
 use serde_json::{json, Map, Value};
+use sha2::{Digest as _, Sha256};
 use url::Url;
 
 use crate::error::OAuthError;
@@ -16,6 +18,7 @@ use crate::jwt::{account_fingerprint, codex_access_token_account_id};
 
 pub const RELAY_HTML: &str = r#"<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>OAuth Callback</title>
+<meta http-equiv="Content-Security-Policy" content="CSP_PLACEHOLDER">
 <style>
 body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
        display: flex; justify-content: center; align-items: center;
@@ -32,67 +35,7 @@ p { color: #aaa; margin: 8px 0; }
 .fallback { display: none; margin-top: 16px; }
 .fallback p { font-size: 13px; color: #999; }
 </style>
-<script>
-(function() {
-  var code = "CODE_PLACEHOLDER";
-  var state = "STATE_PLACEHOLDER";
-  var provider = "PROVIDER_PLACEHOLDER";
-  var error = "ERROR_PLACEHOLDER";
-
-  if (error && error !== "") {
-    document.addEventListener('DOMContentLoaded', function() {
-      document.getElementById('icon').textContent = '❌';
-      document.getElementById('title').textContent = 'Authorization Failed';
-      document.getElementById('title').style.color = '#e74c3c';
-      document.getElementById('desc').textContent = error;
-      document.getElementById('countdown-area').style.display = 'none';
-    });
-    return;
-  }
-
-  // Try to send the code back to the opener via postMessage
-  var sent = false;
-  if (window.opener) {
-    try {
-      window.opener.postMessage({
-        type: 'oauth_callback',
-        provider: provider,
-        code: code,
-        state: state
-      }, '*');
-      sent = true;
-    } catch(e) {
-      console.error('postMessage failed:', e);
-    }
-  }
-
-  // Also try BroadcastChannel as fallback (works when popup loses opener ref)
-  try {
-    var bc = new BroadcastChannel('oauth_callback');
-    bc.postMessage({ type: 'oauth_callback', provider: provider, code: code, state: state });
-    sent = true;
-    setTimeout(function() { bc.close(); }, 1000);
-  } catch(e) {}
-
-  document.addEventListener('DOMContentLoaded', function() {
-    if (sent) {
-      // Auto-close after 3 seconds
-      var t = 3;
-      setInterval(function() {
-        if (--t <= 0) window.close();
-        var el = document.getElementById('cd');
-        if (el) el.textContent = t;
-      }, 1000);
-    } else {
-      // Can't relay — show the code for manual copy
-      document.getElementById('fallback').style.display = 'block';
-      document.getElementById('manual-code').textContent = code;
-      document.getElementById('countdown-area').style.display = 'none';
-      document.getElementById('desc').textContent = 'Please copy the code below and paste it in the Tofu settings.';
-    }
-  });
-})();
-</script>
+<script>SCRIPT_PLACEHOLDER</script>
 </head><body>
 <div class="card">
   <div class="icon" id="icon">✅</div>
@@ -106,12 +49,138 @@ p { color: #aaa; margin: 8px 0; }
 </div>
 </body></html>"#;
 
-fn js_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+/// Encode a string as an HTML-script-safe JSON string literal (escaping quotes,
+/// backslashes, control characters, `<`, `>`, `&`, and JS line separators so it
+/// can never break out of `<script>` or inject JavaScript).
+fn js_string_literal(s: &str) -> String {
+    let encoded = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned());
+    let mut out = String::with_capacity(encoded.len());
+    for ch in encoded.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn sanitize_target_origin(origin: Option<&str>) -> String {
+    let Some(raw) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let Ok(parsed) = Url::parse(raw) else {
+        return String::new();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return String::new();
+    }
+    parsed.origin().ascii_serialization()
+}
+
+fn build_relay_html(
+    code: &str,
+    state: &str,
+    provider: &str,
+    error: &str,
+    target_origin: Option<&str>,
+) -> (String, String) {
+    let code_js = js_string_literal(code);
+    let state_js = js_string_literal(state);
+    let provider_js = js_string_literal(provider);
+    let error_js = js_string_literal(error);
+    let target_origin_js = js_string_literal(&sanitize_target_origin(target_origin));
+    let script = format!(
+        r#"
+(function() {{
+  var code = {code_js};
+  var state = {state_js};
+  var provider = {provider_js};
+  var error = {error_js};
+  var targetOrigin = {target_origin_js};
+
+  if (error && error !== "") {{
+    document.addEventListener('DOMContentLoaded', function() {{
+      document.getElementById('icon').textContent = '❌';
+      document.getElementById('title').textContent = 'Authorization Failed';
+      document.getElementById('title').style.color = '#e74c3c';
+      document.getElementById('desc').textContent = error;
+      document.getElementById('countdown-area').style.display = 'none';
+    }});
+    return;
+  }}
+
+  // Send the code back only to the exact expected origin (never wildcard '*').
+  var sent = false;
+  var postOrigin = targetOrigin || window.location.origin;
+  if (window.opener && postOrigin && postOrigin !== 'null') {{
+    try {{
+      window.opener.postMessage({{
+        type: 'oauth_callback',
+        provider: provider,
+        code: code,
+        state: state
+      }}, postOrigin);
+      sent = true;
+    }} catch(e) {{
+      console.error('postMessage failed:', e);
+    }}
+  }}
+
+  // Also try same-origin BroadcastChannel as fallback (works when popup loses opener ref)
+  try {{
+    var bc = new BroadcastChannel('oauth_callback');
+    bc.postMessage({{ type: 'oauth_callback', provider: provider, code: code, state: state }});
+    sent = true;
+    setTimeout(function() {{ bc.close(); }}, 1000);
+  }} catch(e) {{}}
+
+  document.addEventListener('DOMContentLoaded', function() {{
+    if (sent) {{
+      var t = 3;
+      setInterval(function() {{
+        if (--t <= 0) window.close();
+        var el = document.getElementById('cd');
+        if (el) el.textContent = t;
+      }}, 1000);
+    }} else {{
+      document.getElementById('fallback').style.display = 'block';
+      document.getElementById('manual-code').textContent = code;
+      document.getElementById('countdown-area').style.display = 'none';
+      document.getElementById('desc').textContent = 'Please copy the code below and paste it in the Tofu settings.';
+    }}
+  }});
+}})();
+"#
+    );
+    let script_hash =
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(script.as_bytes()));
+    let meta_csp = format!(
+        "default-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; img-src 'none'; connect-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{script_hash}'"
+    );
+    let header_csp = format!("{meta_csp}; frame-ancestors 'none'");
+    let html = RELAY_HTML
+        .replacen("CSP_PLACEHOLDER", &meta_csp, 1)
+        .replacen("SCRIPT_PLACEHOLDER", &script, 1);
+    (html, header_csp)
 }
 
 /// Parse an HTTP relay callback path, validate CSRF state, and render the relay HTML.
 pub fn render_relay_html(provider: &str, request_path: &str, expected_state: &str) -> Value {
+    render_relay_html_with_origin(provider, request_path, expected_state, None)
+}
+
+/// Parse an HTTP relay callback path, validate CSRF state, and render the relay HTML
+/// targeting an explicit opener origin for `window.opener.postMessage`.
+pub fn render_relay_html_with_origin(
+    provider: &str,
+    request_path: &str,
+    expected_state: &str,
+    target_origin: Option<&str>,
+) -> Value {
     let full = format!("http://localhost{request_path}");
     let mut error: Option<String> = None;
     let mut error_desc: Option<String> = None;
@@ -131,43 +200,41 @@ pub fn render_relay_html(provider: &str, request_path: &str, expected_state: &st
 
     if let Some(err) = error {
         let desc = error_desc.unwrap_or_else(|| err.clone());
-        let html = RELAY_HTML
-            .replace("CODE_PLACEHOLDER", "")
-            .replace("STATE_PLACEHOLDER", "")
-            .replace("PROVIDER_PLACEHOLDER", provider)
-            .replace("ERROR_PLACEHOLDER", &format!("{err}: {desc}"));
+        let (html, csp) =
+            build_relay_html("", "", provider, &format!("{err}: {desc}"), target_origin);
         return json!({
             "html": html,
+            "content_security_policy": csp,
             "outcome": "oauth_error",
             "error": err,
             "error_description": desc,
             "code_len": 0,
         });
     }
-    if !state.is_empty() && !constant_time_eq(state.as_bytes(), expected_state.as_bytes()) {
-        let html = RELAY_HTML
-            .replace("CODE_PLACEHOLDER", "")
-            .replace("STATE_PLACEHOLDER", "")
-            .replace("PROVIDER_PLACEHOLDER", provider)
-            .replace(
-                "ERROR_PLACEHOLDER",
-                "State parameter mismatch (CSRF protection)",
-            );
+    if state.is_empty()
+        || expected_state.is_empty()
+        || !constant_time_eq(state.as_bytes(), expected_state.as_bytes())
+    {
+        let (html, csp) = build_relay_html(
+            "",
+            "",
+            provider,
+            "State parameter mismatch (CSRF protection)",
+            target_origin,
+        );
         return json!({
             "html": html,
+            "content_security_policy": csp,
             "outcome": "state_mismatch",
             "expected_prefix": truncate_chars(expected_state, 8),
             "got_prefix": truncate_chars(&state, 8),
             "code_len": 0,
         });
     }
-    let html = RELAY_HTML
-        .replace("CODE_PLACEHOLDER", &js_escape(&code))
-        .replace("STATE_PLACEHOLDER", &js_escape(&state))
-        .replace("PROVIDER_PLACEHOLDER", provider)
-        .replace("ERROR_PLACEHOLDER", "");
+    let (html, csp) = build_relay_html(&code, &state, provider, "", target_origin);
     json!({
         "html": html,
+        "content_security_policy": csp,
         "outcome": "ok",
         "code_len": code.len(),
     })
@@ -272,7 +339,7 @@ pub fn is_flow_expired(flow: Option<&Map<String, Value>>, now: f64, default_time
         return false;
     };
     let status = f.get("status").and_then(Value::as_str).unwrap_or("");
-    if status != "started" && status != "waiting_callback" {
+    if !matches!(status, "started" | "waiting_callback" | "pending") {
         return false;
     }
     let started_at = safe_expiry_f64(f.get("started_at"));
@@ -805,6 +872,38 @@ mod tests {
         let bad = render_relay_html("codex", "/auth/callback?code=c1&state=wrong", "s1");
         assert_eq!(bad["outcome"], "state_mismatch");
         assert!(bad["html"].as_str().unwrap().contains("CSRF protection"));
+
+        // Omitted state must fail closed with state_mismatch (never bypass CSRF).
+        let missing_state = render_relay_html("codex", "/auth/callback?code=c1", "s1");
+        assert_eq!(missing_state["outcome"], "state_mismatch");
+
+        // Script breakout & quote injection in error/code must be escaped and CSP emitted.
+        let xss_err = render_relay_html(
+            "codex",
+            "/auth/callback?error=%3C/script%3E%3Cscript%3Ealert(1)%3C/script%3E&error_description=%22;alert(2);//",
+            "s1",
+        );
+        let xss_html = xss_err["html"].as_str().unwrap();
+        assert!(!xss_html.contains("<script>alert(1)</script>"));
+        assert!(xss_html.contains("\\u003c/script\\u003e"));
+        assert!(xss_html.contains("Content-Security-Policy"));
+        assert!(!xss_html.contains("}, '*');"));
+
+        let xss_code = render_relay_html_with_origin(
+            "codex",
+            "/auth/callback?code=%3C/script%3E%3Cimg%3E&state=s1",
+            "s1",
+            Some("http://127.0.0.1:15000/settings"),
+        );
+        assert_eq!(xss_code["outcome"], "ok");
+        let code_html = xss_code["html"].as_str().unwrap();
+        assert!(!code_html.contains("</script><img"));
+        assert!(code_html.contains(r#"var targetOrigin = "http://127.0.0.1:15000";"#));
+        assert!(!code_html.contains("}, '*');"));
+        assert!(xss_code["content_security_policy"]
+            .as_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'"));
     }
 
     #[test]

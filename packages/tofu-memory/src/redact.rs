@@ -17,20 +17,26 @@ static BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static TEXT_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?ix)(["']?(?:access[_-]?token|refresh[_-]?token|authorization|password|passwd|[a-z0-9_-]{0,64}token|secret|cookie|credential|session[_-]?id|sso[_-]?id|ticket|api[_-]?key)["']?\s*[:=]\s*["']?)([^"'\s,;}]+)"#,
+        r#"(?ix)
+        (["']?(?:access[_-]?token|refresh[_-]?token|authorization|password|passwd|[a-z0-9_-]{0,64}token|secret|cookie|credential|session[_-]?id|sso[_-]?id|ticket|api[_-]?key)["']?\s*[:=]\s*)
+        (?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^"'\s,;}]+))
+        "#,
     )
     .expect("valid TEXT_SECRET_RE")
 });
 
 static PROVIDER_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?x)
-        \bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b
+        r"(?xs)
+        -----BEGIN\s+[A-Z0-9\s]*PRIVATE\s+KEY-----.*?-----END\s+[A-Z0-9\s]*PRIVATE\s+KEY-----
+        |-----BEGIN\s+[A-Z0-9\s]*PRIVATE\s+KEY-----
+        |\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b
         |\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b
         |\bgithub_pat_[A-Za-z0-9_]{20,}\b
-        |\bAKIA[0-9A-Z]{16}\b
+        |\b(?:AKIA|ASIA)[0-9A-Z]{16}\b
         |\bAIza[0-9A-Za-z_-]{30,}\b
-        |-----BEGIN\s+[A-Z0-9\s]*PRIVATE\s+KEY-----
+        |\bya29\.[A-Za-z0-9._-]{20,}
+        |\b1//0[A-Za-z0-9._-]{20,}
         ",
     )
     .expect("valid PROVIDER_KEY_RE")
@@ -174,9 +180,19 @@ pub fn redact_secret_shapes(text: &str) -> Cow<'_, str> {
     if !has_kv_separator(&pass1) || !TEXT_SECRET_RE.is_match(&pass1) {
         return pass1;
     }
+    let replace_secret = |caps: &regex::Captures<'_>| -> String {
+        let prefix = caps.get(1).map_or("", |m| m.as_str());
+        if caps.get(2).is_some() {
+            format!("{prefix}\"[redacted]\"")
+        } else if caps.get(3).is_some() {
+            format!("{prefix}'[redacted]'")
+        } else {
+            format!("{prefix}[redacted]")
+        }
+    };
     match pass1 {
-        Cow::Borrowed(s) => TEXT_SECRET_RE.replace_all(s, "${1}[redacted]"),
-        Cow::Owned(s) => match TEXT_SECRET_RE.replace_all(&s, "${1}[redacted]") {
+        Cow::Borrowed(s) => TEXT_SECRET_RE.replace_all(s, replace_secret),
+        Cow::Owned(s) => match TEXT_SECRET_RE.replace_all(&s, replace_secret) {
             Cow::Borrowed(_) => Cow::Owned(s),
             Cow::Owned(redacted) => Cow::Owned(redacted),
         },
@@ -277,6 +293,21 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].0, "api_key");
         assert_eq!(findings[0].1, 5);
+    }
+
+    #[test]
+    fn redacts_quoted_secrets_with_spaces_and_full_pem_blocks() {
+        let quoted = r#"password: "my secret with spaces" and done"#;
+        let redacted = redact_secret_shapes(quoted);
+        assert!(!redacted.contains("my secret"));
+        assert!(!redacted.contains("spaces"));
+        assert!(redacted.contains(r#"password: "[redacted]" and done"#));
+
+        let pem = "header\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA12345\nSECRETBODY\n-----END RSA PRIVATE KEY-----\nfooter";
+        let red_pem = redact_all_secrets(pem);
+        assert!(!red_pem.contains("SECRETBODY"));
+        assert!(!red_pem.contains("MIIEowIBAAKCAQEA12345"));
+        assert!(red_pem.contains("header\n[redacted]\nfooter"));
     }
 
     #[test]

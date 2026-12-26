@@ -1,7 +1,7 @@
 //! Validate and apply an agent proposal to one owned working-facts snapshot.
 //! Callers acquire live evidence and commit the resulting document through CAS.
 
-use super::{assert_acyclic, project_graph, sources::valid_quoted_source};
+use super::{project_graph, sources::valid_quoted_source};
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
@@ -246,7 +246,7 @@ impl<'a> RecordProposal<'a> {
                 "updatedAt": author.now_ms,
             }),
         );
-        if let Err(error) = assert_acyclic(facts) {
+        if let Err(error) = super::assert_acyclic_allowing_historical_missing(facts) {
             match previous {
                 Some(previous) => {
                     facts.insert(id, previous);

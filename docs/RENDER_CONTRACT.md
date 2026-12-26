@@ -174,6 +174,8 @@ monogram, domain and title (card click opens the same excerpt preview), and rend
 `![[M1,M2]]`, unembedded Turn media, `image_gallery` blocks, and multi-image
 Markdown paragraphs (`p.md-image-only[data-image-count]`) as responsive
 side-by-side grids or horizontal snap strips with shared Lightbox zoom.
+Each media component owns image sizing and borders on desktop and mobile.
+Single Turn images fit their frame without cropping.
 Turn media hidden until load must not depend on viewport intersection. Published
 assets expose a download link while loading and on failure, independent of decode.
 

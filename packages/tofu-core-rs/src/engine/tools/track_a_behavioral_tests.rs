@@ -320,24 +320,18 @@ fn deliverable_1_turn_dispatch_mode_input_actor_and_busy_lane_steer_queue_fallba
 
     let (_, settled_asgn, _) = find_assignment(&client, owner, &asgn_id).unwrap().unwrap();
     assert_eq!(settled_asgn["status"], json!("completed"));
-    // Verify the settlement wake actually steered `coord-alpha`'s active attempt
-    // (recorded in `_userSteerInjects` on the active Turn projection)!
-    let active_turns = client
-        .query(
-            "turn.list",
-            json!({
-                "conversation_id": "coord-alpha",
-                "user_id": owner,
-                "include_projection": true,
-            })
-            .as_object(),
-            None,
-            None,
-        )
-        .unwrap();
+    // Settlement wake coalesces into `lead.inbox.v1` when parent has an active job.
+    let unread = crate::engine::tools::lead_inbox::list_unread_lead_inbox(
+        &client,
+        owner as i64,
+        "coord-alpha",
+    )
+    .unwrap();
     assert!(
-        active_turns.to_string().contains("Worker Settlement Notice"),
-        "expected settlement wake steer in _userSteerInjects on busy parent turn, got {active_turns}"
+        unread
+            .iter()
+            .any(|item| item.summary.contains("Worker Settlement Notice")),
+        "expected settlement wake in lead inbox on busy parent turn, got {unread:?}"
     );
 
     // 3. `control_conversation(steer)` on busy `coord-alpha` steers active attempt!
@@ -1055,7 +1049,7 @@ fn deliverable_6_owner_prefixed_keys_proactive_questions_and_fail_closed_worktre
     let (e, l1_ref) = call_tool(
         &l1_port,
         "request_user_decision",
-        json!({"question": "Drop table?"}),
+        json!({"question": "Drop table?", "blocking": true}),
     );
     assert!(
         e && l1_ref.get("refused").is_some(),
@@ -3952,32 +3946,23 @@ fn review_loops_end_to_end_init_rework_pass_impasse_and_poll_discovery() {
         "expected author impasse reason: {imp_poll_out}"
     );
 
-    // 9. delegate_project_work also admits `codex_app_server` and `claude_code` runtimes.
-    let (cx_err, cx_out) = call_tool(
-        &coord_port,
-        "delegate_project_work",
-        json!({
-            "objective": "Run Codex worker task",
-            "project_path": proj_str,
-            "runtime": "codex_app_server",
-            "idempotency_key": "ext-codex-1",
-        }),
-    );
-    assert!(!cx_err, "codex_app_server delegation failed: {cx_out}");
-    assert_eq!(cx_out["runtime"], json!("codex_app_server"));
-
-    let (cl_err, cl_out) = call_tool(
-        &coord_port,
-        "delegate_project_work",
-        json!({
-            "objective": "Run Claude worker task",
-            "project_path": proj_str,
-            "runtime": "claude_code",
-            "idempotency_key": "ext-claude-1",
-        }),
-    );
-    assert!(!cl_err, "claude_code delegation failed: {cl_out}");
-    assert_eq!(cl_out["runtime"], json!("claude_code"));
+    // 9. Unadmitted non-owner-1 external runtime requests fail over cleanly to native.
+    for (rt, key) in [
+        ("codex_app_server", "ext-codex-1"),
+        ("claude_code", "ext-claude-1"),
+    ] {
+        let (err, out) = call_tool(
+            &coord_port,
+            "delegate_project_work",
+            json!({"objective": "Run external worker", "project_path": proj_str, "runtime": rt, "idempotency_key": key}),
+        );
+        assert!(!err, "{rt} delegation failed: {out}");
+        assert_eq!(out["route_decision"]["skipped"][0]["runtime"], json!(rt));
+        assert_eq!(
+            out["route_decision"]["skipped"][0]["reason"],
+            json!("external_runtime_not_admitted_on_host")
+        );
+    }
 }
 
 #[test]

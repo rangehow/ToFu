@@ -205,15 +205,15 @@ pub fn build_route_lookup(
     model: &str,
 ) -> RouteLookup {
     let spec = parse_execution_spec(attempt_config, model, None, owner_user_id);
-    RouteLookup {
-        owner_user_id,
-        tenant_id: spec.route.tenant_id,
-        model_id: model.to_owned(),
-        creator_id: spec.route.creator_id,
-        preferred_provider_id: spec.route.preferred_provider_id,
-        offering_id: spec.route.offering_id,
-        deployment_id: spec.route.deployment_id,
+    let mut lookup = RouteLookup::for_model(owner_user_id, model);
+    lookup.tenant_id = spec.route.tenant_id;
+    if spec.route.creator_id.is_some() {
+        lookup.creator_id = spec.route.creator_id;
     }
+    lookup.preferred_provider_id = spec.route.preferred_provider_id;
+    lookup.offering_id = spec.route.offering_id;
+    lookup.deployment_id = spec.route.deployment_id;
+    lookup
 }
 
 /// Strip transient per-attempt execution, recovery, and supply-resume keys

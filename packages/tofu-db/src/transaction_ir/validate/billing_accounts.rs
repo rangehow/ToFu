@@ -233,6 +233,30 @@ pub(super) fn validate_step(
         TransactionIrStep::TenantUserPatch { request, .. } if !request.valid() => {
             return Err(invalid_input("invalid administrator account patch step"));
         }
+        TransactionIrStep::AdminUserKeyMint { request, .. }
+            if request.requester_owner_user_id == 0
+                || request.target_owner_user_id == 0
+                || request.credential.account_user_id.is_empty()
+                || request.credential.account_user_id.chars().count() > 256
+                || !valid_credential_id(&request.credential.credential_id)
+                || request.credential.name.trim().chars().count() > 80
+                || request.credential.prefix.is_empty()
+                || request.credential.prefix.chars().count() > 32
+                || !valid_credential_secret(&request.credential.secret_hash)
+                || request.credential.scopes.is_empty()
+                || request.credential.scopes.len()
+                    > crate::generated_tofudb_ir::MAX_CREDENTIAL_SCOPES
+                || request
+                    .credential
+                    .scopes
+                    .iter()
+                    .any(|scope| scope.is_empty() || scope.chars().count() > 128)
+                || request.credential.rate_limit_rpm < 0
+                || request.credential.rate_limit_tpd < 0
+                || !valid_credential_timestamp(request.credential.created_at) =>
+        {
+            return Err(invalid_input("invalid administrator user key mint step"));
+        }
         TransactionIrStep::TenantUserSetStatus {
             user_id, status, ..
         } if user_id.is_empty()
@@ -393,6 +417,7 @@ pub(super) fn validate_step(
         | TransactionIrStep::TenantUserGet { slot, .. }
         | TransactionIrStep::TenantUserList { slot, .. }
         | TransactionIrStep::TenantUserPatch { slot, .. }
+        | TransactionIrStep::AdminUserKeyMint { slot, .. }
         | TransactionIrStep::TenantUserSetStatus { slot, .. }
         | TransactionIrStep::TenantUserSetRole { slot, .. }
         | TransactionIrStep::TenantUserAuthentication { slot, .. }

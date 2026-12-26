@@ -430,7 +430,10 @@ fn pty_interactive_python_repl_retains_state_and_handles_ctrl_c() {
         "py-3",
         json!({"stdin": "while True:\n    pass\n\n", "wait_ms": 300}),
     );
-    let interrupt = repl("py-4", json!({"stdin": "\x03"}));
+    let mut interrupt = repl("py-4", json!({"stdin": "\x03"}));
+    if !interrupt.contains("KeyboardInterrupt") {
+        interrupt.push_str(&repl("py-4-poll", json!({"wait_ms": 1000})));
+    }
     assert!(
         interrupt.contains("KeyboardInterrupt"),
         "Ctrl-C must deliver SIGINT to the REPL, got: {interrupt}"

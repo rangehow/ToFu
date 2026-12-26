@@ -201,6 +201,18 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                 *authority_now_ms,
             )?);
         }
+        TransactionIrStep::AdminUserKeyMint {
+            request,
+            authority_now_ms,
+            slot,
+        } => {
+            ctx.slots[*slot] = Some(crate::tenant_user::mint_user_key(
+                ctx.database,
+                ctx.transaction,
+                request,
+                *authority_now_ms,
+            )?);
+        }
         TransactionIrStep::TenantUserSetStatus {
             user_id,
             status,

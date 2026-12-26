@@ -498,13 +498,14 @@ fn per_call_wire_extras_complete_and_replay_the_gemini_signature() {
     )));
     let prepared = prepare(&next, &options(Protocol::Gemini)).unwrap();
     let payload: Value = serde_json::from_slice(&prepared.sealed.payload).unwrap();
-    let first_call = &payload["contents"][1]["parts"]
+    let first_part = payload["contents"][1]["parts"]
         .as_array()
         .unwrap()
         .iter()
         .find(|part| part.get("functionCall").is_some())
-        .expect("functionCall part")["functionCall"];
-    assert_eq!(first_call["thoughtSignature"], "sig");
+        .expect("functionCall part");
+    assert_eq!(first_part["thoughtSignature"], "sig");
+    assert!(first_part["functionCall"].get("thoughtSignature").is_none());
 }
 
 #[test]
@@ -1598,7 +1599,8 @@ fn gemini_tool_continuation_keeps_the_thought_signature() {
     let prepared = prepare(&request, &options(Protocol::Gemini)).unwrap();
     let payload: Value = serde_json::from_slice(&prepared.sealed.payload).unwrap();
     let parts = payload["contents"][1]["parts"].as_array().unwrap();
-    assert_eq!(parts[0]["functionCall"]["thoughtSignature"], "sig-gemini");
+    assert_eq!(parts[0]["thoughtSignature"], "sig-gemini");
+    assert!(parts[0]["functionCall"].get("thoughtSignature").is_none());
 }
 
 #[test]
@@ -4436,14 +4438,8 @@ fn stream_decode_accepts_tool_call_caller_and_replays_gemini_extra_content_witho
     .unwrap();
     let gemini_payload: Value = serde_json::from_slice(&gemini_native_next.sealed.payload).unwrap();
     let model_parts = gemini_payload["contents"][1]["parts"].as_array().unwrap();
-    assert_eq!(
-        model_parts[0]["functionCall"]["thoughtSignature"],
-        "CiQB-sig-1"
-    );
-    assert_eq!(
-        model_parts[1]["functionCall"]["thoughtSignature"],
-        "CiQB-sig-2"
-    );
+    assert_eq!(model_parts[0]["thoughtSignature"], "CiQB-sig-1");
+    assert_eq!(model_parts[1]["thoughtSignature"], "CiQB-sig-2");
 
     // Cross-model failover to non-Gemini OpenAI (e.g. DeepSeek) never leaks Google extra_content.
     let deepseek_next = prepare(

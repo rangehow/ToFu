@@ -85,7 +85,6 @@ fn storage_probe_checks_authenticated_readiness_and_local_liveness() {
     write_document(token);
 
     sidecar.stop();
-    let _ = TcpStream::connect(address).unwrap();
     accept.join().unwrap();
     backend.close();
 

@@ -943,7 +943,7 @@ pub(in crate::engine::tools) fn native_supply_model_id(
 
 /// Static delegation-time mirror of `serve::antigravity::admitted`: external CLI
 /// runtimes (OpenCode ACP) only admit on a unix personal host owned by owner 1.
-pub(in crate::engine::tools) fn delegate_external_runtime_admitted(
+pub(in crate::engine) fn delegate_external_runtime_admitted(
     data_root: Option<&std::path::Path>,
     owner_user_id: u64,
 ) -> bool {

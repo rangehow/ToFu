@@ -642,6 +642,81 @@ pub(crate) fn patch(
     )
 }
 
+pub(crate) fn mint_user_key(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: &tofu_contracts::account_patch::AdminUserKeyMint,
+    authority_now_ms: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    use tofu_contracts::account_patch::AccountPatchActor;
+    let authorized = match &request.actor {
+        AccountPatchActor::Credential {
+            owner_user_id,
+            credential_id,
+            tenant_id,
+        } => {
+            *owner_user_id == request.requester_owner_user_id
+                && tenant_id.is_empty()
+                && crate::credential::authorizes_admin_account_patch(
+                    database,
+                    transaction,
+                    *owner_user_id,
+                    credential_id,
+                    authority_now_ms as f64 / 1000.0,
+                )?
+        }
+        AccountPatchActor::PersonalOpen => {
+            transaction.owner_user_id() == 1 && request.requester_owner_user_id == 1
+        }
+    };
+    if !authorized {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "user key issuance requires an active administrator",
+        ));
+    }
+    let Some(state) = read_state(database, transaction, &request.credential.account_user_id)?
+    else {
+        return Ok(None);
+    };
+    let Some(profile) = read_profile(database, transaction, &request.credential.account_user_id)?
+    else {
+        return Ok(None);
+    };
+    if state.owner_user_id != request.target_owner_user_id {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "user key target owner changed",
+        ));
+    }
+    let mut scopes = request.credential.scopes.clone();
+    scopes.sort();
+    scopes.dedup();
+    let rate_limit_rpm = u64::try_from(request.credential.rate_limit_rpm)
+        .map_err(|_| invalid_input("invalid user key rate_limit_rpm"))?;
+    let rate_limit_tpd = u64::try_from(request.credential.rate_limit_tpd)
+        .map_err(|_| invalid_input("invalid user key rate_limit_tpd"))?;
+    let create_req = crate::credential::CreateRequest {
+        credential_id: request.credential.credential_id.clone(),
+        boundary: crate::credential::Boundary {
+            owner_user_id: request.target_owner_user_id,
+            tenant_label: String::new(),
+        },
+        account_user_id: request.credential.account_user_id.clone(),
+        name: request.credential.name.trim().to_owned(),
+        prefix: request.credential.prefix.clone(),
+        secret_hash: request.credential.secret_hash.clone(),
+        scopes,
+        rate_limit_rpm,
+        rate_limit_tpd,
+        created_at: request.credential.created_at,
+        expires_at: None,
+        metadata: json!({"origin": "admin_mint", "email": profile.email}),
+        physical_updated_at_ms: authority_now_ms.max(1),
+    };
+    crate::credential::create(database, transaction, &create_req, false)
+}
+
 pub(crate) fn set_role(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,

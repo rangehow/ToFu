@@ -658,12 +658,43 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
             if receipt["changed"] != true {
                 return;
             }
-            let (mut wire, wake) = receive();
+            let (mut wire, wake) = loop {
+                let (mut wire, wake) = receive();
+                let is_board_revival = wake["messages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|message| message["content"].as_str())
+                    .any(|text| text.contains("[Coordinator board revival]"));
+                let is_due_notice = wake["messages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|message| message["content"].as_str())
+                    .map(|text| {
+                        text.strip_prefix("<system_turn_context")
+                            .and_then(|rest| rest.split_once("</system_turn_context>"))
+                            .map(|(_, body)| body.trim_start())
+                            .unwrap_or(text)
+                    })
+                    .any(|text| text.starts_with("[Commitment due: nonhuman notice"));
+                if !is_due_notice && is_board_revival {
+                    send(&mut wire, json!({"content":"Board check noted.\n[END_TURN: done]"}), "stop");
+                    continue;
+                }
+                break (wire, wake);
+            };
             let notification = wake["messages"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .filter_map(|message| message["content"].as_str())
+                .map(|text| {
+                    text.strip_prefix("<system_turn_context")
+                        .and_then(|rest| rest.split_once("</system_turn_context>"))
+                        .map(|(_, body)| body.trim_start())
+                        .unwrap_or(text)
+                })
                 .find(|text| text.starts_with("[Commitment due: nonhuman notice"));
             assert!(
                 notification.is_some_and(|text| text.contains("Deliver the verified findings")),
@@ -696,7 +727,7 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
                 .iter()
                 .any(|tool| tool["function"]["name"] == "update_task_progress");
             let arguments = json!({"summary":"Prototype verified",
-                "tasks":[{"title":"Deliver prototype","status":"completed"}]});
+                "tasks":[{"title":"Deliver prototype","status":"completed","evidence":"verified-free: coordinator board fixture"}]});
             let id = "commit-office-board-fixture";
             send(
                 &mut wire,
@@ -755,7 +786,7 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
                 (wire, receipt)
             };
             let arguments = json!({"summary":"Prototype verified",
-                "tasks":[{"title":"Deliver prototype","status":"completed"}]});
+                "tasks":[{"title":"Deliver prototype","status":"completed","evidence":"verified-free: coordinator board fixture"}]});
             let (wire, first) = update(wire, "commit-board-fixture", arguments.clone());
             let (wire, noop) = update(wire, "same-board-fixture", arguments);
             let (wire, patch) = update(
@@ -997,7 +1028,7 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
             json!({
                 "namespace":"project.coordination.binding.v1", "key":format!("1:{binding}"),
                 "user_id":1, "expected_version":1, "value":{
-                    "user_id":1,"projectPath":project,"conversationId":CONVERSATION,
+                    "user_id":1,"projectPath":project,"conversationId":"coordinator-replacement-conversation",
                 },
             }),
             "advance-board-coordinator-binding",

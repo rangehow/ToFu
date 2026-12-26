@@ -200,6 +200,7 @@ fn needs_identity_claim_scopes(ir: &TransactionIr) -> bool {
                 | TransactionIrStep::TenantUserGet { .. }
                 | TransactionIrStep::TenantUserList { .. }
                 | TransactionIrStep::TenantUserPatch { .. }
+                | TransactionIrStep::AdminUserKeyMint { .. }
                 | TransactionIrStep::TenantUserSetStatus { .. }
                 | TransactionIrStep::TenantUserSetRole { .. }
                 | TransactionIrStep::TenantUserAuthentication { .. }

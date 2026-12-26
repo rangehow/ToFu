@@ -948,6 +948,7 @@ fn classify_sse_error(error: &Value, ctx: &ErrorContext) -> Flow<Raised> {
     let effective = match error {
         Value::Array(arr) => arr
             .first()
+            .filter(|first| first.is_object())
             .map(|first| {
                 first
                     .get("error")

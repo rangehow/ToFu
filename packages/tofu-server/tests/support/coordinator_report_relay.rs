@@ -584,10 +584,17 @@ fn verify_live_consumption(
             .any(|message| message["role"] == "tool" && message["tool_call_id"] == "fixture-tool"),
         "{history:?}"
     );
+    let expected_suffix = format!("]\n{peer}");
     assert_eq!(
         history
             .iter()
-            .filter(|message| message["role"] == "user" && message["content"] == peer)
+            .filter(|message| {
+                message["role"] == "user"
+                    && message["content"].as_str().is_some_and(|text| {
+                        text.starts_with(tofu_core_rs::engine::steer::NONHUMAN_STEER_CARRIER_LABEL)
+                            && text.ends_with(&expected_suffix)
+                    })
+            })
             .count(),
         usize::from(expect_delivery),
         "{history:?}"

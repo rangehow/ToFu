@@ -519,7 +519,10 @@ fn verified_steers_are_acknowledged_and_never_injected_again() {
     let (first, _) = drive(&provider, &NoTools, &store, &ExactValueRedactor::new([]));
     assert_eq!(
         first.requests[0].messages.last().unwrap().content,
-        "use a scratch deployment"
+        format!(
+            "{}steer1]\nuse a scratch deployment",
+            tofu_core_rs::engine::steer::NONHUMAN_STEER_CARRIER_LABEL
+        )
     );
     assert_eq!(
         store.snapshot()["confirmedSteers"]
@@ -930,8 +933,12 @@ fn ledger_session_skips_cold_resume_on_normal_turn_preserves_steers_nudges_and_d
             && seen[0].iter().any(|m| m.content == "second turn"),
         "empty ledger bootstrap must backfill all prior turns, not only the last user message"
     );
+    let expected_mid_steer = format!(
+        "{}steer-mid]\nfocus on tests",
+        tofu_core_rs::engine::steer::NONHUMAN_STEER_CARRIER_LABEL
+    );
     assert!(
-        seen[1].iter().any(|m| m.content == "focus on tests"),
+        seen[1].iter().any(|m| m.content == expected_mid_steer),
         "mid-turn steer must be appended to ledger and compiled into the next request"
     );
     let log = ledger.events_log.lock().unwrap().clone();

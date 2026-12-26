@@ -374,6 +374,24 @@ mod unix_impl {
                 unsafe {
                     cmd.pre_exec(move || {
                         apply_child_work_process_isolation_with_pdeathsig(parent_pid)?;
+                        // Reset signal mask and job-control/interrupt dispositions so an
+                        // interactive PTY child spawned from a backgrounded parent (where
+                        // SIGINT/SIGQUIT may be SIG_IGN) still receives Ctrl-C / Ctrl-\.
+                        let mut empty: libc::sigset_t = std::mem::zeroed();
+                        if libc::sigemptyset(&mut empty) == 0 {
+                            libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+                        }
+                        for sig in [
+                            libc::SIGINT,
+                            libc::SIGQUIT,
+                            libc::SIGTSTP,
+                            libc::SIGTTIN,
+                            libc::SIGTTOU,
+                            libc::SIGPIPE,
+                            libc::SIGCHLD,
+                        ] {
+                            libc::signal(sig, libc::SIG_DFL);
+                        }
                         if libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0) == -1 {
                             return Err(std::io::Error::last_os_error());
                         }

@@ -358,7 +358,7 @@ struct BarrierContext<'a> {
     store: &'a StorageV2DurableStore,
     projection: &'a LiveProjection,
     user_message: Message,
-    pending_cut_bytes: Mutex<Option<usize>>,
+    pending_cut: Mutex<Option<(usize, Vec<ToolCall>)>>,
 }
 
 struct ProcessScriptedProvider<'a> {
@@ -488,32 +488,29 @@ impl<'a> ProcessScriptedProvider<'a> {
     }
 }
 
-// The session joins its delta writer before adopting the reply. Stop that
-// writer on publication of the last committed byte, even if it coalesced or
-// split the scripted chunks. A failed commit cannot signal fault_ready.
 impl EventSink for ProcessScriptedProvider<'_> {
     fn publish(&self, event: &Value) {
         let (Some(ctx), Some(index)) = (&self.barrier, self.crash_after_index) else {
             return;
         };
-        if event["type"] != "delta" {
-            return;
-        }
-        let Some(text) = event["content"].as_str() else {
+        let mut pending = ctx.pending_cut.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((rem, calls)) = pending.as_mut() else {
             return;
         };
-        let mut pending = ctx
-            .pending_cut_bytes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(remaining) = pending.as_mut() {
-            *remaining = remaining
-                .checked_sub(text.len())
-                .expect("unexpected cut delta");
-            if *remaining == 0 {
-                drop(pending);
-                self.block_at_barrier(index, &[]);
-            }
+        let step = if calls.is_empty() && event["type"] == "delta" {
+            event["content"].as_str().map(str::len)
+        } else if !calls.is_empty() && event["type"] == "tool_start" {
+            Some(1)
+        } else {
+            None
+        };
+        let Some(n) = step else { return };
+        *rem = rem.checked_sub(n).expect("unexpected cut event");
+        if *rem == 0 {
+            let cut_calls = std::mem::take(calls);
+            *pending = None;
+            drop(pending);
+            self.block_at_barrier(index, &cut_calls);
         }
     }
 }
@@ -551,16 +548,15 @@ impl ProviderPort for ProcessScriptedProvider<'_> {
                         })
                         .unwrap_or_default();
                     let cut = self.crash_after_index == Some(index);
-                    // Tool announcements already drain prior deltas synchronously.
-                    let cut_on_publish = cut && tool_calls.is_empty() && !text.is_empty();
+                    let cut_on_publish = cut && (!tool_calls.is_empty() || !text.is_empty());
                     if cut_on_publish {
-                        let ctx = self
-                            .barrier
-                            .as_ref()
-                            .expect("missing initial crash context");
-                        *ctx.pending_cut_bytes
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(text.len());
+                        let ctx = self.barrier.as_ref().expect("missing crash context");
+                        *ctx.pending_cut.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(if tool_calls.is_empty() {
+                                (text.len(), Vec::new())
+                            } else {
+                                (tool_calls.len(), tool_calls.clone())
+                            });
                     }
                     for chunk in chunks(&text) {
                         if cancel.is_cancelled() {
@@ -919,7 +915,7 @@ fn run_initial(
             store: &store,
             projection: &projection,
             user_message: user_message.clone(),
-            pending_cut_bytes: Mutex::new(None),
+            pending_cut: Mutex::new(None),
         }),
     };
     let tools = ScriptedTools::from_input(input);

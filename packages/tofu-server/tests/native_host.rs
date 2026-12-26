@@ -425,9 +425,7 @@ fn a_live_steer_reaches_the_next_provider_request() {
             task_id: "task-steer".into(),
             command_id: "cmd-steer-1".into(),
             text: "please focus on the failing test".into(),
-            author: Some(
-                json!({"kind": "person", "id": "u7", "text": "please focus on the failing test"}),
-            ),
+            author: Some(json!({"actor": "human", "text": "please focus on the failing test"})),
         })
         .unwrap();
     assert!(receipt.accepted);
@@ -438,14 +436,16 @@ fn a_live_steer_reaches_the_next_provider_request() {
     assert_eq!(report.content, "steered answer");
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
+    let expected_steer = format!(
+        "{}cmd-steer-1]\nplease focus on the failing test",
+        tofu_core_rs::engine::steer::OWNER_STEER_CARRIER_LABEL
+    );
     let injected = requests[1]
         .messages
         .iter()
-        .find(|message| {
-            message.role == Role::User && message.content == "please focus on the failing test"
-        })
+        .find(|message| message.role == Role::User && message.content == expected_steer)
         .expect("steer text in the second provider request");
-    assert_eq!(injected.content, "please focus on the failing test");
+    assert_eq!(injected.content, expected_steer);
 }
 
 #[test]

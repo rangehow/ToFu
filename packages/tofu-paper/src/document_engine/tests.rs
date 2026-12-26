@@ -874,3 +874,65 @@ fn audit_pdf_visual_geometry_reports_true_total_text_overlaps_past_display_cap()
     assert_eq!(report["total_text_overlaps"], 30, "{report}");
     assert_eq!(report["text_overlaps"].as_array().unwrap().len(), 24);
 }
+
+#[test]
+fn table_previous_work_requires_a_printed_cite_in_the_same_tex_row() {
+    let tex = r"\caption{Comparison \cite{caption}.}
+\begin{tabularx}{\linewidth}{Xr}
+\toprule Method & Score \\ \midrule
+Prior Method (ACL~2023) & 42% \cite{comment}
+\\ Beta (EMNLP'24) & \citep[see][p. 2]{beta} 43 \\
+Gamma & NeurIPS 2022 \nocite{gamma} \tabularnewline
+Delta (ICLR’23) & \cite{} \\ Epsilon (CVPR 2020)
+& \textcite{epsilon} \\
+\bottomrule\end{tabularx}";
+    let audit = booktabs_table_quality_audit(&[("inline".into(), tex.into())]);
+    let missing = table_missing_citations(&audit);
+    assert_eq!(missing.len(), 3, "{audit}");
+    for stamp in ["ACL~2023", "NeurIPS 2022", "ICLR’23"] {
+        assert!(missing.iter().any(|msg| msg.contains(stamp)), "{audit}");
+    }
+}
+
+fn table_missing_citations(audit: &Value) -> Vec<&str> {
+    audit["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|msg| msg.contains("[table_missing_row_citation]"))
+        .collect()
+}
+
+#[test]
+fn table_citation_field_renders_a_key_but_free_text_is_not_a_cite() {
+    use tofu_research::research::figures::{render_booktabs_table_tex, TableSpec};
+    let spec: TableSpec = serde_json::from_value(json!({
+        "caption":"Comparison.", "columns":["Score"], "rows":[
+            {"method":"Alpha (ICML 2022)", "citation":"alpha22", "cells":[1]},
+            {"method":"Beta", "citation":"ECCV 2024", "cells":[2]},
+            {"method":"Gamma (ACL 2024)", "is_ours":true, "cells":[3]}
+        ]
+    }))
+    .unwrap();
+    let tex = render_booktabs_table_tex(&spec);
+    let audit = booktabs_table_quality_audit(&[("generated.tex".into(), tex)]);
+    let missing = table_missing_citations(&audit);
+    assert_eq!(missing.len(), 1, "{audit}");
+    assert!(missing[0].contains("ECCV 2024"));
+}
+
+#[test]
+fn table_row_citation_ignores_headings_versions_and_own_results() {
+    let tex = r"\begin{tabular*}{\linewidth}{lrr}
+\toprule Method & ACL 2023 & ACL 2024 \\
+\multicolumn{3}{c}{ICML 2023} \\
+% Old (ICLR 2021) & 4 & 5 \\
+BERT (2019) & 1 & 2 \\
+CoNLL-2003 & 3 & 4 \\
+WMT 2020 & 3 & 4 \\
+Ours (ACL 2025) & 4 & 5 \\
+\bottomrule\end{tabular*}";
+    let audit = booktabs_table_quality_audit(&[("table.tex".into(), tex.into())]);
+    assert!(table_missing_citations(&audit).is_empty(), "{audit}");
+}

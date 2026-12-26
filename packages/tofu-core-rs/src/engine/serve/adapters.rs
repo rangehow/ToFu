@@ -140,7 +140,9 @@ pub(super) struct ProjectionAccumulator {
     bg_command_injects: Arc<Vec<SharedValue>>,
     evidence_ledger: Option<Arc<Value>>,
     usage: TurnUsageTotals,
+    attempt_usage_recorded: bool,
     prior_round_offset: u32,
+    metadata_epoch: u64,
     model: Option<String>,
     provider_id: Option<String>,
     thinking_depth: Option<String>,
@@ -1167,7 +1169,9 @@ impl LiveProjection {
             bg_command_injects: Arc::new(Vec::new()),
             evidence_ledger: None,
             usage: TurnUsageTotals::default(),
+            attempt_usage_recorded: false,
             prior_round_offset: 0,
+            metadata_epoch: 0,
             model: None,
             provider_id: None,
             thinking_depth: None,
@@ -1398,6 +1402,7 @@ impl LiveProjection {
         evidence_ledger: Option<Value>,
     ) {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.metadata_epoch = state.metadata_epoch.wrapping_add(1);
         state.model = model.and_then(|s| {
             let t = s.trim();
             (!t.is_empty()).then(|| t.to_owned())
@@ -1432,6 +1437,7 @@ enum PendingProjectionDelta {
     /// `round_usage`, initial projection construction, or terminal settlement.
     Full {
         accumulator: Box<ProjectionAccumulator>,
+        base_metadata_epoch: u64,
         next_sequence: u64,
         next_revision: u64,
     },
@@ -2861,13 +2867,15 @@ impl LiveProjection {
                     let _ = guard
                         .usage
                         .record_round(eff_round, model, &eff_tag, raw_usage);
+                    guard.attempt_usage_recorded = true;
                 }
             }
             Some("done") => {
                 // External runtimes (e.g. ACP / Claude Code / Codex) may report
                 // turn usage on the terminal `done` event without an earlier
-                // `round_usage` frame. Fold it so usage, cost, and serving model
-                // are never dropped to zero.
+                // `round_usage` frame (including on resumed attempts where prior
+                // rounds already populated `guard.usage.rounds > 0`). Fold once
+                // per attempt so terminal `done.usage` is never dropped.
                 if let Some(done_model) = event
                     .get("model")
                     .and_then(Value::as_str)
@@ -2878,7 +2886,7 @@ impl LiveProjection {
                         guard.model = Some(done_model.to_owned());
                     }
                 }
-                if guard.usage.rounds == 0 {
+                if !guard.attempt_usage_recorded {
                     if let Some(raw_usage) = event
                         .get("usage")
                         .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
@@ -2890,7 +2898,10 @@ impl LiveProjection {
                             .filter(|s| !s.is_empty())
                             .or(guard.model.as_deref())
                             .unwrap_or("");
-                        let _ = guard.usage.record_round(1, model, "R1", raw_usage);
+                        let next_round = guard.usage.max_recorded_round().saturating_add(1);
+                        let tag = format!("R{next_round}");
+                        let _ = guard.usage.record_round(next_round, model, &tag, raw_usage);
+                        guard.attempt_usage_recorded = true;
                     }
                 }
             }
@@ -3219,17 +3230,31 @@ impl LiveProjection {
             if settled_silent {
                 settlement_map.insert("silent".into(), json!(true));
             }
-            if parsed_end_turn_reason.is_some() || settled_silent {
-                let mut ctrl = Map::new();
-                ctrl.insert("silent".into(), Value::Bool(settled_silent));
+            {
+                let mut probe_turn = json!({
+                    "actor": "assistant",
+                    "conversationId": identity.conversation_id,
+                    "projection": {
+                        "content": guard.content,
+                    },
+                    "settlement": {
+                        "silent": settled_silent,
+                    },
+                });
                 if let Some(ref reason) = parsed_end_turn_reason {
-                    ctrl.insert("endTurnReason".into(), json!(reason));
+                    probe_turn["settlement"]["endTurnReason"] = json!(reason);
                 }
-                projection.insert("controlOutcome".into(), Value::Object(ctrl));
+                if let Some(ctrl) =
+                    tofu_turn_lifecycle::structured_projection::classify_control_outcome(
+                        &probe_turn,
+                    )
+                {
+                    projection.insert("controlOutcome".into(), ctrl);
+                }
             }
             if summary["usageComplete"] == false {
                 projection.insert("usageComplete".into(), Value::Bool(false));
-                if guard.usage.rounds == 0 {
+                if !guard.usage.has_any_rounds() {
                     projection.remove("usage");
                 } else {
                     settlement_map.insert("usage".into(), guard.usage.to_projection_json());
@@ -3308,12 +3333,46 @@ impl LiveProjection {
                     settlement_map.insert("error".into(), attempt_error.clone());
                 }
             }
+            if status == "failed" {
+                if !settlement_map.contains_key("cause") {
+                    if let Some(explicit_cause) = summary
+                        .get("settlementCause")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        settlement_map.insert("cause".into(), json!(explicit_cause));
+                    }
+                }
+                if !settlement_map.contains_key("evidence") {
+                    if let Some(explicit_evidence) = summary
+                        .get("settlementEvidence")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        settlement_map.insert("evidence".into(), json!(explicit_evidence));
+                    }
+                }
+            }
             if status == "interrupted" {
-                let (cause, evidence) = if user_stopped {
+                let explicit_cause = summary
+                    .get("settlementCause")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let explicit_evidence = summary
+                    .get("settlementEvidence")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let (default_cause, default_evidence) = if user_stopped {
                     ("user_abort", "user_abort")
                 } else {
                     ("server_restart", "system_recovery")
                 };
+                let cause = explicit_cause.unwrap_or(default_cause);
+                let evidence = explicit_evidence.unwrap_or(default_evidence);
                 settlement_map.insert("cause".into(), json!(cause));
                 settlement_map.insert("evidence".into(), json!(evidence));
                 // On an uncapped interrupted Turn, `usageComplete: false` only
@@ -3445,6 +3504,7 @@ impl StorageProjection for LiveProjection {
         let mut guard_lock = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.next_revision.store(revision, Ordering::SeqCst);
         let guard = &mut *guard_lock;
+        guard.metadata_epoch = guard.metadata_epoch.wrapping_add(1);
         guard.projection_initialized = false;
         guard.delta_touched_text = false;
     }
@@ -3595,6 +3655,7 @@ impl StorageProjection for LiveProjection {
                 });
             return Ok((prepared, Some(staged)));
         }
+        let base_metadata_epoch = guard.metadata_epoch;
         let mut candidate = guard.clone();
         drop(guard);
         let checkpoint_committed = self.checkpoint_committed.load(Ordering::Acquire);
@@ -3614,6 +3675,7 @@ impl StorageProjection for LiveProjection {
         }
         let staged: Box<dyn std::any::Any + Send> = Box::new(PendingProjectionDelta::Full {
             accumulator: Box::new(candidate),
+            base_metadata_epoch,
             next_sequence: seq,
             next_revision: rev,
         });
@@ -3653,15 +3715,34 @@ impl StorageProjection for LiveProjection {
             }
             PendingProjectionDelta::Full {
                 mut accumulator,
+                base_metadata_epoch,
                 next_sequence,
                 next_revision,
             } => {
+                // Generation guard: if an out-of-band mutator
+                // (`reconfigure_for_native_failover`, `sync_revision`) updated
+                // live state while the mutex was dropped during `prepare_staged`,
+                // carry those updates forward instead of silently clobbering them.
+                let concurrent_update = guard.metadata_epoch != base_metadata_epoch;
+                if concurrent_update {
+                    accumulator.model = guard.model.clone();
+                    accumulator.provider_id = guard.provider_id.clone();
+                    accumulator.thinking_depth = guard.thinking_depth.clone();
+                    if accumulator.evidence_ledger.is_none() {
+                        accumulator.evidence_ledger = guard.evidence_ledger.clone();
+                    }
+                    if !guard.projection_initialized {
+                        accumulator.projection_initialized = false;
+                        accumulator.delta_touched_text = false;
+                    }
+                    accumulator.metadata_epoch = guard.metadata_epoch;
+                }
                 self.next_sequence.store(next_sequence, Ordering::SeqCst);
                 if let Some(rev) = revision_override {
                     self.next_revision.store(rev, Ordering::SeqCst);
                     accumulator.projection_initialized = false;
                     accumulator.delta_touched_text = false;
-                } else {
+                } else if !concurrent_update {
                     self.next_revision.store(next_revision, Ordering::SeqCst);
                 }
                 *guard = *accumulator;
@@ -3907,118 +3988,36 @@ fn json_truthy(value: Option<&Value>) -> bool {
     }
 }
 
-fn projection_round_is_synthetic(round: &Map<String, Value>) -> bool {
-    [
-        "_inboxInject",
-        "_peerInject",
-        "_userSteerInject",
-        "_stallNudge",
-        "_programSynthetic",
-    ]
-    .iter()
-    .any(|marker| json_truthy(round.get(*marker)))
+fn projection_round_is_hidden(round: &Map<String, Value>) -> bool {
+    if tofu_contracts::turn_segments::is_synthetic_inbox_round(round)
+        || tofu_contracts::turn_segments::is_superseded_provider_attempt_round(round)
+    {
+        return true;
+    }
+    round.get("status").and_then(Value::as_str) == Some("superseded")
+        && round.get("toolContent").is_none_or(Value::is_null)
 }
 
 fn projection_round_llm_round(round: &Map<String, Value>) -> Option<Value> {
-    let val = round.get("llmRound")?;
-    if let Some(n) = val.as_u64() {
-        return Some(json!(n));
-    }
-    if let Some(n) = val.as_i64().filter(|&n| n >= 0) {
-        return Some(json!(n));
-    }
-    None
+    tofu_contracts::turn_segments::execution_llm_round(round)
 }
 
 fn projection_round_identity(round: &Map<String, Value>) -> (String, String) {
-    let attempt_id = round
-        .get("attemptId")
-        .or_else(|| round.get("_attemptId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_owned();
-    let task_id = round
-        .get("taskId")
-        .or_else(|| round.get("_taskId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_owned();
-    (attempt_id, task_id)
+    tofu_contracts::turn_segments::execution_identity(round)
 }
 
-fn round_batch_key(round: &Map<String, Value>, position: usize) -> (String, String) {
-    let (attempt_id, task_id) = projection_round_identity(round);
-    let scope = if attempt_id.is_empty() {
-        task_id
-    } else {
-        attempt_id
-    };
-    let llm_round = projection_round_llm_round(round);
-    (
-        scope,
-        llm_round
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("position-{position}")),
-    )
-}
-
-fn build_segments_for_single_round(
+fn round_batch_key(
     round: &Map<String, Value>,
     position: usize,
-    is_new_batch: bool,
-) -> Vec<Value> {
-    const MAX_PUBLIC_ROUND_NUMBER: u64 = 9_007_199_254_740_991;
-    let mut out = Vec::with_capacity(3);
-    let (attempt_id, task_id) = projection_round_identity(round);
-    let scope = if attempt_id.is_empty() {
-        task_id.clone()
-    } else {
-        attempt_id.clone()
-    };
-    let llm_round = projection_round_llm_round(round);
-    let suffix = if let Some(lr) = &llm_round {
-        if scope.is_empty() {
-            format!("llm-{lr}")
-        } else {
-            format!("attempt-{scope}:llm-{lr}")
-        }
-    } else if let Some(rn) = round.get("roundNum") {
-        if scope.is_empty() {
-            format!("round-{rn}")
-        } else {
-            format!("attempt-{scope}:round-{rn}")
-        }
-    } else {
-        format!("legacy-{position}")
-    };
+) -> tofu_contracts::turn_segments::BaseKey {
+    tofu_contracts::turn_segments::execution_batch_key(round, position)
+}
 
-    if is_new_batch {
-        for (field, seg_type) in [("thinking", "thinking"), ("assistantContent", "text")] {
-            if let Some(text) = round
-                .get(field)
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                let mut seg = json!({
-                    "type": seg_type,
-                    "text": text,
-                    "blockId": format!("{seg_type}:{suffix}"),
-                    "deliverable": false,
-                    "llmRound": llm_round.clone().unwrap_or(Value::Null),
-                });
-                if !attempt_id.is_empty() {
-                    seg["attemptId"] = json!(attempt_id);
-                }
-                if !task_id.is_empty() {
-                    seg["taskId"] = json!(task_id);
-                }
-                out.push(seg);
-            }
-        }
-    }
+fn build_tool_segment_for_round(round: &Map<String, Value>, position: usize) -> Map<String, Value> {
+    const MAX_PUBLIC_ROUND_NUMBER: u64 = 9_007_199_254_740_991;
+    let (attempt_id, task_id) = projection_round_identity(round);
+    let llm_round = projection_round_llm_round(round);
+    let suffix = tofu_contracts::turn_segments::round_block_suffix(round, position);
 
     let mut result = Map::from_iter([(
         "content".to_owned(),
@@ -4066,14 +4065,24 @@ fn build_segments_for_single_round(
     {
         tool_seg.insert("roundNum".to_owned(), json!(round_number));
     }
-    if !attempt_id.is_empty() {
-        tool_seg.insert("attemptId".to_owned(), json!(attempt_id));
-    }
-    if !task_id.is_empty() {
-        tool_seg.insert("taskId".to_owned(), json!(task_id));
-    }
-    out.push(Value::Object(tool_seg));
-    out
+    tofu_contracts::turn_segments::identity_fields(&mut tool_seg, &attempt_id, &task_id);
+    tool_seg
+}
+
+fn build_segments_for_single_round(
+    round: &Map<String, Value>,
+    position: usize,
+    occurrence: usize,
+    is_new_batch: bool,
+) -> Vec<Value> {
+    let (segments, _) = tofu_contracts::turn_segments::build_round_segments(
+        round,
+        position,
+        occurrence,
+        is_new_batch,
+        build_tool_segment_for_round,
+    );
+    segments.into_iter().map(Value::Object).collect()
 }
 
 fn live_content_already_narrated(segments: &[SharedValue], content: &str, status: &str) -> bool {
@@ -4257,17 +4266,45 @@ fn emit_segments_tail_diff(
     true
 }
 
-fn prev_non_synthetic_batch(rounds: &[SharedValue], before_idx: usize) -> Option<(String, String)> {
+fn prev_non_synthetic_batch(
+    rounds: &[SharedValue],
+    before_idx: usize,
+) -> Option<tofu_contracts::turn_segments::BaseKey> {
     for pos in (0..before_idx).rev() {
         let Some(round) = rounds[pos].as_object() else {
             continue;
         };
-        if projection_round_is_synthetic(round) {
+        if projection_round_is_hidden(round) {
             continue;
         }
         return Some(round_batch_key(round, pos));
     }
     None
+}
+
+fn prior_batch_occurrence_count(
+    rounds: &[SharedValue],
+    before_idx: usize,
+    target: &tofu_contracts::turn_segments::BaseKey,
+) -> usize {
+    let mut prev: Option<tofu_contracts::turn_segments::BaseKey> = None;
+    let mut count = 0usize;
+    for (pos, round_val) in rounds.iter().enumerate().take(before_idx) {
+        let Some(round) = round_val.as_object() else {
+            continue;
+        };
+        if projection_round_is_hidden(round) {
+            continue;
+        }
+        let key = round_batch_key(round, pos);
+        if prev.as_ref() != Some(&key) {
+            if &key == target {
+                count += 1;
+            }
+            prev = Some(key);
+        }
+    }
+    count
 }
 
 fn apply_incremental_segment_ops(
@@ -4312,11 +4349,17 @@ fn apply_incremental_segment_ops(
     if let Some(RoundTouch::Updated(idx)) = touched {
         if !text_reset && idx < guard.round_seg_spans.len() {
             if let Some(round) = guard.tool_rounds[idx].as_object() {
-                if !projection_round_is_synthetic(round) {
+                if !projection_round_is_hidden(round) {
                     let prev_batch = prev_non_synthetic_batch(&guard.tool_rounds, idx);
                     let cur_batch = round_batch_key(round, idx);
                     let is_new_batch = prev_batch.as_ref() != Some(&cur_batch);
-                    let new_segs = build_segments_for_single_round(round, idx, is_new_batch);
+                    let occurrence = if is_new_batch {
+                        prior_batch_occurrence_count(&guard.tool_rounds, idx, &cur_batch)
+                    } else {
+                        0
+                    };
+                    let new_segs =
+                        build_segments_for_single_round(round, idx, occurrence, is_new_batch);
                     let (start, old_len) = guard.round_seg_spans[idx];
                     if new_segs.len() == old_len
                         && start + old_len <= guard.tool_segments.len()
@@ -4406,11 +4449,17 @@ fn apply_incremental_segment_ops(
             && guard.tool_segments.len() <= guard.committed_segments.len()
         {
             if let Some(round) = guard.tool_rounds[idx].as_object() {
-                if !projection_round_is_synthetic(round) {
+                if !projection_round_is_hidden(round) {
                     let prev_batch = prev_non_synthetic_batch(&guard.tool_rounds, idx);
                     let cur_batch = round_batch_key(round, idx);
                     let is_new_batch = prev_batch.as_ref() != Some(&cur_batch);
-                    let new_segs = build_segments_for_single_round(round, idx, is_new_batch);
+                    let occurrence = if is_new_batch {
+                        prior_batch_occurrence_count(&guard.tool_rounds, idx, &cur_batch)
+                    } else {
+                        0
+                    };
+                    let new_segs =
+                        build_segments_for_single_round(round, idx, occurrence, is_new_batch);
                     let has_duplicate_id = new_segs.iter().enumerate().any(|(pos, seg)| {
                         let Some(id) = seg.get("blockId").and_then(Value::as_str) else {
                             return false;
@@ -4510,24 +4559,32 @@ fn build_projection_segments_with_spans(
 ) -> (Vec<SharedValue>, Vec<(usize, usize)>, Vec<SharedValue>) {
     let mut tool_segments = Vec::new();
     let mut spans = Vec::with_capacity(tool_rounds.len());
-    let mut previous_batch: Option<(String, String)> = None;
+    let mut previous_batch: Option<tofu_contracts::turn_segments::BaseKey> = None;
+    let mut occurrence_counts: HashMap<tofu_contracts::turn_segments::BaseKey, usize> =
+        HashMap::new();
 
     for (position, value) in tool_rounds.iter().enumerate() {
         let Some(round) = value.as_object() else {
             spans.push((tool_segments.len(), 0));
             continue;
         };
-        if projection_round_is_synthetic(round) {
+        if projection_round_is_hidden(round) {
             spans.push((tool_segments.len(), 0));
             continue;
         }
         let batch = round_batch_key(round, position);
         let is_new_batch = previous_batch.as_ref() != Some(&batch);
-        if is_new_batch {
+        let occurrence = if is_new_batch {
+            let counter = occurrence_counts.entry(batch.clone()).or_insert(0);
+            let occ = *counter;
+            *counter += 1;
             previous_batch = Some(batch);
-        }
+            occ
+        } else {
+            0
+        };
         let start = tool_segments.len();
-        let segs = build_segments_for_single_round(round, position, is_new_batch);
+        let segs = build_segments_for_single_round(round, position, occurrence, is_new_batch);
         let count = segs.len();
         tool_segments.extend(segs.into_iter().map(SharedValue::new));
         spans.push((start, count));
@@ -5069,7 +5126,6 @@ pub(super) type ResidentStreamingProvider = ResilientStreamingProvider<Arc<HttpS
 
 pub(super) struct HeartbeatGuard {
     pub(super) done: Arc<(Mutex<bool>, Condvar)>,
-    pub(super) _cancel_wake: super::super::cancel::CancelGuard,
     pub(super) thread: Option<JoinHandle<()>>,
 }
 
@@ -5091,45 +5147,49 @@ impl HeartbeatGuard {
         shutdown: Option<Arc<AtomicBool>>,
     ) -> Self {
         let done = Arc::new((Mutex::new(false), Condvar::new()));
-        let wake_done = Arc::clone(&done);
-        let cancel_wake = cancel.on_cancel(move || {
-            let (lock, cv) = &*wake_done;
-            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            cv.notify_all();
-        });
         let done_clone = Arc::clone(&done);
         let thread = thread::spawn(move || {
             let mut seq: u64 = 1;
             let interval = Duration::from_millis(HEARTBEAT_INTERVAL_MS);
             let (lock, cv) = &*done_clone;
+            let fencing_str = claim.fencing_token.to_string();
+            let mut shutdown_signalled = false;
             loop {
                 let is_shutdown = || {
                     shutdown
                         .as_ref()
                         .is_some_and(|flag| flag.load(Ordering::SeqCst))
                 };
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if *guard || cancel.is_cancelled() {
-                    break;
-                }
-                if is_shutdown() {
-                    drop(guard);
+                if !shutdown_signalled && is_shutdown() {
+                    shutdown_signalled = true;
                     cancel.cancel("server_shutdown");
+                }
+                // Keep renewing the worker lease throughout cancellation/unwind
+                // drain until `HeartbeatGuard` is dropped or lease is lost so
+                // another worker cannot fence out terminal publication mid-drain.
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard {
                     break;
                 }
                 let (guard, _) = cv
                     .wait_timeout(guard, interval)
                     .unwrap_or_else(|e| e.into_inner());
-                if *guard || cancel.is_cancelled() {
+                if *guard {
                     break;
                 }
                 drop(guard);
-                if is_shutdown() {
+                if !shutdown_signalled && is_shutdown() {
+                    shutdown_signalled = true;
                     cancel.cancel("server_shutdown");
-                    break;
                 }
-                let cmd_id = format!("hb:{}:{}:{seq}", task_id, claim.fencing_token);
-                seq += 1;
+                let seq_str = seq.to_string();
+                let cmd_id = crate::engine::process_recovery::bounded_receipt_command_id(
+                    "hb",
+                    client.owner_id(),
+                    format!("hb:{task_id}:{fencing_str}:{seq_str}"),
+                    &[&task_id, &fencing_str, &seq_str],
+                );
+                seq = seq.saturating_add(1);
                 match heartbeat_worker_job(
                     &client,
                     &task_id,
@@ -5158,7 +5218,6 @@ impl HeartbeatGuard {
         });
         Self {
             done,
-            _cancel_wake: cancel_wake,
             thread: Some(thread),
         }
     }
@@ -7471,624 +7530,5 @@ mod projection_shape_guard_tests {
 }
 
 #[cfg(test)]
-mod external_failover_handoff_tests {
-    use super::*;
-    use crate::engine::cancel::CancelToken;
-    use crate::engine::events::Emitter;
-    use crate::engine::ports::{
-        DurableStore, NullEventSink, ProviderPort, ProviderRequest, StoreError, StreamItem,
-        ToolPort,
-    };
-    use crate::engine::redaction::ExactValueRedactor;
-    use crate::engine::session::{run_with_runtime, Ports, RuntimeOptions, SessionConfig};
-    use crate::engine::storage_v2::StorageProjection;
-    use crate::engine::types::{EffectClass, Message, ProviderOutcome, Role, ToolCall, ToolRun};
-    use std::collections::BTreeSet;
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-    use std::sync::Mutex;
-
-    struct StrictSequenceStore {
-        identity: StorageIdentity,
-        projection: Arc<LiveProjection>,
-        state: Mutex<StrictStorageState>,
-    }
-
-    struct StrictStorageState {
-        live_revision: u64,
-        seen_sequences: BTreeSet<u64>,
-        recorded_events: Vec<(u64, u64, Value)>,
-        final_projection: Option<Value>,
-    }
-
-    impl StrictSequenceStore {
-        fn new(
-            identity: StorageIdentity,
-            projection: Arc<LiveProjection>,
-            initial_rev: u64,
-        ) -> Self {
-            Self {
-                identity,
-                projection,
-                state: Mutex::new(StrictStorageState {
-                    live_revision: initial_rev,
-                    seen_sequences: BTreeSet::new(),
-                    recorded_events: Vec::new(),
-                    final_projection: None,
-                }),
-            }
-        }
-
-        fn apply_prepared(
-            &self,
-            events: &[Value],
-            terminal: Option<&Value>,
-        ) -> Result<(), StoreError> {
-            let refs: Vec<&Value> = events.iter().collect();
-            let (prepared_list, staged) =
-                self.projection
-                    .prepare_staged(&self.identity, &refs, terminal)?;
-            let mut guard = self.state.lock().unwrap();
-            let mut next_rev = guard.live_revision;
-            for (prepared, event) in prepared_list.iter().zip(events.iter()) {
-                if prepared.base_revision != next_rev {
-                    return Err(StoreError {
-                        code: "turn_projection_stale".into(),
-                        message: format!(
-                            "stale base_revision {} != live {}",
-                            prepared.base_revision, next_rev
-                        ),
-                        transient: false,
-                        not_dispatched: false,
-                    });
-                }
-                if !guard.seen_sequences.insert(prepared.sequence) {
-                    return Err(StoreError {
-                        code: "database_conflict".into(),
-                        message: format!("duplicate task_event sequence {}", prepared.sequence),
-                        transient: false,
-                        not_dispatched: false,
-                    });
-                }
-                if terminal.is_none() || event.get("seq").is_some() {
-                    assert_eq!(
-                        event.get("seq").and_then(Value::as_u64),
-                        Some(prepared.sequence),
-                        "event seq must match task_event sequence: {event}"
-                    );
-                }
-                next_rev += 1;
-                guard.recorded_events.push((
-                    prepared.sequence,
-                    prepared.base_revision,
-                    event.clone(),
-                ));
-                if terminal.is_some() {
-                    guard.final_projection = Some(Value::Object(prepared.projection.clone()));
-                }
-            }
-            guard.live_revision = next_rev;
-            drop(guard);
-            if let Some(staged) = staged {
-                self.projection.commit_staged(staged, Some(next_rev));
-            }
-            Ok(())
-        }
-    }
-
-    impl DurableStore for StrictSequenceStore {
-        fn commit_tool_intent(&self, intent: &Value) -> Result<(), StoreError> {
-            self.apply_prepared(std::slice::from_ref(intent), None)
-        }
-
-        fn commit_tool_settlement(&self, settlement: &Value) -> Result<(), StoreError> {
-            self.apply_prepared(std::slice::from_ref(settlement), None)
-        }
-
-        fn save_checkpoint(&self, _checkpoint: &Value) -> Result<(), StoreError> {
-            Ok(())
-        }
-
-        fn record_events(&self, events: &[Value]) -> Result<(), StoreError> {
-            self.apply_prepared(events, None)
-        }
-
-        fn settle_terminal(&self, terminal: &Value, projection: &Value) -> Result<(), StoreError> {
-            self.apply_prepared(std::slice::from_ref(terminal), Some(projection))
-        }
-
-        fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
-            Ok(Vec::new())
-        }
-
-        fn confirm_steers(&self, _steers: &[Value]) -> Result<(), StoreError> {
-            Ok(())
-        }
-
-        fn requeue_steers(&self, _steers: &[Value]) -> Result<(), StoreError> {
-            Ok(())
-        }
-    }
-
-    struct TwoRoundNativeProvider {
-        calls: AtomicUsize,
-    }
-
-    impl ProviderPort for TwoRoundNativeProvider {
-        fn stream(
-            &self,
-            request: &ProviderRequest,
-            on_item: &mut dyn FnMut(StreamItem),
-            _cancel: &CancelToken,
-        ) -> ProviderOutcome {
-            let idx = self.calls.fetch_add(1, AtomicOrdering::SeqCst);
-            if idx == 0 {
-                assert_eq!(request.model, "gemini-3.5-flash-lite");
-                assert_eq!(request.round, 2, "native failover must continue at round 2");
-                let call = ToolCall {
-                    id: "native-call-1".into(),
-                    name: "echo_tool".into(),
-                    arguments: r#"{"q":"hello"}"#.into(),
-                };
-                on_item(StreamItem::ToolCall(call.clone()));
-                ProviderOutcome::Completed {
-                    text: String::new(),
-                    tool_calls: vec![call],
-                    finish_reason: "tool_calls".into(),
-                    usage: json!({}),
-                    reasoning_blocks: Vec::new(),
-                }
-            } else {
-                assert_eq!(request.round, 3);
-                let text = "Native answer after failover.".to_owned();
-                on_item(StreamItem::Text(text.clone()));
-                ProviderOutcome::Completed {
-                    text,
-                    tool_calls: Vec::new(),
-                    finish_reason: "stop".into(),
-                    usage: json!({}),
-                    reasoning_blocks: Vec::new(),
-                }
-            }
-        }
-    }
-
-    struct EchoToolPort;
-
-    impl ToolPort for EchoToolPort {
-        fn effect_class(&self, _name: &str) -> EffectClass {
-            EffectClass::ReadOnly
-        }
-
-        fn run(&self, _call: &ToolCall, _cancel: &CancelToken) -> ToolRun {
-            ToolRun::Finished {
-                output: "tool-ok".into(),
-                is_error: false,
-            }
-        }
-    }
-
-    #[test]
-    fn external_to_native_failover_handoff_preserves_revision_sequence_and_round_numbering() {
-        let identity = StorageIdentity {
-            owner_user_id: 1,
-            conversation_id: "mxwwc241cp0hk4".into(),
-            task_id: "conversation-attempt:att-failover".into(),
-            turn_id: "turn-failover".into(),
-            attempt_id: "att-failover".into(),
-        };
-        // Simulate external phase (`antigravity::run`): starts at revision 1,
-        // sequence 1, emits round_start + partial delta + delta_reset +
-        // model_fallback + round_end, then hands off `LiveProjection` + cursor.
-        let projection = Arc::new(
-            LiveProjection::new(1, 1, String::new(), String::new(), Vec::new()).with_turn_metadata(
-                Some("opencode-go/muse-ember-1.1".into()),
-                Some("opencode_acp".into()),
-                Some("max".into()),
-            ),
-        );
-        let shared_store = StrictSequenceStore::new(identity.clone(), Arc::clone(&projection), 1);
-        let mut ext_emitter = Emitter::new(&identity.task_id, &identity.attempt_id);
-        for (kind, fields) in [
-            ("round_start", json!({"roundNum": 1})),
-            ("delta", json!({"content": "partial external draft"})),
-            (
-                "delta_reset",
-                json!({"roundNum": 1, "discard": true, "contentEpoch": 1}),
-            ),
-            (
-                "model_fallback",
-                json!({
-                    "fallbackFrom": "opencode-go/muse-ember-1.1",
-                    "fallbackModel": "gemini-3.5-flash-lite",
-                    "fallbackKind": "rate_limit",
-                    "fallbackReason": "free_supply_failover:rate_limit",
-                }),
-            ),
-            ("round_end", json!({"roundNum": 1, "reason": "fallback"})),
-        ] {
-            let ev = ext_emitter.emit(kind, fields).unwrap();
-            shared_store
-                .record_events(std::slice::from_ref(&ev))
-                .expect("external phase event must commit cleanly");
-        }
-        assert_eq!(projection.current_next_sequence(), 6);
-
-        // Hand off the SAME `LiveProjection` into the native Rust Turn loop.
-        projection.reconfigure_for_native_failover(
-            Some("gemini-3.5-flash-lite".into()),
-            None,
-            Some("max".into()),
-            None,
-        );
-        let runtime = RuntimeOptions {
-            initial_event_seq: projection.current_next_sequence() as i64,
-            initial_round_offset: 1,
-            initial_tool_round_num: 1,
-            ..Default::default()
-        };
-        let cfg = SessionConfig {
-            task_id: identity.task_id.clone(),
-            attempt_id: identity.attempt_id.clone(),
-            turn_id: identity.turn_id.clone(),
-            owner_user_id: identity.owner_user_id,
-            primary_model: "gemini-3.5-flash-lite".into(),
-            fallback_model: None,
-            resumed_accepted_model: None,
-            auto_turn_retry_max: 0,
-        };
-        let provider = TwoRoundNativeProvider {
-            calls: AtomicUsize::new(0),
-        };
-        let cancel = CancelToken::new();
-        let pause = |_: f64| {};
-        let redactor = ExactValueRedactor::default();
-        let outcome = run_with_runtime(
-            &cfg,
-            vec![Message::text(Role::User, "给个根源修复吧")],
-            String::new(),
-            &Ports {
-                provider: &provider,
-                tools: &EchoToolPort,
-                store: &shared_store,
-                sink: &NullEventSink,
-                redactor: &redactor,
-                pause: &pause,
-            },
-            &runtime,
-            &cancel,
-        );
-
-        assert!(
-            outcome.terminal_committed,
-            "native failover must commit terminal settlement without database_conflict: {:?}",
-            outcome.settlement_error
-        );
-        assert_eq!(outcome.content, "Native answer after failover.");
-
-        let guard = shared_store.state.lock().unwrap();
-        let seqs: Vec<u64> = guard.recorded_events.iter().map(|(s, _, _)| *s).collect();
-        let expected_seqs: Vec<u64> = (1..=(seqs.len() as u64)).collect();
-        assert_eq!(
-            seqs, expected_seqs,
-            "sequences must be strictly contiguous 1..=N"
-        );
-        let revs: Vec<u64> = guard.recorded_events.iter().map(|(_, r, _)| *r).collect();
-        let expected_revs: Vec<u64> = (1..=(revs.len() as u64)).collect();
-        assert_eq!(
-            revs, expected_revs,
-            "projection base revisions must stay strictly contiguous"
-        );
-
-        let final_proj = guard
-            .final_projection
-            .as_ref()
-            .expect("terminal projection must be recorded");
-        assert_eq!(final_proj["model"], "gemini-3.5-flash-lite");
-        assert!(
-            final_proj.get("providerId").is_none(),
-            "stale external providerId must be cleared on native failover: {final_proj}"
-        );
-        assert_eq!(final_proj["fallbackFrom"], "opencode-go/muse-ember-1.1");
-        assert_eq!(final_proj["fallbackModel"], "gemini-3.5-flash-lite");
-        assert_eq!(final_proj["fallbackKind"], "rate_limit");
-        assert_eq!(
-            final_proj["activityTimeline"]["blockId"],
-            "activity-timeline"
-        );
-        assert_eq!(
-            final_proj["activityTimeline"]["entries"][0]["status"],
-            "switched"
-        );
-        assert_eq!(final_proj["content"], "Native answer after failover.");
-    }
-
-    #[test]
-    fn model_fallback_persists_incremental_patch_terminal_projection_and_recovery() {
-        let id = StorageIdentity {
-            owner_user_id: 1,
-            conversation_id: "conv-fb-persist".into(),
-            task_id: "conversation-attempt:att-fb-1".into(),
-            turn_id: "turn-fb-1".into(),
-            attempt_id: "att-fb-1".into(),
-        };
-        let proj = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new())
-            .with_turn_metadata(Some("gpt-6.3-astra".into()), None, None);
-
-        // 1. Round 1 starts and initializes projection.
-        let r1 = proj
-            .prepare(&id, &json!({"type": "round_start", "roundNum": 1}), None)
-            .unwrap();
-        assert_eq!(r1.projection["model"], "gpt-6.3-astra");
-
-        // 2. Primary fails quota and falls back to deepseek-v4.1-flash-1214.
-        let fb = proj
-            .prepare(
-                &id,
-                &json!({
-                    "type": "model_fallback",
-                    "fallbackFrom": "gpt-6.3-astra",
-                    "fallbackModel": "deepseek-v4.1-flash-1214",
-                    "fallbackKind": "quota",
-                    "fallbackReason": "quota: You have no credits remaining.",
-                    "fromProvider": "sub_credit_codex",
-                    "toProvider": "opencode_go",
-                    "emittedAt": 1_798_000_000_000_u64,
-                }),
-                None,
-            )
-            .unwrap();
-        let ops = fb
-            .patch_operations
-            .as_ref()
-            .expect("model_fallback must emit incremental patch ops");
-        assert!(
-            ops.iter()
-                .any(|op| op["path"] == json!(["fallbackFrom"]) && op["value"] == "gpt-6.3-astra"),
-            "missing fallbackFrom op: {ops:?}"
-        );
-        assert!(
-            ops.iter().any(|op| op["path"] == json!(["fallbackModel"])
-                && op["value"] == "deepseek-v4.1-flash-1214"),
-            "missing fallbackModel op: {ops:?}"
-        );
-        assert!(
-            ops.iter().any(|op| op["path"] == json!(["fallbackReason"])
-                && op["value"] == "quota: You have no credits remaining."),
-            "missing fallbackReason op: {ops:?}"
-        );
-        let timeline_op = ops
-            .iter()
-            .find(|op| op["path"] == json!(["activityTimeline"]))
-            .expect("missing activityTimeline op");
-        let entry = &timeline_op["value"]["entries"][0];
-        assert_eq!(entry["kind"], "model");
-        assert_eq!(entry["status"], "switched");
-        assert_eq!(entry["severity"], "warning");
-        assert_eq!(entry["summaryKey"], "activity.model.switched");
-        assert_eq!(entry["summaryArgs"]["from"], "gpt-6.3-astra");
-        assert_eq!(entry["summaryArgs"]["to"], "deepseek-v4.1-flash-1214");
-        assert_eq!(entry["detail"], "You have no credits remaining.");
-        assert_eq!(entry["reasonCode"], "quota");
-        assert_eq!(entry["providerId"], "opencode_go");
-        assert_eq!(entry["llmRound"], 0);
-        assert_eq!(
-            fb.event_payload["phase"]["detailKey"],
-            "activity.model.switched"
-        );
-        assert_eq!(
-            fb.event_payload["phase"]["model"],
-            "deepseek-v4.1-flash-1214"
-        );
-
-        // 3. Subsequent streaming delta, round_usage, and terminal done preserve fallback + timeline.
-        let _ = proj
-            .prepare(
-                &id,
-                &json!({"type": "delta", "content": "Fallback reply"}),
-                None,
-            )
-            .unwrap();
-        let _ = proj
-            .prepare(
-                &id,
-                &json!({
-                    "type": "round_usage",
-                    "roundNum": 1,
-                    "model": "deepseek-v4.1-flash-1214",
-                    "tag": "FALLBACK",
-                    "usage": {
-                        "prompt_tokens": 100,
-                        "completion_tokens": 20,
-                        "_dispatch": {
-                            "model": "deepseek-v4.1-flash-1214",
-                            "provider_id": "opencode_go"
-                        }
-                    }
-                }),
-                None,
-            )
-            .unwrap();
-        let done = proj
-            .prepare(
-                &id,
-                &json!({"type": "done", "finishReason": "stop"}),
-                Some(&json!({"status": "completed"})),
-            )
-            .unwrap();
-        assert_eq!(done.projection["fallbackFrom"], "gpt-6.3-astra");
-        assert_eq!(done.projection["fallbackModel"], "deepseek-v4.1-flash-1214");
-        assert_eq!(done.projection["fallbackKind"], "quota");
-        assert_eq!(
-            done.projection["fallbackReason"],
-            "quota: You have no credits remaining."
-        );
-        assert_eq!(
-            done.projection["activityTimeline"]["entries"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-
-        // 4. Checkpoint recovery restores prior fallback & timeline and coalesces identical re-entry.
-        let resumed = LiveProjection::new(5, 1, String::new(), String::new(), Vec::new())
-            .with_turn_metadata(Some("gpt-6.3-astra".into()), None, None)
-            .with_recovered_fallback_and_activity(
-                Some("gpt-6.3-astra".into()),
-                Some("deepseek-v4.1-flash-1214".into()),
-                Some("quota".into()),
-                Some("quota: You have no credits remaining.".into()),
-                done.projection.get("activityTimeline").cloned(),
-            );
-        let id2 = StorageIdentity {
-            attempt_id: "att-fb-2".into(),
-            task_id: "conversation-attempt:att-fb-2".into(),
-            ..id
-        };
-        let re_fb = resumed
-            .prepare(
-                &id2,
-                &json!({
-                    "type": "model_fallback",
-                    "fallbackFrom": "gpt-6.3-astra",
-                    "fallbackModel": "deepseek-v4.1-flash-1214",
-                    "fallbackKind": "quota",
-                    "fallbackReason": "quota: You have no credits remaining.",
-                    "toProvider": "opencode_go",
-                }),
-                None,
-            )
-            .unwrap();
-        let entries = re_fb.projection["activityTimeline"]["entries"]
-            .as_array()
-            .unwrap();
-        assert_eq!(
-            entries.len(),
-            1,
-            "identical consecutive switch must coalesce"
-        );
-        assert_eq!(entries[0]["count"], 2);
-    }
-
-    #[test]
-    fn terminal_done_error_preserves_hint_explicit_retryable_and_reset_metadata() {
-        let proj = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new());
-        let id = StorageIdentity {
-            owner_user_id: 1,
-            conversation_id: "conv-ext-err".into(),
-            task_id: "conversation-attempt:att-ext-err".into(),
-            turn_id: "turn-ext-err".into(),
-            attempt_id: "att-ext-err".into(),
-        };
-        let done = proj
-            .prepare(
-                &id,
-                &json!({
-                    "type": "done",
-                    "finishReason": "error",
-                    "model": "opencode-go/muse-ember-1.1",
-                    "error": {
-                        "kind": "go_limit_exceeded",
-                        "detail": "OpenCode Go 用量已达上限（预计 4 天 16 小时后重置）。",
-                        "hint": "请等待对应窗口重置、切换到其他模型，或在 OpenCode Console 开启 Extra Usage。",
-                        "retryable": false,
-                        "retryAfterSeconds": 404229,
-                        "resetsAt": 1798273855
-                    }
-                }),
-                Some(&json!({"status": "error"})),
-            )
-            .unwrap();
-        assert_eq!(done.error["kind"], "go_limit_exceeded");
-        assert_eq!(done.error["retryable"], false);
-        assert_eq!(done.error["retryAfterSeconds"], 404229);
-        assert_eq!(done.error["resetsAt"], 1798273855);
-        assert!(done.error["hint"].as_str().unwrap().contains("Extra Usage"));
-        assert_eq!(done.settlement["error"], done.error);
-    }
-
-    #[test]
-    fn prepare_staged_shares_untouched_rounds_and_segments_by_arc_and_rolls_back_on_drop() {
-        let proj = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new());
-        let id = StorageIdentity {
-            owner_user_id: 1,
-            conversation_id: "conv-cow".into(),
-            task_id: "task-cow".into(),
-            turn_id: "turn-cow".into(),
-            attempt_id: "att-cow".into(),
-        };
-        let big_payload = "x".repeat(16 * 1024);
-        // Seed 64 heavy tool rounds via staged prepare + commit.
-        for round in 1..=64_i64 {
-            let cid = format!("call-{round}");
-            let start_ev = json!({
-                "type": "tool_start",
-                "roundNum": round,
-                "llmRound": round - 1,
-                "toolCallId": cid,
-                "toolName": "read_file",
-                "toolArgs": {"path": format!("file_{round}.rs")},
-            });
-            let (_, staged) = proj.prepare_staged(&id, &[&start_ev], None).unwrap();
-            proj.commit_staged(staged.unwrap(), None);
-            let done_ev = json!({
-                "type": "tool_complete",
-                "roundNum": round,
-                "llmRound": round - 1,
-                "toolCallId": cid,
-                "toolName": "read_file",
-                "toolContent": big_payload,
-                "status": "done",
-            });
-            let (_, staged) = proj.prepare_staged(&id, &[&done_ev], None).unwrap();
-            proj.commit_staged(staged.unwrap(), None);
-        }
-
-        // Capture exact Arc pointer identity for untouched round 0 & segment 0.
-        let (round0_before, seg0_before, len_before) = {
-            let guard = proj.state.lock().unwrap();
-            (
-                Arc::as_ptr(&guard.tool_rounds[0].0),
-                Arc::as_ptr(&guard.tool_segments[0].0),
-                guard.tool_rounds.len(),
-            )
-        };
-        assert_eq!(len_before, 64);
-
-        // Stage a new structural event (round 65) and DROP without committing:
-        // state must stay rolled back and untouched round/segment pointers stay identical.
-        let aborted_ev = json!({
-            "type": "tool_start",
-            "roundNum": 65,
-            "llmRound": 64,
-            "toolCallId": "call-aborted",
-            "toolName": "edit_file",
-        });
-        let (_, aborted_staged) = proj.prepare_staged(&id, &[&aborted_ev], None).unwrap();
-        drop(aborted_staged);
-        {
-            let guard = proj.state.lock().unwrap();
-            assert_eq!(guard.tool_rounds.len(), 64);
-            assert_eq!(Arc::as_ptr(&guard.tool_rounds[0].0), round0_before);
-            assert_eq!(Arc::as_ptr(&guard.tool_segments[0].0), seg0_before);
-        }
-
-        // Stage and COMMIT round 65: untouched round 0 & segment 0 MUST STILL keep
-        // the exact same Arc allocation (0 deep clones of prior rounds/segments!).
-        let live_ev = json!({
-            "type": "tool_start",
-            "roundNum": 65,
-            "llmRound": 64,
-            "toolCallId": "call-65",
-            "toolName": "edit_file",
-        });
-        let (_, staged65) = proj.prepare_staged(&id, &[&live_ev], None).unwrap();
-        proj.commit_staged(staged65.unwrap(), None);
-        {
-            let guard = proj.state.lock().unwrap();
-            assert_eq!(guard.tool_rounds.len(), 65);
-            assert_eq!(Arc::as_ptr(&guard.tool_rounds[0].0), round0_before);
-            assert_eq!(Arc::as_ptr(&guard.tool_segments[0].0), seg0_before);
-        }
-    }
-}
+#[path = "adapters_failover_tests.rs"]
+mod external_failover_handoff_tests;

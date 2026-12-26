@@ -238,13 +238,86 @@ fn maybe_distill_completed_turn(
     )
 }
 
+/// Typed settlement proof required on every `execute_claimed_job` exit path so
+/// error/refusal branches cannot silently leak a live durable worker claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "claimed worker job handlers must explicitly complete, defer, or release their claim"]
+pub(super) enum JobSettlement {
+    Completed,
+    Deferred,
+    AlreadyReleased,
+}
+
+/// Fail-closed active-conversation-job query returning the set of
+/// `conversationId`s currently owned by live `conversation-attempt` or
+/// `planner` worker jobs (`contracts/worker_job_lifecycle_v1.json`).
+fn list_active_conversation_job_ids(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+) -> Result<HashSet<String>, StoreError> {
+    let query = json!({
+        "user_id": owner_user_id,
+        "task_kinds": [CONVERSATION_JOB_KIND, PLANNER_JOB_KIND],
+    });
+    let rows = client
+        .query("worker_job.active.list", query.as_object(), None, None)
+        .map_err(|err| StoreError {
+            code: err.code,
+            message: err.message,
+            transient: err.retryable,
+            not_dispatched: false,
+        })?;
+    let arr = rows.as_array().ok_or_else(|| StoreError {
+        code: "database_protocol_error".into(),
+        message: "worker_job.active.list returned non-array payload".into(),
+        transient: false,
+        not_dispatched: false,
+    })?;
+    let mut active = HashSet::with_capacity(arr.len());
+    for row in arr {
+        if let Some(cid) = row
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            active.insert(cid.to_owned());
+        }
+    }
+    Ok(active)
+}
+
+/// Authoritative next `event.list` sequence number for `task_id` (1 when empty).
+fn next_task_event_sequence(client: &StorageV2Client, task_id: &str) -> Result<i64, StoreError> {
+    let events = super::super::storage_v2::read_all_task_events(client, task_id)?;
+    let last_seq = events
+        .last()
+        .and_then(|row| row.get("sequence").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let next = last_seq.checked_add(1).ok_or_else(|| StoreError {
+        code: "database_integrity".into(),
+        message: "task event sequence overflow".into(),
+        transient: false,
+        not_dispatched: false,
+    })?;
+    i64::try_from(next).map_err(|_| StoreError {
+        code: "database_integrity".into(),
+        message: "task event sequence exceeds i64".into(),
+        transient: false,
+        not_dispatched: false,
+    })
+}
+
 pub(super) fn execute_claimed_job(ctx: &ServeContext, job: Value) {
+    let _settlement: JobSettlement = execute_claimed_job_settled(ctx, job);
+}
+
+fn execute_claimed_job_settled(ctx: &ServeContext, job: Value) -> JobSettlement {
     let Some(task_id) = str_field(&job, "taskId")
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
     else {
         eprintln!("tofu-engine serve: claimed job missing taskId");
-        return;
+        return JobSettlement::AlreadyReleased;
     };
     let claim = match WorkerClaim::from_job_document(&job, &ctx.worker_id) {
         Ok(c) => c,
@@ -253,37 +326,45 @@ pub(super) fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                 "tofu-engine serve: invalid worker claim for {task_id}: {}",
                 err.message
             );
-            return;
+            return JobSettlement::AlreadyReleased;
         }
     };
-    if dispatch_specialized_job(ctx, &job, &task_id, &claim) {
-        return;
+    if let Some(settlement) = dispatch_specialized_job(ctx, &job, &task_id, &claim) {
+        return settlement;
     }
     let Some((conversation_id, turn_id, attempt_id, planner_job)) =
         parse_conversation_job_identity(ctx, &job, &task_id, &claim)
     else {
-        return;
+        return JobSettlement::Completed;
     };
     let attempt = match read_attempt(&ctx.client, ctx.owner_user_id, &attempt_id, true) {
         Ok(a) => a,
         Err(err) => {
             eprintln!(
-                "tofu-engine serve: read_attempt({attempt_id}) failed: {}",
-                err.message
+                "tofu-engine serve: read_attempt({attempt_id}) failed: {} ({})",
+                err.message, err.code
             );
-            finish_worker_job(
-                &ctx.client,
-                &task_id,
-                &claim,
-                "failed",
-                json!({"code": err.code, "detail": err.message}),
-            );
-            return;
+            // Never permanently fail the worker job on a transient or unknown
+            // storage error while the Attempt/Turn may still be live.
+            if err.code == "database_not_found"
+                && finish_worker_job(
+                    &ctx.client,
+                    &task_id,
+                    &claim,
+                    "failed",
+                    json!({"code": err.code, "detail": err.message}),
+                )
+                .is_some()
+            {
+                return JobSettlement::Completed;
+            }
+            integration::defer_claimed_effect(ctx, &job, &claim);
+            return JobSettlement::Deferred;
         }
     };
     let staged_file_grant =
         attempt["config"][tofu_contracts::project_file_grant::MARKER].is_string();
-    if handle_non_pending_attempt(
+    if let Some(settlement) = handle_non_pending_attempt(
         ctx,
         &job,
         &task_id,
@@ -294,7 +375,7 @@ pub(super) fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         &attempt_id,
         staged_file_grant,
     ) {
-        return;
+        return settlement;
     }
     execute_conversation_attempt(
         ctx,
@@ -307,7 +388,7 @@ pub(super) fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         &attempt_id,
         planner_job,
         staged_file_grant,
-    );
+    )
 }
 
 /// Immediately settle a worker job whose thread panicked so the conversation
@@ -358,36 +439,25 @@ pub(super) fn settle_panicked_job(ctx: &ServeContext, job: &Value, detail: &str)
         attempt_id: attempt_id.to_owned(),
         task_id: task_id.clone(),
     };
-    settle_attempt_refusal(
+    let _ = settle_attempt_refusal(
         ctx,
+        Some(job),
         &identity,
         &claim,
         "error",
         "execution_thread_panicked",
         detail,
         "execution_thread_panicked",
+        true,
     );
-    if let Ok(attempt) = read_attempt(&ctx.client, ctx.owner_user_id, attempt_id, true) {
-        if let Some(worker_scope) = attempt.get("config").and_then(|c| {
-            c.get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
-        }) {
-            super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
-                &ctx.client,
-                ctx.owner_user_id,
-                conversation_id,
-                Some(attempt_id),
-                worker_scope,
-                "failed",
-                "",
-                Some("execution_thread_panicked"),
-                &ctx.data_root,
-                None,
-            );
-        }
-    }
 }
 
-fn execute_coordinator_deadline_job(ctx: &ServeContext, task_id: &str, claim: &WorkerClaim) {
+fn execute_coordinator_deadline_job(
+    ctx: &ServeContext,
+    job: &Value,
+    task_id: &str,
+    claim: &WorkerClaim,
+) -> JobSettlement {
     let delivery = tofu_contracts::coordinator_deadline::Delivery {
         user_id: ctx.owner_user_id,
         task_id: task_id.to_owned(),
@@ -403,14 +473,23 @@ fn execute_coordinator_deadline_job(ctx: &ServeContext, task_id: &str, claim: &W
     });
     let (payload, command) =
         coordinator_deadline_command_id(ctx.owner_user_id, task_id, claim.fencing_token, payload);
-    if let Err(error) = ctx
+    match ctx
         .client
         .command("record.put", payload.as_object(), Some(&command), None)
     {
-        eprintln!(
-            "tofu-engine serve: Coordinator deadline delivery failed: {}",
-            error.code
-        );
+        Ok(_) => JobSettlement::Completed,
+        Err(error) => {
+            eprintln!(
+                "tofu-engine serve: Coordinator deadline delivery failed: {}",
+                error.code
+            );
+            if error.retryable {
+                integration::defer_claimed_effect(ctx, job, claim);
+                JobSettlement::Deferred
+            } else {
+                JobSettlement::AlreadyReleased
+            }
+        }
     }
 }
 
@@ -434,13 +513,14 @@ fn execute_router_report_notice_job(
     job: &Value,
     task_id: &str,
     claim: &WorkerClaim,
-) {
+) -> JobSettlement {
     let quiet_until_ms =
         match tofu_channels_router::router::owner_ops::report_quiet_end_ms(now_unix_ms()) {
             Ok(value) => value,
             Err(_) => {
                 eprintln!("tofu-engine serve: could not establish local Router quiet hours");
-                return;
+                integration::defer_claimed_effect(ctx, job, claim);
+                return JobSettlement::Deferred;
             }
         };
     let delivery = tofu_contracts::router_report_notice::Delivery {
@@ -452,7 +532,11 @@ fn execute_router_report_notice_job(
         },
         quiet_until_ms,
     };
-    let payload = serde_json::to_value(&delivery).expect("serialize Router report delivery");
+    let Ok(payload) = serde_json::to_value(&delivery) else {
+        eprintln!("tofu-engine serve: failed serializing Router report delivery");
+        integration::defer_claimed_effect(ctx, job, claim);
+        return JobSettlement::Deferred;
+    };
     let command_id =
         router_report_delivery_command_id(ctx.owner_user_id, task_id, claim.fencing_token);
     match ctx.client.command(
@@ -463,13 +547,20 @@ fn execute_router_report_notice_job(
     ) {
         Ok(receipt) if receipt["outcome"] == "delivered" => {
             wake_global_router_after_relay(ctx, &job["payload"], task_id);
+            JobSettlement::Completed
         }
-        Ok(_) => {}
+        Ok(_) => JobSettlement::Completed,
         Err(error) => {
             eprintln!(
                 "tofu-engine serve: Router report delivery failed: {}",
                 error.code
             );
+            if error.retryable {
+                integration::defer_claimed_effect(ctx, job, claim);
+                JobSettlement::Deferred
+            } else {
+                JobSettlement::AlreadyReleased
+            }
         }
     }
 }
@@ -543,31 +634,12 @@ fn wake_global_router_after_relay(ctx: &ServeContext, reservation: &Value, relay
     }
 
     // Check if another active worker job already owns the Global Router lane.
-    let active_query = json!({
-        "user_id": ctx.owner_user_id,
-        "task_kinds": [CONVERSATION_JOB_KIND],
-    });
-    let active_job = ctx
-        .client
-        .query(
-            "worker_job.active.list",
-            active_query.as_object(),
-            None,
-            None,
-        )
-        .ok()
-        .and_then(|rows| {
-            rows.as_array().and_then(|arr| {
-                arr.iter()
-                    .find(|row| {
-                        row.get("conversationId")
-                            .or_else(|| row.get("convId"))
-                            .and_then(Value::as_str)
-                            == Some(router_conv_id)
-                    })
-                    .cloned()
-            })
-        });
+    // Fail closed on query error (treat lane as busy and queue durably rather
+    // than attempting a colliding wake).
+    let lane_busy = match list_active_conversation_job_ids(&ctx.client, ctx.owner_user_id) {
+        Ok(active) => active.contains(router_conv_id),
+        Err(_) => true,
+    };
 
     // Read the Global Router conversation settings to obtain its model and config.
     let conv_doc = ctx
@@ -618,7 +690,7 @@ fn wake_global_router_after_relay(ctx: &ServeContext, reservation: &Value, relay
 
     let wake_cmd = format!("router-relay-wake:{relay_task_id}");
     let now_ms = now_unix_ms();
-    if active_job.is_none() {
+    if !lane_busy {
         let pair_payload = json!({
             "conversation_id": router_conv_id,
             "user_id": ctx.owner_user_id,
@@ -716,57 +788,55 @@ fn dispatch_specialized_job(
     job: &Value,
     task_id: &str,
     claim: &WorkerClaim,
-) -> bool {
+) -> Option<JobSettlement> {
     if job["taskKind"] == tofu_storage_client::trading_replay_job::kind() {
         trading_replay::execute(ctx, job, task_id, claim);
-        return true;
+        return Some(JobSettlement::Completed);
     }
     if job["taskKind"] == tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND {
         swarm_native::execute(ctx, job, task_id, claim);
-        return true;
+        return Some(JobSettlement::Completed);
     }
     if job["taskKind"] == automation::CLOCK_KIND {
         automation::execute_clock(ctx, job, task_id, claim);
-        return true;
+        return Some(JobSettlement::Completed);
     }
     if job["taskKind"] == automation::EVENT_KIND {
         automation::execute_event(ctx, job, task_id, claim);
-        return true;
+        return Some(JobSettlement::Completed);
     }
     if job["taskKind"] == automation::RUN_KIND {
         automation::execute_run(ctx, job, task_id, claim);
-        return true;
+        return Some(JobSettlement::Completed);
     }
     if job["taskKind"] == tofu_contracts::integration_execution::JOB_KIND {
         integration::execute(ctx, job, task_id, claim);
-        return true;
+        return Some(JobSettlement::Completed);
     }
     if job["taskKind"] == tofu_contracts::assignment_publication::JOB_KIND {
         assignment_delivery::execute(ctx, job, task_id, claim);
-        return true;
+        return Some(JobSettlement::Completed);
     }
     if job["taskKind"] == tofu_contracts::coordinator_deadline::JOB_KIND {
-        execute_coordinator_deadline_job(ctx, task_id, claim);
-        return true;
+        return Some(execute_coordinator_deadline_job(ctx, job, task_id, claim));
     }
     if job["taskKind"] == tofu_contracts::router_report_notice::JOB_KIND {
-        execute_router_report_notice_job(ctx, job, task_id, claim);
-        return true;
+        return Some(execute_router_report_notice_job(ctx, job, task_id, claim));
     }
     if job["taskKind"]
         .as_str()
         .is_some_and(orchestration_text_role::handles_job)
     {
         orchestration_text_role::execute(ctx, job, task_id, claim);
-        return true;
+        return Some(JobSettlement::Completed);
     }
     if job["taskKind"] == tofu_contracts::research_discovery_birth::HARVEST_JOB {
         research_harvest::execute(ctx, job, task_id, claim);
-        return true;
+        return Some(JobSettlement::Completed);
     }
     if job["taskKind"] == tofu_contracts::research_discovery_birth::SEARCH_JOB {
         research_discovery_search::execute(ctx, job, task_id, claim);
-        return true;
+        return Some(JobSettlement::Completed);
     }
     if matches!(
         job["taskKind"].as_str(),
@@ -780,21 +850,21 @@ fn dispatch_specialized_job(
         )
     ) {
         research_survey_map::execute(ctx, job, task_id, claim);
-        return true;
+        return Some(JobSettlement::Completed);
     }
     if job["taskKind"] == tofu_contracts::research_review_dispatch::JOB_KIND {
         research_review::execute(ctx, job, task_id, claim);
-        return true;
+        return Some(JobSettlement::Completed);
     }
     if job["taskKind"] == tofu_contracts::research_ideate::JOB_KIND {
         research_ideate::execute(ctx, job, task_id, claim);
-        return true;
+        return Some(JobSettlement::Completed);
     }
     if job["taskKind"] == tofu_contracts::research_document::JOB_KIND {
         research_document::execute(ctx, job, task_id, claim);
-        return true;
+        return Some(JobSettlement::Completed);
     }
-    false
+    None
 }
 
 fn parse_conversation_job_identity(
@@ -903,7 +973,7 @@ fn handle_non_pending_attempt(
     turn_id: &str,
     attempt_id: &str,
     staged_file_grant: bool,
-) -> bool {
+) -> Option<JobSettlement> {
     let status = str_field(attempt, "status").unwrap_or("");
     let cancelled = worker_cancellation_requested(job);
     match status {
@@ -925,11 +995,14 @@ fn handle_non_pending_attempt(
                     );
                     ctx.registry.mark_deferred_attempt(attempt_id);
                     integration::defer_claimed_effect(ctx, job, claim);
-                    return true;
+                    return Some(JobSettlement::Deferred);
                 }
             }
             let job_status = if cancelled { "cancelled" } else { "succeeded" };
-            finish_worker_job(&ctx.client, task_id, claim, job_status, json!({}));
+            if finish_worker_job(&ctx.client, task_id, claim, job_status, json!({})).is_none() {
+                integration::defer_claimed_effect(ctx, job, claim);
+                return Some(JobSettlement::Deferred);
+            }
             let cfg = attempt
                 .get("config")
                 .and_then(Value::as_object)
@@ -959,10 +1032,13 @@ fn handle_non_pending_attempt(
                 );
             }
             drain_next_queued_turn(ctx, conversation_id, &cfg);
-            true
+            Some(JobSettlement::Completed)
         }
         "interrupted" => {
-            finish_worker_job(&ctx.client, task_id, claim, "cancelled", json!({}));
+            if finish_worker_job(&ctx.client, task_id, claim, "cancelled", json!({})).is_none() {
+                integration::defer_claimed_effect(ctx, job, claim);
+                return Some(JobSettlement::Deferred);
+            }
             let cfg = attempt
                 .get("config")
                 .and_then(Value::as_object)
@@ -985,11 +1061,14 @@ fn handle_non_pending_attempt(
                 );
             }
             drain_next_queued_turn(ctx, conversation_id, &cfg);
-            true
+            Some(JobSettlement::Completed)
         }
         "failed" => {
             let job_status = if cancelled { "cancelled" } else { "failed" };
-            finish_worker_job(&ctx.client, task_id, claim, job_status, json!({}));
+            if finish_worker_job(&ctx.client, task_id, claim, job_status, json!({})).is_none() {
+                integration::defer_claimed_effect(ctx, job, claim);
+                return Some(JobSettlement::Deferred);
+            }
             let cfg = attempt
                 .get("config")
                 .and_then(Value::as_object)
@@ -1016,11 +1095,11 @@ fn handle_non_pending_attempt(
                 );
             }
             drain_next_queued_turn(ctx, conversation_id, &cfg);
-            true
+            Some(JobSettlement::Completed)
         }
         "running" => {
             // Entered attempt reclaimed after worker crash/lease expiry: never replay blindly.
-            recover_crashed_running_attempt(
+            Some(recover_crashed_running_attempt(
                 ctx,
                 job,
                 task_id,
@@ -1029,20 +1108,24 @@ fn handle_non_pending_attempt(
                 conversation_id,
                 turn_id,
                 attempt_id,
-            );
-            true
+            ))
         }
-        "pending" => false,
+        "pending" => None,
         other => {
             let job_status = if cancelled { "cancelled" } else { "failed" };
-            finish_worker_job(
+            if finish_worker_job(
                 &ctx.client,
                 task_id,
                 claim,
                 job_status,
                 json!({"code": "unexpected_attempt_status", "status": other}),
-            );
-            true
+            )
+            .is_none()
+            {
+                integration::defer_claimed_effect(ctx, job, claim);
+                return Some(JobSettlement::Deferred);
+            }
+            Some(JobSettlement::Completed)
         }
     }
 }
@@ -1525,8 +1608,8 @@ fn execute_conversation_attempt(
     attempt_id: &str,
     planner_job: bool,
     staged_file_grant: bool,
-) {
-    let settle_pending = |cause| {
+) -> JobSettlement {
+    let settle_pending = |cause| -> JobSettlement {
         let identity = StorageIdentity {
             owner_user_id: ctx.owner_user_id,
             conversation_id: conversation_id.to_owned(),
@@ -1534,33 +1617,44 @@ fn execute_conversation_attempt(
             turn_id: turn_id.to_owned(),
             attempt_id: attempt_id.to_owned(),
         };
-        settle_pending_interruption(ctx, &claim, &identity, cause);
-        let cfg = attempt
-            .get("config")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        drain_next_queued_turn(ctx, conversation_id, &cfg);
+        let settlement = super::bootstrap_turn::settle_pending_interruption_for_job(
+            ctx,
+            Some(&job),
+            &claim,
+            &identity,
+            cause,
+        );
+        if settlement == JobSettlement::Completed {
+            let cfg = attempt
+                .get("config")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            drain_next_queued_turn(ctx, conversation_id, &cfg);
+        }
+        settlement
     };
     if worker_cancellation_requested(&job) {
-        settle_pending("user_abort");
-        if let Some(worker_scope) = attempt["config"]
-            .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
-        {
-            super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
-                &ctx.client,
-                ctx.owner_user_id,
-                conversation_id,
-                Some(attempt_id),
-                worker_scope,
-                "cancelled",
-                "",
-                Some("user_abort"),
-                &ctx.data_root,
-                None,
-            );
+        let settlement = settle_pending("user_abort");
+        if settlement == JobSettlement::Completed {
+            if let Some(worker_scope) = attempt["config"]
+                .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+            {
+                super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
+                    &ctx.client,
+                    ctx.owner_user_id,
+                    conversation_id,
+                    Some(attempt_id),
+                    worker_scope,
+                    "cancelled",
+                    "",
+                    Some("user_abort"),
+                    &ctx.data_root,
+                    None,
+                );
+            }
         }
-        return;
+        return settlement;
     }
     if let Some(defer_until_ms) = compute_supply_resume_defer_until_ms(
         &ctx.circuit_breaker.authority(),
@@ -1587,7 +1681,7 @@ fn execute_conversation_attempt(
                     eprintln!(
                         "tofu-engine serve: deferred background supply-recovery attempt {attempt_id} until {bounded_until}ms"
                     );
-                    return;
+                    return JobSettlement::Deferred;
                 }
             }
         }
@@ -1614,26 +1708,28 @@ fn execute_conversation_attempt(
             !native_model_all_routes_cooled(ctx, &routing_store, &config_map, conversation_id, m)
         });
         if let Some(error_code) = failover.terminal_error_code() {
-            settle_pending(error_code);
+            let settlement = settle_pending(error_code);
             // A delegated ACP worker refused at admission still owes its
-            // lead a settled assignment outcome.
-            if let Some(worker_scope) = attempt["config"]
-                .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
-            {
-                super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
-                    &ctx.client,
-                    ctx.owner_user_id,
-                    conversation_id,
-                    Some(attempt_id),
-                    worker_scope,
-                    "failed",
-                    "",
-                    Some(error_code),
-                    &ctx.data_root,
-                    None,
-                );
+            // lead a settled assignment outcome once the Turn is settled.
+            if settlement == JobSettlement::Completed {
+                if let Some(worker_scope) = attempt["config"]
+                    .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+                {
+                    super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
+                        &ctx.client,
+                        ctx.owner_user_id,
+                        conversation_id,
+                        Some(attempt_id),
+                        worker_scope,
+                        "failed",
+                        "",
+                        Some(error_code),
+                        &ctx.data_root,
+                        None,
+                    );
+                }
             }
-            return;
+            return settlement;
         }
         match failover {
             ExternalAdmissionFailover::Admitted => {}
@@ -1644,7 +1740,7 @@ fn execute_conversation_attempt(
                 external_runtime = false;
                 external_admission_failover = Some((model, trail));
             }
-            ExternalAdmissionFailover::Refused { .. } => return,
+            ExternalAdmissionFailover::Refused { .. } => return JobSettlement::AlreadyReleased,
         }
     }
 
@@ -1661,8 +1757,7 @@ fn execute_conversation_attempt(
         ) {
             Ok(budget) => Some(budget),
             Err(_) => {
-                settle_pending("automation_agent_budget_invalid");
-                return;
+                return settle_pending("automation_agent_budget_invalid");
             }
         }
     } else {
@@ -1676,8 +1771,7 @@ fn execute_conversation_attempt(
                     eprintln!(
                         "tofu-engine serve: automation skill input refused for {attempt_id}: {detail}"
                     );
-                    settle_pending("automation_agent_skill_input_invalid");
-                    return;
+                    return settle_pending("automation_agent_skill_input_invalid");
                 }
             }
         }
@@ -1690,8 +1784,7 @@ fn execute_conversation_attempt(
         && !staged_consultation
         && !staged_file_grant
     {
-        settle_pending(PROJECT_DISPATCH_RUNTIME_UNAVAILABLE);
-        return;
+        return settle_pending(PROJECT_DISPATCH_RUNTIME_UNAVAILABLE);
     }
 
     // Resolve owner-scoped authority gates once for this Turn; an unavailable
@@ -1716,40 +1809,78 @@ fn execute_conversation_attempt(
             if verify_worker_claim_state(&ctx.client, task_id, &claim, now_unix_ms())
                 .is_ok_and(|state| state["ok"] == true && worker_cancellation_requested(&state))
             {
-                settle_pending("user_abort");
-                return;
+                return settle_pending("user_abort");
             }
             if staged_consultation {
-                settle_pending(PROJECT_DISPATCH_RUNTIME_UNAVAILABLE);
-                return;
+                return settle_pending(PROJECT_DISPATCH_RUNTIME_UNAVAILABLE);
             }
             eprintln!(
-                "tofu-engine serve: start_attempt({attempt_id}) failed: {}",
-                err.message
+                "tofu-engine serve: start_attempt({attempt_id}) failed: {} ({})",
+                err.message, err.code
             );
-            finish_worker_job(
+            // Never permanently close the worker job while the Attempt/Turn is
+            // still live (`pending`/`running`) or unreadable — defer so recovery
+            // settles the Turn before closing the job.
+            let attempt_live_or_unknown =
+                read_attempt(&ctx.client, ctx.owner_user_id, attempt_id, false)
+                    .map(|doc| {
+                        matches!(
+                            doc.get("status").and_then(Value::as_str),
+                            Some("pending" | "running")
+                        )
+                    })
+                    .unwrap_or(true);
+            if err.transient || attempt_live_or_unknown {
+                ctx.registry.mark_deferred_attempt(attempt_id);
+                integration::defer_claimed_effect(ctx, &job, &claim);
+                return JobSettlement::Deferred;
+            }
+            if finish_worker_job(
                 &ctx.client,
                 task_id,
                 &claim,
                 "failed",
                 json!({"code": err.code, "detail": err.message}),
-            );
-            return;
+            )
+            .is_some()
+            {
+                return JobSettlement::Completed;
+            }
+            integration::defer_claimed_effect(ctx, &job, &claim);
+            return JobSettlement::Deferred;
         }
     };
     if started["entryRefused"] == "conversation_stop" {
-        settle_pending("user_abort");
-        return;
+        return settle_pending("user_abort");
     }
     if started.get("status").and_then(Value::as_str) != Some("running") {
-        finish_worker_job(
+        let attempt_live_or_unknown =
+            read_attempt(&ctx.client, ctx.owner_user_id, attempt_id, false)
+                .map(|doc| {
+                    matches!(
+                        doc.get("status").and_then(Value::as_str),
+                        Some("pending" | "running")
+                    )
+                })
+                .unwrap_or(true);
+        if attempt_live_or_unknown {
+            ctx.registry.mark_deferred_attempt(attempt_id);
+            integration::defer_claimed_effect(ctx, &job, &claim);
+            return JobSettlement::Deferred;
+        }
+        if finish_worker_job(
             &ctx.client,
             task_id,
             &claim,
             "failed",
             json!({"code": "attempt_start_refused"}),
-        );
-        return;
+        )
+        .is_some()
+        {
+            return JobSettlement::Completed;
+        }
+        integration::defer_claimed_effect(ctx, &job, &claim);
+        return JobSettlement::Deferred;
     }
 
     let attempt_started_instant = std::time::Instant::now();
@@ -1795,16 +1926,18 @@ fn execute_conversation_attempt(
             Ok(turn) if turn["laneId"] == "main" => Some(limits),
             Ok(_) => None,
             Err(error) => {
-                settle_attempt_refusal(
+                return settle_attempt_refusal(
                     ctx,
+                    Some(&job),
                     &identity,
                     &claim,
                     "error",
                     &error.code,
                     &error.message,
                     "execution_deadline_scope_unavailable",
-                );
-                return;
+                    true,
+                )
+                .settlement;
             }
         },
         None => None,
@@ -1826,46 +1959,52 @@ fn execute_conversation_attempt(
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    settle_attempt_refusal(
+                    return settle_attempt_refusal(
                         ctx,
+                        Some(&job),
                         &identity,
                         &claim,
                         "error",
                         &error.code,
                         &error.message,
                         "execution_budget_scope_unavailable",
-                    );
-                    return;
+                        true,
+                    )
+                    .settlement;
                 }
             }
         }
     }
     if inherited_limit && attempt["operation"] != "generate" {
         let reason = "execution_budget_resume_unavailable";
-        settle_attempt_refusal(
+        return settle_attempt_refusal(
             ctx,
+            Some(&job),
             &identity,
             &claim,
             "error",
             "budget_exceeded",
             reason,
             reason,
-        );
-        return;
+            true,
+        )
+        .settlement;
     }
     if let Some(reason) = limits.as_ref().and_then(|limits| {
         attended_limits::model_preflight_refusal(limits, now_unix_ms() as f64 / 1000.0)
     }) {
-        settle_attempt_refusal(
+        return settle_attempt_refusal(
             ctx,
+            Some(&job),
             &identity,
             &claim,
             "error",
             "budget_exceeded",
             reason,
             reason,
-        );
-        return;
+            true,
+        )
+        .settlement;
     }
     let tool_limit = limits.as_ref().and_then(|limits| limits.max_tool_calls);
     let deadline = limits
@@ -1875,16 +2014,18 @@ fn execute_conversation_attempt(
         .as_ref()
         .is_some_and(attended_deadline::Deadline::expired)
     {
-        settle_attempt_refusal(
+        return settle_attempt_refusal(
             ctx,
+            Some(&job),
             &identity,
             &claim,
             "error",
             "budget_exceeded",
             attended_deadline::EXCEEDED,
             attended_deadline::EXCEEDED,
-        );
-        return;
+            true,
+        )
+        .settlement;
     }
 
     let mut attempt_config = attempt
@@ -1928,16 +2069,18 @@ fn execute_conversation_attempt(
     ) {
         Ok(tenant) => tenant,
         Err(detail) => {
-            settle_attempt_refusal(
+            return settle_attempt_refusal(
                 ctx,
+                Some(&job),
                 &identity,
                 &claim,
                 "error",
                 "attempt_tenant_mismatch",
                 &detail,
                 "attempt_tenant_mismatch",
-            );
-            return;
+                true,
+            )
+            .settlement;
         }
     };
     let consultation = if staged_consultation {
@@ -1949,16 +2092,18 @@ fn execute_conversation_attempt(
             task_id,
             &claim,
         ) else {
-            settle_attempt_refusal(
+            return settle_attempt_refusal(
                 ctx,
+                Some(&job),
                 &identity,
                 &claim,
                 "error",
                 "project_model_reservation_missing",
                 "Project model reservation missing",
                 "project_model_reservation_missing",
-            );
-            return;
+                true,
+            )
+            .settlement;
         };
         attempt_config = serde_json::Map::from_iter([
             ("model".to_owned(), attempt["config"]["model"].clone()),
@@ -1985,16 +2130,18 @@ fn execute_conversation_attempt(
     {
         Some(m) => m.to_owned(),
         None => {
-            settle_attempt_refusal(
+            return settle_attempt_refusal(
                 ctx,
+                Some(&job),
                 &identity,
                 &claim,
                 "error",
                 "missing_model",
                 "Turn attempt config is missing a model",
                 "missing_model",
-            );
-            return;
+                true,
+            )
+            .settlement;
         }
     };
     let fallback_disabled = attempt_config
@@ -2050,18 +2197,26 @@ fn execute_conversation_attempt(
         pid: None,
     }) {
         Ok(guard) => guard,
+        Err(err) if err == crate::engine::resident::REFUSED_BY_PLANNED_RESTART => {
+            eprintln!("tofu-engine serve: deferring {task_id} during planned restart quiesce");
+            ctx.registry.mark_deferred_attempt(attempt_id);
+            integration::defer_claimed_effect(ctx, &job, &claim);
+            return JobSettlement::Deferred;
+        }
         Err(err) => {
             eprintln!("tofu-engine serve: registry.register({task_id}) failed: {err}");
-            settle_attempt_refusal(
+            return settle_attempt_refusal(
                 ctx,
+                Some(&job),
                 &identity,
                 &claim,
                 "error",
                 "active_turn_registration_failed",
                 err,
                 "active_turn_registration_failed",
-            );
-            return;
+                true,
+            )
+            .settlement;
         }
     };
     if ctx.shutdown.load(Ordering::SeqCst) && !ctx.registry.is_quiescing() {
@@ -2090,7 +2245,11 @@ fn execute_conversation_attempt(
         ) {
             Ok(antigravity::ExternalRunOutcome::Settled(status, error, content)) => {
                 ctx.registry.set_status(task_id, status);
-                finish_worker_job(&ctx.client, task_id, &claim, status, error.clone());
+                if finish_worker_job(&ctx.client, task_id, &claim, status, error.clone()).is_none()
+                {
+                    integration::defer_claimed_effect(ctx, &job, &claim);
+                    return JobSettlement::Deferred;
+                }
                 // Delegated ACP workers wake their lead exactly like native
                 // workers: settle the assignment record and enqueue the
                 // parent completion notice under the same scope.
@@ -2168,7 +2327,7 @@ fn execute_conversation_attempt(
                     );
                 }
                 drain_next_queued_turn(ctx, conversation_id, &attempt_config);
-                return;
+                return JobSettlement::Completed;
             }
             Ok(antigravity::ExternalRunOutcome::FallbackToNative {
                 native_model,
@@ -2197,7 +2356,7 @@ fn execute_conversation_attempt(
                 );
                 ctx.registry.mark_deferred_attempt(attempt_id);
                 integration::defer_claimed_effect(ctx, &job, &claim);
-                return;
+                return JobSettlement::Deferred;
             }
         }
     }
@@ -2205,14 +2364,14 @@ fn execute_conversation_attempt(
         match project_file_worker::FileWorker::bind(ctx, &identity, &claim, &attempt["config"]) {
             Ok(worker) => Some(worker),
             Err(error) => {
-                settle_checkpoint_refusal(
+                return settle_checkpoint_refusal(
                     ctx,
+                    Some(&job),
                     &identity,
                     &claim,
                     "project_file_workspace_unavailable",
                     &error,
                 );
-                return;
             }
         }
     } else {
@@ -2237,41 +2396,40 @@ fn execute_conversation_attempt(
                         .any(|tool| tool.effect_state == "unknown")
                     || checkpoint.attempt_tool_rounds != checkpoint.settled_tools.len() =>
             {
-                settle_checkpoint_refusal(
+                return settle_checkpoint_refusal(
                     ctx,
+                    Some(&job),
                     &identity,
                     &claim,
                     "checkpoint_tool_effect_unconfirmed",
                     "The source Attempt has a tool call without a confirmed result.",
                 );
-                return;
             }
             Some(Ok(checkpoint)) => match attended_recovery_usage(checkpoint) {
                 Some(usage) => usage,
                 None => {
-                    settle_checkpoint_refusal(
+                    return settle_checkpoint_refusal(
                         ctx,
+                        Some(&job),
                         &identity,
                         &claim,
                         "checkpoint_usage_unconfirmed",
                         "The source Attempt has no complete record of its model usage.",
                     );
-                    return;
                 }
             },
             Some(Err((code, detail))) => {
-                settle_checkpoint_refusal(ctx, &identity, &claim, code, detail);
-                return;
+                return settle_checkpoint_refusal(ctx, Some(&job), &identity, &claim, code, detail);
             }
             None => {
-                settle_checkpoint_refusal(
+                return settle_checkpoint_refusal(
                     ctx,
+                    Some(&job),
                     &identity,
                     &claim,
                     "checkpoint_source_missing",
                     "The accepted Continue has no source Attempt.",
                 );
-                return;
             }
         }
     } else {
@@ -2744,28 +2902,32 @@ fn execute_conversation_attempt(
         match super::super::client_tool_handoff::ClientTool::prepare(specs, &builtins) {
             Ok(tools) if tools.is_empty() || conversation_input_allowed => client_tools = tools,
             Ok(_) => {
-                settle_attempt_refusal(
+                return settle_attempt_refusal(
                     ctx,
+                    Some(&job),
                     &identity,
                     &claim,
                     "error",
                     "client_tools_forbidden",
                     "Delegated tasks cannot use client tools.",
                     "client_tools_forbidden",
-                );
-                return;
+                    true,
+                )
+                .settlement;
             }
             Err(detail) => {
-                settle_attempt_refusal(
+                return settle_attempt_refusal(
                     ctx,
+                    Some(&job),
                     &identity,
                     &claim,
                     "error",
                     "client_tools_invalid",
                     &detail,
                     "client_tools_invalid",
-                );
-                return;
+                    true,
+                )
+                .settlement;
             }
         }
     }
@@ -3144,14 +3306,14 @@ fn execute_conversation_attempt(
             match automation::McpReadScope::load(ctx, &job, &attempt["config"], budget, &cancel) {
                 Ok(scope) => scope,
                 Err(detail) => {
-                    settle_checkpoint_refusal(
+                    return settle_checkpoint_refusal(
                         ctx,
+                        Some(&job),
                         &identity,
                         &claim,
                         "automation_agent_mcp_unavailable",
                         &detail,
                     );
-                    return;
                 }
             }
         }
@@ -3195,16 +3357,18 @@ fn execute_conversation_attempt(
                     "tofu-engine serve: event=workspace.unavailable conv={conversation_id} attempt={attempt_id} workspace={} detail={detail}",
                     workspace_preview.display()
                 );
-                settle_attempt_refusal(
+                return settle_attempt_refusal(
                     ctx,
+                    Some(&job),
                     &identity,
                     &claim,
                     "error",
                     "workspace_unavailable",
                     &detail,
                     "workspace_unavailable",
-                );
-                return;
+                    true,
+                )
+                .settlement;
             }
         }
     }
@@ -3435,16 +3599,18 @@ fn execute_conversation_attempt(
         }
     }
     if cancel.reason().as_deref() == Some(attended_deadline::EXCEEDED) {
-        settle_attempt_refusal(
+        return settle_attempt_refusal(
             ctx,
+            Some(&job),
             &identity,
             &claim,
             "error",
             "budget_exceeded",
             attended_deadline::EXCEEDED,
             attended_deadline::EXCEEDED,
-        );
-        return;
+            true,
+        )
+        .settlement;
     }
     if let Some(limit) = tool_limit {
         if let Some(specs) = attempt_config
@@ -3575,25 +3741,27 @@ fn execute_conversation_attempt(
         Err(detail) => {
             eprintln!("tofu-engine serve: provider config failed for {attempt_id}: {detail}");
             if attended_checkpoint {
-                settle_checkpoint_refusal(
+                return settle_checkpoint_refusal(
                     ctx,
+                    Some(&job),
                     &identity,
                     &claim,
                     "provider_config_invalid",
                     &detail,
                 );
-                return;
             }
-            settle_attempt_refusal(
+            return settle_attempt_refusal(
                 ctx,
+                Some(&job),
                 &identity,
                 &claim,
                 "error",
                 "provider_config_invalid",
                 &detail,
                 "provider_config_invalid",
-            );
-            return;
+                true,
+            )
+            .settlement;
         }
     };
     if let Some(ref sf) = route_context.startup_failover {
@@ -5414,14 +5582,21 @@ fn execute_conversation_attempt(
                 ctx.registry.set_status(task_id, "deferred");
                 ctx.registry.mark_deferred_attempt(attempt_id);
                 integration::defer_claimed_effect(ctx, &job, &claim);
-                return;
+                return JobSettlement::Deferred;
             }
-            let cancelled = (cancel.is_cancelled()
-                && cancel.reason().as_deref() != Some(attended_deadline::EXCEEDED))
-                || session_outcome.finish_reason.as_deref() == Some("aborted");
+            let stop_is_failure = session_outcome.kind
+                == super::super::settlement::TerminalKind::Error
+                || cancel.reason().as_deref().is_some_and(|reason| {
+                    reason == attended_deadline::EXCEEDED
+                        || super::super::abort::stop_verdict(reason).status
+                            == super::super::abort::TurnStatus::Failed
+                });
+            let cancelled = !stop_is_failure
+                && (cancel.is_cancelled()
+                    || session_outcome.finish_reason.as_deref() == Some("aborted"));
             let mut terminal_status = if cancelled {
                 "cancelled"
-            } else if session_outcome.error_kind.is_some() {
+            } else if stop_is_failure || session_outcome.error_kind.is_some() {
                 "failed"
             } else {
                 "succeeded"
@@ -5578,15 +5753,14 @@ fn execute_conversation_attempt(
                             "tofu-engine serve: could not checkpoint project file work {task_id}: {error}"
                         );
                         integration::defer_claimed_effect(ctx, &job, &claim);
-                        return;
+                        return JobSettlement::Deferred;
                     }
                 }
             }
             let closed_job = if cancel.reason().as_deref() == Some(attended_deadline::EXCEEDED)
                 || session_outcome.error_kind.as_deref() == Some("budget_exceeded")
             {
-                finish_budget_worker_job(ctx, task_id, &claim, terminal_status, error_obj.clone());
-                None
+                finish_budget_worker_job(ctx, task_id, &claim, terminal_status, error_obj.clone())
             } else {
                 finish_worker_job(
                     &ctx.client,
@@ -5596,21 +5770,25 @@ fn execute_conversation_attempt(
                     error_obj.clone(),
                 )
             };
+            if closed_job.is_none() {
+                eprintln!(
+                    "tofu-engine serve: worker_job.complete({task_id}) unacknowledged after terminal commit; deferring claim and withholding successor dispatch"
+                );
+                integration::defer_claimed_effect(ctx, &job, &claim);
+                return JobSettlement::Deferred;
+            }
             if let Some(marker) = scheduled_retirement {
                 marker.retire(&ctx.client);
             }
             // Planned-restart seamless continuation (`docs/PROJECT_COORDINATION.md`
-            // "Restart-paused Worker continuation"): when a supervisor replaces this
-            // quiesced process, hand off eligible in-flight Workers / non-attended
-            // Turns via a storage-issued successor attempt so the replacement
-            // `tofu-engine` resumes them automatically from checkpoint instead of
-            // stranding them in `stalled` and falsely notifying parent Leads with
-            // `status=cancelled`.
+            // "Restart-paused Worker continuation"): fail closed on `closed_job`
+            // so a user-stopped or unacknowledged close can never spawn a successor.
+            let uncancelled_close = closed_job
+                .as_ref()
+                .is_some_and(|closed| !worker_cancellation_requested(closed));
             let planned_restart_outcome = if cancel.reason().as_deref()
                 == Some(crate::engine::abort::PLANNED_RESTART)
-                && closed_job
-                    .as_ref()
-                    .is_none_or(|closed| !worker_cancellation_requested(closed))
+                && uncancelled_close
             {
                 super::bootstrap_turn::dispatch_or_reconcile_restart_successor(
                     ctx,
@@ -5626,9 +5804,7 @@ fn execute_conversation_attempt(
                     session_outcome.error_kind.as_deref(),
                     Some("quota" | "ratelimit")
                 )
-                && closed_job
-                    .as_ref()
-                    .is_none_or(|closed| !worker_cancellation_requested(closed))
+                && uncancelled_close
             {
                 let now_ms = now_unix_ms();
                 let auth = ctx.circuit_breaker.authority();
@@ -5802,8 +5978,21 @@ fn execute_conversation_attempt(
         }
         Err((code, detail)) => {
             eprintln!("tofu-engine serve: attempt {attempt_id} refused/failed: {code}: {detail}");
-            ctx.registry.set_status(task_id, "failed");
-            settle_attempt_refusal(ctx, &identity, &claim, "error", &code, &detail, &code);
+            let refusal = settle_attempt_refusal(
+                ctx,
+                Some(&job),
+                &identity,
+                &claim,
+                "error",
+                &code,
+                &detail,
+                &code,
+                false,
+            );
+            if !refusal.settled_terminally {
+                return refusal.settlement;
+            }
+            ctx.registry.set_status(task_id, refusal.terminal_status);
             if let Some(worker_scope) = attempt_config
                 .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
             {
@@ -5813,7 +6002,11 @@ fn execute_conversation_attempt(
                     conversation_id,
                     Some(attempt_id),
                     worker_scope,
-                    "failed",
+                    if refusal.terminal_status == "cancelled" {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    },
                     "",
                     Some(&detail),
                     &ctx.data_root,
@@ -5827,12 +6020,12 @@ fn execute_conversation_attempt(
                 attempt_id,
                 session_role,
                 &attempt_config,
-                "failed",
+                refusal.terminal_status,
                 "",
                 Some(&detail),
                 None,
             );
-            if !conversation_id.is_empty() {
+            if !conversation_id.is_empty() && refusal.terminal_status == "failed" {
                 let _ = super::super::tools::conversation_supervision::dispatch_conversation_watch_transition(
                     &ctx.client,
                     ctx.owner_user_id,
@@ -5939,6 +6132,7 @@ fn execute_conversation_attempt(
             }
         }
     }
+    JobSettlement::Completed
 }
 
 /// Typed failure for a writable DAG worker checkpoint that could not be
@@ -8067,6 +8261,12 @@ pub(super) fn sweep_idle_queues_and_dispatchables(ctx: &ServeContext) -> usize {
     }
 
     // Build busy set once (O(active_jobs)) so active conversations incur zero queue writes.
+    // Fail closed if `worker_job.active.list` is unavailable: never drain queues
+    // or inject inbox wakes without authoritative visibility into active jobs.
+    let active_jobs = match list_active_conversation_job_ids(&ctx.client, ctx.owner_user_id) {
+        Ok(ids) => ids,
+        Err(_) => return dispatched,
+    };
     let mut busy_convs: HashSet<String> = ctx
         .registry
         .list_owned(ctx.owner_user_id)
@@ -8078,28 +8278,7 @@ pub(super) fn sweep_idle_queues_and_dispatchables(ctx: &ServeContext) -> usize {
                 .map(str::to_owned)
         })
         .collect();
-    if let Ok(Value::Array(active_jobs)) = ctx.client.query(
-        "worker_job.active.list",
-        json!({
-            "user_id": ctx.owner_user_id,
-            "task_kinds": [CONVERSATION_JOB_KIND, PLANNER_JOB_KIND],
-        })
-        .as_object(),
-        None,
-        None,
-    ) {
-        for row in active_jobs {
-            if let Some(cid) = row
-                .get("conversationId")
-                .or_else(|| row.get("convId"))
-                .or_else(|| row.pointer("/payload/conversationId"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                busy_convs.insert(cid.to_owned());
-            }
-        }
-    }
+    busy_convs.extend(active_jobs);
 
     // Ensure idle Leads with unread `lead.inbox.v1` items get ONE coalesced
     // dirty-bit wake and are included in this sweep's drain pass.
@@ -8154,15 +8333,6 @@ pub(super) fn sweep_idle_queues_and_dispatchables(ctx: &ServeContext) -> usize {
     dispatched
 }
 
-pub(super) fn interruptible_sleep(wait_state: &(Mutex<bool>, Condvar), duration: Duration) {
-    let (lock, cv) = wait_state;
-    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if *guard {
-        return;
-    }
-    let _ = cv.wait_timeout(guard, duration);
-}
-
 fn should_adopt_unattended_checkpoint(attempt: &Value, has_resume_source: bool) -> bool {
     has_resume_source
         && !matches!(
@@ -8190,70 +8360,128 @@ fn refusal_resume_options(cause: &str, code: &str) -> Value {
     }
 }
 
+struct RefusalSettlementOutcome {
+    settlement: JobSettlement,
+    settled_terminally: bool,
+    terminal_status: &'static str,
+}
+
 fn settle_checkpoint_refusal(
     ctx: &ServeContext,
+    job: Option<&Value>,
     identity: &StorageIdentity,
     claim: &WorkerClaim,
     code: &str,
     detail: &str,
-) {
+) -> JobSettlement {
     settle_attempt_refusal(
         ctx,
+        job,
         identity,
         claim,
         "checkpoint_refused",
         code,
         detail,
         "checkpoint_refused",
-    );
+        true,
+    )
+    .settlement
 }
 
+#[allow(clippy::too_many_arguments)]
 fn settle_attempt_refusal(
     ctx: &ServeContext,
+    job: Option<&Value>,
     identity: &StorageIdentity,
     claim: &WorkerClaim,
     finish_reason: &str,
     code: &str,
     detail: &str,
     cause: &str,
-) {
+    run_post_settlement: bool,
+) -> RefusalSettlementOutcome {
     let command_prefix = if cause == "checkpoint_refused" {
         "checkpoint-refused"
     } else {
         cause
     };
-    let settled = (|| {
-        let turn = read_turn_record(
-            &ctx.client,
-            identity.owner_user_id,
-            &identity.conversation_id,
-            &identity.turn_id,
-        )
-        .ok()?;
+    let turn_result = read_turn_record(
+        &ctx.client,
+        identity.owner_user_id,
+        &identity.conversation_id,
+        &identity.turn_id,
+    );
+    if let Ok(ref turn) = turn_result {
+        if turn["currentAttemptId"] == identity.attempt_id && turn["status"] == "pending" {
+            let settlement = super::bootstrap_turn::settle_pending_interruption_for_job(
+                ctx, job, claim, identity, cause,
+            );
+            let settled_terminally = settlement == JobSettlement::Completed;
+            if settled_terminally && run_post_settlement {
+                if let Ok(att) = read_attempt(
+                    &ctx.client,
+                    identity.owner_user_id,
+                    &identity.attempt_id,
+                    true,
+                ) {
+                    if let Some(worker_scope) = att.pointer("/config").and_then(|c| {
+                        c.get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+                    }) {
+                        super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
+                            &ctx.client,
+                            identity.owner_user_id,
+                            &identity.conversation_id,
+                            Some(&identity.attempt_id),
+                            worker_scope,
+                            "cancelled",
+                            "",
+                            Some(code),
+                            &ctx.data_root,
+                            None,
+                        );
+                    }
+                }
+                drain_next_queued_turn(ctx, &identity.conversation_id, &Map::new());
+            }
+            return RefusalSettlementOutcome {
+                settlement,
+                settled_terminally,
+                terminal_status: "cancelled",
+            };
+        }
+    }
+
+    let settled = (|| -> Option<(&'static str, Value)> {
+        let turn = turn_result.as_ref().ok()?;
         if turn["currentAttemptId"] != identity.attempt_id || turn["status"] != "running" {
             return None;
         }
         let revision = turn["projectionRevision"].as_u64()?;
+        let next_seq = next_task_event_sequence(&ctx.client, &identity.task_id).ok()?;
         let claim_state =
             verify_worker_claim_state(&ctx.client, &identity.task_id, claim, now_unix_ms()).ok()?;
         if claim_state["ok"] != true {
             return None;
         }
+        let token_str = claim.fencing_token.to_string();
         if worker_cancellation_requested(&claim_state) {
             let projection = turn["projection"].as_object()?.clone();
+            let stop_cmd_id = bounded_receipt_command_id(
+                "stop-checkpoint",
+                identity.owner_user_id,
+                format!("stop-checkpoint:{}:{token_str}", identity.attempt_id),
+                &[&identity.attempt_id, &token_str],
+            );
             let response = retire_attempt_interrupted(
                 &ctx.client,
                 identity,
                 revision,
                 projection,
-                1,
+                u64::try_from(next_seq).ok()?,
                 "user_abort",
                 now_unix_ms(),
                 Some(claim),
-                &format!(
-                    "stop-checkpoint:{}:{}",
-                    identity.attempt_id, claim.fencing_token
-                ),
+                &stop_cmd_id,
             )
             .ok()?;
             return (response["applied"] == true)
@@ -8279,8 +8507,11 @@ fn settle_attempt_refusal(
             "message": error_message,
             "detail": redacted_detail,
         });
-        let mut events =
-            super::super::events::Emitter::new(&identity.task_id, &identity.attempt_id);
+        let mut events = super::super::events::Emitter::starting_at(
+            &identity.task_id,
+            &identity.attempt_id,
+            next_seq,
+        );
         let terminal_event = events
             .emit(
                 "done",
@@ -8294,21 +8525,24 @@ fn settle_attempt_refusal(
             "attempt_id":identity.attempt_id,"task_id":identity.task_id,"user_id":identity.owner_user_id,
             "worker_claim":claim.to_json(),"terminal":true,"status":"failed",
             "event_type":"terminal_settlement","error":error,
-            "task_event":{"task_id":identity.task_id,"sequence":1,"user_id":identity.owner_user_id,
+            "task_event":{"task_id":identity.task_id,"sequence":next_seq,"user_id":identity.owner_user_id,
                 "event":terminal_event},
             "settlement":{"outcome":"failed","cause":cause,"error":error,
                 "resumeOptions":refusal_resume_options(cause, code)},
             "projection_patch":{"version":1,"baseRevision":revision,"targetRevision":revision.checked_add(1)?,
                 "operations":[{"op":"set","path":[],"value":turn["projection"]}]},
         });
+        let record_cmd_id = bounded_receipt_command_id(
+            command_prefix,
+            identity.owner_user_id,
+            format!("{command_prefix}:{}:{token_str}", identity.attempt_id),
+            &[&identity.attempt_id, &token_str],
+        );
         ctx.client
             .command(
                 "turn.event.record",
                 payload.as_object(),
-                Some(&format!(
-                    "{command_prefix}:{}:{}",
-                    identity.attempt_id, claim.fencing_token
-                )),
+                Some(&record_cmd_id),
                 None,
             )
             .ok()
@@ -8321,51 +8555,115 @@ fn settle_attempt_refusal(
             identity.attempt_id
         );
         ctx.registry.set_status(&identity.task_id, status);
-        if code == "budget_exceeded" {
-            finish_budget_worker_job(ctx, &identity.task_id, claim, status, error);
+        let closed = if code == "budget_exceeded" {
+            finish_budget_worker_job(ctx, &identity.task_id, claim, status, error)
         } else {
-            finish_worker_job(&ctx.client, &identity.task_id, claim, status, error);
-        }
-        if let Ok(att) = read_attempt(
-            &ctx.client,
-            identity.owner_user_id,
-            &identity.attempt_id,
-            true,
-        ) {
-            if let Some(worker_scope) = att.pointer("/config").and_then(|c| {
-                c.get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
-            }) {
-                super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
-                    &ctx.client,
-                    identity.owner_user_id,
-                    &identity.conversation_id,
-                    Some(&identity.attempt_id),
-                    worker_scope,
-                    if status == "cancelled" {
-                        "cancelled"
-                    } else {
-                        "failed"
-                    },
-                    "",
-                    Some(code),
-                    &ctx.data_root,
-                    None,
-                );
+            finish_worker_job(&ctx.client, &identity.task_id, claim, status, error)
+        };
+        let settlement = if closed.is_some() {
+            JobSettlement::Completed
+        } else if let Some(job) = job {
+            integration::defer_claimed_effect(ctx, job, claim);
+            JobSettlement::Deferred
+        } else {
+            JobSettlement::AlreadyReleased
+        };
+        if run_post_settlement {
+            if let Ok(att) = read_attempt(
+                &ctx.client,
+                identity.owner_user_id,
+                &identity.attempt_id,
+                true,
+            ) {
+                if let Some(worker_scope) = att.pointer("/config").and_then(|c| {
+                    c.get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+                }) {
+                    super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
+                        &ctx.client,
+                        identity.owner_user_id,
+                        &identity.conversation_id,
+                        Some(&identity.attempt_id),
+                        worker_scope,
+                        if status == "cancelled" {
+                            "cancelled"
+                        } else {
+                            "failed"
+                        },
+                        "",
+                        Some(code),
+                        &ctx.data_root,
+                        None,
+                    );
+                }
             }
+            drain_next_queued_turn(ctx, &identity.conversation_id, &Map::new());
         }
-        drain_next_queued_turn(ctx, &identity.conversation_id, &Map::new());
+        RefusalSettlementOutcome {
+            settlement,
+            settled_terminally: true,
+            terminal_status: status,
+        }
     } else {
         eprintln!(
             "tofu-engine serve: {cause} refusal could not settle {}",
             identity.attempt_id
         );
-        finish_worker_job(
+        // Never mark the worker job `failed` while the Turn/Attempt is still
+        // live (`pending`/`running`) or unreadable — defer via
+        // `integration::defer_claimed_effect` so recovery settles the Turn
+        // before closing the job.
+        let turn_proven_non_live = read_turn_record(
             &ctx.client,
-            &identity.task_id,
-            claim,
-            "failed",
-            json!({"code": code, "detail": detail}),
-        );
+            identity.owner_user_id,
+            &identity.conversation_id,
+            &identity.turn_id,
+        )
+        .ok()
+        .is_some_and(|turn| {
+            turn["currentAttemptId"] != identity.attempt_id
+                || matches!(
+                    turn["status"].as_str(),
+                    Some("completed" | "truncated" | "failed" | "interrupted" | "cancelled")
+                )
+        });
+        if turn_proven_non_live {
+            let closed = finish_worker_job(
+                &ctx.client,
+                &identity.task_id,
+                claim,
+                "failed",
+                json!({"code": code, "detail": detail}),
+            );
+            let settlement = if closed.is_some() {
+                JobSettlement::Completed
+            } else if let Some(job) = job {
+                integration::defer_claimed_effect(ctx, job, claim);
+                JobSettlement::Deferred
+            } else {
+                JobSettlement::AlreadyReleased
+            };
+            RefusalSettlementOutcome {
+                settlement,
+                settled_terminally: false,
+                terminal_status: "failed",
+            }
+        } else {
+            ctx.registry.mark_deferred_attempt(&identity.attempt_id);
+            if let Some(job) = job {
+                integration::defer_claimed_effect(ctx, job, claim);
+                RefusalSettlementOutcome {
+                    settlement: JobSettlement::Deferred,
+                    settled_terminally: false,
+                    terminal_status: "deferred",
+                }
+            } else {
+                RefusalSettlementOutcome {
+                    settlement: JobSettlement::AlreadyReleased,
+                    settled_terminally: false,
+                    terminal_status: "deferred",
+                }
+            }
+        }
     }
 }
 
@@ -8375,12 +8673,12 @@ fn finish_budget_worker_job(
     claim: &WorkerClaim,
     status: &str,
     error: Value,
-) {
-    if let Some(closed) = finish_worker_job(&ctx.client, task, claim, status, error) {
-        if closed["status"].as_str() == Some("cancelled") && status != "cancelled" {
-            ctx.registry.set_status(task, "cancelled");
-        }
+) -> Option<Value> {
+    let closed = finish_worker_job(&ctx.client, task, claim, status, error)?;
+    if closed["status"].as_str() == Some("cancelled") && status != "cancelled" {
+        ctx.registry.set_status(task, "cancelled");
     }
+    Some(closed)
 }
 
 pub(super) fn propagate_cancel_hints(
@@ -10147,7 +10445,8 @@ pub(super) mod settlement_and_queue_tests {
             &turn_id2,
             &attempt_id2,
             false,
-        ));
+        )
+        .is_some());
         let job2_after = client
             .query(
                 "worker_job.get",
@@ -11541,337 +11840,8 @@ mod restart_successor_worker_action_tests {
 }
 
 #[cfg(all(test, unix))]
-mod dag_worker_checkpoint_tests {
-    use super::{persist_dag_worker_checkpoint, DagWorkerCheckpointError};
-    use crate::engine::serve::bootstrap_turn::mock_storage_tests::{MockReply, MockStorage};
-    use serde_json::{json, Map, Value};
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    const OWNER: u64 = 7;
-    const CONVERSATION_ID: &str = "conv-dag-checkpoint";
-    const TURN_ID: &str = "turn-dag-checkpoint";
-    const ATTEMPT_ID: &str = "att-dag-checkpoint";
-
-    struct Checkout {
-        root: PathBuf,
-        repo: PathBuf,
-        base: String,
-    }
-
-    impl Drop for Checkout {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
-
-    fn git(dir: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .expect("run git");
-        assert!(
-            output.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).trim().to_owned()
-    }
-
-    fn init_checkout(tag: &str) -> Checkout {
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "tofu-dag-checkpoint-{tag}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let repo = root.join("repo");
-        std::fs::create_dir_all(repo.join("src")).expect("create repo dirs");
-        git(&repo, &["init", "-q"]);
-        git(&repo, &["config", "user.email", "test@example.test"]);
-        git(&repo, &["config", "user.name", "Test"]);
-        std::fs::write(repo.join("README.md"), "# repo\n").expect("write readme");
-        std::fs::write(repo.join("src/a.txt"), "base\n").expect("write scoped file");
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-q", "-m", "base"]);
-        let base = git(&repo, &["rev-parse", "HEAD"]);
-        std::fs::write(repo.join("src/a.txt"), "changed\n").expect("modify scoped file");
-        Checkout { root, repo, base }
-    }
-
-    fn attempt_config(checkout: &Checkout) -> Map<String, Value> {
-        json!({
-            "workspace": checkout.repo.to_string_lossy(),
-            "dagWorktreeBase": checkout.base,
-            "writeScopes": ["src"],
-            "dagNodeId": "node-1",
-            "dagRevision": 5,
-        })
-        .as_object()
-        .cloned()
-        .expect("attempt config object")
-    }
-
-    fn turn_doc(projection_revision: u64) -> Value {
-        json!({
-            "turnId": TURN_ID,
-            "conversationId": CONVERSATION_ID,
-            "status": "completed",
-            "projectionRevision": projection_revision,
-            "projection": {
-                "content": "done",
-                "toolRounds": [],
-            },
-        })
-    }
-
-    #[test]
-    fn dag_worker_checkpoint_record_get_failure_returns_error() {
-        let checkout = init_checkout("record-get-fail");
-        let mock = MockStorage::start("dg-record-get-fail", |req, _idx| {
-            match req.operation.as_str() {
-                "turn.get" => MockReply::Ok(turn_doc(3)),
-                "turn.projection.update" => MockReply::Ok(json!({})),
-                "record.get" => MockReply::Err("database_forbidden", "record.get refused"),
-                "record.put" => MockReply::Ok(json!({"version": 1})),
-                other => panic!("unexpected storage operation: {other}"),
-            }
-        });
-        let result = persist_dag_worker_checkpoint(
-            mock.ctx(),
-            CONVERSATION_ID,
-            TURN_ID,
-            ATTEMPT_ID,
-            &attempt_config(&checkout),
-        );
-        assert!(
-            matches!(result, Err(DagWorkerCheckpointError::ReceiptRead(_))),
-            "record.get failure must return ReceiptRead, got {result:?}"
-        );
-    }
-
-    #[test]
-    fn dag_worker_checkpoint_record_put_failure_returns_error() {
-        let checkout = init_checkout("record-put-fail");
-        let mock = MockStorage::start("dg-record-put-fail", |req, _idx| {
-            match req.operation.as_str() {
-                "turn.get" => MockReply::Ok(turn_doc(3)),
-                "turn.projection.update" => MockReply::Ok(json!({})),
-                "record.get" => MockReply::Ok(json!({"version": 2})),
-                "record.put" => MockReply::Err("database_forbidden", "record.put refused"),
-                other => panic!("unexpected storage operation: {other}"),
-            }
-        });
-        let result = persist_dag_worker_checkpoint(
-            mock.ctx(),
-            CONVERSATION_ID,
-            TURN_ID,
-            ATTEMPT_ID,
-            &attempt_config(&checkout),
-        );
-        assert!(
-            matches!(result, Err(DagWorkerCheckpointError::ReceiptPersist(_))),
-            "record.put failure must return ReceiptPersist, got {result:?}"
-        );
-    }
-
-    #[test]
-    fn dag_worker_checkpoint_projection_update_failure_returns_error() {
-        let checkout = init_checkout("projection-fail");
-        let mock = MockStorage::start("dg-projection-fail", |req, _idx| {
-            match req.operation.as_str() {
-                "turn.get" => MockReply::Ok(turn_doc(3)),
-                "turn.projection.update" => {
-                    MockReply::Err("database_forbidden", "turn.projection.update refused")
-                }
-                "record.get" => MockReply::Ok(json!({"version": 0})),
-                "record.put" => MockReply::Ok(json!({"version": 1})),
-                other => panic!("unexpected storage operation: {other}"),
-            }
-        });
-        let result = persist_dag_worker_checkpoint(
-            mock.ctx(),
-            CONVERSATION_ID,
-            TURN_ID,
-            ATTEMPT_ID,
-            &attempt_config(&checkout),
-        );
-        assert!(
-            matches!(result, Err(DagWorkerCheckpointError::ProjectionPersist(_))),
-            "turn.projection.update failure must return ProjectionPersist, got {result:?}"
-        );
-        assert!(
-            mock.calls("record.put").is_empty(),
-            "receipt must not be claimed after projection persistence failed"
-        );
-    }
-
-    #[test]
-    fn dag_worker_checkpoint_success_persists_projection_and_receipt() {
-        let checkout = init_checkout("success");
-        let mock = MockStorage::start("dg-success", |req, _idx| match req.operation.as_str() {
-            "turn.get" => MockReply::Ok(turn_doc(7)),
-            "turn.projection.update" => {
-                MockReply::Ok(json!({"turn": turn_doc(8), "conversationRevision": 1}))
-            }
-            "record.get" => MockReply::Ok(json!({"version": 4, "value": {"checkpointSha": "old"}})),
-            "record.put" => MockReply::Ok(json!({"version": 5})),
-            other => panic!("unexpected storage operation: {other}"),
-        });
-        let checkpoint_sha = persist_dag_worker_checkpoint(
-            mock.ctx(),
-            CONVERSATION_ID,
-            TURN_ID,
-            ATTEMPT_ID,
-            &attempt_config(&checkout),
-        )
-        .expect("checkpoint persistence succeeds");
-        assert_eq!(checkpoint_sha.len(), 40);
-        assert!(checkpoint_sha.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert_ne!(checkpoint_sha, checkout.base);
-
-        let updates = mock.calls("turn.projection.update");
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].payload["expected_projection_revision"], json!(7));
-        assert_eq!(
-            updates[0].payload["projection"]["checkpointSha"],
-            json!(checkpoint_sha)
-        );
-        assert_eq!(updates[0].payload["projection"]["content"], json!("done"));
-        assert_eq!(updates[0].payload["preserve_activity"], Value::Bool(true));
-
-        let puts = mock.calls("record.put");
-        assert_eq!(puts.len(), 1);
-        assert_eq!(
-            puts[0].payload["namespace"],
-            json!("dag.worker_checkpoint.v1")
-        );
-        assert_eq!(
-            puts[0].payload["key"],
-            json!(format!("u{OWNER}:{CONVERSATION_ID}"))
-        );
-        assert_eq!(puts[0].payload["expected_version"], json!(4));
-        assert_eq!(
-            puts[0].payload["value"]["checkpointSha"],
-            json!(checkpoint_sha)
-        );
-        assert_eq!(puts[0].payload["value"]["turnId"], json!(TURN_ID));
-        assert_eq!(puts[0].payload["value"]["attemptId"], json!(ATTEMPT_ID));
-        assert_eq!(puts[0].payload["value"]["nodeId"], json!("node-1"));
-        assert_eq!(puts[0].payload["value"]["dagRevision"], json!(5));
-        assert_eq!(puts[0].payload["value"]["baseSha"], json!(checkout.base));
-        assert_eq!(
-            puts[0].payload["value"]["workspace"],
-            json!(checkout.repo.to_string_lossy())
-        );
-        let command_id = puts[0].command_id.as_deref().expect("receipt command id");
-        assert!(command_id.starts_with(&format!("dag-checkpoint-rec:{ATTEMPT_ID}:")));
-    }
-
-    #[test]
-    fn dag_worker_checkpoint_refreshes_receipt_version_on_conflict() {
-        let checkout = init_checkout("receipt-conflict");
-        let mock = MockStorage::start("dg-receipt-conflict", |req, idx| {
-            match req.operation.as_str() {
-                "turn.get" => MockReply::Ok(turn_doc(3)),
-                "turn.projection.update" => MockReply::Ok(json!({})),
-                "record.get" if idx == 0 => MockReply::Ok(json!({"version": 1})),
-                "record.get" => MockReply::Ok(json!({"version": 6})),
-                "record.put" if idx == 0 => {
-                    MockReply::Err("database_conflict", "record version changed")
-                }
-                "record.put" => MockReply::Ok(json!({"version": 7})),
-                other => panic!("unexpected storage operation: {other}"),
-            }
-        });
-        let checkpoint_sha = persist_dag_worker_checkpoint(
-            mock.ctx(),
-            CONVERSATION_ID,
-            TURN_ID,
-            ATTEMPT_ID,
-            &attempt_config(&checkout),
-        )
-        .expect("conflict refresh converges");
-        let gets = mock.calls("record.get");
-        assert_eq!(gets.len(), 2, "conflict must refresh the version");
-        let puts = mock.calls("record.put");
-        assert_eq!(puts.len(), 2, "conflict must retry the receipt write");
-        assert_eq!(puts[0].payload["expected_version"], json!(1));
-        assert_eq!(puts[1].payload["expected_version"], json!(6));
-        assert_eq!(
-            puts[1].payload["value"]["checkpointSha"],
-            json!(checkpoint_sha)
-        );
-        assert_ne!(puts[0].command_id, puts[1].command_id);
-    }
-
-    #[test]
-    fn dag_worker_checkpoint_refreshes_projection_revision_on_stale_conflict() {
-        let checkout = init_checkout("projection-conflict");
-        let mock = MockStorage::start("dg-projection-conflict", |req, idx| {
-            match req.operation.as_str() {
-                "turn.get" if idx == 0 => MockReply::Ok(turn_doc(3)),
-                "turn.get" => MockReply::Ok(turn_doc(5)),
-                "turn.projection.update" if idx == 0 => {
-                    MockReply::Err("turn_projection_stale", "turn projection changed")
-                }
-                "turn.projection.update" => MockReply::Ok(json!({})),
-                "record.get" => MockReply::Ok(json!({"version": 0})),
-                "record.put" => MockReply::Ok(json!({"version": 1})),
-                other => panic!("unexpected storage operation: {other}"),
-            }
-        });
-        let checkpoint_sha = persist_dag_worker_checkpoint(
-            mock.ctx(),
-            CONVERSATION_ID,
-            TURN_ID,
-            ATTEMPT_ID,
-            &attempt_config(&checkout),
-        )
-        .expect("projection conflict refresh converges");
-        let reads = mock.calls("turn.get");
-        assert_eq!(reads.len(), 2, "stale revision must refresh the turn");
-        let updates = mock.calls("turn.projection.update");
-        assert_eq!(updates.len(), 2, "stale revision must retry the projection");
-        assert_eq!(updates[0].payload["expected_projection_revision"], json!(3));
-        assert_eq!(updates[1].payload["expected_projection_revision"], json!(5));
-        assert_eq!(
-            updates[1].payload["projection"]["checkpointSha"],
-            json!(checkpoint_sha)
-        );
-        assert_ne!(updates[0].command_id, updates[1].command_id);
-    }
-
-    #[test]
-    fn dag_worker_checkpoint_turn_read_failure_returns_error() {
-        let checkout = init_checkout("turn-get-fail");
-        let mock = MockStorage::start("dg-turn-get-fail", |req, _idx| {
-            match req.operation.as_str() {
-                "turn.get" => MockReply::Err("database_forbidden", "turn.get refused"),
-                "turn.projection.update" => MockReply::Ok(json!({})),
-                "record.get" => MockReply::Ok(json!({"version": 0})),
-                "record.put" => MockReply::Ok(json!({"version": 1})),
-                other => panic!("unexpected storage operation: {other}"),
-            }
-        });
-        let result = persist_dag_worker_checkpoint(
-            mock.ctx(),
-            CONVERSATION_ID,
-            TURN_ID,
-            ATTEMPT_ID,
-            &attempt_config(&checkout),
-        );
-        assert!(
-            matches!(result, Err(DagWorkerCheckpointError::ProjectionRead(_))),
-            "turn.get failure must return ProjectionRead, got {result:?}"
-        );
-        assert!(mock.calls("turn.projection.update").is_empty());
-        assert!(mock.calls("record.put").is_empty());
-    }
-}
+#[path = "dag_worker_checkpoint_tests.rs"]
+mod dag_worker_checkpoint_tests;
 
 /// Format a single-line, correlation-rich `tofu-engine serve:` error settlement
 /// record (`docs/LOGGING.md`). Including whole `conversation_id`, `turn_id`,
@@ -11949,673 +11919,13 @@ mod attempt_settled_error_log_tests {
 }
 
 #[cfg(test)]
-mod external_runtime_admission_failover_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn opencode_worker_config(extra: Value) -> Map<String, Value> {
-        let mut config = Map::new();
-        config.insert("model".into(), json!("opencode/minimax-m2.5-free"));
-        config.insert("sessionRole".into(), json!("task_worker_l2"));
-        config.insert(
-            "externalRuntime".into(),
-            json!({"runtime": "opencode_acp", "subscription": "opencode"}),
-        );
-        config.insert(
-            "_delegatedWorkerScope".into(),
-            json!({
-                "owner": 1,
-                "assignmentId": "asgn-test",
-                "parentConversationId": "parent-conv",
-                "readOnly": false,
-            }),
-        );
-        if let Some(obj) = extra.as_object() {
-            for (k, v) in obj {
-                config.insert(k.clone(), v.clone());
-            }
-        }
-        config
-    }
-
-    #[test]
-    fn unadmitted_opencode_selection_fails_over_to_admitted_native_route_without_admission_terminal(
-    ) {
-        let config = opencode_worker_config(json!({
-            "nativeFallbackModel": "deepseek-v4.1-flash-1214",
-            "workClass": "standard_coding",
-            "autoFallbackOnFreeFailure": true,
-        }));
-        let config_value = Value::Object(config.clone());
-        assert!(
-            antigravity::selected(&config_value),
-            "fixture must select OpenCode ACP"
-        );
-
-        let outcome = external_runtime_admission_failover(&config, false, |_| true);
-        assert_eq!(
-            outcome.terminal_error_code(),
-            None,
-            "admission failure with an available native candidate must not settle external_runtime_admission_required"
-        );
-        let ExternalAdmissionFailover::ContinueNative { model, trail } = outcome else {
-            panic!("expected ContinueNative failover, got {outcome:?}");
-        };
-        assert_eq!(model, "deepseek-v4.1-flash-1214");
-        assert!(trail
-            .iter()
-            .any(|entry| entry["code"] == json!("external_runtime_admission_required")));
-
-        let mut attempt_config = config;
-        let chosen = apply_native_supply_failover(&mut attempt_config, model, trail, "");
-        let rewritten = Value::Object(attempt_config);
-        assert_eq!(chosen, "deepseek-v4.1-flash-1214");
-        assert_eq!(rewritten["model"], json!("deepseek-v4.1-flash-1214"));
-        assert!(
-            rewritten.get("externalRuntime").is_none(),
-            "native continuation must clear externalRuntime: {rewritten}"
-        );
-        assert!(
-            !antigravity::selected(&rewritten),
-            "rewritten config must execute through the native route, not the unadmitted external runtime"
-        );
-        assert_eq!(
-            rewritten["_freeSupplyFailover"]["trail"][0]["code"],
-            json!("external_runtime_admission_required")
-        );
-    }
-
-    #[test]
-    fn unadmitted_external_runtime_skips_cooled_native_fallback_candidate() {
-        let config = opencode_worker_config(json!({
-            "nativeFallbackModel": "cooled-model",
-            "nativeFallbackModels": ["cooled-model", "healthy-model"],
-        }));
-        let outcome = external_runtime_admission_failover(&config, false, |m| m != "cooled-model");
-        let ExternalAdmissionFailover::ContinueNative { model, trail } = outcome else {
-            panic!("expected ContinueNative, got {outcome:?}");
-        };
-        assert_eq!(
-            model, "healthy-model",
-            "must not fall over to a cooled/rate-limited model"
-        );
-        assert!(trail
-            .iter()
-            .any(|entry| entry["code"] == json!("external_runtime_admission_required")));
-    }
-
-    #[test]
-    fn unadmitted_opencode_selection_without_native_candidate_fails_explicitly() {
-        let config = opencode_worker_config(json!({}));
-        let outcome = external_runtime_admission_failover(&config, false, |_| true);
-        assert_eq!(
-            outcome,
-            ExternalAdmissionFailover::Refused {
-                error_code: "external_runtime_admission_required"
-            }
-        );
-        assert_eq!(
-            outcome.terminal_error_code(),
-            Some("external_runtime_admission_required")
-        );
-    }
-
-    #[test]
-    fn admitted_external_runtime_is_left_unchanged() {
-        let config = opencode_worker_config(json!({
-            "nativeFallbackModel": "deepseek-v4.1-flash-1214",
-        }));
-        assert_eq!(
-            external_runtime_admission_failover(&config, true, |_| true),
-            ExternalAdmissionFailover::Admitted
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn personal_tofudb_tenant_partition_admits_worker_external_runtime() {
-        use crate::engine::serve::execute_job::settlement_and_queue_tests::test_serve_context;
-        use std::sync::atomic::AtomicUsize;
-        use tofu_storage_client::ClientConfig;
-
-        const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
-        let root = std::env::temp_dir().join(format!(
-            "tofu-admit-personal-{}-{}",
-            std::process::id(),
-            now_unix_ms()
-        ));
-        std::fs::create_dir_all(root.join("config")).expect("config dir");
-        std::fs::write(
-            root.join("config/auth.json"),
-            json!({"mode": "open"}).to_string(),
-        )
-        .expect("auth mode");
-        let client = Arc::new(
-            StorageV2Client::new(ClientConfig::new("127.0.0.1", 1, SECRET, 1, Some(1)))
-                .expect("storage client"),
-        );
-        let ctx = test_serve_context(
-            client,
-            root.clone(),
-            1,
-            Arc::new(AtomicUsize::new(0)),
-            Arc::new(AtomicUsize::new(0)),
-        );
-        let config = Value::Object(opencode_worker_config(json!({})));
-        let identity = StorageIdentity {
-            owner_user_id: 1,
-            conversation_id: "worker-personal-tofudb".into(),
-            task_id: "task".into(),
-            turn_id: "turn".into(),
-            attempt_id: "attempt".into(),
-        };
-        let principal = json!({
-            "kind": "user",
-            "subject_id": "user:1",
-            "owner_user_id": 1,
-            "tenant_id": null,
-            "scopes": [],
-        });
-        assert!(
-            antigravity::admitted(&ctx, &identity, &config, &principal),
-            "personal TofuDB worker (tenant partition Some(1), principal tenant null) must be admitted"
-        );
-        let foreign = json!({
-            "kind": "user",
-            "subject_id": "user:1",
-            "owner_user_id": 1,
-            "tenant_id": "2",
-            "scopes": [],
-        });
-        assert!(
-            !antigravity::admitted(&ctx, &identity, &config, &foreign),
-            "foreign tenant must stay refused"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn missing_worker_worktree_auto_recreates_or_fails_fast() {
-        let root = std::env::temp_dir().join(format!(
-            "tofu-worker-wt-test-{}-{}",
-            std::process::id(),
-            now_unix_ms()
-        ));
-        let canonical = root.join("canonical");
-        std::fs::create_dir_all(&canonical).unwrap();
-
-        let git = |dir: &Path, args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(args)
-                .output()
-                .expect("git");
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
-        };
-
-        git(&canonical, &["init"]);
-        git(&canonical, &["config", "user.email", "test@tofu.local"]);
-        git(&canonical, &["config", "user.name", "Tofu Test"]);
-        std::fs::write(canonical.join("README.md"), "hello\n").unwrap();
-        git(&canonical, &["add", "README.md"]);
-        git(&canonical, &["commit", "-m", "init"]);
-        let base_sha = git(&canonical, &["rev-parse", "HEAD"]);
-        git(&canonical, &["branch", "tofu/worker-recreate"]);
-
-        // 1. Existing directory -> Present.
-        let mut cfg_present = Map::new();
-        assert_eq!(
-            ensure_or_recreate_worker_workspace(&canonical, &cfg_present).unwrap(),
-            WorkerWorkspaceStatus::Present
-        );
-
-        // 2. Missing worktree with existing branch -> Recreated cleanly.
-        let wt_from_branch = root.join("worktrees/w1");
-        assert!(!wt_from_branch.exists());
-        cfg_present.insert(
-            crate::engine::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY.into(),
-            json!({
-                "canonicalProjectPath": canonical.to_string_lossy(),
-                "branch": "tofu/worker-recreate",
-                "baseCommit": base_sha,
-            }),
-        );
-        assert_eq!(
-            ensure_or_recreate_worker_workspace(&wt_from_branch, &cfg_present).unwrap(),
-            WorkerWorkspaceStatus::Recreated
-        );
-        assert!(wt_from_branch.join("README.md").is_file());
-
-        // 3. Missing worktree with fresh branch name + valid baseCommit -> Recreated cleanly.
-        let wt_from_base = root.join("worktrees/w2");
-        let mut cfg_base = Map::new();
-        cfg_base.insert(
-            crate::engine::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY.into(),
-            json!({
-                "canonicalProjectPath": canonical.to_string_lossy(),
-                "branch": "tofu/worker-from-base",
-                "baseCommit": base_sha,
-            }),
-        );
-        assert_eq!(
-            ensure_or_recreate_worker_workspace(&wt_from_base, &cfg_base).unwrap(),
-            WorkerWorkspaceStatus::Recreated
-        );
-        assert!(wt_from_base.join("README.md").is_file());
-
-        // 4. Missing worktree with missing canonical repo -> fail-fast Err!
-        let wt_missing = root.join("worktrees/w-missing");
-        let err = ensure_or_recreate_worker_workspace(&wt_missing, &Map::new())
-            .expect_err("missing worktree without canonicalProjectPath must fail fast");
-        assert!(err.contains("does not exist on disk"), "{err}");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn sweep_compacts_busy_lane_watch_queue_and_wakes_idle_unread_lead_inbox() {
-        use crate::engine::serve::execute_job::settlement_and_queue_tests::test_serve_context;
-        use std::io::BufRead;
-        use std::os::unix::net::UnixStream;
-        use std::sync::atomic::AtomicUsize;
-        use tofu_contracts::lead_inbox::{LeadInboxItem, LeadInboxKind, LEAD_INBOX_STATE_UNREAD};
-        use tofu_db::daemon::{serve_supervised, DaemonConfig};
-        use tofu_db::engine::Engine;
-        use tofu_storage_client::{ClientConfig, KnownCredentialRedactor};
-
-        const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
-        let owner = 19u64;
-        let root_path = std::env::temp_dir().join(format!(
-            "tofu-sweep-inbox-compact-{}-{}",
-            std::process::id(),
-            now_unix_ms()
-        ));
-        std::fs::create_dir_all(&root_path).unwrap();
-        let db_dir = root_path.join("tofudb");
-        drop(Engine::initialize(&db_dir).unwrap());
-        let config = DaemonConfig::new(&db_dir, owner, Some(1), &mut SECRET.to_vec()).unwrap();
-        let (lease, reader) = UnixStream::pair().unwrap();
-        let (ready, mut writer) = UnixStream::pair().unwrap();
-        let worker = std::thread::spawn(move || {
-            serve_supervised(config, reader, &mut writer).unwrap();
-        });
-        let mut line = String::new();
-        std::io::BufReader::new(ready).read_line(&mut line).unwrap();
-        let readiness: Value = serde_json::from_str(&line).unwrap();
-        let port = readiness["port"].as_u64().unwrap() as u16;
-        let client = Arc::new(
-            StorageV2Client::new(ClientConfig::new("127.0.0.1", port, SECRET, owner, Some(1)))
-                .unwrap(),
-        );
-        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
-        let wake_hits = Arc::new(AtomicUsize::new(0));
-        let outbox_hits = Arc::new(AtomicUsize::new(0));
-        let ctx = test_serve_context(
-            Arc::clone(&client),
-            root_path.clone(),
-            owner,
-            Arc::clone(&wake_hits),
-            Arc::clone(&outbox_hits),
-        );
-
-        let busy_lead = "conv-lead-busy";
-        let idle_lead = "conv-lead-idle";
-        for cid in [busy_lead, idle_lead] {
-            client
-                .command(
-                    "conversation.create",
-                    json!({
-                        "conv_id": cid,
-                        "user_id": owner,
-                        "settings": {
-                            "_globalRouter": true,
-                            "model": "test-model",
-                        },
-                    })
-                    .as_object(),
-                    Some(&format!("create-{cid}")),
-                    None,
-                )
-                .unwrap();
-        }
-
-        // Make `busy_lead` active with a dispatched worker job, and stuff its
-        // queue with legacy completed + duplicate failed watch rows.
-        client
-            .command(
-                "turn.create_pair",
-                json!({
-                    "conversation_id": busy_lead,
-                    "user_id": owner,
-                    "command_id": "busy-turn",
-                    "input_actor": "virtual_user",
-                    "input_projection": {"role": "user", "content": "busy"},
-                    "dispatch_worker": true,
-                    "config": {"model": "test-model"},
-                })
-                .as_object(),
-                Some("busy-pair"),
-                None,
-            )
-            .unwrap();
-        let ts = now_unix_ms();
-        for i in 0..3_u64 {
-            client
-                .command(
-                    "queue.enqueue",
-                    json!({
-                        "conv_id": busy_lead,
-                        "user_id": owner,
-                        "queue_id": format!("q-busy-comp-{i}"),
-                        "kind": "peer_msg",
-                        "priority": 60,
-                        "message": {
-                            "text": "completed",
-                            "_user_msg": {
-                                "_watchEvent": {
-                                    "watch_id": "cw-1",
-                                    "conv_id": format!("w-{i}"),
-                                    "event": "completed",
-                                }
-                            }
-                        },
-                        "config": {},
-                        "created_at_ms": ts + i,
-                    })
-                    .as_object(),
-                    Some(&format!("enq-busy-comp-{i}")),
-                    None,
-                )
-                .unwrap();
-        }
-        for i in 0..3_u64 {
-            client
-                .command(
-                    "queue.enqueue",
-                    json!({
-                        "conv_id": busy_lead,
-                        "user_id": owner,
-                        "queue_id": format!("q-busy-fail-{i}"),
-                        "kind": "peer_msg",
-                        "priority": 60,
-                        "message": {
-                            "text": "failed",
-                            "_user_msg": {
-                                "_watchEvent": {
-                                    "watch_id": "cw-1",
-                                    "conv_id": "w-fail",
-                                    "event": "failed",
-                                }
-                            }
-                        },
-                        "config": {},
-                        "created_at_ms": ts + 100 + i,
-                    })
-                    .as_object(),
-                    Some(&format!("enq-busy-fail-{i}")),
-                    None,
-                )
-                .unwrap();
-        }
-
-        // Put an unread Lead Inbox item on `idle_lead` (with NO queue items yet!).
-        crate::engine::tools::lead_inbox::upsert_lead_inbox_item(
-            &client,
-            LeadInboxItem {
-                owner_user_id: owner as i64,
-                target_conv_id: idle_lead.into(),
-                semantic_key: "worker:w-9:settled".into(),
-                kind: LeadInboxKind::WorkerSettled,
-                priority: LeadInboxKind::WorkerSettled.default_priority(),
-                source_conv_id: Some("w-9".into()),
-                subject_id: "w-9".into(),
-                title: "Worker 9 completed".into(),
-                summary: "All tests green".into(),
-                payload: json!({}),
-                coalesced_count: 1,
-                first_seen_ms: ts as i64,
-                last_seen_ms: ts as i64,
-                state: LEAD_INBOX_STATE_UNREAD.into(),
-                consumed_by_turn_id: None,
-                consumed_at_ms: None,
-            },
-        )
-        .unwrap();
-
-        let dispatched = sweep_idle_queues_and_dispatchables(&ctx);
-        assert_eq!(
-            dispatched, 1,
-            "idle Lead with unread lead.inbox.v1 item must be woken & dispatched"
-        );
-
-        // Busy lane's queue MUST have been compacted even though it remained busy!
-        let busy_q = client
-            .query(
-                "queue.list",
-                json!({"user_id": owner, "conv_id": busy_lead, "mode": "full"}).as_object(),
-                None,
-                None,
-            )
-            .unwrap();
-        let busy_qids: Vec<&str> = busy_q
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|r| r["queueId"].as_str())
-            .collect();
-        assert_eq!(
-            busy_qids,
-            vec!["q-busy-fail-2"],
-            "busy lane must drop all 3 completed and 2 older duplicate failed watch wakes"
-        );
-
-        // Idle lead now has an active job dispatched from the coalesced wake!
-        let active_idle = client
-            .query(
-                "worker_job.active.list",
-                json!({"user_id": owner, "task_kinds": ["conversation-attempt"]}).as_object(),
-                None,
-                None,
-            )
-            .unwrap();
-        assert!(
-            active_idle
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|j| j["conversationId"] == idle_lead),
-            "idle_lead must now have an active dispatched conversation-attempt job: {active_idle}"
-        );
-
-        drop(lease);
-        let _ = worker.join();
-        let _ = std::fs::remove_dir_all(&root_path);
-    }
-
-    #[test]
-    fn supply_recovery_defer_respects_reset_protocol_bound_and_wakes_early_on_config_or_reset() {
-        use tofu_model_routing::resilience::{
-            FailureClass, ObservationSource, OutageHorizon, SupplyHealthAuthority,
-            SupplyObservation, SupplyScope, DEFAULT_TENANT_ID,
-        };
-
-        let auth = SupplyHealthAuthority::new();
-        let now_ms: u64 = 1_900_000_000_000;
-        let reset_at_ms = now_ms + 3_600_000;
-        auth.ingest_observation(
-            DEFAULT_TENANT_ID,
-            1,
-            SupplyObservation::Failure {
-                scope: SupplyScope::Credential {
-                    provider_id: "codex".into(),
-                    credential_id: "c1".into(),
-                    account_id: "a1".into(),
-                },
-                class: FailureClass::QuotaExhausted,
-                horizon: OutageHorizon::KnownResetAt {
-                    reset_at_ms,
-                    is_quota_window: true,
-                },
-                source: ObservationSource::OauthPlanQuotaApi,
-                upstream_code: Some("429".into()),
-                detail: Some("5h window exhausted".into()),
-                persist_durable: true,
-                observed_at_ms: now_ms,
-            },
-        );
-
-        let cfg = json!({
-            SUPPLY_RESUME_AFTER_MS_KEY: reset_at_ms,
-            SUPPLY_RESUME_ROUTING_REVISION_KEY: 0,
-        });
-        assert_eq!(
-            compute_supply_resume_defer_until_ms(&auth, 1, &cfg, now_ms),
-            Some(reset_at_ms)
-        );
-        // Past deadline runs immediately.
-        assert_eq!(
-            compute_supply_resume_defer_until_ms(&auth, 1, &cfg, reset_at_ms),
-            None
-        );
-        // Multi-day reset clamps to TofuDB's single-step 24h protocol ceiling.
-        let far_cfg = json!({
-            SUPPLY_RESUME_AFTER_MS_KEY: now_ms + 3 * MAX_SUPPLY_DEFER_STEP_MS,
-            SUPPLY_RESUME_ROUTING_REVISION_KEY: 0,
-        });
-        assert_eq!(
-            compute_supply_resume_defer_until_ms(&auth, 1, &far_cfg, now_ms),
-            Some(now_ms + MAX_SUPPLY_DEFER_STEP_MS)
-        );
-        // Advancing routing config wakes deferred recovery immediately.
-        auth.ingest_observation(
-            DEFAULT_TENANT_ID,
-            1,
-            SupplyObservation::ConfigRevisionAdvanced {
-                new_revision: 1,
-                observed_at_ms: now_ms + 1_000,
-            },
-        );
-        assert_eq!(
-            compute_supply_resume_defer_until_ms(&auth, 1, &cfg, now_ms + 1_000),
-            None
-        );
-    }
-
-    #[test]
-    fn background_supply_resume_eligibility_gates_interactive_turns_and_same_reset_loops() {
-        let attempt = json!({"operation": "send"});
-        let empty_cfg = Map::new();
-        assert!(!is_background_supply_resume_eligible(
-            &attempt,
-            &empty_cfg,
-            Some("human"),
-            2_000
-        ));
-        assert!(is_background_supply_resume_eligible(
-            &attempt,
-            &empty_cfg,
-            Some("automation"),
-            2_000
-        ));
-
-        let mut goal_cfg = Map::new();
-        goal_cfg.insert("goalRunId".into(), json!("goal-1"));
-        assert!(is_background_supply_resume_eligible(
-            &attempt,
-            &goal_cfg,
-            Some("human"),
-            2_000
-        ));
-        // Same wake_at_ms must refuse to loop; a newer reset timestamp is allowed.
-        goal_cfg.insert(SUPPLY_RESUME_AFTER_MS_KEY.into(), json!(2_000));
-        assert!(!is_background_supply_resume_eligible(
-            &attempt,
-            &goal_cfg,
-            Some("human"),
-            2_000
-        ));
-        assert!(is_background_supply_resume_eligible(
-            &attempt,
-            &goal_cfg,
-            Some("human"),
-            5_000
-        ));
-    }
-
-    #[test]
-    fn unattended_regenerate_never_adopts_checkpoint_even_with_resume_source() {
-        assert!(!should_adopt_unattended_checkpoint(
-            &json!({"operation": "regenerate"}),
-            true
-        ));
-        assert!(!should_adopt_unattended_checkpoint(
-            &json!({"operation": "generate"}),
-            true
-        ));
-        assert!(!should_adopt_unattended_checkpoint(
-            &json!({"operation": "continue"}),
-            false
-        ));
-        assert!(should_adopt_unattended_checkpoint(
-            &json!({"operation": "continue"}),
-            true
-        ));
-        assert!(should_adopt_unattended_checkpoint(
-            &json!({"operation": "checkpoint_resume"}),
-            true
-        ));
-    }
-
-    #[test]
-    fn checkpoint_refusal_settlement_always_offers_regenerate() {
-        assert_eq!(
-            refusal_resume_options("checkpoint_refused", "checkpoint_not_found"),
-            json!([{"operation": "regenerate", "anchor": {}}])
-        );
-        assert_eq!(
-            refusal_resume_options("checkpoint_not_found", "checkpoint_not_found"),
-            json!([{"operation": "regenerate", "anchor": {"type": "turn_start"}}])
-        );
-        assert_eq!(
-            refusal_resume_options("uncertain_tool_effect", "uncertain_tool_effect"),
-            json!([{"operation": "regenerate", "anchor": {"type": "turn_start"}}])
-        );
-        assert_eq!(
-            refusal_resume_options("budget_exceeded", "budget_exceeded"),
-            json!([])
-        );
-    }
-
-    #[test]
-    fn swarm_attempt_cleanup_guard_cancels_on_failure_and_preserves_on_disarm() {
-        let failed_cancel = CancelToken::new();
-        {
-            let _guard = SwarmAttemptCleanupGuard::new(failed_cancel.clone());
-            assert!(!failed_cancel.is_cancelled());
-        }
-        assert!(failed_cancel.is_cancelled());
-        assert_eq!(
-            failed_cancel.reason().as_deref(),
-            Some("parent_attempt_failed")
-        );
-
-        let ok_cancel = CancelToken::new();
-        {
-            let mut guard = SwarmAttemptCleanupGuard::new(ok_cancel.clone());
-            guard.disarm();
-        }
-        assert!(!ok_cancel.is_cancelled());
-    }
-}
+#[path = "external_runtime_admission_failover_tests.rs"]
+mod external_runtime_admission_failover_tests;
 
 #[cfg(test)]
 #[path = "queue_row_identity_tests.rs"]
 mod queue_row_identity_tests;
+
+#[cfg(test)]
+#[path = "execute_job_regression_tests.rs"]
+mod execute_job_regression_tests;

@@ -82,6 +82,28 @@ pub fn window_safety(window: u64) -> u64 {
     (usable_context(window) as f64 * SUMMARY_TRIGGER_RATIO) as u64
 }
 
+/// Unified input-token ceiling shared by [`AdmissionBudget`] and
+/// `LedgerStorageConfig`: reserve output tokens against the physical
+/// `context_window` first, then clamp the input budget to any explicit
+/// provider tiered `pricing_cliff_tokens`.
+pub fn pricing_cliff_input_ceiling(
+    context_window: u64,
+    output_tokens: u64,
+    pricing_cliff_tokens: Option<u64>,
+) -> u64 {
+    let physical_input = context_window.saturating_sub(output_tokens);
+    match pricing_cliff_tokens.filter(|&c| c > 0 && context_window > c) {
+        Some(cliff) => physical_input.min(cliff),
+        None => physical_input,
+    }
+}
+
+/// Pre-cliff safety margin reserved below an input-only pricing cliff so
+/// prompt admission and ledger compilation share one exact ceiling.
+pub fn pricing_cliff_safety_margin(input_ceiling: u64) -> u64 {
+    (input_ceiling / 50).max(1024)
+}
+
 /// The physical limits of one dispatch (`resolve_admission_budget`). There is
 /// no round or economic input: a first round or a working-set target never
 /// reduces route capacity.
@@ -140,9 +162,15 @@ impl AdmissionBudget {
     ) -> Self {
         let mut budget = Self::resolve(context_window, output_tokens);
         if let Some(cliff) = pricing_cliff_tokens.filter(|&c| c > 0 && context_window > c) {
-            let cliff_safety = window_safety(cliff);
+            // A tiered pricing cliff bounds prompt *input* tokens only: output
+            // tokens are already reserved against the physical `context_window`
+            // via `pricing_cliff_input_ceiling`. Never subtract OUTPUT_RESERVE
+            // from an input-only pricing cliff.
+            let input_ceiling =
+                pricing_cliff_input_ceiling(context_window, output_tokens, Some(cliff));
+            let cliff_safety = cliff.saturating_sub(pricing_cliff_safety_margin(cliff));
             budget.window_safety = budget.window_safety.min(cliff_safety);
-            budget.hard_ceiling = budget.hard_ceiling.min(cliff_safety);
+            budget.hard_ceiling = budget.hard_ceiling.min(input_ceiling).min(cliff_safety);
         }
         if is_dispatch_coordinator {
             let cap = super::ledger_runtime::DISPATCH_COORDINATOR_HISTORY_CAP_TOKENS;

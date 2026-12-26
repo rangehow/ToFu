@@ -271,6 +271,12 @@ pub fn message_json(message: &Message) -> Value {
         tofu_compaction::history::make_history_carrier(&message.retained_user_history, true)
     {
         if carrier["content"].as_str() == Some(message.content.as_str()) {
+            if message.is_meta {
+                if let Some(mut carrier_obj) = carrier.as_object().cloned() {
+                    carrier_obj.insert("is_meta".into(), Value::Bool(true));
+                    return Value::Object(carrier_obj);
+                }
+            }
             return carrier;
         }
     }
@@ -328,6 +334,9 @@ pub fn message_json(message: &Message) -> Value {
         if !blocks.is_empty() {
             object.insert("reasoning_blocks".into(), Value::Array(blocks));
         }
+    }
+    if message.is_meta {
+        object.insert("is_meta".into(), Value::Bool(true));
     }
     Value::Object(object)
 }

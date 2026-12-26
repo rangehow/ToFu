@@ -145,7 +145,7 @@ class AppVisibility : Application.ActivityLifecycleCallbacks {
     }
 
     override fun onActivityStopped(activity: Activity) {
-        started--
+        started = (started - 1).coerceAtLeast(0)
         if (started == 0 && !activity.isChangingConfigurations) mutableVisible.value = false
     }
 

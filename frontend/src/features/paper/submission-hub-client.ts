@@ -9,228 +9,47 @@
 import { apiTransport } from '../../api/transport';
 import { createEndpointPorts } from '../../api/endpoint-registry/ports';
 import { createPaperEndpoints } from '../../api/endpoint-registry/paper';
-import type { JsonObject } from '../../api/endpoint-registry/contracts';
+import type {
+  BundledPaperReceipt,
+  CampaignManuscriptRef,
+  CreateCampaignInput,
+  NormalizedVenueInfo,
+  PaperSubmissionBundleZipBody,
+  PaperSubmissionExportBody,
+  SmartVenueGroup,
+  SubmissionBundleReceipt,
+  SubmissionCampaign,
+  SubmissionHubData,
+  SubmissionPaperItem,
+  SubmissionStage,
+  UpdateCampaignInput,
+  VenuePolicyRuleBrief,
+  VenuePolicySummary,
+  VenuePresetItem,
+} from '../../api/paper-endpoint-types';
 
-export type SubmissionStage =
-  | 'drafting'
-  | 'auditing'
-  | 'ready'
-  | 'packaged'
-  | 'submitted'
-  | 'withdrawn';
-
-export interface NormalizedVenueInfo {
-  family: string;
-  year: number | null;
-  display: string;
-  canonical_key: string;
-}
-
-export interface CampaignManuscriptRef {
-  project_id: string;
-  project_path: string;
-  manuscript_id: string;
-}
-
-export interface VenuePolicyRuleBrief {
-  rule_id: string;
-  label: string | null;
-  limit: number | null;
-  status: string;
-}
-
-export interface VenuePolicySummary {
-  venue_id: string;
-  display_name: string;
-  edition: string | null;
-  source_url: string | null;
-  quote: string | null;
-  rules: VenuePolicyRuleBrief[];
-}
-
-export interface SubmissionPaperItem {
-  key: string;
-  project_id: string;
-  project_path: string;
-  project_name: string;
-  lead_conversation_id: string | null;
-  lead_name: string | null;
-  manuscript_id: string;
-  title: string;
-  authors: string[];
-  abstract_text: string;
-  venue_hint: string | null;
-  target_venue: string | null;
-  normalized_venue: NormalizedVenueInfo | null;
-  main_tex_path: string | null;
-  pdf_rel_path: string | null;
-  pdf_url: string | null;
-  compile_status: string;
-  compiled_at_ms: number | null;
-  pdf_is_stale: boolean;
-  page_count: number;
-  figure_count: number;
-  table_count: number;
-  citation_count: number;
-  verdict: 'green' | 'amber' | 'red' | 'unknown' | string;
-  open_blocker_count: number;
-  warning_count: number;
-  force_submit: boolean;
-  force_submit_reason: string | null;
-  panel_score: number | null;
-  panel_scale_max: number | null;
-  panel_decision: string | null;
-  panel_accepted_ccfa: boolean | null;
-  review_score: string | null;
-  blocking_gaps: string[];
-  next_actions: string[];
-  source_origin: 'auto' | 'pinned' | string;
-  submission_status: SubmissionStage;
-  submission_id: string | null;
-  submission_note: string | null;
-  has_audit_receipts: boolean;
-}
-
-export interface SubmissionCampaign {
-  id: string;
-  title: string;
-  venue: string;
-  normalized_venue: NormalizedVenueInfo | null;
-  venue_aliases: string[];
-  cycle: string | null;
-  target_count: number | null;
-  abstract_deadline_ms: number | null;
-  submission_deadline_ms: number | null;
-  deadline_timezone: string | null;
-  auto_collect: boolean;
-  pinned_manuscripts: CampaignManuscriptRef[];
-  excluded_manuscripts: CampaignManuscriptRef[];
-  export_dir: string | null;
-  archived: boolean;
-  created_at_ms: number;
-  updated_at_ms: number;
-  collected_count: number;
-  ready_count: number;
-  attention_count: number;
-  blocker_count: number;
-  submitted_count: number;
-  packaged_count: number;
-  missing_pdf_count: number;
-  policy: VenuePolicySummary | null;
-  items: SubmissionPaperItem[];
-}
-
-export interface SmartVenueGroup {
-  key: string;
-  venue: string;
-  family: string;
-  year: number | null;
-  paper_count: number;
-  ready_count: number;
-  attention_count: number;
-  blocker_count: number;
-  policy: VenuePolicySummary | null;
-  items: SubmissionPaperItem[];
-}
-
-export interface VenuePresetItem {
-  id: string;
-  label: string;
-  venue: string;
-  year: number | null;
-}
-
-export interface SubmissionHubData {
-  campaigns: SubmissionCampaign[];
-  smart_venue_groups: SmartVenueGroup[];
-  all_papers: SubmissionPaperItem[];
-  venue_presets: VenuePresetItem[];
-  scanned_at_ms: number;
-}
-
-export interface BundledPaperReceipt {
-  order: number;
-  slot_dir: string;
-  project_id: string;
-  project_name: string;
-  project_path: string;
-  lead_name: string | null;
-  lead_conversation_id: string | null;
-  manuscript_id: string;
-  title: string;
-  page_count: number;
-  pdf_included: boolean;
-  pdf_is_stale: boolean;
-  pdf_sha256: string | null;
-  latex_source_included: boolean;
-  latex_source_file_count: number;
-  audit_receipt_files: string[];
-  verdict: string;
-  preflight_warnings: string[];
-}
-
-export interface SubmissionBundleReceipt {
-  schema: string;
-  bundle_name: string;
-  export_path: string | null;
-  campaign_id: string | null;
-  campaign_title: string | null;
-  venue: string | null;
-  cycle: string | null;
-  generated_at_ms: number;
-  paper_count: number;
-  ready_count: number;
-  warning_count: number;
-  missing_pdf_count: number;
-  total_bytes: number;
-  papers: BundledPaperReceipt[];
-}
+export type {
+  BundledPaperReceipt,
+  CampaignManuscriptRef,
+  CreateCampaignInput,
+  NormalizedVenueInfo,
+  SmartVenueGroup,
+  SubmissionBundleReceipt,
+  SubmissionCampaign,
+  SubmissionHubData,
+  SubmissionPaperItem,
+  SubmissionStage,
+  UpdateCampaignInput,
+  VenuePolicyRuleBrief,
+  VenuePolicySummary,
+  VenuePresetItem,
+};
 
 export interface SubmissionHubStoreState {
   status: 'idle' | 'loading' | 'ready' | 'error';
   refreshing: boolean;
   data: SubmissionHubData | null;
   error: string | null;
-}
-
-export interface CreateCampaignInput {
-  title: string;
-  venue: string;
-  venue_aliases?: string[];
-  cycle?: string | null;
-  target_count?: number | null;
-  abstract_deadline_ms?: number | null;
-  submission_deadline_ms?: number | null;
-  deadline_timezone?: string | null;
-  auto_collect?: boolean;
-  pinned_manuscripts?: CampaignManuscriptRef[];
-  export_dir?: string | null;
-}
-
-export interface UpdateCampaignInput {
-  title?: string;
-  venue?: string;
-  venue_aliases?: string[];
-  cycle?: string | null;
-  target_count?: number | null;
-  abstract_deadline_ms?: number | null;
-  submission_deadline_ms?: number | null;
-  deadline_timezone?: string | null;
-  auto_collect?: boolean;
-  pin_manuscript?: CampaignManuscriptRef;
-  unpin_manuscript?: CampaignManuscriptRef;
-  exclude_manuscript?: CampaignManuscriptRef;
-  include_manuscript?: CampaignManuscriptRef;
-  manuscript_status?: {
-    key?: string;
-    project_id?: string;
-    manuscript_id?: string;
-    status: SubmissionStage;
-    submission_id?: string | null;
-    note?: string | null;
-  };
-  export_dir?: string | null;
-  archived?: boolean;
 }
 
 const paperEndpoints = () =>
@@ -341,9 +160,7 @@ export async function loadSubmissionHub(force = false): Promise<SubmissionHubDat
 export async function createSubmissionCampaign(
   input: CreateCampaignInput,
 ): Promise<SubmissionCampaign> {
-  const res = (await paperEndpoints().campaignsCreate(input as unknown as JsonObject)) as {
-    campaign?: SubmissionCampaign;
-  };
+  const res = await paperEndpoints().campaignsCreate(input);
   if (!res?.campaign) {
     throw new Error('Invalid campaign creation response');
   }
@@ -355,10 +172,7 @@ export async function updateSubmissionCampaign(
   campaignId: string,
   patch: UpdateCampaignInput,
 ): Promise<SubmissionCampaign> {
-  const res = (await paperEndpoints().campaignsUpdate(
-    campaignId,
-    patch as unknown as JsonObject,
-  )) as { campaign?: SubmissionCampaign };
+  const res = await paperEndpoints().campaignsUpdate(campaignId, patch);
   if (!res?.campaign) {
     throw new Error('Invalid campaign update response');
   }
@@ -393,7 +207,7 @@ export async function downloadCampaignBundleZip(
   campaignId: string,
   opts: { manuscriptKeys?: string[]; bundleName?: string } = {},
 ): Promise<{ filename: string; bytes: number }> {
-  const body: JsonObject = {};
+  const body: PaperSubmissionBundleZipBody = {};
   if (opts.manuscriptKeys?.length) body.manuscript_keys = opts.manuscriptKeys;
   if (opts.bundleName) body.bundle_name = opts.bundleName;
   const resp = await paperEndpoints().campaignsBundleZip(campaignId, body);
@@ -418,15 +232,13 @@ export async function exportCampaignBundleDir(
     markPackaged?: boolean;
   },
 ): Promise<SubmissionBundleReceipt> {
-  const body: JsonObject = {
+  const body: PaperSubmissionExportBody = {
     export_dir: opts.exportDir,
     ...(opts.bundleName ? { bundle_name: opts.bundleName } : {}),
     ...(opts.manuscriptKeys?.length ? { manuscript_keys: opts.manuscriptKeys } : {}),
     ...(typeof opts.markPackaged === 'boolean' ? { mark_packaged: opts.markPackaged } : {}),
   };
-  const res = (await paperEndpoints().campaignsExport(campaignId, body)) as {
-    receipt?: SubmissionBundleReceipt;
-  };
+  const res = await paperEndpoints().campaignsExport(campaignId, body);
   if (!res?.receipt) {
     throw new Error('Invalid export receipt response');
   }
@@ -442,7 +254,7 @@ export async function downloadAdhocBundleZip(opts: {
   manuscriptKeys?: string[];
   bundleName?: string;
 }): Promise<{ filename: string; bytes: number }> {
-  const body: JsonObject = {
+  const body: PaperSubmissionBundleZipBody = {
     ...(opts.venueKey ? { venue_key: opts.venueKey } : {}),
     ...(opts.venue ? { venue: opts.venue } : {}),
     ...(opts.manuscriptKeys?.length ? { manuscript_keys: opts.manuscriptKeys } : {}),
@@ -468,16 +280,14 @@ export async function exportAdhocBundleDir(opts: {
   manuscriptKeys?: string[];
   bundleName?: string;
 }): Promise<SubmissionBundleReceipt> {
-  const body: JsonObject = {
+  const body: PaperSubmissionExportBody = {
     export_dir: opts.exportDir,
     ...(opts.venueKey ? { venue_key: opts.venueKey } : {}),
     ...(opts.venue ? { venue: opts.venue } : {}),
     ...(opts.manuscriptKeys?.length ? { manuscript_keys: opts.manuscriptKeys } : {}),
     ...(opts.bundleName ? { bundle_name: opts.bundleName } : {}),
   };
-  const res = (await paperEndpoints().submissionsExport(body)) as {
-    receipt?: SubmissionBundleReceipt;
-  };
+  const res = await paperEndpoints().submissionsExport(body);
   if (!res?.receipt) {
     throw new Error('Invalid export receipt response');
   }

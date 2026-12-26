@@ -667,7 +667,9 @@ pub(crate) async fn verify_dag_node(
                 "verification_failed".into(), receipt.evidence.clone(), usize::MAX, now)
                 .map_err(DispatchError::Invalid)?
         };
-        let mut next = active.remove(&receipt.node_id).expect("verified node exists");
+        let mut next = active.remove(&receipt.node_id).ok_or_else(|| {
+            DispatchError::Conflict("The verified node is no longer active".into())
+        })?;
         if let TaskNodeState::Succeeded { note, .. } = &mut next.state {
             *note = Some(receipt.evidence.clone());
         }

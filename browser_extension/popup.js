@@ -26,6 +26,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const SECRET_PLACEHOLDER_DEFAULT = 'paste an agents:bridge key (tofu_live_…)';
   const SECRET_PLACEHOLDER_SET = '••••••••  (configured — save empty to clear)';
   let lastSavedServersKey = '';
+  let pollIntervalId = null;
 
   function updateSecretPlaceholder(hasSecret) {
     if (!secretInput) return;
@@ -84,12 +85,6 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   const serverField = guardedField(serverInput);
 
-  // Load current secret state (we never echo the actual value into the
-  // popup — only show whether one is set, like a password reset flow).
-  chrome.storage.local.get(['bridgeSecret'], (data) => {
-    updateSecretPlaceholder(!!(data && data.bridgeSecret));
-  });
-
   function setStatus(word, reason, dotState) {
     statusDot.className = 'status-dot ' + dotState;
     statusText.textContent = word;
@@ -141,18 +136,18 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       }
 
-      // The repair row appears exactly when the background has declared the
-      // credential dead — and disappears the moment the silent ladder heals
-      // it. It never asks for a secret: the button runs the same automatic
-      // ladder, only allowed to open a foreground Tofu tab (user gesture).
+      // Derive repair button state solely from background repairBusy/needsRepair
+      // state rather than matching display text, so stale labels never stick.
       if (repairRow) {
         repairRow.style.display = (!resp.connected && resp.needsRepair) ? '' : 'none';
-        if (repairBtn && resp.repairBusy) {
-          repairBtn.disabled = true;
-          repairBtn.textContent = 'Re-pairing…';
-        } else if (repairBtn && repairBtn.textContent === 'Re-pairing…') {
-          repairBtn.disabled = false;
-          repairBtn.textContent = 'Re-pair now';
+        if (repairBtn) {
+          if (resp.repairBusy) {
+            repairBtn.disabled = true;
+            repairBtn.textContent = 'Re-pairing…';
+          } else {
+            repairBtn.disabled = false;
+            repairBtn.textContent = 'Re-pair now';
+          }
         }
       }
 
@@ -278,6 +273,12 @@ document.addEventListener('DOMContentLoaded', () => {
       repairBtn.disabled = true;
       repairBtn.textContent = 'Re-pairing…';
       chrome.runtime.sendMessage({ type: 'repairNow' }, (resp) => {
+        if (chrome.runtime.lastError) {
+          repairBtn.disabled = false;
+          repairBtn.textContent = 'Re-pair now';
+          showServerNote('Service worker inactive — reopen the popup and try again.', true);
+          return;
+        }
         repairBtn.disabled = false;
         repairBtn.textContent = (resp && resp.ok) ? 'Re-paired' : 'Re-pair now';
         setTimeout(updateStatus, 500);
@@ -286,7 +287,16 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   toggleBtn.addEventListener('click', () => {
-    chrome.runtime.sendMessage({ type: 'toggle' }, () => {
+    chrome.runtime.sendMessage({ type: 'toggle' }, (resp) => {
+      if (chrome.runtime.lastError || !resp) {
+        showServerNote('Service worker inactive — reopen the popup and try again.', true);
+        return;
+      }
+      if (resp.error) {
+        showServerNote(resp.error, true);
+      } else {
+        showServerNote('', false);
+      }
       setTimeout(updateStatus, 300);
     });
   });
@@ -303,6 +313,15 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  const cleanupTimers = () => {
+    if (pollIntervalId !== null) {
+      clearInterval(pollIntervalId);
+      pollIntervalId = null;
+    }
+  };
+  window.addEventListener('pagehide', cleanupTimers);
+  window.addEventListener('unload', cleanupTimers);
+
   updateStatus();
-  setInterval(updateStatus, 2000);
+  pollIntervalId = setInterval(updateStatus, 2000);
 });

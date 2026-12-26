@@ -38,6 +38,7 @@ import androidx.lifecycle.lifecycleScope
 import com.tofu.client.R
 import com.tofu.client.selfcheck.SelfCheckFiles
 import com.tofu.client.ui.theme.TofuTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 /**
@@ -49,7 +50,9 @@ class SelfCheckActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        SelfCheckController.recoverInterruptedRun(this)
+        lifecycleScope.launch(Dispatchers.IO) {
+            SelfCheckController.recoverInterruptedRun(this@SelfCheckActivity)
+        }
         setContent {
             TofuTheme {
                 Surface(Modifier.fillMaxSize()) {

@@ -8,6 +8,9 @@ import net.i2p.crypto.eddsa.spec.EdDSAPublicKeySpec
 import org.apache.sshd.common.config.keys.PublicKeyEntry
 import org.apache.sshd.common.util.security.SecurityUtils
 import java.io.File
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.KeyPair
 import java.security.SecureRandom
 
@@ -42,7 +45,15 @@ class SshIdentity(
     }
 
     @Synchronized
-    fun keyPair(): KeyPair = keyPair ?: fromSeed(loadOrCreateSeed()).also { keyPair = it }
+    fun keyPair(): KeyPair {
+        keyPair?.let { return it }
+        val seed = loadOrCreateSeed()
+        return try {
+            fromSeed(seed).also { keyPair = it }
+        } finally {
+            seed.fill(0)
+        }
+    }
 
     /** The public key as one OpenSSH `authorized_keys` line. */
     fun publicKeyLine(): String = PublicKeyEntry.toString(keyPair().public) + " " + COMMENT
@@ -51,11 +62,20 @@ class SshIdentity(
         if (file.exists()) return sealer.open(file.readBytes())
         val seed = ByteArray(SEED_BYTES).also(random::nextBytes)
         file.parentFile?.mkdirs()
-        // Stage then rename, so a crash mid-write never leaves a torn key file
+        // Stage then atomically move, so a crash mid-write never leaves a torn key file
         // that would silently replace the identity the user authorized.
         val staged = File(file.path + ".new")
         staged.writeBytes(sealer.seal(seed))
-        check(staged.renameTo(file)) { "could not store this phone's SSH key" }
+        try {
+            Files.move(
+                staged.toPath(),
+                file.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(staged.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
         return seed
     }
 

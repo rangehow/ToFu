@@ -31,6 +31,7 @@ class FakeStore : SelfCheckStore {
     var interrupted: Json.Obj? = null
     var heartbeatMs: Long? = null
     var pidList: List<Int> = emptyList()
+    var trackedList: List<TrackedPid> = emptyList()
     var previousJson: String? = null
     var unfinished = false
 
@@ -47,10 +48,12 @@ class FakeStore : SelfCheckStore {
     override fun writeHeartbeat(wallMs: Long) { heartbeatMs = wallMs }
     override fun writePids(pids: List<Int>) { pidList = pids }
     override fun pids(): List<Int> = pidList
+    override fun writeTrackedPids(pids: List<TrackedPid>) { trackedList = pids; pidList = pids.map { it.pid } }
+    override fun trackedPids(): List<TrackedPid> = trackedList
     override fun heartbeat(): Long? = heartbeatMs
     override fun previousReportJson(): String? = previousJson
     override fun interruptedRun(): Boolean = unfinished
-    override fun clear() { unfinished = false; pidList = emptyList() }
+    override fun clear() { unfinished = false; pidList = emptyList(); trackedList = emptyList() }
 }
 
 class FakeRuntime(

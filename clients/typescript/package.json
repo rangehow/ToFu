@@ -16,6 +16,7 @@
   "sideEffects": false,
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "pretest": "npm run build",
     "test": "node --experimental-vm-modules ./test.mjs && node --test ./transport.test.mjs ./stream-contract.test.mjs"
   },
   "files": [

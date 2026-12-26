@@ -263,9 +263,6 @@ fun AddEditScreen(
                 onCancel = onCancel,
             )
 
-            if (diagnostics != null) TextButton(onClick = { copyDiagnostics(context, diagnostics, editing) }) {
-                Text(stringResource(R.string.diagnostics_copy))
-            }
             StatusBanner(status)
             Column(
                 Modifier.padding(horizontal = 20.dp),

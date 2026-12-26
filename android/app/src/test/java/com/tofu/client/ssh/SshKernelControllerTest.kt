@@ -4,10 +4,12 @@ import com.tofu.client.data.AuthType
 import com.tofu.client.data.KernelKind
 import com.tofu.client.data.Profile
 import com.tofu.client.data.SshEndpoint
+import com.tofu.client.session.CookieSink
 import com.tofu.client.session.KernelState
 import com.tofu.client.session.KernelUnavailableException
 import com.tofu.client.session.ProfileDaoFixture
 import com.tofu.client.session.SecretLookup
+import okhttp3.Cookie
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
@@ -101,7 +103,8 @@ class SshKernelControllerTest {
     }
 
     private val dao = FakeDao()
-    private val controller by lazy { SshKernelController(tunnels, dao, vault) }
+    private val cookies = FakeCookies()
+    private val controller by lazy { SshKernelController(tunnels, dao, vault, cookies) }
 
     private fun kernel(pin: String? = fingerprintOfHost(), remotePort: Int = tofu.port): Profile {
         val profile = Profile(
@@ -237,7 +240,7 @@ class SshKernelControllerTest {
         assertEquals(KernelState.Failed(refused.reason), controller.state(box).value)
     }
 
-    @Test fun stop_closes_the_forward_and_publishes_stopped() = runBlocking<Unit> {
+    @Test fun stop_closes_the_forward_purges_127_0_0_2_cookies_and_publishes_stopped() = runBlocking<Unit> {
         acceptKey = identity.keyPair().public
         val box = kernel()
         val port = controller.ensureRunning(box).port()
@@ -246,6 +249,13 @@ class SshKernelControllerTest {
 
         assertEquals(KernelState.Stopped, controller.state(box).value)
         assertThrows(ConnectException::class.java) { Socket("127.0.0.2", port).close() }
+        assertEquals(listOf("http://127.0.0.2:$port" to "http://127.0.0.2:$port/"), cookies.purged)
+    }
+
+    @Test fun malformed_ssh_row_without_endpoint_returns_typed_failure_instead_of_crashing() = runBlocking<Unit> {
+        val malformed = Profile(id = 99, alias = "broken", baseUrl = "", kind = KernelKind.SSH, ssh = null)
+        assertTrue(controller.state(malformed).value is KernelState.Failed)
+        assertThrows(KernelUnavailableException::class.java) { runBlocking { controller.ensureRunning(malformed) } }
     }
 
     private fun com.tofu.client.session.KernelEndpoint.port() = baseUrl.substringAfterLast(':').toInt()
@@ -295,6 +305,14 @@ class SshKernelControllerTest {
     private class FakeVault : SecretLookup {
         val secrets = mutableMapOf<String, String>()
         override fun secretFor(alias: String) = secrets[alias]
+    }
+
+    private class FakeCookies : CookieSink {
+        val purged = mutableListOf<Pair<String, String>>()
+        override fun inject(origin: String, cookies: List<Cookie>) {}
+        override fun purgeHost(host: String) {}
+        override fun purgeOrigin(origin: String, baseUrl: String) { purged += origin to baseUrl }
+        override fun cookieHeader(origin: String): String? = null
     }
 
     private data class Pin(val id: Long, val host: String, val port: Int, val sha256: String)

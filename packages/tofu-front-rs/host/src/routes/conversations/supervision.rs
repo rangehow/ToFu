@@ -14,14 +14,20 @@
 //! `tofu_contracts::conversation_supervision` as the single source of truth.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
+
+pub(in crate::routes) mod admission_shared;
+mod watch_wake;
+pub(crate) use watch_wake::{
+    wake_all_watch_streams, wake_watch_streams_for_scopes, WatchStreamGuard,
+};
 
 use tofu_contracts::conversation_supervision::{
     audit_record_key, check_supervision_dag, classify_run_state, compute_snapshot_sig,
@@ -38,7 +44,9 @@ use tofu_contracts::conversation_supervision::{
 use super::*;
 use crate::routes::http_client::sse_channel_response;
 use crate::routes::storage_port::{port_command_async, port_query_async};
-use crate::routes::{normalize_project_path, query_param, ApiStoragePort};
+use crate::routes::{
+    normalize_project_path, query_param, require_principal, tenant_id_str, ApiStoragePort,
+};
 
 fn query_param_bool(query: Option<&str>, key: &str, default: bool) -> bool {
     match query_param(query, key)
@@ -52,7 +60,8 @@ fn query_param_bool(query: Option<&str>, key: &str, default: bool) -> bool {
 }
 
 const QUESTIONS_NAMESPACE: &str = "router.proactive.questions.v1";
-const CONVERSATION_JOB_TASK_KINDS: &[&str] = &["conversation-attempt", "conversation-plan"];
+const CONVERSATION_JOB_TASK_KINDS: &[&str] =
+    tofu_contracts::worker_job::ALL_CONVERSATION_TASK_KINDS;
 const MAX_CATALOG_PAGE: usize = 50;
 const DEFAULT_SNAPSHOT_LIMIT: usize = 50;
 const MAX_SNAPSHOT_LIMIT: usize = 1000;
@@ -60,123 +69,169 @@ const DEFAULT_TAIL_TURNS: usize = 6;
 const MAX_TAIL_TURNS: usize = 100;
 const HEADER_CALLER_CONV_ID: &str = "x-tofu-caller-conversation-id";
 
-// ── Reactive watch-stream wakeup registry (zero busy-polling) ───────────────
+const PRIVILEGED_INTERVENE_OVERRIDE_KEYS: &[&str] = &[
+    "profile",
+    "tool_profile",
+    "toolProfile",
+    "system_prompt",
+    "systemPrompt",
+    "system_prompt_mode",
+    "systemPromptMode",
+    "disabled_tools",
+    "disabledTools",
+];
 
-static NEXT_WATCH_STREAM_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+const ALLOWED_INTERVENE_OVERRIDE_KEYS: &[&str] = &[
+    "model",
+    "reasoning_effort",
+    "reasoningEffort",
+    "thinking_depth",
+    "thinkingDepth",
+    "max_tokens",
+    "maxTokens",
+    "temperature",
+    "profile",
+    "tool_profile",
+    "toolProfile",
+    "system_prompt",
+    "systemPrompt",
+    "system_prompt_mode",
+    "systemPromptMode",
+    "disabled_tools",
+    "disabledTools",
+];
 
-fn watch_stream_notifiers() -> &'static Mutex<HashMap<u64, Weak<Notify>>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<u64, Weak<Notify>>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-struct WatchStreamGuard {
-    id: u64,
-    notify: Arc<Notify>,
-}
-
-impl WatchStreamGuard {
-    fn register() -> Self {
-        let id = NEXT_WATCH_STREAM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let notify = Arc::new(Notify::new());
-        let mut guard = watch_stream_notifiers()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        guard.insert(id, Arc::downgrade(&notify));
-        Self { id, notify }
+fn command_scope_prefix(tenant_scope: &str, owner_id: i64) -> String {
+    if tenant_scope.is_empty() {
+        format!("u{owner_id}")
+    } else {
+        format!("t{tenant_scope}:u{owner_id}")
     }
 }
 
-impl Drop for WatchStreamGuard {
-    fn drop(&mut self) {
-        let mut guard = watch_stream_notifiers()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        guard.remove(&self.id);
-    }
-}
-
-/// Wake every active `/api/v4/conversations/watch-events` SSE stream immediately
-/// upon a durable storage commit or `notify_conv_changed` invalidation.
-pub(crate) fn wake_all_watch_streams() {
-    let live: Vec<Arc<Notify>> = {
-        let mut guard = watch_stream_notifiers()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if guard.is_empty() {
-            return;
-        }
-        let mut out = Vec::with_capacity(guard.len());
-        guard.retain(|_, weak| match weak.upgrade() {
-            Some(notify) => {
-                out.push(notify);
-                true
-            }
-            None => false,
-        });
-        out
-    };
-    for notify in live {
-        notify.notify_waiters();
-    }
-}
-
-fn sup_edge_command_id(owner_id: i64, provenance: &str, sup: &str, tgt: &str) -> String {
+fn sup_edge_command_id(
+    tenant_scope: &str,
+    owner_id: i64,
+    provenance: &str,
+    sup: &str,
+    tgt: &str,
+) -> String {
+    let scope = command_scope_prefix(tenant_scope, owner_id);
     crate::routes::wire_helpers::bounded_receipt_command_id(
         "sup-edge",
         owner_id,
-        format!("sup-edge:{provenance}:{sup}:{tgt}"),
-        &[provenance, sup, tgt],
+        format!("sup-edge:{scope}:{provenance}:{sup}:{tgt}"),
+        &[tenant_scope, provenance, sup, tgt],
     )
 }
 
-fn sup_idem_command_id(owner_id: i64, scope: &str, idem: &str, key: &str) -> String {
+fn sup_idem_command_id(
+    tenant_scope: &str,
+    owner_id: i64,
+    scope: &str,
+    idem: &str,
+    key: &str,
+) -> String {
+    let owner_scope = command_scope_prefix(tenant_scope, owner_id);
     crate::routes::wire_helpers::bounded_receipt_command_id(
         "sup-idem",
         owner_id,
-        format!("sup-idem:{key}"),
-        &[scope, idem],
+        format!("sup-idem:{owner_scope}:{key}"),
+        &[tenant_scope, scope, idem],
     )
 }
 
-fn sup_create_command_id(owner_id: i64, idempotency_key: &str) -> String {
+fn sup_create_command_id(tenant_scope: &str, owner_id: i64, idempotency_key: &str) -> String {
+    let scope = command_scope_prefix(tenant_scope, owner_id);
     crate::routes::wire_helpers::bounded_receipt_command_id(
         "sup-create",
         owner_id,
-        format!("sup-create:{owner_id}:{idempotency_key}"),
-        &[idempotency_key],
+        format!("sup-create:{scope}:{idempotency_key}"),
+        &[tenant_scope, idempotency_key],
     )
 }
 
 fn sup_intervene_command_id(
+    tenant_scope: &str,
     owner_id: i64,
     conv_id: &str,
     action: &str,
     idempotency_key: &str,
 ) -> String {
+    let scope = command_scope_prefix(tenant_scope, owner_id);
     crate::routes::wire_helpers::bounded_receipt_command_id(
         "sup-int",
         owner_id,
-        format!("sup-int:{conv_id}:{action}:{idempotency_key}"),
-        &[conv_id, action, idempotency_key],
+        format!("sup-int:{scope}:{conv_id}:{action}:{idempotency_key}"),
+        &[tenant_scope, conv_id, action, idempotency_key],
     )
 }
 
-fn sup_derived_command_id(kind: &str, owner_id: i64, base_cmd_id: &str, suffix: &str) -> String {
+fn sup_derived_command_id(
+    kind: &str,
+    tenant_scope: &str,
+    owner_id: i64,
+    base_cmd_id: &str,
+    suffix: &str,
+) -> String {
     crate::routes::wire_helpers::bounded_receipt_command_id(
         kind,
         owner_id,
         format!("{base_cmd_id}:{suffix}"),
-        &[base_cmd_id, suffix],
+        &[tenant_scope, base_cmd_id, suffix],
     )
 }
 
-fn sup_watch_delete_command_id(owner_id: i64, watch_id: &str) -> String {
+fn sup_watch_delete_command_id(tenant_scope: &str, owner_id: i64, watch_id: &str) -> String {
+    let scope = command_scope_prefix(tenant_scope, owner_id);
     crate::routes::wire_helpers::bounded_receipt_command_id(
         "cw-del",
         owner_id,
-        format!("cw-del:{watch_id}"),
-        &[watch_id],
+        format!("cw-del:{scope}:{watch_id}"),
+        &[tenant_scope, watch_id],
     )
+}
+
+fn sup_watch_create_command_id(tenant_scope: &str, owner_id: i64, watch_id: &str) -> String {
+    let scope = command_scope_prefix(tenant_scope, owner_id);
+    crate::routes::wire_helpers::bounded_receipt_command_id(
+        "cw-sub",
+        owner_id,
+        format!("cw-sub:{scope}:{watch_id}"),
+        &[tenant_scope, watch_id],
+    )
+}
+
+fn sup_audit_command_id(tenant_scope: &str, owner_id: i64, audit_id: &str) -> String {
+    let scope = command_scope_prefix(tenant_scope, owner_id);
+    crate::routes::wire_helpers::bounded_receipt_command_id(
+        "sup-audit",
+        owner_id,
+        format!("sup-audit:{scope}:{audit_id}"),
+        &[tenant_scope, audit_id],
+    )
+}
+
+async fn wake_resident_owner(routes: &NativeRoutes, owner_id: i64) {
+    if let Some(port) = routes.dispatch_effects() {
+        let _ = crate::spawn_blocking(move || port.wake_resident(owner_id)).await;
+    }
+}
+
+fn dispatch_principal_json(principal: &AuthContext, owner_id: i64, tenant: Option<&str>) -> Value {
+    let subject_id = if principal.account_user_id.is_empty() {
+        format!("user:{owner_id}")
+    } else {
+        principal.account_user_id.clone()
+    };
+    let scopes: Vec<&str> = principal.scopes.iter().map(String::as_str).collect();
+    json!({
+        "kind": "user",
+        "subject_id": subject_id,
+        "owner_user_id": owner_id,
+        "tenant_id": tenant,
+        "scopes": scopes,
+    })
 }
 
 fn short_id(prefix: &str, seed: &str) -> String {
@@ -256,12 +311,12 @@ fn job_attempt_id(job: &Value) -> Option<String> {
 
 use tofu_turn_lifecycle::supervision::is_job_expired;
 
-async fn store_record_list_all(
+async fn try_store_record_list_all(
     store: &Arc<dyn ApiStoragePort>,
     owner_id: i64,
     namespace: &str,
     prefix: &str,
-) -> Vec<Value> {
+) -> Result<Vec<Value>, RouteStorageError> {
     let mut out = Vec::new();
     let mut after_key: Option<String> = None;
     loop {
@@ -273,9 +328,7 @@ async fn store_record_list_all(
         if let Some(cursor) = &after_key {
             payload.insert("after_key".into(), json!(cursor));
         }
-        let Ok(raw) = port_query_async(store, "record.list", payload).await else {
-            break;
-        };
+        let raw = port_query_async(store, "record.list", payload).await?;
         let rows = match raw {
             Value::Array(items) => items,
             Value::Object(obj) => obj
@@ -302,7 +355,18 @@ async fn store_record_list_all(
             _ => break,
         }
     }
-    out
+    Ok(out)
+}
+
+async fn store_record_list_all(
+    store: &Arc<dyn ApiStoragePort>,
+    owner_id: i64,
+    namespace: &str,
+    prefix: &str,
+) -> Vec<Value> {
+    try_store_record_list_all(store, owner_id, namespace, prefix)
+        .await
+        .unwrap_or_default()
 }
 
 async fn store_record_get(
@@ -353,17 +417,15 @@ async fn store_record_delete(
     port_command_async(store, "record.delete", payload, Some(cmd_id)).await
 }
 
-async fn list_active_jobs(
+async fn try_list_active_jobs(
     store: &Arc<dyn ApiStoragePort>,
     owner_id: i64,
     conv_filter: Option<&str>,
-) -> Vec<Value> {
+) -> Result<Vec<Value>, RouteStorageError> {
     let mut payload = Map::new();
     payload.insert("user_id".into(), json!(owner_id));
     payload.insert("task_kinds".into(), json!(CONVERSATION_JOB_TASK_KINDS));
-    let Ok(raw) = port_query_async(store, "worker_job.active.list", payload).await else {
-        return Vec::new();
-    };
+    let raw = port_query_async(store, "worker_job.active.list", payload).await?;
     let rows = match raw {
         Value::Array(items) => items,
         Value::Object(obj) => obj
@@ -374,19 +436,36 @@ async fn list_active_jobs(
             .unwrap_or_default(),
         _ => Vec::new(),
     };
-    match conv_filter {
+    Ok(match conv_filter {
         Some(target) => rows
             .into_iter()
             .filter(|j| job_conv_id(j) == Some(target))
             .collect(),
         None => rows,
+    })
+}
+
+async fn list_active_jobs(
+    store: &Arc<dyn ApiStoragePort>,
+    owner_id: i64,
+    conv_filter: Option<&str>,
+) -> Vec<Value> {
+    match try_list_active_jobs(store, owner_id, conv_filter).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            eprintln!(
+                "[supervision] worker_job.active.list failed owner={owner_id} code={} detail={}",
+                err.code, err.message
+            );
+            Vec::new()
+        }
     }
 }
 
-async fn list_queued_conversations(
+async fn try_list_queued_conversations(
     store: &Arc<dyn ApiStoragePort>,
     owner_id: i64,
-) -> HashSet<String> {
+) -> Result<HashSet<String>, RouteStorageError> {
     let mut payload = Map::new();
     payload.insert("user_id".into(), json!(owner_id));
     payload.insert(
@@ -394,9 +473,7 @@ async fn list_queued_conversations(
         json!("tofu.queue.reap-probe/v1"),
     );
     payload.insert("now_ms".into(), json!(now_u64()));
-    let Ok(raw) = port_query_async(store, "queue.conversations.list_all", payload).await else {
-        return HashSet::new();
-    };
+    let raw = port_query_async(store, "queue.conversations.list_all", payload).await?;
     let rows = match &raw {
         Value::Array(arr) => arr.as_slice(),
         Value::Object(obj) => obj
@@ -430,7 +507,16 @@ async fn list_queued_conversations(
             set.insert(cid.to_owned());
         }
     }
-    set
+    Ok(set)
+}
+
+async fn list_queued_conversations(
+    store: &Arc<dyn ApiStoragePort>,
+    owner_id: i64,
+) -> HashSet<String> {
+    try_list_queued_conversations(store, owner_id)
+        .await
+        .unwrap_or_default()
 }
 
 async fn read_tail_turns(
@@ -803,6 +889,7 @@ async fn check_dag_guard(
 
 async fn write_edge(
     store: &Arc<dyn ApiStoragePort>,
+    tenant_scope: &str,
     owner_id: i64,
     supervisor_conv_id: &str,
     target_conv_id: &str,
@@ -831,7 +918,7 @@ async fn write_edge(
             "updatedAtMs": now_u64(),
         }),
         None,
-        sup_edge_command_id(owner_id, provenance, sup, tgt),
+        sup_edge_command_id(tenant_scope, owner_id, provenance, sup, tgt),
     )
     .await;
 }
@@ -839,6 +926,7 @@ async fn write_edge(
 #[allow(clippy::too_many_arguments)]
 async fn write_audit(
     store: &Arc<dyn ApiStoragePort>,
+    tenant_scope: &str,
     owner_id: i64,
     actor_conv_id: Option<&str>,
     target_conv_id: &str,
@@ -852,7 +940,7 @@ async fn write_audit(
     let owner = owner_u64(owner_id).unwrap_or(0);
     let now_ms = now_u64();
     let seed = format!(
-        "{owner}:{}:{target_conv_id}:{action}:{now_ms}:{}",
+        "{tenant_scope}:{owner}:{}:{target_conv_id}:{action}:{now_ms}:{}",
         actor_conv_id.unwrap_or(""),
         idempotency_key.unwrap_or("")
     );
@@ -879,7 +967,7 @@ async fn write_audit(
             "at_ms": now_ms,
         }),
         None,
-        format!("sup-audit:{audit_id}"),
+        sup_audit_command_id(tenant_scope, owner_id, &audit_id),
     )
     .await;
     audit_id
@@ -899,6 +987,7 @@ async fn read_idem_receipt(
 
 async fn write_idem_receipt(
     store: &Arc<dyn ApiStoragePort>,
+    tenant_scope: &str,
     owner_id: i64,
     scope: &str,
     idempotency_key: Option<&str>,
@@ -915,7 +1004,7 @@ async fn write_idem_receipt(
         &key,
         receipt,
         None,
-        sup_idem_command_id(owner_id, scope, idem, &key),
+        sup_idem_command_id(tenant_scope, owner_id, scope, idem, &key),
     )
     .await;
 }
@@ -1149,9 +1238,12 @@ fn build_single_snapshot_item_with_turns(
     Some((item, turns, total_turns_opt))
 }
 
-async fn collect_bg_commands(routes: &NativeRoutes, owner_id: i64) -> HashMap<String, Vec<Value>> {
+async fn collect_bg_commands(
+    execution: Option<crate::routes::execution::SharedTaskExecutionPort>,
+    owner_id: i64,
+) -> HashMap<String, Vec<Value>> {
     let mut by_conv: HashMap<String, Vec<Value>> = HashMap::new();
-    let Some(execution) = routes.task_execution().cloned() else {
+    let Some(execution) = execution else {
         return by_conv;
     };
     let Ok(Ok(activity)) =
@@ -1174,14 +1266,15 @@ async fn collect_bg_commands(routes: &NativeRoutes, owner_id: i64) -> HashMap<St
     by_conv
 }
 
-async fn collect_decision_questions(
+async fn try_collect_decision_questions(
     store: &Arc<dyn ApiStoragePort>,
     owner_id: i64,
-) -> HashMap<String, Vec<(PendingQuestion, String, Value, Option<u64>)>> {
+) -> Result<HashMap<String, Vec<(PendingQuestion, String, Value, Option<u64>)>>, RouteStorageError>
+{
     let prefix = format!("{owner_id}:");
     let mut by_conv: HashMap<String, Vec<(PendingQuestion, String, Value, Option<u64>)>> =
         HashMap::new();
-    for row in store_record_list_all(store, owner_id, QUESTIONS_NAMESPACE, &prefix).await {
+    for row in try_store_record_list_all(store, owner_id, QUESTIONS_NAMESPACE, &prefix).await? {
         let val = &row["value"];
         let Some(conv_id) = val
             .get("coordinatorId")
@@ -1205,12 +1298,22 @@ async fn collect_decision_questions(
                 .push((q, key, val.clone(), ver));
         }
     }
-    by_conv
+    Ok(by_conv)
 }
 
+async fn collect_decision_questions(
+    store: &Arc<dyn ApiStoragePort>,
+    owner_id: i64,
+) -> HashMap<String, Vec<(PendingQuestion, String, Value, Option<u64>)>> {
+    try_collect_decision_questions(store, owner_id)
+        .await
+        .unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn build_snapshot_data(
     store: &Arc<dyn ApiStoragePort>,
-    routes: Option<&NativeRoutes>,
+    execution: Option<crate::routes::execution::SharedTaskExecutionPort>,
     owner_id: i64,
     caller_conv_id: Option<&str>,
     project_filter: Option<&str>,
@@ -1225,18 +1328,18 @@ async fn build_snapshot_data(
         .map(normalize_project_path)
         .filter(|s| !s.is_empty());
 
-    // Run all 4 independent supervision pre-fetches concurrently.
-    let (all_jobs, decision_qs_map, queued_convs, bg_by_conv) = tokio::join!(
-        list_active_jobs(store, owner_id, None),
-        collect_decision_questions(store, owner_id),
-        list_queued_conversations(store, owner_id),
-        async {
-            match routes {
-                Some(r) => collect_bg_commands(r, owner_id).await,
-                None => HashMap::new(),
-            }
-        }
+    // Run all 4 independent supervision pre-fetches concurrently and propagate
+    // authoritative storage query failures so transient outages never emit
+    // false `idle` / `completed` transitions.
+    let (all_jobs_res, decision_qs_res, queued_convs_res, bg_by_conv) = tokio::join!(
+        try_list_active_jobs(store, owner_id, None),
+        try_collect_decision_questions(store, owner_id),
+        try_list_queued_conversations(store, owner_id),
+        collect_bg_commands(execution, owner_id),
     );
+    let all_jobs = all_jobs_res?;
+    let decision_qs_map = decision_qs_res?;
+    let queued_convs = queued_convs_res?;
     let mut jobs_by_conv: HashMap<String, Vec<Value>> = HashMap::new();
     for job in all_jobs {
         if let Some(cid) = job_conv_id(&job) {
@@ -1564,7 +1667,7 @@ pub(super) async fn handle_conversations_snapshot(
 
     match build_snapshot_data(
         &routes.store_arc(),
-        Some(routes),
+        routes.task_execution().cloned(),
         owner_id,
         caller_conv_id,
         project_path.as_deref(),
@@ -1616,7 +1719,7 @@ pub(super) async fn handle_conversation_tail(
         list_active_jobs(&store, owner_id, Some(conv_id)),
         collect_decision_questions(&store, owner_id),
         list_queued_conversations(&store, owner_id),
-        collect_bg_commands(routes, owner_id),
+        collect_bg_commands(routes.task_execution().cloned(), owner_id),
     );
     let dec_qs: Vec<PendingQuestion> = dec_map
         .remove(conv_id)
@@ -1766,6 +1869,7 @@ pub(super) async fn handle_create_conversation(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
+    let tenant_scope = tenant_id_str(principal);
     let parsed = if body.is_empty() {
         Map::new()
     } else {
@@ -1843,7 +1947,7 @@ pub(super) async fn handle_create_conversation(
 
     let cmd_id = idempotency_key
         .as_deref()
-        .map(|k| sup_create_command_id(owner_id, k))
+        .map(|k| sup_create_command_id(&tenant_scope, owner_id, k))
         .unwrap_or_else(|| {
             http_idempotency_command_id(
                 "conversation.create",
@@ -1856,7 +1960,10 @@ pub(super) async fn handle_create_conversation(
 
     let mut receipt = if let Some(initial) = initial_message {
         let mut cfg = Map::new();
-        cfg.insert("model".into(), json!(model.as_deref().unwrap_or("default")));
+        let resolved_model = model
+            .clone()
+            .unwrap_or_else(|| crate::routes::server_config::default_conversation_model(routes));
+        cfg.insert("model".into(), json!(resolved_model));
         tofu_contracts::conversation_supervision::apply_persisted_turn_settings(
             &mut cfg, &settings, None,
         );
@@ -1897,18 +2004,21 @@ pub(super) async fn handle_create_conversation(
         );
         payload.insert("config".into(), Value::Object(cfg));
         match port_command_async(&store, "turn.create_pair", payload, Some(cmd_id)).await {
-            Ok(res) => json!({
-                "conv_id": conv_id,
-                "title": title,
-                "project_path": project_path.unwrap_or_default(),
-                "model": model,
-                "profile": effective_profile,
-                "dispatched": true,
-                "turn_id": res["turn"]["turnId"].as_str(),
-                "attempt_id": res["attempt"]["attemptId"].as_str(),
-                "run_state": "running",
-                "idempotent_replay": false,
-            }),
+            Ok(res) => {
+                wake_resident_owner(routes, owner_id).await;
+                json!({
+                    "conv_id": conv_id,
+                    "title": title,
+                    "project_path": project_path.unwrap_or_default(),
+                    "model": model,
+                    "profile": effective_profile,
+                    "dispatched": true,
+                    "turn_id": res["turn"]["turnId"].as_str(),
+                    "attempt_id": res["attempt"]["attemptId"].as_str(),
+                    "run_state": "running",
+                    "idempotent_replay": false,
+                })
+            }
             Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
         }
     } else {
@@ -1939,10 +2049,11 @@ pub(super) async fn handle_create_conversation(
     };
 
     if let Some(ref caller) = caller_conv_id {
-        write_edge(&store, owner_id, caller, &conv_id, "create").await;
+        write_edge(&store, &tenant_scope, owner_id, caller, &conv_id, "create").await;
     }
     let audit_id = write_audit(
         &store,
+        &tenant_scope,
         owner_id,
         caller_conv_id.as_deref(),
         &conv_id,
@@ -1957,6 +2068,7 @@ pub(super) async fn handle_create_conversation(
     receipt["audit_id"] = json!(audit_id);
     write_idem_receipt(
         &store,
+        &tenant_scope,
         owner_id,
         "create",
         idempotency_key.as_deref(),
@@ -1969,8 +2081,11 @@ pub(super) async fn handle_create_conversation(
 
 // ── 4. POST /api/v4/conversations/{conv_id}/intervene ───────────────────────
 
+#[allow(clippy::too_many_arguments)]
 async fn enqueue_or_steer_http(
+    routes: &NativeRoutes,
     store: &Arc<dyn ApiStoragePort>,
+    tenant_scope: &str,
     owner_id: i64,
     conv_id: &str,
     text: &str,
@@ -2008,11 +2123,14 @@ async fn enqueue_or_steer_http(
     payload.insert("config".into(), Value::Object(cfg.clone()));
 
     match port_command_async(store, "turn.create_pair", payload, Some(cmd_id.to_owned())).await {
-        Ok(res) => Ok(json!({
-            "delivery": "turn",
-            "turn_id": res["turn"]["turnId"].as_str(),
-            "attempt_id": res["attempt"]["attemptId"].as_str(),
-        })),
+        Ok(res) => {
+            wake_resident_owner(routes, owner_id).await;
+            Ok(json!({
+                "delivery": "turn",
+                "turn_id": res["turn"]["turnId"].as_str(),
+                "attempt_id": res["attempt"]["attemptId"].as_str(),
+            }))
+        }
         Err(err) => {
             let lower = format!("{} {}", err.code, err.message).to_ascii_lowercase();
             let busy = lower.contains("turn_in_progress")
@@ -2023,8 +2141,21 @@ async fn enqueue_or_steer_http(
             }
             if prefer_steer {
                 let jobs = list_active_jobs(store, owner_id, Some(conv_id)).await;
-                if let Some(attempt_id) = jobs.iter().find_map(job_attempt_id) {
-                    let steer_cmd = sup_derived_command_id("sup-steer", owner_id, cmd_id, "steer");
+                if let Some((attempt_id, task_id)) = jobs.iter().find_map(|job| {
+                    let aid = job_attempt_id(job)?;
+                    let tid = job_task_id(job)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("conversation-attempt:{aid}"));
+                    Some((aid, tid))
+                }) {
+                    let steer_cmd = sup_derived_command_id(
+                        "sup-steer",
+                        tenant_scope,
+                        owner_id,
+                        cmd_id,
+                        "steer",
+                    );
+                    let author_val = json!({"actor": "virtual_user", "text": text});
                     let mut steer_p = Map::new();
                     steer_p.insert("conversation_id".into(), json!(conv_id));
                     steer_p.insert("user_id".into(), json!(owner_id));
@@ -2032,14 +2163,26 @@ async fn enqueue_or_steer_http(
                     steer_p.insert("command_id".into(), json!(steer_cmd));
                     steer_p.insert("text".into(), json!(text));
                     steer_p.insert("images".into(), json!([]));
-                    steer_p.insert(
-                        "author".into(),
-                        json!({"actor": "virtual_user", "text": text}),
-                    );
-                    if port_command_async(store, "turn.steer.commit", steer_p, Some(steer_cmd))
-                        .await
-                        .is_ok()
+                    steer_p.insert("author".into(), author_val.clone());
+                    if port_command_async(
+                        store,
+                        "turn.steer.commit",
+                        steer_p,
+                        Some(steer_cmd.clone()),
+                    )
+                    .await
+                    .is_ok()
                     {
+                        if let Some(port) = routes.dispatch_effects() {
+                            let tid = task_id;
+                            let scmd = steer_cmd;
+                            let txt = text.to_owned();
+                            let auth = author_val;
+                            let _ = crate::spawn_blocking(move || {
+                                port.notify_steer(owner_id, &tid, &scmd, &txt, Some(&auth))
+                            })
+                            .await;
+                        }
                         return Ok(json!({
                             "delivery": "steered",
                             "attempt_id": attempt_id,
@@ -2072,12 +2215,14 @@ async fn enqueue_or_steer_http(
                 q_payload,
                 Some(sup_derived_command_id(
                     "sup-queue",
+                    tenant_scope,
                     owner_id,
                     cmd_id,
                     "queue",
                 )),
             )
             .await?;
+            wake_resident_owner(routes, owner_id).await;
             Ok(json!({
                 "delivery": "queued",
                 "queue_id": queue_id,
@@ -2086,10 +2231,33 @@ async fn enqueue_or_steer_http(
     }
 }
 
+fn filter_allowed_intervene_overrides(
+    overrides: &Map<String, Value>,
+    allow_privileged: bool,
+) -> Map<String, Value> {
+    let reserved = super::helpers::canonical_reserved_execution_fields();
+    let mut filtered = Map::new();
+    for (k, v) in overrides {
+        if k.starts_with('_') || reserved.contains(k.as_str()) {
+            continue;
+        }
+        if !ALLOWED_INTERVENE_OVERRIDE_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        if !allow_privileged && PRIVILEGED_INTERVENE_OVERRIDE_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        filtered.insert(k.clone(), v.clone());
+    }
+    filtered
+}
+
 fn build_http_turn_config(
+    routes: Option<&NativeRoutes>,
     doc: &Value,
     explicit_model: Option<&str>,
     overrides: Option<&Map<String, Value>>,
+    allow_privileged_overrides: bool,
 ) -> Map<String, Value> {
     let settings = doc
         .get("settings")
@@ -2105,21 +2273,32 @@ fn build_http_turn_config(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or("default");
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            routes
+                .map(crate::routes::server_config::default_conversation_model)
+                .unwrap_or_else(|| "default".to_owned())
+        });
     cfg.insert("model".into(), json!(model));
     let empty_settings = Map::new();
+    let filtered_overrides =
+        overrides.map(|raw| filter_allowed_intervene_overrides(raw, allow_privileged_overrides));
     tofu_contracts::conversation_supervision::apply_persisted_turn_settings(
         &mut cfg,
         settings.unwrap_or(&empty_settings),
-        overrides,
+        filtered_overrides.as_ref(),
     );
+    let reserved = super::helpers::canonical_reserved_execution_fields();
+    for field in reserved {
+        cfg.remove(field);
+    }
     cfg
 }
 
-/// Select the highest-fidelity in-place resume operation offered by a failed
-/// or interrupted Turn (`checkpoint_resume` with a tool checkpoint first, then
-/// `continue`), refusing turns awaiting explicit human guidance.
-fn select_in_place_resume_operation_http(turn: &Value) -> Option<&'static str> {
+/// Select the highest-fidelity in-place resume operation and anchor offered by a
+/// failed or interrupted Turn (`checkpoint_resume` with a tool checkpoint first,
+/// then `continue`), refusing turns awaiting explicit human guidance.
+fn select_in_place_resume_option_http(turn: &Value) -> Option<(&'static str, Option<Value>)> {
     let status = turn.get("status").and_then(Value::as_str)?;
     if !matches!(status, "failed" | "interrupted") {
         return None;
@@ -2133,7 +2312,7 @@ fn select_in_place_resume_operation_http(turn: &Value) -> Option<&'static str> {
     {
         return None;
     }
-    let has_tool_checkpoint = options.iter().any(|o| {
+    if let Some(opt) = options.iter().find(|o| {
         o.get("operation").and_then(Value::as_str) == Some("checkpoint_resume")
             && (o.pointer("/anchor/type").and_then(Value::as_str) == Some("tool_checkpoint")
                 || o.pointer("/anchor/keptToolRounds")
@@ -2142,47 +2321,56 @@ fn select_in_place_resume_operation_http(turn: &Value) -> Option<&'static str> {
                 || o.pointer("/anchor/replayableToolRounds")
                     .and_then(Value::as_u64)
                     .is_some_and(|n| n > 0))
-    });
-    if has_tool_checkpoint {
-        return Some("checkpoint_resume");
+    }) {
+        return Some(("checkpoint_resume", opt.get("anchor").cloned()));
     }
-    if options
+    if let Some(opt) = options
         .iter()
-        .any(|o| o.get("operation").and_then(Value::as_str) == Some("continue"))
+        .find(|o| o.get("operation").and_then(Value::as_str) == Some("continue"))
     {
-        return Some("continue");
+        return Some(("continue", opt.get("anchor").cloned()));
     }
-    if options
+    if let Some(opt) = options
         .iter()
-        .any(|o| o.get("operation").and_then(Value::as_str) == Some("checkpoint_resume"))
+        .find(|o| o.get("operation").and_then(Value::as_str) == Some("checkpoint_resume"))
     {
-        return Some("checkpoint_resume");
+        return Some(("checkpoint_resume", opt.get("anchor").cloned()));
     }
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_resume_failed_turn_in_place_http(
+    routes: &NativeRoutes,
     store: &Arc<dyn ApiStoragePort>,
+    principal: &AuthContext,
+    tenant: Option<&str>,
     owner_id: i64,
     conv_id: &str,
     target_doc: &Value,
     cfg: &Map<String, Value>,
     cmd_id: &str,
 ) -> Option<Value> {
-    let last_msg = target_doc
-        .get("messages")
-        .and_then(Value::as_array)
-        .and_then(|msgs| msgs.last())?;
-    let actor = last_msg
-        .get("_turnActor")
-        .or_else(|| last_msg.get("role"))
-        .and_then(Value::as_str)?;
-    let status = last_msg.get("_turnStatus").and_then(Value::as_str)?;
-    if actor != "assistant" || !matches!(status, "failed" | "interrupted") {
+    let tenant_scope = tenant.unwrap_or("");
+    // Load canonical tail turns directly (`target_doc` is fetched with
+    // `derive_messages: false`, so `target_doc["messages"]` is empty).
+    let (turns, _) = read_tail_turns(store, owner_id, conv_id, 4).await;
+    let latest_turn = turns
+        .iter()
+        .rev()
+        .find(|t| {
+            let kind = t.get("kind").and_then(Value::as_str).unwrap_or("");
+            let actor = t.get("actor").and_then(Value::as_str).unwrap_or("");
+            kind == "reply" || actor == "assistant"
+        })
+        .or_else(|| turns.last())?;
+    let status = latest_turn.get("status").and_then(Value::as_str)?;
+    if !matches!(status, "failed" | "interrupted") {
         return None;
     }
-    let turn_id = last_msg
-        .get("_turnId")
+    let turn_id = latest_turn
+        .get("turnId")
+        .or_else(|| latest_turn.get("id"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
@@ -2192,21 +2380,37 @@ async fn try_resume_failed_turn_in_place_http(
     turn_q.insert("user_id".into(), json!(owner_id));
     let turn_resp = port_query_async(store, "turn.get", turn_q).await.ok()?;
     let turn = turn_resp.get("turn").unwrap_or(&turn_resp);
-    let operation = select_in_place_resume_operation_http(turn)?;
+    let (operation, resume_anchor) = select_in_place_resume_option_http(turn)?;
     let expected_revision = turn.get("projectionRevision").and_then(Value::as_u64)?;
+    let expected_conv_rev = target_doc
+        .get("metadata")
+        .and_then(|m| m.get("rev"))
+        .and_then(Value::as_u64);
+    let dispatch_principal = dispatch_principal_json(principal, owner_id, tenant);
 
-    let create_cmd = sup_derived_command_id("sup-ckpt-resume", owner_id, cmd_id, "create");
+    let create_cmd =
+        sup_derived_command_id("sup-ckpt-resume", tenant_scope, owner_id, cmd_id, "create");
     let mut create_p = Map::new();
     create_p.insert("conversation_id".into(), json!(conv_id));
     create_p.insert("turn_id".into(), json!(turn_id));
     create_p.insert("user_id".into(), json!(owner_id));
     create_p.insert("command_id".into(), json!(create_cmd));
     create_p.insert("operation".into(), json!(operation));
-    create_p.insert("dispatch_mode".into(), json!("conversation_executor"));
+    create_p.insert(
+        "dispatch_mode".into(),
+        json!(tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE),
+    );
     create_p.insert(
         "expected_projection_revision".into(),
         json!(expected_revision),
     );
+    if let Some(conv_rev) = expected_conv_rev {
+        create_p.insert("expected_conversation_revision".into(), json!(conv_rev));
+    }
+    if let Some(anchor) = resume_anchor {
+        create_p.insert("resume_anchor".into(), anchor);
+    }
+    create_p.insert("dispatch_principal".into(), dispatch_principal.clone());
     create_p.insert("config".into(), Value::Object(cfg.clone()));
     let created = port_command_async(
         store,
@@ -2221,30 +2425,32 @@ async fn try_resume_failed_turn_in_place_http(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
-    let dispatch_cmd = sup_derived_command_id("sup-ckpt-resume", owner_id, cmd_id, "dispatch");
-    let mut dispatch_p = Map::new();
-    dispatch_p.insert("attempt_id".into(), json!(new_attempt_id));
-    dispatch_p.insert("user_id".into(), json!(owner_id));
-    dispatch_p.insert(
-        "principal".into(),
-        json!({
-            "kind": "user",
-            "subject_id": format!("user:{owner_id}"),
-            "owner_user_id": owner_id,
-            "tenant_id": Value::Null,
-            "scopes": [],
-        }),
-    );
-    dispatch_p.insert("priority".into(), json!(100));
-    dispatch_p.insert("now_ms".into(), json!(now_u64()));
-    let _ = port_command_async(
-        store,
-        "turn.attempt.dispatch_worker",
-        dispatch_p,
-        Some(dispatch_cmd),
-    )
-    .await
-    .ok()?;
+    let already_dispatched = created.get("_needsStart") == Some(&Value::Bool(false))
+        || created.get("job").is_some_and(Value::is_object);
+    if !already_dispatched {
+        let dispatch_cmd = sup_derived_command_id(
+            "sup-ckpt-resume",
+            tenant_scope,
+            owner_id,
+            cmd_id,
+            "dispatch",
+        );
+        let mut dispatch_p = Map::new();
+        dispatch_p.insert("attempt_id".into(), json!(new_attempt_id));
+        dispatch_p.insert("user_id".into(), json!(owner_id));
+        dispatch_p.insert("principal".into(), dispatch_principal);
+        dispatch_p.insert("priority".into(), json!(100));
+        dispatch_p.insert("now_ms".into(), json!(now_u64()));
+        let _ = port_command_async(
+            store,
+            "turn.attempt.dispatch_worker",
+            dispatch_p,
+            Some(dispatch_cmd),
+        )
+        .await
+        .ok()?;
+    }
+    wake_resident_owner(routes, owner_id).await;
     Some(json!({
         "action": "resume",
         "conv_id": conv_id,
@@ -2268,9 +2474,18 @@ pub(super) async fn handle_intervene_conversation(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
+    let principal_ctx = match require_principal(principal, method, path, request_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
+    let tenant = match admission_shared::attended_tenant(routes, principal_ctx, owner_id) {
+        Ok(tenant) => tenant,
+        Err(error) => return error.response(method, path, request_id),
+    };
+    let tenant_scope = tenant.as_deref().unwrap_or("");
     let parsed = match parse_json_body(
         body,
         headers,
@@ -2336,6 +2551,7 @@ pub(super) async fn handle_intervene_conversation(
         if let Err(guard_err) = check_dag_guard(&store, owner_id, caller, conv_id).await {
             write_audit(
                 &store,
+                tenant_scope,
                 owner_id,
                 Some(caller),
                 conv_id,
@@ -2374,6 +2590,134 @@ pub(super) async fn handle_intervene_conversation(
         Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
     };
 
+    let empty_settings = Map::new();
+    let stored_settings = target_doc
+        .get("settings")
+        .or_else(|| target_doc["metadata"].get("settings"))
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_settings);
+    let is_protected_conv = admission_shared::protected_except_plan(
+        conv_id,
+        &admission_shared::without_project_roots(stored_settings),
+    );
+    let mut bound_coordinator: Option<Value> = None;
+    let is_turn_mutating = !matches!(action, InterventionAction::Stop | InterventionAction::Abort);
+    if is_turn_mutating {
+        if !conv_id.starts_with("worker-") {
+            if let Some(project) = stored_settings
+                .get("projectPath")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                match crate::routes::projects::coordinator_turn_scope(
+                    routes, owner_id, project, conv_id,
+                )
+                .await
+                {
+                    Ok(Some(scope)) => {
+                        if !principal_ctx.has_scope("conversations") {
+                            return v4_problem_with_code(
+                                method,
+                                StatusCode::NOT_IMPLEMENTED,
+                                "execution_operation_unsupported",
+                                "Bound coordinator intervention requires the conversations scope",
+                                path,
+                                request_id,
+                            );
+                        }
+                        let Some(canonical) = scope["projectPath"].as_str() else {
+                            return v4_problem_with_code(
+                                method,
+                                StatusCode::NOT_IMPLEMENTED,
+                                "execution_operation_unsupported",
+                                "Bound coordinator scope is invalid",
+                                path,
+                                request_id,
+                            );
+                        };
+                        let allow_extra_roots =
+                            admission_shared::coordinator_session_role(routes, owner_id, &scope)
+                                == "global_router_l0";
+                        if !admission_shared::coordinator_workspace_matches_for_role(
+                            stored_settings,
+                            canonical,
+                            true,
+                            allow_extra_roots,
+                        ) {
+                            return v4_forbidden(
+                                method,
+                                "Coordinator request exceeds its bound project scope",
+                                path,
+                                request_id,
+                            );
+                        }
+                        bound_coordinator = Some(scope);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        return crate::routes::projects::project_error_response(
+                            method, path, request_id, error,
+                        );
+                    }
+                }
+            }
+        }
+        if is_protected_conv && !principal_ctx.has_scope("conversations") {
+            return v4_problem_with_code(
+                method,
+                StatusCode::NOT_IMPLEMENTED,
+                "execution_operation_unsupported",
+                "Protected conversation intervention requires the conversations scope",
+                path,
+                request_id,
+            );
+        }
+        let privileged_override_requested = PRIVILEGED_INTERVENE_OVERRIDE_KEYS
+            .iter()
+            .any(|k| parsed.get(*k).is_some_and(|v| !v.is_null()));
+        if (is_protected_conv || bound_coordinator.is_some()) && privileged_override_requested {
+            return v4_forbidden(
+                method,
+                "Cannot override prompt, tool profile, or disabled tools on a protected or coordinator conversation",
+                path,
+                request_id,
+            );
+        }
+    }
+    let allow_privileged_overrides = !is_protected_conv && bound_coordinator.is_none();
+    let coordinator_stamp = if let Some(ref scope) = bound_coordinator {
+        let role = admission_shared::coordinator_session_role(routes, owner_id, scope);
+        let dest =
+            crate::routes::router::coordinator_report_destination(routes, owner_id, scope).await;
+        Some((role, scope.clone(), dest))
+    } else {
+        None
+    };
+    let build_cfg = |explicit_model: Option<&str>| -> Map<String, Value> {
+        let mut cfg = build_http_turn_config(
+            Some(routes),
+            &target_doc,
+            explicit_model,
+            Some(&parsed),
+            allow_privileged_overrides,
+        );
+        if let Some((role, ref scope, ref dest)) = coordinator_stamp {
+            cfg.insert("sessionRole".into(), json!(role));
+            cfg.insert(
+                tofu_contracts::coordinator_report::ATTEMPT_SCOPE.into(),
+                scope.clone(),
+            );
+            if let Some(destination) = dest {
+                cfg.insert(
+                    tofu_contracts::router_report_notice::ATTEMPT_DESTINATION.into(),
+                    json!(destination),
+                );
+            }
+        }
+        cfg
+    };
+
     let text_arg = parsed
         .get("message")
         .or_else(|| parsed.get("instruction"))
@@ -2386,7 +2730,7 @@ pub(super) async fn handle_intervene_conversation(
     let explicit_model = parsed.get("model").and_then(Value::as_str);
     let cmd_id = idempotency_key
         .as_deref()
-        .map(|k| sup_intervene_command_id(owner_id, conv_id, action.as_str(), k))
+        .map(|k| sup_intervene_command_id(tenant_scope, owner_id, conv_id, action.as_str(), k))
         .unwrap_or_else(|| {
             http_idempotency_command_id(
                 &format!("conversation.intervene.{}", action.as_str()),
@@ -2427,7 +2771,11 @@ pub(super) async fn handle_intervene_conversation(
                         "worker_job.request_cancel",
                         cancel_p,
                         Some(sup_derived_command_id(
-                            "sup-task", owner_id, &cmd_id, task_id,
+                            "sup-task",
+                            tenant_scope,
+                            owner_id,
+                            &cmd_id,
+                            task_id,
                         )),
                     )
                     .await
@@ -2463,9 +2811,11 @@ pub(super) async fn handle_intervene_conversation(
                     request_id,
                 );
             };
-            let cfg = build_http_turn_config(&target_doc, explicit_model, Some(&parsed));
+            let cfg = build_cfg(explicit_model);
             match enqueue_or_steer_http(
+                routes,
                 &store,
+                tenant_scope,
                 owner_id,
                 conv_id,
                 &instruction,
@@ -2516,16 +2866,20 @@ pub(super) async fn handle_intervene_conversation(
                     rec_p,
                     Some(sup_derived_command_id(
                         "sup-recover",
+                        tenant_scope,
                         owner_id,
                         &cmd_id,
                         "recover",
                     )),
                 )
                 .await;
-                let cfg = build_http_turn_config(&target_doc, explicit_model, Some(&parsed));
+                let cfg = build_cfg(explicit_model);
                 if let Some(resumed) = if text_arg.is_none() {
                     try_resume_failed_turn_in_place_http(
+                        routes,
                         &store,
+                        principal_ctx,
+                        tenant.as_deref(),
                         owner_id,
                         conv_id,
                         &target_doc,
@@ -2544,7 +2898,15 @@ pub(super) async fn handle_intervene_conversation(
                         )
                     });
                     match enqueue_or_steer_http(
-                        &store, owner_id, conv_id, &prompt, cfg, false, &cmd_id,
+                        routes,
+                        &store,
+                        tenant_scope,
+                        owner_id,
+                        conv_id,
+                        &prompt,
+                        cfg,
+                        false,
+                        &cmd_id,
                     )
                     .await
                     {
@@ -2607,33 +2969,15 @@ pub(super) async fn handle_intervene_conversation(
             let ended_awaiting_human = turns.last().is_some_and(turn_ended_awaiting_human);
 
             let selected: Option<PendingQuestion> = if let Some(ref gid) = explicit_gid {
-                questions
-                    .iter()
-                    .find(|q| q.guidance_id == *gid)
-                    .cloned()
-                    .or_else(|| {
-                        Some(PendingQuestion {
-                            guidance_id: gid.clone(),
-                            source: "turn_gate".to_owned(),
-                            tool_name: "ask_human".to_owned(),
-                            turn_id: turns
-                                .last()
-                                .and_then(|t| t.get("turnId").and_then(Value::as_str))
-                                .map(str::to_owned),
-                            attempt_id: turns
-                                .last()
-                                .and_then(|t| t.get("currentAttemptId").and_then(Value::as_str))
-                                .map(str::to_owned),
-                            projection_revision: turns
-                                .last()
-                                .and_then(|t| t.get("projectionRevision").and_then(Value::as_u64)),
-                            question: String::new(),
-                            response_type: "free_text".to_owned(),
-                            options: Vec::new(),
-                            recommendation: None,
-                            blocking: true,
-                        })
-                    })
+                let Some(found) = questions.iter().find(|q| q.guidance_id == *gid).cloned() else {
+                    return v4_not_found(
+                        method,
+                        "Pending guidance question not found",
+                        path,
+                        request_id,
+                    );
+                };
+                Some(found)
             } else if questions.len() == 1 {
                 Some(questions[0].clone())
             } else if questions.len() > 1 {
@@ -2676,21 +3020,36 @@ pub(super) async fn handle_intervene_conversation(
                             &key,
                             rec,
                             version,
-                            sup_derived_command_id("sup-decision", owner_id, &cmd_id, "decision"),
+                            sup_derived_command_id(
+                                "sup-decision",
+                                tenant_scope,
+                                owner_id,
+                                &cmd_id,
+                                "decision",
+                            ),
                         )
                         .await
                         {
                             return v4_storage_problem(method, &err, path, request_id, false);
                         }
                     }
-                    let cfg = build_http_turn_config(&target_doc, explicit_model, Some(&parsed));
+                    let cfg = build_cfg(explicit_model);
                     let wake_text = format!(
                         "[Decision Answer for {}]\nQuestion: {}\nAnswer: {answer_text}\nReason: {reason}",
                         q.guidance_id, q.question
                     );
-                    let wake_cmd = sup_derived_command_id("sup-wake", owner_id, &cmd_id, "wake");
+                    let wake_cmd =
+                        sup_derived_command_id("sup-wake", tenant_scope, owner_id, &cmd_id, "wake");
                     let delivery = match enqueue_or_steer_http(
-                        &store, owner_id, conv_id, &wake_text, cfg, true, &wake_cmd,
+                        routes,
+                        &store,
+                        tenant_scope,
+                        owner_id,
+                        conv_id,
+                        &wake_text,
+                        cfg,
+                        true,
+                        &wake_cmd,
                     )
                     .await
                     {
@@ -2748,9 +3107,17 @@ pub(super) async fn handle_intervene_conversation(
                             proj_p.insert("user_id".into(), json!(owner_id));
                             proj_p.insert("conversation_id".into(), json!(conv_id));
                             proj_p.insert("turn_id".into(), json!(turn_id));
-                            proj_p.insert("expected_projection_revision".into(), json!(0));
-                            let proj_cmd =
-                                sup_derived_command_id("sup-proj", owner_id, &cmd_id, "proj");
+                            proj_p.insert(
+                                "expected_projection_revision".into(),
+                                json!(q.projection_revision.unwrap_or(0)),
+                            );
+                            let proj_cmd = sup_derived_command_id(
+                                "sup-proj",
+                                tenant_scope,
+                                owner_id,
+                                &cmd_id,
+                                "proj",
+                            );
                             proj_p.insert(
                                 "human_guidance_answer".into(),
                                 json!({
@@ -2759,24 +3126,39 @@ pub(super) async fn handle_intervene_conversation(
                                     "commandId": proj_cmd,
                                 }),
                             );
-                            let _ = port_command_async(
+                            if let Err(err) = port_command_async(
                                 &store,
                                 "turn.projection.update",
                                 proj_p,
                                 Some(proj_cmd),
                             )
-                            .await;
+                            .await
+                            {
+                                return v4_storage_problem(method, &err, path, request_id, false);
+                            }
                         }
-                        let cfg =
-                            build_http_turn_config(&target_doc, explicit_model, Some(&parsed));
+                        let cfg = build_cfg(explicit_model);
                         let wake_text = format!(
                             "[Answer to pending question {}]\n{answer_text}",
                             q.guidance_id
                         );
-                        let wake_cmd =
-                            sup_derived_command_id("sup-wake", owner_id, &cmd_id, "wake");
+                        let wake_cmd = sup_derived_command_id(
+                            "sup-wake",
+                            tenant_scope,
+                            owner_id,
+                            &cmd_id,
+                            "wake",
+                        );
                         let delivery = match enqueue_or_steer_http(
-                            &store, owner_id, conv_id, &wake_text, cfg, true, &wake_cmd,
+                            routes,
+                            &store,
+                            tenant_scope,
+                            owner_id,
+                            conv_id,
+                            &wake_text,
+                            cfg,
+                            true,
+                            &wake_cmd,
                         )
                         .await
                         {
@@ -2800,10 +3182,13 @@ pub(super) async fn handle_intervene_conversation(
                     }
                 }
             } else {
-                let cfg = build_http_turn_config(&target_doc, explicit_model, Some(&parsed));
-                let reply_cmd = sup_derived_command_id("sup-reply", owner_id, &cmd_id, "reply");
+                let cfg = build_cfg(explicit_model);
+                let reply_cmd =
+                    sup_derived_command_id("sup-reply", tenant_scope, owner_id, &cmd_id, "reply");
                 let delivery = match enqueue_or_steer_http(
+                    routes,
                     &store,
+                    tenant_scope,
                     owner_id,
                     conv_id,
                     &answer_text,
@@ -2833,10 +3218,11 @@ pub(super) async fn handle_intervene_conversation(
     };
 
     if let Some(ref caller) = caller_conv_id {
-        write_edge(&store, owner_id, caller, conv_id, "intervene").await;
+        write_edge(&store, tenant_scope, owner_id, caller, conv_id, "intervene").await;
     }
     let audit_id = write_audit(
         &store,
+        tenant_scope,
         owner_id,
         caller_conv_id.as_deref(),
         conv_id,
@@ -2851,6 +3237,7 @@ pub(super) async fn handle_intervene_conversation(
     receipt["audit_id"] = json!(audit_id);
     write_idem_receipt(
         &store,
+        tenant_scope,
         owner_id,
         &idem_scope,
         idempotency_key.as_deref(),
@@ -2956,29 +3343,46 @@ pub(super) async fn handle_create_watch(
     };
     let subscriber_conv_id = parsed
         .get("subscriber_conv_id")
+        .or_else(|| parsed.get("subscriberConvId"))
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
     if subscriber_conv_id.is_empty() {
         return v4_bad_request(method, "subscriber_conv_id is required", path, request_id);
     }
-    let raw_targets: Vec<String> = parsed
+    let raw_target_field = parsed
         .get("conv_ids")
-        .or_else(|| parsed.get("targets"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
+        .or_else(|| parsed.get("convIds"))
+        .or_else(|| parsed.get("targets"));
+    let targets = match raw_target_field {
+        None | Some(Value::Null) => vec![WATCH_WILDCARD.to_owned()],
+        Some(Value::Array(arr)) => {
+            let cleaned: Vec<String> = arr
+                .iter()
                 .filter_map(Value::as_str)
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    let targets = if raw_targets.is_empty() {
-        vec![WATCH_WILDCARD.to_owned()]
-    } else {
-        raw_targets
+                .collect();
+            if cleaned.is_empty() {
+                return v4_bad_request(
+                    method,
+                    "conv_ids/targets must be a non-empty array when specified; omit or pass [\"*\"] for wildcard",
+                    path,
+                    request_id,
+                );
+            }
+            cleaned
+        }
+        Some(_) => {
+            return v4_bad_request(
+                method,
+                "conv_ids/targets must be an array of conversation IDs",
+                path,
+                request_id,
+            );
+        }
     };
+    let tenant_scope = tenant_id_str(principal);
     let raw_events: Option<Vec<String>> =
         parsed.get("events").and_then(Value::as_array).map(|arr| {
             arr.iter()
@@ -3021,7 +3425,7 @@ pub(super) async fn handle_create_watch(
     let mut seeded_sigs = Map::new();
     if let Ok(snap) = build_snapshot_data(
         &store,
-        Some(routes),
+        routes.task_execution().cloned(),
         owner_id,
         Some(subscriber_conv_id),
         None,
@@ -3098,7 +3502,7 @@ pub(super) async fn handle_create_watch(
         &key,
         watch.clone(),
         None,
-        format!("cw-sub:{watch_id}"),
+        sup_watch_create_command_id(&tenant_scope, owner_id, &watch_id),
     )
     .await
     {
@@ -3130,6 +3534,7 @@ pub(super) async fn handle_delete_watch(
     let Some(owner) = owner_u64(owner_id) else {
         return v4_unauthorized(method, path, request_id);
     };
+    let tenant_scope = tenant_id_str(principal);
     let store = routes.store_arc();
     let key = watch_record_key(owner, watch_id);
     if store_record_get(&store, owner_id, WATCH_NAMESPACE, &key)
@@ -3143,7 +3548,7 @@ pub(super) async fn handle_delete_watch(
         owner_id,
         WATCH_NAMESPACE,
         &key,
-        sup_watch_delete_command_id(owner_id, watch_id),
+        sup_watch_delete_command_id(&tenant_scope, owner_id, watch_id),
     )
     .await
     {
@@ -3215,16 +3620,20 @@ pub(super) async fn handle_watch_events_sse(
 
     let (tx, rx) = mpsc::channel::<Bytes>(32);
     let store = routes.store_arc();
+    let execution = routes.task_execution().cloned();
+    let has_scoped_broker = routes.has_wake_broker();
     let mut shutdown_rx = routes.subscribe_shutdown();
     crate::spawn_task(async move {
-        let guard = WatchStreamGuard::register();
+        let guard = WatchStreamGuard::register(owner_id, &conv_ids, has_scoped_broker);
         let mut seen_sigs: HashMap<String, String> = HashMap::new();
         let empty_states = BTreeSet::new();
 
-        // Emit initial ready frame + immediate catch-up for already-blocked/matching targets.
+        // Capture generation before initial snapshot so any commit landing
+        // while the snapshot is being built triggers an immediate pass.
+        let mut last_gen = guard.generation();
         if let Ok(initial) = build_snapshot_data(
             &store,
-            None,
+            execution.clone(),
             owner_id,
             None,
             None,
@@ -3289,72 +3698,93 @@ pub(super) async fn handle_watch_events_sse(
             if tx.is_closed() || *shutdown_rx.borrow() {
                 break;
             }
-            let notified = guard.notify.notified();
-            tokio::select! {
-                biased;
-                _ = tx.closed() => break,
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
+            let should_refresh = if guard.generation() != last_gen {
+                true
+            } else {
+                let notified = guard.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if guard.generation() != last_gen {
+                    true
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = tx.closed() => break,
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                            false
+                        }
+                        _ = notified => true,
+                        _ = tokio::time::sleep(heartbeat) => {
+                            if tx.send(Bytes::from_static(b": heartbeat\n\n")).await.is_err() {
+                                break;
+                            }
+                            false
+                        }
                     }
                 }
-                _ = notified => {
-                    let Ok(snap) = build_snapshot_data(
-                        &store,
-                        None,
-                        owner_id,
-                        None,
-                        None,
-                        &empty_states,
-                        &conv_ids,
-                        None,
-                        false,
-                        DEFAULT_SNAPSHOT_LIMIT,
-                    ).await else {
+            };
+            if !should_refresh {
+                continue;
+            }
+            last_gen = guard.generation();
+            let Ok(snap) = build_snapshot_data(
+                &store,
+                execution.clone(),
+                owner_id,
+                None,
+                None,
+                &empty_states,
+                &conv_ids,
+                None,
+                false,
+                DEFAULT_SNAPSHOT_LIMIT,
+            )
+            .await
+            else {
+                // Never emit synthetic transitions on transient storage errors.
+                continue;
+            };
+            if let Some(convs) = snap["conversations"].as_array() {
+                let mut current_keys: HashSet<String> = HashSet::with_capacity(convs.len());
+                for c in convs {
+                    let cid = c["conv_id"].as_str().unwrap_or("");
+                    let sig = c["state_sig"].as_str().unwrap_or("");
+                    if cid.is_empty() {
                         continue;
-                    };
-                    if let Some(convs) = snap["conversations"].as_array() {
-                        for c in convs {
-                            let cid = c["conv_id"].as_str().unwrap_or("");
-                            let sig = c["state_sig"].as_str().unwrap_or("");
-                            if cid.is_empty() {
-                                continue;
+                    }
+                    current_keys.insert(cid.to_owned());
+                    if seen_sigs.get(cid).map(String::as_str) == Some(sig) {
+                        continue;
+                    }
+                    seen_sigs.insert(cid.to_owned(), sig.to_owned());
+                    let rs = c["run_state"]
+                        .as_str()
+                        .and_then(RunState::parse)
+                        .unwrap_or(RunState::Idle);
+                    if let Some(ev) = WatchEvent::from_run_state(rs) {
+                        if events.contains(&ev) {
+                            let frame = format!(
+                                "event: transition\ndata: {}\n\n",
+                                json!({
+                                    "type": "transition",
+                                    "event": ev.as_str(),
+                                    "catch_up": false,
+                                    "conversation": c,
+                                })
+                            );
+                            if tx.send(Bytes::from(frame)).await.is_err() {
+                                return;
                             }
-                            if seen_sigs.get(cid).map(String::as_str) == Some(sig) {
-                                continue;
-                            }
-                            seen_sigs.insert(cid.to_owned(), sig.to_owned());
-                            let rs = c["run_state"]
-                                .as_str()
-                                .and_then(RunState::parse)
-                                .unwrap_or(RunState::Idle);
-                            if let Some(ev) = WatchEvent::from_run_state(rs) {
-                                if events.contains(&ev) {
-                                    let frame = format!(
-                                        "event: transition\ndata: {}\n\n",
-                                        json!({
-                                            "type": "transition",
-                                            "event": ev.as_str(),
-                                            "catch_up": false,
-                                            "conversation": c,
-                                        })
-                                    );
-                                    if tx.send(Bytes::from(frame)).await.is_err() {
-                                        return;
-                                    }
-                                    if once {
-                                        return;
-                                    }
-                                }
+                            if once {
+                                return;
                             }
                         }
                     }
                 }
-                _ = tokio::time::sleep(heartbeat) => {
-                    if tx.send(Bytes::from_static(b": heartbeat\n\n")).await.is_err() {
-                        break;
-                    }
-                }
+                seen_sigs.retain(|k, _| current_keys.contains(k));
             }
         }
     });
@@ -3363,715 +3793,4 @@ pub(super) async fn handle_watch_events_sse(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Mutex;
-
-    struct BoundedFallbackStore {
-        turn_list_calls: AtomicUsize,
-        page_calls: AtomicUsize,
-    }
-
-    impl ApiStoragePort for BoundedFallbackStore {
-        fn query(
-            &self,
-            operation: &str,
-            payload: &Map<String, Value>,
-        ) -> Result<Value, RouteStorageError> {
-            match operation {
-                "turn.sync.snapshot" => Err(RouteStorageError::new(
-                    "database_resource_exhausted",
-                    "turn list exceeds its bounded streamed payload",
-                    false,
-                    None,
-                    Some("turn.sync.snapshot".to_owned()),
-                )),
-                "turn.sync.page" => {
-                    self.page_calls.fetch_add(1, Ordering::SeqCst);
-                    let seq = payload
-                        .get("sync_sequence")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    if seq == 0 {
-                        Ok(json!({ "stale": true, "syncSequence": 77 }))
-                    } else {
-                        assert_eq!(seq, 77);
-                        assert_eq!(payload.get("lane_id").and_then(Value::as_str), Some("main"));
-                        Ok(json!({
-                            "turns": [{
-                                "turnId": "t-77",
-                                "actor": "assistant",
-                                "kind": "reply",
-                                "status": "completed",
-                                "projection": { "role": "assistant", "content": "bounded tail ok" }
-                            }],
-                            "totalTurns": 412,
-                            "syncSequence": 77,
-                            "hasMore": true,
-                        }))
-                    }
-                }
-                "turn.list" => {
-                    self.turn_list_calls.fetch_add(1, Ordering::SeqCst);
-                    panic!("unbounded turn.list must never be called after snapshot resource exhaustion");
-                }
-                _ => Ok(Value::Null),
-            }
-        }
-
-        fn command(
-            &self,
-            _operation: &str,
-            _payload: &Map<String, Value>,
-            _idempotency_key: Option<&str>,
-        ) -> Result<Value, RouteStorageError> {
-            Ok(Value::Null)
-        }
-    }
-
-    #[tokio::test]
-    async fn read_tail_turns_uses_bounded_sync_page_handshake_and_skips_unbounded_turn_list() {
-        let store = Arc::new(BoundedFallbackStore {
-            turn_list_calls: AtomicUsize::new(0),
-            page_calls: AtomicUsize::new(0),
-        });
-        let port: Arc<dyn ApiStoragePort> = store.clone();
-        let (turns, total) = read_tail_turns(&port, 1, "coordinator-huge", 4).await;
-        assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0]["turnId"], "t-77");
-        assert_eq!(total, Some(412));
-        assert_eq!(store.page_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(store.turn_list_calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn build_http_turn_config_preserves_persisted_headless_settings_for_intervene() {
-        let doc = json!({
-            "convId": "conv-headless-1",
-            "settings": {
-                "model": "deepseek-v4.1-flash",
-                "projectPath": "/tmp/ws",
-                "toolProfile": "minimal",
-                "presentationSurface": "headless",
-                "systemPrompt": "Strict benchmark instructions",
-                "systemPromptMode": "append",
-                "disabledTools": ["web_search", "browser_open"],
-                "reasoningEffort": "low",
-                "thinkingDepth": "low",
-                "maxTokens": 16384,
-                "temperature": 0.2,
-                "contextWindow": 131072,
-                "memoryEnabled": false,
-                "humanGuidanceEnabled": false
-            }
-        });
-        let cfg = build_http_turn_config(&doc, None, None);
-        assert_eq!(cfg.get("model"), Some(&json!("deepseek-v4.1-flash")));
-        assert_eq!(cfg.get("projectPath"), Some(&json!("/tmp/ws")));
-        assert_eq!(cfg.get("workspace"), Some(&json!("/tmp/ws")));
-        assert_eq!(cfg.get("toolProfile"), Some(&json!("minimal")));
-        assert_eq!(cfg.get("presentationSurface"), Some(&json!("headless")));
-        assert_eq!(
-            cfg.get("systemPrompt"),
-            Some(&json!("Strict benchmark instructions"))
-        );
-        assert_eq!(cfg.get("systemPromptMode"), Some(&json!("append")));
-        assert_eq!(
-            cfg.get("disabledTools"),
-            Some(&json!(["web_search", "browser_open"]))
-        );
-        assert_eq!(cfg.get("reasoningEffort"), Some(&json!("low")));
-        assert_eq!(cfg.get("thinkingDepth"), Some(&json!("low")));
-        assert_eq!(cfg.get("maxTokens"), Some(&json!(16384)));
-        assert_eq!(cfg.get("temperature"), Some(&json!(0.2)));
-        assert_eq!(cfg.get("contextWindow"), Some(&json!(131072)));
-        assert_eq!(cfg.get("memoryEnabled"), Some(&json!(false)));
-        assert_eq!(cfg.get("humanGuidanceEnabled"), Some(&json!(false)));
-    }
-
-    #[tokio::test]
-    async fn handle_create_conversation_unifies_headless_defaults_and_forwards_config() {
-        use std::sync::Mutex;
-
-        struct CaptureStore {
-            commands: Mutex<Vec<(String, Map<String, Value>)>>,
-        }
-        impl ApiStoragePort for CaptureStore {
-            fn query(
-                &self,
-                _operation: &str,
-                _payload: &Map<String, Value>,
-            ) -> Result<Value, RouteStorageError> {
-                Ok(Value::Null)
-            }
-            fn command(
-                &self,
-                operation: &str,
-                payload: &Map<String, Value>,
-                _idempotency_key: Option<&str>,
-            ) -> Result<Value, RouteStorageError> {
-                self.commands
-                    .lock()
-                    .unwrap()
-                    .push((operation.to_owned(), payload.clone()));
-                Ok(json!({
-                    "turn": { "turnId": "turn-1" },
-                    "attempt": { "attemptId": "att-1" }
-                }))
-            }
-        }
-
-        let store = Arc::new(CaptureStore {
-            commands: Mutex::new(Vec::new()),
-        });
-        let routes = NativeRoutes::with_store(store.clone());
-        let principal = AuthContext {
-            key_id: "k-headless".into(),
-            name: "headless-test".into(),
-            scopes: ["conversations".to_owned()].into_iter().collect(),
-            rate_limit_rpm: 0,
-            rate_limit_tpd: 0,
-            via_open_mode: false,
-            owner_user_id: Some(1),
-            account_user_id: String::new(),
-            tenant_id: None,
-        };
-        let body = serde_json::to_vec(&json!({
-            "title": "tb41-arm-b-unified",
-            "project_path": "/tmp/ws",
-            "model": "deepseek-v4.1-flash",
-            "reasoning_effort": "low",
-            "initial_message": "Fix the bug"
-        }))
-        .unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let resp = handle_create_conversation(
-            &routes,
-            &Method::POST,
-            "/api/v4/conversations",
-            &headers,
-            &body,
-            Some(&principal),
-            "req-headless-1",
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::CREATED);
-
-        let cmds = store.commands.lock().unwrap();
-        let (_, create_pair) = cmds
-            .iter()
-            .find(|(op, _)| op == "turn.create_pair")
-            .expect("must dispatch turn.create_pair");
-        let turn_cfg = create_pair["config"].as_object().expect("turn config");
-        assert_eq!(turn_cfg.get("model"), Some(&json!("deepseek-v4.1-flash")));
-        assert_eq!(turn_cfg.get("workspace"), Some(&json!("/tmp/ws")));
-        assert_eq!(turn_cfg.get("toolProfile"), Some(&json!("minimal")));
-        assert_eq!(
-            turn_cfg.get("presentationSurface"),
-            Some(&json!("headless"))
-        );
-        assert_eq!(turn_cfg.get("maxTokens"), Some(&json!(16384)));
-        assert_eq!(turn_cfg.get("reasoningEffort"), Some(&json!("low")));
-        assert_eq!(turn_cfg.get("humanGuidanceEnabled"), Some(&json!(false)));
-        assert_eq!(turn_cfg.get("memoryEnabled"), Some(&json!(false)));
-
-        let persisted = create_pair
-            .get("conversation_defaults")
-            .and_then(|d| d.get("settings"))
-            .and_then(Value::as_object)
-            .expect("persisted settings");
-        assert_eq!(persisted.get("toolProfile"), Some(&json!("minimal")));
-        assert_eq!(persisted.get("maxTokens"), Some(&json!(16384)));
-        assert_eq!(persisted.get("reasoningEffort"), Some(&json!("low")));
-    }
-
-    fn assert_bounded_clean_cmd_id(id: &str, label: &str) {
-        assert!(
-            id.len() <= crate::routes::wire_helpers::MAX_RECEIPT_COMMAND_ID_BYTES,
-            "{label}: len {} exceeds 200 ({id:?})",
-            id.len()
-        );
-        assert!(
-            !id.bytes().any(|b| b.is_ascii_control()),
-            "{label}: contains ASCII control byte ({id:?})"
-        );
-    }
-
-    #[test]
-    fn supervision_command_ids_preserve_short_and_bound_overflow_or_control() {
-        // Short ASCII candidates preserved verbatim.
-        assert_eq!(
-            sup_edge_command_id(7, "create", "s1", "t1"),
-            "sup-edge:create:s1:t1"
-        );
-        assert_eq!(
-            sup_idem_command_id(7, "create", "k1", "7:idem:create:k1"),
-            "sup-idem:7:idem:create:k1"
-        );
-        assert_eq!(sup_create_command_id(7, "k1"), "sup-create:7:k1");
-        assert_eq!(
-            sup_intervene_command_id(7, "c1", "steer", "k1"),
-            "sup-int:c1:steer:k1"
-        );
-        assert_eq!(
-            sup_derived_command_id("sup-steer", 7, "base-1", "steer"),
-            "base-1:steer"
-        );
-        assert_eq!(
-            sup_derived_command_id("sup-queue", 7, "base-1", "queue"),
-            "base-1:queue"
-        );
-        assert_eq!(
-            sup_derived_command_id("sup-task", 7, "base-1", "task-1"),
-            "base-1:task-1"
-        );
-        assert_eq!(
-            sup_derived_command_id("sup-recover", 7, "base-1", "recover"),
-            "base-1:recover"
-        );
-        assert_eq!(
-            sup_derived_command_id("sup-decision", 7, "base-1", "decision"),
-            "base-1:decision"
-        );
-        assert_eq!(
-            sup_derived_command_id("sup-proj", 7, "base-1", "proj"),
-            "base-1:proj"
-        );
-        assert_eq!(
-            sup_derived_command_id("sup-wake", 7, "base-1", "wake"),
-            "base-1:wake"
-        );
-        assert_eq!(
-            sup_derived_command_id("sup-reply", 7, "base-1", "reply"),
-            "base-1:reply"
-        );
-        assert_eq!(sup_watch_delete_command_id(7, "cw-abc"), "cw-del:cw-abc");
-
-        // Oversized ASCII and multi-byte UTF-8 inputs are deterministically bounded and owner-scoped.
-        let long_ascii = "a".repeat(220);
-        let long_utf8 = "监".repeat(80);
-        for (tag, val) in [("ascii", long_ascii.as_str()), ("utf8", long_utf8.as_str())] {
-            let e7 = sup_edge_command_id(7, "create", val, "t1");
-            assert_eq!(e7, sup_edge_command_id(7, "create", val, "t1"));
-            assert_ne!(e7, sup_edge_command_id(8, "create", val, "t1"));
-            assert_bounded_clean_cmd_id(&e7, tag);
-
-            let key7 = format!("7:idem:create:{val}");
-            let key8 = format!("8:idem:create:{val}");
-            let i7 = sup_idem_command_id(7, "create", val, &key7);
-            assert_eq!(i7, sup_idem_command_id(7, "create", val, &key7));
-            assert_ne!(i7, sup_idem_command_id(8, "create", val, &key8));
-            assert_bounded_clean_cmd_id(&i7, tag);
-
-            let c7 = sup_create_command_id(7, val);
-            assert_eq!(c7, sup_create_command_id(7, val));
-            assert_ne!(c7, sup_create_command_id(8, val));
-            assert_bounded_clean_cmd_id(&c7, tag);
-
-            let int7 = sup_intervene_command_id(7, val, "steer", "k1");
-            assert_eq!(int7, sup_intervene_command_id(7, val, "steer", "k1"));
-            assert_ne!(int7, sup_intervene_command_id(8, val, "steer", "k1"));
-            assert_bounded_clean_cmd_id(&int7, tag);
-
-            let w7 = sup_watch_delete_command_id(7, val);
-            assert_eq!(w7, sup_watch_delete_command_id(7, val));
-            assert_ne!(w7, sup_watch_delete_command_id(8, val));
-            assert_bounded_clean_cmd_id(&w7, tag);
-        }
-
-        // Control bytes trigger hashed fallback even when short.
-        for bad in ["bad\r1", "bad\n1", "bad\x001"] {
-            assert_bounded_clean_cmd_id(&sup_edge_command_id(7, "create", bad, "t1"), "edge-ctrl");
-            let key = format!("7:idem:create:{bad}");
-            assert_bounded_clean_cmd_id(&sup_idem_command_id(7, "create", bad, &key), "idem-ctrl");
-            assert_bounded_clean_cmd_id(&sup_create_command_id(7, bad), "create-ctrl");
-            assert_bounded_clean_cmd_id(
-                &sup_intervene_command_id(7, "c1", "steer", bad),
-                "int-ctrl",
-            );
-            assert_bounded_clean_cmd_id(
-                &sup_derived_command_id("sup-steer", 7, bad, "steer"),
-                "derived-ctrl",
-            );
-            assert_bounded_clean_cmd_id(
-                &sup_derived_command_id("sup-task", 7, "base", bad),
-                "task-ctrl",
-            );
-            assert_bounded_clean_cmd_id(&sup_watch_delete_command_id(7, bad), "watch-ctrl");
-        }
-
-        // Near-200-byte base cmd_id: all derived suffixes stay bounded and pairwise distinct.
-        let near_limit = "x".repeat(crate::routes::wire_helpers::MAX_RECEIPT_COMMAND_ID_BYTES - 1);
-        let derived = [
-            sup_derived_command_id("sup-steer", 7, &near_limit, "steer"),
-            sup_derived_command_id("sup-queue", 7, &near_limit, "queue"),
-            sup_derived_command_id("sup-task", 7, &near_limit, "task-1"),
-            sup_derived_command_id("sup-task", 7, &near_limit, "steer"),
-            sup_derived_command_id("sup-recover", 7, &near_limit, "recover"),
-            sup_derived_command_id("sup-decision", 7, &near_limit, "decision"),
-            sup_derived_command_id("sup-proj", 7, &near_limit, "proj"),
-            sup_derived_command_id("sup-wake", 7, &near_limit, "wake"),
-            sup_derived_command_id("sup-reply", 7, &near_limit, "reply"),
-        ];
-        let unique: HashSet<&str> = derived.iter().map(String::as_str).collect();
-        assert_eq!(unique.len(), derived.len(), "derived IDs must not collide");
-        for id in &derived {
-            assert_bounded_clean_cmd_id(id, "derived-near-limit");
-        }
-        assert_ne!(
-            sup_derived_command_id("sup-steer", 7, &near_limit, "steer"),
-            sup_derived_command_id("sup-steer", 8, &near_limit, "steer")
-        );
-    }
-
-    struct LegacyTailStore {
-        conv_gets: Mutex<Vec<Map<String, Value>>>,
-    }
-
-    impl ApiStoragePort for LegacyTailStore {
-        fn query(
-            &self,
-            operation: &str,
-            payload: &Map<String, Value>,
-        ) -> Result<Value, RouteStorageError> {
-            match operation {
-                "conversation.get" => {
-                    self.conv_gets.lock().unwrap().push(payload.clone());
-                    let metadata = json!({
-                        "id": "conv-legacy", "title": "Legacy", "msg_count": 3, "rev": 1,
-                        "created_at": 1, "updated_at": 2, "settings": {},
-                    });
-                    if payload.get("derive_messages") == Some(&json!(true)) {
-                        let window = payload
-                            .get("message_window")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        assert!(
-                            window > 0,
-                            "unbounded derived conversation.get: {payload:?}"
-                        );
-                        if window > 2 {
-                            return Err(RouteStorageError::new(
-                                "database_resource_exhausted",
-                                "turn list exceeds its bounded streamed payload",
-                                false,
-                                None,
-                                Some("conversation.get".to_owned()),
-                            ));
-                        }
-                        let messages: Vec<Value> = (3 - window..3)
-                            .map(|i| {
-                                json!({
-                                    "role": "user",
-                                    "_msgId": format!("m-{i}"),
-                                    "content": format!("msg-{i}"),
-                                    "timestamp": i,
-                                })
-                            })
-                            .collect();
-                        Ok(json!({
-                            "metadata": metadata,
-                            "messages": messages,
-                            "message_page": {"total_count": 3, "start": 3 - window, "end": 3},
-                        }))
-                    } else {
-                        assert_eq!(
-                            payload.get("derive_messages"),
-                            Some(&json!(false)),
-                            "metadata conversation.get: {payload:?}"
-                        );
-                        Ok(json!({"metadata": metadata, "messages": []}))
-                    }
-                }
-                "turn.sync.snapshot" => Ok(json!({
-                    "turns": [],
-                    "turnWindow": {"laneId": "main", "totalTurns": 0, "hasMore": false},
-                })),
-                _ => Ok(Value::Null),
-            }
-        }
-
-        fn command(
-            &self,
-            _operation: &str,
-            _payload: &Map<String, Value>,
-            _idempotency_key: Option<&str>,
-        ) -> Result<Value, RouteStorageError> {
-            Ok(Value::Null)
-        }
-    }
-
-    #[tokio::test]
-    async fn supervision_handlers_align_and_bound_reused_command_ids() {
-        struct CmdRecordStore {
-            busy_turn_create: bool,
-            commands: Mutex<Vec<(String, Map<String, Value>, Option<String>)>>,
-        }
-        impl ApiStoragePort for CmdRecordStore {
-            fn query(
-                &self,
-                operation: &str,
-                _payload: &Map<String, Value>,
-            ) -> Result<Value, RouteStorageError> {
-                match operation {
-                    "worker_job.active.list" => Ok(json!([{
-                        "conversationId": "conv-1",
-                        "taskId": "task-1",
-                        "attemptId": "att-1",
-                        "status": "running",
-                    }])),
-                    "conversation.get" => Ok(json!({"conv_id": "conv-1", "settings": {}})),
-                    "turn.sync.snapshot" => {
-                        Ok(json!({"turns": [{"turnId": "turn-1", "status": "completed"}]}))
-                    }
-                    "turn.list" => Ok(json!([{"turnId": "turn-1", "status": "completed"}])),
-                    "record.get" => Ok(Value::Null),
-                    _ => Ok(Value::Null),
-                }
-            }
-            fn command(
-                &self,
-                operation: &str,
-                payload: &Map<String, Value>,
-                idempotency_key: Option<&str>,
-            ) -> Result<Value, RouteStorageError> {
-                self.commands.lock().unwrap().push((
-                    operation.to_owned(),
-                    payload.clone(),
-                    idempotency_key.map(str::to_owned),
-                ));
-                if operation == "turn.create_pair" && self.busy_turn_create {
-                    return Err(RouteStorageError::new(
-                        "turn_in_progress",
-                        "lane is busy",
-                        false,
-                        None,
-                        None,
-                    ));
-                }
-                Ok(json!({
-                    "turn": { "turnId": "turn-1" },
-                    "attempt": { "attemptId": "att-1" }
-                }))
-            }
-        }
-
-        let principal = AuthContext {
-            key_id: "k-sup".into(),
-            name: "sup-test".into(),
-            scopes: ["conversations".to_owned()].into_iter().collect(),
-            rate_limit_rpm: 0,
-            rate_limit_tpd: 0,
-            via_open_mode: false,
-            owner_user_id: Some(7),
-            account_user_id: String::new(),
-            tenant_id: None,
-        };
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-
-        // 1. handle_create_conversation reuses bounded cmd_id across payload, _msgId, and RPC arg.
-        let long_idem = "k".repeat(220);
-        let expected_create = sup_create_command_id(7, &long_idem);
-        let create_store = Arc::new(CmdRecordStore {
-            busy_turn_create: false,
-            commands: Mutex::new(Vec::new()),
-        });
-        let create_routes = NativeRoutes::with_store(create_store.clone());
-        let body_with_msg = serde_json::to_vec(&json!({
-            "idempotency_key": long_idem,
-            "initial_message": "hello",
-            "caller_conv_id": "s".repeat(220),
-        }))
-        .unwrap();
-        let resp = handle_create_conversation(
-            &create_routes,
-            &Method::POST,
-            "/api/v4/conversations",
-            &headers,
-            &body_with_msg,
-            Some(&principal),
-            "req-1",
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::CREATED);
-        {
-            let cmds = create_store.commands.lock().unwrap();
-            let (_, payload, cmd_arg) = cmds
-                .iter()
-                .find(|(op, _, _)| op == "turn.create_pair")
-                .expect("turn.create_pair recorded");
-            assert_eq!(cmd_arg.as_deref(), Some(expected_create.as_str()));
-            assert_eq!(
-                payload["command_id"].as_str(),
-                Some(expected_create.as_str())
-            );
-            assert_eq!(
-                payload["input_projection"]["_msgId"].as_str(),
-                Some(expected_create.as_str())
-            );
-            for (op, _, arg) in cmds.iter() {
-                if let Some(id) = arg.as_deref() {
-                    assert_bounded_clean_cmd_id(id, op);
-                }
-            }
-        }
-
-        // Without initial_message, conversation.create reuses the same bounded cmd_id.
-        let create_bare_store = Arc::new(CmdRecordStore {
-            busy_turn_create: false,
-            commands: Mutex::new(Vec::new()),
-        });
-        let create_bare_routes = NativeRoutes::with_store(create_bare_store.clone());
-        let body_bare = serde_json::to_vec(&json!({"idempotency_key": long_idem})).unwrap();
-        let resp = handle_create_conversation(
-            &create_bare_routes,
-            &Method::POST,
-            "/api/v4/conversations",
-            &headers,
-            &body_bare,
-            Some(&principal),
-            "req-2",
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::CREATED);
-        {
-            let cmds = create_bare_store.commands.lock().unwrap();
-            let (_, _, cmd_arg) = cmds
-                .iter()
-                .find(|(op, _, _)| op == "conversation.create")
-                .expect("conversation.create recorded");
-            assert_eq!(cmd_arg.as_deref(), Some(expected_create.as_str()));
-            assert_bounded_clean_cmd_id(&expected_create, "conversation.create");
-        }
-
-        // 2. enqueue_or_steer_http aligns steer_p["command_id"] and RPC arg, and bounds queue.
-        let near_base = "b".repeat(crate::routes::wire_helpers::MAX_RECEIPT_COMMAND_ID_BYTES - 2);
-        let busy_store = Arc::new(CmdRecordStore {
-            busy_turn_create: true,
-            commands: Mutex::new(Vec::new()),
-        });
-        let busy_port: Arc<dyn ApiStoragePort> = busy_store.clone();
-        let _ = enqueue_or_steer_http(&busy_port, 7, "conv-1", "hi", Map::new(), true, &near_base)
-            .await
-            .unwrap();
-        let _ = enqueue_or_steer_http(&busy_port, 7, "conv-1", "hi", Map::new(), false, &near_base)
-            .await
-            .unwrap();
-        {
-            let cmds = busy_store.commands.lock().unwrap();
-            let (_, steer_payload, steer_arg) = cmds
-                .iter()
-                .find(|(op, _, _)| op == "turn.steer.commit")
-                .expect("turn.steer.commit recorded");
-            let steer_id = steer_arg.as_deref().expect("steer command_id");
-            assert_bounded_clean_cmd_id(steer_id, "turn.steer.commit");
-            assert_eq!(steer_payload["command_id"].as_str(), Some(steer_id));
-
-            let (_, _, queue_arg) = cmds
-                .iter()
-                .find(|(op, _, _)| op == "queue.enqueue")
-                .expect("queue.enqueue recorded");
-            let queue_id = queue_arg.as_deref().expect("queue command_id");
-            assert_bounded_clean_cmd_id(queue_id, "queue.enqueue");
-            assert_ne!(steer_id, queue_id);
-        }
-
-        // 3. handle_intervene_conversation answer (detached turn_gate) keeps :proj JSON/RPC equal
-        //    and bounds :wake when sup-int cmd_id is near 200 bytes.
-        let int_store = Arc::new(CmdRecordStore {
-            busy_turn_create: false,
-            commands: Mutex::new(Vec::new()),
-        });
-        let int_routes = NativeRoutes::with_store(int_store.clone());
-        let prefix_len = "sup-int:conv-1:answer:".len();
-        let near_idem =
-            "z".repeat(crate::routes::wire_helpers::MAX_RECEIPT_COMMAND_ID_BYTES - prefix_len - 1);
-        let answer_body = serde_json::to_vec(&json!({
-            "action": "answer",
-            "message": "approved",
-            "guidance_id": "g-1",
-            "idempotency_key": near_idem,
-        }))
-        .unwrap();
-        let resp = handle_intervene_conversation(
-            &int_routes,
-            "conv-1",
-            &Method::POST,
-            "/api/v4/conversations/conv-1/intervene",
-            &headers,
-            &answer_body,
-            Some(&principal),
-            "req-3",
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        {
-            let cmds = int_store.commands.lock().unwrap();
-            let (_, proj_payload, proj_arg) = cmds
-                .iter()
-                .find(|(op, _, _)| op == "turn.projection.update")
-                .expect("turn.projection.update recorded");
-            let proj_id = proj_arg.as_deref().expect("proj command_id");
-            assert_bounded_clean_cmd_id(proj_id, "turn.projection.update");
-            assert_eq!(
-                proj_payload["human_guidance_answer"]["commandId"].as_str(),
-                Some(proj_id)
-            );
-            let (_, _, wake_arg) = cmds
-                .iter()
-                .find(|(op, _, _)| op == "turn.create_pair")
-                .expect("wake turn.create_pair recorded");
-            let wake_id = wake_arg.as_deref().expect("wake command_id");
-            assert_bounded_clean_cmd_id(wake_id, "wake turn.create_pair");
-            assert_ne!(proj_id, wake_id);
-        }
-    }
-
-    #[tokio::test]
-    async fn conversation_tail_legacy_messages_use_bounded_window_and_keep_tail() {
-        use http_body_util::BodyExt;
-        let store = Arc::new(LegacyTailStore {
-            conv_gets: Mutex::new(Vec::new()),
-        });
-        let routes = NativeRoutes::with_store(store.clone());
-        let principal = AuthContext {
-            key_id: "k-tail".into(),
-            name: "tail-test".into(),
-            scopes: ["conversations".to_owned()].into_iter().collect(),
-            rate_limit_rpm: 0,
-            rate_limit_tpd: 0,
-            via_open_mode: false,
-            owner_user_id: Some(7),
-            account_user_id: String::new(),
-            tenant_id: None,
-        };
-        let resp = handle_conversation_tail(
-            &routes,
-            "conv-legacy",
-            &Method::GET,
-            "/api/v4/conversations/conv-legacy/tail",
-            None,
-            &HeaderMap::new(),
-            Some(&principal),
-            "req-legacy-tail",
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        let body: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["data"]["total_turns"], json!(3));
-        assert_eq!(body["data"]["turns"].as_array().unwrap().len(), 1);
-        assert_eq!(body["data"]["turns"][0]["turn_id"], json!("m-2"));
-        let windows: Vec<u64> = store
-            .conv_gets
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|p| p.get("message_window").and_then(Value::as_u64))
-            .collect();
-        assert_eq!(windows, vec![6, 3, 1]);
-    }
-}
+mod tests;

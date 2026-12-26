@@ -1,5 +1,7 @@
 # Conversation rendering contract
 
+Internal machine briefs carrying explicit execute relay instructions show the localized brief label and keep the verbatim payload in technical details. Swarm summaries omit the courier header. This presentation rule never classifies a human message as a machine brief.
+
 > **Cutover note (2026-12-07):** this contract now names the current browser
 > owners. The Python rendering sections were removed with the Python tree on
 > 2026-12-04; historical layout decisions remain in Git.

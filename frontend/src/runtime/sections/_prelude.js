@@ -109,8 +109,10 @@ import { createProjectConversationNavigation } from '../features/project-convers
 
 
 /* Direct section imports share the shell's offer to recover failed assets. */
+let _triggerBuildManifestCheck = null;
 const loadLazyFeature = (feature, load) => load().catch(error => {
   offerFeatureLoadRecovery(feature, error);
+  _triggerBuildManifestCheck?.();
   throw error;
 });
 
@@ -515,6 +517,18 @@ retainedCompositionLifecycle.add(() => composerOptionsSheet.destroy());
 retainedCompositionLifecycle.add(() => _imageViewerActions?.destroy());
 retainedCompositionLifecycle.add(() => _humanGuidanceActions?.destroy());
 let buildUpdateNotice = null;
+function _resolveViteManifestUrl() {
+  const el = document.querySelector(
+    'script[src*="/static/vite/assets/main-"], script[src^="static/vite/assets/main-"]',
+  );
+  const src = el ? (el.getAttribute('src') || '') : '';
+  if (src) {
+    const clean = src.split(/[?#]/)[0];
+    const replaced = clean.replace(/\/assets\/main-[^/]+\.js$/, '/manifest.json');
+    if (replaced !== clean) return replaced;
+  }
+  return '/static/vite/manifest.json';
+}
 const buildWatchController = createBuildWatchController({
   subscribeBuildId: (listener) => (
     typeof pushOnBuildId === 'function' ? pushOnBuildId(listener) : () => {}
@@ -522,6 +536,39 @@ const buildWatchController = createBuildWatchController({
   loadedBuildId: () => (
     typeof _loadedBuildId === 'function' ? _loadedBuildId() : null
   ),
+  subscribeManifestCheck: (listener) => {
+    const cleanups = [];
+    if (typeof pushOnReconnect === 'function') {
+      cleanups.push(pushOnReconnect(listener));
+    }
+    const onVisible = () => {
+      const hidden = (typeof document !== 'undefined' && !!document.hidden)
+        || runtimeScope.nativeVisibility?.isHidden?.() === true;
+      if (!hidden) listener();
+    };
+    if (runtimeScope.PageWakeCoordinator?.subscribe) {
+      cleanups.push(runtimeScope.PageWakeCoordinator.subscribe(onVisible));
+    } else if (typeof document !== 'undefined' && document.addEventListener) {
+      document.addEventListener('visibilitychange', onVisible);
+      cleanups.push(() => document.removeEventListener('visibilitychange', onVisible));
+    }
+    return () => {
+      for (const cleanup of cleanups) {
+        try { cleanup?.(); } catch (_) {}
+      }
+    };
+  },
+  fetchManifest: async (signal) => {
+    const response = await fetch(_resolveViteManifestUrl(), {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      signal,
+    });
+    if (!response.ok) return null;
+    const etag = response.headers?.get?.('etag') ?? null;
+    const body = await response.text();
+    return { etag, body };
+  },
   showUpdateNotice: (buildId) => {
     buildUpdateNotice?.dismiss();
     buildUpdateNotice = buildId ? showUiToast(t('buildWatch.title'), {
@@ -533,7 +580,9 @@ const buildWatchController = createBuildWatchController({
     '[BuildWatch] lifecycle error:', error?.message || error,
   ),
 });
+_triggerBuildManifestCheck = () => { void buildWatchController.checkManifest(); };
 retainedCompositionLifecycle.add(() => {
+  _triggerBuildManifestCheck = null;
   buildWatchController.destroy();
   buildUpdateNotice?.dismiss();
 });

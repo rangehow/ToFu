@@ -70,4 +70,15 @@ final class SupervisorUrlTests: XCTestCase {
         XCTAssertTrue(SupervisorUrl.explainFailure(code: 0, rawMessage: "timeout").contains("timeout"))
         XCTAssertEqual(SupervisorUrl.explainFailure(code: 418, rawMessage: "teapot"), "teapot")
     }
+
+    func test_explainFailure_uses_derived_custom_port_and_preserves_lifecycle_403() {
+        let sup = SupervisorUrl.fromServerUrl("https://h.example/proxy/15005/")!
+        XCTAssertEqual(sup.port, "15006")
+        XCTAssertTrue(SupervisorUrl.explainFailure(code: 502, rawMessage: "Bad Gateway", port: sup.port).contains("15006"))
+        XCTAssertTrue(SupervisorUrl.explainFailure(code: 404, rawMessage: "Not Found", port: sup.port).contains("/proxy/15006"))
+        XCTAssertEqual(
+            SupervisorUrl.explainFailure(code: 403, rawMessage: "Remote lifecycle control is disabled for this source"),
+            "Remote lifecycle control is disabled for this source"
+        )
+    }
 }

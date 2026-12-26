@@ -33,7 +33,6 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use tofu_contracts::scheduler_owner_control::{OwnerControl, OWNER_CONTROL, OWNER_DELETE};
 
@@ -48,7 +47,6 @@ const TIMER_LIST_PAGE_SIZE: usize = 50;
 /// (matches `tofu_core_rs::engine::serve::FAILURE_BACKOFF_MS`; `tofu-front-host`
 /// does not depend on `tofu-core-rs`).
 const FAILURE_BACKOFF_MS: u64 = 1_000;
-const DOW_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 /// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
 /// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
 const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
@@ -285,190 +283,34 @@ async fn handle_inner(
 }
 
 // ── Cron parsing, next-run computation, and description ───────────────
-// Mirrors `packages/tofu-scheduler/src/cron.rs` and `packages/tofu-scheduler/src`.
-
-fn parse_cron_field(field: &str, minimum: i32, maximum: i32) -> Result<BTreeSet<i32>, String> {
-    let mut values = BTreeSet::new();
-    for raw in field.split(',') {
-        let part = raw.trim();
-        if part == "*" {
-            values.extend(minimum..=maximum);
-        } else if let Some(step) = part.strip_prefix("*/") {
-            let step = step
-                .parse::<i32>()
-                .map_err(|_| "Cron step must be a positive integer".to_owned())?;
-            if step == 0 {
-                return Err("range() arg 3 must not be zero".to_owned());
-            }
-            let mut value = minimum;
-            if step > 0 {
-                while value <= maximum {
-                    values.insert(value);
-                    value += step;
-                }
-            }
-        } else if part.contains('-') {
-            let mut pieces = part.split('/');
-            let range_part = pieces.next().unwrap_or("");
-            let step = match pieces.next() {
-                Some(step) => step
-                    .parse::<i32>()
-                    .map_err(|_| "Cron step must be a positive integer".to_owned())?,
-                None => 1,
-            };
-            let mut numbers = range_part.split('-');
-            let start = numbers
-                .next()
-                .unwrap_or("")
-                .parse::<i32>()
-                .map_err(|_| format!("Cron field must stay within {minimum}..{maximum}"))?;
-            let end = numbers
-                .next()
-                .unwrap_or("")
-                .parse::<i32>()
-                .map_err(|_| format!("Cron field must stay within {minimum}..{maximum}"))?;
-            if step == 0 {
-                return Err("range() arg 3 must not be zero".to_owned());
-            }
-            let mut value = start;
-            if step > 0 {
-                while value <= end {
-                    values.insert(value);
-                    value += step;
-                }
-            } else {
-                while value > end {
-                    values.insert(value);
-                    value += step;
-                }
-            }
-        } else {
-            values.insert(
-                part.parse::<i32>()
-                    .map_err(|_| format!("Cron field must stay within {minimum}..{maximum}"))?,
-            );
-        }
-    }
-    Ok(values)
-}
+// Single authority: delegates directly to `tofu_scheduler::cron`.
 
 pub(crate) fn next_cron_run(expression: &str, from_dt: CivilDateTime) -> Option<CivilDateTime> {
-    let fields: Vec<&str> = expression.split_whitespace().collect();
-    if fields.len() != 5 {
-        return None;
-    }
-    let minute_set = parse_cron_field(fields[0], 0, 59).ok()?;
-    let hour_set = parse_cron_field(fields[1], 0, 23).ok()?;
-    let dom_set = parse_cron_field(fields[2], 1, 31).ok()?;
-    let month_set = parse_cron_field(fields[3], 1, 12).ok()?;
-    let dow_set = parse_cron_field(fields[4], 0, 6).ok()?;
-    let python_dow: BTreeSet<i32> = dow_set.iter().map(|d| (d - 1).rem_euclid(7)).collect();
-
-    let start_base = CivilDateTime {
+    let (year, month, day, hour, minute) = tofu_scheduler::cron::next_cron_run_parts(
+        expression,
+        from_dt.year,
+        from_dt.month,
+        from_dt.day,
+        from_dt.hour,
+        from_dt.minute,
+        366,
+    )
+    .ok()??;
+    let candidate = CivilDateTime {
+        year,
+        month,
+        day,
+        hour,
+        minute,
         second: 0,
         microsecond: 0,
-        ..from_dt
+        weekday: 0,
     };
-    let mut cursor = unix_secs_from_civil(&start_base) + 60;
-    let end = cursor + 366 * 86_400;
-
-    while cursor < end {
-        let dt = civil_from_unix_secs(cursor, 0);
-        let day_ok = month_set.contains(&(dt.month as i32))
-            && dom_set.contains(&(dt.day as i32))
-            && python_dow.contains(&dt.weekday);
-        if !day_ok {
-            let secs_into_day = i64::from(dt.hour) * 3_600 + i64::from(dt.minute) * 60;
-            cursor += 86_400 - secs_into_day;
-            continue;
-        }
-        if hour_set.contains(&(dt.hour as i32)) && minute_set.contains(&(dt.minute as i32)) {
-            return Some(dt);
-        }
-        cursor += 60;
-    }
-    None
+    Some(civil_from_unix_secs(unix_secs_from_civil(&candidate), 0))
 }
 
 fn describe_cron(expression: &str) -> String {
-    let fields: Vec<&str> = expression.split_whitespace().collect();
-    if fields.len() != 5 {
-        return expression.to_owned();
-    }
-    let (minute, hour, dom, mon, dow) = (fields[0], fields[1], fields[2], fields[3], fields[4]);
-    let mut parts = Vec::new();
-
-    if let Some(step) = minute.strip_prefix("*/") {
-        parts.push(if hour == "*" {
-            format!("every {step} minutes")
-        } else {
-            format!("every {step} minutes during hour(s) {hour}")
-        });
-    } else if minute == "*" {
-        parts.push(if hour == "*" {
-            "every minute".to_owned()
-        } else {
-            format!("every minute of hour(s) {hour}")
-        });
-    } else if hour == "*" {
-        parts.push(format!("at minute {minute} of every hour"));
-    } else {
-        match (
-            parse_cron_field(minute, 0, 59),
-            parse_cron_field(hour, 0, 23),
-        ) {
-            (Ok(minutes), Ok(hours)) => {
-                let times: Vec<String> = hours
-                    .iter()
-                    .flat_map(|hh| minutes.iter().map(move |mm| format!("{hh:02}:{mm:02}")))
-                    .collect();
-                if !times.is_empty() && times.len() <= 8 {
-                    parts.push(format!("at {}", times.join(", ")));
-                } else if !times.is_empty() {
-                    parts.push(format!(
-                        "at {} times daily ({}…{})",
-                        times.len(),
-                        times[0],
-                        times[times.len() - 1]
-                    ));
-                }
-            }
-            _ => parts.push(format!("at {hour}:{minute:0>2}")),
-        }
-    }
-
-    if dom != "*" && mon != "*" {
-        parts.push(format!("on day {dom} of month {mon}"));
-    } else if dom != "*" {
-        parts.push(format!("on day {dom} of each month"));
-    } else if dow != "*" {
-        if dow == "1-5" {
-            parts.push("on weekdays".to_owned());
-        } else if dow == "0,6" {
-            parts.push("on weekends".to_owned());
-        } else {
-            let days: Vec<String> = dow
-                .split(',')
-                .map(|day| {
-                    day.trim()
-                        .parse::<usize>()
-                        .ok()
-                        .and_then(|idx| DOW_NAMES.get(idx).copied())
-                        .unwrap_or(day)
-                        .to_owned()
-                })
-                .collect();
-            parts.push(format!("on {}", days.join(", ")));
-        }
-    } else if hour != "*" && minute != "*" && !minute.starts_with("*/") {
-        parts.push("daily".to_owned());
-    }
-
-    if parts.is_empty() {
-        expression.to_owned()
-    } else {
-        parts.join(", ")
-    }
+    tofu_scheduler::cron::describe_cron(expression)
 }
 
 // ── Row wire normalization & project-grant detection ──────────────────

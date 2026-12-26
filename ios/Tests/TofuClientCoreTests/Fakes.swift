@@ -94,9 +94,14 @@ final class FakeSecretStore: SecretStore, @unchecked Sendable {
     ) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard map[oldAlias] == expectedOldSecret, map[newAlias] == expectedNewSecret else { return false }
-        if let secret { map[newAlias] = secret }
+        guard let secret else {
+            if expectedNewSecret != nil { map[newAlias] = nil }
+            if oldAlias != newAlias, expectedOldSecret != nil { map[oldAlias] = nil }
+            return true
+        }
+        map[newAlias] = secret
         if oldAlias != newAlias, expectedOldSecret != nil {
-            guard let secret, map[newAlias] == secret else { return false }
+            guard map[newAlias] == secret else { return false }
             map[oldAlias] = nil
         }
         return true

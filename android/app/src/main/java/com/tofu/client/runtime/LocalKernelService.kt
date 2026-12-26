@@ -40,6 +40,7 @@ class LocalKernelService : Service() {
     private val scope = MainScope()
     private var observing: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var latestStartId: Int = -1
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -49,6 +50,7 @@ class LocalKernelService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         val supervisor = LocalKernel.supervisor(this)
         when (intent?.action) {
             ACTION_START -> {
@@ -98,12 +100,19 @@ class LocalKernelService : Service() {
     }
 
     private fun finish(alert: Notification?) {
+        // Guard against a concurrent ACTION_START that launched a fresh generation
+        // before this Stopped/Failed collector callback ran on the main thread.
+        val currentState = LocalKernel.supervisor(this).state.value
+        if (currentState is LocalKernelState.Starting || currentState is LocalKernelState.Ready) {
+            render(currentState)
+            return
+        }
         observing?.cancel()
         observing = null
         applyWakeLock(false)
         stopForeground(STOP_FOREGROUND_REMOVE)
         alert?.let { notificationManager().notify(LocalKernelNotifications.ALERT_ID, it) }
-        stopSelf()
+        if (latestStartId >= 0) stopSelf(latestStartId) else stopSelf()
     }
 
     private fun enterForeground(notification: Notification) {

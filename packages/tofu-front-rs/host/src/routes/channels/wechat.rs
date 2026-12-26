@@ -275,34 +275,97 @@ async fn request_qr(network: &dyn WeChatNetwork, base: &str) -> Result<PendingLo
     })
 }
 
-/// One running login poll per (server, owner, account). The server identity
-/// keeps two in-process test hosts from cancelling each other's poll.
-type PollKey = (usize, i64);
+/// Instance-scoped active WeChat QR login pollers keyed by `(tenant_id, owner_id)`.
+/// Owned by [`NativeRoutes`] so every pending long-poll cancels cleanly on Drop
+/// with zero process globals or raw pointer aliasing.
+#[derive(Default)]
+pub(crate) struct WeChatLoginPolls {
+    inner: Arc<Mutex<HashMap<(String, i64), PollHandle>>>,
+}
 
 struct PollHandle {
     qrcode: String,
     cancel: oneshot::Sender<()>,
 }
 
-fn polls() -> &'static Mutex<HashMap<PollKey, PollHandle>> {
-    static POLLS: OnceLock<Mutex<HashMap<PollKey, PollHandle>>> = OnceLock::new();
-    POLLS.get_or_init(|| Mutex::new(HashMap::new()))
+struct PollCleanupGuard {
+    polls: std::sync::Weak<Mutex<HashMap<(String, i64), PollHandle>>>,
+    tenant_id: String,
+    owner_id: i64,
+    qrcode: String,
 }
 
-fn storage_identity(store: &RouteStore) -> usize {
-    Arc::as_ptr(&store.0) as *const () as usize
+impl Drop for PollCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(inner) = self.polls.upgrade() {
+            let mut guard = inner.lock().unwrap_or_else(|poison| poison.into_inner());
+            let key = (self.tenant_id.clone(), self.owner_id);
+            if guard
+                .get(&key)
+                .is_some_and(|handle| handle.qrcode == self.qrcode)
+            {
+                guard.remove(&key);
+            }
+        }
+    }
+}
+
+impl Drop for WeChatLoginPolls {
+    fn drop(&mut self) {
+        let drained: Vec<PollHandle> = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .drain()
+            .map(|(_, handle)| handle)
+            .collect();
+        for handle in drained {
+            let _ = handle.cancel.send(());
+        }
+    }
+}
+
+impl WeChatLoginPolls {
+    fn insert(&self, tenant_id: String, owner_id: i64, handle: PollHandle) -> Option<PollHandle> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert((tenant_id, owner_id), handle)
+    }
+
+    fn remove_for_owner(&self, owner_id: i64) -> Vec<PollHandle> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let keys: Vec<(String, i64)> = guard
+            .keys()
+            .filter(|(_, uid)| *uid == owner_id)
+            .cloned()
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| guard.remove(&key))
+            .collect()
+    }
+
+    fn weak_handle(&self) -> std::sync::Weak<Mutex<HashMap<(String, i64), PollHandle>>> {
+        Arc::downgrade(&self.inner)
+    }
 }
 
 /// Cancel this server/owner's pending QR poll, if any. Used by `login:false`.
 pub(super) fn cancel_login(routes: &NativeRoutes, owner_id: i64) {
-    let key = (storage_identity(&routes.store), owner_id);
-    if let Some(handle) = polls()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .remove(&key)
-    {
+    for handle in routes.wechat_login_polls().remove_for_owner(owner_id) {
         let _ = handle.cancel.send(());
     }
+}
+
+fn current_tenant_key(routes: &NativeRoutes) -> String {
+    routes
+        .store
+        .bound_tenant_id()
+        .map(|id| id.to_string())
+        .unwrap_or_default()
 }
 
 /// Start a new QR login: ask iLink for a code, store it as the pending login,
@@ -377,17 +440,17 @@ pub(super) async fn start_login(
     };
 
     let (cancel, cancel_receiver) = oneshot::channel();
-    let key = (storage_identity(&routes.store), owner_id);
-    let previous = polls()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .insert(
-            key,
-            PollHandle {
-                qrcode: pending.qrcode.clone(),
-                cancel,
-            },
-        );
+    let tenant_key = current_tenant_key(routes);
+    let polls_ref = routes.wechat_login_polls();
+    let polls_weak = polls_ref.weak_handle();
+    let previous = polls_ref.insert(
+        tenant_key.clone(),
+        owner_id,
+        PollHandle {
+            qrcode: pending.qrcode.clone(),
+            cancel,
+        },
+    );
     if let Some(previous) = previous {
         let _ = previous.cancel.send(());
     }
@@ -396,11 +459,13 @@ pub(super) async fn start_login(
         network,
         routes.store.clone(),
         routes.config_dir(),
+        tenant_key,
         owner_id,
         account_key,
         pending.qrcode,
         cancel_receiver,
         wake,
+        polls_weak,
     ));
 
     routes.wechat_bridge_wake().notify_one();
@@ -409,16 +474,25 @@ pub(super) async fn start_login(
     v4_json_response(method, StatusCode::OK, &view, request_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn poll_until_settled(
     network: Arc<dyn WeChatNetwork>,
     store: RouteStore,
     config_dir: PathBuf,
+    tenant_key: String,
     owner_id: i64,
     account_key: String,
     qrcode: String,
     mut cancel: oneshot::Receiver<()>,
     wake: std::sync::Arc<Notify>,
+    polls: std::sync::Weak<Mutex<HashMap<(String, i64), PollHandle>>>,
 ) {
+    let _cleanup = PollCleanupGuard {
+        polls,
+        tenant_id: tenant_key,
+        owner_id,
+        qrcode: qrcode.clone(),
+    };
     let configured = configured_base();
     let mut host = configured.clone();
     loop {
@@ -573,12 +647,6 @@ async fn poll_until_settled(
         )
         .await;
         break;
-    }
-
-    let key = (storage_identity(&store), owner_id);
-    let mut map = polls().lock().unwrap_or_else(|poison| poison.into_inner());
-    if map.get(&key).is_some_and(|handle| handle.qrcode == qrcode) {
-        map.remove(&key);
     }
 }
 
@@ -937,5 +1005,59 @@ mod tests {
         assert!(headers
             .iter()
             .any(|(k, v)| k == CONTENT_TYPE.as_str() && v == "application/json"));
+    }
+
+    #[test]
+    fn wechat_login_polls_isolate_tenants_and_cancel_on_drop() {
+        let polls = WeChatLoginPolls::default();
+        let (tx_a, mut rx_a) = oneshot::channel();
+        let (tx_b, mut rx_b) = oneshot::channel();
+        assert!(polls
+            .insert(
+                "tenant-a".to_owned(),
+                1,
+                PollHandle {
+                    qrcode: "qr-a".to_owned(),
+                    cancel: tx_a,
+                },
+            )
+            .is_none());
+        // Same owner_id in a different tenant must not clobber tenant-a.
+        assert!(polls
+            .insert(
+                "tenant-b".to_owned(),
+                1,
+                PollHandle {
+                    qrcode: "qr-b".to_owned(),
+                    cancel: tx_b,
+                },
+            )
+            .is_none());
+        assert!(rx_a.try_recv().is_err());
+        assert!(rx_b.try_recv().is_err());
+
+        // Cleanup guard removes only the matching qrcode entry.
+        {
+            let _guard = PollCleanupGuard {
+                polls: polls.weak_handle(),
+                tenant_id: "tenant-a".to_owned(),
+                owner_id: 1,
+                qrcode: "qr-wrong".to_owned(),
+            };
+        }
+        assert_eq!(polls.inner.lock().unwrap().len(), 2);
+        {
+            let _guard = PollCleanupGuard {
+                polls: polls.weak_handle(),
+                tenant_id: "tenant-a".to_owned(),
+                owner_id: 1,
+                qrcode: "qr-a".to_owned(),
+            };
+        }
+        assert_eq!(polls.inner.lock().unwrap().len(), 1);
+
+        // Dropping WeChatLoginPolls signals cancellation to remaining waiters.
+        drop(polls);
+        assert!(rx_b.try_recv().is_ok());
     }
 }

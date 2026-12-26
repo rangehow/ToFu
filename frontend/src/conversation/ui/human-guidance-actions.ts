@@ -574,14 +574,15 @@ export function createHumanGuidanceActions(
     if (!element) return;
     const card = cardFor(element);
     if (!card || card.classList.contains('hg-submitting')) return;
-    const batchIndex = element.dataset.batchIndex;
-    if (batchIndex === undefined) return;
+    const batchIdx = boundedOptionIndex(element.dataset.batchIndex);
+    if (batchIdx === null) return;
+    const batchKey = String(batchIdx);
     // Deselect siblings in the same question group, select this one.
-    const siblings = card.querySelectorAll<HTMLElement>(
-      `.hg-batch-choice[data-batch-index="${batchIndex}"]`,
-    );
+    const siblings = card.querySelectorAll<HTMLElement>('.hg-batch-choice');
     for (const sib of siblings) {
-      sib.classList.toggle('hg-selected', sib === element);
+      if (sib.dataset.batchIndex === batchKey) {
+        sib.classList.toggle('hg-selected', sib === element);
+      }
     }
   }
 
@@ -601,19 +602,22 @@ export function createHumanGuidanceActions(
 
     // Collect answers from all batch sections.
     const sections = card.querySelectorAll<HTMLElement>('.hg-batch-section');
-    const answers: Array<{ index: number; answer: string }> = [];
+    const collected: Array<{ index: number; answer: string; freeText: boolean }> = [];
     let hasEmpty = false;
     for (const section of sections) {
-      const idxText = safeText(section.dataset.batchIndex);
-      const idx = /^(?:0|[1-9]\d*)$/.test(idxText) ? Number(idxText) : -1;
-      if (idx < 0) continue;
+      const idx = boundedOptionIndex(section.dataset.batchIndex);
+      if (idx === null) continue;
       // A typed answer wins: it is either a free-text question's answer or
       // the owner's own answer to a choice question no option fits.
       const own = section.querySelector<HTMLTextAreaElement>(
         'textarea.hg-batch-own-input',
       )?.value.trim() ?? '';
       if (own) {
-        answers.push({ index: idx, answer: own });
+        if (own.length > RESPONSE_UNITS) {
+          safeToast(translatedText('toolHumanGuidance.responseLimit', { n: RESPONSE_UNITS }), 'error');
+          return;
+        }
+        collected.push({ index: idx, answer: own, freeText: true });
         continue;
       }
       const selected = section.querySelector<HTMLElement>(
@@ -621,7 +625,11 @@ export function createHumanGuidanceActions(
       );
       if (selected) {
         const label = boundedIdentity(selected.dataset.label, CHOICE_LABEL_UNITS);
-        answers.push({ index: idx, answer: label || '(no answer)' });
+        if (!label) {
+          hasEmpty = true;
+        } else {
+          collected.push({ index: idx, answer: label, freeText: false });
+        }
         continue;
       }
       const textarea = section.querySelector<HTMLTextAreaElement>(
@@ -629,32 +637,69 @@ export function createHumanGuidanceActions(
       );
       if (textarea) {
         const text = textarea.value.trim();
-        if (!text) hasEmpty = true;
-        answers.push({ index: idx, answer: text || '(no answer)' });
+        if (!text) {
+          hasEmpty = true;
+        } else {
+          if (text.length > RESPONSE_UNITS) {
+            safeToast(translatedText('toolHumanGuidance.responseLimit', { n: RESPONSE_UNITS }), 'error');
+            return;
+          }
+          collected.push({ index: idx, answer: text, freeText: true });
+        }
         continue;
       }
-      answers.push({ index: idx, answer: '(no answer)' });
+      // Choice section with neither a selected option nor a typed own answer.
+      hasEmpty = true;
     }
 
-    if (hasEmpty) {
+    if (hasEmpty || collected.length === 0) {
       safeToast(translatedText('project.hgBatchIncomplete'), 'warning');
       return;
     }
 
     activeSubmissions.add(key);
     card.classList.add('hg-submitting');
-    const responseJson = JSON.stringify(answers);
     const chatQuote = chatReplyQuote(card);
+    const originalAnswers = collected.map(({ index, answer }) => ({ index, answer }));
+    let finalAnswers = originalAnswers;
     // A chat message is read by people too: numbered answers follow the
     // numbered questions of the quoted form.
-    const chatText = answers.map(({ index, answer }) => `${index + 1}. ${answer}`).join('\n');
+    const chatText = originalAnswers.map(({ index, answer }) => `${index + 1}. ${answer}`).join('\n');
     try {
+      if (chatQuote === null && active.autoTranslate) {
+        let translatedAnyFailed = false;
+        const translatedList: Array<{ index: number; answer: string }> = [];
+        for (const item of collected) {
+          if (item.freeText && containsChinese(item.answer)) {
+            try {
+              const translated = safeText(await translateResponse(item.answer));
+              if (!translated || translated.length > RESPONSE_UNITS) {
+                throw new Error('invalid translated Human Guidance batch answer');
+              }
+              translatedList.push({ index: item.index, answer: translated });
+              continue;
+            } catch (error) {
+              safeLog('warn', `Human guidance batch translation failed: ${
+                safeText(field(error, 'message'))
+              }`);
+              translatedAnyFailed = true;
+            }
+          }
+          translatedList.push({ index: item.index, answer: item.answer });
+        }
+        if (translatedAnyFailed) {
+          safeToast(translatedText('project.hgTranslateFailed'), 'warning');
+        }
+        finalAnswers = translatedList;
+      }
+      const responseJson = JSON.stringify(finalAnswers);
+      const originalJson = JSON.stringify(originalAnswers);
       const ok = chatQuote === null
         ? await submitPayload(
           active,
           guidanceId,
           responseJson,
-          responseJson,
+          originalJson,
           lateAnswerTurnId(card),
         )
         : await replyPayload(active, guidanceId, chatQuote, chatText);

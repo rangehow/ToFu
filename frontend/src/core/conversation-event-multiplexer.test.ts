@@ -362,4 +362,50 @@ describe('hidden background tabs release the response', () => {
     expect(source.suspended).toBe(true);
     expect(events).toEqual(['resume', 'suspend']);
   });
+
+  it('reconnects only a failed shard without tearing down healthy sibling shards and removes visibility listener on dispose', async () => {
+    const target = new EventTarget();
+    const natives: NativeSource[] = [];
+    const multiplexer = createConversationEventMultiplexer({
+      api: conversationSyncApi,
+      streamClientId: 'page-a',
+      isVisible: () => true,
+      visibilityTarget: target,
+      eventSourceFactory: url => {
+        const native = new NativeSource(url);
+        natives.push(native);
+        return native as unknown as EventSource;
+      },
+    });
+    for (let i = 0; i < 80; i += 1) {
+      multiplexer.open({
+        conversationId: `conv-shard-${String(i).padStart(4, '0')}-${'x'.repeat(32)}`,
+        after: `cursor-${String(i).padStart(4, '0')}-${'y'.repeat(24)}`,
+      });
+    }
+    await settle();
+    expect(natives.length).toBeGreaterThan(1);
+    const healthyShard = natives[0];
+    const failingShard = natives[1];
+    const failingCount = failingShard.streams.length;
+    for (const native of natives) native.open();
+
+    failingShard.fail(0);
+    expect(failingShard.closed).toBe(true);
+    expect(healthyShard.closed).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(conversationStreamRetryDelayMs(1));
+    expect(healthyShard.closed).toBe(false);
+    const replacement = natives[natives.length - 1];
+    expect(replacement.streams.length).toBe(failingCount);
+
+    multiplexer.dispose();
+    expect(healthyShard.closed).toBe(true);
+    expect(replacement.closed).toBe(true);
+    // Visibility flips after dispose must not reopen connections.
+    const countAfterDispose = natives.length;
+    target.dispatchEvent(new Event('visibilitychange'));
+    await settle();
+    expect(natives.length).toBe(countAfterDispose);
+  });
 });

@@ -596,7 +596,11 @@ const nativeVisibility = createNativeVisibility({
     });
   },
   documentHidden: () => document.hidden === true,
-  native: /** @type {any} */ (window).TofuNative,
+  native: {
+    get requestReauth() {
+      return /** @type {any} */ (window).TofuNative?.requestReauth;
+    },
+  },
   onError: (error) => console.warn('[native-bridge]', error),
 });
 // Re-run every visibilitychange consumer on a shell flip: layers that read
@@ -1334,8 +1338,10 @@ const refreshConversationReview = () => {
 };
 retainedCompositionLifecycle.listen(document, 'visibilitychange', refreshConversationReview);
 retainedCompositionLifecycle.listen(window, 'focus', refreshConversationReview);
-const resetCurrentUserIdForTests = () => currentUserIdentity.reset();
+const resetCurrentUserIdentity = () => currentUserIdentity.reset();
+const resetCurrentUserIdForTests = resetCurrentUserIdentity;
 runtimeScope.initCurrentUserId = initCurrentUserId;
+runtimeScope.resetCurrentUserIdentity = resetCurrentUserIdentity;
 runtimeScope.resetCurrentUserIdForTests = resetCurrentUserIdForTests;
 const ConvCache = createLazyConversationMetadataCache({
   isCapabilityAvailable: () => resolveBrowserIndexedDb() !== undefined,
@@ -3567,7 +3573,6 @@ const _push = (() => {
   let _ws = null;
   let _reconnectTimer = null;
   let _handlers = new Map();       // key: `${channel}:${taskId}` → Set<fn>
-  let _globalHandlers = new Map(); // key: channel → Set<fn>
   let _connected = false;
   let _connectedAt = 0;            // set on onopen, cleared on onclose; gate for attempt-counter reset
   let _reconnectAttempt = 0;
@@ -4112,17 +4117,31 @@ const _push = (() => {
       console.info('[Push] ✓ Connected');
 
       // Flush control messages queued while the socket was down.
-      for (const m of _pendingSends) {
-        socket.send(JSON.stringify(m));
-      }
-      _pendingSends = [];
+      let flushed = 0;
+      try {
+        for (; flushed < _pendingSends.length; flushed += 1) {
+          if (!_socketIsOpen() || _ws !== socket) {
+            throw new Error('socket closed during pending flush');
+          }
+          socket.send(JSON.stringify(_pendingSends[flushed]));
+        }
+        _pendingSends = [];
 
-      // Re-subscribe all active handlers
-      for (const [key] of _handlers) {
-        const sep = key.indexOf(':');
-        const channel = key.slice(0, sep);
-        const taskId = key.slice(sep + 1);
-        socket.send(JSON.stringify({action: 'subscribe', channel, taskId}));
+        // Re-subscribe all active handlers
+        for (const [key] of [..._handlers.entries()]) {
+          if (!_socketIsOpen() || _ws !== socket) {
+            throw new Error('socket closed during resubscribe');
+          }
+          const sep = key.indexOf(':');
+          const channel = key.slice(0, sep);
+          const taskId = key.slice(sep + 1);
+          socket.send(JSON.stringify({action: 'subscribe', channel, taskId}));
+        }
+      } catch (error) {
+        if (flushed > 0) _pendingSends = _pendingSends.slice(flushed);
+        console.warn('[Push] onopen send failed; retiring socket:', error && error.message || error);
+        if (_retireSocket(socket)) _scheduleReconnect();
+        return;
       }
 
       _startPinging();
@@ -9505,30 +9524,27 @@ function _ensurePaperPreviewChanges() {
   }
   return _paperPreviewChangesPromise;
 }
-function _stateHasPaperPreviewSignal(conversationId, state) {
+const _paperPreviewTurnChecked = new WeakMap();
+function _turnHasPaperPreviewSignal(turn) {
+  if (!turn || typeof turn !== 'object') return false;
+  const cached = _paperPreviewTurnChecked.get(turn);
+  if (cached !== undefined) return cached;
+  const proj = turn.projection;
+  const files = proj?.fileChanges?.files || proj?.modifiedFileList;
+  const found = (Array.isArray(files) && files.some((f) => f?.source === 'overleaf' || (typeof f?.path === 'string' && /\.(?:tex|ltx|bib|cls|sty|bst)$/i.test(f.path))))
+    || (Array.isArray(proj?.toolRounds) && proj.toolRounds.some((r) => typeof r?.toolName === 'string' && (r.toolName.startsWith('mcp__overleaf__') || r.toolName.startsWith('paper_'))));
+  _paperPreviewTurnChecked.set(turn, found);
+  return found;
+}
+function _stateHasPaperPreviewSignal(conversationId, state, update) {
   const conv = runtimeScope.ConversationTurnStore?.findConversation?.(conversationId);
   if (conv?.paperDocument || typeof featureRegistry._paperPreviewActivate === 'function') return true;
-  const turns = state?.turnsById ? Object.values(state.turnsById) : [];
-  for (let i = turns.length - 1; i >= 0; i -= 1) {
-    const proj = turns[i]?.projection;
-    if (!proj) continue;
-    const files = proj.fileChanges?.files || proj.modifiedFileList;
-    if (Array.isArray(files)) {
-      for (const f of files) {
-        if (f?.source === 'overleaf' || (typeof f?.path === 'string' && /\.(?:tex|ltx|bib|cls|sty|bst)$/i.test(f.path))) {
-          return true;
-        }
-      }
-    }
-    const rounds = proj.toolRounds;
-    if (Array.isArray(rounds)) {
-      for (const r of rounds) {
-        const tn = typeof r?.toolName === 'string' ? r.toolName : '';
-        if (tn.startsWith('mcp__overleaf__') || tn.startsWith('paper_')) return true;
-      }
-    }
+  const byId = state?.turnsById;
+  if (!byId) return false;
+  if (update?.changes && !update.changes.reset && Array.isArray(update.changes.turnIds)) {
+    return update.changes.turnIds.some((id) => _turnHasPaperPreviewSignal(byId[id]));
   }
-  return false;
+  return Object.values(byId).some(_turnHasPaperPreviewSignal);
 }
 runtimeScope.PaperPreviewPresentation = Object.freeze({
   activateConversation(conversationId) {
@@ -9546,7 +9562,7 @@ runtimeScope.PaperPreviewPresentation = Object.freeze({
       _paperPreviewChangesImpl.observe(conversationId, state, update);
       return;
     }
-    if (!_stateHasPaperPreviewSignal(conversationId, state)) return;
+    if (!_stateHasPaperPreviewSignal(conversationId, state, update)) return;
     void _ensurePaperPreviewChanges().then((impl) => {
       impl.activateConversation(activeConvId === conversationId ? conversationId : null);
       impl.observe(conversationId, state, update);
@@ -10868,7 +10884,7 @@ function loadConversation(id, options = {}) {
    * snapshot. The Surface clears the outgoing conversation immediately and
    * preserves its own scroll anchor while Turn data converges. */
   if (c._turnSnapshotRequired) {
-    runtimeScope.requestAuthoritativeConversationRender(c.id);
+    runtimeScope.requestAuthoritativeConversationRender(c.id, { hydrate: false });
 
     void (async () => {
       if (typeof hydrateConversationRuntime !== 'function') {
@@ -12489,6 +12505,21 @@ function _queueItemsForConversation(convId) {
   return Array.isArray(state?.queueItems) ? state.queueItems : [];
 }
 
+function _abortableSleep(ms, signal) {
+  if (signal?.aborted) return Promise.reject(_sendAbortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(_sendAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function _waitForVlmParsing(userMsg, convId, signal) {
   if (!userMsg.pdfTexts || userMsg.pdfTexts.length === 0) return;
   // 2026-05-06 (Option C): with parallel uploads, some entries may still be
@@ -12502,7 +12533,7 @@ async function _waitForVlmParsing(userMsg, convId, signal) {
     if (i === 0) {
       console.log(`%c[Upload-Wait] Waiting for ${stillExtracting.length} PDF text-parse(s)…`, 'color:#f59e0b;font-weight:bold');
     }
-    await new Promise(r => setTimeout(r, 1000));
+    await _abortableSleep(1000, signal);
   }
   // Check if any PDFs are still VLM-parsing
   const parsing = userMsg.pdfTexts.filter(p => p.vlmStatus === 'parsing');
@@ -12540,7 +12571,7 @@ async function _waitForVlmParsing(userMsg, convId, signal) {
     const MAX_VLM_WAIT = 180; // 180 × 1s = 3 minutes max
     for (let attempt = 0; attempt < MAX_VLM_WAIT; attempt++) {
       if (signal?.aborted) throw _sendAbortError();
-      await new Promise(r => setTimeout(r, 1000));
+      await _abortableSleep(1000, signal);
       const stillParsing = userMsg.pdfTexts.filter(p => p.vlmStatus === 'parsing');
       if (stillParsing.length === 0) {
         console.log(`%c[VLM-Wait] ✓ All PDFs VLM-done (waited ${attempt}s)`, 'color:#22c55e;font-weight:bold');
@@ -15948,7 +15979,7 @@ function _resetToolsToDefaults() {
 /** WebView layout ownership is native; retained boot keeps only its ordered seam. */
 function _installViewportHeightGuard() {
   retainedCompositionLifecycle.add(installViewportHeightGuard(window, document, {
-    isMobileViewport,
+    isMobileViewport: () => (typeof isDrawerViewport === 'function' ? isDrawerViewport() : isMobileViewport()),
     maintainConversationFollow: () => scrollToBottom(),
   }));
 }

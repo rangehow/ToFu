@@ -196,9 +196,21 @@ export function openPaperSourceMatch(result: PaperSourceSearch, page: number): b
 }
 
 export function resolvePaperPdfUrl(url: string): string {
-  if (!url || /^(?:blob:|data:)/i.test(url)) return url;
-  const index = url.indexOf('/api/');
-  const canonical = index >= 0 ? url.slice(index) : url;
+  if (!url) return '';
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.startsWith('//')) return '';
+  if (/^blob:/i.test(trimmed) || /^data:application\/pdf;base64,/i.test(trimmed)) return trimmed;
+  if (/^https?:/i.test(trimmed)) {
+    const index = trimmed.indexOf('/api/');
+    if (index >= 0) {
+      const canonical = trimmed.slice(index);
+      return ports().apiUrl?.(canonical) ?? canonical;
+    }
+    return trimmed;
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return '';
+  const index = trimmed.indexOf('/api/');
+  const canonical = index >= 0 ? trimmed.slice(index) : trimmed;
   return ports().apiUrl?.(canonical) ?? canonical;
 }
 export function shouldFetchPdfAsData(): boolean { return readBrowserStorage('tofu_paper_pdf_data') === '1'; }

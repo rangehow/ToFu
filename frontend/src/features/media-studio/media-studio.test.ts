@@ -990,4 +990,47 @@ describe('UnifiedMediaStudioController', () => {
       warnSpy.mockRestore();
     }
   });
+
+  it('blocks SVG data URIs and protocol-relative URLs, and plays gallery audio without double-toggling pause', async () => {
+    const {
+      sanitizeMediaCardUrl,
+      renderUnifiedMediaCardHtml,
+      ensureDocumentMediaCardDelegation,
+      wireUnifiedMediaCardInteractions,
+    } = await import('./media-card');
+
+    expect(sanitizeMediaCardUrl('data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=')).toBe('');
+    expect(sanitizeMediaCardUrl('//evil.example/asset.png')).toBe('');
+    expect(sanitizeMediaCardUrl('data:image/png;base64,iVBORw0KGgo=')).toBe('data:image/png;base64,iVBORw0KGgo=');
+    expect(sanitizeMediaCardUrl('/api/v4/media/assets/a1')).toBe('/api/v4/media/assets/a1');
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const card = {
+      generationId: 'g-audio-1',
+      modality: 'music' as const,
+      status: 'ready' as const,
+      prompt: 'Ambient synth',
+      modelId: 'lyria-3',
+      assets: [{ assetId: 'a1', url: '/api/v4/media/assets/a1', modality: 'music' as const, ok: true }],
+    };
+    host.innerHTML = renderUnifiedMediaCardHtml(card);
+    ensureDocumentMediaCardDelegation(document);
+    wireUnifiedMediaCardInteractions(host, () => card);
+
+    const audio = host.querySelector<HTMLAudioElement>('.ms-audio-native')!;
+    let paused = true;
+    Object.defineProperty(audio, 'paused', { configurable: true, get: () => paused });
+    const playSpy = vi.fn(async () => { paused = false; });
+    const pauseSpy = vi.fn(() => { paused = true; });
+    audio.play = playSpy as unknown as HTMLAudioElement['play'];
+    audio.pause = pauseSpy;
+
+    const playBtn = host.querySelector<HTMLButtonElement>('[data-media-action="audio-toggle"]')!;
+    playBtn.click();
+    expect(playSpy).toHaveBeenCalledTimes(1);
+    expect(pauseSpy).toHaveBeenCalledTimes(0);
+    expect(paused).toBe(false);
+    host.remove();
+  });
 });

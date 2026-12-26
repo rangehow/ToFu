@@ -1354,10 +1354,19 @@ const installIntentFeaturePreload = (): void => {
     preloaded.add(loader);
     void loadFeatureModule(loader).catch(() => {});
   };
-  document.addEventListener('pointerenter', event => {
-    if ((event as PointerEvent).pointerType === 'touch') return;
-    warmFromTarget(event.target);
-  }, { capture: true, passive: true });
+  let lastHoveredElement: Element | null = null;
+  let lastTrigger: Element | null = null;
+  document.addEventListener('pointerover', event => {
+    const pointerEvent = event as PointerEvent;
+    if (pointerEvent.pointerType === 'touch') return;
+    const target = event.target;
+    if (!(target instanceof Element) || target === lastHoveredElement) return;
+    lastHoveredElement = target;
+    if (lastTrigger && lastTrigger.contains(target)) return;
+    const trigger = target.closest('[data-workspace-link], [data-tofu-action]');
+    lastTrigger = trigger;
+    if (trigger) warmFromTarget(trigger);
+  }, { passive: true });
 };
 export function startApplication(): Promise<void> {
   if (shouldPrewarmMarkdownForCurrentPath()) {
@@ -1398,10 +1407,18 @@ export function startApplication(): Promise<void> {
       (error: unknown) => { console.warn('[modules] connectivity banner host load failed', error); },
     );
   };
+  const resetOwnerIdentityOnAuthBoundary = (): void => {
+    const reset = getRuntimeService('resetCurrentUserIdentity');
+    if (typeof reset === 'function') {
+      try { (reset as () => void)(); } catch { /* best effort */ }
+    }
+  };
   observeAuthExpired(({ status }) => {
+    resetOwnerIdentityOnAuthBoundary();
     displayAuthExpiredBanner(`http-${status}`);
   });
   window.addEventListener('tofu:push-policy-refused', () => {
+    resetOwnerIdentityOnAuthBoundary();
     displayAuthExpiredBanner('push-1008');
   });
   const getDiagnosticsSnapshot = () => {

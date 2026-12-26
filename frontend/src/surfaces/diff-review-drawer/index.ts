@@ -822,14 +822,14 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
       }
       return;
     }
-    if ((e.key === 'ArrowDown' || (!inInput && e.key === 'j')) && filteredFiles.length > 0) {
+    if (!inInput && (e.key === 'ArrowDown' || e.key === 'j') && filteredFiles.length > 0) {
       e.preventDefault();
       const idx = filteredFiles.findIndex((f) => f.id === activeFileId);
       const next = filteredFiles[(idx + 1 + filteredFiles.length) % filteredFiles.length];
       selectFile(next.id);
       return;
     }
-    if ((e.key === 'ArrowUp' || (!inInput && e.key === 'k')) && filteredFiles.length > 0) {
+    if (!inInput && (e.key === 'ArrowUp' || e.key === 'k') && filteredFiles.length > 0) {
       e.preventDefault();
       const idx = filteredFiles.findIndex((f) => f.id === activeFileId);
       const prev = filteredFiles[(idx - 1 + filteredFiles.length) % filteredFiles.length];

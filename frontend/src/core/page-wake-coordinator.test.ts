@@ -69,4 +69,56 @@ describe('PageWakeCoordinator', () => {
     expect(fakeWin.removeEventListener).toHaveBeenCalledTimes(1);
     coord.dispose();
   });
+
+  it('does not fire onWake when native WebView reports effectively hidden despite document.hidden === false', async () => {
+    const docListeners = new Map<string, Set<EventListener>>();
+    const winListeners = new Map<string, Set<EventListener>>();
+    let effectiveHidden = true;
+    const fakeWin = {
+      __tofuEffectiveHidden: () => effectiveHidden,
+      addEventListener: vi.fn((type: string, fn: EventListener) => {
+        let set = winListeners.get(type);
+        if (!set) { set = new Set(); winListeners.set(type, set); }
+        set.add(fn);
+      }),
+      removeEventListener: vi.fn((type: string, fn: EventListener) => {
+        winListeners.get(type)?.delete(fn);
+      }),
+    };
+    const fakeDoc = {
+      hidden: false,
+      visibilityState: 'visible' as DocumentVisibilityState,
+      defaultView: fakeWin as unknown as Window,
+      addEventListener: vi.fn((type: string, fn: EventListener) => {
+        let set = docListeners.get(type);
+        if (!set) { set = new Set(); docListeners.set(type, set); }
+        set.add(fn);
+      }),
+      removeEventListener: vi.fn((type: string, fn: EventListener) => {
+        docListeners.get(type)?.delete(fn);
+      }),
+    };
+    const coord = createPageWakeCoordinator({
+      document: fakeDoc,
+      window: fakeWin,
+      navigator: { onLine: true },
+    });
+    const wakes: PageWakeEvent[] = [];
+    const unsub = coord.onWake((ev) => wakes.push(ev));
+
+    // Native app backgrounds WebView while document.hidden is still false -> MUST NOT wake!
+    for (const fn of docListeners.get('visibilitychange') ?? []) fn(new Event('visibilitychange'));
+    await Promise.resolve();
+    expect(wakes).toHaveLength(0);
+
+    // Native app foregrounds WebView -> wakes cleanly!
+    effectiveHidden = false;
+    for (const fn of docListeners.get('visibilitychange') ?? []) fn(new Event('visibilitychange'));
+    await Promise.resolve();
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0].visible).toBe(true);
+
+    unsub();
+    coord.dispose();
+  });
 });

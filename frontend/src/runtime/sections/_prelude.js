@@ -596,7 +596,11 @@ const nativeVisibility = createNativeVisibility({
     });
   },
   documentHidden: () => document.hidden === true,
-  native: /** @type {any} */ (window).TofuNative,
+  native: {
+    get requestReauth() {
+      return /** @type {any} */ (window).TofuNative?.requestReauth;
+    },
+  },
   onError: (error) => console.warn('[native-bridge]', error),
 });
 // Re-run every visibilitychange consumer on a shell flip: layers that read
@@ -1334,8 +1338,10 @@ const refreshConversationReview = () => {
 };
 retainedCompositionLifecycle.listen(document, 'visibilitychange', refreshConversationReview);
 retainedCompositionLifecycle.listen(window, 'focus', refreshConversationReview);
-const resetCurrentUserIdForTests = () => currentUserIdentity.reset();
+const resetCurrentUserIdentity = () => currentUserIdentity.reset();
+const resetCurrentUserIdForTests = resetCurrentUserIdentity;
 runtimeScope.initCurrentUserId = initCurrentUserId;
+runtimeScope.resetCurrentUserIdentity = resetCurrentUserIdentity;
 runtimeScope.resetCurrentUserIdForTests = resetCurrentUserIdForTests;
 const ConvCache = createLazyConversationMetadataCache({
   isCapabilityAvailable: () => resolveBrowserIndexedDb() !== undefined,

@@ -699,8 +699,8 @@
   .topbar{padding:env(safe-area-inset-top,0px) var(--space-2) 0;gap:var(--space-1-5)}
   .topbar-title{font-size:var(--font-size-md)}
   .model-badge{font-size:9px;padding:var(--space-0-5) var(--space-1-5);max-width:90px}
-  .chat-inner{padding:var(--space-3) var(--space-2) calc(var(--chat-bottom-clearance) - var(--space-2-5))}
-  .input-area{padding:var(--space-1-5) var(--space-1-5) var(--space-2-5)}
+  .chat-inner{padding:var(--space-3) calc(var(--space-2) + env(safe-area-inset-right,0px)) calc(var(--chat-bottom-clearance) - var(--space-2-5)) calc(var(--space-2) + env(safe-area-inset-left,0px))}
+  .input-area{padding:var(--space-1-5) calc(var(--space-1-5) + env(safe-area-inset-right,0px)) calc(var(--space-2-5) + env(safe-area-inset-bottom,0px)) calc(var(--space-1-5) + env(safe-area-inset-left,0px))}
   textarea{font-size:var(--font-size-xl);padding:var(--space-2-5) var(--space-3) var(--space-2)}
   .welcome h2{font-size:var(--font-size-2xl)}
   .welcome p{font-size:var(--font-size-sm)}
@@ -718,7 +718,7 @@
 @media(orientation:landscape) and (max-height:600px) and (max-width:900px){
   .topbar{height:calc(40px + env(safe-area-inset-top,0px));padding-top:env(safe-area-inset-top,0px)}
   .chat-inner{padding:var(--space-2-5) calc(var(--space-3) + env(safe-area-inset-right,0px)) calc(var(--chat-bottom-clearance) - var(--space-5)) calc(var(--space-3) + env(safe-area-inset-left,0px))}
-  .input-area{padding:var(--space-1-5) var(--space-2-5) var(--space-2)}
+  .input-area{padding:var(--space-1-5) calc(var(--space-2-5) + env(safe-area-inset-right,0px)) calc(var(--space-2) + env(safe-area-inset-bottom,0px)) calc(var(--space-2-5) + env(safe-area-inset-left,0px))}
   textarea{min-height:36px}
   .welcome{min-height:40vh}
   .welcome-icon{width:40px;height:40px;font-size:var(--font-size-2xl);margin-bottom:var(--space-2-5)}

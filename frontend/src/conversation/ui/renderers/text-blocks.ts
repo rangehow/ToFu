@@ -82,10 +82,14 @@ function scheduleLazyTurnEvidenceMount(body: HTMLElement, run: (mod: EvidencePre
     if (loadedEvidencePresenter && body.isConnected) run(loadedEvidencePresenter);
   });
   if (!loadingEvidencePresenter) {
-    loadingEvidencePresenter = import('../../../rich-response/evidence-presenter').then((mod) => {
+    const pending = import('../../../rich-response/evidence-presenter').then((mod) => {
       loadedEvidencePresenter = mod;
       return mod;
+    }).catch((error: unknown) => {
+      if (loadingEvidencePresenter === pending) loadingEvidencePresenter = null;
+      throw error;
     });
+    loadingEvidencePresenter = pending;
   }
   void loadingEvidencePresenter.then(() => {
     const latest = pendingEvidenceMounts.get(body);
@@ -93,7 +97,7 @@ function scheduleLazyTurnEvidenceMount(body: HTMLElement, run: (mod: EvidencePre
       pendingEvidenceMounts.delete(body);
       latest();
     }
-  });
+  }).catch(() => undefined);
 }
 import type { BackgroundCommandCompletion } from '../../../api/conversation-sync.generated';
 import {

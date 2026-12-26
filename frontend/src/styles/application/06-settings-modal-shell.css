@@ -1960,6 +1960,7 @@ input.settings-mono {
     border-radius: 0;
     border-width: 0;
     box-shadow: none;
+    padding-top: env(safe-area-inset-top, 0px);
     padding-bottom: env(safe-area-inset-bottom, 0px);
   }
   .settings-header {
@@ -1984,14 +1985,14 @@ input.settings-mono {
   .settings-tab-select {
     display: block;
     width: 100%;
-    min-height: var(--control-h-md);
+    min-height: 44px;
     padding: var(--space-0) var(--space-8) var(--space-0) var(--space-3);
     border: 1px solid var(--s-line-strong);
     border-radius: var(--radius-sm);
     background-color: var(--surface-control);
     color: var(--s-ink);
     font: inherit;
-    font-size: var(--font-size-md);
+    font-size: var(--font-size-xl);
     font-weight: var(--weight-semibold);
   }
   .settings-tab-select:focus-visible {
@@ -2025,5 +2026,8 @@ input.settings-mono {
   }
   .stg-provider-badges {
     flex-wrap: wrap;
+  }
+  .stg-provider-body textarea {
+    min-height: 60px;
   }
 }

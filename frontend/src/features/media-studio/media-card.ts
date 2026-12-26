@@ -89,8 +89,12 @@ export function sanitizeMediaCardUrl(raw: string | undefined): string {
   if (!raw) return '';
   const trimmed = raw.trim();
   if (/^(?:https?:|blob:)/i.test(trimmed)) return trimmed;
-  if (/^data:(?:image|video|audio)\/[a-z0-9.+-]+;base64,/i.test(trimmed)) return trimmed;
-  if (/^(?:\/|\.\.?\/)/.test(trimmed)) return trimmed;
+  // Reject SVG data URIs (script/event-handler vector); allow raster image and AV base64 data URIs.
+  if (/^data:(?:image\/(?:png|jpe?g|webp|gif|avif|bmp|x-icon)|(?:video|audio)\/[a-z0-9.+-]+);base64,/i.test(trimmed)) {
+    return trimmed;
+  }
+  // Reject protocol-relative `//host` URLs while permitting same-origin relative paths.
+  if (/^(?:\/(?!\/)|\.\.?\/)/.test(trimmed)) return trimmed;
   return '';
 }
 
@@ -208,17 +212,17 @@ function renderActionBarHtml(card: UnifiedMediaCardModel, primaryAsset?: Unified
   }
   if (assetUrl && (card.modality === 'image' || card.modality === 'video')) {
     actions.push(
-      `<button type="button" class="ms-action-btn" data-media-action="remix" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-asset-id="${escapeHtml(primaryAsset?.assetId || '')}" data-modality="${card.modality}">${escapeHtml(t('mediaStudio.card.remix'))}</button>`,
+      `<button type="button" class="ms-action-btn" data-media-action="remix" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-asset-id="${escapeHtml(primaryAsset?.assetId || '')}" data-modality="${escapeHtml(card.modality)}">${escapeHtml(t('mediaStudio.card.remix'))}</button>`,
     );
   }
   if (assetUrl) {
     actions.push(
-      `<button type="button" class="ms-action-btn" data-media-action="insert-chat" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-asset-id="${escapeHtml(primaryAsset?.assetId || '')}" data-modality="${card.modality}" data-prompt="${escapeHtml(card.prompt)}">${escapeHtml(t('mediaStudio.card.insertChat'))}</button>`,
+      `<button type="button" class="ms-action-btn" data-media-action="insert-chat" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-asset-id="${escapeHtml(primaryAsset?.assetId || '')}" data-modality="${escapeHtml(card.modality)}" data-prompt="${escapeHtml(card.prompt)}">${escapeHtml(t('mediaStudio.card.insertChat'))}</button>`,
     );
   }
   if (primaryAsset?.assetId) {
     actions.push(
-      `<button type="button" class="ms-action-btn" data-media-action="share-public" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-asset-id="${escapeHtml(primaryAsset.assetId)}" data-mime="${escapeHtml(primaryAsset.mimeType || '')}" data-filename="${escapeHtml(primaryAsset.filename || '')}" data-modality="${card.modality}" data-prompt="${escapeHtml(card.prompt)}">${escapeHtml(t('mediaStudio.card.sharePublic'))}</button>`,
+      `<button type="button" class="ms-action-btn" data-media-action="share-public" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-asset-id="${escapeHtml(primaryAsset.assetId)}" data-mime="${escapeHtml(primaryAsset.mimeType || '')}" data-filename="${escapeHtml(primaryAsset.filename || '')}" data-modality="${escapeHtml(card.modality)}" data-prompt="${escapeHtml(card.prompt)}">${escapeHtml(t('mediaStudio.card.sharePublic'))}</button>`,
     );
   }
   if (assetUrl && card.modality === 'image') {
@@ -228,10 +232,10 @@ function renderActionBarHtml(card: UnifiedMediaCardModel, primaryAsset?: Unified
   }
   if (assetUrl) {
     actions.push(
-      `<button type="button" class="ms-action-btn" data-media-action="import-video" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-modality="${card.modality}" data-prompt="${escapeHtml(card.prompt)}">${escapeHtml(t('mediaStudio.card.importVideo'))}</button>`,
+      `<button type="button" class="ms-action-btn" data-media-action="import-video" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-modality="${escapeHtml(card.modality)}" data-prompt="${escapeHtml(card.prompt)}">${escapeHtml(t('mediaStudio.card.importVideo'))}</button>`,
     );
     actions.push(
-      `<button type="button" class="ms-action-btn" data-media-action="import-paper" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-asset-id="${escapeHtml(primaryAsset?.assetId || '')}" data-modality="${card.modality}" data-prompt="${escapeHtml(card.prompt)}">${escapeHtml(t('mediaStudio.card.openInPaper'))}</button>`,
+      `<button type="button" class="ms-action-btn" data-media-action="import-paper" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-asset-id="${escapeHtml(primaryAsset?.assetId || '')}" data-modality="${escapeHtml(card.modality)}" data-prompt="${escapeHtml(card.prompt)}">${escapeHtml(t('mediaStudio.card.openInPaper'))}</button>`,
     );
   }
   if (!actions.length) return '';
@@ -251,9 +255,9 @@ export function renderUnifiedMediaCardHtml(card: UnifiedMediaCardModel): string 
     const pct = Math.max(4, Math.min(100, Number(card.progressPercent ?? 12)));
     const steps = buildProgressSteps(card.status);
     const stepsHtml = steps
-      .map((s) => `<span class="ms-step is-${s.state}">${escapeHtml(s.label)}</span>`)
+      .map((s) => `<span class="ms-step is-${escapeHtml(s.state)}">${escapeHtml(s.label)}</span>`)
       .join('');
-    return `<article class="ms-card ms-card-progress" data-generation-id="${escapeHtml(card.generationId)}" data-modality="${card.modality}" data-status="${card.status}">`
+    return `<article class="ms-card ms-card-progress" data-generation-id="${escapeHtml(card.generationId)}" data-modality="${escapeHtml(card.modality)}" data-status="${escapeHtml(card.status)}">`
       + `<header class="ms-card-head">`
       + `<div class="ms-card-title-row"><span class="ms-status-dot is-live"></span><span class="ms-card-stage">${escapeHtml(card.stageMessage || t('mediaStudio.card.generating'))}</span><span class="ms-card-pct">${pct}%</span></div>`
       + renderProvenancePillsHtml(card)
@@ -267,7 +271,7 @@ export function renderUnifiedMediaCardHtml(card: UnifiedMediaCardModel): string 
 
   if ((card.status === 'failed' || card.status === 'cancelled') && safeAssets.length === 0) {
     const isCancel = card.status === 'cancelled';
-    return `<article class="ms-card ms-card-error" data-generation-id="${escapeHtml(card.generationId)}" data-modality="${card.modality}" data-status="${card.status}">`
+    return `<article class="ms-card ms-card-error" data-generation-id="${escapeHtml(card.generationId)}" data-modality="${escapeHtml(card.modality)}" data-status="${escapeHtml(card.status)}">`
       + `<header class="ms-card-head">`
       + `<div class="ms-card-title-row"><span class="ms-status-dot is-err"></span><span class="ms-card-stage">${escapeHtml(isCancel ? t('mediaStudio.card.cancelledTitle') : t('mediaStudio.card.failedTitle'))}</span></div>`
       + renderProvenancePillsHtml(card)
@@ -332,7 +336,7 @@ export function renderUnifiedMediaCardHtml(card: UnifiedMediaCardModel): string 
       + `</div>${lyricsHtml}`;
   }
 
-  return `<article class="ms-card ms-card-ready ig-result-card" data-generation-id="${escapeHtml(card.generationId)}" data-modality="${card.modality}" data-status="${card.status}">`
+  return `<article class="ms-card ms-card-ready ig-result-card" data-generation-id="${escapeHtml(card.generationId)}" data-modality="${escapeHtml(card.modality)}" data-status="${escapeHtml(card.status)}">`
     + bodyHtml
     + `<footer class="ms-card-foot ms-card-foot-rich">`
     + `<div class="ms-card-copy">`
@@ -388,6 +392,9 @@ export function ensureDocumentMediaCardDelegation(doc: Document | null | undefin
     const target = ev.target as HTMLElement | null;
     const toggle = target?.closest<HTMLElement>('[data-media-action="audio-toggle"]');
     if (toggle) {
+      if (toggle.closest('[data-ms-card-actions-wired="1"]') || toggle.closest('.ms-audio-player[data-ms-audio-wired="1"]')) {
+        return;
+      }
       const player = toggle.closest<HTMLElement>('.ms-audio-player');
       const audio = player?.querySelector<HTMLAudioElement>('.ms-audio-native');
       if (player && audio) {
@@ -399,6 +406,9 @@ export function ensureDocumentMediaCardDelegation(doc: Document | null | undefin
     }
     const wave = target?.closest<HTMLElement>('[data-media-action="audio-seek"]');
     if (wave) {
+      if (wave.closest('[data-ms-card-actions-wired="1"]') || wave.closest('.ms-audio-player[data-ms-audio-wired="1"]')) {
+        return;
+      }
       const player = wave.closest<HTMLElement>('.ms-audio-player');
       const audio = player?.querySelector<HTMLAudioElement>('.ms-audio-native');
       if (player && audio && Number.isFinite(audio.duration) && audio.duration > 0) {

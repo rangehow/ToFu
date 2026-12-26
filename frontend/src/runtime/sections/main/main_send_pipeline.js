@@ -992,6 +992,21 @@ function _queueItemsForConversation(convId) {
   return Array.isArray(state?.queueItems) ? state.queueItems : [];
 }
 
+function _abortableSleep(ms, signal) {
+  if (signal?.aborted) return Promise.reject(_sendAbortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(_sendAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function _waitForVlmParsing(userMsg, convId, signal) {
   if (!userMsg.pdfTexts || userMsg.pdfTexts.length === 0) return;
   // 2026-05-06 (Option C): with parallel uploads, some entries may still be
@@ -1005,7 +1020,7 @@ async function _waitForVlmParsing(userMsg, convId, signal) {
     if (i === 0) {
       console.log(`%c[Upload-Wait] Waiting for ${stillExtracting.length} PDF text-parse(s)…`, 'color:#f59e0b;font-weight:bold');
     }
-    await new Promise(r => setTimeout(r, 1000));
+    await _abortableSleep(1000, signal);
   }
   // Check if any PDFs are still VLM-parsing
   const parsing = userMsg.pdfTexts.filter(p => p.vlmStatus === 'parsing');
@@ -1043,7 +1058,7 @@ async function _waitForVlmParsing(userMsg, convId, signal) {
     const MAX_VLM_WAIT = 180; // 180 × 1s = 3 minutes max
     for (let attempt = 0; attempt < MAX_VLM_WAIT; attempt++) {
       if (signal?.aborted) throw _sendAbortError();
-      await new Promise(r => setTimeout(r, 1000));
+      await _abortableSleep(1000, signal);
       const stillParsing = userMsg.pdfTexts.filter(p => p.vlmStatus === 'parsing');
       if (stillParsing.length === 0) {
         console.log(`%c[VLM-Wait] ✓ All PDFs VLM-done (waited ${attempt}s)`, 'color:#22c55e;font-weight:bold');

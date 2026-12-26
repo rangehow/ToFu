@@ -90,4 +90,32 @@ describe('bootstrap-hydration', () => {
     // Subsequent reads of excluded sections after settlement remain undefined.
     expect(await consumeBootstrapSection('modelRouting')).toBeUndefined();
   });
+
+  it('does not burn the conversations section when an early waiter aborts before bootstrap settles', async () => {
+    let resolveBootstrap!: (val: WorkspaceBootstrapPayload | null) => void;
+    startWorkspaceBootstrap(
+      () =>
+        new Promise<WorkspaceBootstrapPayload | null>((resolve) => {
+          resolveBootstrap = resolve;
+        }),
+    );
+
+    const earlyAbort = new AbortController();
+    const firstWait = consumeBootstrapConversations(earlyAbort.signal);
+    earlyAbort.abort(new DOMException('timed out', 'TimeoutError'));
+    await expect(firstWait).rejects.toThrow();
+
+    // A second waiter joining before settlement must still receive the shared payload.
+    const secondWait = consumeBootstrapConversations();
+    resolveBootstrap({
+      conversations: { items: [{ id: 'c1', title: 'Survived' }] },
+      conversationsHeaders: { etag: '"e1"', totalCount: '1' },
+    });
+    expect(await secondWait).toEqual({
+      data: { items: [{ id: 'c1', title: 'Survived' }] },
+      headers: { etag: '"e1"', totalCount: '1' },
+    });
+    // Now that a waiter actually received it, subsequent calls fall back to dedicated endpoint.
+    expect(await consumeBootstrapConversations()).toBeUndefined();
+  });
 });

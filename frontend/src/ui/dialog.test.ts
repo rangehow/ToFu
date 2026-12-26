@@ -167,4 +167,21 @@ describe('dialog mounting', () => {
     expect(dialog.el.parentElement).toBe(host);
     host.remove();
   });
+
+  it('does not close on clicks whose target is an overflowing child control (e.g. select) outside dialog rect', async () => {
+    const select = document.createElement('select');
+    const dialog = createDialog({ title: 't', body: select, actions: [{ id: 'ok', label: 'OK' }] });
+    nativeModal(dialog.el);
+    dialog.el.getBoundingClientRect = () => ({ left: 100, right: 300, top: 100, bottom: 300 } as DOMRect);
+    const settled = vi.fn();
+    const choice = dialog.open().then(settled);
+    // Simulate click on child <select> whose coordinates fall outside the dialog rect (overflowing popup)
+    select.dispatchEvent(new MouseEvent('mousedown', { clientX: 150, clientY: 360, bubbles: true }));
+    select.dispatchEvent(new MouseEvent('click', { clientX: 150, clientY: 360, bubbles: true }));
+    expect(dialog.el.open).toBe(true);
+    expect(settled).not.toHaveBeenCalled();
+    dialog.close('ok');
+    await choice;
+    expect(settled).toHaveBeenCalledWith('ok');
+  });
 });

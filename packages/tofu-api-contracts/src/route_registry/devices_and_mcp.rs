@@ -6,6 +6,7 @@ const BROWSER_EXTENSION_PACKAGE: Owner = owner!("routes/browser/extension_packag
 const BROWSER_WITH_EXTENSION_PACKAGE: Owner =
     owner!("routes/browser", "routes/browser/extension_package");
 const BROWSER_WS: Owner = owner!("routes/browser/ws");
+const DEVICES_WS: Owner = owner!("routes/devices/ws");
 const DEVICES_WITH_DESKTOP_WORKSPACE: Owner =
     owner!("routes/devices/mod", "routes/desktop_workspace");
 const DEVICES_FABRIC_PUBLIC_PAGE: Owner = owner!("routes/devices/fabric/public_page");
@@ -82,6 +83,12 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .undocumented()
         .bridge()
         .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_poll"),
+    route("GET", "/api/desktop/ws", Require(&["agents:bridge"]))
+        .operation("desktop_ws_get")
+        .describe(&["devices"], "Paired desktop node bridge WebSocket")
+        .websocket()
+        .bridge()
+        .handler(DEVICES_WS, "handle_upgrade"),
     route("POST", "/api/desktop/public-page", Require(&["agents:bridge"]))
         .operation("desktop_borrow_public_page")
         .describe(&[], "Read a web resource through an approved paired node")

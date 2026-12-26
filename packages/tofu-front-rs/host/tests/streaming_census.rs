@@ -765,3 +765,39 @@ async fn browser_websocket_rejects_missing_and_wrong_bridge_secret() {
 
     assert_boot_healthy(server.address).await;
 }
+
+#[tokio::test]
+async fn desktop_websocket_rejects_missing_and_wrong_bridge_secret() {
+    let server = start_census_server("desktop-ws").await;
+
+    // No secret and no subprotocol offer: refused before any upgrade.
+    let (status, _) = handshake(server.address, "/api/desktop/ws", "").await;
+    assert_eq!(status, 401, "desktop ws without bridge secret must be 401");
+
+    let (status, _) = handshake(
+        server.address,
+        "/api/desktop/ws",
+        "X-Bridge-Secret: census-wrong-secret\r\n",
+    )
+    .await;
+    assert_eq!(
+        status, 401,
+        "desktop ws with wrong bridge secret must be 401"
+    );
+
+    // Positive control: the bridge-scoped credential upgrades, proving
+    // the 401s above are the secret check and not a dead door.
+    let (status, headers) = handshake(
+        server.address,
+        "/api/desktop/ws",
+        &format!("X-Bridge-Secret: {BRIDGE_TOKEN}\r\n"),
+    )
+    .await;
+    assert_eq!(status, 101, "desktop ws valid secret headers: {headers:?}");
+    assert_eq!(
+        headers.get("upgrade").map(String::as_str),
+        Some("websocket")
+    );
+
+    assert_boot_healthy(server.address).await;
+}

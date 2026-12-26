@@ -771,6 +771,7 @@ mod tests {
                 ("DELETE", "/api/browser/file-transfers/<transfer_id>", true),
                 ("GET", "/api/browser/ws", true),
                 ("GET", "/api/desktop/workspace-stream/<transfer_id>", true),
+                ("GET", "/api/desktop/ws", true),
                 (
                     "POST",
                     "/api/browser/file-transfers/<transfer_id>/complete",

@@ -261,8 +261,10 @@ impl ApiStoragePort for Wave7MockStore {
                 }
                 let key = (owner, payload["tenant_id"].as_str().unwrap().into());
                 let mut authority = self.model_routing.lock().unwrap();
-                let current = authority.get(&key).expect("tested routing exists");
-                let revision = current["revision"].as_i64().unwrap();
+                let revision = authority
+                    .get(&key)
+                    .and_then(|current| current["revision"].as_i64())
+                    .unwrap_or(0);
                 if payload["expected_revision"] != revision {
                     return Err(RouteStorageError::new(
                         "database_conflict",
@@ -889,9 +891,10 @@ async fn audit_endpoint_coverage_inventory() {
 
         if method == Method::GET
             && (path == "/api/v4/conversation-events"
-                || path == "/api/v4/conversations/<conversation_id>/events")
+                || path == "/api/v4/conversations/<conversation_id>/events"
+                || path == "/api/v4/conversations/<conv_id>/terminal/ws")
         {
-            // FrontHost owns the streaming response outside the mocked NativeRoutes.
+            // FrontHost owns the streaming/WebSocket response outside the mocked NativeRoutes.
             native_reads += 1;
             streamed_reads += 1;
             continue;

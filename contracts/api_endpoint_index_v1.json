@@ -458,6 +458,27 @@
       ]
     },
     {
+      "method": "GET",
+      "path": "/api/desktop/ws",
+      "transport": "websocket",
+      "responseContract": null,
+      "summary": "Paired desktop node bridge WebSocket",
+      "tags": [
+        "devices"
+      ],
+      "scope": "agents:bridge",
+      "public": false,
+      "requiredScopes": [
+        "agents:bridge"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/ws.rs",
+      "handler": "handle_upgrade",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/devices/ws.rs"
+      ]
+    },
+    {
       "method": "POST",
       "path": "/api/doc/parse",
       "transport": "http",

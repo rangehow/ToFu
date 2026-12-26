@@ -44,7 +44,7 @@ pub(super) async fn status(
         Err(response) => return *response,
     };
     let explicit = query_param(query, "path").unwrap_or_default();
-    let Some(project) = active_project_path_opt(&explicit) else {
+    let Some(project) = active_project_path_opt(routes, principal, &explicit) else {
         return v4_bad_request(method, "No project path is active", path, request_id);
     };
     let git = match crate::spawn_blocking(move || integration_status_facts(&project)).await {

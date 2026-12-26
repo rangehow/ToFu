@@ -89,7 +89,13 @@ export function swarmAgentPhaseLabel(agent: Row, tt: SwarmLabelText): string {
 
 /** What an agent does, as readers see it before opening its full instructions. */
 export function swarmAgentBrief(objective: unknown): string {
-  return String(objective ?? '').trim().split('\n', 1)[0].trim();
+  const brief = String(objective ?? '').trim().split('\n', 1)[0].trim();
+  // The original objective remains available in the agent detail.
+  return isScriptRelay(brief) ? '' : brief;
+}
+
+export function isScriptRelay(text: string): boolean {
+  return /^(?:run this (?:exact )?code (?:inside|in) `?execute`?(?: and return (?:compact )?json)?|在 execute 中执行以下代码并返回 json)[:：]/i.test(text);
 }
 
 const swarmAgentId = (agent: Row): string => String(agent.id || agent.agentId || agent.agent_id || '');

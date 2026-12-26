@@ -248,23 +248,6 @@ pub(super) async fn handle_record_perception_v3(
     raw_v3_ok(method, &result)
 }
 
-fn without_client_plan_authority(
-    projection: &Map<String, Value>,
-    allow_proposed_plan: bool,
-) -> Map<String, Value> {
-    let mut out = Map::new();
-    for (k, v) in projection {
-        if RESERVED_EXECUTION_FIELDS.contains(&k.as_str()) {
-            continue;
-        }
-        if k == "planExecution" || (!allow_proposed_plan && k == "proposedPlan") {
-            continue;
-        }
-        out.insert(k.clone(), v.clone());
-    }
-    out
-}
-
 pub(super) async fn handle_update_turn_v3(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -353,7 +336,29 @@ pub(super) async fn handle_update_turn_v3(
             request_id,
         ));
     };
-    let safe_proj = without_client_plan_authority(raw_proj, false);
+    let mut safe_proj = tofu_conversation_sync::command_policy::without_client_plan_authority(
+        raw_proj,
+        super::helpers::canonical_reserved_execution_fields(),
+        false,
+    );
+    // Preserve server-authored `proposedPlan` and `planExecution` across client PATCHes.
+    let preserved_plan = tofu_conversation_sync::command_policy::extract_preserved_plan_fields(
+        cur_obj.get("projection"),
+    );
+    for (k, v) in preserved_plan {
+        safe_proj.insert(k, v);
+    }
+    // Preserve server-committed `_userSteerInjects[].author` so client PATCHes
+    // cannot forge or overwrite steer authorship.
+    let (_, safe_proj_val) =
+        tofu_turn_lifecycle::projection::projection_with_committed_steer_authors(
+            &Value::Object(safe_proj),
+            cur_obj.get("projection").unwrap_or(&Value::Null),
+        );
+    let safe_proj = match safe_proj_val {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
 
     let actor = cur_obj
         .get("actor")
@@ -568,8 +573,11 @@ pub(super) async fn handle_append_settled_turn_v3(
             ));
         }
     };
-    let safe_proj =
-        without_client_plan_authority(raw_proj, matches!(actor, "assistant" | "planner"));
+    let safe_proj = tofu_conversation_sync::command_policy::without_client_plan_authority(
+        raw_proj,
+        super::helpers::canonical_reserved_execution_fields(),
+        matches!(actor, "assistant" | "planner"),
+    );
     let mut probe_turn = json!({
         "actor": actor,
         "status": status,

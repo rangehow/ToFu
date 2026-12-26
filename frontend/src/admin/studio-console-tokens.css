@@ -1,0 +1,133 @@
+/* ═══════════════════════════════════════════════════════════════════
+   ToFu Studio Commercial Command Center — Standalone Design Tokens
+   Loaded before studio-console.css by the standalone /admin Vite entry
+   (which does not load static/styles.css).
+   ═══════════════════════════════════════════════════════════════════ */
+
+:root {
+  /* ── Palette & surfaces ───────────────────────────────────────── */
+  --sc-bg: #0b0e14;
+  --sc-bg-glow: radial-gradient(ellipse 75% 42% at 50% -12%, rgba(220, 168, 88, 0.11), transparent 72%);
+  --sc-header-bg: rgba(14, 18, 28, 0.82);
+  --sc-surface: #121621;
+  --sc-surface-2: #171d2b;
+  --sc-surface-hover: #1d2436;
+  --sc-inset: #0c1018;
+  --sc-subtle-fill: rgba(255, 255, 255, 0.025);
+  --sc-row-hover: rgba(255, 255, 255, 0.028);
+  --sc-hover-subtle: rgba(255, 255, 255, 0.04);
+  --sc-hover-tint: rgba(255, 255, 255, 0.05);
+  --sc-channel-track: rgba(255, 255, 255, 0.06);
+  --sc-progress-track: rgba(255, 255, 255, 0.08);
+  --sc-pill-bg: rgba(255, 255, 255, 0.1);
+  --sc-pill-active-bg: rgba(22, 17, 8, 0.22);
+
+  /* ── Borders ──────────────────────────────────────────────────── */
+  --sc-border-subtle: rgba(255, 255, 255, 0.05);
+  --sc-border: rgba(255, 255, 255, 0.08);
+  --sc-border-strong: rgba(255, 255, 255, 0.14);
+  --sc-border-hover: rgba(255, 255, 255, 0.22);
+
+  /* ── Typography inks ──────────────────────────────────────────── */
+  --sc-text: #e6e9f0;
+  --sc-heading: #f6f0e4;
+  --sc-muted: #8e98ab;
+  --sc-muted-tint: rgba(142, 152, 171, 0.14);
+  --sc-ink-on-brass: #161108;
+  --sc-ink-on-primary: #140f08;
+  --sc-ink-on-emerald: #061811;
+
+  /* ── Burnished brass accent ───────────────────────────────────── */
+  --sc-brass: #dca858;
+  --sc-brass-bright: #f0c67c;
+  --sc-brass-tint: rgba(220, 168, 88, 0.13);
+  --sc-brass-border-soft: rgba(220, 168, 88, 0.25);
+  --sc-brass-border: rgba(220, 168, 88, 0.36);
+  --sc-brass-highlight-border: rgba(255, 232, 185, 0.35);
+  --sc-brass-highlight-border-hover: rgba(255, 235, 195, 0.5);
+
+  /* ── Status accents ───────────────────────────────────────────── */
+  --sc-ok: #45c493;
+  --sc-ok-tint: rgba(69, 196, 147, 0.14);
+  --sc-ok-border: rgba(69, 196, 147, 0.42);
+  --sc-ok-border-strong: rgba(69, 196, 147, 0.45);
+  --sc-ok-notice-ink: #a4f0d1;
+  --sc-badge-ok-ink: #91ecc7;
+  --sc-emerald-highlight-border: rgba(155, 240, 206, 0.35);
+
+  --sc-info: #6ea8fe;
+  --sc-info-tint: rgba(110, 168, 254, 0.14);
+  --sc-badge-info-ink: #a7cbff;
+
+  --sc-warn: #f0b44c;
+  --sc-warn-tint: rgba(240, 180, 76, 0.14);
+  --sc-badge-warn-ink: #fbd182;
+
+  --sc-danger: #f25f7c;
+  --sc-danger-tint: rgba(242, 95, 124, 0.15);
+  --sc-danger-border: rgba(242, 95, 124, 0.35);
+  --sc-danger-notice-border: rgba(242, 95, 124, 0.45);
+  --sc-danger-border-hover: rgba(242, 95, 124, 0.6);
+  --sc-danger-ink: #ff99b0;
+  --sc-danger-notice-ink: #ffa6b9;
+  --sc-badge-revoked-ink: #ff9db2;
+
+  /* ── Interactive gradients, metallic cards & drawer surfaces ──── */
+  --sc-subtab-active-bg: linear-gradient(180deg, #e3b264 0%, #cf9844 100%);
+  --sc-btn-primary-bg: linear-gradient(180deg, #e5b669 0%, #cf9844 100%);
+  --sc-btn-primary-hover-bg: linear-gradient(180deg, #eec177 0%, #d9a14b 100%);
+  --sc-btn-emerald-bg: linear-gradient(180deg, #4fd19f 0%, #38b082 100%);
+  --sc-health-alert-bg: linear-gradient(155deg, rgba(220, 168, 88, 0.11) 0%, var(--sc-surface) 60%);
+  --sc-kpi-brass-bg: linear-gradient(160deg, rgba(220, 168, 88, 0.08) 0%, var(--sc-surface) 58%);
+  --sc-card-brass-bg: linear-gradient(155deg, rgba(220, 168, 88, 0.1) 0%, var(--sc-surface) 58%);
+  --sc-smart-paste-bg: linear-gradient(135deg, rgba(220, 168, 88, 0.08), rgba(110, 168, 254, 0.06));
+  --sc-pass-card-bg:
+    radial-gradient(circle at 88% 12%, rgba(220, 168, 88, 0.22), transparent 46%),
+    linear-gradient(145deg, #1a1f2e 0%, #10141f 62%, #181410 100%);
+  --sc-pass-card-border: rgba(220, 168, 88, 0.42);
+  --sc-mint-result-bg: linear-gradient(155deg, rgba(69, 196, 147, 0.1), var(--sc-inset) 65%);
+  --sc-token-preview-bg: #080b10;
+  --sc-token-preview-ink: #8eecc4;
+  --sc-avatar-bg: linear-gradient(145deg, rgba(220, 168, 88, 0.25), rgba(220, 168, 88, 0.08));
+  --sc-drawer-backdrop: rgba(4, 6, 10, 0.68);
+  --sc-drawer-bg: #10141f;
+  --sc-drawer-head-bg: rgba(18, 22, 33, 0.92);
+
+  /* ── Elevation & focus shadows ────────────────────────────────── */
+  --sc-shadow: 0 10px 30px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --sc-subtabs-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.25);
+  --sc-subtab-active-shadow: 0 3px 12px rgba(220, 168, 88, 0.28);
+  --sc-btn-primary-shadow: 0 4px 14px rgba(220, 168, 88, 0.22);
+  --sc-btn-primary-hover-shadow: 0 6px 18px rgba(220, 168, 88, 0.32);
+  --sc-focus-ring: 0 0 0 3px rgba(220, 168, 88, 0.16);
+  --sc-preset-active-ring: 0 0 0 1px rgba(220, 168, 88, 0.25);
+  --sc-pass-card-shadow: 0 16px 36px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 238, 200, 0.16);
+  --sc-drawer-shadow: -18px 0 48px rgba(0, 0, 0, 0.55);
+
+  /* ── Radii & spacing scale ────────────────────────────────────── */
+  --sc-radius: 14px;
+  --sc-radius-sm: 9px;
+  --sc-space-2: 2px;
+  --sc-space-3: 3px;
+  --sc-space-4: 4px;
+  --sc-space-5: 5px;
+  --sc-space-6: 6px;
+  --sc-space-7: 7px;
+  --sc-space-8: 8px;
+  --sc-space-9: 9px;
+  --sc-space-10: 10px;
+  --sc-space-11: 11px;
+  --sc-space-12: 12px;
+  --sc-space-13: 13px;
+  --sc-space-14: 14px;
+  --sc-space-15: 15px;
+  --sc-space-16: 16px;
+  --sc-space-18: 18px;
+  --sc-space-20: 20px;
+  --sc-space-22: 22px;
+  --sc-space-28: 28px;
+  --sc-space-36: 36px;
+  --sc-space-72: 72px;
+  --sc-pass-sticky-top: 76px;
+  --sc-timeline-dot-offset: -20px;
+}

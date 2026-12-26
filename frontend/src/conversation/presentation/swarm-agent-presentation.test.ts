@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import en from '../../i18n/locales/en.json';
 import zh from '../../i18n/locales/zh.json';
 import {
+  swarmAgentBrief,
   mergeSwarmAgent,
   swarmAgentPhaseLabel,
   swarmRoundIsActive,
@@ -11,6 +12,13 @@ import {
 
 const EN = en as Record<string, string>;
 const ZH = zh as Record<string, string>;
+
+it('keeps internal execute handoffs out of agent summaries', () => {
+  const relay = 'Run this exact code inside execute and return compact JSON: await tools.invoke("read_file", {})';
+  expect(swarmAgentBrief(relay)).toBe('');
+  expect(swarmAgentBrief('Review this example: ' + relay)).toBe('Review this example: ' + relay);
+  expect(swarmAgentBrief('Fix failure\n' + relay)).toBe('Fix failure');
+});
 
 describe('swarm tool timeline', () => {
   it('keeps the newest suffix within the escaped JSON budget, including commas and brackets', () => {

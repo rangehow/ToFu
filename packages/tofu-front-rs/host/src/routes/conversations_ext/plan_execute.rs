@@ -137,7 +137,7 @@ pub(super) async fn execute(
     }
     let project_ordinary =
         ordinary_project_chat(conversation, &[Some(&config), settings.as_ref(), metadata]);
-    if project_ordinary && principal.has_scope("conversations") {
+    if project_ordinary {
         let project = settings
             .as_ref()
             .and_then(|settings| settings.get("projectPath"))
@@ -207,9 +207,10 @@ pub(super) async fn execute(
         ),
         ("config".into(), Value::Object(config)),
     ]));
+    let tenant_scope = tenant.as_deref().unwrap_or("");
     let receipt = format!(
         "conversation-plan-execute:{}",
-        sha256_hex(format!("{conversation}\n{command}").as_bytes())
+        sha256_hex(format!("{tenant_scope}\n{owner}\n{conversation}\n{command}").as_bytes())
     );
     match routes
         .command("turn.create_pair", payload, Some(receipt))

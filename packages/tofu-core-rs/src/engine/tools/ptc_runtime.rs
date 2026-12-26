@@ -2446,7 +2446,7 @@ impl Parser {
                 }
                 Token::Template(_) => {
                     let Token::Template(parts) = self.next() else {
-                        unreachable!();
+                        return Err("SyntaxError: expected template literal".into());
                     };
                     let parsed = self.parse_template_parts(parts)?;
                     let mut cooked = Vec::new();
@@ -4347,20 +4347,19 @@ impl<'a> Vm<'a> {
         if let Expr::Ident(name) = callee {
             // Resolve the capability before evaluating effectful arguments.
             Self::check_global(name)?;
-            let is_builtin_fn = matches!(
-                name.as_str(),
-                "String"
-                    | "Number"
-                    | "Boolean"
-                    | "BigInt"
-                    | "parseInt"
-                    | "parseFloat"
-                    | "isNaN"
-                    | "isFinite"
-                    | "Error"
-                    | "RegExp"
-            );
-            if !is_builtin_fn {
+            const BUILTIN_GLOBAL_FNS: &[&str] = &[
+                "String",
+                "Number",
+                "Boolean",
+                "BigInt",
+                "parseInt",
+                "parseFloat",
+                "isNaN",
+                "isFinite",
+                "Error",
+                "RegExp",
+            ];
+            if !BUILTIN_GLOBAL_FNS.contains(&name.as_str()) {
                 let val = self.lookup(name);
                 if optional_call && matches!(val, JsValue::Null | JsValue::Undefined) {
                     return Ok(JsValue::Undefined);
@@ -4379,22 +4378,13 @@ impl<'a> Vm<'a> {
                 )));
             }
             let args = self.eval_arguments(arg_exprs)?;
-            match name.as_str() {
-                "String" => {
-                    let s = match args.first() {
-                        Some(v) => self.value_to_js_string(v, "String")?,
-                        None => String::new(),
-                    };
-                    return Ok(JsValue::String(s));
-                }
-                "Number" => {
-                    return Ok(JsValue::Number(
-                        args.first().map(JsValue::to_number).unwrap_or(0.0),
-                    ));
-                }
-                "Boolean" => {
-                    return Ok(JsValue::Bool(args.first().is_some_and(JsValue::is_truthy)));
-                }
+            return Ok(match name.as_str() {
+                "String" => JsValue::String(match args.first() {
+                    Some(v) => self.value_to_js_string(v, "String")?,
+                    None => String::new(),
+                }),
+                "Number" => JsValue::Number(args.first().map(JsValue::to_number).unwrap_or(0.0)),
+                "Boolean" => JsValue::Bool(args.first().is_some_and(JsValue::is_truthy)),
                 "BigInt" => {
                     let v = args.first().unwrap_or(&JsValue::Number(0.0));
                     let bi = match v {
@@ -4411,43 +4401,43 @@ impl<'a> Vm<'a> {
                             )))
                         }
                     };
-                    return Ok(JsValue::BigInt(bi));
+                    JsValue::BigInt(bi)
                 }
                 "parseInt" => {
                     let s = args.first().map(JsValue::to_js_string).unwrap_or_default();
                     let radix = args.get(1).map_or(0.0, JsValue::to_number);
-                    return Ok(JsValue::Number(js_parse_int(&s, radix)));
+                    JsValue::Number(js_parse_int(&s, radix))
                 }
                 "parseFloat" => {
                     let s = args.first().map(JsValue::to_js_string).unwrap_or_default();
-                    return Ok(JsValue::Number(s.trim().parse::<f64>().unwrap_or(f64::NAN)));
+                    JsValue::Number(s.trim().parse::<f64>().unwrap_or(f64::NAN))
                 }
-                "isNaN" => {
-                    return Ok(JsValue::Bool(
-                        args.first().is_none_or(|v| v.to_number().is_nan()),
-                    ));
-                }
+                "isNaN" => JsValue::Bool(args.first().is_none_or(|v| v.to_number().is_nan())),
                 "isFinite" => {
-                    return Ok(JsValue::Bool(
-                        args.first().is_some_and(|v| v.to_number().is_finite()),
-                    ));
+                    JsValue::Bool(args.first().is_some_and(|v| v.to_number().is_finite()))
                 }
-                "Error" => {
-                    let msg = args.first().map(JsValue::to_js_string).unwrap_or_default();
-                    let mut map = BTreeMap::new();
-                    map.insert("message".into(), JsValue::String(msg));
-                    return Ok(JsValue::Object(map));
+                "Error" => JsValue::Object(BTreeMap::from([(
+                    "message".into(),
+                    JsValue::String(args.first().map(JsValue::to_js_string).unwrap_or_default()),
+                )])),
+                "RegExp" => JsValue::Object(BTreeMap::from([
+                    (
+                        "__regex_pattern".into(),
+                        JsValue::String(
+                            args.first().map(JsValue::to_js_string).unwrap_or_default(),
+                        ),
+                    ),
+                    (
+                        "__regex_flags".into(),
+                        JsValue::String(args.get(1).map(JsValue::to_js_string).unwrap_or_default()),
+                    ),
+                ])),
+                _ => {
+                    return Err(EvalSignal::Fatal(format!(
+                        "TypeError: {name} is not a function"
+                    )))
                 }
-                "RegExp" => {
-                    let pat = args.first().map(JsValue::to_js_string).unwrap_or_default();
-                    let flags = args.get(1).map(JsValue::to_js_string).unwrap_or_default();
-                    let mut map = BTreeMap::new();
-                    map.insert("__regex_pattern".into(), JsValue::String(pat));
-                    map.insert("__regex_flags".into(), JsValue::String(flags));
-                    return Ok(JsValue::Object(map));
-                }
-                _ => unreachable!(),
-            }
+            });
         }
 
         // Resolve a computed receiver and key once, before arguments. A host

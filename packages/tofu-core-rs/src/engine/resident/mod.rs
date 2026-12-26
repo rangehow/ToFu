@@ -47,6 +47,7 @@ mod control_client;
 mod control_server;
 mod endpoint_auth;
 mod human_gates;
+mod settled_turns;
 mod swarm_registry;
 
 pub use active_turns::{

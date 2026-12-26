@@ -155,6 +155,37 @@ pub struct HeadlessTextTarget {
     pub extra_headers: Vec<(String, String)>,
 }
 
+impl HeadlessTextTarget {
+    /// Build a headless text target from a resolved provider target, sealing
+    /// required session-affinity headers (e.g. `x-opencode-session` for
+    /// OpenCode Go) through the single shared header-building boundary.
+    pub(crate) fn from_resolved(
+        target: &crate::routes::http_client::ResolvedProviderTarget,
+        protocol_override: Option<&str>,
+        session_seed: &str,
+    ) -> Self {
+        let mut extra_headers = target.extra_headers.clone();
+        crate::routes::llm_live::apply_session_affinity_headers(
+            &mut extra_headers,
+            target,
+            None,
+            None,
+            Some(session_seed),
+        );
+        Self {
+            model_id: target.model_id.clone(),
+            wire_model: target.wire_model.clone(),
+            provider_id: target.provider_id.clone(),
+            base_url: target.base_url.clone(),
+            protocol: protocol_override
+                .unwrap_or(target.protocol.as_str())
+                .to_owned(),
+            api_key: target.api_key.clone(),
+            extra_headers,
+        }
+    }
+}
+
 /// Request for a unified single-turn headless text completion executed through
 /// [`TaskExecutionPort`] (replacing direct upstream HTTP bypasses in routes).
 pub struct HeadlessTextRequest {
@@ -889,3 +920,48 @@ pub trait TaskExecutionPort: Send + Sync {
 
 /// Shared handle stored in `NativeRoutes`.
 pub type SharedTaskExecutionPort = Arc<dyn TaskExecutionPort>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::http_client::ResolvedProviderTarget;
+
+    fn sample_target(provider_id: &str, base_url: &str) -> ResolvedProviderTarget {
+        ResolvedProviderTarget {
+            model_id: "deepseek-v4.1-flash".to_owned(),
+            wire_model: "deepseek-v4.1-flash".to_owned(),
+            provider_id: provider_id.to_owned(),
+            base_url: base_url.to_owned(),
+            protocol: "openai".to_owned(),
+            api_key: "sk-test".to_owned(),
+            extra_headers: Vec::new(),
+            paid_chat: None,
+        }
+    }
+
+    #[test]
+    fn headless_text_target_from_resolved_seals_opencode_go_session_header() {
+        let go = sample_target("opencode_go", "https://opencode.ai/inference/go/openai/v1");
+        let built = HeadlessTextTarget::from_resolved(&go, None, "translate:1:default");
+        let session = built
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-opencode-session"))
+            .map(|(_, v)| v.as_str())
+            .expect("opencode_go headless target must carry x-opencode-session");
+        assert!(!session.is_empty());
+
+        let legacy_url = sample_target("custom_provider", "https://opencode.ai/zen/go/v1");
+        let built_legacy =
+            HeadlessTextTarget::from_resolved(&legacy_url, Some("responses"), "paper:report:1:t");
+        assert_eq!(built_legacy.protocol, "responses");
+        assert!(built_legacy
+            .extra_headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-opencode-session") && !v.trim().is_empty()));
+
+        let non_go = sample_target("openai", "https://api.openai.com/v1");
+        let built_non_go = HeadlessTextTarget::from_resolved(&non_go, None, "translate:1:default");
+        assert!(built_non_go.extra_headers.is_empty());
+    }
+}

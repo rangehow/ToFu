@@ -7,6 +7,7 @@
 //! protocol-version check, and single-use command receipt semantics of
 //! `POST /api/browser/poll`.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +22,7 @@ use hyper::header::{
 };
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
@@ -110,12 +111,49 @@ fn ws_config() -> WebSocketConfig {
         .max_frame_size(Some(MAX_POLL_BODY_BYTES))
 }
 
-fn poll_error_json(err: PollError) -> Value {
-    json!({
+fn poll_error_json(err: PollError, batch_id: Option<&Value>) -> Value {
+    let mut out = json!({
         "ok": false,
         "error": err.code(),
         "requiredProtocolVersion": PROTOCOL_VERSION,
-    })
+    });
+    if let Some(bid) = batch_id.filter(|v| !v.is_null()) {
+        out["batchId"] = bid.clone();
+    }
+    out
+}
+
+fn attach_ws_ack(value: &mut Value, batch_id: Option<&Value>, results_acked: usize) {
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("ack".into(), Value::Bool(true));
+        obj.insert("resultsAcked".into(), json!(results_acked));
+        if let Some(bid) = batch_id.filter(|v| !v.is_null()) {
+            obj.insert("batchId".into(), bid.clone());
+        }
+    }
+}
+
+struct InboundPollGuard {
+    active_inbound: Arc<AtomicUsize>,
+    pump_resume: Arc<Notify>,
+}
+
+impl InboundPollGuard {
+    fn acquire(active_inbound: &Arc<AtomicUsize>, pump_resume: &Arc<Notify>) -> Self {
+        active_inbound.fetch_add(1, Ordering::AcqRel);
+        Self {
+            active_inbound: Arc::clone(active_inbound),
+            pump_resume: Arc::clone(pump_resume),
+        }
+    }
+}
+
+impl Drop for InboundPollGuard {
+    fn drop(&mut self) {
+        if self.active_inbound.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.pump_resume.notify_one();
+        }
+    }
 }
 
 /// Upgrade and serve one `/api/browser/ws` connection.
@@ -299,12 +337,21 @@ async fn serve_browser_ws<S>(
         }
     });
 
-    // Each inbound frame from the extension carries `{results, clientId, profile, ...}`.
-    // We settle results immediately and run a single active background command-push task
-    // that re-polls `bridge.poll` with empty `results` back-to-back (0ms gap).
+    // Single-owner poll coordination eliminating dual concurrent `bridge.poll()`
+    // Condvar ping-pong:
+    // - Pure registration / heartbeat frames (empty `results` and no `batchId`)
+    //   only update `template_tx` so the single background `pump` handles them.
+    // - Frames carrying `results` or an explicit `batchId` hold an RAII
+    //   `InboundPollGuard` which pauses `pump` until the inbound settlement
+    //   finishes, then sends an explicit `ack`/`batchId`/`resultsAcked` frame
+    //   and resumes `pump` cleanly.
     let (template_tx, mut template_rx) = tokio::sync::watch::channel::<Option<Value>>(None);
+    let active_inbound = Arc::new(AtomicUsize::new(0));
+    let pump_resume = Arc::new(Notify::new());
     let pump_bridge = Arc::clone(&bridge);
     let pump_out = out_tx.clone();
+    let pump_inbound = Arc::clone(&active_inbound);
+    let pump_resume_rx = Arc::clone(&pump_resume);
     let pump = crate::spawn_task(async move {
         // Wait for the first valid frame template from the extension.
         while template_rx.borrow().is_none() {
@@ -313,32 +360,53 @@ async fn serve_browser_ws<S>(
             }
         }
         loop {
+            while pump_inbound.load(Ordering::Acquire) > 0 {
+                let notified = pump_resume_rx.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if pump_inbound.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = pump_out.closed() => return,
+                    _ = notified => {}
+                }
+            }
+            if pump_out.is_closed() {
+                break;
+            }
             let Some(mut poll_body) = template_rx.borrow().clone() else {
                 break;
             };
             if let Some(obj) = poll_body.as_object_mut() {
                 obj.insert("results".into(), Value::Array(Vec::new()));
+                obj.remove("batchId");
             }
             let b = Arc::clone(&pump_bridge);
             let res = crate::spawn_blocking(move || b.poll(owner, &poll_body)).await;
             match res {
-                Ok(Ok(value)) => {
+                Ok(Ok(mut value)) => {
                     let has_commands = value["commands"]
                         .as_array()
                         .is_some_and(|rows| !rows.is_empty());
-                    if has_commands
-                        && pump_out
+                    if has_commands {
+                        if let Some(obj) = value.as_object_mut() {
+                            obj.insert("push".into(), Value::Bool(true));
+                        }
+                        if pump_out
                             .send(Message::Text(value.to_string().into()))
                             .await
                             .is_err()
-                    {
-                        break;
+                        {
+                            break;
+                        }
                     }
                 }
                 Ok(Err(PollError::Unavailable)) | Err(_) => break,
                 Ok(Err(err)) => {
                     let _ = pump_out
-                        .send(Message::Text(poll_error_json(err).to_string().into()))
+                        .send(Message::Text(poll_error_json(err, None).to_string().into()))
                         .await;
                     break;
                 }
@@ -352,7 +420,7 @@ async fn serve_browser_ws<S>(
                 let Ok(frame) = serde_json::from_str::<Value>(&text) else {
                     let _ = out_tx
                         .send(Message::Text(
-                            poll_error_json(PollError::Invalid).to_string().into(),
+                            poll_error_json(PollError::Invalid, None).to_string().into(),
                         ))
                         .await;
                     continue;
@@ -365,20 +433,51 @@ async fn serve_browser_ws<S>(
                         .await;
                     continue;
                 }
+                let batch_id = frame.get("batchId").filter(|v| !v.is_null()).cloned();
+                let results_count = frame
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                let has_explicit_payload = results_count > 0 || batch_id.is_some();
+
+                // Acquire the inbound pause guard BEFORE updating `template_tx`
+                // so a first frame that also carries `results`/`batchId` does
+                // not simultaneously launch a competing `pump` poll.
+                let inbound_guard = if has_explicit_payload {
+                    Some(InboundPollGuard::acquire(&active_inbound, &pump_resume))
+                } else {
+                    None
+                };
+
                 // Update heartbeat template for the background command-push pump.
                 if frame.get("clientId").is_some() {
-                    let _ = template_tx.send(Some(frame.clone()));
+                    let mut clean_template = frame.clone();
+                    if let Some(obj) = clean_template.as_object_mut() {
+                        obj.insert("results".into(), Value::Array(Vec::new()));
+                        obj.remove("batchId");
+                    }
+                    let _ = template_tx.send(Some(clean_template));
                 }
-                // Immediately deliver any settled command receipts + claim pending commands.
+
+                // Pure registration / keepalive frames with no results and no
+                // `batchId` are served directly by the single `pump` loop.
+                let Some(guard) = inbound_guard else {
+                    continue;
+                };
+
                 let b = Arc::clone(&bridge);
                 let out = out_tx.clone();
                 crate::spawn_task(async move {
+                    let _guard = guard;
                     let res = crate::spawn_blocking(move || b.poll(owner, &frame)).await;
-                    if let Ok(Ok(value)) = res {
+                    if let Ok(Ok(mut value)) = res {
+                        attach_ws_ack(&mut value, batch_id.as_ref(), results_count);
                         let _ = out.send(Message::Text(value.to_string().into())).await;
                     } else if let Ok(Err(err)) = res {
                         let _ = out
-                            .send(Message::Text(poll_error_json(err).to_string().into()))
+                            .send(Message::Text(
+                                poll_error_json(err, batch_id.as_ref()).to_string().into(),
+                            ))
                             .await;
                     }
                 });
@@ -400,6 +499,33 @@ async fn serve_browser_ws<S>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attach_ws_ack_stamps_batch_id_and_results_acked() {
+        let mut reply = json!({"ok": true, "commands": []});
+        attach_ws_ack(&mut reply, Some(&json!("batch-7")), 2);
+        assert_eq!(reply["ack"], true);
+        assert_eq!(reply["batchId"], "batch-7");
+        assert_eq!(reply["resultsAcked"], 2);
+
+        let err = poll_error_json(PollError::Invalid, Some(&json!("batch-8")));
+        assert_eq!(err["ok"], false);
+        assert_eq!(err["batchId"], "batch-8");
+    }
+
+    #[test]
+    fn inbound_poll_guard_pauses_and_resumes_pump_via_raii() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let resume = Arc::new(Notify::new());
+        let g1 = InboundPollGuard::acquire(&active, &resume);
+        assert_eq!(active.load(Ordering::Acquire), 1);
+        let g2 = InboundPollGuard::acquire(&active, &resume);
+        assert_eq!(active.load(Ordering::Acquire), 2);
+        drop(g1);
+        assert_eq!(active.load(Ordering::Acquire), 1);
+        drop(g2);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn origin_policy_allows_extension_and_same_host_but_blocks_foreign_sites() {

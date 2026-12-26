@@ -59,6 +59,14 @@ fn clean_fallback_activity_detail<'a>(reason: &'a str, kind: Option<&str>) -> &'
     trimmed
 }
 
+#[cfg(test)]
+#[path = "adapters_projection_tests.rs"]
+mod adapters_projection_tests;
+#[path = "projection_events.rs"]
+mod projection_events;
+
+use projection_events::{derive_live_phase_for_event, is_projection_noop_event};
+
 /// The live Turn projection owner used by the resident engine. Exposed so a
 /// composed host can bind the same projection to `StorageV2DurableStore`
 /// instead of growing a second projection implementation.
@@ -157,6 +165,7 @@ pub(super) struct ProjectionAccumulator {
     recovered_timing: RecoveredTimingHistory,
     timing: TurnTimingRecorder,
     projection_initialized: bool,
+    generation: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1184,6 +1193,7 @@ impl LiveProjection {
             recovered_timing: RecoveredTimingHistory::default(),
             timing: TurnTimingRecorder::new(),
             projection_initialized: false,
+            generation: 0,
         };
         acc.rebuild_indices();
         Self {
@@ -1415,6 +1425,15 @@ impl LiveProjection {
                 state.evidence_ledger = Some(Arc::new(value));
             }
         }
+        state.generation = state.generation.wrapping_add(1);
+    }
+
+    #[cfg(test)]
+    pub(super) fn current_generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .generation
     }
 }
 
@@ -1422,6 +1441,7 @@ enum PendingProjectionDelta {
     /// Zero-clone candidate state for small `delta` appends and projection-no-op
     /// lifecycle events applied over an already-initialized projection.
     TextAndCounters {
+        base_generation: u64,
         appended_content: String,
         appended_thinking: String,
         next_sequence: u64,
@@ -1431,36 +1451,11 @@ enum PendingProjectionDelta {
     /// Full candidate accumulator snapshot for structural mutations, resets,
     /// `round_usage`, initial projection construction, or terminal settlement.
     Full {
+        base_generation: u64,
         accumulator: Box<ProjectionAccumulator>,
         next_sequence: u64,
         next_revision: u64,
     },
-}
-
-fn is_projection_noop_event(event_type_str: Option<&str>) -> bool {
-    !matches!(
-        event_type_str,
-        Some(
-            "delta"
-                | "delta_reset"
-                | "retry_reset"
-                | "model_fallback"
-                | "tool_start"
-                | "tool_progress"
-                | "tool_result"
-                | "tool_complete"
-                | "tool_compacted"
-                | "stdin_request"
-                | "stdin_resolved"
-                | "human_guidance_request"
-                | "tool_effect"
-                | "program_start"
-                | "program_progress"
-                | "program_output"
-                | "round_usage"
-                | "background_command_inject"
-        )
-    )
 }
 
 fn is_fast_text_or_noop_event(event: &Value) -> bool {
@@ -2928,8 +2923,8 @@ impl LiveProjection {
         }
 
         // Incremental structural patch emission for initialized non-terminal events
-        // (excluding oversized `delta` fallback which replaces the document).
-        if incremental && event_type_str != Some("delta") {
+        // (excluding oversized `delta` and non-terminal `done` which replace the document).
+        if incremental && !matches!(event_type_str, Some("delta" | "done")) {
             if evidence_changed {
                 if let Some(ref ledger) = guard.evidence_ledger {
                     ops.push(json!({
@@ -3438,6 +3433,75 @@ impl LiveProjection {
             self.next_revision.load(Ordering::SeqCst),
         )
     }
+    pub(super) fn commit_staged_checked(
+        &self,
+        staged: Box<dyn std::any::Any + Send>,
+        revision_override: Option<u64>,
+    ) -> bool {
+        let Ok(delta) = staged.downcast::<PendingProjectionDelta>() else {
+            return false;
+        };
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let base_generation = match &*delta {
+            PendingProjectionDelta::TextAndCounters {
+                base_generation, ..
+            }
+            | PendingProjectionDelta::Full {
+                base_generation, ..
+            } => *base_generation,
+        };
+        if guard.generation != base_generation {
+            return false;
+        }
+        let next_generation = base_generation.wrapping_add(1);
+        match *delta {
+            PendingProjectionDelta::TextAndCounters {
+                appended_content,
+                appended_thinking,
+                next_sequence,
+                next_revision,
+                timing,
+                ..
+            } => {
+                if !appended_content.is_empty() {
+                    guard.content.push_str(&appended_content);
+                    guard.delta_touched_text = true;
+                }
+                if !appended_thinking.is_empty() {
+                    guard.thinking.push_str(&appended_thinking);
+                    guard.delta_touched_text = true;
+                }
+                guard.timing = *timing;
+                guard.generation = next_generation;
+                self.next_sequence.store(next_sequence, Ordering::SeqCst);
+                if let Some(rev) = revision_override {
+                    self.next_revision.store(rev, Ordering::SeqCst);
+                    guard.projection_initialized = false;
+                    guard.delta_touched_text = false;
+                } else {
+                    self.next_revision.store(next_revision, Ordering::SeqCst);
+                }
+            }
+            PendingProjectionDelta::Full {
+                mut accumulator,
+                next_sequence,
+                next_revision,
+                ..
+            } => {
+                accumulator.generation = next_generation;
+                self.next_sequence.store(next_sequence, Ordering::SeqCst);
+                if let Some(rev) = revision_override {
+                    self.next_revision.store(rev, Ordering::SeqCst);
+                    accumulator.projection_initialized = false;
+                    accumulator.delta_touched_text = false;
+                } else {
+                    self.next_revision.store(next_revision, Ordering::SeqCst);
+                }
+                *guard = *accumulator;
+            }
+        }
+        true
+    }
 }
 
 impl StorageProjection for LiveProjection {
@@ -3447,6 +3511,7 @@ impl StorageProjection for LiveProjection {
         let guard = &mut *guard_lock;
         guard.projection_initialized = false;
         guard.delta_touched_text = false;
+        guard.generation = guard.generation.wrapping_add(1);
     }
 
     fn committed_presentation(&self) -> Option<(String, String)> {
@@ -3478,6 +3543,7 @@ impl StorageProjection for LiveProjection {
             event,
             terminal,
         )?;
+        guard.generation = guard.generation.wrapping_add(1);
         self.next_sequence.store(seq, Ordering::SeqCst);
         self.next_revision.store(rev, Ordering::SeqCst);
         Ok(prepared)
@@ -3496,6 +3562,7 @@ impl StorageProjection for LiveProjection {
         StoreError,
     > {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let base_generation = guard.generation;
         let mut seq = self.next_sequence.load(Ordering::SeqCst);
         let mut rev = self.next_revision.load(Ordering::SeqCst);
         if terminal.is_none()
@@ -3587,6 +3654,7 @@ impl StorageProjection for LiveProjection {
             }
             let staged: Box<dyn std::any::Any + Send> =
                 Box::new(PendingProjectionDelta::TextAndCounters {
+                    base_generation,
                     appended_content,
                     appended_thinking,
                     next_sequence: seq,
@@ -3613,6 +3681,7 @@ impl StorageProjection for LiveProjection {
             )?);
         }
         let staged: Box<dyn std::any::Any + Send> = Box::new(PendingProjectionDelta::Full {
+            base_generation,
             accumulator: Box::new(candidate),
             next_sequence: seq,
             next_revision: rev,
@@ -3621,176 +3690,7 @@ impl StorageProjection for LiveProjection {
     }
 
     fn commit_staged(&self, staged: Box<dyn std::any::Any + Send>, revision_override: Option<u64>) {
-        let Ok(delta) = staged.downcast::<PendingProjectionDelta>() else {
-            return;
-        };
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match *delta {
-            PendingProjectionDelta::TextAndCounters {
-                appended_content,
-                appended_thinking,
-                next_sequence,
-                next_revision,
-                timing,
-            } => {
-                if !appended_content.is_empty() {
-                    guard.content.push_str(&appended_content);
-                    guard.delta_touched_text = true;
-                }
-                if !appended_thinking.is_empty() {
-                    guard.thinking.push_str(&appended_thinking);
-                    guard.delta_touched_text = true;
-                }
-                guard.timing = *timing;
-                self.next_sequence.store(next_sequence, Ordering::SeqCst);
-                if let Some(rev) = revision_override {
-                    self.next_revision.store(rev, Ordering::SeqCst);
-                    guard.projection_initialized = false;
-                    guard.delta_touched_text = false;
-                } else {
-                    self.next_revision.store(next_revision, Ordering::SeqCst);
-                }
-            }
-            PendingProjectionDelta::Full {
-                mut accumulator,
-                next_sequence,
-                next_revision,
-            } => {
-                self.next_sequence.store(next_sequence, Ordering::SeqCst);
-                if let Some(rev) = revision_override {
-                    self.next_revision.store(rev, Ordering::SeqCst);
-                    accumulator.projection_initialized = false;
-                    accumulator.delta_touched_text = false;
-                } else {
-                    self.next_revision.store(next_revision, Ordering::SeqCst);
-                }
-                *guard = *accumulator;
-            }
-        }
-    }
-}
-
-fn active_tool_names_for_phase(tool_rounds: &[SharedValue]) -> Vec<String> {
-    let mut names = Vec::new();
-    for round in tool_rounds {
-        let status = round
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if matches!(
-            status,
-            "done" | "error" | "failed" | "aborted" | "rejected" | "cancelled"
-        ) {
-            continue;
-        }
-        if let Some(name) = round
-            .get("toolName")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-        {
-            if !names.iter().any(|existing: &String| existing == name) {
-                names.push(name.to_owned());
-            }
-        }
-    }
-    names
-}
-
-fn derive_live_phase_for_event(
-    event_type: Option<&str>,
-    event: Option<&Value>,
-    is_terminal: bool,
-    tool_rounds: &[SharedValue],
-    model: Option<&str>,
-) -> Option<Value> {
-    if is_terminal {
-        return Some(Value::Null);
-    }
-    match event_type {
-        Some("delta") => Some(Value::Null),
-        Some("round_start") => {
-            if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
-                Some(json!({"phase": "waiting_model", "model": m}))
-            } else {
-                Some(json!({"phase": "waiting_model"}))
-            }
-        }
-        Some("retry_reset") => Some(json!({"phase": "retrying"})),
-        Some("model_fallback") => {
-            let from = event.and_then(|e| non_empty_str(e, "fallbackFrom"));
-            let to = event
-                .and_then(|e| non_empty_str(e, "fallbackModel"))
-                .or_else(|| model.map(str::trim).filter(|m| !m.is_empty()));
-            let mut obj = Map::new();
-            obj.insert("phase".into(), json!("retrying"));
-            if let Some(m) = to {
-                obj.insert("model".into(), json!(m));
-            }
-            if let Some(p) = event.and_then(|e| non_empty_str(e, "toProvider")) {
-                obj.insert("providerId".into(), json!(p));
-            }
-            if let (Some(f), Some(t)) = (from, to) {
-                obj.insert("detailKey".into(), json!("activity.model.switched"));
-                obj.insert("detailArgs".into(), json!({"from": f, "to": t}));
-                obj.insert(
-                    "detail".into(),
-                    json!(truncate_chars(&format!("Model switched: {f} → {t}"), 180)),
-                );
-            } else if let Some(reason) = event.and_then(|e| non_empty_str(e, "fallbackReason")) {
-                obj.insert("detail".into(), json!(truncate_chars(reason, 400)));
-            }
-            Some(Value::Object(obj))
-        }
-        Some("supply_wait") => {
-            let mut obj = Map::new();
-            obj.insert("phase".into(), json!("retrying"));
-            obj.insert("statusCode".into(), json!(429));
-            let resuming_model = event
-                .and_then(|e| non_empty_str(e, "resumingModel"))
-                .or_else(|| model.map(str::trim).filter(|m| !m.is_empty()));
-            if let Some(m) = resuming_model {
-                obj.insert("model".into(), json!(m));
-            }
-            if let Some(p) = event.and_then(|e| non_empty_str(e, "resumingProvider")) {
-                obj.insert("providerId".into(), json!(p));
-            }
-            if let Some(detail) = event.and_then(|e| non_empty_str(e, "reason")) {
-                obj.insert("detail".into(), json!(detail));
-            }
-            if let Some(wake_at) = event
-                .and_then(|e| e.get("wakeAtMs"))
-                .and_then(Value::as_u64)
-            {
-                obj.insert("wakeAtMs".into(), json!(wake_at));
-            }
-            if let Some(wait_ms) = event.and_then(|e| e.get("waitMs")).and_then(Value::as_u64) {
-                obj.insert("waitMs".into(), json!(wait_ms));
-            }
-            if let Some(tried) = event
-                .and_then(|e| e.get("triedRoutes"))
-                .and_then(Value::as_array)
-                .map(Vec::len)
-            {
-                obj.insert("triedCount".into(), json!(tried));
-            }
-            let mut detail_args = Map::new();
-            detail_args.insert("reasonKey".into(), json!("stream.retryReason.rateLimited"));
-            if let Some(m) = resuming_model {
-                detail_args.insert("model".into(), json!(m));
-            }
-            obj.insert("detailArgs".into(), Value::Object(detail_args));
-            Some(Value::Object(obj))
-        }
-        Some("tool_start" | "tool_progress" | "tool_result" | "tool_complete") => {
-            let tools = active_tool_names_for_phase(tool_rounds);
-            if tools.is_empty() {
-                Some(Value::Null)
-            } else {
-                Some(json!({"phase": "tool_exec", "tools": tools}))
-            }
-        }
-        _ => None,
+        let _ = self.commit_staged_checked(staged, revision_override);
     }
 }
 
@@ -4722,7 +4622,7 @@ fn artifact_offload_command_id(
     attempt_id: &str,
     artifact_key: &str,
     payload: Map<String, Value>,
-) -> (Map<String, Value>, String) {
+) -> Result<(Map<String, Value>, String), serde_json::Error> {
     let candidate_prefix = format!("artifact-offload:{attempt_id}:{artifact_key}");
     let (payload_out, cmd_id) = super::execute_job::record_put_command_id(
         owner_user_id,
@@ -4734,12 +4634,12 @@ fn artifact_offload_command_id(
             )
         },
         Value::Object(payload),
-    );
+    )?;
     let payload_map = match payload_out {
         Value::Object(map) => map,
         _ => Map::new(),
     };
-    (payload_map, cmd_id)
+    Ok((payload_map, cmd_id))
 }
 
 impl ArtifactOffloadPort for StorageArtifactOffloader {
@@ -4791,7 +4691,8 @@ impl ArtifactOffloadPort for StorageArtifactOffloader {
             &self.attempt_id,
             &artifact_key,
             payload,
-        );
+        )
+        .map_err(|err| format!("failed to serialize tool archive offload payload: {err}"))?;
         let receipt = self
             .client
             .command("record.put", Some(&payload), Some(&cmd_id), None)
@@ -7336,10 +7237,12 @@ mod artifact_offload_command_id_tests {
         let mut p_diff = p1.clone();
         p_diff["value"]["updated_at_ms"] = json!(1_700_000_000_001u64);
 
-        let (ret, id1) = artifact_offload_command_id(7, "att-1", artifact_key, p1.clone());
-        let (_, id2) = artifact_offload_command_id(7, "att-1", artifact_key, p2);
-        let (_, id_diff) = artifact_offload_command_id(7, "att-1", artifact_key, p_diff.clone());
-        let (_, id_owner) = artifact_offload_command_id(8, "att-1", artifact_key, p1.clone());
+        let (ret, id1) = artifact_offload_command_id(7, "att-1", artifact_key, p1.clone()).unwrap();
+        let (_, id2) = artifact_offload_command_id(7, "att-1", artifact_key, p2).unwrap();
+        let (_, id_diff) =
+            artifact_offload_command_id(7, "att-1", artifact_key, p_diff.clone()).unwrap();
+        let (_, id_owner) =
+            artifact_offload_command_id(8, "att-1", artifact_key, p1.clone()).unwrap();
         assert_eq!(ret, p1);
         assert_eq!(id1, id2);
         let suffix = id1.strip_prefix("artifact-offload:att-1:tool-k:").unwrap();
@@ -7349,11 +7252,13 @@ mod artifact_offload_command_id_tests {
 
         // Exact 200 vs 201 byte boundary.
         let exact_att = "a".repeat(159);
-        let (_, at_200) = artifact_offload_command_id(7, &exact_att, artifact_key, p1.clone());
+        let (_, at_200) =
+            artifact_offload_command_id(7, &exact_att, artifact_key, p1.clone()).unwrap();
         assert_eq!(at_200.len(), MAX_RECEIPT_COMMAND_ID_BYTES);
         assert!(at_200.starts_with(&format!("artifact-offload:{exact_att}:{artifact_key}:")));
         let over_att = "a".repeat(160);
-        let (_, at_201) = artifact_offload_command_id(7, &over_att, artifact_key, p1.clone());
+        let (_, at_201) =
+            artifact_offload_command_id(7, &over_att, artifact_key, p1.clone()).unwrap();
         assert!(at_201.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
         let rest_201 = at_201.strip_prefix("artifact-offload:7:").unwrap();
         let (att_hex_201, body_hex_201) = rest_201.split_once(':').unwrap();
@@ -7372,10 +7277,12 @@ mod artifact_offload_command_id_tests {
             ("att-1".to_owned(), "k".repeat(250)),
             ("att-1".to_owned(), "key\0bad".to_owned()),
         ] {
-            let (_, fb1) = artifact_offload_command_id(7, &bad_att, &bad_key, p1.clone());
+            let (_, fb1) = artifact_offload_command_id(7, &bad_att, &bad_key, p1.clone()).unwrap();
             let (_, fb_other_att) =
-                artifact_offload_command_id(7, &format!("{bad_att}x"), &bad_key, p1.clone());
-            let (_, fb_diff) = artifact_offload_command_id(7, &bad_att, &bad_key, p_diff.clone());
+                artifact_offload_command_id(7, &format!("{bad_att}x"), &bad_key, p1.clone())
+                    .unwrap();
+            let (_, fb_diff) =
+                artifact_offload_command_id(7, &bad_att, &bad_key, p_diff.clone()).unwrap();
             assert!(fb1.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
             assert!(fb1.chars().count() <= MAX_RECEIPT_COMMAND_ID_BYTES);
             assert!(!fb1.bytes().any(|b| b.is_ascii_control()));
@@ -7388,7 +7295,7 @@ mod artifact_offload_command_id_tests {
         }
 
         let (_, fb_extreme) =
-            artifact_offload_command_id(u64::MAX, &"a".repeat(250), &"k".repeat(250), p1);
+            artifact_offload_command_id(u64::MAX, &"a".repeat(250), &"k".repeat(250), p1).unwrap();
         assert!(fb_extreme.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
         assert!(!fb_extreme.bytes().any(|b| b.is_ascii_control()));
     }

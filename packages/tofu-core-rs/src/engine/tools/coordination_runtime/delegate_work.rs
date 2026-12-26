@@ -918,6 +918,20 @@ pub(in crate::engine::tools) fn tool_delegate_project_work(
     };
     let worker_workspace_str = normalize_project_path(&worker_workspace.to_string_lossy());
 
+    let sibling_read_only_roots: Vec<String> = cc
+        .data_root
+        .map(|root| {
+            let owner_roots =
+                owner_project_workspace_roots(cc.storage.client, root, cc.storage.owner_user_id);
+            let ws_path = Path::new(&worker_workspace_str);
+            let proj_path = Path::new(&project_path);
+            owner_sibling_read_only_roots(&owner_roots, &[ws_path, proj_path])
+                .into_iter()
+                .map(|p| normalize_project_path(&p.to_string_lossy()))
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut prompt =
         format!("# Delegated Assignment ({assignment_id})\n\n## Objective\n{objective}");
     if let Some(ctx_text) = context_note {
@@ -930,6 +944,12 @@ pub(in crate::engine::tools) fn tool_delegate_project_work(
     prompt.push_str(&format!(
         "\n\n## Workspace\n- Working directory: `{worker_workspace_str}`\n- Canonical project: `{project_path}`"
     ));
+    if !sibling_read_only_roots.is_empty() {
+        prompt.push_str(&format!(
+            "\n- Owner cross-project read-only roots (read/search via `all_roots=true` or explicit path; writes stay confined to your working directory): {}",
+            sibling_read_only_roots.join(", ")
+        ));
+    }
     if let Some(ref b) = branch {
         prompt.push_str(&format!("\n- Isolated git branch: `{b}`"));
     }
@@ -1005,6 +1025,9 @@ pub(in crate::engine::tools) fn tool_delegate_project_work(
     worker_cfg.insert("projectPath".into(), json!(worker_workspace_str));
     worker_cfg.insert("workspace".into(), json!(worker_workspace_str));
     worker_cfg.insert("canonicalProjectPath".into(), json!(project_path));
+    if !sibling_read_only_roots.is_empty() {
+        worker_cfg.insert("readOnlyPaths".into(), json!(sibling_read_only_roots));
+    }
     worker_cfg.insert("codeExecEnabled".into(), json!(!read_only));
     worker_cfg.insert("workerReadOnly".into(), json!(read_only));
     worker_cfg.insert(DELEGATED_WORKER_SCOPE_KEY.into(), scope.clone());
@@ -1037,6 +1060,9 @@ pub(in crate::engine::tools) fn tool_delegate_project_work(
         "workerReadOnly": read_only,
         DELEGATED_WORKER_SCOPE_KEY: scope.clone(),
     });
+    if !sibling_read_only_roots.is_empty() {
+        defaults_settings["readOnlyPaths"] = json!(sibling_read_only_roots);
+    }
     if let Some(ref fid) = parent_folder_id {
         defaults_settings["folderId"] = json!(fid);
     }

@@ -369,13 +369,19 @@ pub(in crate::engine::tools) fn tool_list_project_leads(cc: &CoordinationContext
         } else {
             "project_coordinator"
         };
-        leads.push(json!({
+        let mut entry = json!({
             "project_path": proj,
             "conversation_id": conv_id,
             "kind": kind,
             "status": val.get("lifecycleState").and_then(Value::as_str).unwrap_or("active"),
             "version": row.get("version"),
-        }));
+        });
+        if kind == "project_coordinator" {
+            if let Some(summary_text) = summarize_project_directory(Path::new(proj)) {
+                entry["summary"] = json!(summary_text);
+            }
+        }
+        leads.push(entry);
     }
     ToolRun::Finished {
         output: json!({"count": leads.len(), "leads": leads}).to_string(),

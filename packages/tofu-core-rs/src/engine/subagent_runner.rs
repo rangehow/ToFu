@@ -76,6 +76,10 @@ pub const SUBAGENT_ALLOWED_READ_ONLY_TOOLS: &[&str] = &[
     "read_artifact",
     "list_artifacts",
     "search_memories",
+    "knowledge_search",
+    "search_knowledge",
+    "knowledge_get",
+    "knowledge_list",
     "project_memory",
 ];
 
@@ -129,6 +133,10 @@ pub const SUBAGENT_ALLOWED_WRITABLE_TOOLS: &[&str] = &[
     "read_artifact",
     "list_artifacts",
     "search_memories",
+    "knowledge_search",
+    "search_knowledge",
+    "knowledge_get",
+    "knowledge_list",
     "project_memory",
 ];
 
@@ -806,6 +814,7 @@ pub struct SubagentRunConfig<'a> {
     pub owner_user_id: u64,
     pub conversation_id: &'a str,
     pub workspace: &'a Path,
+    pub read_only_roots: &'a [PathBuf],
     pub data_root: &'a Path,
     pub task_id: &'a str,
     pub model: &'a str,
@@ -899,7 +908,8 @@ pub fn run_subagent(cfg: SubagentRunConfig<'_>) -> SubagentRunOutcome {
     )
     .with_session_role(SessionRole::TaskWorkerL2)
     .with_data_root(cfg.data_root.to_path_buf())
-    .with_frame_id(cfg.child_frame_id.unwrap_or(0));
+    .with_frame_id(cfg.child_frame_id.unwrap_or(0))
+    .with_workspace_roots(Vec::new(), cfg.read_only_roots.to_vec());
     if let Some(ref client) = cfg.storage_client {
         tool_port = tool_port.with_storage(Arc::clone(client), cfg.conversation_id);
     }
@@ -1579,6 +1589,7 @@ pub fn land_verified_with_conflict_healing(
                 owner_user_id: cfg.owner_user_id,
                 conversation_id: cfg.conversation_id,
                 workspace: cfg.workspace,
+                read_only_roots: &[],
                 data_root: cfg.data_root,
                 task_id: &repair_task_id,
                 model: cfg.model,

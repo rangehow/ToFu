@@ -53,7 +53,7 @@ pub(in crate::routes::project_workspace) async fn mutate(
         .get("path")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let Some(project) = active_project_path_opt(explicit) else {
+    let Some(project) = active_project_path_opt(routes, principal, explicit) else {
         return v4_bad_request(method, "No project path is active", path, request_id);
     };
     let context = match crate::spawn_blocking(move || integration_project_root(&project)).await {

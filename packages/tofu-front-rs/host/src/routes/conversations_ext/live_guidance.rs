@@ -101,13 +101,28 @@ pub(super) async fn answer(
             request_id,
         );
     }
-    let tenant = match attended_tenant(routes, principal, owner) {
-        Ok(Some(tenant)) => match tenant.parse::<u64>().ok().filter(|id| *id > 0) {
-            Some(tenant) => Some(tenant),
-            None => return unavailable(),
-        },
-        Ok(None) => None,
+    let resolved_tenant = match attended_tenant(routes, principal, owner) {
+        Ok(tenant) => tenant,
         Err(error) => return error.response(method, path, request_id),
+    };
+    let (tenant, string_tenant): (Option<u64>, Option<String>) = match resolved_tenant {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(id) if id > 0 => (Some(id), None),
+            Ok(_) => return unavailable(),
+            // Enterprise non-numeric string tenants are validated against the
+            // stored attempt's `_conversationExecutionIdentity.principal.tenant_id`
+            // below until `LiveGuidanceTarget.tenant_id` widens from `Option<u64>`.
+            // TODO(enterprise): widen `LiveGuidanceTarget.tenant_id` to `Option<String>`.
+            Err(_)
+                if !raw.is_empty()
+                    && raw.chars().count() <= 256
+                    && !raw.bytes().any(|b| b.is_ascii_control()) =>
+            {
+                (None, Some(raw))
+            }
+            Err(_) => return unavailable(),
+        },
+        None => (None, None),
     };
     let turn_query = match json!({"conversation_id":conversation_id,"turn_id":turn_id,"user_id":owner})
     {
@@ -193,9 +208,28 @@ pub(super) async fn answer(
                 return missing();
             }
         } else {
+            let expected_tenant = string_tenant.as_deref();
+            let principal_matches_owner_and_tenant = config
+                .get("_conversationExecutionIdentity")
+                .and_then(|id| id.get("principal"))
+                .is_some_and(|p| {
+                    let owner_ok = p
+                        .get("owner_user_id")
+                        .or_else(|| p.get("user_id"))
+                        .and_then(Value::as_u64)
+                        == Some(owner_id);
+                    let tenant_ok = match expected_tenant {
+                        Some(t) => p.get("tenant_id").and_then(Value::as_str) == Some(t),
+                        None => p.get("tenant_id").is_none_or(Value::is_null),
+                    };
+                    owner_ok && tenant_ok
+                });
+            let verified_string_tenant =
+                string_tenant.is_some() && principal_matches_owner_and_tenant;
             #[cfg(unix)]
-            {
-                let verified_managed = managed_source(config, owner_id, conversation_id)
+            let verified_sqlite_owner = string_tenant.is_none()
+                && routes.store.bound_sqlite_owner() == Some(owner_id)
+                && ((managed_source(config, owner_id, conversation_id)
                     && super::turn_submit::verify_managed_owner_workspace(
                         routes,
                         principal,
@@ -203,20 +237,15 @@ pub(super) async fn answer(
                         owner_id,
                         conversation_id,
                     )
-                    .is_some();
-                let verified_personal_project = routes.store.bound_sqlite_owner().is_none()
-                    && config
-                        .get("_conversationExecutionIdentity")
-                        .and_then(|id| id.get("principal"))
-                        .and_then(|p| p.get("owner_user_id").or_else(|| p.get("user_id")))
-                        .and_then(Value::as_u64)
-                        == Some(owner_id);
-                if !verified_managed && !verified_personal_project {
-                    return unavailable();
-                }
-            }
+                    .is_some())
+                    || principal_matches_owner_and_tenant);
             #[cfg(not(unix))]
-            return unavailable();
+            let verified_sqlite_owner = string_tenant.is_none()
+                && routes.store.bound_sqlite_owner() == Some(owner_id)
+                && principal_matches_owner_and_tenant;
+            if !verified_string_tenant && !verified_sqlite_owner {
+                return unavailable();
+            }
         }
     }
 

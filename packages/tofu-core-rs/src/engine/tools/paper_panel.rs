@@ -427,6 +427,7 @@ fn fetch_live_arxiv_exemplar_studies(
 }
 
 pub struct PaperPanelContext<'a> {
+    pub(crate) visual_memo: Option<&'a super::paper_reuse::VisualMemo>,
     pub workspace: &'a Path,
     pub owner_user_id: u64,
     pub tenant_id: &'a str,
@@ -1925,9 +1926,12 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         .get("responses")
         .and_then(Value::as_object)
         .is_some_and(|m| !m.is_empty());
+    let review_key =
+        super::paper_reuse::panel_key(ctx.owner_user_id, ctx.tenant_id, &venue, args, &pdf_sha256);
     if !force_review && !has_new_responses {
         if let Some(prev_val) =
             read_optional_json_file(&project_dir.join(".tofu/paper_panel_review.json"))
+                .filter(|v| v["request_sha256"].as_str() == Some(review_key.as_str()))
         {
             if let Ok(prev_rec) = serde_json::from_value::<MultiModelPanelReceipt>(prev_val) {
                 if prev_rec.pdf_sha256.eq_ignore_ascii_case(&pdf_sha256)
@@ -3190,8 +3194,9 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         proof_audit_coverage.active && !proof_audit_coverage.passed,
     );
     receipt.strategic_pivot_diagnosis = strategic_pivot_diagnosis.clone();
-    let receipt_val = serde_json::to_value(&receipt)
+    let mut receipt_val = serde_json::to_value(&receipt)
         .map_err(|e| format!("failed to serialize panel receipt: {e}"))?;
+    receipt_val["request_sha256"] = json!(review_key);
     write_json_atomic(
         &project_dir.join(".tofu/paper_panel_review.json"),
         &receipt_val,

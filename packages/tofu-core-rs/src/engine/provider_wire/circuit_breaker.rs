@@ -404,8 +404,8 @@ pub struct ProviderCircuitBreaker {
     failure_threshold: u32,
     cooldown_ms: u64,
     endpoints: Mutex<HashMap<(u64, String), EndpointCircuit>>,
-    lineage_affinity: Mutex<HashMap<String, String>>,
-    codex_turn_states: Mutex<HashMap<(String, String), String>>,
+    lineage_affinity: Mutex<HashMap<(u64, String), String>>,
+    codex_turn_states: Mutex<HashMap<(u64, String, String), String>>,
     clock_ms: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
     quota_observer: Mutex<Option<QuotaExhaustedObserver>>,
     recovery_observer: Mutex<Option<SupplyRecoveryObserver>>,
@@ -814,39 +814,87 @@ impl ProviderCircuitBreaker {
         target: &WireEndpointTarget,
     ) -> Option<(u64, bool, bool, Option<String>)> {
         let now = self.now_ms();
-        let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
         let mut best: Option<(u64, bool, bool, Option<String>)> = None;
         let cred_key = target.credential_scope_key();
-        for key in [target.endpoint_key(), cred_key] {
-            if key.is_empty() {
-                continue;
+        {
+            let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            for key in [target.endpoint_key(), cred_key] {
+                if key.is_empty() {
+                    continue;
+                }
+                let Some(entry) = map.get(&(owner_user_id, key)) else {
+                    continue;
+                };
+                let candidate =
+                    if let Some(reset) = entry.exact_reset_until_ms.filter(|&ms| ms > now) {
+                        Some((
+                            reset,
+                            true,
+                            entry.quota_exhausted,
+                            entry.exhausted_detail.clone(),
+                        ))
+                    } else if let Some(opened_at) = entry.opened_at_ms {
+                        let until = opened_at.saturating_add(self.cooldown_ms);
+                        (until > now).then(|| {
+                            (
+                                until,
+                                false,
+                                entry.quota_exhausted,
+                                entry.exhausted_detail.clone(),
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                if let Some(cand) = candidate {
+                    if best.as_ref().is_none_or(|prev| cand.0 > prev.0) {
+                        best = Some(cand);
+                    }
+                }
             }
-            let Some(entry) = map.get(&(owner_user_id, key)) else {
-                continue;
-            };
-            let candidate = if let Some(reset) = entry.exact_reset_until_ms.filter(|&ms| ms > now) {
-                Some((
-                    reset,
-                    true,
-                    entry.quota_exhausted,
-                    entry.exhausted_detail.clone(),
-                ))
-            } else if let Some(opened_at) = entry.opened_at_ms {
-                let until = opened_at.saturating_add(self.cooldown_ms);
-                (until > now).then(|| {
-                    (
-                        until,
-                        false,
-                        entry.quota_exhausted,
-                        entry.exhausted_detail.clone(),
-                    )
-                })
-            } else {
-                None
-            };
-            if let Some(cand) = candidate {
-                if best.as_ref().is_none_or(|prev| cand.0 > prev.0) {
-                    best = Some(cand);
+        }
+        let route = target.to_route_identity("", 0);
+        if let tofu_model_routing::resilience::RouteAvailability::Unavailable {
+            blocking_scope,
+            status,
+            failure_class,
+            earliest_wake_at_ms: Some(wake),
+            detail,
+            ..
+        } = self
+            .authority
+            .evaluate_route("", owner_user_id, &route, 0, now)
+        {
+            if wake > now {
+                use tofu_model_routing::resilience::{
+                    FailureClass, OutageHorizon, ScopeHealthStatus,
+                };
+                let is_quota = status == ScopeHealthStatus::Exhausted
+                    || failure_class == Some(FailureClass::QuotaExhausted);
+                let is_exact = if is_quota {
+                    true
+                } else if failure_class == Some(FailureClass::RateLimitBurst) {
+                    best.as_ref().is_some_and(|prev| prev.0 == wake && prev.1)
+                        || self
+                            .authority
+                            .export_snapshot("", owner_user_id, 0, now)
+                            .into_iter()
+                            .any(|rec| {
+                                rec.scope == blocking_scope
+                                    && matches!(
+                                        rec.horizon,
+                                        Some(OutageHorizon::KnownResetAt { .. })
+                                    )
+                            })
+                } else {
+                    false
+                };
+                let replace = best.as_ref().is_none_or(|prev| {
+                    wake > prev.0
+                        || (wake == prev.0 && ((is_quota && !prev.2) || (is_exact && !prev.1)))
+                });
+                if replace {
+                    best = Some((wake, is_exact, is_quota, detail));
                 }
             }
         }
@@ -868,30 +916,53 @@ impl ProviderCircuitBreaker {
         owner_user_id: u64,
     ) -> Vec<(String, u64, bool, String)> {
         let now = self.now_ms();
-        let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        for ((entry_owner, key), entry) in map.iter() {
-            if *entry_owner != owner_user_id || !key.starts_with("cred:") {
-                continue;
-            }
-            let until = if let Some(reset) = entry.exact_reset_until_ms.filter(|&ms| ms > now) {
-                Some(reset)
-            } else {
-                entry
-                    .opened_at_ms
-                    .map(|opened| opened.saturating_add(self.cooldown_ms))
-                    .filter(|&ms| ms > now)
-            };
-            if let Some(reset_ms) = until {
-                out.push((
-                    key.clone(),
-                    reset_ms,
-                    entry.quota_exhausted,
-                    entry.exhausted_detail.clone().unwrap_or_default(),
-                ));
+        let mut by_id: HashMap<String, (u64, bool, String)> = HashMap::new();
+        {
+            let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            for ((entry_owner, key), entry) in map.iter() {
+                if *entry_owner != owner_user_id || !key.starts_with("cred:") {
+                    continue;
+                }
+                let until = if let Some(reset) = entry.exact_reset_until_ms.filter(|&ms| ms > now) {
+                    Some(reset)
+                } else {
+                    entry
+                        .opened_at_ms
+                        .map(|opened| opened.saturating_add(self.cooldown_ms))
+                        .filter(|&ms| ms > now)
+                };
+                if let Some(reset_ms) = until {
+                    by_id.insert(
+                        key.clone(),
+                        (
+                            reset_ms,
+                            entry.quota_exhausted,
+                            entry.exhausted_detail.clone().unwrap_or_default(),
+                        ),
+                    );
+                }
             }
         }
-        out
+        for (supply_id, reset_ms, is_quota, detail) in
+            self.authority
+                .active_credential_incidents("", owner_user_id, 0, now)
+        {
+            if reset_ms == u64::MAX || reset_ms <= now {
+                continue;
+            }
+            by_id
+                .entry(supply_id)
+                .and_modify(|prev| {
+                    if reset_ms > prev.0 || (reset_ms == prev.0 && is_quota && !prev.1) {
+                        *prev = (reset_ms, is_quota, detail.clone());
+                    }
+                })
+                .or_insert((reset_ms, is_quota, detail));
+        }
+        by_id
+            .into_iter()
+            .map(|(k, (ms, q, d))| (k, ms, q, d))
+            .collect()
     }
 
     /// If the target (or its credential/account scope) is currently open due to
@@ -913,20 +984,41 @@ impl ProviderCircuitBreaker {
         target: &WireEndpointTarget,
     ) -> Option<(u64, Option<String>)> {
         let now = self.now_ms();
-        let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
         let mut best: Option<(u64, Option<String>)> = None;
         let cred_key = target.credential_scope_key();
-        for key in [target.endpoint_key(), cred_key] {
-            if key.is_empty() {
-                continue;
-            }
-            if let Some(entry) = map.get(&(owner_user_id, key)) {
-                if let Some(reset) = entry.exact_reset_until_ms.filter(|&ms| ms > now) {
-                    if entry.quota_exhausted && best.as_ref().is_none_or(|(prev, _)| reset > *prev)
-                    {
-                        best = Some((reset, entry.exhausted_detail.clone()));
+        {
+            let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            for key in [target.endpoint_key(), cred_key] {
+                if key.is_empty() {
+                    continue;
+                }
+                if let Some(entry) = map.get(&(owner_user_id, key)) {
+                    if let Some(reset) = entry.exact_reset_until_ms.filter(|&ms| ms > now) {
+                        if entry.quota_exhausted
+                            && best.as_ref().is_none_or(|(prev, _)| reset > *prev)
+                        {
+                            best = Some((reset, entry.exhausted_detail.clone()));
+                        }
                     }
                 }
+            }
+        }
+        let route = target.to_route_identity("", 0);
+        if let tofu_model_routing::resilience::RouteAvailability::Unavailable {
+            status,
+            failure_class,
+            earliest_wake_at_ms: Some(wake),
+            detail,
+            ..
+        } = self
+            .authority
+            .evaluate_route("", owner_user_id, &route, 0, now)
+        {
+            use tofu_model_routing::resilience::{FailureClass, ScopeHealthStatus};
+            let is_quota = status == ScopeHealthStatus::Exhausted
+                || failure_class == Some(FailureClass::QuotaExhausted);
+            if is_quota && wake > now && best.as_ref().is_none_or(|(prev, _)| wake > *prev) {
+                best = Some((wake, detail));
             }
         }
         best
@@ -1178,9 +1270,13 @@ impl ProviderCircuitBreaker {
         let ep_key = target.endpoint_key();
         let cred_key = target.credential_scope_key();
         let route = target.to_route_identity("", 0);
-        let proactive_exhausted = meta.quota.as_ref().is_some_and(|q| {
-            !q.has_credits_override && q.exhausted_reset_at_ms.is_some_and(|ms| ms > now)
+        let proactive_reset_ms = meta.quota.as_ref().and_then(|q| {
+            (!q.has_credits_override)
+                .then_some(q.exhausted_reset_at_ms)
+                .flatten()
+                .filter(|&ms| ms > now)
         });
+        let proactive_exhausted = proactive_reset_ms.is_some();
         let was_exhausted = {
             let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
             let ep_ex = map
@@ -1221,7 +1317,45 @@ impl ProviderCircuitBreaker {
             meta,
             now,
         );
-        if was_exhausted && !proactive_exhausted {
+        if let Some(reset_ms) = proactive_reset_ms {
+            const PROACTIVE_DETAIL: &str =
+                "Upstream response header reported 100% quota window utilization.";
+            if !cred_key.is_empty() {
+                let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = map
+                    .entry((owner_user_id, cred_key))
+                    .or_insert(EndpointCircuit {
+                        consecutive_failures: 1,
+                        opened_at_ms: Some(now),
+                        last_failure_ms: now,
+                        exact_reset_until_ms: Some(reset_ms),
+                        quota_exhausted: true,
+                        exhausted_detail: Some(PROACTIVE_DETAIL.to_owned()),
+                        quota: meta.quota.clone(),
+                    });
+                entry.quota_exhausted = true;
+                entry.opened_at_ms = Some(now);
+                entry.exact_reset_until_ms = Some(
+                    entry
+                        .exact_reset_until_ms
+                        .map_or(reset_ms, |prev| prev.max(reset_ms)),
+                );
+                if entry.exhausted_detail.is_none() {
+                    entry.exhausted_detail = Some(PROACTIVE_DETAIL.to_owned());
+                }
+                if meta.quota.is_some() {
+                    entry.quota = meta.quota.clone();
+                }
+            }
+            let observer = self
+                .quota_observer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(obs) = observer {
+                obs(owner_user_id, target, reset_ms, PROACTIVE_DETAIL);
+            }
+        } else if was_exhausted {
             let observer = self
                 .recovery_observer
                 .lock()
@@ -1274,7 +1408,10 @@ impl ProviderCircuitBreaker {
             self.lineage_affinity
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(lineage_model_key.to_owned(), endpoint_key.to_owned());
+                .insert(
+                    (owner_user_id, lineage_model_key.to_owned()),
+                    endpoint_key.to_owned(),
+                );
         }
         if !lineage.is_empty() {
             if let Some(ref ts) = meta.codex_turn_state {
@@ -1282,7 +1419,10 @@ impl ProviderCircuitBreaker {
                     self.codex_turn_states
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert((lineage.to_owned(), endpoint_key.to_owned()), ts.clone());
+                        .insert(
+                            (owner_user_id, lineage.to_owned(), endpoint_key.to_owned()),
+                            ts.clone(),
+                        );
                 }
             }
         }
@@ -1315,14 +1455,28 @@ impl ProviderCircuitBreaker {
 
     /// Look up the latest `x-codex-turn-state` echoed by ChatGPT Codex for `(lineage, endpoint_key)`.
     pub fn codex_turn_state(&self, lineage: &str, endpoint_key: &str) -> Option<String> {
+        self.codex_turn_state_for_owner(0, lineage, endpoint_key)
+    }
+
+    /// Owner-scoped lookup of the latest `x-codex-turn-state`.
+    pub fn codex_turn_state_for_owner(
+        &self,
+        owner_user_id: u64,
+        lineage: &str,
+        endpoint_key: &str,
+    ) -> Option<String> {
         if lineage.is_empty() {
             return None;
         }
         self.codex_turn_states
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&(lineage.to_owned(), endpoint_key.to_owned()))
+            .get(&(owner_user_id, lineage.to_owned(), endpoint_key.to_owned()))
             .cloned()
+            .or_else(|| {
+                self.authority
+                    .codex_turn_state("", owner_user_id, lineage, endpoint_key)
+            })
     }
 
     /// Record an upstream HTTP 429 / quota exhaustion for one account/endpoint
@@ -1348,7 +1502,7 @@ impl ProviderCircuitBreaker {
     ) -> CircuitState {
         let now = self.now_ms();
         let exact_reset = exact_reset_at_ms.filter(|&ms| ms > now);
-        if let Some(reset_ms) = exact_reset {
+        let state = if let Some(reset_ms) = exact_reset {
             let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
             let entry = map
                 .entry((owner_user_id, endpoint_key.to_owned()))
@@ -1369,7 +1523,7 @@ impl ProviderCircuitBreaker {
                     .map_or(reset_ms, |prev| prev.max(reset_ms)),
             );
             if quota.is_some() {
-                entry.quota = quota;
+                entry.quota = quota.clone();
             }
             CircuitState::Open
         } else {
@@ -1391,15 +1545,112 @@ impl ProviderCircuitBreaker {
             // `cooldown_ms` contract (no extra failure-threshold round-trips
             // against a rate-limited endpoint when a healthy sibling exists).
             entry.opened_at_ms = Some(now);
-            if let Some(q) = quota {
-                entry.quota = Some(q);
+            if let Some(ref q) = quota {
+                entry.quota = Some(q.clone());
             }
             if self.cooldown_ms > 0 {
                 CircuitState::Open
             } else {
                 CircuitState::HalfOpen
             }
+        };
+        if let Some(scope) =
+            tofu_model_routing::resilience::authority::parse_legacy_supply_id(endpoint_key)
+        {
+            if let Some(horizon) = exact_reset
+                .map(
+                    |reset_at_ms| tofu_model_routing::resilience::OutageHorizon::KnownResetAt {
+                        reset_at_ms,
+                        is_quota_window: false,
+                    },
+                )
+                .or_else(|| {
+                    (self.cooldown_ms > 0)
+                        .then_some(tofu_model_routing::resilience::OutageHorizon::TransientBackoff)
+                })
+            {
+                let verdict = tofu_model_routing::resilience::FailureVerdict {
+                    class: tofu_model_routing::resilience::FailureClass::RateLimitBurst,
+                    scope,
+                    horizon,
+                    persist_durable: exact_reset.is_some_and(|ms| {
+                        ms.saturating_sub(now)
+                            > tofu_model_routing::resilience::MAX_BACKOFF_LADDER_MS
+                    }),
+                    upstream_code: Some("rate_limit_exceeded".to_owned()),
+                    reset_at_ms: exact_reset,
+                    quota_snapshot: quota,
+                    detail: String::new(),
+                };
+                self.authority.record_verdict(
+                    "",
+                    owner_user_id,
+                    &verdict,
+                    tofu_model_routing::resilience::ObservationSource::LiveHttp,
+                    now,
+                );
+            }
         }
+        state
+    }
+
+    /// Record an upstream HTTP 429/529 rate-limit burst for `target`, updating
+    /// BOTH the per-endpoint breaker entry and [`SupplyHealthAuthority`]
+    /// (`deployment_scope`, keeping sibling models on the same credential
+    /// unaffected by per-model burst limits).
+    pub fn record_target_rate_limit_for_owner(
+        &self,
+        owner_user_id: u64,
+        target: &WireEndpointTarget,
+        logical_model_id: &str,
+        exact_reset_at_ms: Option<u64>,
+        quota: Option<UpstreamQuotaSnapshot>,
+        detail: &str,
+    ) -> CircuitState {
+        let now = self.now_ms();
+        let exact_reset = exact_reset_at_ms.filter(|&ms| ms > now);
+        let state = self.record_rate_limit_for_owner(
+            owner_user_id,
+            &target.endpoint_key(),
+            exact_reset,
+            quota.clone(),
+        );
+        let horizon = exact_reset
+            .map(
+                |reset_at_ms| tofu_model_routing::resilience::OutageHorizon::KnownResetAt {
+                    reset_at_ms,
+                    is_quota_window: false,
+                },
+            )
+            .or_else(|| {
+                (self.cooldown_ms > 0)
+                    .then_some(tofu_model_routing::resilience::OutageHorizon::TransientBackoff)
+            });
+        if let Some(horizon) = horizon {
+            let route = target.to_route_identity(logical_model_id, 0);
+            let normalized =
+                unwrap_provider_error_message(detail).unwrap_or_else(|| detail.trim().to_owned());
+            let verdict = tofu_model_routing::resilience::FailureVerdict {
+                class: tofu_model_routing::resilience::FailureClass::RateLimitBurst,
+                scope: route.deployment_scope(),
+                horizon,
+                persist_durable: exact_reset.is_some_and(|ms| {
+                    ms.saturating_sub(now) > tofu_model_routing::resilience::MAX_BACKOFF_LADDER_MS
+                }),
+                upstream_code: Some("rate_limit_exceeded".to_owned()),
+                reset_at_ms: exact_reset,
+                quota_snapshot: quota,
+                detail: normalized.chars().take(400).collect(),
+            };
+            self.authority.record_verdict(
+                "",
+                owner_user_id,
+                &verdict,
+                tofu_model_routing::resilience::ObservationSource::LiveHttp,
+                now,
+            );
+        }
+        state
     }
 
     /// Legacy unattributed delegate (`owner_user_id = 0`).
@@ -1413,26 +1664,79 @@ impl ProviderCircuitBreaker {
         endpoint_key: &str,
     ) -> CircuitState {
         let now = self.now_ms();
-        let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map
-            .entry((owner_user_id, endpoint_key.to_owned()))
-            .or_insert(EndpointCircuit {
-                consecutive_failures: 0,
-                opened_at_ms: None,
-                last_failure_ms: now,
-                exact_reset_until_ms: None,
-                quota_exhausted: false,
-                exhausted_detail: None,
-                quota: None,
-            });
-        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-        entry.last_failure_ms = now;
-        if entry.consecutive_failures >= self.failure_threshold {
-            entry.opened_at_ms = Some(now);
-            CircuitState::Open
-        } else {
-            CircuitState::Closed
+        let state = {
+            let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map
+                .entry((owner_user_id, endpoint_key.to_owned()))
+                .or_insert(EndpointCircuit {
+                    consecutive_failures: 0,
+                    opened_at_ms: None,
+                    last_failure_ms: now,
+                    exact_reset_until_ms: None,
+                    quota_exhausted: false,
+                    exhausted_detail: None,
+                    quota: None,
+                });
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            entry.last_failure_ms = now;
+            if entry.consecutive_failures >= self.failure_threshold {
+                entry.opened_at_ms = Some(now);
+                CircuitState::Open
+            } else {
+                CircuitState::Closed
+            }
+        };
+        if state == CircuitState::Open {
+            if let Some(scope) =
+                tofu_model_routing::resilience::authority::parse_legacy_supply_id(endpoint_key)
+            {
+                let verdict = tofu_model_routing::resilience::FailureVerdict {
+                    class: tofu_model_routing::resilience::FailureClass::TransportOrUpstream,
+                    scope,
+                    horizon: tofu_model_routing::resilience::OutageHorizon::TransientBackoff,
+                    persist_durable: false,
+                    upstream_code: None,
+                    reset_at_ms: None,
+                    quota_snapshot: None,
+                    detail: String::new(),
+                };
+                self.authority.record_verdict(
+                    "",
+                    owner_user_id,
+                    &verdict,
+                    tofu_model_routing::resilience::ObservationSource::LiveHttp,
+                    now,
+                );
+            }
         }
+        state
+    }
+
+    /// Record a transient 5xx / transport failure for `target` and, once the
+    /// endpoint circuit trips to `Open`, propagate the failure verdict into
+    /// [`SupplyHealthAuthority`] (and durable failure observer for dead loopback).
+    pub fn record_target_transient_failure_for_owner(
+        &self,
+        owner_user_id: u64,
+        target: &WireEndpointTarget,
+        logical_model_id: &str,
+        http_status: Option<u16>,
+        error_code: Option<&str>,
+        detail: &str,
+    ) -> CircuitState {
+        let state = self.record_transient_failure_for_owner(owner_user_id, &target.endpoint_key());
+        if state == CircuitState::Open {
+            let _ = self.record_supply_failure_for_owner(
+                owner_user_id,
+                target,
+                logical_model_id,
+                http_status,
+                error_code,
+                detail,
+                false,
+            );
+        }
+        state
     }
 
     /// Return endpoints that are `Closed` or `HalfOpen`; if EVERY endpoint is
@@ -1479,7 +1783,7 @@ impl ProviderCircuitBreaker {
         if targets.is_empty() {
             return Vec::new();
         }
-        let mut available: Vec<(usize, &'a WireEndpointTarget)> = targets
+        let available: Vec<(usize, &'a WireEndpointTarget)> = targets
             .iter()
             .enumerate()
             .filter(|(_, t)| {
@@ -1487,72 +1791,33 @@ impl ProviderCircuitBreaker {
             })
             .collect();
         if available.is_empty() {
-            let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
             // Never dispatch into endpoints whose upstream explicitly declared
             // quota exhaustion with a future reset timestamp, persistent
             // auth/permission/model-unsupported failures (`NeedsAttention`), or
             // dead loopback endpoints still cooling down: fail fast so
             // cross-model failover engages immediately with zero wasted calls.
-            let candidates: Vec<&'a WireEndpointTarget> = targets
+            let candidates: Vec<(usize, &'a WireEndpointTarget)> = targets
                 .iter()
-                .filter(|t| {
-                    let cred_key = t.credential_scope_key();
-                    let now = self.now_ms();
-                    let legacy_exhausted = [t.endpoint_key(), cred_key].into_iter().any(|k| {
-                        !k.is_empty()
-                            && map.get(&(owner_user_id, k)).is_some_and(|e| {
-                                e.quota_exhausted
-                                    && e.exact_reset_until_ms.is_some_and(|reset| reset > now)
-                            })
-                    });
-                    if legacy_exhausted {
-                        return false;
-                    }
-                    let route = t.to_route_identity("", 0);
-                    let authority_blocked =
-                        match self
-                            .authority
-                            .evaluate_route("", owner_user_id, &route, 0, now)
-                        {
-                            tofu_model_routing::resilience::RouteAvailability::Unavailable {
-                                status,
-                                failure_class,
-                                earliest_wake_at_ms,
-                                ..
-                            } => {
-                                use tofu_model_routing::resilience::{
-                                    FailureClass, ScopeHealthStatus,
-                                };
-                                matches!(
-                                    status,
-                                    ScopeHealthStatus::Exhausted
-                                        | ScopeHealthStatus::NeedsAttention
-                                ) || matches!(
-                                    failure_class,
-                                    Some(
-                                        FailureClass::QuotaExhausted
-                                            | FailureClass::AuthInvalid
-                                            | FailureClass::PermissionOrRegion
-                                            | FailureClass::ModelUnsupported
-                                    )
-                                ) || (is_loopback_base_url(&t.base_url)
-                                    && earliest_wake_at_ms.is_some_and(|wake| wake > now))
-                            }
-                            _ => false,
-                        };
-                    !authority_blocked
-                })
+                .enumerate()
+                .filter(|(_, t)| !self.is_target_hard_blocked_for_owner(owner_user_id, t))
                 .collect();
             return candidates
                 .into_iter()
-                .min_by_key(|t| {
-                    let entry = map.get(&(owner_user_id, t.endpoint_key()));
-                    let reset = entry
-                        .and_then(|c| c.exact_reset_until_ms)
+                .min_by_key(|(idx, t)| {
+                    let wake = self
+                        .target_open_until_for_owner(owner_user_id, t)
+                        .map(|(ms, ..)| ms)
                         .unwrap_or(u64::MAX);
-                    let last = entry.map(|c| c.last_failure_ms).unwrap_or(0);
-                    (reset, last)
+                    let last = self
+                        .endpoints
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&(owner_user_id, t.endpoint_key()))
+                        .map(|c| c.last_failure_ms)
+                        .unwrap_or(0);
+                    (wake, last, *idx)
                 })
+                .map(|(_, t)| t)
                 .into_iter()
                 .collect();
         }
@@ -1561,37 +1826,61 @@ impl ProviderCircuitBreaker {
                 self.lineage_affinity
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .get(lineage_model_key)
+                    .get(&(owner_user_id, lineage_model_key.to_owned()))
                     .cloned()
+                    .or_else(|| {
+                        self.authority
+                            .sticky_endpoint("", owner_user_id, lineage_model_key)
+                    })
             } else {
                 None
             };
-            let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
-            available.sort_by(|(idx_a, a), (idx_b, b)| {
-                let key_a = a.endpoint_key();
-                let key_b = b.endpoint_key();
-                let sticky_a = sticky_key.as_deref() == Some(key_a.as_str());
-                let sticky_b = sticky_key.as_deref() == Some(key_b.as_str());
-                if sticky_a != sticky_b {
-                    return if sticky_a {
-                        std::cmp::Ordering::Less
-                    } else {
-                        std::cmp::Ordering::Greater
-                    };
-                }
-                let used_a = map
-                    .get(&(owner_user_id, key_a))
-                    .and_then(|e| e.quota.as_ref())
-                    .and_then(|q| q.max_used_percent);
-                let used_b = map
-                    .get(&(owner_user_id, key_b))
-                    .and_then(|e| e.quota.as_ref())
-                    .and_then(|q| q.max_used_percent);
-                match (used_a, used_b) {
-                    (Some(ua), Some(ub)) if (ua - ub).abs() > f64::EPSILON => ua.total_cmp(&ub),
-                    _ => idx_a.cmp(idx_b),
-                }
+            let used_by_idx: Vec<(u8, f64, usize, &'a WireEndpointTarget)> = {
+                let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+                available
+                    .into_iter()
+                    .map(|(idx, t)| {
+                        let key = t.endpoint_key();
+                        let sticky_rank = if sticky_key.as_deref() == Some(key.as_str()) {
+                            0u8
+                        } else {
+                            1u8
+                        };
+                        let raw_used = map
+                            .get(&(owner_user_id, key.clone()))
+                            .and_then(|e| e.quota.as_ref())
+                            .and_then(|q| q.max_used_percent)
+                            .or_else(|| {
+                                let cred_key = t.credential_scope_key();
+                                (!cred_key.is_empty())
+                                    .then(|| {
+                                        self.authority.observed_used_percent(
+                                            "",
+                                            owner_user_id,
+                                            &cred_key,
+                                        )
+                                    })
+                                    .flatten()
+                            })
+                            .or_else(|| {
+                                self.authority
+                                    .observed_used_percent("", owner_user_id, &key)
+                            });
+                        let used = raw_used
+                            .filter(|v| v.is_finite())
+                            .map(|v| v.clamp(0.0, 100.0))
+                            .unwrap_or(0.0);
+                        (sticky_rank, used, idx, t)
+                    })
+                    .collect()
+            };
+            let mut ranked = used_by_idx;
+            ranked.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.total_cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
             });
+            return ranked.into_iter().map(|(_, _, _, t)| t).collect();
         }
         available.into_iter().map(|(_, t)| t).collect()
     }

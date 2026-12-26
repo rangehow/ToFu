@@ -2023,6 +2023,9 @@ pub fn tool_spawn_agents(
                 is_error: true,
             };
         }
+        if let Some(refused) = super::relay::refusal(objective) {
+            return refused;
+        }
         let role = item
             .get("role")
             .or_else(|| item.get("name"))

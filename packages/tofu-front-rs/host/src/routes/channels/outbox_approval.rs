@@ -81,14 +81,17 @@ pub(super) async fn approve(
             }
         }
         let mut thread = thread.unwrap_or_else(|| {
-            let defaults = json!({
-                "key":key.canonical,"kind":key.kind,"title":"","mode":null,"replyPolicy":null,
-                "subscribers":[],"watermark":null,"sinceMs":null,"lastEventAtMs":null
-            });
-            defaults
-                .as_object()
-                .expect("thread defaults are an object")
-                .clone()
+            Map::from_iter([
+                ("key".to_owned(), json!(key.canonical)),
+                ("kind".to_owned(), json!(key.kind)),
+                ("title".to_owned(), json!("")),
+                ("mode".to_owned(), Value::Null),
+                ("replyPolicy".to_owned(), Value::Null),
+                ("subscribers".to_owned(), json!([])),
+                ("watermark".to_owned(), Value::Null),
+                ("sinceMs".to_owned(), Value::Null),
+                ("lastEventAtMs".to_owned(), Value::Null),
+            ])
         });
         let previous = item.get("queueSeq").and_then(Value::as_u64).unwrap_or(0);
         let Some(sequence) = thread

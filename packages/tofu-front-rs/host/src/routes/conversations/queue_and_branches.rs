@@ -900,7 +900,11 @@ pub(super) async fn handle_delete_turns_v3(
         wanted.insert(s.to_owned());
     }
     let sorted_ids: Vec<String> = wanted.into_iter().collect();
-    let mut id_refs: Vec<&str> = Vec::with_capacity(sorted_ids.len() + 1);
+    let tenant = crate::routes::tenant_id_str(principal);
+    let owner_str = owner_id.to_string();
+    let mut id_refs: Vec<&str> = Vec::with_capacity(sorted_ids.len() + 3);
+    id_refs.push(tenant.as_str());
+    id_refs.push(owner_str.as_str());
     id_refs.push(conv_id);
     for id in &sorted_ids {
         id_refs.push(id.as_str());
@@ -1082,7 +1086,18 @@ pub(super) async fn handle_delete_lane_v3(
         Value::String(turn_id.to_owned()),
     );
     payload.insert("lane_id".to_owned(), Value::String(lane_id.to_owned()));
-    let cmd_id = delete_receipt_command_id("turn-branch-delete", &[conv_id, turn_id, lane_id]);
+    let tenant = crate::routes::tenant_id_str(principal);
+    let owner_str = owner_id.to_string();
+    let cmd_id = delete_receipt_command_id(
+        "turn-branch-delete",
+        &[
+            tenant.as_str(),
+            owner_str.as_str(),
+            conv_id,
+            turn_id,
+            lane_id,
+        ],
+    );
 
     let mut result = match routes
         .command("turn.branch.delete", payload, Some(cmd_id))

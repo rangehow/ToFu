@@ -424,8 +424,12 @@ pub struct NativeRoutes {
     /// answers `unknown` — never the constant `quiet` it used to print.
     live_attempts: Option<quiescence::SharedLiveAttemptsProbe>,
     wechat_login_network: Option<Arc<dyn channels::wechat::WeChatNetwork>>,
+    wechat_login_polls: channels::wechat::WeChatLoginPolls,
     wechat_bridge_wake: Arc<tokio::sync::Notify>,
     channel_outbox_wake: Arc<tokio::sync::Notify>,
+    workspace_snapshots: project_workspace::state::WorkspaceSnapshotStore,
+    owner_write_radars: project_workspace::state::OwnerWriteRadars,
+    gitignore_states: project_workspace::state::GitignoreStates,
     qq_endpoints_override: Option<channels::qq_bridge::QQEndpoints>,
     feishu_endpoints_override: Option<channels::feishu_bridge::FeishuEndpoints>,
     telegram_endpoints_override: Option<channels::telegram_bridge::TelegramEndpoints>,
@@ -580,8 +584,12 @@ impl NativeRoutes {
             task_execution: None,
             live_attempts: None,
             wechat_login_network: None,
+            wechat_login_polls: channels::wechat::WeChatLoginPolls::default(),
             wechat_bridge_wake: Arc::new(tokio::sync::Notify::new()),
             channel_outbox_wake: Arc::new(tokio::sync::Notify::new()),
+            workspace_snapshots: project_workspace::state::WorkspaceSnapshotStore::default(),
+            owner_write_radars: project_workspace::state::OwnerWriteRadars::default(),
+            gitignore_states: project_workspace::state::GitignoreStates::default(),
             qq_endpoints_override: None,
             feishu_endpoints_override: None,
             telegram_endpoints_override: None,
@@ -913,14 +921,20 @@ impl NativeRoutes {
     /// mutations immediately wake active `/api/v4/conversation-events` streams
     /// and durable commits wake active `/api/v4/tasks/{id}/stream` listeners.
     pub fn with_wake_broker(mut self: Arc<Self>, broker: Arc<ConversationWakeBroker>) -> Arc<Self> {
+        #[cfg(test)]
+        WAKE_BROKER_LISTENER_ATTACHMENTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         broker.add_scope_listener(Arc::new(|scopes| {
             wake_task_streams_for_scopes(scopes);
-            conversations::supervision::wake_all_watch_streams();
+            conversations::supervision::wake_watch_streams_for_scopes(scopes);
         }));
         Arc::get_mut(&mut self)
             .expect("wake broker attaches before NativeRoutes is shared")
             .wake_broker = Some(broker);
         self
+    }
+
+    pub(crate) fn has_wake_broker(&self) -> bool {
+        self.wake_broker.is_some()
     }
 
     /// Project Office report facts from the existing conversation commit watch.
@@ -1208,20 +1222,19 @@ impl NativeRoutes {
         if let Some(hub) = self.push_hub.clone() {
             bg = bg.with_push_hub(hub);
         }
-        if let Some(broker) = self.wake_broker.clone() {
-            bg = bg.with_wake_broker(broker);
-        }
         if let Some(port) = execution {
             bg = bg.with_task_execution(port);
         }
         // Route health is an owner-scoped circuit/cooldown state, not a
         // per-request scratch table: background work that observes a rejected
         // provider credential must be visible to later synchronous and
-        // background requests (and vice versa). No other per-request state is
-        // shared here.
-        Arc::get_mut(&mut bg)
-            .expect("background routes are uniquely owned before spawn")
-            .route_health = Arc::clone(&self.route_health);
+        // background requests (and vice versa). Copy the wake broker reference
+        // directly instead of calling `with_wake_broker` so detached background
+        // clones never register duplicate scope listeners.
+        if let Some(bg_mut) = Arc::get_mut(&mut bg) {
+            bg_mut.wake_broker = self.wake_broker.clone();
+            bg_mut.route_health = Arc::clone(&self.route_health);
+        }
         bg
     }
 
@@ -1262,6 +1275,22 @@ impl NativeRoutes {
         self.wechat_login_network
             .clone()
             .unwrap_or_else(channels::wechat::default_network)
+    }
+
+    pub(crate) fn wechat_login_polls(&self) -> &channels::wechat::WeChatLoginPolls {
+        &self.wechat_login_polls
+    }
+
+    pub(crate) fn workspace_snapshots(&self) -> &project_workspace::state::WorkspaceSnapshotStore {
+        &self.workspace_snapshots
+    }
+
+    pub(crate) fn owner_write_radars(&self) -> &project_workspace::state::OwnerWriteRadars {
+        &self.owner_write_radars
+    }
+
+    pub(crate) fn gitignore_states(&self) -> &project_workspace::state::GitignoreStates {
+        &self.gitignore_states
     }
 
     /// Wake the resident 微信 message bridge / unified channel supervisor after
@@ -2621,165 +2650,9 @@ mod storage_health_tests {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicUsize;
-    use tofu_resource_fabric::supply::{
-        SupplyHealthLedger, SupplyHealthStatus, SUPPLY_HEALTH_NAMESPACE,
-    };
+static WAKE_BROKER_LISTENER_ATTACHMENTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
-    #[test]
-    fn parse_credential_supply_id_preserves_local_cli_vendor_and_account() {
-        assert_eq!(
-            SupplyHealthLedger::parse_credential_supply_id("cred:local_cli:antigravity:c1:"),
-            Some(("local_cli:antigravity", "c1", ""))
-        );
-        assert_eq!(
-            SupplyHealthLedger::parse_credential_supply_id("cred:openai:c2:"),
-            Some(("openai", "c2", ""))
-        );
-        assert_eq!(
-            SupplyHealthLedger::parse_credential_supply_id("cred:oauth_codex:shared:acct-1"),
-            Some(("oauth_codex", "shared", "acct-1"))
-        );
-        assert_eq!(
-            SupplyHealthLedger::parse_credential_supply_id("opencode:gpt-free"),
-            None
-        );
-        assert_eq!(
-            SupplyHealthLedger::parse_credential_supply_id("cred:local_cli:antigravity"),
-            None
-        );
-        assert_eq!(
-            SupplyHealthLedger::parse_credential_supply_id("cred::c1:"),
-            None
-        );
-        assert_eq!(
-            SupplyHealthLedger::parse_credential_supply_id("cred:local_cli::c1:"),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn persist_owner_supply_quota_exhausted_retries_cas_and_preserves_siblings() {
-        struct ConflictOnceStore {
-            record: Mutex<Option<(u64, Value)>>,
-            fail_first_put: AtomicBool,
-            fail_reads: AtomicBool,
-            put_attempts: AtomicUsize,
-            now_ms: i64,
-        }
-
-        impl ApiStoragePort for ConflictOnceStore {
-            fn query(
-                &self,
-                operation: &str,
-                payload: &Map<String, Value>,
-            ) -> Result<Value, RouteStorageError> {
-                if self.fail_reads.load(Ordering::SeqCst) {
-                    return Err(RouteStorageError::new(
-                        "database_unavailable",
-                        "boom",
-                        true,
-                        None,
-                        None,
-                    ));
-                }
-                assert_eq!(operation, "record.get");
-                assert_eq!(payload["namespace"], SUPPLY_HEALTH_NAMESPACE);
-                assert_eq!(payload["user_id"], 7);
-                if let Some((ver, val)) = self.record.lock().unwrap().clone() {
-                    Ok(json!({
-                        "namespace": SUPPLY_HEALTH_NAMESPACE,
-                        "key": payload["key"],
-                        "value": val,
-                        "version": ver,
-                    }))
-                } else {
-                    Ok(Value::Null)
-                }
-            }
-
-            fn command(
-                &self,
-                operation: &str,
-                payload: &Map<String, Value>,
-                command_id: Option<&str>,
-            ) -> Result<Value, RouteStorageError> {
-                assert_eq!(operation, "record.put");
-                assert!(command_id.is_some());
-                self.put_attempts.fetch_add(1, Ordering::SeqCst);
-                let mut guard = self.record.lock().unwrap();
-                if self.fail_first_put.swap(false, Ordering::SeqCst) {
-                    let mut concurrent = SupplyHealthLedger::default();
-                    concurrent.record_quota_exhausted_until(
-                        SupplyHealthLedger::credential_supply_id("other", "cred_other", ""),
-                        "concurrent",
-                        Some(self.now_ms + 120_000),
-                        self.now_ms,
-                    );
-                    *guard = Some((1, serde_json::to_value(&concurrent).unwrap()));
-                    return Err(RouteStorageError::new(
-                        "database_conflict",
-                        "stale version",
-                        true,
-                        None,
-                        None,
-                    ));
-                }
-                let current = guard.as_ref().map_or(0, |(v, _)| *v);
-                assert_eq!(payload["expected_version"].as_u64(), Some(current));
-                *guard = Some((current + 1, payload["value"].clone()));
-                Ok(json!({ "ok": true, "version": current + 1 }))
-            }
-        }
-
-        let now_ms = 1_800_000_000_000_i64;
-        let raw_store = Arc::new(ConflictOnceStore {
-            record: Mutex::new(None),
-            fail_first_put: AtomicBool::new(true),
-            fail_reads: AtomicBool::new(false),
-            put_attempts: AtomicUsize::new(0),
-            now_ms,
-        });
-        let store: Arc<dyn ApiStoragePort> = raw_store.clone();
-
-        // Guard rails: invalid owner / empty supply_id do not issue writes.
-        persist_owner_supply_quota_exhausted(&store, 0, "cred:a:b:", "x", None, now_ms).await;
-        persist_owner_supply_quota_exhausted(&store, -1, "cred:a:b:", "x", None, now_ms).await;
-        persist_owner_supply_quota_exhausted(&store, 7, "   ", "x", None, now_ms).await;
-        assert_eq!(raw_store.put_attempts.load(Ordering::SeqCst), 0);
-
-        // First put conflicts with a concurrent writer; retry merges both entries.
-        let target_id = SupplyHealthLedger::credential_supply_id("prov_a", "cred_a", "");
-        persist_owner_supply_quota_exhausted(
-            &store,
-            7,
-            &target_id,
-            "insufficient_quota",
-            None,
-            now_ms,
-        )
-        .await;
-        assert_eq!(raw_store.put_attempts.load(Ordering::SeqCst), 2);
-        let (ver, val) = raw_store.record.lock().unwrap().clone().unwrap();
-        assert_eq!(ver, 2);
-        let ledger: SupplyHealthLedger = serde_json::from_value(val).unwrap();
-        assert_eq!(
-            ledger.entries[&target_id].status,
-            SupplyHealthStatus::Exhausted
-        );
-        assert!(ledger
-            .entries
-            .contains_key(&SupplyHealthLedger::credential_supply_id(
-                "other",
-                "cred_other",
-                ""
-            )));
-
-        // Unreadable existing row must abort without overwriting.
-        raw_store.fail_reads.store(true, Ordering::SeqCst);
-        persist_owner_supply_quota_exhausted(&store, 7, "cred:c:d:", "x", None, now_ms).await;
-        assert_eq!(raw_store.put_attempts.load(Ordering::SeqCst), 2);
-    }
-}
+#[cfg(test)]
+#[path = "project_workspace/routes_mod_tests.rs"]
+mod tests;

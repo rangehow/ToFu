@@ -24,7 +24,8 @@ fn re_due_line() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?m)^- \x22(?P<title>.*)\x22 \u{2014} due ").expect("valid"))
 }
 
-/// Parse an ISO 8601 date-time string to epoch milliseconds (naive -> server local time).
+/// Parse an ISO 8601 date-time string to epoch milliseconds (naive strings
+/// evaluate deterministically in UTC so host OS timezone/DST never causes drift).
 pub fn due_ms(value: &Value) -> Result<i64, RpcError> {
     let Some(raw) = value.as_str() else {
         return Err(crate::error::value(
@@ -53,7 +54,8 @@ pub fn due_ms(value: &Value) -> Result<i64, RpcError> {
             return Ok(dt.timestamp_millis());
         }
     }
-    // Try naive date-time formats -> convert using server local timezone.
+    // Try naive date-time formats -> evaluate deterministically in UTC (never
+    // host OS local timezone / DST).
     for fmt in [
         "%Y-%m-%dT%H:%M:%S%.f",
         "%Y-%m-%d %H:%M:%S%.f",
@@ -63,16 +65,12 @@ pub fn due_ms(value: &Value) -> Result<i64, RpcError> {
         "%Y-%m-%d %H:%M",
     ] {
         if let Ok(ndt) = NaiveDateTime::parse_from_str(&normalized, fmt) {
-            if let Some(local_dt) = Local.from_local_datetime(&ndt).earliest() {
-                return Ok(local_dt.timestamp_millis());
-            }
+            return Ok(ndt.and_utc().timestamp_millis());
         }
     }
     if let Ok(nd) = NaiveDate::parse_from_str(&normalized, "%Y-%m-%d") {
         if let Some(ndt) = nd.and_hms_opt(0, 0, 0) {
-            if let Some(local_dt) = Local.from_local_datetime(&ndt).earliest() {
-                return Ok(local_dt.timestamp_millis());
-            }
+            return Ok(ndt.and_utc().timestamp_millis());
         }
     }
     Err(crate::error::value(format!(

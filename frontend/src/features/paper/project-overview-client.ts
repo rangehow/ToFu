@@ -6,6 +6,12 @@
 import { request as transportRequest } from '../../api/transport';
 import { ensurePdfJs } from './pdf-loader';
 import { resolvePaperPdfUrl } from './pdf-viewer';
+import {
+  manuscriptRevisionKey,
+  normalizePaperProjectKey,
+  paperRevisionCache,
+  pdfThumbnailCacheKey,
+} from './revision-cache';
 
 export interface PaperSourceFileInfo {
   path: string;
@@ -272,12 +278,9 @@ interface SharedFlight<T> {
   settled: boolean;
 }
 
-const overviewCache = new Map<string, PaperProjectOverview>();
 const overviewInflight = new Map<string, SharedFlight<PaperOverviewFetchResult>>();
 const sourceTextInflight = new Map<string, SharedFlight<string | null>>();
-const thumbnailCache = new Map<string, string>();
 const thumbnailInflight = new Map<string, SharedFlight<string | null>>();
-let cachedProjectList: PaperProjectSummary[] | null = null;
 let inflightProjectList: SharedFlight<PaperProjectSummary[]> | null = null;
 
 function awaitSharedFlight<T>(
@@ -308,10 +311,6 @@ function awaitSharedFlight<T>(
       () => finish(onAbortValue, false),
     );
   });
-}
-
-function normalizeKey(projectPath: string): string {
-  return projectPath.trim().replace(/[/\\]+$/, '');
 }
 
 const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
@@ -347,42 +346,21 @@ export function encodeProjectIdSegment(projectPathOrId: string): string {
 }
 
 export function getCachedProjectPaperOverview(projectPathOrId: string): PaperProjectOverview | null {
-  const key = normalizeKey(projectPathOrId);
-  return overviewCache.get(key) ?? null;
+  return paperRevisionCache.getOverview(projectPathOrId);
 }
 
 export function getCachedPaperProjects(): PaperProjectSummary[] | null {
-  return cachedProjectList;
-}
-
-function pdfThumbnailCacheKey(
-  pdfUrl: string,
-  revision?: string | number | null,
-): string {
-  if (revision === null || revision === undefined || revision === '') return pdfUrl;
-  return `${pdfUrl}#revision=${revision}`;
+  return paperRevisionCache.getProjectList();
 }
 
 /** Version fingerprint for PDF-derived previews of one manuscript revision. */
-export function manuscriptPdfRevision(
-  ms: PaperManuscriptOverview | null | undefined,
-): string {
-  if (!ms) return '';
-  return [
-    ms.compile_status,
-    ms.compiled_at_ms ?? '',
-    ms.page_count,
-    ms.check_health?.paper_hash ?? '',
-    ms.pdf_rel_path ?? '',
-    ms.pdf_is_stale ? 'stale' : 'fresh',
-  ].join(':');
-}
+export const manuscriptPdfRevision = manuscriptRevisionKey;
 
 export function getCachedPdfThumbnail(
   pdfUrl: string,
   revision?: string | number | null,
 ): string | null {
-  return thumbnailCache.get(pdfThumbnailCacheKey(pdfUrl, revision)) ?? null;
+  return paperRevisionCache.getThumbnail(pdfUrl, revision);
 }
 
 /** Record or clear one manuscript's submission override through the backend owner. */
@@ -404,14 +382,8 @@ export async function recordPaperSubmissionOverride(
       },
     );
     if (!data || typeof data !== 'object') return null;
-    const pathKey = normalizeKey(project.project_path);
-    if (pathKey) overviewCache.delete(pathKey);
-    overviewCache.delete(project.project_id);
-    for (const [key, value] of [...overviewCache]) {
-      if (value.project_id === project.project_id || value.project_path === project.project_path) {
-        overviewCache.delete(key);
-      }
-    }
+    paperRevisionCache.invalidateProject(project.project_id);
+    if (project.project_path) paperRevisionCache.invalidateProject(project.project_path);
     return { user_override: data.user_override ?? null };
   } catch (error) {
     if (!signal?.aborted) {
@@ -432,12 +404,10 @@ export function clearPaperProjectOverviewCaches(): void {
     try { flight.controller.abort(); } catch { /* ignore */ }
   }
   try { inflightProjectList?.controller.abort(); } catch { /* ignore */ }
-  overviewCache.clear();
+  paperRevisionCache.invalidateAll();
   overviewInflight.clear();
   sourceTextInflight.clear();
-  thumbnailCache.clear();
   thumbnailInflight.clear();
-  cachedProjectList = null;
   inflightProjectList = null;
 }
 
@@ -445,12 +415,12 @@ export async function fetchProjectPaperOverviewResult(
   projectPathOrId: string,
   options: { force?: boolean; signal?: AbortSignal } = {},
 ): Promise<PaperOverviewFetchResult> {
-  const key = normalizeKey(projectPathOrId);
+  const key = normalizePaperProjectKey(projectPathOrId);
   if (!key) return { status: 'error', message: 'Empty project identifier' };
   if (options.signal?.aborted) return { status: 'aborted' };
 
   if (!options.force) {
-    const cached = overviewCache.get(key);
+    const cached = paperRevisionCache.getOverview(key);
     if (cached) return { status: 'ok', data: cached };
     const existing = overviewInflight.get(key);
     if (existing && !existing.controller.signal.aborted) {
@@ -487,9 +457,7 @@ export async function fetchProjectPaperOverviewResult(
       if (!data || typeof data !== 'object' || typeof data.is_paper_project !== 'boolean') {
         return { status: 'error', message: 'Invalid paper overview response' };
       }
-      overviewCache.set(key, data);
-      if (data.project_path) overviewCache.set(normalizeKey(data.project_path), data);
-      if (data.project_id) overviewCache.set(data.project_id, data);
+      paperRevisionCache.setOverview(key, data);
       return { status: 'ok', data };
     } catch (err) {
       if (controller.signal.aborted) return { status: 'aborted' };
@@ -517,12 +485,13 @@ export async function fetchProjectPaperOverview(
 export async function fetchPaperProjectsList(
   options: { force?: boolean; signal?: AbortSignal } = {},
 ): Promise<PaperProjectSummary[]> {
-  if (options.signal?.aborted) return cachedProjectList ?? [];
+  if (options.signal?.aborted) return paperRevisionCache.getProjectList() ?? [];
   if (!options.force) {
-    if (cachedProjectList) return cachedProjectList;
+    const cached = paperRevisionCache.getProjectList();
+    if (cached) return cached;
     if (inflightProjectList && !inflightProjectList.controller.signal.aborted) {
       const shared = inflightProjectList;
-      return awaitSharedFlight(shared, options.signal, cachedProjectList ?? [], () => {
+      return awaitSharedFlight(shared, options.signal, paperRevisionCache.getProjectList() ?? [], () => {
         if (inflightProjectList === shared) inflightProjectList = null;
       });
     }
@@ -546,15 +515,15 @@ export async function fetchPaperProjectsList(
           onError: 'null',
         },
       );
-      if (controller.signal.aborted) return cachedProjectList ?? [];
+      if (controller.signal.aborted) return paperRevisionCache.getProjectList() ?? [];
       if (!data || !Array.isArray(data.projects)) {
         // Do not poison cache with an empty list on transient transport failures.
-        return cachedProjectList ?? [];
+        return paperRevisionCache.getProjectList() ?? [];
       }
-      cachedProjectList = data.projects;
+      paperRevisionCache.setProjectList(data.projects);
       return data.projects;
     } catch {
-      return cachedProjectList ?? [];
+      return paperRevisionCache.getProjectList() ?? [];
     } finally {
       flight.settled = true;
       if (inflightProjectList === flight) inflightProjectList = null;
@@ -562,7 +531,7 @@ export async function fetchPaperProjectsList(
   })();
 
   inflightProjectList = flight;
-  return awaitSharedFlight(flight, options.signal, cachedProjectList ?? [], () => {
+  return awaitSharedFlight(flight, options.signal, paperRevisionCache.getProjectList() ?? [], () => {
     if (inflightProjectList === flight) inflightProjectList = null;
   });
 }
@@ -572,7 +541,7 @@ export async function fetchProjectPaperSourceText(
   relFile: string,
   signal?: AbortSignal,
 ): Promise<string | null> {
-  const key = normalizeKey(projectPathOrId);
+  const key = normalizePaperProjectKey(projectPathOrId);
   const trimmedFile = relFile.trim();
   if (!key || !trimmedFile || signal?.aborted) return null;
   const flightKey = JSON.stringify([key, trimmedFile]);
@@ -647,7 +616,7 @@ export async function renderPdfCoverThumbnail(
   if (!rawPdfUrl || signal?.aborted) return null;
   const url = resolvePaperAssetUrl(rawPdfUrl);
   const cacheKey = pdfThumbnailCacheKey(url, revision);
-  const cached = thumbnailCache.get(cacheKey);
+  const cached = paperRevisionCache.getThumbnail(url, revision);
   if (cached) return cached;
   const existing = thumbnailInflight.get(cacheKey);
   if (existing && !existing.controller.signal.aborted) {
@@ -697,7 +666,7 @@ export async function renderPdfCoverThumbnail(
       if (controller.signal.aborted) return null;
       const dataUrl = canvas.toDataURL('image/png');
       if (dataUrl && dataUrl.startsWith('data:image/')) {
-        thumbnailCache.set(cacheKey, dataUrl);
+        paperRevisionCache.setThumbnail(url, dataUrl, revision);
         return dataUrl;
       }
       return null;

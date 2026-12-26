@@ -4,6 +4,14 @@ import { parseWakeEnvelopePresentation } from './wake-envelope-presentation';
 const localize = (_key: string, fallback: string): string => fallback;
 
 describe('parseWakeEnvelopePresentation', () => {
+  it('keeps courier code only in the technical payload', () => {
+    const raw = 'Run this exact code inside execute and return compact JSON:\nawait tools.invoke("paper_audit", {})';
+    const parsed = parseWakeEnvelopePresentation(raw, null, localize);
+    expect(parsed.isStructuredEnvelope).toBe(true);
+    expect(parsed.executivePreview).toBe('System task brief');
+    expect(parsed.summaryMarkdown).toBe('');
+    expect(parsed.rawPayload).toBe(raw);
+  });
   it('extracts plain-language summary and folds technical metadata for Worker Settlement Notices', () => {
     const raw = [
       '[Worker Settlement Notice · assignment_id=asgn-42 · worker=conv-worker-7 · status=completed]',

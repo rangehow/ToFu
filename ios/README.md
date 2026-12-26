@@ -86,10 +86,17 @@ production compile or lifecycle failures.
 - Interactive mode and credential-bearing SSO callbacks are temporary screen
   state; `parseNavigation` admits callbacks but cannot authorize persistence.
   They do not overwrite saved auth. Returning to the configured login page may
-  resume password sign-in once. Main-frame messages and native reauth accept only the configured
-  origin, including scheme and port. Wire names `TofuNative.requestReauth`,
-  `TofuDiag.deliver`, `tofu:native-visibility`, `window.tofuStartPending` and
-  `SupervisorBridge.pendingDefaultsKey` stay shared with the SPA.
+  resume password sign-in once. Main-frame messages and native reauth accept
+  only the configured origin and base-path prefix, including scheme and port.
+  Wire names `TofuNative.requestReauth`, `TofuDiag.deliver`, and
+  `tofu:native-visibility` stay shared with the SPA.
+- App Transport Security (`NSAppTransportSecurity.NSAllowsArbitraryLoads`) is
+  declared in `project.yml` so user-configured cleartext `http://` LAN servers
+  work in both `URLSession` and `WKWebView`, mirroring Android's
+  `network_security_config.xml`. Valid CA-signed HTTPS certificates are
+  evaluated via `SecTrustEvaluateWithError`; only unverified certificates
+  prompt the user and record an ephemeral session-scoped leaf fingerprint in
+  `SessionTrustStore` shared between `WKWebView` and `URLSessionHTTPClient`.
 - Authentication responses have a fixed 256 KiB protocol bound, enforced while
   receiving data. HTTP 429 is definitive. Transient failures use three attempts;
   warming 502/503/504 and timeouts use six. Cancellation stops retries and
@@ -139,8 +146,9 @@ parent-domain IdP cookies, while storage cleanup removes only records naming
 the exact old host. It cannot promise Android's exact-origin storage deletion;
 broader domain deletion was rejected because it affects other profiles. A
 profile-scoped WebKit data-store design needs a separate migration and device
-validation. Popup-based SSO still uses the system browser; cookies are never
-imported from that browser into the app.
+validation. Popup-based SSO opens inside an in-app modal `WKWebView` sharing
+`WKWebsiteDataStore.default()` so OAuth cookies remain available to the main
+session without crossing into Safari.
 
 ## Distribution
 

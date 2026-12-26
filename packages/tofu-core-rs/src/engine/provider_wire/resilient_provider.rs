@@ -1063,13 +1063,13 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         }
                         Err(TransportFailure::DeliveryUnknown(detail)) => {
                             // Request body was fully sent but no response head
-                            // arrived. The upstream may have processed/billed it;
-                            // automatic replay risks double-charge. Surface the
-                            // ambiguity to the caller (no blind replay).
-                            let outcome = ProviderOutcome::Dropped {
-                                partial_text: String::new(),
-                                detail: delivery_unknown_outcome_detail(detail),
-                            };
+                            // arrived. Surface the non-replayable ambiguity via
+                            // the canonical `delivery_fence`.
+                            let outcome =
+                                crate::engine::delivery_fence::dropped_outcome_delivery_unknown(
+                                    String::new(),
+                                    detail,
+                                );
                             self.emit_llm_audit(
                                 request,
                                 target,
@@ -1812,16 +1812,18 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 ProviderOutcome::Dropped {
                                     partial_text,
                                     detail,
-                                } if metered_protocol.is_none()
-                                    && self.transport.allows_response_retry()
-                                    && !emitted_any
-                                    && partial_text.is_empty()
-                                    && !detail.starts_with(DEGENERATE_REPETITION_PREFIX)
-                                    && !is_delivery_unknown_detail(detail)
-                                    && matches!(
+                                } if crate::engine::delivery_fence::allows_pre_token_stream_abort_retry(
+                                    metered_protocol.is_some(),
+                                    self.transport.allows_response_retry(),
+                                    emitted_any,
+                                    partial_text,
+                                    detail,
+                                    DEGENERATE_REPETITION_PREFIX,
+                                    matches!(
                                         report.response.failure,
                                         Some(TransportFailure::StreamAborted(_))
-                                    ) =>
+                                    ),
+                                ) =>
                                 {
                                     // Upstream sent HTTP 200 response headers
                                     // and then aborted the stream (e.g., H2

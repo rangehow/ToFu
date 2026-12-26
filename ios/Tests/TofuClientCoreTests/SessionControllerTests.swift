@@ -374,6 +374,39 @@ final class SessionControllerTests: XCTestCase {
         let actual8 = await rig.store.getById(4)
         XCTAssertNil(actual8)
     }
+
+    func test_edit_metadata_only_preserves_cookie_host() async {
+        let rig = Rig()
+        let current = Profile(
+            id: 11, alias: "sso-box", baseUrl: "https://h.example/proxy/15000/",
+            authType: .interactiveSso, cookieHost: "h.example", projectPath: "/old"
+        )
+        await rig.store.seed(current)
+        let result = await rig.controller.editProfile(
+            current: current, newAlias: "sso-renamed", newUrl: current.baseUrl,
+            newAuthType: .interactiveSso, newSecret: "", newProjectPath: "/srv/tofu"
+        )
+        XCTAssertEqual(result.persisted.alias, "sso-renamed")
+        XCTAssertEqual(result.persisted.projectPath, "/srv/tofu")
+        XCTAssertEqual(result.persisted.cookieHost, "h.example")
+    }
+
+    func test_edit_switching_away_from_password_auth_clears_stored_secret() async {
+        let rig = Rig()
+        let current = Profile(
+            id: 12, alias: "old-name", baseUrl: "https://h.example/proxy/15000/",
+            authType: .codeServerPassword
+        )
+        await rig.store.seed(current)
+        rig.secrets.putSecret("pw", for: "old-name")
+        let result = await rig.controller.editProfile(
+            current: current, newAlias: "new-name", newUrl: current.baseUrl,
+            newAuthType: .none, newSecret: ""
+        )
+        guard case .success = result.login else { return XCTFail("expected success, got \(result.login)") }
+        XCTAssertNil(rig.secrets.secretFor("old-name"))
+        XCTAssertNil(rig.secrets.secretFor("new-name"))
+    }
 }
 
 private actor EditPersistenceGate {

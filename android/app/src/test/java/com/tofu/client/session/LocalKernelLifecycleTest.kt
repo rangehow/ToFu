@@ -172,7 +172,7 @@ class LocalKernelLifecycleTest {
         assertEquals("turning the toggle off re-decides at once", 1, world.stops)
     }
 
-    @Test fun an_unknown_answer_never_stops_it_and_keeps_the_wakelock_for_the_kernel_it_leaves() = runTest {
+    @Test fun an_unknown_answer_never_stops_it_and_does_not_hold_an_indefinite_wakelock() = runTest {
         val world = World(this)
         world.activity.work = null
         world.appVisible.value = false
@@ -180,8 +180,8 @@ class LocalKernelLifecycleTest {
         runCurrent()
         assertEquals("an answer the kernel could not make is never a reason to stop", 0, world.stops)
         assertEquals(
-            "the kernel stays, so the work it may be running keeps the CPU it needs",
-            true,
+            "do not drain battery with an indefinite wakelock on unknown/failing quiescence probes",
+            false,
             world.wakeLock.last(),
         )
 

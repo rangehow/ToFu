@@ -63,4 +63,20 @@ final class TofuProbeTests: XCTestCase {
         XCTAssertTrue(TofuProbe.guidance(.notTofu, authType: .none, hasSecret: false)
             .contains("isn't Tofu"))
     }
+
+    func test_rfc9457_problem_urn_401_is_tofu_auth() {
+        let body = #"{"type":"urn:tofu:problem:auth-required","status":401,"requestId":"req-1"}"#
+        XCTAssertEqual(TofuProbe.classify(status: 401, body: body), .tofuAuth)
+    }
+
+    func test_html_content_type_or_empty_boot_id_is_not_tofu() {
+        XCTAssertEqual(
+            TofuProbe.classify(status: 200, body: #"{"ok":true,"bootId":""}"#, contentType: "application/json"),
+            .notTofu
+        )
+        XCTAssertEqual(
+            TofuProbe.classify(status: 200, body: #"<html>"bootId":"abc"</html>"#, contentType: "text/html; charset=utf-8"),
+            .notTofu
+        )
+    }
 }

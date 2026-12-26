@@ -82,6 +82,9 @@ mod storage_operations;
 mod storage_v2;
 mod supply_resilience;
 mod test_behavior;
+#[cfg(test)]
+mod test_behavior_gaps_tests;
+mod test_behavior_rules;
 mod test_parallel;
 mod tofudb_ir;
 mod wire_fixtures;

@@ -123,9 +123,13 @@ public struct ProfileOperationGeneration: Sendable {
         !isCancelled && generation == current
     }
 
+    public static func sameConfiguration(_ lhs: Profile, _ rhs: Profile) -> Bool {
+        lhs.id == rhs.id && lhs.alias == rhs.alias && lhs.baseUrl == rhs.baseUrl &&
+            lhs.authType == rhs.authType && lhs.projectPath == rhs.projectPath
+    }
+
     public func canComplete(_ generation: UInt64, isCancelled: Bool, expected: Profile, stored: Profile?) -> Bool {
         guard isCurrent(generation, isCancelled: isCancelled), let stored else { return false }
-        return expected.id == stored.id && expected.alias == stored.alias && expected.baseUrl == stored.baseUrl &&
-            expected.authType == stored.authType && expected.projectPath == stored.projectPath
+        return Self.sameConfiguration(expected, stored)
     }
 }

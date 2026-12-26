@@ -144,8 +144,8 @@ export function createAppDialogController(
     title?: string,
     message?: unknown,
     includeEmptyMessage = false,
-  ): { overlay: HTMLDivElement; card: HTMLDivElement } => {
-    const overlay = browserDocument.createElement('div');
+  ): { overlay: HTMLDialogElement; card: HTMLDivElement } => {
+    const overlay = browserDocument.createElement('dialog');
     overlay.className = 'app-dialog-overlay';
     const card = browserDocument.createElement('div');
     card.className = className;
@@ -166,11 +166,21 @@ export function createAppDialogController(
     }
     overlay.appendChild(card);
     browserDocument.body.appendChild(overlay);
+    if (typeof overlay.showModal === 'function') {
+      try {
+        overlay.showModal();
+      } catch {
+        // Fallback for non-connected or already-open dialog contexts.
+        overlay.setAttribute('open', '');
+      }
+    } else {
+      overlay.setAttribute('open', '');
+    }
     return { overlay, card };
   };
 
   const createSession = <Result>(
-    overlay: HTMLDivElement,
+    overlay: HTMLDialogElement,
     defaultResult: Result,
   ): {
     promise: Promise<Result>;
@@ -189,7 +199,14 @@ export function createAppDialogController(
     let removalTimer: number | null = null;
     let session: ActiveDialogSession;
 
+    const onNativeCancel = (event: Event): void => {
+      event.preventDefault();
+      close(defaultResult);
+    };
+    overlay.addEventListener('cancel', onNativeCancel);
+
     const clearInteractiveResources = (): void => {
+      overlay.removeEventListener('cancel', onNativeCancel);
       if (keyListener) {
         browserDocument.removeEventListener('keydown', keyListener, true);
         keyListener = null;
@@ -208,6 +225,9 @@ export function createAppDialogController(
       if (removalTimer !== null) {
         ports.schedule.clearTimeout(removalTimer);
         removalTimer = null;
+      }
+      if (overlay.open && typeof overlay.close === 'function') {
+        try { overlay.close(); } catch { /* ignore */ }
       }
       overlay.remove();
       if (activeSession === session) activeSession = null;

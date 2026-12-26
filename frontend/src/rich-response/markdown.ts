@@ -2,7 +2,10 @@
 import { splitRichMarkdown, parseRichResponse } from './validation';
 import { renderRichResponse, disposeRichResponse } from './renderer';
 import { createCitationView, type CitationView, type CitationMount } from './citations';
-import { disposeTurnEvidenceIfLoaded } from './evidence-signature';
+import {
+  disposeTurnEvidenceIfLoaded,
+  hasMutatedProseEvidenceIfLoaded,
+} from './evidence-signature';
 import { registerRichMarkdownDisposer } from './detect';
 import type { ClassicConversationRendererPorts } from '../conversation/ui/renderers/ports';
 
@@ -58,8 +61,11 @@ export function renderRichMarkdown(host: HTMLElement, original: string, terminal
       const previous = state!.prose.get(key);
       if (previous?.identity !== identity) {
         previous?.mounts.forEach(mount => mount.dispose());
-        // Only reset managed-html identity when prior inline citation mounts mutated the DOM.
-        if (previous?.mounts.length) resetManagedHtml(el);
+        // Reset managed-html identity when prior inline citation or turn-evidence
+        // mounts mutated the DOM inside this prose container.
+        if (previous?.mounts.length || hasMutatedProseEvidenceIfLoaded(host) || hasMutatedProseEvidenceIfLoaded(el)) {
+          resetManagedHtml(el);
+        }
         (terminal ? setCompletedMarkdownHtml : setStreamingMarkdownHtml)(el, html);
         state!.prose.set(key, { identity, mounts: mountProseReferences(el, state!.citations) });
       }

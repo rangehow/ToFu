@@ -149,7 +149,7 @@ export function authSourceFieldRowsHtml(
         <code>${escape(name)}</code>
         <span class="auth-src-field-badge ${escape(importance)}">${escape(badge)}</span>
       </label>
-      <input type="text" class="auth-src-field-input" spellcheck="false" autocomplete="off"
+      <input type="password" class="auth-src-field-input" spellcheck="false" autocomplete="off"
              id="${escape(fieldId)}" data-cookie-name="${escape(name)}"
              data-importance="${escape(importance)}" placeholder="${escape(placeholder)}">
     </div>`;
@@ -494,7 +494,14 @@ export function authSourceTogglePanel(domain: string): void {
 }
 
 export function authSourceOpenLogin(domain: string, url = ''): void {
-  window.open(url || `https://${domain}/`, '_blank', 'noopener');
+  const candidate = (url || '').trim() || `https://${domain}/`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+    window.open(parsed.href, '_blank', 'noopener,noreferrer');
+  } catch {
+    // Reject malformed or non-HTTP(S) login URLs.
+  }
 }
 
 export async function authSourceToggle(

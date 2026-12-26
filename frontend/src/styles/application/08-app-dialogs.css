@@ -2,7 +2,8 @@
 /* z-index must exceed the settings sub-overlay tier (.stg-v2-manager-overlay 12000,
    .stg-v2-picker-overlay 12010): confirm prompts opened from settings (e.g. OAuth
    disconnect) render below those tiers at 10050 and look like dead buttons. */
-.app-dialog-overlay{position:fixed;inset:var(--space-0);height:var(--vh100,100vh);background:var(--backdrop);backdrop-filter:blur(2px);z-index:13000;display:flex;align-items:center;justify-content:center;padding:var(--space-5);opacity:0;transition:opacity var(--motion-fast) var(--ease-standard)}
+.app-dialog-overlay{position:fixed;inset:var(--space-0);width:100vw;max-width:none;height:var(--vh100,100vh);max-height:none;margin:0;border:none;color:inherit;background:var(--backdrop);backdrop-filter:blur(2px);z-index:13000;display:flex;align-items:center;justify-content:center;padding:var(--space-5);opacity:0;transition:opacity var(--motion-fast) var(--ease-standard)}
+dialog.app-dialog-overlay::backdrop{background:transparent}
 .app-dialog-overlay.open{opacity:1}
 .app-dialog-overlay.closing{opacity:0}
 .app-dialog{background:var(--surface-elevated);border:1px solid var(--border);border-radius:var(--s-radius-lg);padding:var(--space-6) var(--space-6) var(--space-5);width:400px;max-width:calc(100vw - var(--space-10));box-shadow:var(--shadow-modal);color:var(--text-primary);transform:translateY(8px) scale(0.98);opacity:0;transition:transform var(--motion-base) var(--ease-standard),opacity var(--motion-fast) var(--ease-standard)}

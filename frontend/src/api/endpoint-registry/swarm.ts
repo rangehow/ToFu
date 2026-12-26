@@ -13,7 +13,7 @@ export function createSwarmEndpoints(ports: EndpointPorts) {
         for (const agent of agents || []) query.append('agent', agent);
       }
       return get(`/api/v4/swarm/status/${encodeURIComponent(taskId)}${run ? `?${query}` : ''}`,
-          Object.assign({ onError: 'null' }, request));
+          request);
     },
     abort:  (taskId: string) =>
       post(`/api/v4/swarm/abort/${encodeURIComponent(taskId)}`, {}, { onError: 'null' }),

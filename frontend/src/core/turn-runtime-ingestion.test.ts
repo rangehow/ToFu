@@ -662,4 +662,22 @@ describe('required conversation projection ingestion', () => {
     expect(store.getState().conversationRevision).toBe(10);
     expect(store.getState().turnsById['assistant-2']?.projectionRevision).toBe(2);
   });
+
+  it('consumes an empty metadata-only older-revision delta without forcing a full snapshot refetch', async () => {
+    const f = fixture();
+    const store = await f.runtime.hydrateConversation(f.conversation);
+    store.dispatch({
+      type: 'command_response',
+      response: { conversationRevision: 5, turn: turn(2, 'completed') },
+    });
+    expect(f.api.snapshot).toHaveBeenCalledTimes(1);
+    f.sources[0].emit('turn.upsert', {
+      syncSeq: 2,
+      occurredAt: 2,
+      payload: { conversationRevision: 4 },
+    }, 'cursor-4');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.api.snapshot).toHaveBeenCalledTimes(1);
+    expect(f.sources).toHaveLength(1);
+  });
 });

@@ -116,7 +116,7 @@ async function copyCommand(text: string): Promise<void> {
   if (await copyTextToClipboard(text)) {
     toast(t('devicesPage.wizard.copied'), { variant: 'success' });
   } else {
-    toast(text, { variant: 'info' });
+    toast(t('convLifecycle.copyFailed'), { variant: 'warning' });
   }
 }
 

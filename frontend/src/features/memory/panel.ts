@@ -69,7 +69,7 @@ interface MemoryApi {
 type MemoryWindow = Window & {
   Api?: { memory?: MemoryApi };
   t?: (key: string, values?: Record<string, unknown>) => string;
-  marked?: { parse(markdown: string): string };
+  renderMarkdown?: (markdown: string, options?: { escapeRawHtml?: boolean }) => string;
   debugLog?: (message: string, kind?: string) => void;
   showConfirm?: (message: string, options?: { danger?: boolean }) => Promise<boolean>;
   refreshPreferences?: () => Promise<void> | void;
@@ -631,8 +631,14 @@ export async function toggleMemoryBody(header: Element): Promise<void> {
   const inner = body.querySelector<HTMLElement>('.memory-card-body-inner');
   if (!inner || inner.dataset.loaded === '1') return;
   const render = (raw: string): void => {
-    try { inner.innerHTML = globals().marked?.parse(raw) || `<pre>${escape(raw)}</pre>`; }
-    catch { inner.innerHTML = `<pre>${escape(raw)}</pre>`; }
+    try {
+      const renderMd = globals().renderMarkdown;
+      inner.innerHTML = typeof renderMd === 'function'
+        ? renderMd(raw, { escapeRawHtml: true })
+        : `<pre>${escape(raw)}</pre>`;
+    } catch {
+      inner.innerHTML = `<pre>${escape(raw)}</pre>`;
+    }
     inner.dataset.loaded = '1';
   };
   if (inner.dataset.raw != null) {

@@ -322,6 +322,17 @@ function renderDiffRow(
   `;
 }
 
+function safeExternalHttpUrl(raw: string | null | undefined): string | null {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function renderSplitDiffView(
   items: readonly DiffHunkItem[],
   filePath: string,
@@ -335,11 +346,30 @@ function renderSplitDiffView(
       ${pairs.map((pair) => {
         const left = pair.left;
         const right = pair.right;
+        const leftLine = left ? (left.oldLineNumber ?? left.newLineNumber) : null;
         const rightLine = right ? (right.newLineNumber ?? right.oldLineNumber) : null;
         return html`
           <div class="drd-split-row">
             <div class=${`drd-split-cell ${left ? `drd-${left.type}` : 'drd-split-empty'}`}>
               <span class="drd-gutter">${left?.oldLineNumber ?? ''}</span>
+              <button
+                type="button"
+                class="drd-comment-trigger"
+                data-drd-action="comment-line"
+                data-side="old"
+                data-line=${leftLine ?? ''}
+                title=${isZh ? '在此旧行添加审查意见' : 'Comment on this old line'}
+                ?disabled=${!leftLine}
+                @click=${() => {
+                  if (!left || !leftLine) return;
+                  ports.onOpenCommentDraft({
+                    path: filePath,
+                    lineNumber: leftLine,
+                    side: 'old',
+                    codeLine: left.rawText,
+                  });
+                }}
+              >+</button>
               <span class="drd-sign">${left ? (left.type === 'del' ? '-' : ' ') : ''}</span>
               <code class="drd-code">
                 ${left ? renderRowSpans(left.spans, left.type === 'del' ? 'bdiff-word-del' : null) : ''}
@@ -351,6 +381,7 @@ function renderSplitDiffView(
                 type="button"
                 class="drd-comment-trigger"
                 data-drd-action="comment-line"
+                data-side="new"
                 data-line=${rightLine ?? ''}
                 title=${isZh ? '在此行添加审查意见' : 'Comment on this line'}
                 ?disabled=${!rightLine}
@@ -370,6 +401,7 @@ function renderSplitDiffView(
               </code>
             </div>
           </div>
+          ${leftLine ? renderInlineCommentsUnderLine(filePath, leftLine, 'old', props, ports, isZh) : nothing}
           ${rightLine ? renderInlineCommentsUnderLine(filePath, rightLine, 'new', props, ports, isZh) : nothing}
         `;
       })}
@@ -504,15 +536,15 @@ function renderGitWorkbenchBar(
               </span>
             `
           : nothing}
-        ${gs?.openPr?.url
+        ${safeExternalHttpUrl(gs?.openPr?.url)
           ? html`
               <a
                 class="drd-btn drd-btn--primary"
-                href=${gs.openPr.url}
+                href=${safeExternalHttpUrl(gs?.openPr?.url)!}
                 target="_blank"
                 rel="noopener noreferrer"
               >
-                PR #${gs.openPr.number}
+                PR #${gs!.openPr!.number}
               </a>
             `
           : nothing}
@@ -868,9 +900,9 @@ function renderFeedbackBanner(
     <div class=${`drd-banner ${toneClass}`} role="status">
       <span class="drd-banner-msg">${feedback.message}</span>
       <div class="drd-banner-actions">
-        ${feedback.linkUrl
+        ${safeExternalHttpUrl(feedback.linkUrl)
           ? html`
-              <a class="drd-btn drd-btn--primary" href=${feedback.linkUrl} target="_blank" rel="noopener noreferrer">
+              <a class="drd-btn drd-btn--primary" href=${safeExternalHttpUrl(feedback.linkUrl)!} target="_blank" rel="noopener noreferrer">
                 ${feedback.linkLabel || (isZh ? '打开链接' : 'Open link')}
               </a>
             `

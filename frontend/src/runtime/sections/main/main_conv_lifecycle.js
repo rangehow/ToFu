@@ -294,7 +294,7 @@ function loadConversation(id, options = {}) {
    * snapshot. The Surface clears the outgoing conversation immediately and
    * preserves its own scroll anchor while Turn data converges. */
   if (c._turnSnapshotRequired) {
-    runtimeScope.requestAuthoritativeConversationRender(c.id);
+    runtimeScope.requestAuthoritativeConversationRender(c.id, { hydrate: false });
 
     void (async () => {
       if (typeof hydrateConversationRuntime !== 'function') {

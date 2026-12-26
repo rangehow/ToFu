@@ -31,7 +31,10 @@ export function createMarkdownCodeProjection(ports: MarkdownRendererPorts, inval
   }
 
   function rememberAsyncHighlight(key: string, html: string): void {
-    if (maxHighlightedBlocks === 0) return;
+    if (maxHighlightedBlocks === 0) {
+      asyncTokens.delete(key);
+      return;
+    }
     if (asyncHighlightedHtml.has(key)) asyncHighlightedHtml.delete(key);
     asyncHighlightedHtml.set(key, html);
     while (asyncHighlightedHtml.size > maxHighlightedBlocks) {
@@ -62,6 +65,8 @@ export function createMarkdownCodeProjection(ports: MarkdownRendererPorts, inval
           // Unhighlighted blocks already returned `cacheable: false`, so they were
           // never stored in the outer markdown LRU cache. Do not wipe unrelated
           // cached markdown entries when one code block finishes async highlighting.
+        } else {
+          asyncTokens.delete(key);
         }
         if (!environment.document) return;
         defer(environment.document, () => {
@@ -93,7 +98,10 @@ export function createMarkdownCodeProjection(ports: MarkdownRendererPorts, inval
           return !selected;
         });
       })
-      .catch(report)
+      .catch((error) => {
+        asyncTokens.delete(key);
+        report(error);
+      })
       .finally(() => { pendingAsyncBlocks.delete(key); });
   }
 
@@ -130,24 +138,42 @@ export function createMarkdownCodeProjection(ports: MarkdownRendererPorts, inval
   return {
     owner,
     render(html: string, environment: MarkdownRenderEnvironment, streaming: boolean) {
-      html = html.replace(/<pre><code class="language-([\w+-]+)[^"]*">/g,
-        '<pre><div class="code-header"><span>$1</span><button class="copy-btn" data-tofu-action="copyCode(this)">Copy</button></div><code class="language-$1">')
-        .replace(/<pre><code class="hljs">/g,
-          '<pre><div class="code-header"><span>code</span><button class="copy-btn" data-tofu-action="copyCode(this)">Copy</button></div><code>')
-        .replace(/<pre><code>/g,
-          '<pre><div class="code-header"><span>code</span><button class="copy-btn" data-tofu-action="copyCode(this)">Copy</button></div><code>');
       if (!html.includes('<pre') || !environment.document) return { html, cacheable: true };
-      if (!scratch || scratch.ownerDocument !== environment.document) scratch = environment.document.createElement('div');
+      const doc = environment.document;
+      if (!scratch || scratch.ownerDocument !== doc) scratch = doc.createElement('div');
       const node = scratch;
       let cacheable = true;
       try {
         node.innerHTML = html;
+        let headerTpl: HTMLTemplateElement | null = null;
         for (const pre of node.querySelectorAll('pre')) {
-          const code = pre.querySelector('code');
+          const code = Array.from(pre.children).find(
+            (child): child is HTMLElement => child.tagName === 'CODE',
+          );
           if (!code) continue;
+          const langMatch = code.className.match(/\blanguage-([\w+-]+)/);
+          const langLabel = langMatch?.[1] || 'code';
+          if (langMatch) {
+            code.className = `language-${langMatch[1]}`;
+          } else if (code.className === 'hljs') {
+            code.removeAttribute('class');
+          }
+          let header = Array.from(pre.children).find(
+            (child): child is HTMLElement => child.classList.contains('code-header'),
+          );
+          if (!header) {
+            if (!headerTpl) {
+              headerTpl = doc.createElement('template');
+            }
+            headerTpl.innerHTML = '<div class="code-header"><span></span><button class="copy-btn" data-tofu-action="copyCode(this)">Copy</button></div>';
+            header = headerTpl.content.firstElementChild as HTMLElement;
+            const labelSpan = header.querySelector('span');
+            if (labelSpan) labelSpan.textContent = langLabel;
+            pre.insertBefore(header, code);
+          }
           const highlighter = environment.highlighter;
           if (!streaming && (highlighter || ports.highlightCodeAsync)) {
-            const language = code.className.match(/language-([\w+-]+)/)?.[1];
+            const language = langMatch?.[1];
             const text = code.textContent ?? '';
             if (ports.highlightCodeAsync) {
               const key = `${language ?? ''}\u0000${text}`;
@@ -185,11 +211,10 @@ export function createMarkdownCodeProjection(ports: MarkdownRendererPorts, inval
               code.classList.add('hljs');
             }
           }
-          const header = pre.querySelector('.code-header');
           if (environment.projectActive && header) {
             const language = header.querySelector('span')?.textContent?.trim().toLowerCase() ?? '';
             if (!applyExcludedLanguages.has(language) && (code.textContent ?? '').trim().split('\n').length > 3) {
-              const button = environment.document.createElement('button');
+              const button = doc.createElement('button');
               button.className = 'apply-btn'; button.textContent = 'Apply';
               button.setAttribute('data-tofu-action', 'openApplyModal(this)'); header.append(button);
             }
@@ -201,7 +226,7 @@ export function createMarkdownCodeProjection(ports: MarkdownRendererPorts, inval
             if (header) {
               const title = header.querySelector('span');
               if (title) title.textContent += ` · ${lineCount} lines`;
-              const button = environment.document.createElement('button');
+              const button = doc.createElement('button');
               button.className = 'code-collapse-btn'; button.textContent = 'Expand';
               button.setAttribute('data-tofu-action', 'toggleCodeBlock(this)');
               header.insertBefore(button, header.querySelector('.copy-btn'));

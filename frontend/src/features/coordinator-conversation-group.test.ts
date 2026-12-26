@@ -198,34 +198,48 @@ it('discovers legacy members from the roster when the catalog has no provenance 
   groups.destroy();
 });
 
-it('retries a failed roster discovery on the next catalog refresh', async () => {
-  const host = document.createElement('div');
-  document.body.replaceChildren(host);
-  const rows: CoordinatorConversationRow[] = [];
-  const readPage = vi.fn()
-    .mockRejectedValueOnce(new Error('temporary history contention'))
-    .mockResolvedValue({
-      conversations: [{ conversationId: 'legacy-worker', title: 'Legacy work', turnCount: 1,
-        coordinatorId: 'coordinator-1', folderId: null, createdAt: 1, updatedAt: 2 }],
-      nextCursor: null, coverage: 'complete' as const,
-    });
-  const groups = createCoordinatorConversationGroups({
-    pinned: () => [{ id: 'coordinator-1', path: '/project', host }], historySettled: () => true, projectPath: () => '',
-    listHost: document.createElement('div'), rows: () => rows, readPage,
-    adoptPage: page => {
-      for (const item of page.conversations) rows.push({
-        id: item.conversationId, title: item.title,
-        _coordinatorSource: item.coordinatorId, updatedAt: item.updatedAt,
+it('does not storm retries on sidebar refresh after a failed roster discovery; recovers on explicit revalidate after backoff', async () => {
+  let now = 500_000;
+  const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  try {
+    const host = document.createElement('div');
+    document.body.replaceChildren(host);
+    const rows: CoordinatorConversationRow[] = [];
+    const readPage = vi.fn()
+      .mockRejectedValueOnce(new Error('temporary history contention'))
+      .mockResolvedValue({
+        conversations: [{ conversationId: 'legacy-worker', title: 'Legacy work', turnCount: 1,
+          coordinatorId: 'coordinator-1', folderId: null, createdAt: 1, updatedAt: 2 }],
+        nextCursor: null, coverage: 'complete' as const,
       });
-    },
-    open: vi.fn(), renderRow: () => '', activeConversationId: () => '',
-  });
-  groups.refresh();
-  await vi.waitFor(() => expect(readPage).toHaveBeenCalledTimes(1));
-  groups.refresh();
-  await vi.waitFor(() => expect(readPage).toHaveBeenCalledTimes(2));
-  expect(rows.map(row => row.id)).toEqual(['legacy-worker']);
-  groups.destroy();
+    const groups = createCoordinatorConversationGroups({
+      pinned: () => [{ id: 'coordinator-1', path: '/project', host }], historySettled: () => true, projectPath: () => '',
+      listHost: document.createElement('div'), rows: () => rows, readPage,
+      adoptPage: page => {
+        for (const item of page.conversations) rows.push({
+          id: item.conversationId, title: item.title,
+          _coordinatorSource: item.coordinatorId, updatedAt: item.updatedAt,
+        });
+      },
+      open: vi.fn(), renderRow: () => '', activeConversationId: () => '',
+    });
+    groups.refresh();
+    await vi.waitFor(() => expect(readPage).toHaveBeenCalledTimes(1));
+    // Sidebar repaints alone must NOT immediately re-fire a failed read.
+    groups.refresh();
+    await Promise.resolve();
+    expect(readPage).toHaveBeenCalledTimes(1);
+    // After the 2s backoff elapses, explicit revalidate retries and recovers.
+    now += 2_000;
+    groups.revalidate();
+    await vi.waitFor(() => expect(readPage).toHaveBeenCalledTimes(2));
+    expect(rows.map(row => row.id)).toEqual(['legacy-worker']);
+    groups.destroy();
+  } finally {
+    nowSpy.mockRestore();
+    warn.mockRestore();
+  }
 });
 
 it('loads a known Coordinator group before any Worker is in the local catalog', async () => {
@@ -665,7 +679,7 @@ it('does not re-fetch permanent HTTP 404 errors across repeated refreshes and up
   }
 });
 
-it('retries once on transient failure, backs off repeated failures, and recovers once backoff elapses', async () => {
+it('backs off immediately on the first transient failure, never storms on refresh, and recovers via revalidate once backoff elapses', async () => {
   let now = 1_000_000;
   const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -696,21 +710,27 @@ it('retries once on transient failure, backs off repeated failures, and recovers
     await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(1));
     expect(readPage).toHaveBeenCalledTimes(1);
 
-    // First transient error permits one immediate retry on the next refresh.
-    groups.refresh();
+    // First transient failure enters 2s backoff immediately (no 0ms storm) and refresh never retries.
+    for (let i = 0; i < 5; i += 1) groups.refresh();
+    now += 1_999;
+    groups.revalidate();
+    await Promise.resolve();
+    expect(readPage).toHaveBeenCalledTimes(1);
+
+    // After 2s backoff, explicit revalidate retries (second failure enters 4s backoff).
+    now += 1;
+    groups.revalidate();
     await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(2));
     expect(readPage).toHaveBeenCalledTimes(2);
 
-    // Second consecutive failure enters exponential backoff (2s) instead of storming refreshes.
-    for (let i = 0; i < 5; i += 1) groups.refresh();
-    now += 1_999;
-    groups.refresh();
+    now += 3_999;
+    groups.revalidate();
     await Promise.resolve();
     expect(readPage).toHaveBeenCalledTimes(2);
 
-    // Once backoff elapses, the next refresh retries and recovers.
+    // Once 4s backoff elapses, revalidate retries and recovers.
     now += 1;
-    groups.refresh();
+    groups.revalidate();
     await vi.waitFor(() => expect(rows.map(row => row.id)).toEqual(['legacy-worker']));
     expect(readPage).toHaveBeenCalledTimes(3);
     groups.refresh();
@@ -743,15 +763,13 @@ it('keeps backoff bounded at MAX_RETRY_BACKOFF_MS instead of retiring after 7 fa
     group.update('coordinator-1');
     await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(1));
 
-    const delays = [0, 2_000, 4_000, 8_000, 16_000, 32_000];
+    const delays = [2_000, 4_000, 8_000, 16_000, 32_000, 60_000];
     for (let retry = 0; retry < delays.length; retry += 1) {
       const delay = delays[retry];
-      if (delay > 0) {
-        now += delay - 1;
-        group.revalidate();
-        expect(readPage).toHaveBeenCalledTimes(retry + 1);
-        now += 1;
-      }
+      now += delay - 1;
+      group.revalidate();
+      expect(readPage).toHaveBeenCalledTimes(retry + 1);
+      now += 1;
       group.revalidate();
       await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(retry + 2));
       expect(readPage).toHaveBeenCalledTimes(retry + 2);
@@ -864,6 +882,10 @@ it('clears permanent and backoff suppression when revalidate is called with forc
     });
     groupB.update('coordinator-2');
     await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(3));
+    // First failure already enters 2s backoff: ordinary revalidate does not retry.
+    groupB.revalidate();
+    expect(readPageB).toHaveBeenCalledTimes(1);
+    now += 2_000;
     groupB.revalidate();
     await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(4));
     expect(readPageB).toHaveBeenCalledTimes(2);
@@ -1004,7 +1026,10 @@ it('clears transient backoff on online and force revalidates mounted groups afte
     });
     group.update('coordinator-1');
     await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(1));
-    // Second failure enters the 2s backoff window.
+    // First failure enters 2s backoff; advance past it to hit second failure (4s backoff).
+    group.revalidate();
+    expect(readPage).toHaveBeenCalledTimes(1);
+    now += 2_000;
     group.revalidate();
     await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(2));
     group.revalidate();
@@ -1073,7 +1098,7 @@ it('stops paging when the server repeats a cursor and reports coverage', async (
   group.destroy();
 });
 
-it('continues paging past an empty project page while the cursor advances', async () => {
+it('defers multi-page draining until expanded, then continues paging past an empty project page while the cursor advances', async () => {
   const host = document.createElement('div');
   document.body.replaceChildren(host);
   const rows: CoordinatorConversationRow[] = [];
@@ -1103,6 +1128,12 @@ it('continues paging past an empty project page while the cursor advances', asyn
     readExpanded: () => null, writeExpanded: vi.fn(),
   });
   group.update('coordinator-1');
+  await vi.waitFor(() => expect(rows.map(row => row.id)).toEqual(['worker-page-1']));
+  // While collapsed, stop after page 1 instead of storming all remaining cursor pages.
+  expect(readPage).toHaveBeenCalledTimes(1);
+  expect(host.querySelector<HTMLElement>('.coordinator-conversations')?.dataset.coverage).toBe('page');
+  // Expanding resumes from cursor-2 and drains through the empty middle page to complete.
+  host.querySelector<HTMLButtonElement>('.coordinator-conversations-toggle')!.click();
   await vi.waitFor(() => expect(rows.map(row => row.id)).toEqual(['worker-page-1', 'worker-page-3']));
   expect(readPage).toHaveBeenCalledTimes(3);
   expect(host.querySelector<HTMLElement>('.coordinator-conversations')?.dataset.coverage).toBe('complete');

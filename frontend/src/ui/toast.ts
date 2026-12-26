@@ -44,6 +44,7 @@ const RESUME_AFTER_HOVER_MS = 1500;
 
 let region: HTMLDivElement | null = null;
 const activeTimers = new Map<HTMLElement, ReturnType<typeof setTimeout>>();
+const dismissByElement = new WeakMap<Element, () => void>();
 
 function clearToastTimer(el: Element | null | undefined): void {
   if (!el) return;
@@ -51,6 +52,25 @@ function clearToastTimer(el: Element | null | undefined): void {
   if (timer !== undefined) {
     clearTimeout(timer);
     activeTimers.delete(el as HTMLElement);
+  }
+}
+
+function promoteToastTopLayer(el: HTMLElement): void {
+  el.setAttribute('popover', 'manual');
+  const popoverEl = el as HTMLElement & {
+    showPopover?: () => void;
+    hidePopover?: () => void;
+  };
+  if (typeof popoverEl.showPopover !== 'function') return;
+  try {
+    // Re-promote whenever an open native <dialog> could otherwise sit above
+    // an earlier top-layer popover.
+    if (document.querySelector('dialog[open]') && typeof popoverEl.hidePopover === 'function') {
+      try { popoverEl.hidePopover(); } catch { /* not open yet */ }
+    }
+    popoverEl.showPopover();
+  } catch {
+    // Already open or unsupported in headless test DOM.
   }
 }
 
@@ -62,6 +82,7 @@ function toastRegion(): HTMLDivElement {
     region.setAttribute('aria-live', 'polite');
     document.body.appendChild(region);
   }
+  promoteToastTopLayer(region);
   return region;
 }
 
@@ -152,6 +173,7 @@ export function toast(message: string, options: ToastOptions = {}): ToastHandle 
     clearToastTimer(el);
     el.remove();
   };
+  dismissByElement.set(el, dismiss);
 
   const action = options.action;
   if (action) {
@@ -163,7 +185,8 @@ export function toast(message: string, options: ToastOptions = {}): ToastHandle 
       onClick: () => { action.onClick(); dismiss(); },
     });
     button.classList.add('ui-toast__action');
-    body.appendChild(button);
+    button.addEventListener('click', (event) => event.stopPropagation());
+    el.appendChild(button);
   }
 
   const icon = document.createElement('span');
@@ -211,13 +234,21 @@ export function toast(message: string, options: ToastOptions = {}): ToastHandle 
     scheduleDismiss(duration);
     el.addEventListener('mouseenter', () => { clearToastTimer(el); });
     el.addEventListener('mouseleave', () => { scheduleDismiss(RESUME_AFTER_HOVER_MS); });
+    el.addEventListener('focusin', () => { clearToastTimer(el); });
+    el.addEventListener('focusout', () => { scheduleDismiss(RESUME_AFTER_HOVER_MS); });
   }
 
-  // Bounded stream: drop the oldest when the region is full, cancelling its timer.
+  // Bounded stream: drop the oldest when the region is full, marking it
+  // dismissed and cancelling its timer so hover/focus listeners cannot re-arm it.
   while (container.children.length >= MAX_VISIBLE) {
     const oldest = container.firstElementChild;
-    clearToastTimer(oldest);
-    oldest?.remove();
+    const oldestDismiss = oldest ? dismissByElement.get(oldest) : undefined;
+    if (oldestDismiss) {
+      oldestDismiss();
+    } else {
+      clearToastTimer(oldest);
+      oldest?.remove();
+    }
   }
   container.appendChild(el);
   return { el, dismiss };

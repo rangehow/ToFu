@@ -24,6 +24,17 @@ export interface LivePreviewViewPorts {
   readonly onClose: () => void;
 }
 
+function buildReloadPreviewUrl(rawUrl: string, reloadKey: number): string {
+  if (!reloadKey || reloadKey <= 0) return rawUrl;
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.searchParams.set('_tofu_r', String(reloadKey));
+    return parsed.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
 export function renderLivePreviewView(
   props: LivePreviewViewProps,
   ports: LivePreviewViewPorts,
@@ -132,7 +143,7 @@ export function renderLivePreviewView(
               <iframe
                 class="lp-frame"
                 title=${isZh ? '应用实时预览' : 'Live Application Preview'}
-                src=${`${props.url}${props.reloadKey > 0 ? (props.url.includes('?') ? '&' : '?') + `_tofu_r=${props.reloadKey}` : ''}`}
+                src=${buildReloadPreviewUrl(props.url, props.reloadKey)}
                 sandbox="allow-scripts allow-forms allow-same-origin allow-popups allow-modals"
                 referrerpolicy="no-referrer"
               ></iframe>

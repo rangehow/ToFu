@@ -47,32 +47,24 @@ import { _applyI18n, ready as i18nReady, t } from '../i18n';
   }
 
   /**
-   * Thin wrapper over the unified ESM Api client. Routes
-   * every /api/v4/* call through apiTransport.request so this file never raw-fetches
-   * /api/* directly (CLAUDE.md §3.2.0). Preserves the legacy contract:
-   *   - GET when no opts; otherwise opts.method + opts.body (a JSON string).
-   *   - Returns the parsed JSON body (or null on empty).
-   *   - Throws Error(body.error || body.message || 'HTTP <status>') on non-OK.
+   * Thin wrapper over the unified ESM Api client. Routes every /api/v4/* call
+   * through apiTransport.request using default JSON/RFC 7807 handling so
+   * observeHttpFailure (auth expiry / storage availability) executes uniformly.
+   * @param {string} url
+   * @param {{ method?: string, body?: string, signal?: AbortSignal }} [opts]
    * @returns {Promise<any>}
    */
   async function _api(url, opts) {
     opts = opts || {};
+    /** @type {any} */
     const init = {
       method: opts.method || 'GET',
-      parse: 'response',
       headers: {'Content-Type': 'application/json'},
+      onError: 'throw',
     };
-    // Legacy callers pass a pre-serialized JSON string in opts.body.
     if (opts.body !== undefined) init.body = opts.body;
-    const r = await apiTransport.request(url, init);
-    let body = null;
-    try { body = await r.json(); } catch (_) {}
-    if (!r.ok) {
-      const msg = (body && (body.detail || body.error || body.message || body.title))
-        || ('HTTP ' + r.status);
-      throw new Error(msg);
-    }
-    return body;
+    if (opts.signal) init.signal = opts.signal;
+    return await apiTransport.request(url, init);
   }
 
   // ── Visibility gate ─────────────────────────────────────────────
@@ -99,12 +91,21 @@ import { _applyI18n, ready as i18nReady, t } from '../i18n';
 
   // ── Users tab ───────────────────────────────────────────────────
 
+  let _usersRefreshGen = 0;
+  /** @type {AbortController | null} */
+  let _usersRefreshAbort = null;
+
   async function refreshUsers() {
     const block = document.getElementById('relayUsersBlock');
     if (!block) return;
+    _usersRefreshAbort?.abort();
+    const controller = new AbortController();
+    _usersRefreshAbort = controller;
+    const gen = ++_usersRefreshGen;
     try {
-      const r = await _api('/api/v4/users');
-      const users = r.users || [];
+      const r = await _api('/api/v4/users', { signal: controller.signal });
+      if (gen !== _usersRefreshGen || controller.signal.aborted || !block.isConnected) return;
+      const users = (r && r.users) || [];
       const bill = _billingEnabled;  // hide money columns in agent-only mode
       const colspan = bill ? 7 : 6;
       block.innerHTML = `
@@ -141,16 +142,25 @@ import { _applyI18n, ready as i18nReady, t } from '../i18n';
       // Lazy-load each user's balance (only in full-relay mode).
       if (bill) {
         for (const u of users) {
+          if (gen !== _usersRefreshGen || controller.signal.aborted || !block.isConnected) return;
           try {
             const w = await _api('/api/v4/billing/wallet?user_id=' +
-                                  encodeURIComponent(u.id));
-            const cell = block.querySelector(`tr[data-uid="${u.id}"] .balance-cell`);
-            if (cell) cell.textContent = _fmtMicro(w.balance_micro) + ' c';
-          } catch (_) { /* swallow per-row errors */ }
+                                  encodeURIComponent(u.id), { signal: controller.signal });
+            if (gen !== _usersRefreshGen || controller.signal.aborted || !block.isConnected) return;
+            const cell = block.querySelector(`tr[data-uid="${CSS.escape(String(u.id))}"] .balance-cell`);
+            if (cell) cell.textContent = _fmtMicro(w && w.balance_micro) + ' c';
+          } catch (_) {
+            if (gen !== _usersRefreshGen || controller.signal.aborted) return;
+            /* swallow per-row errors */
+          }
         }
       }
     } catch (e) {
-      block.innerHTML = '<span style="color:var(--accent-danger,#e25)">' + _esc(_t('relayAdmin.loadFailed', { err: e.message })) + '</span>';
+      if (gen !== _usersRefreshGen || controller.signal.aborted) return;
+      const errSpan = document.createElement('span');
+      errSpan.style.color = 'var(--accent-danger,#e25)';
+      errSpan.textContent = _t('relayAdmin.loadFailed', { err: e.message });
+      block.replaceChildren(errSpan);
     }
   }
 
@@ -291,7 +301,7 @@ import { _applyI18n, ready as i18nReady, t } from '../i18n';
         <span class="settings-desc" style="display:block;margin:0 0 12px;">${_esc(_t('relayAdmin.marginDesc'))}</span>
         <div id="pricingSaveResult"></div>
         <p class="settings-desc" style="margin:12px 0 6px;">
-          ${_t('relayAdmin.ratesReadonly')}
+          ${_esc(_t('relayAdmin.ratesReadonly'))}
         </p>
         <table class="settings-table">
           <thead><tr>
@@ -382,7 +392,7 @@ import { _applyI18n, ready as i18nReady, t } from '../i18n';
       const text = (r.codes || []).join('\n');
       div.innerHTML = `
         <div style="margin-top:8px;padding:10px;background:rgba(80,180,160,0.06);border-left:3px solid var(--accent,#5a8);">
-          <div style="margin-bottom:6px;">${_t('relayAdmin.codesGenerated', { n: r.codes.length, amount: _fmtMicro(r.amount_micro) })}
+          <div style="margin-bottom:6px;">${_esc(_t('relayAdmin.codesGenerated', { n: r.codes.length, amount: _fmtMicro(r.amount_micro) }))}
             <button class="btn btn-secondary btn-sm" data-tofu-action="relayAdminCopyCodes">${_esc(_t('relayAdmin.copyAll'))}</button>
           </div>
           <pre style="font-family:monospace;font-size:12px;background:#000;color:#9f9;padding:8px;border-radius:4px;max-height:200px;overflow:auto;">${_esc(text)}</pre>
@@ -513,7 +523,7 @@ import { _applyI18n, ready as i18nReady, t } from '../i18n';
         if (!_billingEnabled) {
           parts.push(_t('relayAdmin.bannerNoBilling'));
         }
-        txt.innerHTML = parts.join(' ');
+        txt.textContent = parts.join(' ');
       }
       if (banner) banner.style.display = '';
     }

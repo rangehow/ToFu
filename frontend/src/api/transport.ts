@@ -12,6 +12,7 @@ import { asRecord as record } from '../core/value-guards';
 import {
   createNativeReauthGate,
   isGatewayAuthRejection,
+  isSessionAuthExpired,
   type NativeShellHandle,
 } from '../core/native-bridge';
 
@@ -87,9 +88,11 @@ export function observeAuthExpired(
 }
 
 /**
- * A gateway-shaped 401 means the outer edge session is dead; every queued
- * request will bounce the same way until the shell re-logins. Forward once
- * per window (the gate rate-limits) and let the normal error path continue.
+ * A gateway-shaped 401/403 means the outer edge session is dead; a ToFu
+ * RFC 7807 HTTP 401 means the ToFu session cookie expired. Forward outer
+ * gateway rejections to Android WebView `TofuNative.requestReauth` when
+ * available, and notify desktop/browser `authExpiredObserver` for both
+ * outer-gateway rejections (without native shell) and ToFu RFC 7807 401s.
  */
 function maybeRequestNativeReauth(
   status: number,
@@ -98,16 +101,17 @@ function maybeRequestNativeReauth(
   method: string,
   url: string,
 ): void {
-  if (!isGatewayAuthRejection(status, envelope, problem)) return;
+  const gatewayRejection = isGatewayAuthRejection(status, envelope, problem);
   const live = (window as Window & { TofuNative?: NativeShellHandle }).TofuNative;
-  if (typeof live?.requestReauth === 'function') {
+  if (gatewayRejection && typeof live?.requestReauth === 'function') {
     nativeReauthGate.requestReauth(`api ${status} ${method} ${url}`);
-  } else {
-    try {
-      authExpiredObserver?.({ status, method, url });
-    } catch (error) {
-      console.warn('[Api] auth-expired observer failed:', error);
-    }
+    return;
+  }
+  if (!isSessionAuthExpired(status, envelope, problem)) return;
+  try {
+    authExpiredObserver?.({ status, method, url });
+  } catch (error) {
+    console.warn('[Api] auth-expired observer failed:', error);
   }
 }
 

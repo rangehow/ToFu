@@ -157,6 +157,9 @@ let _autoDiscoveryToggleBusy = false;
 let _autoDiscoveryNotice = '';
 let _autoDiscoveryError = '';
 let _autoDiscoveryGeneration = 0;
+let _autoDiscoveryToggleFlight = 0;
+let _autoDiscoverySyncFlight = 0;
+let _autoDiscoveryImportFlight = 0;
 
 function formatShortCatalogVersion(status: AutoDiscoveryStatus | null): string {
   if (!status) return t('modelCatalog.cloud.sourceBuiltin');
@@ -230,7 +233,8 @@ async function fetchAutoDiscoveryStatus(): Promise<void> {
 
 async function toggleAutoDiscoveryPreference(enabled: boolean): Promise<void> {
   if (_autoDiscoveryToggleBusy) return;
-  const generation = ++_autoDiscoveryGeneration;
+  const statusGeneration = ++_autoDiscoveryGeneration;
+  const flight = ++_autoDiscoveryToggleFlight;
   _autoDiscoveryToggleBusy = true;
   _autoDiscoveryError = '';
   renderAutoDiscoveryStrip();
@@ -239,19 +243,21 @@ async function toggleAutoDiscoveryPreference(enabled: boolean): Promise<void> {
       method: 'POST',
       json: { auto_discovery_enabled: enabled, settings_only: true },
     });
-    if (generation !== _autoDiscoveryGeneration) return;
-    if (result?.status) _autoDiscoveryStatus = result.status;
+    if (statusGeneration === _autoDiscoveryGeneration && result?.status) {
+      _autoDiscoveryStatus = result.status;
+    }
+    if (flight !== _autoDiscoveryToggleFlight) return;
     _autoDiscoveryLoadFailed = false;
     _autoDiscoveryNotice = enabled
       ? t('modelCatalog.autoDiscovery.enabledNotice')
       : t('modelCatalog.autoDiscovery.disabledNotice');
   } catch (error) {
-    if (generation !== _autoDiscoveryGeneration) return;
+    if (flight !== _autoDiscoveryToggleFlight) return;
     _autoDiscoveryError = error instanceof Error && error.message
       ? error.message
       : t('modelCatalog.autoDiscovery.toggleFailed');
   } finally {
-    if (generation === _autoDiscoveryGeneration) {
+    if (flight === _autoDiscoveryToggleFlight) {
       _autoDiscoveryToggleBusy = false;
       renderAutoDiscoveryStrip();
     }
@@ -260,7 +266,8 @@ async function toggleAutoDiscoveryPreference(enabled: boolean): Promise<void> {
 
 async function triggerOneClickDiscoverAndSync(): Promise<void> {
   if (_autoDiscoveryBusy) return;
-  const generation = ++_autoDiscoveryGeneration;
+  const statusGeneration = ++_autoDiscoveryGeneration;
+  const flight = ++_autoDiscoverySyncFlight;
   _autoDiscoveryBusy = true;
   _autoDiscoveryError = '';
   _autoDiscoveryNotice = '';
@@ -270,8 +277,10 @@ async function triggerOneClickDiscoverAndSync(): Promise<void> {
       method: 'POST',
       json: { discover_providers: true, force: true },
     });
-    if (generation !== _autoDiscoveryGeneration) return;
-    if (result?.status) _autoDiscoveryStatus = result.status;
+    if (statusGeneration === _autoDiscoveryGeneration && result?.status) {
+      _autoDiscoveryStatus = result.status;
+    }
+    if (flight !== _autoDiscoverySyncFlight) return;
     _autoDiscoveryLoaded = true;
     _autoDiscoveryLoadFailed = false;
     const version = formatShortCatalogVersion(result?.status ?? _autoDiscoveryStatus);
@@ -291,12 +300,12 @@ async function triggerOneClickDiscoverAndSync(): Promise<void> {
     }
     bridge._refreshOpenProviderTemplatePicker?.();
   } catch (error) {
-    if (generation !== _autoDiscoveryGeneration) return;
+    if (flight !== _autoDiscoverySyncFlight) return;
     _autoDiscoveryError = error instanceof Error && error.message
       ? error.message
       : t('modelCatalog.autoDiscovery.syncFailed');
   } finally {
-    if (generation === _autoDiscoveryGeneration) {
+    if (flight === _autoDiscoverySyncFlight) {
       _autoDiscoveryBusy = false;
       renderAutoDiscoveryStrip();
     }
@@ -305,7 +314,8 @@ async function triggerOneClickDiscoverAndSync(): Promise<void> {
 
 async function triggerOfflineBundleImport(file: File): Promise<void> {
   if (_autoDiscoveryImporting || _autoDiscoveryBusy) return;
-  const generation = ++_autoDiscoveryGeneration;
+  const statusGeneration = ++_autoDiscoveryGeneration;
+  const flight = ++_autoDiscoveryImportFlight;
   _autoDiscoveryImporting = true;
   _autoDiscoveryError = '';
   _autoDiscoveryNotice = '';
@@ -317,8 +327,10 @@ async function triggerOfflineBundleImport(file: File): Promise<void> {
       method: 'POST',
       json: { bundle_json: parsed },
     });
-    if (generation !== _autoDiscoveryGeneration) return;
-    if (result?.status) _autoDiscoveryStatus = result.status;
+    if (statusGeneration === _autoDiscoveryGeneration && result?.status) {
+      _autoDiscoveryStatus = result.status;
+    }
+    if (flight !== _autoDiscoveryImportFlight) return;
     _autoDiscoveryLoaded = true;
     _autoDiscoveryLoadFailed = false;
     const version = formatShortCatalogVersion(result?.status ?? _autoDiscoveryStatus);
@@ -335,12 +347,12 @@ async function triggerOfflineBundleImport(file: File): Promise<void> {
     }
     bridge._refreshOpenProviderTemplatePicker?.();
   } catch (error) {
-    if (generation !== _autoDiscoveryGeneration) return;
+    if (flight !== _autoDiscoveryImportFlight) return;
     _autoDiscoveryError = error instanceof Error && error.message
       ? error.message
       : t('modelCatalog.cloud.importFailed');
   } finally {
-    if (generation === _autoDiscoveryGeneration) {
+    if (flight === _autoDiscoveryImportFlight) {
       _autoDiscoveryImporting = false;
       renderAutoDiscoveryStrip();
     }

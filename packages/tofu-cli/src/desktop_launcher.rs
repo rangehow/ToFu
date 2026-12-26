@@ -393,14 +393,13 @@ fn default_project_root() -> PathBuf {
 }
 
 fn find_checkout_upward(start: &Path) -> Option<PathBuf> {
-    let mut current = Some(start);
-    while let Some(dir) = current {
-        if looks_like_app_root(dir) {
-            return Some(tofu_manager::win32::canonical_path(dir));
-        }
-        current = dir.parent();
-    }
-    None
+    checkout_in(start.ancestors())
+}
+
+fn checkout_in<'a>(mut ancestors: impl Iterator<Item = &'a Path>) -> Option<PathBuf> {
+    ancestors
+        .find(|dir| looks_like_app_root(dir))
+        .map(tofu_manager::win32::canonical_path)
 }
 
 fn existing_binary_with_suffix(base: PathBuf, suffix: &str) -> Option<PathBuf> {

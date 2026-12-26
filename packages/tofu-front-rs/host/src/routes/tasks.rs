@@ -421,6 +421,70 @@ fn match_route(path: &str) -> Option<TasksRoute> {
     }
 }
 
+const FORBIDDEN_PUBLIC_TASK_START_KEYS: &[&str] = &[
+    "headlessCheckpoint",
+    "headlessRoute",
+    "sessionRole",
+    "session_role",
+    "dagNodeId",
+    "dag_node_id",
+    "dagRevision",
+    "dag_revision",
+    "dagSpawnAttempt",
+    "dag_spawn_attempt",
+    "dagCoordinatorWake",
+    "dagLaneBranch",
+    "dagWorktreeBase",
+    "dagIsolation",
+    "workerReadOnly",
+    "writeScopes",
+    "readScopes",
+    "acceptanceChecks",
+    "worktreePath",
+    "worktree_path",
+    "isolatedWorktree",
+    "workerClaim",
+    "projectPath",
+    "project_path",
+    "desktopEnabled",
+    "desktop_enabled",
+];
+
+const FORBIDDEN_PUBLIC_TASK_PROVIDER_KEYS: &[&str] = &[
+    "baseUrl",
+    "base_url",
+    "apiKey",
+    "api_key",
+    "extraHeaders",
+    "extra_headers",
+    "wireModel",
+    "wire_model",
+    "tools",
+];
+
+fn reject_privileged_task_start_fields(obj: &Map<String, Value>) -> Result<(), String> {
+    for key in obj.keys() {
+        if key.starts_with('_') || FORBIDDEN_PUBLIC_TASK_START_KEYS.contains(&key.as_str()) {
+            return Err(format!(
+                "`{key}`: Privileged internal execution fields cannot be supplied on public task start."
+            ));
+        }
+    }
+    if let Some(provider_val) = obj.get("provider").filter(|v| !v.is_null()) {
+        let Some(provider_obj) = provider_val.as_object() else {
+            return Err("`provider` must be an object".to_owned());
+        };
+        for key in provider_obj.keys() {
+            if key.starts_with('_') || FORBIDDEN_PUBLIC_TASK_PROVIDER_KEYS.contains(&key.as_str()) {
+                return Err(format!(
+                    "`provider.{key}`: Provider endpoint/credential overrides cannot be supplied on public task start."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     match match_route(path) {
         Some(TasksRoute::StartTask | TasksRoute::TaskAbort(_) | TasksRoute::TaskToolResult(_)) => {
@@ -469,6 +533,9 @@ async fn handle_inner(
                 Ok(m) => m,
                 Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
             };
+            if let Err(msg) = reject_privileged_task_start_fields(&parsed) {
+                return Some(v4_bad_request(method, &msg, path, request_id));
+            }
             if let Some(execution) = routes.task_execution() {
                 let execution = Arc::clone(execution);
                 let body_value = Value::Object(parsed);

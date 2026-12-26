@@ -339,6 +339,29 @@ struct StateFrontmatterRef<'a> {
     updated_by: ActorClass,
 }
 
+const CANONICAL_STATE_SECTIONS: &[&str] = &[
+    "Objective",
+    "Active Focus",
+    "Open Threads",
+    "Blockers",
+    "Recent Milestones",
+    "Recent Compaction Snapshot",
+];
+
+fn escape_canonical_state_headings(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            if let Some(h) = line.trim().strip_prefix("## ") {
+                if CANONICAL_STATE_SECTIONS.contains(&h.trim()) {
+                    return format!("### {}", h.trim());
+                }
+            }
+            line.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn render_state_markdown(state: &ProjectStateDoc) -> String {
     let fm = StateFrontmatterRef {
         schema: "tofu.project_memory.state.v1",
@@ -353,7 +376,7 @@ pub fn render_state_markdown(state: &ProjectStateDoc) -> String {
     if state.objective.trim().is_empty() {
         out.push_str("_Not set yet._\n\n");
     } else {
-        out.push_str(state.objective.trim());
+        out.push_str(&escape_canonical_state_headings(state.objective.trim()));
         out.push_str("\n\n");
     }
     push_md_list(&mut out, "Active Focus", &state.active_focus);
@@ -364,7 +387,9 @@ pub fn render_state_markdown(state: &ProjectStateDoc) -> String {
     if state.compaction_snapshot.trim().is_empty() {
         out.push_str("_None yet._\n");
     } else {
-        out.push_str(state.compaction_snapshot.trim());
+        out.push_str(&escape_canonical_state_headings(
+            state.compaction_snapshot.trim(),
+        ));
         out.push('\n');
     }
     out
@@ -402,14 +427,16 @@ pub fn parse_state_markdown(raw: &str) -> ProjectStateDoc {
     for line in body.lines() {
         let trimmed = line.trim();
         if let Some(h) = trimmed.strip_prefix("## ") {
-            section = h.trim();
+            let heading = h.trim();
+            if CANONICAL_STATE_SECTIONS.contains(&heading) {
+                section = heading;
+                continue;
+            }
+        }
+        if section.is_empty() && trimmed.starts_with("# ") {
             continue;
         }
-        if trimmed.starts_with("# ")
-            || trimmed == "_Not set yet._"
-            || trimmed == "_None._"
-            || trimmed == "_None yet._"
-        {
+        if trimmed == "_Not set yet._" || trimmed == "_None._" || trimmed == "_None yet._" {
             continue;
         }
         match section {

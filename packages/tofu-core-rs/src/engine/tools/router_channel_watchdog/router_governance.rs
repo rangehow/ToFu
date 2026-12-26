@@ -13,12 +13,61 @@ use crate::engine::types::ToolRun;
 use super::router_routing::*;
 use super::*;
 
+fn verify_human_turn_id_for_owner(
+    cc: &CoordinationContext<'_>,
+    turn_id: &str,
+) -> Result<(), String> {
+    let trimmed = turn_id.trim();
+    if trimmed.is_empty() {
+        return Err("non-empty human turn_id is required".to_owned());
+    }
+    let turn_doc = cc
+        .storage
+        .client
+        .query(
+            "turn.get",
+            json!({
+                "conversation_id": cc.storage.conversation_id,
+                "user_id": cc.storage.owner_user_id,
+                "turn_id": trimmed,
+                "include_projection": true,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .map_err(|err| format!("failed to read turn {trimmed}: {}", err.diagnostic()))?;
+    if !turn_doc.is_object() {
+        return Err(format!("turn {trimmed} was not found"));
+    }
+    let actor = turn_doc.get("actor").and_then(Value::as_str).unwrap_or("");
+    if actor != "human" {
+        return Err(format!(
+            "turn {trimmed} has actor={actor:?}; only a genuine human owner turn may grant approval"
+        ));
+    }
+    if turn_doc
+        .pointer("/projection/origin/forwardedFrom")
+        .is_some_and(|v| !v.is_null())
+    {
+        return Err(format!(
+            "turn {trimmed} is forwarded and cannot grant owner approval"
+        ));
+    }
+    Ok(())
+}
+
 pub(in crate::engine::tools) fn tool_router_portfolio(
     cc: &CoordinationContext<'_>,
     args: &Value,
 ) -> ToolRun {
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
+    }
+    if cc.role != SessionRole::GlobalRouterL0 {
+        return ToolRun::RefusedBeforeEntry {
+            reason: "router_portfolio requires GlobalRouterL0".into(),
+        };
     }
     let owner = cc.storage.owner_user_id;
     let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
@@ -45,7 +94,7 @@ pub(in crate::engine::tools) fn tool_router_portfolio(
                 is_error: true,
             },
         },
-        "upsert" | "update_state" => {
+        "upsert" | "update_state" | "approve" | "settle" | "close" => {
             let opp_id = args
                 .get("opportunity_id")
                 .and_then(Value::as_str)
@@ -63,24 +112,261 @@ pub(in crate::engine::tools) fn tool_router_portfolio(
                 .as_ref()
                 .and_then(|r| r.get("version"))
                 .and_then(Value::as_u64);
-            let mut doc = existing
+            let existing_doc = existing
                 .as_ref()
                 .and_then(|r| r.get("value"))
                 .filter(|v| v.is_object())
-                .cloned()
-                .unwrap_or_else(|| {
-                    json!({
-                        "id": opp_id,
-                        "owner": owner,
-                        "state": "proposed",
-                        "createdAt": now_iso(),
-                        "created_at": now_iso(),
+                .cloned();
+            let prior_state = existing_doc
+                .as_ref()
+                .and_then(|d| d.get("state").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_owned();
+            if existing_doc.is_some()
+                && tofu_channels_router::router::portfolio::TERMINAL.contains(&prior_state.as_str())
+            {
+                return ToolRun::Finished {
+                    output: json!({
+                        "ok": false,
+                        "error": "opportunity_terminal",
+                        "opportunity_id": opp_id,
+                        "state": prior_state,
+                        "detail": format!("Opportunity {opp_id} is already in terminal state `{prior_state}`; closed portfolio work cannot be reopened or mutated."),
                     })
-                });
+                    .to_string(),
+                    is_error: true,
+                };
+            }
+            let mut doc = existing_doc.unwrap_or_else(|| {
+                json!({
+                    "id": opp_id,
+                    "owner": owner,
+                    "state": "proposed",
+                    "createdAt": now_iso(),
+                    "created_at": now_iso(),
+                })
+            });
             doc["owner"] = json!(owner);
-            for field in ["project_path", "title", "state", "summary"] {
-                if let Some(v) = args.get(field).filter(|v| !v.is_null()) {
-                    doc[field] = v.clone();
+
+            // Handle explicit owner approval transition (matching `portfolio.rs` approve).
+            if action == "approve" {
+                if prior_state != "proposed" && doc["state"].as_str() != Some("proposed") {
+                    return ToolRun::Finished {
+                        output: json!({
+                            "ok": false,
+                            "error": "invalid_state",
+                            "detail": "Only a proposed opportunity can be approved.",
+                        })
+                        .to_string(),
+                        is_error: true,
+                    };
+                }
+                let turn_id = args
+                    .get("source_turn_id")
+                    .or_else(|| args.get("turn_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Err(detail) = verify_human_turn_id_for_owner(cc, turn_id) {
+                    return ToolRun::Finished {
+                        output: json!({
+                            "ok": false,
+                            "error": "owner_approval_turn_required",
+                            "detail": detail,
+                        })
+                        .to_string(),
+                        is_error: true,
+                    };
+                }
+                let mut approval = doc
+                    .get("approval")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                approval.insert("required".into(), json!(true));
+                approval.insert("grantedTurnId".into(), json!(turn_id.trim()));
+                approval.insert("grantedAt".into(), json!(now_unix_ms()));
+                doc["approval"] = Value::Object(approval);
+            } else {
+                // Never allow unverified self-granting of `approval.grantedTurnId` on upsert/update.
+                if let Some(approval_arg) = args.get("approval").and_then(Value::as_object) {
+                    if let Some(granted_tid) = approval_arg
+                        .get("grantedTurnId")
+                        .or_else(|| approval_arg.get("granted_turn_id"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        if let Err(detail) = verify_human_turn_id_for_owner(cc, granted_tid) {
+                            return ToolRun::Finished {
+                                output: json!({
+                                    "ok": false,
+                                    "error": "owner_approval_turn_required",
+                                    "detail": detail,
+                                })
+                                .to_string(),
+                                is_error: true,
+                            };
+                        }
+                    }
+                    doc["approval"] = Value::Object(approval_arg.clone());
+                } else if let Some(req) = args.get("approval_required").and_then(Value::as_bool) {
+                    let mut approval = doc
+                        .get("approval")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    approval.insert("required".into(), json!(req));
+                    if let Some(reason) = args.get("approval_reason").and_then(Value::as_str) {
+                        approval.insert("reason".into(), json!(reason));
+                    }
+                    doc["approval"] = Value::Object(approval);
+                }
+            }
+
+            // Validate and store `killCondition` / `kill_condition` if provided.
+            if let Some(kill_arg) = args
+                .get("killCondition")
+                .or_else(|| args.get("kill_condition"))
+                .filter(|v| v.is_object())
+            {
+                let comp = kill_arg
+                    .get("comparator")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !matches!(comp, "<" | "<=" | ">" | ">=" | "==") {
+                    return ToolRun::Finished {
+                        output: json!({
+                            "ok": false,
+                            "error": "invalid_kill_condition",
+                            "detail": format!("killCondition comparator must be one of <, <=, >, >=, == (got {comp:?})"),
+                        })
+                        .to_string(),
+                        is_error: true,
+                    };
+                }
+                doc["killCondition"] = kill_arg.clone();
+            }
+
+            let requested_state = if action == "close" {
+                args.get("verdict")
+                    .or_else(|| args.get("state"))
+                    .and_then(Value::as_str)
+            } else {
+                args.get("state").and_then(Value::as_str)
+            };
+            if action == "close" && !matches!(requested_state, Some("negative" | "dropped")) {
+                return ToolRun::Finished {
+                    output: json!({
+                        "ok": false,
+                        "error": "invalid_verdict",
+                        "detail": "Portfolio close requires verdict `negative` or `dropped`; measured completion uses `settle`.",
+                    })
+                    .to_string(),
+                    is_error: true,
+                };
+            }
+
+            // Enforce owner approval gate before transitioning an approval-required
+            // opportunity into `started` (or `active` from `proposed`).
+            let approval_required = doc
+                .pointer("/approval/required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let approval_granted = doc
+                .pointer("/approval/grantedTurnId")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if approval_required
+                && !approval_granted
+                && matches!(requested_state, Some("started" | "active"))
+            {
+                return ToolRun::Finished {
+                    output: json!({
+                        "ok": false,
+                        "error": "owner_approval_required",
+                        "opportunity_id": opp_id,
+                        "detail": "Opportunity requires verified owner approval (grantedTurnId from a genuine human Turn) before starting.",
+                    })
+                    .to_string(),
+                    is_error: true,
+                };
+            }
+
+            // Enforce `killCondition` invariant via `tofu_channels_router::router::portfolio::kill_triggered`.
+            let metric_val = args
+                .get("metric_value")
+                .or_else(|| args.pointer("/outcome/metric_value"))
+                .or_else(|| args.pointer("/outcome/metricValue"));
+            if action == "settle" || requested_state == Some("delivered") {
+                if let Some(kill_cond) = doc.get("killCondition").filter(|v| v.is_object()) {
+                    let triggered = match tofu_channels_router::router::portfolio::kill_triggered(
+                        kill_cond, metric_val,
+                    ) {
+                        Ok(t) => t,
+                        Err(err) => {
+                            return ToolRun::Finished {
+                                output: json!({
+                                    "ok": false,
+                                    "error": "invalid_kill_condition",
+                                    "detail": err.message,
+                                })
+                                .to_string(),
+                                is_error: true,
+                            };
+                        }
+                    };
+                    if triggered {
+                        if action == "settle" {
+                            doc["state"] = json!("negative");
+                            doc["outcome"] = json!({
+                                "verdict": "negative",
+                                "reason": "kill_condition",
+                                "metricValue": metric_val.cloned().unwrap_or(Value::Null),
+                                "closedAt": now_unix_ms(),
+                            });
+                        } else {
+                            return ToolRun::Finished {
+                                output: json!({
+                                    "ok": false,
+                                    "error": "kill_condition_triggered",
+                                    "opportunity_id": opp_id,
+                                    "detail": "Kill condition triggered on measured metric; opportunity cannot settle as `delivered` (must close as `negative`).",
+                                })
+                                .to_string(),
+                                is_error: true,
+                            };
+                        }
+                    } else if action == "settle" {
+                        doc["state"] = json!("delivered");
+                        doc["outcome"] = json!({
+                            "verdict": "delivered",
+                            "reason": "measured",
+                            "metricValue": metric_val.cloned().unwrap_or(Value::Null),
+                            "closedAt": now_unix_ms(),
+                        });
+                    }
+                } else if action == "settle" {
+                    return ToolRun::Finished {
+                        output: json!({
+                            "ok": false,
+                            "error": "kill_condition_required",
+                            "detail": "Portfolio settle requires `killCondition` on the opportunity.",
+                        })
+                        .to_string(),
+                        is_error: true,
+                    };
+                }
+            }
+
+            if !matches!(action, "approve" | "settle") {
+                for field in ["project_path", "title", "state", "summary"] {
+                    if let Some(v) = args.get(field).filter(|v| !v.is_null()) {
+                        doc[field] = v.clone();
+                    }
+                }
+                if action == "close" {
+                    if let Some(verdict) = requested_state {
+                        doc["state"] = json!(verdict);
+                    }
                 }
             }
             if let Some(p) = doc["project_path"].as_str().map(str::to_owned) {
@@ -390,6 +676,11 @@ pub(in crate::engine::tools) fn tool_router_instruction_list(
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
     }
+    if cc.role != SessionRole::GlobalRouterL0 {
+        return ToolRun::RefusedBeforeEntry {
+            reason: "router_instruction_list requires GlobalRouterL0".into(),
+        };
+    }
     let owner = cc.storage.owner_user_id;
     let include_cancelled = args
         .get("include_cancelled")
@@ -433,6 +724,11 @@ pub(in crate::engine::tools) fn tool_router_instruction_cancel(
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
     }
+    if cc.role != SessionRole::GlobalRouterL0 {
+        return ToolRun::RefusedBeforeEntry {
+            reason: "router_instruction_cancel requires GlobalRouterL0".into(),
+        };
+    }
     let owner = cc.storage.owner_user_id;
     let Some(id) = args
         .get("instruction_id")
@@ -445,14 +741,26 @@ pub(in crate::engine::tools) fn tool_router_instruction_cancel(
             is_error: true,
         };
     };
-    let next_state = match args
+    let raw_action = args
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("cancel")
-    {
+        .trim();
+    let next_state = match raw_action {
+        "cancel" => "cancelled",
         "pause" => "paused",
         "resume" => "active",
-        _ => "cancelled",
+        other => {
+            return ToolRun::Finished {
+                output: json!({
+                    "ok": false,
+                    "error": "invalid_action",
+                    "detail": format!("Unsupported router_instruction_cancel action {other:?}; expected cancel, pause, or resume."),
+                })
+                .to_string(),
+                is_error: true,
+            };
+        }
     };
     let (stored_key, mut doc, version) =
         match find_standing_instruction(cc.storage.client, owner, id) {
@@ -471,6 +779,58 @@ pub(in crate::engine::tools) fn tool_router_instruction_cancel(
                 }
             }
         };
+    if doc
+        .get("owner")
+        .and_then(Value::as_u64)
+        .is_some_and(|rec_owner| rec_owner != owner)
+    {
+        return ToolRun::Finished {
+            output: json!({"error": "instruction_not_found", "instruction_id": id}).to_string(),
+            is_error: true,
+        };
+    }
+    let current_state = doc
+        .get("state")
+        .or_else(|| doc.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("active");
+    // Cancelled standing instructions are terminal and cannot be resurrected.
+    if current_state == "cancelled" && next_state != "cancelled" {
+        return ToolRun::Finished {
+            output: json!({
+                "ok": false,
+                "error": "instruction_already_cancelled",
+                "instruction_id": id,
+                "state": current_state,
+                "detail": "A cancelled standing instruction cannot be resumed or paused; create a new instruction from a genuine human owner turn.",
+            })
+            .to_string(),
+            is_error: true,
+        };
+    }
+    // Consistent with `tofu_channels_router::router::owner_ops`: an instruction
+    // belonging to a replaced Global Router cannot be resumed by a new router.
+    if next_state == "active" {
+        if let Some(instr_router) = doc
+            .get("routerConversationId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if instr_router != cc.storage.conversation_id {
+                return ToolRun::Finished {
+                    output: json!({
+                        "ok": false,
+                        "error": "authority_replaced_router",
+                        "instruction_id": id,
+                        "detail": "Cannot resume a standing instruction belonging to an earlier Global Router.",
+                    })
+                    .to_string(),
+                    is_error: true,
+                };
+            }
+        }
+    }
     doc["owner"] = json!(owner);
     doc["state"] = json!(next_state);
     doc["status"] = json!(next_state);
@@ -666,3 +1026,7 @@ pub(in crate::engine::tools) fn tool_owner_settings(
 }
 
 // ── Channel tools (`channels.v1` canonical keys & C7/C11 policies) ───────────
+
+#[cfg(test)]
+#[path = "w3a_tests.rs"]
+mod w3a_tests;

@@ -17,7 +17,9 @@
 //! - immediate zero-error exit when a planned drain begins;
 //! - immediate wakeup of all suspended pollers as soon as readiness returns.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
@@ -75,6 +77,7 @@ struct Inner {
     transitions: u64,
     window_suppressed: u64,
     total_suppressed: u64,
+    probe_in_flight: bool,
 }
 
 /// Shared event-driven readiness and drain fence for sync and async background
@@ -83,6 +86,7 @@ pub struct StorageReadinessFence {
     inner: Mutex<Inner>,
     cv: Condvar,
     watch_tx: watch::Sender<StorageReadinessState>,
+    recovery_monitor_attached: AtomicBool,
 }
 
 impl Default for StorageReadinessFence {
@@ -101,10 +105,91 @@ impl StorageReadinessFence {
                 transitions: 0,
                 window_suppressed: 0,
                 total_suppressed: 0,
+                probe_in_flight: false,
             }),
             cv: Condvar::new(),
             watch_tx,
+            recovery_monitor_attached: AtomicBool::new(false),
         }
+    }
+
+    /// Subscribe to state transitions (`Ready` / `Reconnecting` / `Draining`).
+    pub fn subscribe(&self) -> watch::Receiver<StorageReadinessState> {
+        self.watch_tx.subscribe()
+    }
+
+    /// Returns `true` when an external recovery monitor is driving `mark_ready`.
+    pub fn has_recovery_monitor(&self) -> bool {
+        self.recovery_monitor_attached.load(Ordering::Acquire)
+    }
+
+    /// Spawn an event-driven async recovery monitor that sleeps with zero CPU
+    /// while `Ready`, wakes immediately upon `Reconnecting`, probes storage via
+    /// `probe` using the storage client's canonical `availability_delay`
+    /// backoff (without sitting behind `wait_until_ready()`), calls
+    /// [`Self::mark_ready`] as soon as storage reports ready, and exits
+    /// immediately on [`Self::begin_drain`].
+    pub fn spawn_recovery_monitor<F>(self: &Arc<Self>, probe: F) -> tokio::task::JoinHandle<()>
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.recovery_monitor_attached
+            .store(true, Ordering::Release);
+        let fence = Arc::clone(self);
+        let probe = Arc::new(probe);
+        tokio::spawn(async move {
+            let mut rx = fence.subscribe();
+            loop {
+                let current = rx.borrow_and_update().clone();
+                match current {
+                    StorageReadinessState::Draining { .. } => return,
+                    StorageReadinessState::Ready => {
+                        if rx.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                    StorageReadinessState::Reconnecting { .. } => {
+                        let mut attempt: u32 = 0;
+                        loop {
+                            if fence.is_draining() {
+                                return;
+                            }
+                            if matches!(fence.state(), StorageReadinessState::Ready) {
+                                break;
+                            }
+                            let probe_fn = Arc::clone(&probe);
+                            let ready = tokio::task::spawn_blocking(move || probe_fn())
+                                .await
+                                .unwrap_or(false);
+                            if ready {
+                                fence.mark_ready();
+                                break;
+                            }
+                            if fence.is_draining() {
+                                return;
+                            }
+                            let delay =
+                                tofu_storage_client::policy::availability_delay(attempt, None);
+                            attempt = attempt.saturating_add(1);
+                            tokio::select! {
+                                biased;
+                                changed = rx.changed() => {
+                                    if changed.is_err() {
+                                        return;
+                                    }
+                                    match *rx.borrow_and_update() {
+                                        StorageReadinessState::Draining { .. } => return,
+                                        StorageReadinessState::Ready => break,
+                                        StorageReadinessState::Reconnecting { .. } => {}
+                                    }
+                                }
+                                _ = tokio::time::sleep(Duration::from_secs_f64(delay)) => {}
+                            }
+                        }
+                    }
+                }
+            }
+        })
     }
 
     pub fn shared() -> Arc<Self> {
@@ -164,14 +249,17 @@ impl StorageReadinessFence {
             }
             StorageReadinessState::Reconnecting { generation, .. } => {
                 let generation = *generation;
+                guard.probe_in_flight = false;
                 guard.window_suppressed = guard.window_suppressed.saturating_add(1);
                 guard.total_suppressed = guard.total_suppressed.saturating_add(1);
+                self.cv.notify_one();
                 Some(TransientFailureAction::WaitSilently { generation })
             }
             StorageReadinessState::Ready => {
                 guard.generation = guard.generation.saturating_add(1);
                 guard.transitions = guard.transitions.saturating_add(1);
                 guard.window_suppressed = 0;
+                guard.probe_in_flight = false;
                 let generation = guard.generation;
                 let next = StorageReadinessState::Reconnecting {
                     reason: message.to_owned(),
@@ -196,6 +284,7 @@ impl StorageReadinessFence {
             StorageReadinessState::Reconnecting { .. } => {
                 let suppressed = guard.window_suppressed;
                 guard.window_suppressed = 0;
+                guard.probe_in_flight = false;
                 guard.state = StorageReadinessState::Ready;
                 let _ = self.watch_tx.send_replace(StorageReadinessState::Ready);
                 self.cv.notify_all();
@@ -215,9 +304,76 @@ impl StorageReadinessFence {
         let next = StorageReadinessState::Draining {
             reason: reason.into(),
         };
+        guard.probe_in_flight = false;
         guard.state = next.clone();
         let _ = self.watch_tx.send_replace(next);
         self.cv.notify_all();
+    }
+
+    /// Release the standalone reconnect probe slot when a probe finishes with a
+    /// non-transient outcome (never needed if [`Self::mark_ready`] or
+    /// [`Self::report_transient_failure`] already cleared it).
+    pub fn release_reconnect_probe(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.probe_in_flight {
+            guard.probe_in_flight = false;
+            self.cv.notify_one();
+        }
+    }
+
+    /// Block until `Ready` or `Draining`. When no external recovery monitor is
+    /// attached (`!has_recovery_monitor()`), elects at most ONE caller per
+    /// reconnect window to wake after the storage client's canonical
+    /// `availability_delay(attempt, None)` and attempt a recovery probe so
+    /// standalone callers never deadlock in `Reconnecting`.
+    pub fn wait_until_ready_or_probe(&self, attempt: u32) -> FenceDecision {
+        if self.has_recovery_monitor() {
+            return self.wait_until_ready();
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match guard.state {
+                StorageReadinessState::Ready => return FenceDecision::Ready,
+                StorageReadinessState::Draining { .. } => return FenceDecision::Draining,
+                StorageReadinessState::Reconnecting { .. } => {
+                    if guard.probe_in_flight {
+                        guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    let delay = Duration::from_secs_f64(
+                        tofu_storage_client::policy::availability_delay(attempt, None),
+                    );
+                    let deadline = Instant::now() + delay;
+                    guard.probe_in_flight = true;
+                    loop {
+                        match guard.state {
+                            StorageReadinessState::Ready => {
+                                guard.probe_in_flight = false;
+                                return FenceDecision::Ready;
+                            }
+                            StorageReadinessState::Draining { .. } => {
+                                guard.probe_in_flight = false;
+                                return FenceDecision::Draining;
+                            }
+                            StorageReadinessState::Reconnecting { .. } => {}
+                        }
+                        let now = Instant::now();
+                        if now >= deadline {
+                            // Caller holds the single `probe_in_flight` slot and
+                            // will invoke `mark_ready`, `report_transient_failure`,
+                            // or `release_reconnect_probe`.
+                            return FenceDecision::Ready;
+                        }
+                        let remaining = deadline.saturating_duration_since(now);
+                        let (next, _) = self
+                            .cv
+                            .wait_timeout(guard, remaining)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next;
+                    }
+                }
+            }
+        }
     }
 
     /// Block the current OS thread until the fence is `Ready` or `Draining`.
@@ -490,5 +646,56 @@ mod tests {
             |_, _| panic!("must not enter reconnect on conflict"),
         );
         assert_eq!(err, Err(("database_conflict", "CAS mismatch")));
+    }
+
+    #[tokio::test]
+    async fn recovery_monitor_breaks_reconnecting_deadlock_and_exits_on_drain() {
+        let fence = StorageReadinessFence::shared();
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let probes_for_monitor = Arc::clone(&probe_calls);
+        let monitor = fence.spawn_recovery_monitor(move || {
+            let n = probes_for_monitor.fetch_add(1, Ordering::SeqCst);
+            // Fail first probe, succeed on second.
+            n >= 1
+        });
+        assert!(fence.has_recovery_monitor());
+
+        let waiter_fence = Arc::clone(&fence);
+        let _ = fence.report_transient_failure(
+            "database_unavailable",
+            "storage.v2 authority is unavailable",
+        );
+        let decision = tokio::time::timeout(
+            Duration::from_secs(5),
+            waiter_fence.wait_until_ready_async(),
+        )
+        .await
+        .expect("recovery monitor must unblock Reconnecting without deadlock");
+        assert_eq!(decision, FenceDecision::Ready);
+        assert!(probe_calls.load(Ordering::SeqCst) >= 2);
+
+        fence.begin_drain("shutdown_test");
+        tokio::time::timeout(Duration::from_secs(2), monitor)
+            .await
+            .expect("recovery monitor must exit immediately on begin_drain")
+            .expect("monitor task clean exit");
+    }
+
+    #[test]
+    fn standalone_wait_until_ready_or_probe_elects_single_probe_without_deadlock() {
+        let fence = StorageReadinessFence::shared();
+        assert!(!fence.has_recovery_monitor());
+        let _ = fence.report_transient_failure(
+            "database_unavailable",
+            "storage.v2 authority is unavailable",
+        );
+        let decision = fence.wait_until_ready_or_probe(0);
+        assert_eq!(
+            decision,
+            FenceDecision::Ready,
+            "without an attached monitor, wait_until_ready_or_probe must allow a probe"
+        );
+        fence.mark_ready();
+        assert_eq!(fence.state(), StorageReadinessState::Ready);
     }
 }

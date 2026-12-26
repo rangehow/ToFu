@@ -574,6 +574,7 @@ fn normalize_sidecar_blocks(projection: &mut Obj) -> OpResult<HashSet<String>> {
         ("origin", "origin"),
         ("contextSnapshot", "turn-context"),
         ("compaction", "compaction"),
+        ("sessionBoundary", "session-boundary"),
         ("imageGeneration", "image-generation"),
         ("proposedPlan", "proposed-plan"),
         ("planExecution", "plan-execution"),

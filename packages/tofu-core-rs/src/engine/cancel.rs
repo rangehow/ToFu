@@ -55,7 +55,8 @@ impl CancelToken {
         if self.inner.cancelled.swap(true, Ordering::SeqCst) {
             return false;
         }
-        *slot = Some(reason.to_string());
+        let effective_reason = self.elapsed_deadline().unwrap_or(reason);
+        *slot = Some(effective_reason.to_string());
         drop(slot);
         let callbacks: Vec<CancelHook> = {
             let mut hooks = self.inner.hooks.lock().unwrap_or_else(|e| e.into_inner());
@@ -72,7 +73,7 @@ impl CancelToken {
     /// Dropping the returned guard unregisters the callback cleanly.
     pub fn on_cancel(&self, hook: impl FnOnce() + Send + 'static) -> CancelGuard {
         let mut hooks = self.inner.hooks.lock().unwrap_or_else(|e| e.into_inner());
-        if self.inner.cancelled.load(Ordering::SeqCst) {
+        if self.is_cancelled() {
             drop(hooks);
             hook();
             return CancelGuard {
@@ -139,6 +140,18 @@ mod tests {
             Some("execution_deadline_exceeded")
         );
         assert!(token.cancel("execution_deadline_exceeded"));
+    }
+
+    #[test]
+    fn racing_cancel_after_elapsed_deadline_preserves_deadline_reason() {
+        let token = CancelToken::new();
+        token.set_deadline(Instant::now(), "execution_deadline_exceeded");
+        assert!(token.is_cancelled());
+        assert!(token.cancel("user_abort"));
+        assert_eq!(
+            token.reason().as_deref(),
+            Some("execution_deadline_exceeded")
+        );
     }
 
     #[test]

@@ -64,6 +64,16 @@ pub struct FernetKey {
     encryption_key: [u8; 16],
 }
 
+impl Drop for FernetKey {
+    fn drop(&mut self) {
+        self.signing_key.fill(0);
+        self.encryption_key.fill(0);
+        std::hint::black_box(&self.signing_key);
+        std::hint::black_box(&self.encryption_key);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl std::fmt::Debug for FernetKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("FernetKey([REDACTED])")

@@ -83,6 +83,33 @@ export function createConversationsEndpoints(ports: EndpointPorts) {
       post(`/api/v4/conversations/${encodeURIComponent(convId)}/clone`,
            { conversationId, title },
            { headers: { 'Idempotency-Key': newIdempotencyKey() } }),
+    clearSession: (
+      convId: string,
+      payload?: { mode?: 'handoff' | 'blank'; prunePendingQueue?: boolean; dryRun?: boolean },
+    ) => post<{
+      conversationId: string;
+      dryRun: boolean;
+      mode: 'handoff' | 'blank';
+      epoch: number;
+      floorOrdinal: number;
+      archivedTurnCount: number;
+      boundaryTurnId?: string;
+      clearedQueueCount?: number;
+      busy?: boolean;
+      alreadyClear?: boolean;
+      preserved: {
+        openTasks: number;
+        activeWorkers: number;
+        openQuestions: number;
+        deliverables: number;
+        pendingQueue?: number;
+      };
+      turn?: unknown;
+    }>(
+      `/api/v4/conversations/${encodeURIComponent(convId)}/clear-session`,
+      payload || {},
+      payload?.dryRun ? {} : { headers: { 'Idempotency-Key': newIdempotencyKey() } },
+    ),
     // Complete Markdown transcript. Answers `text/markdown`, so it parses as
     // text rather than the JSON envelope; the clone command is bounded and a
     // conversation too large to copy still has to be downloadable as a record.

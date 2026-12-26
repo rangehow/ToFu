@@ -511,6 +511,20 @@ pub(super) async fn handle_sync_snapshot(
         Some(Value::Array(arr)) => arr,
         _ => Vec::new(),
     };
+    let mut attempts = match obj.remove("attempts") {
+        Some(Value::Array(arr)) => arr,
+        _ => Vec::new(),
+    };
+    let mut turn_window = match obj.remove("turnWindow") {
+        Some(Value::Object(window)) => Some(window),
+        _ => None,
+    };
+    let session_boundary = session_clear::apply_sync_session_boundary_floor(
+        obj.get("settings"),
+        &mut turns,
+        &mut attempts,
+        &mut turn_window,
+    );
     crate::routes::swarm::hydrate_turns_swarm_snapshots(routes, principal, user_id, &mut turns)
         .await;
     for turn in &mut turns {
@@ -594,13 +608,7 @@ pub(super) async fn handle_sync_snapshot(
             provider_replay == "none",
         );
     }
-    env.insert(
-        "attempts".to_owned(),
-        Value::Array(match obj.remove("attempts") {
-            Some(Value::Array(arr)) => arr,
-            _ => Vec::new(),
-        }),
-    );
+    env.insert("attempts".to_owned(), Value::Array(attempts));
     env.insert(
         "queueItems".to_owned(),
         Value::Array(match obj.remove("queueItems") {
@@ -612,8 +620,11 @@ pub(super) async fn handle_sync_snapshot(
     if let Some(Value::Object(phase)) = obj.remove("activeAttemptPhase") {
         env.insert("activeAttemptPhase".to_owned(), Value::Object(phase));
     }
-    if let Some(Value::Object(window)) = obj.remove("turnWindow") {
+    if let Some(window) = turn_window {
         env.insert("turnWindow".to_owned(), Value::Object(window));
+    }
+    if let Some(boundary) = session_boundary {
+        env.insert("sessionBoundary".to_owned(), boundary.to_public_json());
     }
     if include_artifact_hint {
         if let Some(Value::Bool(has_art)) = obj.get("hasArtifacts") {

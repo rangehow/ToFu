@@ -243,23 +243,12 @@ pub fn os_error_name(error: &std::io::Error) -> &'static str {
     }
 }
 
-/// `os.strerror(errno)`.
-#[cfg(unix)]
+/// `os.strerror(errno)` using thread-safe `std::io::Error::from_raw_os_error`.
 pub fn strerror(error: &std::io::Error) -> String {
     match error.raw_os_error() {
-        Some(code) => {
-            // SAFETY: strerror returns a pointer to a static, NUL-terminated message.
-            let text = unsafe { std::ffi::CStr::from_ptr(libc::strerror(code)) };
-            text.to_string_lossy().into_owned()
-        }
+        Some(code) => std::io::Error::from_raw_os_error(code).to_string(),
         None => error.to_string(),
     }
-}
-
-/// OS error description on non-Unix targets where `raw_os_error()` is not a POSIX errno.
-#[cfg(not(unix))]
-pub fn strerror(error: &std::io::Error) -> String {
-    error.to_string()
 }
 
 #[cfg(test)]
@@ -287,5 +276,33 @@ mod tests {
         );
         assert!(shlex_split("'open").is_err());
         assert_eq!(split_whitespace("  a  b "), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn strerror_is_thread_safe_and_formats_os_and_custom_errors() {
+        let custom = std::io::Error::other("custom failure");
+        assert_eq!(strerror(&custom), "custom failure");
+
+        #[cfg(unix)]
+        {
+            let handles: Vec<_> = (0..8)
+                .map(|idx| {
+                    std::thread::spawn(move || {
+                        let code = if idx % 2 == 0 {
+                            libc::ENOENT
+                        } else {
+                            libc::EACCES
+                        };
+                        let err = std::io::Error::from_raw_os_error(code);
+                        let msg = strerror(&err);
+                        assert!(!msg.is_empty());
+                        assert_eq!(msg, std::io::Error::from_raw_os_error(code).to_string());
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().expect("strerror thread joined");
+            }
+        }
     }
 }

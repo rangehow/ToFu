@@ -53,6 +53,76 @@ fn builtin_action(id: &str) -> Value {
         .clone()
 }
 
+#[test]
+fn takeover_distinguishes_cancelled_reads_from_unresolved_writes() {
+    let mut run = json!({
+        "status":"cancelling", "cancelCommand":{"id":"stop"}, "cancelReason":"owner",
+        "fence":{"jobId":"j","workerId":"old","token":1},
+        "snapshot":{"steps":[{"id":"a","action":"task.show_time"}]},
+        "actions":{"task.show_time":builtin_action("task.show_time")},
+        "steps":{"a":{"status":"dispatching","effectKey":"stable","attempts":1}}
+    });
+    let takeover = |run: &Value| {
+        bind_fence_op(&json!({"now":22.0,"run":run,
+        "fence":{"jobId":"j","workerId":"new","token":2}}))
+        .unwrap()
+    };
+    for status in ["dispatching", "reconciliation_required"] {
+        run["steps"]["a"]["status"] = json!(status);
+        let next = takeover(&run);
+        assert_eq!(next["status"], "cancelled");
+        assert_eq!(next["steps"]["a"]["status"], "cancelled");
+        assert_eq!(next["completedAt"], 22.0);
+        assert_eq!(next["cancelCommand"], run["cancelCommand"]);
+        assert_eq!(next["steps"]["a"]["effectKey"], "stable");
+    }
+    run["steps"]["a"]["status"] = json!("dispatching");
+    let mut external = run.clone();
+    external["snapshot"]["steps"][0]["action"] = json!("demo.notify");
+    external["actions"]["demo.notify"] = custom_write_action();
+    assert_eq!(takeover(&external)["status"], "cancelling");
+    external["actions"]["demo.notify"]["recovery"] = json!("replay");
+    assert_eq!(
+        takeover(&external)["steps"]["a"]["status"],
+        "reconciliation_required"
+    );
+    run["status"] = json!("running");
+    run["cancelCommand"] = Value::Null;
+    let resumed = takeover(&run);
+    assert_eq!(resumed["steps"]["a"]["status"], "pending");
+    assert_eq!(resumed["steps"]["a"]["attempts"], 1);
+    external["status"] = json!("running");
+    external["cancelCommand"] = Value::Null;
+    assert_eq!(takeover(&external)["status"], "reconciliation_required");
+}
+
+#[test]
+fn action_template_checks_literals_alongside_references() {
+    use tofu_business_domains::automations::definitions_and_events::validate_action_template;
+    let doc = builtin_action("condition.evaluate");
+    let mut args =
+        json!({"input":{"$source":{"from":"steps/show","pointer":"/timezone"}},"condition":false});
+    validate_action_template(&doc, &args, "gate").unwrap();
+    args["condition"] = json!("not code");
+    assert!(validate_action_template(&doc, &args, "gate").is_err());
+    args["input"] = json!(0);
+    args["condition"] = json!(true);
+    validate_action_template(&doc, &args, "gate").unwrap();
+}
+
+#[test]
+fn comparison_values_cannot_hide_nested_dependencies() {
+    let args = json!({"source":{"from":"event","pointer":""},"operator":"eq",
+        "value":{"$source":{"from":"steps/other","pointer":"/passed"}}});
+    let mut sources = Vec::new();
+    tofu_business_domains::automations::definitions_and_events::collect_sources(
+        &args,
+        &mut sources,
+    )
+    .unwrap();
+    assert_eq!(sources, vec![&args["source"], &args["value"]["$source"]]);
+}
+
 fn custom_write_action() -> Value {
     json!({
         "id": "demo.notify",
@@ -1199,4 +1269,141 @@ fn approval_authorization_fences_step_transitions_cancel_and_repo_invariants() {
         .expect("run view");
     assert_eq!(rview["status"], json!("succeeded"));
     assert_eq!(rview["revision"], json!(3));
+}
+
+#[test]
+fn approval_canonical_digest_top_level_source_and_grant_principal_hardening() {
+    let show_time = builtin_action("task.show_time");
+
+    // 1. Float representation mismatch (`0.00001` vs `1e-05`) MUST NOT wedge approval dispatch.
+    let action_doc = json!({
+        "id": "demo.tune",
+        "version": 1,
+        "effect": "write",
+        "recovery": "reconcile",
+        "requiredScopes": ["demo:write"],
+        "input": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["lr"],
+            "properties": {"lr": {"type": "number"}}
+        },
+        "output": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {}
+        }
+    });
+    let args = json!({"lr": 0.00001});
+    let run = json!({
+        "status": "waiting_permission",
+        "deadlineAt": 9_999_999_999.0,
+        "snapshot": {
+            "policy": {"permissionMode": "manual"},
+            "steps": [{"id": "s1", "action": "demo.tune"}]
+        },
+        "actions": {"demo.tune": action_doc},
+        "steps": {
+            "s1": {
+                "status": "waiting_permission",
+                "arguments": args,
+                "effectKey": "eff-1"
+            }
+        }
+    });
+    let approved = prepare_approval_op(&json!({
+        "run": run,
+        "actor_subject_id": "user:1",
+        "actor_scopes": ["demo:write"],
+        "payload": {
+            "request_id": "req-1",
+            "step_id": "s1",
+            "now_ms": 1_000_000,
+            "actor_principal": {"kind": "user"},
+            // Non-canonical float syntax (1e-05 vs 0.00001) & extra whitespace.
+            "arguments_json": "{ \"lr\" : 0.00001 }",
+            "action_json": serde_json::to_string(&action_doc).unwrap()
+        }
+    }))
+    .expect("prepare approval with non-canonical float string");
+    validate_approved_dispatch_op(&json!({
+        "state": approved["steps"]["s1"],
+        "action": action_doc,
+        "arguments": args
+    }))
+    .expect("approved dispatch must validate against canonical digest");
+
+    // 2. Top-level `$source` in step.arguments cannot bypass action input schema validation.
+    let top_level_source_def = json!({
+        "schemaVersion": 1,
+        "id": "bypass-attempt",
+        "name": "Bypass Attempt",
+        "enabled": true,
+        "trigger": {"kind": "event", "event": "task.started", "scope": "human"},
+        "policy": {
+            "maxRuntimeSeconds": 60,
+            "maxModelTokens": 0,
+            "overlap": "serialize",
+            "permissionMode": "manual"
+        },
+        "steps": [{
+            "id": "s1",
+            "action": "demo.tune",
+            "after": [],
+            "arguments": {"$source": {"from": "event", "pointer": "/payload"}}
+        }]
+    });
+    let err = prepare_definition_op(&json!({
+        "value": top_level_source_def,
+        "registry_docs": {"demo.tune": action_doc}
+    }))
+    .unwrap_err();
+    assert_eq!(err.code(), Some("invalid_action_arguments"));
+
+    // 3. publication_validate_op rejects null / empty / under-scoped grant.principal.
+    let pub_def = json!({
+        "schemaVersion": 1,
+        "id": "pub-guard",
+        "name": "Pub Guard",
+        "enabled": true,
+        "trigger": {"kind": "event", "event": "task.started", "scope": "human"},
+        "policy": {
+            "maxRuntimeSeconds": 60,
+            "maxModelTokens": 0,
+            "overlap": "serialize",
+            "permissionMode": "manual"
+        },
+        "steps": [{"id": "s1", "action": "task.show_time", "after": [], "arguments": {}}]
+    });
+    let pub_prep = prepare_definition_op(&json!({
+        "value": pub_def,
+        "registry_docs": {"task.show_time": show_time}
+    }))
+    .unwrap();
+    let pub_actions = json!({"task.show_time": show_time});
+    for bad_principal in [
+        json!(null),
+        json!({}),
+        json!("user:1"),
+        json!({"kind": "user", "scopes": ["automations:read"]}),
+    ] {
+        let bad_rec = json!({
+            "definition": pub_def,
+            "compiled": {
+                "digest": pub_prep["digest"],
+                "stepOrder": pub_prep["ordered_step_ids"],
+                "actions": pub_actions,
+            },
+            "grant": {"principal": bad_principal, "approvedBy": "user:7"}
+        });
+        assert!(
+            publication_validate_op(&json!({
+                "record": bad_rec,
+                "definition_json": canonical_json_utf8(&pub_def).unwrap(),
+                "actions_json": canonical_json_utf8(&pub_actions).unwrap(),
+            }))
+            .is_err(),
+            "expected invalid_publication for principal={bad_principal}"
+        );
+    }
 }

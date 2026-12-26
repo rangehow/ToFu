@@ -442,10 +442,18 @@ fn a_live_steer_reaches_the_next_provider_request() {
         .messages
         .iter()
         .find(|message| {
-            message.role == Role::User && message.content == "please focus on the failing test"
+            message.role == Role::User
+                && message.content.contains("please focus on the failing test")
         })
         .expect("steer text in the second provider request");
-    assert_eq!(injected.content, "please focus on the failing test");
+    assert!(
+        injected.content.contains("steer_id=cmd-steer-1")
+            && injected
+                .content
+                .ends_with("\nplease focus on the failing test"),
+        "expected steer carrier with steer_id and text, got: {}",
+        injected.content
+    );
 }
 
 #[test]

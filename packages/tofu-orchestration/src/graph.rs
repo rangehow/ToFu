@@ -362,15 +362,100 @@ impl GraphNavigator {
         1 << 30
     }
 
+    fn bfs_distances_from_starts(&self) -> Vec<usize> {
+        let mut dist = vec![usize::MAX; self.idx_to_id.len()];
+        let mut queue = VecDeque::new();
+        for (idx, id) in self.idx_to_id.iter().enumerate() {
+            let is_start = self
+                .nodes
+                .get(id)
+                .and_then(Value::as_object)
+                .and_then(|o| o.get("kind"))
+                .and_then(Value::as_str)
+                == Some("start");
+            if is_start {
+                dist[idx] = 0;
+                queue.push_back(idx);
+            }
+        }
+        if queue.is_empty() {
+            for idx in 0..self.node_count {
+                if self.rev_adj[idx].is_empty() {
+                    dist[idx] = 0;
+                    queue.push_back(idx);
+                }
+            }
+        }
+        while let Some(u) = queue.pop_front() {
+            let next_d = dist[u].saturating_add(1);
+            for &v in self.fwd_of_idx(u) {
+                if dist[v] == usize::MAX {
+                    dist[v] = next_d;
+                    queue.push_back(v);
+                }
+            }
+        }
+        dist
+    }
+
+    fn can_reach_blocking_set(
+        &self,
+        start_idx: usize,
+        target_idx: usize,
+        blocked: &[bool],
+    ) -> bool {
+        let mut visited = vec![false; self.idx_to_id.len()];
+        let mut stack = vec![start_idx];
+        while let Some(u) = stack.pop() {
+            if u == target_idx {
+                return true;
+            }
+            if blocked[u] || visited[u] {
+                continue;
+            }
+            visited[u] = true;
+            for &v in self.fwd_of_idx(u) {
+                if v == target_idx || (!blocked[v] && !visited[v]) {
+                    stack.push(v);
+                }
+            }
+        }
+        false
+    }
+
     pub fn loop_parts(&self, loop_id: &str) -> (Option<String>, Option<String>) {
         let Some(&loop_idx) = self.id_to_idx.get(loop_id) else {
             return (None, None);
         };
         let successors = self.fwd_of_idx(loop_idx);
+        // Identify outer/enclosing loop headers (other `loop` control nodes strictly
+        // closer to the graph start than `loop_id`) so an inner loop's exit edge
+        // cannot bounce through an outer loop's back-edge and be misclassified as body.
+        let dists = self.bfs_distances_from_starts();
+        let my_dist = dists[loop_idx];
+        let mut blocked = vec![false; self.idx_to_id.len()];
+        blocked[loop_idx] = true;
+        for (idx, id) in self.idx_to_id.iter().enumerate() {
+            if idx == loop_idx {
+                continue;
+            }
+            let is_loop = self
+                .nodes
+                .get(id)
+                .and_then(Value::as_object)
+                .is_some_and(|o| {
+                    o.get("type").and_then(Value::as_str) == Some("control")
+                        && o.get("kind").and_then(Value::as_str) == Some("loop")
+                });
+            if is_loop && dists[idx] < my_dist {
+                blocked[idx] = true;
+            }
+        }
+
         let mut body: Option<usize> = None;
         let mut exit_node: Option<usize> = None;
         for &succ in successors {
-            if self.can_reach(&self.idx_to_id[succ], loop_id, loop_id) {
+            if self.can_reach_blocking_set(succ, loop_idx, &blocked) {
                 if body.is_none() {
                     body = Some(succ);
                 }

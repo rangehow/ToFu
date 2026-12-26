@@ -821,17 +821,26 @@ fn attended_checkpoint_usage(events: &[Value]) -> Option<TurnUsageTotals> {
 pub(super) fn attended_recovery_usage(checkpoint: &AdoptedRecoveryView) -> Option<TurnUsageTotals> {
     if let Some(guidance) = &checkpoint.guidance {
         let event = &guidance.paid_usage;
+        let cost = event["usage"]["estimated_cost_usd"]
+            .as_f64()
+            .filter(|amount| amount.is_finite() && *amount >= 0.0)?;
         let mut verified = TurnUsageTotals::default();
         verified.record_round(1, event["model"].as_str()?, "R1", &event["usage"]);
-        verified.estimated_cost_usd = event["usage"]["estimated_cost_usd"].as_f64()?;
+        verified.estimated_cost_usd = cost;
         // Preserve multi-hop projection accounting and original round metadata
         // when the durable Turn projection already encompasses the verified
-        // guidance round.
-        if checkpoint.prior_usage.rounds >= verified.rounds
-            && checkpoint.prior_usage.input_tokens >= verified.input_tokens
-            && checkpoint.prior_usage.output_tokens >= verified.output_tokens
+        // guidance round with valid finite non-negative cost and cache totals.
+        let proj = &checkpoint.prior_usage;
+        if proj.estimated_cost_usd.is_finite()
+            && proj.estimated_cost_usd >= 0.0
+            && (verified.estimated_cost_usd == 0.0 || proj.estimated_cost_usd > 0.0)
+            && proj.rounds >= verified.rounds
+            && proj.input_tokens >= verified.input_tokens
+            && proj.output_tokens >= verified.output_tokens
+            && proj.cache_read_tokens >= verified.cache_read_tokens
+            && proj.cache_write_tokens >= verified.cache_write_tokens
         {
-            return Some(checkpoint.prior_usage.clone());
+            return Some(proj.clone());
         }
         return Some(verified);
     }
@@ -841,14 +850,23 @@ pub(super) fn attended_recovery_usage(checkpoint: &AdoptedRecoveryView) -> Optio
     // (multi-hop) the verified source usage, preserving earlier-hop lineage,
     // original request timestamps, frozen cost quotes, and `lastRoundUsage`.
     let proj = &checkpoint.prior_usage;
-    let proj_matches_or_extends = if checkpoint.lineage.source_inherits_working_view {
+    let proj_cost_valid = proj.estimated_cost_usd.is_finite()
+        && proj.estimated_cost_usd >= 0.0
+        && (verified.estimated_cost_usd == 0.0 || proj.estimated_cost_usd > 0.0);
+    let proj_matches_or_extends = if !proj_cost_valid {
+        false
+    } else if checkpoint.lineage.source_inherits_working_view {
         proj.rounds >= verified.rounds
             && proj.input_tokens >= verified.input_tokens
             && proj.output_tokens >= verified.output_tokens
+            && proj.cache_read_tokens >= verified.cache_read_tokens
+            && proj.cache_write_tokens >= verified.cache_write_tokens
     } else {
         proj.rounds == verified.rounds
             && proj.input_tokens == verified.input_tokens
             && proj.output_tokens == verified.output_tokens
+            && proj.cache_read_tokens == verified.cache_read_tokens
+            && proj.cache_write_tokens == verified.cache_write_tokens
     };
     if proj_matches_or_extends {
         Some(proj.clone())
@@ -1042,6 +1060,9 @@ fn hydrate_turn_row(
     >,
     documents: &mut HashMap<(String, String), Option<String>>,
 ) -> Result<(Option<Message>, bool), String> {
+    if let Some(res) = super::session_boundary::try_hydrate(parent) {
+        return Ok(res);
+    }
     let actor = parent.get("actor").and_then(Value::as_str).unwrap_or("");
     let projection = parent["projection"].as_object();
     let content = projection
@@ -1187,13 +1208,8 @@ fn hydrate_turn_row(
     Ok((message, stop_at_fresh_boundary))
 }
 
-/// O(1) trailing-user hydration for ledger-backed turns: avoids O(N)
-/// `turn.context.read` pagination across hundreds/thousands of historical turns
-/// when the durable context ledger already holds the active history window
-/// (or on brand-new Turn 1 where `prefetched_parent` is ordinal 0).
-///
-/// Returns `Ok(None)` whenever a non-standard boundary (`plan_execution`,
-/// legacy `parentTurnId: null` at `ordinal > 0`, missing parent, or explicit
+/// O(1) trailing-user hydration for ledger-backed turns; returns `Ok(None)` when
+/// a boundary (`plan_execution`, `session_boundary`, legacy null parent, or
 /// `config.messages`) requires falling back to full [`load_initial_messages`].
 pub(super) fn load_trailing_user_messages_from_parent(
     client: &StorageV2Client,
@@ -1249,7 +1265,9 @@ pub(super) fn load_trailing_user_messages_from_parent(
             }
         };
         let actor = parent.get("actor").and_then(Value::as_str).unwrap_or("");
-        if actor == "human" && parent["kind"] == "plan_execution" {
+        if super::session_boundary::is_session_boundary_turn(&parent)
+            || (actor == "human" && parent["kind"] == "plan_execution")
+        {
             return Ok(None);
         }
         let (hydrated, stop_at_fresh_boundary) = hydrate_turn_row(
@@ -1268,7 +1286,14 @@ pub(super) fn load_trailing_user_messages_from_parent(
         }
         if matches!(actor, "assistant" | "planner") {
             let assistant_settled = hydrated.is_some()
-                || parent.get("status").and_then(Value::as_str) == Some("done")
+                || matches!(
+                    parent.get("status").and_then(Value::as_str),
+                    Some("completed" | "done")
+                )
+                || parent
+                    .pointer("/projection/controlOutcome/silent")
+                    .and_then(Value::as_bool)
+                    == Some(true)
                 || parent["projection"]["silent"].as_bool() == Some(true)
                 || parent["projection"]["toolRounds"]
                     .as_array()
@@ -1819,24 +1844,30 @@ impl super::super::provider_wire::LazyFallbackRouteResolver for StorageLazyFallb
 
     fn resolve_targets(&self, model: &str) -> Option<Vec<WireEndpointTarget>> {
         let spec = self.specs.get(model)?;
-        if let Some(cached) = self
+        // Cache unfiltered targets only on `Ok` so transient resolution errors
+        // are not frozen as permanent negative entries, and evaluate
+        // `CircuitState::Open` live on every call so cooled-down targets become
+        // available again as soon as their cooldown elapses.
+        let cached_entry = self
             .resolved_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(model)
-            .cloned()
-        {
-            return cached;
-        }
-        let resolver = StorageProviderResolver::new(
-            Arc::clone(&self.routing_store),
-            SecretKeySource::ConfigDir(self.config_dir.clone()),
-        )
-        .with_oauth_manager(Arc::clone(&self.oauth_manager));
-        let mut fb_lookup = RouteLookup::for_model(self.owner_user_id, model);
-        fb_lookup.tenant_id = self.tenant_id.clone();
-        fb_lookup.creator_id = spec.creator_id.clone();
-        let resolved = resolver.resolve_all(&fb_lookup).ok().and_then(|fb_list| {
+            .cloned();
+        let unfiltered = if let Some(cached) = cached_entry {
+            cached?
+        } else {
+            let resolver = StorageProviderResolver::new(
+                Arc::clone(&self.routing_store),
+                SecretKeySource::ConfigDir(self.config_dir.clone()),
+            )
+            .with_oauth_manager(Arc::clone(&self.oauth_manager));
+            let mut fb_lookup = RouteLookup::for_model(self.owner_user_id, model);
+            fb_lookup.tenant_id = self.tenant_id.clone();
+            fb_lookup.creator_id = spec.creator_id.clone();
+            let Ok(fb_list) = resolver.resolve_all(&fb_lookup) else {
+                return None;
+            };
             let mut fb_targets: Vec<WireEndpointTarget> = fb_list
                 .into_iter()
                 .map(|fb_resolved| {
@@ -1847,22 +1878,26 @@ impl super::super::provider_wire::LazyFallbackRouteResolver for StorageLazyFallb
                     }
                     target
                 })
-                .filter(|t| {
-                    self.circuit_breaker
-                        .state_for_target_for_owner(self.owner_user_id, t)
-                        != super::super::provider_wire::CircuitState::Open
-                })
                 .collect();
             if !self.primary_provider_id.is_empty() {
                 fb_targets.sort_by_key(|t| usize::from(t.provider_id == self.primary_provider_id));
             }
-            (!fb_targets.is_empty()).then_some(fb_targets)
-        });
-        self.resolved_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(model.to_owned(), resolved.clone());
-        resolved
+            let cached = (!fb_targets.is_empty()).then_some(fb_targets);
+            self.resolved_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(model.to_owned(), cached.clone());
+            cached?
+        };
+        let live: Vec<WireEndpointTarget> = unfiltered
+            .into_iter()
+            .filter(|t| {
+                self.circuit_breaker
+                    .state_for_target_for_owner(self.owner_user_id, t)
+                    != super::super::provider_wire::CircuitState::Open
+            })
+            .collect();
+        (!live.is_empty()).then_some(live)
     }
 }
 
@@ -2538,7 +2573,7 @@ pub(super) fn build_provider_with_routing_store_and_health(
                     .first()
                     .map(|r| r.logical_model_id.as_str())
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(model)
+                    .unwrap_or(&effective_model)
                     .to_owned();
                 let canonical_creator = resolved_list
                     .first()
@@ -2594,7 +2629,9 @@ pub(super) fn build_provider_with_routing_store_and_health(
             .and_then(Value::as_u64)
             .filter(|&n| n > 0);
         if let [route] = resolved_list.as_slice() {
-            if fallback_model.is_none_or(|fallback| fallback.is_empty() || fallback == model) {
+            if fallback_model.is_none_or(|fallback| {
+                fallback.is_empty() || fallback == effective_model.as_str() || fallback == model
+            }) {
                 let output = config_max
                     .or(route.max_output_tokens)
                     .unwrap_or(default_max_tokens);
@@ -2694,8 +2731,8 @@ pub(super) fn build_provider_with_routing_store_and_health(
                 &detail,
             );
         }
-        // Also reflect any in-memory exhausted targets for `model` into `routing_health`.
-        if let Some(primary_list) = routes.get(model) {
+        // Also reflect any in-memory exhausted targets for `effective_model` into `routing_health`.
+        if let Some(primary_list) = routes.get(&effective_model) {
             for target in primary_list {
                 if let Some((reset_ms, detail)) = ctx
                     .circuit_breaker
@@ -2754,7 +2791,9 @@ pub(super) fn build_provider_with_routing_store_and_health(
             // `model_routing.secret.get` / Fernet / OAuth refresh on Turn
             // startup while preserving exact `context.window` & circuit-breaker
             // admission semantics.
-            if let Some(fb) = fallback_model.filter(|s| !s.is_empty() && *s != model) {
+            if let Some(fb) = fallback_model
+                .filter(|s| !s.is_empty() && *s != effective_model.as_str() && *s != model)
+            {
                 if let Some(ref compiled_auth) = compiled_auth_opt {
                     if let Ok(fb_sel) = compiled_auth.resolve_compatible_model(fb, "", "") {
                         let fb_opts = tofu_model_routing::traversal::CompileOptions {
@@ -3191,8 +3230,8 @@ pub(super) fn build_provider_with_routing_store_and_health(
                         }));
                     }
                     // Record capabilities and reasoning support for explicit
-                    // `fallback_model` and primary when not already captured above.
-                    for mname in std::iter::once(model.to_owned())
+                    // `fallback_model` and effective primary when not already captured above.
+                    for mname in std::iter::once(effective_model.clone())
                         .chain(context.fallback_models.iter().cloned())
                     {
                         if let Some((_, m)) = compiled_auth
@@ -3457,64 +3496,136 @@ pub(super) fn pending_interruption_error(cause: &str) -> Value {
 }
 
 /// A job refused before engine entry still owes the browser a
-/// terminal Turn. Publish it under the worker fence before closing the job.
-pub(super) fn settle_pending_interruption(
+/// terminal Turn. Publish it under the worker fence before closing the job,
+/// deferring cleanly whenever the Turn remains live or closure cannot be
+/// acknowledged so the claim is never leaked or closed prematurely.
+pub(super) fn settle_pending_interruption_for_job(
     ctx: &ServeContext,
+    job: Option<&Value>,
     claim: &WorkerClaim,
     identity: &StorageIdentity,
     cause: &str,
-) {
+) -> super::execute_job::JobSettlement {
     let command_prefix = if cause == "user_abort" {
         "stop-pending"
     } else {
         "project-dispatch-fence"
     };
-    let result = (|| {
-        let turn = read_turn_record(
-            &ctx.client,
-            identity.owner_user_id,
-            &identity.conversation_id,
-            &identity.turn_id,
-        )?;
-        let (Some(base_revision), Some(projection)) = (
-            turn["projectionRevision"].as_u64(),
-            turn["projection"].as_object(),
-        ) else {
-            return Ok(false);
-        };
-        if turn["currentAttemptId"] != identity.attempt_id || turn["status"] != "pending" {
-            return Ok(false);
+    let turn = match read_turn_record(
+        &ctx.client,
+        identity.owner_user_id,
+        &identity.conversation_id,
+        &identity.turn_id,
+    ) {
+        Ok(turn) => turn,
+        Err(err) => {
+            eprintln!(
+                "tofu-engine serve: pending interruption of {} could not read turn: {err:?}",
+                identity.attempt_id
+            );
+            if let Some(job) = job {
+                super::integration::defer_claimed_effect(ctx, job, claim);
+                return super::execute_job::JobSettlement::Deferred;
+            }
+            return super::execute_job::JobSettlement::AlreadyReleased;
         }
-        let response = retire_attempt_interrupted(
+    };
+    let current_match = turn["currentAttemptId"] == identity.attempt_id;
+    let turn_status = turn["status"].as_str().unwrap_or("");
+    if !current_match
+        || matches!(
+            turn_status,
+            "completed" | "truncated" | "failed" | "interrupted" | "cancelled"
+        )
+    {
+        if finish_worker_job(
             &ctx.client,
-            identity,
-            base_revision,
-            projection.clone(),
-            1,
-            cause,
-            now_unix_ms(),
-            Some(claim),
-            &format!(
-                "{command_prefix}:{}:{}",
-                identity.attempt_id, claim.fencing_token
-            ),
-        )?;
-        Ok::<_, StoreError>(response["applied"] == true)
-    })();
-    match result {
-        Ok(true) => {
-            finish_worker_job(
+            &identity.task_id,
+            claim,
+            "cancelled",
+            pending_interruption_error(cause),
+        )
+        .is_some()
+        {
+            return super::execute_job::JobSettlement::Completed;
+        }
+        if let Some(job) = job {
+            super::integration::defer_claimed_effect(ctx, job, claim);
+            return super::execute_job::JobSettlement::Deferred;
+        }
+        return super::execute_job::JobSettlement::AlreadyReleased;
+    }
+    if turn_status != "pending" {
+        eprintln!(
+            "tofu-engine serve: pending interruption of {} saw live status {turn_status:?}; deferring",
+            identity.attempt_id
+        );
+        if let Some(job) = job {
+            ctx.registry.mark_deferred_attempt(&identity.attempt_id);
+            super::integration::defer_claimed_effect(ctx, job, claim);
+            return super::execute_job::JobSettlement::Deferred;
+        }
+        return super::execute_job::JobSettlement::AlreadyReleased;
+    }
+    let (Some(base_revision), Some(projection)) = (
+        turn["projectionRevision"].as_u64(),
+        turn["projection"].as_object(),
+    ) else {
+        if let Some(job) = job {
+            super::integration::defer_claimed_effect(ctx, job, claim);
+            return super::execute_job::JobSettlement::Deferred;
+        }
+        return super::execute_job::JobSettlement::AlreadyReleased;
+    };
+    let token_str = claim.fencing_token.to_string();
+    let cmd_id = super::execute_job::bounded_receipt_command_id(
+        command_prefix,
+        identity.owner_user_id,
+        format!("{command_prefix}:{}:{token_str}", identity.attempt_id),
+        &[&identity.attempt_id, &token_str],
+    );
+    match retire_attempt_interrupted(
+        &ctx.client,
+        identity,
+        base_revision,
+        projection.clone(),
+        1,
+        cause,
+        now_unix_ms(),
+        Some(claim),
+        &cmd_id,
+    ) {
+        Ok(response) if response["applied"] == true => {
+            if finish_worker_job(
                 &ctx.client,
                 &identity.task_id,
                 claim,
                 "cancelled",
                 pending_interruption_error(cause),
-            );
+            )
+            .is_some()
+            {
+                super::execute_job::JobSettlement::Completed
+            } else if let Some(job) = job {
+                super::integration::defer_claimed_effect(ctx, job, claim);
+                super::execute_job::JobSettlement::Deferred
+            } else {
+                super::execute_job::JobSettlement::AlreadyReleased
+            }
         }
-        other => eprintln!(
-            "tofu-engine serve: pending interruption of {} did not settle: {other:?}",
-            identity.attempt_id
-        ),
+        other => {
+            eprintln!(
+                "tofu-engine serve: pending interruption of {} did not settle: {other:?}",
+                identity.attempt_id
+            );
+            if let Some(job) = job {
+                ctx.registry.mark_deferred_attempt(&identity.attempt_id);
+                super::integration::defer_claimed_effect(ctx, job, claim);
+                super::execute_job::JobSettlement::Deferred
+            } else {
+                super::execute_job::JobSettlement::AlreadyReleased
+            }
+        }
     }
 }
 
@@ -3529,11 +3640,34 @@ fn retire_takeover_command_id(owner_user_id: u64, attempt_id: &str, fencing_toke
     )
 }
 
+fn is_current_worker_process(recorded: Option<&Value>, recorded_pid: Option<u32>) -> bool {
+    if recorded_pid != Some(std::process::id()) {
+        return false;
+    }
+    let Some(recorded) = recorded else {
+        return true;
+    };
+    let Some(current) = current_worker_process() else {
+        return true;
+    };
+    let matches_optional = |key: &str| match (
+        recorded.get(key).and_then(Value::as_str),
+        current.get(key).and_then(Value::as_str),
+    ) {
+        (Some(rec), Some(cur)) => rec == cur,
+        _ => true,
+    };
+    matches_optional("host")
+        && matches_optional("boot")
+        && matches_optional("pid_namespace")
+        && matches_optional("started")
+}
+
 /// Handle takeover of an already-entered `running` attempt whose owning process
 /// died (e.g., `SIGKILL` followed by lease takeover / storage epoch rotation) or
 /// whose terminal commit was transiently deferred in-process (`worker.deferred`).
-/// Fails closed if the recorded source PID is still alive and actively running
-/// the attempt.
+/// Fails closed (and defers the claim) if the recorded source process identity
+/// is still alive and actively running the attempt.
 pub(super) fn recover_crashed_running_attempt(
     ctx: &ServeContext,
     job: &Value,
@@ -3543,7 +3677,7 @@ pub(super) fn recover_crashed_running_attempt(
     conversation_id: &str,
     turn_id: &str,
     attempt_id: &str,
-) {
+) -> super::execute_job::JobSettlement {
     let config_map = attempt
         .get("config")
         .and_then(Value::as_object)
@@ -3551,33 +3685,38 @@ pub(super) fn recover_crashed_running_attempt(
         .unwrap_or_default();
     let project_dispatch = config_map.contains_key(PROJECT_DISPATCH_ADMISSION_KEY);
 
-    let recorded_pid = config_map
+    let recorded_process = config_map
         .get(WORKER_EXECUTION_CONFIG_KEY)
-        .and_then(|w| w.get("process"))
+        .and_then(|w| w.get("process"));
+    let recorded_pid = recorded_process
         .and_then(|p| p.get("pid"))
         .and_then(Value::as_u64)
         .and_then(|p| u32::try_from(p).ok());
-    let same_pid = recorded_pid == Some(std::process::id());
+    let same_pid = is_current_worker_process(recorded_process, recorded_pid);
 
-    // Fail closed if the original worker execution witness names a live PID
-    // (foreign process still running, OR the exact attempt is still live in
-    // this process's `ActiveTurnRegistry`). Missing PID is not evidence of
-    // death: a live in-process attempt must still never be retired.
-    if let Some(pid) = recorded_pid {
+    // Fail closed if the original worker execution witness names a live process
+    // (verified by full `(host, boot, pid_namespace, pid, started)` identity via
+    // `tofu_process_identity`, OR the exact attempt is still live in this
+    // process's `ActiveTurnRegistry`). Defer the claim so refusing takeover
+    // never leaks the worker lease.
+    if let Some(process) = recorded_process.filter(|_| recorded_pid.is_some()) {
         if !same_pid {
-            if let Err(err) = verify_process_dead(pid) {
+            if let Err(err) = super::super::recovery::verify_worker_process_dead(process) {
                 eprintln!(
                     "tofu-engine serve: refusing takeover of live source attempt {attempt_id}: {err}"
                 );
-                return;
+                super::integration::defer_claimed_effect(ctx, job, claim);
+                return super::execute_job::JobSettlement::Deferred;
             }
         } else if ctx.registry.has_live_attempt(attempt_id) {
             eprintln!("tofu-engine serve: refusing takeover of live same-pid attempt {attempt_id}");
-            return;
+            super::integration::defer_claimed_effect(ctx, job, claim);
+            return super::execute_job::JobSettlement::Deferred;
         }
     } else if ctx.registry.has_live_attempt(attempt_id) {
         eprintln!("tofu-engine serve: refusing takeover of live no-pid attempt {attempt_id}");
-        return;
+        super::integration::defer_claimed_effect(ctx, job, claim);
+        return super::execute_job::JobSettlement::Deferred;
     }
 
     // Same-PID re-entry (e.g. `worker.deferred` after a transient storage
@@ -3600,7 +3739,7 @@ pub(super) fn recover_crashed_running_attempt(
                     _ => "failed",
                 };
                 let err_detail = attempt_error_detail(&fresh);
-                finish_worker_job(
+                let closed = finish_worker_job(
                     &ctx.client,
                     task_id,
                     claim,
@@ -3611,6 +3750,10 @@ pub(super) fn recover_crashed_running_attempt(
                         "status": fresh_status,
                     }),
                 );
+                if closed.is_none() {
+                    super::integration::defer_claimed_effect(ctx, job, claim);
+                    return super::execute_job::JobSettlement::Deferred;
+                }
                 if let Some(worker_scope) = config_map
                     .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
                 {
@@ -3645,7 +3788,7 @@ pub(super) fn recover_crashed_running_attempt(
                     );
                 }
                 super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
-                return;
+                return super::execute_job::JobSettlement::Completed;
             }
         }
     }
@@ -3701,21 +3844,24 @@ pub(super) fn recover_crashed_running_attempt(
                     ctx.registry.mark_deferred_attempt(attempt_id);
                 }
                 super::integration::defer_claimed_effect(ctx, job, claim);
+                return super::execute_job::JobSettlement::Deferred;
+            } else if finish_worker_job(
+                &ctx.client,
+                task_id,
+                claim,
+                "failed",
+                json!({"code": err.code.as_str(), "detail": err.detail}),
+            )
+            .is_some()
+            {
+                return super::execute_job::JobSettlement::Completed;
             } else {
-                finish_worker_job(
-                    &ctx.client,
-                    task_id,
-                    claim,
-                    "failed",
-                    json!({"code": err.code.as_str(), "detail": err.detail}),
-                );
+                super::integration::defer_claimed_effect(ctx, job, claim);
+                return super::execute_job::JobSettlement::Deferred;
             }
-            return;
         }
     };
 
-    // Closing the source job serializes with Stop. The receipt reflects any
-    // cancellation committed even after the source's retirement probe.
     let retirement_code = if project_dispatch {
         PROJECT_DISPATCH_RUNTIME_UNAVAILABLE
     } else if in_process_deferred {
@@ -3723,6 +3869,75 @@ pub(super) fn recover_crashed_running_attempt(
     } else {
         "server_restart_retired"
     };
+
+    // Check claim validity and Stop cancellation BEFORE dispatching a successor,
+    // and run idempotent `dispatch_or_reconcile_restart_successor` BEFORE
+    // closing the source `worker_job` so a mid-recovery shutdown or crash can
+    // never close the source job while leaving the retired Turn stranded.
+    let claim_state = match verify_worker_claim_state(&ctx.client, task_id, claim, now_unix_ms()) {
+        Ok(state) => state,
+        Err(err) => {
+            eprintln!(
+                "tofu-engine serve: verify_worker_claim_state({task_id}) failed after retire: {}",
+                err.message
+            );
+            super::integration::defer_claimed_effect(ctx, job, claim);
+            return super::execute_job::JobSettlement::Deferred;
+        }
+    };
+    if claim_state["ok"] != true {
+        return super::execute_job::JobSettlement::AlreadyReleased;
+    }
+    if worker_cancellation_requested(&claim_state) {
+        let Some(_) = finish_worker_job(
+            &ctx.client,
+            task_id,
+            claim,
+            "cancelled",
+            json!({"code": retirement_code, "sourceAttemptId": attempt_id}),
+        ) else {
+            super::integration::defer_claimed_effect(ctx, job, claim);
+            return super::execute_job::JobSettlement::Deferred;
+        };
+        if let Some(worker_scope) =
+            config_map.get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+        {
+            super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
+                &ctx.client,
+                ctx.owner_user_id,
+                conversation_id,
+                Some(attempt_id),
+                worker_scope,
+                "cancelled",
+                "",
+                Some(retirement_code),
+                &ctx.data_root,
+                None,
+            );
+        }
+        if !ctx.shutdown.load(Ordering::SeqCst) {
+            super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
+        }
+        return super::execute_job::JobSettlement::Completed;
+    }
+
+    // Project authorization names the original physical Attempt. Only the
+    // project continuation owner can admit a successor under that grant.
+    // Bounded executions (`executionLimits`) are also excluded inside
+    // `dispatch_or_reconcile_successor_inner`. Uncapped resumed attempts
+    // survive subsequent crashes and restarts cleanly through multi-hop
+    // lineage verification — and running idempotent successor dispatch BEFORE
+    // closing the source worker_job guarantees mid-recovery shutdown never
+    // strands the retired Turn.
+    let successor_outcome = dispatch_or_reconcile_restart_successor(
+        ctx,
+        &retired.conversation_id,
+        &retired.turn_id,
+        attempt_id,
+        Some(retired.projection_revision),
+        &config_map,
+    );
+
     let Some(closed) = finish_worker_job(
         &ctx.client,
         task_id,
@@ -3730,51 +3945,36 @@ pub(super) fn recover_crashed_running_attempt(
         "cancelled",
         json!({"code": retirement_code, "sourceAttemptId": attempt_id}),
     ) else {
-        return;
+        super::integration::defer_claimed_effect(ctx, job, claim);
+        return super::execute_job::JobSettlement::Deferred;
     };
 
-    // Project authorization names the original physical Attempt. Only the
-    // project continuation owner can admit a successor under that grant.
-    // Bounded executions (`executionLimits`) are also excluded inside
-    // `dispatch_or_reconcile_successor_inner`. Uncapped resumed attempts
-    // survive subsequent crashes and restarts cleanly through multi-hop
-    // lineage verification.
-    if worker_cancellation_requested(&closed) || ctx.shutdown.load(Ordering::SeqCst) {
-        if !ctx.shutdown.load(Ordering::SeqCst) {
+    if worker_cancellation_requested(&closed) {
+        if !matches!(successor_outcome, RestartSuccessorOutcome::Live(_)) {
             if let Some(worker_scope) = config_map
                 .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
             {
-                let term = if worker_cancellation_requested(&closed) {
-                    "cancelled"
-                } else {
-                    "failed"
-                };
                 super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
                     &ctx.client,
                     ctx.owner_user_id,
                     conversation_id,
                     Some(attempt_id),
                     worker_scope,
-                    term,
+                    "cancelled",
                     "",
                     Some(retirement_code),
                     &ctx.data_root,
                     None,
                 );
             }
-            super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
+            if !ctx.shutdown.load(Ordering::SeqCst) {
+                super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
+            }
         }
-        return;
+        return super::execute_job::JobSettlement::Completed;
     }
 
-    match dispatch_or_reconcile_restart_successor(
-        ctx,
-        &retired.conversation_id,
-        &retired.turn_id,
-        attempt_id,
-        Some(retired.projection_revision),
-        &config_map,
-    ) {
+    match successor_outcome {
         RestartSuccessorOutcome::Live(successor_attempt_id) => {
             if let Some(worker_scope) = config_map
                 .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
@@ -3797,13 +3997,6 @@ pub(super) fn recover_crashed_running_attempt(
             status,
             error_detail,
         } => {
-            // A concurrent successor already reached a non-live status. Never
-            // revert it back to `running` via `record_delegated_worker_restart_handoff`
-            // and never clobber a `completed` or `interrupted` successor with a
-            // synthetic `"failed"`/`"restarted"` settlement. For `failed`,
-            // `cancelled`, or `truncated`, invoke idempotent settlement keyed on
-            // `successor_attempt_id` so an already-notified assignment is a no-op
-            // while an orphaned failure is never stranded in `running`.
             if matches!(status.as_str(), "failed" | "cancelled" | "truncated") {
                 if let Some(worker_scope) = config_map
                     .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
@@ -3827,10 +4020,14 @@ pub(super) fn recover_crashed_running_attempt(
                     );
                 }
             }
-            super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
+            if !ctx.shutdown.load(Ordering::SeqCst) {
+                super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
+            }
         }
         RestartSuccessorOutcome::AlreadySettled => {
-            super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
+            if !ctx.shutdown.load(Ordering::SeqCst) {
+                super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
+            }
         }
         RestartSuccessorOutcome::NotDispatched => {
             if let Some(worker_scope) = config_map
@@ -3849,9 +4046,12 @@ pub(super) fn recover_crashed_running_attempt(
                     None,
                 );
             }
-            super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
+            if !ctx.shutdown.load(Ordering::SeqCst) {
+                super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
+            }
         }
     }
+    super::execute_job::JobSettlement::Completed
 }
 
 const RESTART_DISPATCH_SUFFIX: &str = ":dispatch";
@@ -5567,7 +5767,7 @@ mod attended_usage_tests {
 }
 
 #[cfg(all(test, unix))]
-pub(in crate::engine::serve) mod mock_storage_tests {
+pub(in crate::engine) mod mock_storage_tests {
     use super::*;
     use std::io::BufReader;
     use std::net::{TcpListener, TcpStream};
@@ -5579,18 +5779,18 @@ pub(in crate::engine::serve) mod mock_storage_tests {
     const OWNER: u64 = 7;
 
     #[derive(Debug, Clone)]
-    pub(in crate::engine::serve) struct RecordedRequest {
-        pub(in crate::engine::serve) operation: String,
-        pub(in crate::engine::serve) command_id: Option<String>,
-        pub(in crate::engine::serve) payload: Value,
+    pub(in crate::engine) struct RecordedRequest {
+        pub(in crate::engine) operation: String,
+        pub(in crate::engine) command_id: Option<String>,
+        pub(in crate::engine) payload: Value,
     }
 
-    pub(in crate::engine::serve) enum MockReply {
+    pub(in crate::engine) enum MockReply {
         Ok(Value),
         Err(&'static str, &'static str),
     }
 
-    pub(in crate::engine::serve) struct MockStorage {
+    pub(in crate::engine) struct MockStorage {
         ctx: Option<ServeContext>,
         recorded: Arc<Mutex<Vec<RecordedRequest>>>,
         stop: Arc<AtomicBool>,
@@ -5600,7 +5800,7 @@ pub(in crate::engine::serve) mod mock_storage_tests {
     }
 
     impl MockStorage {
-        pub(in crate::engine::serve) fn start<F>(tag: &str, handler: F) -> Self
+        pub(in crate::engine) fn start<F>(tag: &str, handler: F) -> Self
         where
             F: Fn(&RecordedRequest, usize) -> MockReply + Send + Sync + 'static,
         {
@@ -5724,7 +5924,11 @@ pub(in crate::engine::serve) mod mock_storage_tests {
             self.ctx.as_ref().expect("mock ctx alive")
         }
 
-        pub(in crate::engine::serve) fn enable_owner_scoped_capability(&mut self, field: &str) {
+        pub(in crate::engine) fn client(&self) -> &StorageV2Client {
+            &self.ctx().client
+        }
+
+        pub(in crate::engine) fn enable_owner_scoped_capability(&mut self, field: &str) {
             let ctx = self.ctx.as_mut().expect("mock ctx alive");
             let mut health = json!({"ready": true});
             health[field] = json!(1);
@@ -5736,7 +5940,7 @@ pub(in crate::engine::serve) mod mock_storage_tests {
             );
         }
 
-        pub(in crate::engine::serve) fn calls(&self, operation: &str) -> Vec<RecordedRequest> {
+        pub(in crate::engine) fn calls(&self, operation: &str) -> Vec<RecordedRequest> {
             self.recorded
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -6621,1518 +6825,8 @@ pub(in crate::engine::serve) mod mock_storage_tests {
         assert!(extreme.len() <= limit);
         assert!(!extreme.bytes().any(|byte| byte.is_ascii_control()));
     }
-
-    #[test]
-    fn active_turn_registry_deferred_attempt_helpers_and_same_pid_recovery() {
-        let reg = ActiveTurnRegistry::new();
-        assert!(!reg.is_deferred_attempt("att-def-1"));
-        assert!(!reg.take_deferred_attempt("att-def-1"));
-        reg.mark_deferred_attempt("att-def-1");
-        assert!(reg.is_deferred_attempt("att-def-1"));
-        assert!(reg.take_deferred_attempt("att-def-1"));
-        assert!(!reg.is_deferred_attempt("att-def-1"));
-        assert!(!reg.take_deferred_attempt("att-def-1"));
-
-        let same_pid_attempt = json!({
-            "attemptId": "att-live",
-            "config": {
-                WORKER_EXECUTION_CONFIG_KEY: {
-                    "process": { "pid": std::process::id() }
-                }
-            }
-        });
-        let claim = WorkerClaim {
-            worker_id: "w-1".into(),
-            fencing_token: 3,
-        };
-
-        // 1. Same-PID attempt still actively registered in `ActiveTurnRegistry`:
-        //    must fail closed without issuing ANY storage retirement or job finish.
-        let live_mock = MockStorage::start("same-pid-live", |req, _| {
-            panic!(
-                "live same-PID attempt must not touch storage, got {}",
-                req.operation
-            );
-        });
-        let _live_guard = live_mock
-            .ctx()
-            .registry
-            .register(crate::engine::resident::ActiveTurnRegistration {
-                owner_user_id: 7,
-                task_id: "task-live".into(),
-                conversation_id: "conv-1".into(),
-                turn_id: "turn-1".into(),
-                attempt_id: "att-live".into(),
-                status: "running".into(),
-                cancel: CancelToken::new(),
-                pid: Some(std::process::id()),
-            })
-            .unwrap();
-        assert!(live_mock.ctx().registry.has_live_attempt("att-live"));
-        recover_crashed_running_attempt(
-            live_mock.ctx(),
-            &json!({"status": "claimed"}),
-            "task-live",
-            &claim,
-            &same_pid_attempt,
-            "conv-1",
-            "turn-1",
-            "att-live",
-        );
-
-        // 2. Same-PID deferred attempt whose terminal commit ALREADY landed in
-        //    storage (`completed`): must finish the worker job as `succeeded`
-        //    without retiring the attempt as `server_restart`.
-        let completed_job_code = Arc::new(Mutex::new(Option::<String>::None));
-        let completed_job_code_w = Arc::clone(&completed_job_code);
-        let completed_mock = MockStorage::start("same-pid-already-completed", move |req, _| {
-            match req.operation.as_str() {
-                "turn.attempt.get" => MockReply::Ok(json!({
-                    "attemptId": "att-done",
-                    "status": "completed",
-                })),
-                "worker_job.complete" => {
-                    assert_eq!(req.payload["terminal_status"], "succeeded");
-                    *completed_job_code_w.lock().unwrap() =
-                        req.payload["error"]["code"].as_str().map(str::to_owned);
-                    MockReply::Ok(json!({"ok": true, "job": {"status": "succeeded"}}))
-                }
-                "queue.list" | "queue.dequeue" => MockReply::Ok(json!([])),
-                other => panic!("unexpected op during already-terminal deferred recovery: {other}"),
-            }
-        });
-        completed_mock
-            .ctx()
-            .registry
-            .mark_deferred_attempt("att-done");
-        recover_crashed_running_attempt(
-            completed_mock.ctx(),
-            &json!({"status": "suspended"}),
-            "task-done",
-            &claim,
-            &json!({
-                "attemptId": "att-done",
-                "config": {
-                    WORKER_EXECUTION_CONFIG_KEY: {
-                        "process": { "pid": std::process::id() }
-                    }
-                }
-            }),
-            "conv-1",
-            "turn-1",
-            "att-done",
-        );
-        assert_eq!(
-            completed_job_code.lock().unwrap().as_deref(),
-            Some("deferred_attempt_already_terminal")
-        );
-        assert!(
-            !completed_mock
-                .ctx()
-                .registry
-                .is_deferred_attempt("att-done"),
-            "deferred flag must be consumed on recovery"
-        );
-
-        // 3. Same-PID deferred attempt still `running` in storage: must retire
-        //    with `cause: "deferred_terminal_recovery"` (NEVER `server_restart`)
-        //    and close the job with `deferred_terminal_recovery_retired`.
-        let saw_cause = Arc::new(Mutex::new(Option::<String>::None));
-        let saw_job_code = Arc::new(Mutex::new(Option::<String>::None));
-        let saw_cause_w = Arc::clone(&saw_cause);
-        let saw_job_code_w = Arc::clone(&saw_job_code);
-        let deferred_running_mock =
-            MockStorage::start("same-pid-deferred-running", move |req, _| {
-                match req.operation.as_str() {
-                    "turn.attempt.get" => MockReply::Ok(json!({
-                        "attemptId": "att-def",
-                        "conversationId": "conv-1",
-                        "turnId": "turn-1",
-                        "taskId": "task-def",
-                        "status": "running",
-                    })),
-                    "turn.get" => MockReply::Ok(json!({
-                        "turnId": "turn-1",
-                        "currentAttemptId": "att-def",
-                        "projectionRevision": 2,
-                        "projection": {},
-                        "settlement": {"outcome": "interrupted", "resumeOptions": []},
-                    })),
-                    "worker_job.claim_state" => MockReply::Ok(json!({"ok": true})),
-                    "event.list" => MockReply::Ok(json!([])),
-                    "turn.event.record" => {
-                        let cause = req.payload["settlement"]["cause"]
-                            .as_str()
-                            .unwrap_or("")
-                            .to_owned();
-                        *saw_cause_w.lock().unwrap() = Some(cause);
-                        MockReply::Ok(json!({"applied": true}))
-                    }
-                    "turn.resume.plan.read" => MockReply::Ok(json!({
-                        "status": "source_pinned",
-                        "conversationId": "conv-1",
-                        "turnId": "turn-1",
-                        "attemptId": "att-def",
-                        "projectionRevision": 2,
-                        "sourceStatus": "interrupted",
-                    })),
-                    "worker_job.complete" => {
-                        let code = req.payload["error"]["code"]
-                            .as_str()
-                            .unwrap_or("")
-                            .to_owned();
-                        *saw_job_code_w.lock().unwrap() = Some(code);
-                        MockReply::Ok(json!({"ok": true, "job": {"status": "cancelled"}}))
-                    }
-                    "queue.list" | "queue.dequeue" | "compaction_archive.list" => {
-                        MockReply::Ok(json!([]))
-                    }
-                    _other => MockReply::Err("not_found", "unexpected storage op"),
-                }
-            });
-        deferred_running_mock
-            .ctx()
-            .registry
-            .mark_deferred_attempt("att-def");
-        recover_crashed_running_attempt(
-            deferred_running_mock.ctx(),
-            &json!({"status": "suspended"}),
-            "task-def",
-            &claim,
-            &json!({
-                "attemptId": "att-def",
-                "config": {
-                    WORKER_EXECUTION_CONFIG_KEY: {
-                        "process": { "pid": std::process::id() }
-                    }
-                }
-            }),
-            "conv-1",
-            "turn-1",
-            "att-def",
-        );
-        assert_eq!(
-            saw_cause.lock().unwrap().as_deref(),
-            Some("deferred_terminal_recovery"),
-            "same-PID deferred attempt must never stamp phantom server_restart"
-        );
-        assert_eq!(
-            saw_job_code.lock().unwrap().as_deref(),
-            Some("deferred_terminal_recovery_retired")
-        );
-    }
-
-    #[test]
-    fn recover_crashed_running_attempt_refuses_missing_pid_live_registry_attempt() {
-        // 缺PID + suspended + attempt running, but attempt is still live in this
-        // process registry: real in-flight must NOT be prematurely retired.
-        let touched = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let touched_w = Arc::clone(&touched);
-        let mock = MockStorage::start("no-pid-live-registry", move |_req, _| {
-            touched_w.store(true, Ordering::SeqCst);
-            MockReply::Err(
-                "unexpected",
-                "live missing-PID attempt must not touch storage",
-            )
-        });
-        let _live_guard = mock
-            .ctx()
-            .registry
-            .register(crate::engine::resident::ActiveTurnRegistration {
-                owner_user_id: 7,
-                task_id: "task-nopid-live".into(),
-                conversation_id: "conv-1".into(),
-                turn_id: "turn-1".into(),
-                attempt_id: "att-nopid-live".into(),
-                status: "running".into(),
-                cancel: CancelToken::new(),
-                pid: Some(std::process::id()),
-            })
-            .unwrap();
-        assert!(mock.ctx().registry.has_live_attempt("att-nopid-live"));
-        recover_crashed_running_attempt(
-            mock.ctx(),
-            &json!({"status": "suspended"}),
-            "task-nopid-live",
-            &WorkerClaim {
-                worker_id: "w-1".into(),
-                fencing_token: 3,
-            },
-            &json!({
-                "attemptId": "att-nopid-live",
-                "status": "running",
-                "config": {}
-            }),
-            "conv-1",
-            "turn-1",
-            "att-nopid-live",
-        );
-        assert!(
-            !touched.load(Ordering::SeqCst),
-            "real in-flight missing-PID attempt must not be prematurely retired"
-        );
-    }
-
-    #[test]
-    fn recover_crashed_running_attempt_recovers_missing_pid_suspended_orphan_without_live_registry()
-    {
-        // 缺PID + suspended + attempt running, no live registry, valid claim:
-        // dead/orphaned attempt can be recovered (no in-process liveness proof).
-        let saw_cause = Arc::new(Mutex::new(Option::<String>::None));
-        let saw_job_code = Arc::new(Mutex::new(Option::<String>::None));
-        let saw_cause_w = Arc::clone(&saw_cause);
-        let saw_job_code_w = Arc::clone(&saw_job_code);
-        let mock = MockStorage::start("no-pid-orphan-recover", move |req, _| {
-            match req.operation.as_str() {
-                "turn.attempt.get" => MockReply::Ok(json!({
-                    "attemptId": "att-orphan",
-                    "conversationId": "conv-1",
-                    "turnId": "turn-1",
-                    "taskId": "task-orphan",
-                    "status": "running",
-                })),
-                "turn.get" => MockReply::Ok(json!({
-                    "turnId": "turn-1",
-                    "currentAttemptId": "att-orphan",
-                    "projectionRevision": 2,
-                    "projection": {},
-                    "settlement": {"outcome": "interrupted", "resumeOptions": []},
-                })),
-                "worker_job.claim_state" => MockReply::Ok(json!({"ok": true})),
-                "event.list" => MockReply::Ok(json!([])),
-                "turn.event.record" => {
-                    let cause = req.payload["settlement"]["cause"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_owned();
-                    *saw_cause_w.lock().unwrap() = Some(cause);
-                    MockReply::Ok(json!({"applied": true}))
-                }
-                "turn.resume.plan.read" => MockReply::Ok(json!({
-                    "status": "source_pinned",
-                    "conversationId": "conv-1",
-                    "turnId": "turn-1",
-                    "attemptId": "att-orphan",
-                    "projectionRevision": 2,
-                    "sourceStatus": "interrupted",
-                })),
-                "worker_job.complete" => {
-                    let code = req.payload["error"]["code"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_owned();
-                    *saw_job_code_w.lock().unwrap() = Some(code);
-                    MockReply::Ok(json!({"ok": true, "job": {"status": "cancelled"}}))
-                }
-                "queue.list" | "queue.dequeue" | "compaction_archive.list" => {
-                    MockReply::Ok(json!([]))
-                }
-                _other => MockReply::Err("not_found", "unexpected storage op"),
-            }
-        });
-        recover_crashed_running_attempt(
-            mock.ctx(),
-            &json!({"status": "suspended"}),
-            "task-orphan",
-            &WorkerClaim {
-                worker_id: "w-1".into(),
-                fencing_token: 3,
-            },
-            &json!({
-                "attemptId": "att-orphan",
-                "status": "running",
-                "config": {}
-            }),
-            "conv-1",
-            "turn-1",
-            "att-orphan",
-        );
-        assert_eq!(
-            saw_cause.lock().unwrap().as_deref(),
-            Some("deferred_terminal_recovery"),
-            "suspended no-PID orphan should recover via deferred_terminal_recovery, not server_restart"
-        );
-        assert_eq!(
-            saw_job_code.lock().unwrap().as_deref(),
-            Some("deferred_terminal_recovery_retired")
-        );
-    }
-
-    #[test]
-    fn recover_crashed_running_attempt_storage_fault_does_not_replay_or_fake_success() {
-        // 缺PID + claimed (not suspended) + attempt running, no live registry, valid claim.
-        // Storage fault during retirement: no side-effect replay, no fake success.
-        // Re-read shows attempt already terminal => close job as failed with storage error.
-        let attempt_gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let attempt_gets_w = Arc::clone(&attempt_gets);
-        let saw_job_code = Arc::new(Mutex::new(Option::<String>::None));
-        let saw_job_status = Arc::new(Mutex::new(Option::<String>::None));
-        let saw_job_code_w = Arc::clone(&saw_job_code);
-        let saw_job_status_w = Arc::clone(&saw_job_status);
-        let event_record_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let event_record_calls_w = Arc::clone(&event_record_calls);
-        let mock = MockStorage::start("no-pid-storage-fault", move |req, _| {
-            match req.operation.as_str() {
-                "turn.attempt.get" => {
-                    let n = attempt_gets_w.fetch_add(1, Ordering::SeqCst);
-                    let status = if n == 0 { "running" } else { "interrupted" };
-                    MockReply::Ok(json!({
-                        "attemptId": "att-fault",
-                        "conversationId": "conv-1",
-                        "turnId": "turn-1",
-                        "taskId": "task-fault",
-                        "status": status,
-                        "config": {}
-                    }))
-                }
-                "turn.get" => MockReply::Ok(json!({
-                    "turnId": "turn-1",
-                    "currentAttemptId": "att-fault",
-                    "projectionRevision": 2,
-                    "projection": {},
-                    "settlement": {"outcome": "interrupted", "resumeOptions": []},
-                })),
-                "worker_job.claim_state" => MockReply::Ok(json!({"ok": true})),
-                "event.list" => MockReply::Ok(json!([])),
-                "turn.event.record" => {
-                    event_record_calls_w.fetch_add(1, Ordering::SeqCst);
-                    MockReply::Err("unavailable", "injected storage fault")
-                }
-                "turn.resume.plan.read" => MockReply::Ok(json!({
-                    "status": "source_pinned",
-                    "conversationId": "conv-1",
-                    "turnId": "turn-1",
-                    "attemptId": "att-fault",
-                    "projectionRevision": 2,
-                    "sourceStatus": "interrupted",
-                })),
-                "worker_job.complete" => {
-                    *saw_job_status_w.lock().unwrap() =
-                        req.payload["terminal_status"].as_str().map(str::to_owned);
-                    *saw_job_code_w.lock().unwrap() =
-                        req.payload["error"]["code"].as_str().map(str::to_owned);
-                    MockReply::Ok(json!({"ok": true, "job": {"status": "failed"}}))
-                }
-                "queue.list" | "queue.dequeue" | "compaction_archive.list" => {
-                    MockReply::Ok(json!([]))
-                }
-                _other => MockReply::Err("not_found", "unexpected storage op"),
-            }
-        });
-        recover_crashed_running_attempt(
-            mock.ctx(),
-            &json!({"status": "claimed"}),
-            "task-fault",
-            &WorkerClaim {
-                worker_id: "w-1".into(),
-                fencing_token: 3,
-            },
-            &json!({
-                "attemptId": "att-fault",
-                "status": "running",
-                "config": {}
-            }),
-            "conv-1",
-            "turn-1",
-            "att-fault",
-        );
-        assert!(
-            event_record_calls.load(Ordering::SeqCst) >= 1,
-            "retirement should have been attempted"
-        );
-        assert_eq!(
-            saw_job_status.lock().unwrap().as_deref(),
-            Some("failed"),
-            "storage fault with non-live source must not fake success"
-        );
-        assert_eq!(
-            saw_job_code.lock().unwrap().as_deref(),
-            Some("storage_failure"),
-            "error should surface storage failure, not replay side effects"
-        );
-    }
-
-    #[test]
-    fn retire_dead_external_runtime_attempt_advertises_only_regenerate_without_checkpoint() {
-        let saw_options = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let saw_options_w = Arc::clone(&saw_options);
-        let mock = MockStorage::start("retire-ext-no-ckpt", move |req, _| {
-            match req.operation.as_str() {
-                "turn.attempt.get" => MockReply::Ok(json!({
-                    "attemptId": "att-ext",
-                    "conversationId": "conv-ext",
-                    "turnId": "turn-ext",
-                    "taskId": "conversation-attempt:att-ext",
-                    "status": "running",
-                    "config": {
-                        "model": "opencode-go/muse-ember-1.1",
-                        "externalRuntime": {"runtime": "opencode_acp", "subscription": "opencode"},
-                    },
-                })),
-                "turn.get" => MockReply::Ok(json!({
-                    "turnId": "turn-ext",
-                    "currentAttemptId": "att-ext",
-                    "projectionRevision": 4,
-                    "projection": {"content": "", "thinking": "", "toolRounds": []},
-                    "settlement": {},
-                })),
-                "worker_job.claim_state" => MockReply::Ok(json!({"ok": true})),
-                "event.list" => MockReply::Ok(json!([])),
-                "compaction_archive.get" => {
-                    MockReply::Err("database_not_found", "no checkpoint archive")
-                }
-                "turn.event.record" => {
-                    if let Some(opts) = req.payload["settlement"]["resumeOptions"].as_array() {
-                        *saw_options_w.lock().unwrap() = opts.clone();
-                    }
-                    MockReply::Ok(json!({"applied": true}))
-                }
-                "turn.resume.plan.read" => MockReply::Ok(json!({
-                    "status": "source_pinned",
-                    "conversationId": "conv-ext",
-                    "turnId": "turn-ext",
-                    "attemptId": "att-ext",
-                    "projectionRevision": 4,
-                    "sourceStatus": "interrupted",
-                })),
-                _ => MockReply::Err("not_found", "unexpected"),
-            }
-        });
-        let claim = WorkerClaim {
-            worker_id: "worker-test".into(),
-            fencing_token: 9,
-        };
-        let retired = crate::engine::recovery::retire_dead_source_attempt(
-            &mock.ctx().client,
-            &crate::engine::recovery::RetireSourceRequest {
-                owner_user_id: mock.ctx().owner_user_id,
-                conversation_id: "conv-ext".into(),
-                turn_id: "turn-ext".into(),
-                source_attempt_id: "att-ext".into(),
-                proof: crate::engine::recovery::DeadProcessProof::WorkerTakeoverClaim(claim),
-                cause: "deferred_terminal_recovery".into(),
-                now_ms: 1_800_000_000_000,
-                command_id: "retire-ext-1".into(),
-            },
-        )
-        .expect("retiring dead external attempt must succeed");
-        assert_eq!(retired.source_status, "interrupted");
-        assert_eq!(
-            *saw_options.lock().unwrap(),
-            vec![json!({"operation": "regenerate", "anchor": {"type": "turn_start"}})],
-            "external-runtime attempt without a checkpoint must not advertise continue/checkpoint_resume"
-        );
-    }
-
-    #[test]
-    fn retire_dead_produced_native_attempt_gates_continue_on_actual_checkpoint() {
-        for (tag, has_checkpoint, expected_ops) in [
-            ("no-ckpt", false, vec!["regenerate"]),
-            (
-                "with-ckpt",
-                true,
-                vec!["continue", "checkpoint_resume", "regenerate"],
-            ),
-        ] {
-            let saw_options = Arc::new(Mutex::new(Vec::<Value>::new()));
-            let saw_options_w = Arc::clone(&saw_options);
-            let mock = MockStorage::start(tag, move |req, _| match req.operation.as_str() {
-                "turn.attempt.get" => MockReply::Ok(json!({
-                    "attemptId": "att-native",
-                    "conversationId": "conv-native",
-                    "turnId": "turn-native",
-                    "taskId": "conversation-attempt:att-native",
-                    "status": "running",
-                    "config": {"model": "gemini-4-neon"},
-                })),
-                "turn.get" => MockReply::Ok(json!({
-                    "turnId": "turn-native",
-                    "currentAttemptId": "att-native",
-                    "projectionRevision": 7,
-                    "projection": {
-                        "content": "",
-                        "thinking": "planning",
-                        "toolRounds": [{"toolCallId": "c1", "toolName": "list_files", "status": "searching"}],
-                        "usage": {"rounds": 1, "totalTokens": 500},
-                    },
-                    "settlement": {},
-                })),
-                "worker_job.claim_state" => MockReply::Ok(json!({"ok": true})),
-                "event.list" => MockReply::Ok(json!([])),
-                "compaction_archive.get" if has_checkpoint => MockReply::Ok(json!({
-                    "archive": {
-                        "resultStatus": "completed",
-                        "taskId": "conversation-attempt:att-native",
-                        "receipt": {
-                            "implementation": "suspended_working_context",
-                            "trigger": "checkpoint",
-                            "turnId": "turn-native",
-                            "attemptId": "att-native",
-                        },
-                    },
-                })),
-                "compaction_archive.get" => {
-                    MockReply::Err("database_not_found", "no checkpoint archive")
-                }
-                "compaction_archive.list" => MockReply::Ok(json!({"archives": []})),
-                "turn.event.record" => {
-                    if let Some(opts) = req.payload["settlement"]["resumeOptions"].as_array() {
-                        *saw_options_w.lock().unwrap() = opts.clone();
-                    }
-                    MockReply::Ok(json!({"applied": true}))
-                }
-                "turn.resume.plan.read" => MockReply::Ok(json!({
-                    "status": "source_pinned",
-                    "conversationId": "conv-native",
-                    "turnId": "turn-native",
-                    "attemptId": "att-native",
-                    "projectionRevision": 7,
-                    "sourceStatus": "interrupted",
-                })),
-                _ => MockReply::Err("not_found", "unexpected"),
-            });
-            let claim = WorkerClaim {
-                worker_id: "worker-test".into(),
-                fencing_token: 11,
-            };
-            let retired = crate::engine::recovery::retire_dead_source_attempt(
-                &mock.ctx().client,
-                &crate::engine::recovery::RetireSourceRequest {
-                    owner_user_id: mock.ctx().owner_user_id,
-                    conversation_id: "conv-native".into(),
-                    turn_id: "turn-native".into(),
-                    source_attempt_id: "att-native".into(),
-                    proof: crate::engine::recovery::DeadProcessProof::WorkerTakeoverClaim(claim),
-                    cause: "server_restart".into(),
-                    now_ms: 1_800_000_000_000,
-                    command_id: format!("retire-native-{tag}"),
-                },
-            )
-            .expect("retiring dead produced native attempt must succeed");
-            assert_eq!(retired.source_status, "interrupted");
-            let ops: Vec<String> = saw_options
-                .lock()
-                .unwrap()
-                .iter()
-                .filter_map(|o| o["operation"].as_str().map(str::to_owned))
-                .collect();
-            assert_eq!(ops, expected_ops, "case {tag}");
-        }
-    }
-
-    #[test]
-    fn load_initial_messages_recovers_legacy_null_parent_turn_on_main_lane_including_paged_turns() {
-        let t0 = json!({
-            "turnId": "t0",
-            "laneId": "main",
-            "ordinal": 0,
-            "parentTurnId": null,
-            "actor": "human",
-            "kind": "input",
-            "status": "completed",
-            "projection": {"content": "first question"},
-        });
-        let t1_full = json!({
-            "turnId": "t1",
-            "laneId": "main",
-            "ordinal": 1,
-            "parentTurnId": "t0",
-            "actor": "assistant",
-            "kind": "reply",
-            "status": "completed",
-            "projection": {"content": "detailed round 1 diagnosis"},
-        });
-        let t1_paged = json!({
-            "pagedTurn": {
-                "turnId": "t1",
-                "laneId": "main",
-                "ordinal": 1,
-                "parentTurnId": "t0",
-                "actor": "assistant",
-                "kind": "reply",
-                "status": "completed",
-                "projection": {"content": "truncated"},
-            }
-        });
-        let t2 = json!({
-            "turnId": "t2",
-            "laneId": "main",
-            "ordinal": 2,
-            "parentTurnId": null,
-            "actor": "human",
-            "kind": "input",
-            "status": "completed",
-            "projection": {"content": "可以，根源性修复"},
-        });
-        let t3 = json!({
-            "turnId": "t3",
-            "laneId": "main",
-            "ordinal": 3,
-            "parentTurnId": "t2",
-            "actor": "assistant",
-            "kind": "reply",
-            "status": "pending",
-            "projection": {"content": ""},
-        });
-        let t0_c = t0.clone();
-        let t1_full_c = t1_full.clone();
-        let t1_paged_c = t1_paged.clone();
-        let t2_c = t2.clone();
-        let t3_c = t3.clone();
-        let mock = MockStorage::start("legacy-null-parent-main", move |req, _| {
-            match req.operation.as_str() {
-                "turn.context.read" => MockReply::Ok(json!({
-                    "supported": true,
-                    "turns": [t0_c, t1_paged_c, t2_c, t3_c],
-                    "nextTurnId": null,
-                })),
-                "turn.get" => match req.payload["turn_id"].as_str() {
-                    Some("t1") => MockReply::Ok(t1_full_c.clone()),
-                    Some("t0") => MockReply::Ok(t0_c.clone()),
-                    Some("t2") => MockReply::Ok(t2_c.clone()),
-                    _ => MockReply::Err("database_not_found", "missing turn"),
-                },
-                _ => MockReply::Err("database_protocol_error", "unexpected op"),
-            }
-        });
-
-        let messages = load_initial_messages(
-            &mock.ctx().client,
-            mock.ctx().owner_user_id,
-            "mxxtr070bhr8bl",
-            &t3,
-            &Map::new(),
-        )
-        .expect("legacy main-lane history must be reconstructed completely");
-        let summary: Vec<(Role, String)> =
-            messages.into_iter().map(|m| (m.role, m.content)).collect();
-        assert_eq!(
-            summary,
-            vec![
-                (Role::User, "first question".to_owned()),
-                (Role::Assistant, "detailed round 1 diagnosis".to_owned()),
-                (Role::User, "可以，根源性修复".to_owned()),
-            ]
-        );
-    }
-
-    #[test]
-    fn load_initial_messages_respects_fresh_plan_execution_boundary_even_with_main_lane_predecessors(
-    ) {
-        let t0 = json!({
-            "turnId": "t0",
-            "laneId": "main",
-            "ordinal": 0,
-            "parentTurnId": null,
-            "actor": "human",
-            "kind": "input",
-            "status": "completed",
-            "projection": {"content": "old planning question"},
-        });
-        let t1 = json!({
-            "turnId": "t1",
-            "laneId": "main",
-            "ordinal": 1,
-            "parentTurnId": "t0",
-            "actor": "planner",
-            "kind": "plan",
-            "status": "completed",
-            "projection": {"content": "<proposed_plan>step 1</proposed_plan>"},
-        });
-        let t2 = json!({
-            "turnId": "t2",
-            "laneId": "main",
-            "ordinal": 2,
-            "parentTurnId": null,
-            "actor": "human",
-            "kind": "plan_execution",
-            "status": "completed",
-            "projection": {
-                "content": "",
-                "planExecution": {
-                    "planText": "Execute step 1",
-                    "contextMode": "fresh",
-                    "sourceTurnId": "t1",
-                    "sourceProjectionRevision": 1,
-                    "planHash": "0".repeat(64),
-                    "acceptedAt": 1_700_000_000_000u64,
-                },
-            },
-        });
-        let t3 = json!({
-            "turnId": "t3",
-            "laneId": "main",
-            "ordinal": 3,
-            "parentTurnId": "t2",
-            "actor": "assistant",
-            "kind": "plan_execution_result",
-            "status": "pending",
-            "projection": {"content": ""},
-        });
-        let t0_c = t0.clone();
-        let t1_c = t1.clone();
-        let t2_c = t2.clone();
-        let t3_c = t3.clone();
-        let mock = MockStorage::start("fresh-plan-boundary", move |req, _| {
-            match req.operation.as_str() {
-                "turn.context.read" => MockReply::Ok(json!({
-                    "supported": true,
-                    "turns": [t0_c, t1_c, t2_c, t3_c],
-                    "nextTurnId": null,
-                })),
-                _ => MockReply::Err("database_protocol_error", "unexpected op"),
-            }
-        });
-
-        let messages = load_initial_messages(
-            &mock.ctx().client,
-            mock.ctx().owner_user_id,
-            "conv-fresh-plan",
-            &t3,
-            &Map::new(),
-        )
-        .expect("fresh plan execution must succeed");
-        assert_eq!(
-            messages.len(),
-            1,
-            "fresh plan boundary must not leak earlier main turns"
-        );
-        assert_eq!(messages[0].role, Role::User);
-        assert!(messages[0].content.contains("Execute step 1"));
-    }
-
-    #[test]
-    fn load_trailing_user_messages_from_parent_is_o1_and_recovers_empty_failed_assistant() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let u1 = json!({
-            "turnId": "u1", "laneId": "main", "ordinal": 0, "parentTurnId": null,
-            "actor": "human", "kind": "input", "status": "completed",
-            "projection": {"content": "first question"},
-        });
-        let a1 = json!({
-            "turnId": "a1", "laneId": "main", "ordinal": 1, "parentTurnId": "u1",
-            "actor": "assistant", "kind": "reply", "status": "done",
-            "projection": {"content": "first answer"},
-        });
-        let u2 = json!({
-            "turnId": "u2", "laneId": "main", "ordinal": 2, "parentTurnId": "a1",
-            "actor": "human", "kind": "input", "status": "completed",
-            "projection": {"content": "second question"},
-        });
-        let a2_failed_empty = json!({
-            "turnId": "a2", "laneId": "main", "ordinal": 3, "parentTurnId": "u2",
-            "actor": "assistant", "kind": "reply", "status": "error",
-            "projection": {"content": ""},
-        });
-        let u3 = json!({
-            "turnId": "u3", "laneId": "main", "ordinal": 4, "parentTurnId": "a2",
-            "actor": "human", "kind": "input", "status": "completed",
-            "projection": {"content": "third question"},
-        });
-        let r1 = json!({"turnId": "r1", "laneId": "main", "ordinal": 1, "parentTurnId": "u1"});
-        let r2 = json!({"turnId": "r2", "laneId": "main", "ordinal": 3, "parentTurnId": "u2"});
-        let r3 = json!({"turnId": "r3", "laneId": "main", "ordinal": 5, "parentTurnId": "u3"});
-
-        let turn_get_calls = Arc::new(AtomicUsize::new(0));
-        let turn_get_calls_c = Arc::clone(&turn_get_calls);
-        let a1_c = a1.clone();
-        let u2_c = u2.clone();
-        let a2_c = a2_failed_empty.clone();
-        let mock = MockStorage::start("trailing-user-o1", move |req, _| {
-            match req.operation.as_str() {
-                "turn.get" => {
-                    turn_get_calls_c.fetch_add(1, Ordering::SeqCst);
-                    match req.payload["turn_id"].as_str() {
-                        Some("a1") => MockReply::Ok(a1_c.clone()),
-                        Some("u2") => MockReply::Ok(u2_c.clone()),
-                        Some("a2") => MockReply::Ok(a2_c.clone()),
-                        other => panic!("must never read historical ancestor {other:?}"),
-                    }
-                }
-                other => panic!("O(1) trailing loader must not call {other}"),
-            }
-        });
-
-        // 1) Turn 1: prefetched ordinal-0 parent hydrates in 0 storage RPCs.
-        let m1 = load_trailing_user_messages_from_parent(
-            &mock.ctx().client,
-            mock.ctx().owner_user_id,
-            "conv-o1",
-            &r1,
-            &Map::new(),
-            Some(&u1),
-        )
-        .unwrap()
-        .expect("Turn 1 must hydrate from prefetched parent");
-        assert_eq!(m1.len(), 1);
-        assert_eq!(m1[0].content, "first question");
-        assert_eq!(turn_get_calls.load(Ordering::SeqCst), 0);
-
-        // 2) Normal Turn 2: prefetched U2 + single `turn.get(a1)` stops at settled A1
-        //    without ever reading U1 or paginating `turn.context.read`.
-        let m2 = load_trailing_user_messages_from_parent(
-            &mock.ctx().client,
-            mock.ctx().owner_user_id,
-            "conv-o1",
-            &r2,
-            &Map::new(),
-            Some(&u2),
-        )
-        .unwrap()
-        .expect("Turn 2 must hydrate O(1)");
-        assert_eq!(m2.len(), 1);
-        assert_eq!(m2[0].content, "second question");
-        assert_eq!(turn_get_calls.load(Ordering::SeqCst), 1);
-
-        // 3) Recovery after empty failed assistant A2: walks through A2 -> U2 -> settled A1.
-        let m3 = load_trailing_user_messages_from_parent(
-            &mock.ctx().client,
-            mock.ctx().owner_user_id,
-            "conv-o1",
-            &r3,
-            &Map::new(),
-            Some(&u3),
-        )
-        .unwrap()
-        .expect("Turn 3 must recover U2 and U3 across empty failed A2");
-        let texts: Vec<&str> = m3.iter().map(|m| m.content.as_str()).collect();
-        assert_eq!(texts, vec!["second question", "third question"]);
-    }
-
-    #[test]
-    fn load_initial_messages_recovers_legacy_main_chain_from_branch_lane_and_skips_deleted_ancestor(
-    ) {
-        let t0 = json!({
-            "turnId": "t0",
-            "laneId": "main",
-            "ordinal": 0,
-            "parentTurnId": null,
-            "actor": "human",
-            "kind": "input",
-            "status": "completed",
-            "projection": {"content": "r1 user"},
-        });
-        let t1 = json!({
-            "turnId": "t1",
-            "laneId": "main",
-            "ordinal": 1,
-            "parentTurnId": "t0",
-            "actor": "assistant",
-            "kind": "reply",
-            "status": "completed",
-            "projection": {"content": "r1 assistant"},
-        });
-        let t2 = json!({
-            "turnId": "t2",
-            "laneId": "main",
-            "ordinal": 2,
-            "parentTurnId": null,
-            "actor": "human",
-            "kind": "input",
-            "status": "completed",
-            "projection": {"content": "r2 user"},
-        });
-        let t3 = json!({
-            "turnId": "t3",
-            "laneId": "main",
-            "ordinal": 3,
-            "parentTurnId": "t2",
-            "actor": "assistant",
-            "kind": "reply",
-            "status": "completed",
-            "projection": {"content": "r2 assistant"},
-        });
-        let b0 = json!({
-            "turnId": "b0",
-            "laneId": "branch-1",
-            "ordinal": 0,
-            "parentTurnId": "t3",
-            "actor": "human",
-            "kind": "input",
-            "status": "completed",
-            "projection": {"content": "branch question"},
-        });
-        let b1 = json!({
-            "turnId": "b1",
-            "laneId": "branch-1",
-            "ordinal": 1,
-            "parentTurnId": "b0",
-            "actor": "assistant",
-            "kind": "branch_reply",
-            "status": "pending",
-            "projection": {"content": ""},
-        });
-        let t0_c = t0.clone();
-        let t1_c = t1.clone();
-        let t2_c = t2.clone();
-        let t3_c = t3.clone();
-        let b0_c = b0.clone();
-        let mock = MockStorage::start("branch-over-legacy-main", move |req, _| {
-            match req.operation.as_str() {
-                "turn.context.read" => {
-                    assert_eq!(req.payload["turn_id"], "t2");
-                    MockReply::Ok(json!({
-                        "supported": true,
-                        "turns": [t0_c, t1_c, t2_c],
-                        "nextTurnId": null,
-                    }))
-                }
-                "turn.get" => match req.payload["turn_id"].as_str() {
-                    Some("b0") => MockReply::Ok(b0_c.clone()),
-                    Some("t3") => MockReply::Ok(t3_c.clone()),
-                    Some("t2") => MockReply::Ok(t2_c.clone()),
-                    Some("t1") => MockReply::Ok(t1_c.clone()),
-                    Some("t0") => MockReply::Ok(t0_c.clone()),
-                    _ => MockReply::Err("database_not_found", "missing turn"),
-                },
-                _ => MockReply::Err("database_protocol_error", "unexpected op"),
-            }
-        });
-        let messages = load_initial_messages(
-            &mock.ctx().client,
-            mock.ctx().owner_user_id,
-            "conv-branch-legacy",
-            &b1,
-            &Map::new(),
-        )
-        .expect("branch lane over legacy main chain must recover full history");
-        let summary: Vec<(Role, String)> =
-            messages.into_iter().map(|m| (m.role, m.content)).collect();
-        assert_eq!(
-            summary,
-            vec![
-                (Role::User, "r1 user".to_owned()),
-                (Role::Assistant, "r1 assistant".to_owned()),
-                (Role::User, "r2 user".to_owned()),
-                (Role::Assistant, "r2 assistant".to_owned()),
-                (Role::User, "branch question".to_owned()),
-            ]
-        );
-
-        // Deleted intermediate turn on main lane: fall back to surviving predecessor instead of failing,
-        // while a transient storage timeout must still propagate as Err.
-        let d_t0 = json!({
-            "turnId": "t0", "laneId": "main", "ordinal": 0, "parentTurnId": null,
-            "actor": "human", "kind": "input", "status": "completed",
-            "projection": {"content": "surviving t0"},
-        });
-        let d_t2 = json!({
-            "turnId": "t2", "laneId": "main", "ordinal": 2, "parentTurnId": "deleted-t1",
-            "actor": "human", "kind": "input", "status": "completed",
-            "projection": {"content": "surviving t2"},
-        });
-        let d_t3 = json!({
-            "turnId": "t3", "laneId": "main", "ordinal": 3, "parentTurnId": "t2",
-            "actor": "assistant", "kind": "reply", "status": "pending",
-            "projection": {"content": ""},
-        });
-        let d_t0_c = d_t0.clone();
-        let d_t2_c = d_t2.clone();
-        let d_t3_c = d_t3.clone();
-        let del_mock = MockStorage::start("deleted-ancestor-main", move |req, _| {
-            match req.operation.as_str() {
-                "turn.context.read" => MockReply::Ok(json!({
-                    "supported": true,
-                    "turns": [d_t0_c, d_t2_c, d_t3_c],
-                    "nextTurnId": null,
-                })),
-                "turn.get" => match req.payload["turn_id"].as_str() {
-                    Some("deleted-t1") => MockReply::Err("database_not_found", "Turn not found"),
-                    _ => MockReply::Err("database_not_found", "missing turn"),
-                },
-                _ => MockReply::Err("database_protocol_error", "unexpected op"),
-            }
-        });
-        let del_messages = load_initial_messages(
-            &del_mock.ctx().client,
-            del_mock.ctx().owner_user_id,
-            "conv-deleted-ancestor",
-            &d_t3,
-            &Map::new(),
-        )
-        .expect("deleted ancestor on main lane must fall back to surviving predecessor");
-        let del_summary: Vec<(Role, String)> = del_messages
-            .into_iter()
-            .map(|m| (m.role, m.content))
-            .collect();
-        assert_eq!(
-            del_summary,
-            vec![
-                (Role::User, "surviving t0".to_owned()),
-                (Role::User, "surviving t2".to_owned()),
-            ]
-        );
-
-        let timeout_t2 = json!({
-            "turnId": "t2", "laneId": "main", "ordinal": 2, "parentTurnId": null,
-            "actor": "human", "kind": "input", "status": "completed",
-            "projection": {"content": "r2 user"},
-        });
-        let timeout_t3 = json!({
-            "turnId": "t3", "laneId": "main", "ordinal": 3, "parentTurnId": "t2",
-            "actor": "assistant", "kind": "reply", "status": "pending",
-            "projection": {"content": ""},
-        });
-        let timeout_t2_c = timeout_t2.clone();
-        let timeout_mock = MockStorage::start("timeout-main-context", move |req, _| {
-            match req.operation.as_str() {
-                "turn.context.read" => MockReply::Err("database_timeout", "storage timed out"),
-                "turn.get" => match req.payload["turn_id"].as_str() {
-                    Some("t2") => MockReply::Ok(timeout_t2_c.clone()),
-                    _ => MockReply::Err("database_not_found", "missing turn"),
-                },
-                _ => MockReply::Err("database_protocol_error", "unexpected op"),
-            }
-        });
-        let timeout_err = load_initial_messages(
-            &timeout_mock.ctx().client,
-            timeout_mock.ctx().owner_user_id,
-            "conv-timeout",
-            &timeout_t3,
-            &Map::new(),
-        )
-        .unwrap_err();
-        assert!(
-            timeout_err.contains("storage timed out") || timeout_err.contains("database_timeout"),
-            "transient turn.context.read failure on legacy ordinal>0 turn must fail loudly: {timeout_err}"
-        );
-    }
-
-    #[test]
-    fn cheap_tagged_primary_turn_keeps_quality_and_recency_first_fallback_order() {
-        assert!(!fallback_prefers_cheap_fast(&Map::new()));
-        let mut watchdog_cfg = Map::new();
-        watchdog_cfg.insert("_routerWatchdog".into(), json!(true));
-        assert!(fallback_prefers_cheap_fast(&watchdog_cfg));
-        let mut bulk_cfg = Map::new();
-        bulk_cfg.insert("workClass".into(), json!("bulk_free"));
-        assert!(fallback_prefers_cheap_fast(&bulk_cfg));
-
-        let doc = json!({
-            "contract_version": "tofu.model-routing/v2",
-            "revision": 1,
-            "creators": [
-                {"creator_id": "deepseek", "name": "DeepSeek"},
-                {"creator_id": "google", "name": "Google"}
-            ],
-            "models": [
-                {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214", "display_name": "DeepSeek V4.1 Flash 1214", "capabilities": ["text", "thinking", "cheap"], "context_window": 1_048_576, "quality_rank": 50.0},
-                {"creator_id": "google", "model_id": "gemini-3.5-flash-lite", "display_name": "Gemini 3.5 Flash-Lite", "capabilities": ["text", "thinking"], "context_window": 1_000_000, "quality_rank": 50.0},
-                {"creator_id": "google", "model_id": "gemini-4-neon", "display_name": "Gemini 4 Neon", "capabilities": ["text", "thinking"], "context_window": 1_048_576, "quality_rank": 50.0}
-            ],
-            "providers": [
-                {"provider_id": "opencode_go", "name": "OpenCode Go", "scope": "public"},
-                {"provider_id": "sub_credit_antigravity", "name": "Antigravity Credit", "scope": "public"}
-            ],
-            "provider_accesses": [
-                {"provider_access_id": "pa-oc", "provider_id": "opencode_go", "enabled": true, "quota_policy": {}},
-                {"provider_access_id": "pa-ag", "provider_id": "sub_credit_antigravity", "enabled": true, "quota_policy": {}}
-            ],
-            "connections": [
-                {"connection_id": "c-oc", "provider_access_id": "pa-oc", "protocol": "openai_chat", "base_url": "https://opencode.ai/inference/go/openai/v1", "enabled": true, "priority": 100},
-                {"connection_id": "c-ag", "provider_access_id": "pa-ag", "protocol": "openai_chat", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "enabled": true, "priority": 100}
-            ],
-            "credentials": [
-                {
-                    "credential_id": "k-oc",
-                    "provider_access_id": "pa-oc",
-                    "kind": "local_identity",
-                    "secret_reference": "",
-                    "enabled": true,
-                    "authorization": {
-                        "connection_ids": ["c-oc"],
-                        "models": [{"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"}]
-                    }
-                },
-                {
-                    "credential_id": "k-ag",
-                    "provider_access_id": "pa-ag",
-                    "kind": "local_identity",
-                    "secret_reference": "",
-                    "enabled": true,
-                    "authorization": {
-                        "connection_ids": ["c-ag"],
-                        "models": [
-                            {"creator_id": "google", "model_id": "gemini-3.5-flash-lite"},
-                            {"creator_id": "google", "model_id": "gemini-4-neon"}
-                        ]
-                    }
-                }
-            ],
-            "offerings": [
-                {"offering_id": "off-ds", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"}, "capabilities": ["text", "thinking"], "context_window": 1_048_576, "enabled": true, "stale": false, "priority": 100, "actual_pricing": {"input": 0.15, "output": 0.60, "currency": "USD"}},
-                {"offering_id": "off-35-lite", "provider_access_id": "pa-ag", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-3.5-flash-lite"}, "capabilities": ["text", "thinking"], "context_window": 1_000_000, "enabled": true, "stale": false, "priority": 100, "actual_pricing": {"input": 0.30, "output": 2.49, "currency": "USD"}},
-                {"offering_id": "off-4-neon", "provider_access_id": "pa-ag", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-4-neon"}, "capabilities": ["text", "thinking"], "context_window": 1_048_576, "enabled": true, "stale": false, "priority": 100, "actual_pricing": {"input": 3.00, "output": 15.00, "currency": "USD"}}
-            ],
-            "deployments": [
-                {"deployment_id": "d-ds", "offering_id": "off-ds", "connection_id": "c-oc", "wire_model_id": "deepseek-v4.1-flash", "priority": 100, "identity_confidence": "high", "probe_status": "passed"},
-                {"deployment_id": "d-35-lite", "offering_id": "off-35-lite", "connection_id": "c-ag", "wire_model_id": "models/gemini-3.5-flash-lite", "priority": 100, "identity_confidence": "high", "probe_status": "passed"},
-                {"deployment_id": "d-4-neon", "offering_id": "off-4-neon", "connection_id": "c-ag", "wire_model_id": "models/gemini-4-neon", "priority": 100, "identity_confidence": "high", "probe_status": "passed"}
-            ]
-        });
-        let doc_c = doc.clone();
-        let mock = MockStorage::start("cheap-primary-fallback-order", move |req, _| {
-            match req.operation.as_str() {
-                "model_routing.get" => MockReply::Ok(json!({ "revision": 1, "document": doc_c })),
-                "record.get" => MockReply::Err("database_not_found", "not found"),
-                _ => MockReply::Ok(json!({})),
-            }
-        });
-
-        let (_, normal_route_ctx) = build_provider_with_routing_store(
-            mock.ctx(),
-            &Map::new(),
-            "deepseek-v4.1-flash-1214",
-            None,
-            "coordinator-test",
-            "att-normal",
-            None,
-        )
-        .expect("build normal provider");
-        assert_eq!(
-            normal_route_ctx.fallback_models,
-            vec![
-                "gemini-4-neon".to_owned(),
-                "gemini-3.5-flash-lite".to_owned()
-            ],
-            "normal/coordinator turn on a cheap-tagged primary must rank newer frontier model ahead of legacy flash-lite"
-        );
-
-        let (_, bulk_route_ctx) = build_provider_with_routing_store(
-            mock.ctx(),
-            &bulk_cfg,
-            "deepseek-v4.1-flash-1214",
-            None,
-            "worker-bulk-test",
-            "att-bulk",
-            None,
-        )
-        .expect("build bulk provider");
-        assert_eq!(
-            bulk_route_ctx.fallback_models,
-            vec![
-                "gemini-3.5-flash-lite".to_owned(),
-                "gemini-4-neon".to_owned()
-            ],
-            "explicit bulk_free workload must retain cheapest-first fallback ordering"
-        );
-    }
-
-    #[test]
-    fn image_turn_excludes_text_only_explicit_and_catalog_fallback_models() {
-        let mut img_cfg = Map::new();
-        img_cfg.insert("hasImages".into(), json!(true));
-        assert_eq!(
-            required_turn_media_capabilities(&img_cfg),
-            vec!["text".to_owned(), "vision".to_owned()]
-        );
-        assert!(capabilities_satisfy_required(
-            &["text".into(), "vision".into()],
-            &["text".into(), "vision".into()]
-        ));
-        assert!(!capabilities_satisfy_required(
-            &["text".into(), "thinking".into()],
-            &["text".into(), "vision".into()]
-        ));
-        assert!(!capabilities_satisfy_required(
-            &[],
-            &["text".into(), "vision".into()]
-        ));
-
-        let doc = json!({
-            "contract_version": "tofu.model-routing/v2",
-            "revision": 1,
-            "creators": [
-                {"creator_id": "openai", "name": "OpenAI"},
-                {"creator_id": "deepseek", "name": "DeepSeek"},
-                {"creator_id": "google", "name": "Google"}
-            ],
-            "models": [
-                {"creator_id": "openai", "model_id": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra", "capabilities": ["text", "thinking", "vision"], "context_window": 400_000, "quality_rank": 10.0, "release_date": "2026-10-01"},
-                {"creator_id": "deepseek", "model_id": "text-only-default-fb", "display_name": "Text Only FB", "capabilities": ["text", "thinking"], "context_window": 256_000, "quality_rank": 20.0, "release_date": "2026-12-01"},
-                {"creator_id": "google", "model_id": "vision-capable-fb", "display_name": "Vision FB", "capabilities": ["text", "thinking", "vision"], "context_window": 1_000_000, "quality_rank": 30.0, "release_date": "2026-11-01"}
-            ],
-            "providers": [
-                {"provider_id": "sub_credit_codex", "name": "OpenAI", "scope": "public"},
-                {"provider_id": "opencode_go", "name": "OpenCode Go", "scope": "public"}
-            ],
-            "provider_accesses": [
-                {"provider_access_id": "pa-oai", "provider_id": "sub_credit_codex", "enabled": true, "quota_policy": {}},
-                {"provider_access_id": "pa-oc", "provider_id": "opencode_go", "enabled": true, "quota_policy": {}}
-            ],
-            "connections": [
-                {"connection_id": "c-oai", "provider_access_id": "pa-oai", "protocol": "openai_responses", "base_url": "https://api.openai.com/v1", "enabled": true, "priority": 100},
-                {"connection_id": "c-oc", "provider_access_id": "pa-oc", "protocol": "openai_chat", "base_url": "https://opencode.ai/zen/go/v1", "enabled": true, "priority": 100}
-            ],
-            "credentials": [
-                {
-                    "credential_id": "k-oai",
-                    "provider_access_id": "pa-oai",
-                    "kind": "local_identity",
-                    "secret_reference": "",
-                    "enabled": true,
-                    "authorization": {
-                        "connection_ids": ["c-oai"],
-                        "models": [{"creator_id": "openai", "model_id": "gpt-6.3-astra"}]
-                    }
-                },
-                {
-                    "credential_id": "k-oc",
-                    "provider_access_id": "pa-oc",
-                    "kind": "local_identity",
-                    "secret_reference": "",
-                    "enabled": true,
-                    "authorization": {
-                        "connection_ids": ["c-oc"],
-                        "models": [
-                            {"creator_id": "deepseek", "model_id": "text-only-default-fb"},
-                            {"creator_id": "google", "model_id": "vision-capable-fb"}
-                        ]
-                    }
-                }
-            ],
-            "offerings": [
-                {"offering_id": "off-oai", "provider_access_id": "pa-oai", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-6.3-astra"}, "capabilities": ["text", "thinking", "vision"], "context_window": 400_000, "enabled": true, "stale": false, "priority": 100},
-                {"offering_id": "off-text", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "deepseek", "model_id": "text-only-default-fb"}, "capabilities": ["text", "thinking"], "context_window": 256_000, "enabled": true, "stale": false, "priority": 100},
-                {"offering_id": "off-vis", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "vision-capable-fb"}, "capabilities": ["text", "thinking", "vision"], "context_window": 1_000_000, "enabled": true, "stale": false, "priority": 100}
-            ],
-            "deployments": [
-                {"deployment_id": "d-oai", "offering_id": "off-oai", "connection_id": "c-oai", "wire_model_id": "gpt-6.3-astra", "priority": 100, "identity_confidence": "high", "probe_status": "passed"},
-                {"deployment_id": "d-text", "offering_id": "off-text", "connection_id": "c-oc", "wire_model_id": "text-only-default-fb", "priority": 100, "identity_confidence": "high", "probe_status": "passed"},
-                {"deployment_id": "d-vis", "offering_id": "off-vis", "connection_id": "c-oc", "wire_model_id": "vision-capable-fb", "priority": 100, "identity_confidence": "high", "probe_status": "passed"}
-            ]
-        });
-        let doc_c = doc.clone();
-        let mock = MockStorage::start("vision-fallback-filtering", move |req, _| {
-            match req.operation.as_str() {
-                "model_routing.get" => MockReply::Ok(json!({ "revision": 1, "document": doc_c })),
-                "record.get" => MockReply::Err("database_not_found", "not found"),
-                _ => MockReply::Ok(json!({})),
-            }
-        });
-
-        let (_, vision_ctx) = build_provider_with_routing_store(
-            mock.ctx(),
-            &img_cfg,
-            "gpt-6.3-astra",
-            Some("text-only-default-fb"),
-            "conv-vision-fb",
-            "att-vision-fb",
-            None,
-        )
-        .expect("build provider for vision turn");
-        assert_eq!(
-            vision_ctx.fallback_models,
-            vec!["vision-capable-fb".to_owned()],
-            "image turn must exclude text-only explicit fallback_model and catalog candidates"
-        );
-    }
-
-    #[test]
-    fn sanitize_successor_config_strips_engine_synthesized_tool_surface_only() {
-        // Engine-synthesized surface (injected during execution) must be stripped
-        // so restart successors re-run `resolve_turn_tool_surface_filtered`.
-        let poisoned = json!({
-            "model": "gpt-6.3-astra",
-            "chatMode": "chat",
-            "tools": [{"type": "function", "function": {"name": "read_file"}}],
-            "_tool_wire_catalog": [{"type": "function", "function": {"name": "read_file"}}],
-            "_executable_tool_catalog": [],
-            "_tool_search_mode": "local",
-            "_tool_discovery_policy_by_name": {"read_file": "eager"},
-            "_programmatic_tool_calling": "auto",
-            "_force_local_programmatic": true
-        });
-        let cleaned = sanitize_successor_config(poisoned.as_object().unwrap());
-        let obj = cleaned.as_object().unwrap();
-        assert_eq!(obj.get("model"), Some(&json!("gpt-6.3-astra")));
-        assert!(obj.get("tools").is_none());
-        assert!(obj.get("_tool_wire_catalog").is_none());
-        assert!(obj.get("_executable_tool_catalog").is_none());
-        assert!(obj.get("_tool_search_mode").is_none());
-
-        // Genuine caller-supplied `tools` (without engine markers) stays intact.
-        let caller = json!({
-            "model": "gpt-6.3-astra",
-            "tools": [{"type": "function", "function": {"name": "custom_api_tool"}}]
-        });
-        let kept = sanitize_successor_config(caller.as_object().unwrap());
-        assert!(kept.get("tools").is_some());
-    }
-
-    #[test]
-    fn unsolicited_failover_ceiling_blocks_worker_and_watchdog_flagship_escalation() {
-        let doc = json!({
-            "contract_version": crate::engine::provider_routing::MODEL_ROUTING_CONTRACT_VERSION,
-            "revision": 1,
-            "creators": [
-                {"creator_id": "deepseek", "name": "DeepSeek"},
-                {"creator_id": "moonshot", "name": "Moonshot"},
-                {"creator_id": "openai", "name": "OpenAI"}
-            ],
-            "models": [
-                {
-                    "creator_id": "deepseek",
-                    "model_id": "deepseek-v4.1-flash-1214",
-                    "capabilities": ["text", "cheap"],
-                    "list_pricing": {"input_per_million": 0.15, "output_per_million": 0.6}
-                },
-                {
-                    "creator_id": "moonshot",
-                    "model_id": "kimi-k3.2-flash",
-                    "capabilities": ["text", "cheap"],
-                    "list_pricing": {"input_per_million": 0.3, "output_per_million": 1.2}
-                },
-                {
-                    "creator_id": "openai",
-                    "model_id": "gpt-6.3-astra",
-                    "capabilities": ["text", "thinking"],
-                    "list_pricing": {"input_per_million": 8.0, "output_per_million": 40.0}
-                }
-            ],
-            "providers": [
-                {"provider_id": "opencode_go", "name": "OpenCode Go", "enabled": true},
-                {"provider_id": "oauth_codex", "name": "Codex", "enabled": true}
-            ],
-            "provider_accesses": [
-                {"provider_access_id": "pa-og", "provider_id": "opencode_go", "enabled": true},
-                {"provider_access_id": "pa-cx", "provider_id": "oauth_codex", "enabled": true}
-            ],
-            "connections": [],
-            "credentials": [],
-            "offerings": [],
-            "deployments": []
-        });
-        let compiled = tofu_model_routing::selection::CompiledAuthority::from_normalized(doc)
-            .expect("compile");
-
-        // Flagship subscription offering with `$0` actual_pricing override.
-        let codex_offering = json!({
-            "actual_pricing": {"input_per_million": 0.0, "output_per_million": 0.0},
-            "capabilities": ["text", "thinking"]
-        });
-        let astra_model = json!({
-            "model_id": "gpt-6.3-astra",
-            "capabilities": ["text", "thinking"],
-            "list_pricing": {"input_per_million": 8.0, "output_per_million": 40.0}
-        });
-        let kimi_offering = json!({
-            "actual_pricing": {"input_per_million": 0.0, "output_per_million": 0.0},
-            "capabilities": ["text", "cheap"]
-        });
-        let kimi_model = json!({
-            "model_id": "kimi-k3.2-flash",
-            "capabilities": ["text", "cheap"],
-            "list_pricing": {"input_per_million": 0.3, "output_per_million": 1.2}
-        });
-
-        // 1. Delegated worker (`task_worker_l2`, coding_impl) refuses flagship escalation
-        //    even when `oauth_codex` advertises `$0` actual_pricing, while admitting cheap peers.
-        let worker_cfg = json!({
-            "sessionRole": "task_worker_l2",
-            "workClass": "coding_impl",
-            "_delegatedWorkerScope": {"project_path": "/tmp/p"}
-        });
-        let worker_ceiling = UnsolicitedFailoverCeiling::resolve(
-            worker_cfg.as_object().unwrap(),
-            &compiled,
-            "deepseek-v4.1-flash-1214",
-            Some("deepseek"),
-        )
-        .expect("delegated non-deep worker must carry a failover ceiling");
-        assert!(
-            !worker_ceiling.admits_candidate(
-                "gpt-6.3-astra",
-                "oauth_codex",
-                "responses",
-                codex_offering.as_object(),
-                astra_model.as_object(),
-                &["text".into(), "thinking".into()],
-            ),
-            "delegated cheap worker must NEVER silently escalate to $0-subscription gpt-6.3-astra"
-        );
-        assert!(worker_ceiling.admits_candidate(
-            "kimi-k3.2-flash",
-            "opencode_go",
-            "openai",
-            kimi_offering.as_object(),
-            kimi_model.as_object(),
-            &["text".into(), "cheap".into()],
-        ));
-
-        // 2. Watchdog refuses flagship escalation and admits cheap peers.
-        let wd_cfg = json!({"sessionRole": "watchdog"});
-        let wd_ceiling = UnsolicitedFailoverCeiling::resolve(
-            wd_cfg.as_object().unwrap(),
-            &compiled,
-            "deepseek-v4.1-flash-1214",
-            Some("deepseek"),
-        )
-        .expect("watchdog must carry a failover ceiling");
-        assert!(!wd_ceiling.admits_candidate(
-            "gpt-6.3-astra",
-            "oauth_codex",
-            "responses",
-            codex_offering.as_object(),
-            astra_model.as_object(),
-            &["text".into(), "thinking".into()],
-        ));
-        assert!(wd_ceiling.admits_candidate(
-            "kimi-k3.2-flash",
-            "opencode_go",
-            "openai",
-            kimi_offering.as_object(),
-            kimi_model.as_object(),
-            &["text".into(), "cheap".into()],
-        ));
-
-        // 3. `local_private` only admits local-hosted endpoints.
-        let priv_cfg = json!({"workClass": "local_private"});
-        let priv_ceiling = UnsolicitedFailoverCeiling::resolve(
-            priv_cfg.as_object().unwrap(),
-            &compiled,
-            "qwen2.5-7b-instruct",
-            None,
-        )
-        .expect("local_private must carry a failover ceiling");
-        assert!(!priv_ceiling.admits_candidate(
-            "kimi-k3.2-flash",
-            "opencode_go",
-            "openai",
-            kimi_offering.as_object(),
-            kimi_model.as_object(),
-            &["text".into(), "cheap".into()],
-        ));
-        assert!(priv_ceiling.admits_candidate(
-            "qwen2.5-14b-instruct",
-            "auto_ollama",
-            "openai",
-            None,
-            None,
-            &["text".into()],
-        ));
-
-        // 4. Interactive chat, Coordinator, and explicit `deep_reasoning` worker stay unrestricted.
-        for cfg in [
-            json!({"chatMode": "chat"}),
-            json!({"sessionRole": "project_coordinator_l1"}),
-            json!({
-                "sessionRole": "task_worker_l2",
-                "workClass": "deep_reasoning",
-                "_delegatedWorkerScope": {"project_path": "/tmp/p"}
-            }),
-        ] {
-            assert!(
-                UnsolicitedFailoverCeiling::resolve(
-                    cfg.as_object().unwrap(),
-                    &compiled,
-                    "deepseek-v4.1-flash-1214",
-                    Some("deepseek"),
-                )
-                .is_none(),
-                "unexpected ceiling for {cfg}"
-            );
-        }
-    }
 }
+
+#[cfg(test)]
+#[path = "bootstrap_turn_recovery_tests.rs"]
+mod recovery_lifecycle_tests;

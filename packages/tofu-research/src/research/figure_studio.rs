@@ -578,7 +578,7 @@ pub fn compile_diagram_html(spec: &DiagramSpec) -> Result<String, String> {
   .fs-seg-lbl {{ font-size: 6.3pt; font-weight: 700; }}
   .fs-seg-sub {{ font-size: 6.0pt; opacity: 0.85; margin-top: 0.2mm; }}
   .fs-bars-wrap {{ display: flex; flex-direction: column; gap: 1.4mm; flex: 1; }}
-  .fs-legend {{ display: flex; gap: 2.0mm; font-size: 6.0pt; color: #334155; white-space: nowrap; }}
+  .fs-legend {{ display: flex; flex-wrap: wrap; justify-content: center; gap: 2.0mm; font-size: 6.0pt; color: #334155; white-space: nowrap; }}
   .fs-sw {{ display: inline-block; width: 2.2mm; height: 1.8mm; border-radius: 0.4mm; vertical-align: middle; margin-right: 0.5mm; }}
   .fs-bar-grp {{ display: flex; flex-direction: column; gap: 0.6mm; padding-bottom: 1.0mm; border-bottom: 0.5pt solid #F1F5F9; }}
   .fs-bar-hdr {{ display: flex; justify-content: space-between; font-size: 6.7pt; font-weight: 700; color: #1E293B; }}

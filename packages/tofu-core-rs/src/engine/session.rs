@@ -46,7 +46,7 @@ use super::context::{ScheduledSummary, ScheduledSummarySource};
 use super::cost::TurnUsageTotals;
 use super::events::{Emitter, EventRefused};
 use super::fallback::{
-    auto_retry_turn, http_error_kind, FailureKind, FallbackDecision, FallbackState,
+    auto_retry_turn_with_limit, http_error_kind, FailureKind, FallbackDecision, FallbackState,
     FALLBACK_REASON_CHAR_LIMIT,
 };
 use super::intent_stall::{
@@ -378,6 +378,7 @@ enum RoundEnd {
         finish_reason: String,
         kind: String,
         detail: String,
+        partial: String,
     },
     Stopped {
         partial: String,
@@ -395,8 +396,55 @@ struct CompactToolMeta {
     has_diagnostic_error: bool,
     effect_state: Option<super::tool_effect::EffectState>,
     result_is_interrupted: bool,
+    /// Structured rejection kind (`"git_guard"`, etc.) when refused.
+    rejection_kind: Option<String>,
     /// Populated only when `is_error == true` (for non-retryable stall checks).
     error_reason: String,
+}
+
+/// Encapsulates mid-stream continuation prefix state inside `request_round` so
+/// every `delta_reset`, `Stopped`, `Failed`, and `Answer` exit maintains the
+/// exact invariant `committed_deltas == continuation_prefix + streamed`.
+#[derive(Default)]
+struct ContinuationPrefixState {
+    prefix: String,
+}
+
+impl ContinuationPrefixState {
+    fn is_empty(&self) -> bool {
+        self.prefix.is_empty()
+    }
+
+    fn as_str(&self) -> &str {
+        &self.prefix
+    }
+
+    fn push_streamed(&mut self, streamed: &str) {
+        self.prefix.push_str(streamed);
+    }
+
+    fn combined_partial(&self, streamed: &str) -> String {
+        if self.prefix.is_empty() {
+            streamed.to_owned()
+        } else if streamed.is_empty() {
+            self.prefix.clone()
+        } else {
+            format!("{}{streamed}", self.prefix)
+        }
+    }
+
+    fn reset_streamed_prefix(
+        &mut self,
+        loop_state: &mut Loop<'_>,
+        round: u32,
+        streamed: &str,
+        streamed_thinking: &str,
+    ) {
+        if !self.prefix.is_empty() || !streamed.is_empty() || !streamed_thinking.is_empty() {
+            self.prefix.clear();
+            loop_state.emit_reset(round, true);
+        }
+    }
 }
 
 struct Loop<'a> {
@@ -427,6 +475,13 @@ struct Loop<'a> {
     /// message so the next incremental append restores it in O(1) without
     /// cloning or discarding its memoized `estimated_tokens`.
     ledger_unmarked_tail: Option<std::sync::Arc<Message>>,
+    /// True when `heal_context_overflow` adopted an in-memory reduced view on
+    /// a ledger-backed turn so subsequent delta appends preserve that view
+    /// instead of reloading the overflowing durable ledger every round.
+    local_overflow_override: bool,
+    /// Non-transient storage/fence error reported by the background streaming
+    /// delta flusher thread during a round.
+    flusher_fatal_error: Option<StoreError>,
     /// Incremental per-message serialized JSON cache for round checkpoints so
     /// round `k` only serializes newly appended messages.
     checkpoint_cache: CheckpointMessageCache,
@@ -609,6 +664,8 @@ pub fn run_with_runtime(
         cached_ledger_watermark: None,
         ledger_last_msg_is_l0: false,
         ledger_unmarked_tail: None,
+        local_overflow_override: false,
+        flusher_fatal_error: None,
         checkpoint_cache: CheckpointMessageCache::new(),
         history: messages.into_iter().map(std::sync::Arc::new).collect(),
         prior_turn_tool_count,
@@ -809,7 +866,13 @@ impl Loop<'_> {
                     finish_reason,
                     kind,
                     detail,
-                } => return self.settle_failed(round, &finish_reason, &kind, &detail),
+                    partial,
+                } => {
+                    if !partial.is_empty() {
+                        self.trace.content = format!("{}{partial}", self.live_text);
+                    }
+                    return self.settle_failed(round, &finish_reason, &kind, &detail);
+                }
                 RoundEnd::Resend {
                     text_only,
                     backoff_s,
@@ -1298,6 +1361,7 @@ impl Loop<'_> {
         self.request_messages = None;
         self.ledger_unmarked_tail = None;
         self.ledger_last_msg_is_l0 = false;
+        self.local_overflow_override = false;
     }
 
     fn append_messages_to_cached_request_view(&mut self, messages: &[std::sync::Arc<Message>]) {
@@ -1356,6 +1420,23 @@ impl Loop<'_> {
         if self.request_messages.is_none() {
             self.cached_ledger_watermark = tickets.view_watermark;
             return;
+        }
+        if self.local_overflow_override {
+            let durable_sealed_advanced =
+                match (self.cached_ledger_watermark, tickets.view_watermark) {
+                    (Some(prev), Some(next)) => next.sealed_count > prev.sealed_count,
+                    _ => false,
+                };
+            if !durable_sealed_advanced
+                && !tickets.has_recalled_attachment
+                && tickets.sync_fallback_episodes == 0
+                && tickets.sync_fallback_eras == 0
+            {
+                self.cached_ledger_watermark = tickets.view_watermark;
+                self.append_messages_to_cached_request_view(messages);
+                return;
+            }
+            self.local_overflow_override = false;
         }
         let watermark_unchanged = matches!(
             (self.cached_ledger_watermark, tickets.view_watermark),
@@ -1428,11 +1509,11 @@ impl Loop<'_> {
                 Err(error) => return Some(error),
             };
             // On a provably fresh Turn-1 root frame (`frame_id == 0`,
-            // `seq_start == 1`, zero sealed/archived/recalled/fallback work),
-            // `compile_view_readonly` deterministically emits `[System(bp),
-            // ...pending User spans (last bp)]` — identical to `self.history`.
-            // Seed `request_messages` locally to skip a redundant
-            // `turn.ledger.compile_view` IPC before Round 1.
+            // `seq_start == 1`, zero sealed/archived/recalled/fallback work,
+            // AND `ledger_generation` cryptographically proves verbatim-L0
+            // with zero `forced_stub_seqs`, zero `forced_micro_stub_seqs`, and
+            // zero `anchored_rule_revision`), `compile_view_readonly`
+            // deterministically emits `[System(bp), ...pending User spans]`.
             let fresh_root_turn1 = frame.frame_id == 0
                 && !pending.is_empty()
                 && tickets.as_ref().is_some_and(|t| {
@@ -1440,8 +1521,7 @@ impl Loop<'_> {
                         && !t.has_recalled_attachment
                         && t.sync_fallback_episodes == 0
                         && t.sync_fallback_eras == 0
-                        && t.view_watermark
-                            .is_some_and(|w| w.sealed_count == 0 && w.active_watermark <= 1)
+                        && t.view_watermark.is_some_and(is_verbatim_l0_turn1_watermark)
                 });
             if fresh_root_turn1 {
                 let mut seeded: Vec<std::sync::Arc<Message>> =
@@ -1956,14 +2036,14 @@ impl Loop<'_> {
         let mut resend_on_fallback = false;
         let mut deprioritized_providers: HashSet<String> = HashSet::new();
         let mut failed_sources: Vec<Value> = Vec::new();
-        let mut continuation_prefix = String::new();
+        let mut continuation = ContinuationPrefixState::default();
         let mut attempt_counter: u32 = 0;
         loop {
             let attempt = attempt_counter;
             attempt_counter = attempt_counter.saturating_add(1);
             if attempt > 0 && !self.cancel.is_cancelled() && self.is_quiescing() {
                 return RoundEnd::Stopped {
-                    partial: String::new(),
+                    partial: continuation.combined_partial(""),
                 };
             }
             let in_refused_tool_loop =
@@ -1984,10 +2064,10 @@ impl Loop<'_> {
                 .clone()
                 .unwrap_or_else(|| self.history.clone());
             self.ports.tools.project_tool_results(&mut request_msgs);
-            if !continuation_prefix.is_empty() {
+            if !continuation.is_empty() {
                 request_msgs.push(std::sync::Arc::new(Message::text(
                     Role::Assistant,
-                    &continuation_prefix,
+                    continuation.as_str(),
                 )));
                 let mut cue = Message::text(
                     Role::User,
@@ -2255,11 +2335,8 @@ impl Loop<'_> {
                                         };
                                     let run = match start_ack {
                                         Some(ack) => match ack.recv() {
-                                            Err(_) => ToolRun::Cancelled { entered: false },
-                                            Ok(_) if sc.is_cancelled() => {
-                                                ToolRun::Cancelled { entered: false }
-                                            }
-                                            Ok(_) => execute(),
+                                            Ok(true) if !sc.is_cancelled() => execute(),
+                                            _ => ToolRun::Cancelled { entered: false },
                                         },
                                         None => execute(),
                                     };
@@ -2386,22 +2463,10 @@ impl Loop<'_> {
                         let mut merged = streamed_partial_usage
                             .and_then(|v| v.as_object().cloned())
                             .unwrap_or_default();
-                        let has_provider_input = [
-                            "prompt_tokens",
-                            "input_tokens",
-                            "inputTokens",
-                            "promptTokenCount",
-                        ]
-                        .iter()
-                        .any(|k| merged.get(*k).and_then(Value::as_u64).unwrap_or(0) > 0);
-                        let has_provider_output = [
-                            "completion_tokens",
-                            "output_tokens",
-                            "outputTokens",
-                            "candidatesTokenCount",
-                        ]
-                        .iter()
-                        .any(|k| merged.get(*k).and_then(Value::as_u64).unwrap_or(0) > 0);
+                        let initial_counts =
+                            super::cost::extract_usage_counts(&Value::Object(merged.clone()));
+                        let has_provider_input = initial_counts.input_tokens > 0;
+                        let has_provider_output = initial_counts.output_tokens > 0;
                         let mut estimated_any = false;
                         if !has_provider_input {
                             let schema_tokens = self
@@ -2416,41 +2481,33 @@ impl Loop<'_> {
                         }
                         let est_thinking = super::context::estimate_text_tokens(&streamed_thinking);
                         let est_text = super::context::estimate_text_tokens(&streamed);
+                        let est_tools: u64 = announced
+                            .iter()
+                            .map(|(call, _)| {
+                                super::context::estimate_text_tokens(&call.name).saturating_add(
+                                    super::context::estimate_text_tokens(&call.arguments),
+                                )
+                            })
+                            .sum();
                         if !has_provider_output {
-                            let est_out = est_text.saturating_add(est_thinking);
+                            let est_out = est_text
+                                .saturating_add(est_thinking)
+                                .saturating_add(est_tools);
                             merged.insert("completion_tokens".into(), json!(est_out));
                             estimated_any = true;
                         }
-                        let has_reasoning =
-                            ["reasoning_tokens", "thinking_tokens", "thinkingTokens"]
-                                .iter()
-                                .any(|k| merged.get(*k).and_then(Value::as_u64).unwrap_or(0) > 0);
-                        if !has_reasoning && est_thinking > 0 {
+                        if initial_counts.thinking_tokens == 0 && est_thinking > 0 {
                             merged.insert("reasoning_tokens".into(), json!(est_thinking));
                             merged.insert("thinking_tokens".into(), json!(est_thinking));
                             estimated_any = true;
                         }
-                        let in_val = [
-                            "prompt_tokens",
-                            "input_tokens",
-                            "inputTokens",
-                            "promptTokenCount",
-                        ]
-                        .iter()
-                        .find_map(|k| merged.get(*k).and_then(Value::as_u64))
-                        .unwrap_or(0);
-                        let out_val = [
-                            "completion_tokens",
-                            "output_tokens",
-                            "outputTokens",
-                            "candidatesTokenCount",
-                        ]
-                        .iter()
-                        .find_map(|k| merged.get(*k).and_then(Value::as_u64))
-                        .unwrap_or(0);
-                        merged
-                            .entry("total_tokens".to_owned())
-                            .or_insert_with(|| json!(in_val.saturating_add(out_val)));
+                        let final_counts =
+                            super::cost::extract_usage_counts(&Value::Object(merged.clone()));
+                        merged.entry("total_tokens".to_owned()).or_insert_with(|| {
+                            json!(final_counts
+                                .input_tokens
+                                .saturating_add(final_counts.output_tokens))
+                        });
                         merged.insert("interrupted".into(), json!(true));
                         merged.insert("partial".into(), json!(true));
                         if estimated_any {
@@ -2460,7 +2517,18 @@ impl Loop<'_> {
                         self.record_reply_usage(round, &request.model, &Value::Object(merged));
                     }
                 }
-                return RoundEnd::Stopped { partial: streamed };
+                return RoundEnd::Stopped {
+                    partial: continuation.combined_partial(&streamed),
+                };
+            }
+            if let Some(error) = self.flusher_fatal_error.take() {
+                self.discard_announced_tools(round, &announced);
+                return RoundEnd::Failed {
+                    finish_reason: "error".into(),
+                    kind: error.code,
+                    detail: error.message,
+                    partial: continuation.combined_partial(&streamed),
+                };
             }
             if planner_text_only
                 && (!announced.is_empty()
@@ -2473,11 +2541,12 @@ impl Loop<'_> {
                 if let ProviderOutcome::Completed { usage, .. } = &outcome {
                     self.record_reply_usage(round, &request.model, usage);
                 }
-                self.reset_live_text(round, &streamed, &streamed_thinking);
+                continuation.reset_streamed_prefix(self, round, &streamed, &streamed_thinking);
                 return RoundEnd::Failed {
                     finish_reason: "error".into(),
                     kind: "planning_tool_call".into(),
                     detail: "Plan Mode admits text responses only".into(),
+                    partial: String::new(),
                 };
             }
             let text_only =
@@ -2485,7 +2554,7 @@ impl Loop<'_> {
             if let ProviderOutcome::Dropped { ref detail, .. } = outcome {
                 if detail.starts_with(super::provider_wire::DEGENERATE_REPETITION_PREFIX) {
                     self.discard_announced_tools(round, &announced);
-                    self.reset_live_text(round, &streamed, &streamed_thinking);
+                    continuation.reset_streamed_prefix(self, round, &streamed, &streamed_thinking);
                     if self.consecutive_repetition_aborts == 0 {
                         self.consecutive_repetition_aborts = 1;
                         return RoundEnd::RecoverRepetition;
@@ -2494,6 +2563,7 @@ impl Loop<'_> {
                         finish_reason: "error".to_owned(),
                         kind: "degenerate_repetition".to_owned(),
                         detail: detail.clone(),
+                        partial: String::new(),
                     };
                 }
                 if super::delivery_fence::is_delivery_unknown_detail(detail) {
@@ -2501,11 +2571,12 @@ impl Loop<'_> {
                     // unknown; replaying could double-execute or double-bill.
                     // Never resend or enter the whole-turn retry budget.
                     self.discard_announced_tools(round, &announced);
-                    self.reset_live_text(round, &streamed, &streamed_thinking);
+                    continuation.reset_streamed_prefix(self, round, &streamed, &streamed_thinking);
                     return RoundEnd::Failed {
                         finish_reason: "error".to_owned(),
                         kind: super::delivery_fence::DELIVERY_UNKNOWN_ERROR_KIND.to_owned(),
                         detail: detail.clone(),
+                        partial: String::new(),
                     };
                 }
                 // Mid-stream transport drop after visible text was already
@@ -2556,7 +2627,7 @@ impl Loop<'_> {
                         ..
                     } = drop_decision
                     {
-                        continuation_prefix.push_str(&streamed);
+                        continuation.push_streamed(&streamed);
                         self.trace.billing_labels.push(billing_label);
                         let from_provider = dispatched_providers.first().cloned();
                         let (next_providers, _) = self.providers_for_model(&event.fallback_model);
@@ -2568,13 +2639,14 @@ impl Loop<'_> {
                     }
                 }
                 self.discard_announced_tools(round, &announced);
-                self.reset_live_text(round, &streamed, &streamed_thinking);
+                continuation.reset_streamed_prefix(self, round, &streamed, &streamed_thinking);
                 let kind = "premature_close";
                 let Some(backoff_s) = self.turn_retry(kind) else {
                     return RoundEnd::Failed {
                         finish_reason: "error".to_owned(),
                         kind: kind.to_owned(),
                         detail: detail.clone(),
+                        partial: String::new(),
                     };
                 };
                 return RoundEnd::Resend {
@@ -2584,14 +2656,16 @@ impl Loop<'_> {
             }
             if let ProviderOutcome::ContextOverflow { detail } = outcome {
                 self.discard_announced_tools(round, &announced);
-                self.reset_live_text(round, &streamed, &streamed_thinking);
+                continuation.reset_streamed_prefix(self, round, &streamed, &streamed_thinking);
                 match self.heal_context_overflow(round, &request.model, attempt) {
                     OverflowHeal::Shrank => {
                         canonical_text_retry = false;
                         continue;
                     }
                     OverflowHeal::Cancelled => {
-                        return RoundEnd::Stopped { partial: streamed };
+                        return RoundEnd::Stopped {
+                            partial: continuation.combined_partial(""),
+                        };
                     }
                     OverflowHeal::Unshrinkable => {
                         // Before failing `context_limit`, check if any healthy
@@ -2676,6 +2750,7 @@ impl Loop<'_> {
                             finish_reason: "context_limit".to_owned(),
                             kind: "context_limit".to_owned(),
                             detail,
+                            partial: String::new(),
                         };
                     }
                 }
@@ -2787,6 +2862,7 @@ impl Loop<'_> {
                             finish_reason: "error".into(),
                             kind: "internal".into(),
                             detail: "fallback accepted non-completed outcome".into(),
+                            partial: continuation.combined_partial(&streamed),
                         };
                     };
                     if let Some(input) = fact_input.as_ref().filter(|_| facts_returned) {
@@ -2820,11 +2896,7 @@ impl Loop<'_> {
                         self.discard_announced_tools(round, &announced);
                         Vec::new()
                     };
-                    let full_text = if continuation_prefix.is_empty() {
-                        text
-                    } else {
-                        format!("{continuation_prefix}{text}")
-                    };
+                    let full_text = continuation.combined_partial(&text);
                     return RoundEnd::Answer {
                         text: full_text,
                         tool_calls,
@@ -2838,7 +2910,7 @@ impl Loop<'_> {
                 }
                 FallbackDecision::RetrySameModel { backoff_s, .. } => {
                     self.discard_announced_tools(round, &announced);
-                    self.reset_live_text(round, &streamed, &streamed_thinking);
+                    continuation.reset_streamed_prefix(self, round, &streamed, &streamed_thinking);
                     // A same-model 429 resend waits exactly the provider's
                     // named reset (the pause is cancellable) instead of
                     // failing fast merely because that wait exceeds the
@@ -2900,13 +2972,16 @@ impl Loop<'_> {
                                 }
                                 ContextEnforcement::Admitted { .. } => {}
                                 ContextEnforcement::Cancelled => {
-                                    return RoundEnd::Stopped { partial: streamed }
+                                    return RoundEnd::Stopped {
+                                        partial: continuation.combined_partial(""),
+                                    }
                                 }
                                 ContextEnforcement::Refused { refusal, .. } => {
                                     return RoundEnd::Failed {
                                         finish_reason: "context_limit".to_owned(),
                                         kind: "context_limit".to_owned(),
                                         detail: format!("{refusal:?}"),
+                                        partial: String::new(),
                                     }
                                 }
                             }
@@ -2924,9 +2999,14 @@ impl Loop<'_> {
                     if !refusal && !streamed.is_empty() && announced.is_empty() {
                         // Preserve already-streamed visible bytes as an explicit
                         // continuation prefix rather than wiping/replaying them!
-                        continuation_prefix.push_str(&streamed);
+                        continuation.push_streamed(&streamed);
                     } else if discard_partial {
-                        self.reset_live_text(round, &streamed, &streamed_thinking);
+                        continuation.reset_streamed_prefix(
+                            self,
+                            round,
+                            &streamed,
+                            &streamed_thinking,
+                        );
                     }
                     self.trace.billing_labels.push(billing_label);
                     let from_provider = outcome_failed_provider
@@ -2955,8 +3035,14 @@ impl Loop<'_> {
                 }
                 FallbackDecision::Fail { kind } => {
                     self.discard_announced_tools(round, &announced);
-                    if kind == FailureKind::ModelRefusal {
-                        self.reset_live_text(round, &streamed, &streamed_thinking);
+                    let refusal_fail = kind == FailureKind::ModelRefusal;
+                    if refusal_fail {
+                        continuation.reset_streamed_prefix(
+                            self,
+                            round,
+                            &streamed,
+                            &streamed_thinking,
+                        );
                     }
                     let (finish_reason, kind, mut detail) = failure_text(&kind, &outcome);
                     // Whether the provider named a reset time decides only
@@ -2979,6 +3065,12 @@ impl Loop<'_> {
                         && !has_named_reset;
                     if !skip_turn_retry {
                         if let Some(backoff_s) = self.turn_retry(&kind) {
+                            continuation.reset_streamed_prefix(
+                                self,
+                                round,
+                                &streamed,
+                                &streamed_thinking,
+                            );
                             let wait_s = upstream_wait_s.filter(|wait| *wait > backoff_s);
                             return RoundEnd::RetryTurn {
                                 backoff_s: wait_s.unwrap_or(backoff_s),
@@ -2990,6 +3082,11 @@ impl Loop<'_> {
                         finish_reason,
                         kind,
                         detail,
+                        partial: if refusal_fail {
+                            String::new()
+                        } else {
+                            continuation.combined_partial(&streamed)
+                        },
                     };
                 }
             }
@@ -3019,11 +3116,37 @@ impl Loop<'_> {
                     let next_view = messages_from_compiled_view(&compiled, &self.history);
                     let tokens_after = super::context::estimate_messages_tokens(&next_view);
                     if tokens_after < tokens_before {
-                        let msgs_after = next_view.len() as i64;
-                        self.request_messages = Some(next_view);
-                        self.cached_ledger_watermark = None;
-                        self.ledger_unmarked_tail = None;
-                        self.ledger_last_msg_is_l0 = false;
+                        let mut msgs_after = next_view.len() as i64;
+                        let mut final_tokens_after = tokens_after;
+                        // Preserve exact authority watermark when available so
+                        // subsequent delta appends do not re-trigger compile.
+                        if let Ok(with_wm) = binding
+                            .port
+                            .compile_round_context_with_watermark(&frame, "")
+                        {
+                            let wm_view =
+                                messages_from_compiled_view(&with_wm.messages, &self.history);
+                            let wm_tokens = super::context::estimate_messages_tokens(&wm_view);
+                            if wm_tokens < tokens_before {
+                                msgs_after = wm_view.len() as i64;
+                                final_tokens_after = wm_tokens;
+                                self.request_messages = Some(wm_view);
+                                self.cached_ledger_watermark = with_wm.watermark;
+                                self.ledger_last_msg_is_l0 = with_wm.last_span_is_l0;
+                                self.ledger_unmarked_tail = None;
+                                self.local_overflow_override = with_wm.watermark.is_none();
+                            } else {
+                                self.request_messages = Some(next_view);
+                                self.local_overflow_override = true;
+                                self.ledger_unmarked_tail = None;
+                                self.ledger_last_msg_is_l0 = false;
+                            }
+                        } else {
+                            self.request_messages = Some(next_view);
+                            self.local_overflow_override = true;
+                            self.ledger_unmarked_tail = None;
+                            self.ledger_last_msg_is_l0 = false;
+                        }
                         self.ports.tools.on_context_compacted();
                         let conv_id = frame.conversation_id.clone();
                         let ts = std::time::SystemTime::now()
@@ -3036,7 +3159,7 @@ impl Loop<'_> {
                             &self.config.attempt_id,
                             model,
                             tokens_before as i64,
-                            tokens_after as i64,
+                            final_tokens_after as i64,
                             msgs_before,
                             msgs_after,
                             ts,
@@ -3092,9 +3215,9 @@ impl Loop<'_> {
             );
             if matches!(res, OverflowCompaction::Shrank { .. }) {
                 self.request_messages = Some(working);
-                self.cached_ledger_watermark = None;
+                self.local_overflow_override = true;
                 self.ledger_unmarked_tail = None;
-                self.ledger_last_msg_is_l0 = false;
+                self.ledger_last_msg_is_l0 = true;
             }
             res
         } else {
@@ -3158,10 +3281,13 @@ impl Loop<'_> {
     }
 
     fn turn_retry(&mut self, kind: &str) -> Option<f64> {
-        if self.turn_retries >= self.config.auto_turn_retry_max {
-            return None;
-        }
-        let backoff = auto_retry_turn(kind, self.turn_retries, false, false)?;
+        let backoff = auto_retry_turn_with_limit(
+            kind,
+            self.turn_retries,
+            self.config.auto_turn_retry_max,
+            false,
+            false,
+        )?;
         self.turn_retries += 1;
         Some(backoff)
     }
@@ -3420,12 +3546,6 @@ impl Loop<'_> {
             },
             obj,
         )
-    }
-
-    fn reset_live_text(&mut self, round: u32, streamed: &str, streamed_thinking: &str) {
-        if !streamed.is_empty() || !streamed_thinking.is_empty() {
-            self.emit_reset(round, true);
-        }
     }
 
     fn emit_reset(&mut self, round: u32, discard: bool) {
@@ -4247,6 +4367,9 @@ impl Loop<'_> {
         }
         let mut round_meta_notes: Vec<String> = Vec::new();
         for (index, (call, slot)) in effective_calls.iter().zip(settled).enumerate() {
+            if self.tool_settlement_error.is_some() {
+                break;
+            }
             let (effect, run) = match planned_tool_slot(slot, index) {
                 Ok(planned) => planned,
                 Err(error) => {
@@ -4268,6 +4391,9 @@ impl Loop<'_> {
                 repaired_metas[index].as_ref(),
                 rejections[index].take(),
             ));
+            if self.tool_settlement_error.is_some() {
+                break;
+            }
         }
         if self.tool_settlement_error.is_some() {
             self.ports.tools.discard_pending_tool_images();
@@ -4655,6 +4781,10 @@ impl Loop<'_> {
             && (result.contains("interrupted")
                 || result.contains("cancelled")
                 || result.contains("paused"));
+        let rejection_kind = rejection_obj
+            .as_ref()
+            .and_then(|rej| rej.get("kind").and_then(Value::as_str))
+            .map(str::to_owned);
         let compact = CompactToolMeta {
             round,
             name: call.name.clone(),
@@ -4663,6 +4793,7 @@ impl Loop<'_> {
             has_diagnostic_error: !is_error && has_post_edit_diagnostic_error(&call.name, &result),
             effect_state: Some(effect.state),
             result_is_interrupted,
+            rejection_kind,
             error_reason: if is_error {
                 result.clone()
             } else {
@@ -4808,14 +4939,21 @@ impl Loop<'_> {
             .iter()
             .filter_map(|call_id| self.tool_call_meta.get(call_id))
             .map(|meta| {
-                let status = if meta.is_error { "error" } else { "done" };
+                let is_rejected = meta.rejection_kind.is_some();
+                let status = if is_rejected {
+                    "rejected"
+                } else if meta.is_error {
+                    "error"
+                } else {
+                    "done"
+                };
                 ToolRoundOutcome {
                     tool_name: meta.name.clone(),
                     batch: u64::from(meta.round),
                     round_num: Some(i64::from(meta.round)),
                     status: status.into(),
-                    rejected: None,
-                    rejection_kind: None,
+                    rejected: meta.rejection_kind.clone(),
+                    rejection_kind: meta.rejection_kind.clone(),
                     results: vec![ToolResultMeta {
                         not_run: false,
                         badge: if meta.has_diagnostic_error {
@@ -4829,7 +4967,7 @@ impl Loop<'_> {
                             String::new()
                         },
                         exit_code: None,
-                        rejected: false,
+                        rejected: is_rejected,
                         reason: meta.error_reason.clone(),
                     }],
                 }
@@ -4965,7 +5103,8 @@ impl Loop<'_> {
             attempt_id: &self.config.attempt_id,
             messages: &self.history,
             includes_current_run: true,
-            unverified_inbox_delivery: !self.ledger.pending().is_empty(),
+            unverified_inbox_delivery: !self.ledger.pending().is_empty()
+                || !self.bg_ledger.carried_ids(&self.history).is_empty(),
             repeatable_cut_call_ids: &repeatable_cut,
             prior_turn_tool_count: self.prior_turn_tool_count,
             content: &committed_content,
@@ -5037,6 +5176,10 @@ impl Loop<'_> {
         if sync.dropped_uncommitted {
             self.stream_deltas_discarded = true;
         }
+        if let Some(error) = sync.fatal_error {
+            self.trace.control_errors.push(error.clone());
+            self.flusher_fatal_error.get_or_insert(error);
+        }
         if !sync.committed_content.is_empty() {
             self.committed_content.push_str(&sync.committed_content);
         }
@@ -5061,6 +5204,7 @@ impl Loop<'_> {
             || self.skip_next_checkpoint
             || self.tool_settlement_error.is_some()
             || !self.ledger.pending().is_empty()
+            || !self.bg_ledger.carried_ids(&self.history).is_empty()
             || !self.repeatable_cut_call_ids(abort_reason).is_empty()
         {
             return false;
@@ -5238,16 +5382,28 @@ impl Loop<'_> {
         Self::retry_transient_with(self.ports.store, self.cancel, call)
     }
 
-    /// `requeue_steers` is replay-safe: its storage command identity is
-    /// deterministic (`steer-requeue-enqueue:<digest>`). Terminal salvage runs
-    /// after a Stop/cancel, so the `retry_transient` cancel gate would
-    /// abandon the first transient error and record the steer only in
-    /// `pending_steer_requeues`, which has no consumer. Wait out transient
-    /// failures regardless of cancellation; the storage client owns the wait.
-    fn retry_requeue_transient(&self, records: &[Value]) -> Result<(), StoreError> {
+    fn is_process_shutdown_cancel(&self) -> bool {
+        self.is_quiescing()
+            || self
+                .cancel
+                .reason()
+                .as_deref()
+                .is_some_and(super::abort::names_restart)
+    }
+
+    /// Symmetric retry predicate for terminal steer salvage (`take_steers` and
+    /// `requeue_steers`): both are replay-safe and run after user Stop/cancel,
+    /// so user cancellation must not drop late steers asymmetrically; however
+    /// quiesce/planned-restart exits immediately so shutdown never hangs
+    /// waiting on a restarting store (leaving steers durable on
+    /// `_userSteerInjects` for recovery drain).
+    fn retry_salvage_transient<T>(
+        &self,
+        mut call: impl FnMut(&dyn DurableStore) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
         loop {
-            match self.ports.store.requeue_steers(records) {
-                Err(error) if error.transient => continue,
+            match call(self.ports.store) {
+                Err(error) if error.transient && !self.is_process_shutdown_cancel() => continue,
                 other => return other,
             }
         }
@@ -5291,7 +5447,7 @@ impl Loop<'_> {
             }
         };
         let projection = self.projection("done");
-        self.commit_terminal(TerminalCandidate::done(done, projection));
+        self.commit_terminal(TerminalCandidate::done(done, projection), false);
     }
 
     /// A failed Turn settles `done` with its error envelope, as
@@ -5339,7 +5495,7 @@ impl Loop<'_> {
         if self.deadline_usage_unconfirmed {
             projection["usageComplete"] = Value::Bool(false);
         }
-        self.commit_terminal(TerminalCandidate::done(done, projection));
+        self.commit_terminal(TerminalCandidate::done(done, projection), false);
     }
 
     fn settle_storage_failure(&mut self, error: &StoreError) {
@@ -5362,6 +5518,7 @@ impl Loop<'_> {
         if reason == super::serve::attended_deadline::EXCEEDED {
             return self.settle_failed(round, "error", "budget_exceeded", &reason);
         }
+        let verdict = super::abort::stop_verdict(&reason);
         let plan = settle_plan(Some(&reason), false);
         let checkpoint_saved = if !already_closed_and_checkpointed {
             self.emit("round_end", json!({"roundNum": round, "reason": "aborted"}));
@@ -5383,23 +5540,61 @@ impl Loop<'_> {
             quiesce_checkpointed.unwrap_or(true)
         };
         let model = self.fallback.model_for_request(false).to_string();
-        let done = stop_done_event(&reason, "user", pre_abort_finish, &model);
+        let provenance = match super::abort::abort_cause(&reason).cause.initiator {
+            super::abort::AbortInitiator::Person
+                if super::cancel_cause::cause_of(&reason).is_some() =>
+            {
+                reason.as_str()
+            }
+            _ => "",
+        };
+        let done = stop_done_event(&reason, provenance, pre_abort_finish, &model);
         self.trace.finish_reason = done.finish_reason.clone();
-        let status = if plan.paused {
+        let status = if verdict.status == super::abort::TurnStatus::Failed {
+            let err_kind = done
+                .error
+                .as_ref()
+                .and_then(|e| e.get("kind").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(verdict.cause.as_str())
+                .to_owned();
+            let err_detail = done
+                .error
+                .as_ref()
+                .and_then(|e| e.get("detail").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    let label = super::abort::system_abort_label(&reason);
+                    if label.is_empty() {
+                        reason.clone()
+                    } else {
+                        label
+                    }
+                });
+            self.trace.error_kind = Some(err_kind);
+            if !err_detail.trim().is_empty() {
+                self.trace.error_detail = Some(err_detail);
+            }
+            "error"
+        } else if plan.paused {
             "interrupted"
         } else {
             "aborted"
         };
         let mut projection = self.projection(status);
+        projection["settlementCause"] = Value::from(verdict.cause);
+        projection["settlementEvidence"] = Value::from(verdict.evidence);
         projection["checkpointCommitted"] = Value::Bool(checkpoint_saved);
         if self.interrupted_usage_unconfirmed {
             projection["usageComplete"] = Value::Bool(false);
         }
-        self.commit_terminal(TerminalCandidate::done(done, projection));
+        let restart_paused = super::abort::is_pause(&reason);
+        self.commit_terminal(TerminalCandidate::done(done, projection), restart_paused);
     }
 
     fn salvage_steers(&mut self) {
-        let late = match self.retry_transient(|store| store.take_steers()) {
+        let late = match self.retry_salvage_transient(|store| store.take_steers()) {
             Ok(records) => take_steers(&records, Vec::new(), &self.ledger),
             Err(error) => {
                 self.trace.control_errors.push(error);
@@ -5413,22 +5608,48 @@ impl Loop<'_> {
             .map(|item| delivery_record(item, 0, "pending"))
             .collect();
         if !records.is_empty() {
-            if let Err(error) = self.retry_requeue_transient(&records) {
+            if let Err(error) = self.retry_salvage_transient(|store| store.requeue_steers(&records))
+            {
                 self.trace.control_errors.push(error);
                 self.trace.pending_steer_requeues.extend(records);
             }
         }
     }
 
-    fn commit_terminal(&mut self, candidate: TerminalCandidate) {
+    fn commit_terminal(&mut self, candidate: TerminalCandidate, restart_paused: bool) {
         let kind = candidate.kind;
         let terminal_event = candidate.event.clone();
         let retained_candidate = candidate.clone();
         if self.settlement.propose(candidate).is_err() {
             return;
         }
-        self.salvage_steers();
-        self.flush_events();
+        if !restart_paused {
+            self.salvage_steers();
+        }
+        if let Err(error) = self.commit_pending_events() {
+            self.trace.control_errors.push(error.clone());
+            let has_authoritative_uncommitted = self.pending_events.iter().any(|ev| {
+                matches!(
+                    ev["type"].as_str(),
+                    Some(
+                        "tool_start"
+                            | "tool_complete"
+                            | "tool_effect"
+                            | "round_usage"
+                            | "model_fallback"
+                            | "compaction_started"
+                            | "compaction_completed"
+                            | "compaction_failed"
+                    )
+                )
+            });
+            if is_fatal_fence_store_error(&error) || has_authoritative_uncommitted {
+                self.trace.kind = kind;
+                self.trace.pending_terminal = Some(retained_candidate);
+                self.trace.settlement_error = Some(error);
+                return;
+            }
+        }
         loop {
             match self.settlement.commit(self.ports.store, self.ports.sink) {
                 Ok(settled) => {
@@ -6304,6 +6525,7 @@ fn classify_refusal_kind(reason: &str) -> &'static str {
 #[derive(Default)]
 struct DeltaSync {
     dropped_uncommitted: bool,
+    fatal_error: Option<StoreError>,
     committed_content: String,
     committed_thinking: String,
 }
@@ -6345,6 +6567,7 @@ struct StreamingDeltaState {
     committed_content: String,
     committed_thinking: String,
     dropped_uncommitted: bool,
+    fatal_error: Option<StoreError>,
     flushing: bool,
     closed: bool,
     exited: bool,
@@ -6376,6 +6599,7 @@ impl StreamingDeltaShared {
                 committed_content: String::new(),
                 committed_thinking: String::new(),
                 dropped_uncommitted: false,
+                fatal_error: None,
                 flushing: false,
                 closed: false,
                 exited: false,
@@ -6427,6 +6651,7 @@ impl StreamingDeltaShared {
     fn take_sync_locked(state: &mut StreamingDeltaState) -> DeltaSync {
         DeltaSync {
             dropped_uncommitted: std::mem::take(&mut state.dropped_uncommitted),
+            fatal_error: state.fatal_error.take(),
             committed_content: std::mem::take(&mut state.committed_content),
             committed_thinking: std::mem::take(&mut state.committed_thinking),
         }
@@ -6570,9 +6795,6 @@ impl StreamingDeltaShared {
                             };
                             match emitter.emit("delta", Value::Object(fields)) {
                                 Ok(admitted) => {
-                                    if state.capture_trace {
-                                        state.trace_events.push(admitted.clone());
-                                    }
                                     state.flushing = true;
                                     break FlushSlot::Delta { event: admitted };
                                 }
@@ -6589,9 +6811,6 @@ impl StreamingDeltaShared {
                             };
                             match emitter.emit("tool_start", fields) {
                                 Ok(admitted) => {
-                                    if state.capture_trace {
-                                        state.trace_events.push(admitted.clone());
-                                    }
                                     state.flushing = true;
                                     break FlushSlot::ToolStart {
                                         event: admitted,
@@ -6610,50 +6829,100 @@ impl StreamingDeltaShared {
             };
             match slot {
                 FlushSlot::Delta { event } => {
-                    let committed = loop {
+                    let result = loop {
                         match store.record_events(std::slice::from_ref(&event)) {
                             Err(error) if error.transient && !cancel.is_cancelled() => continue,
-                            other => break other.is_ok(),
+                            other => break other,
                         }
                     };
-                    if committed {
-                        sink.publish(&event);
-                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(chunk) = event.get("content").and_then(Value::as_str) {
-                            state.committed_content.push_str(chunk);
+                    match result {
+                        Ok(()) => {
+                            sink.publish(&event);
+                            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            if state.capture_trace {
+                                state.trace_events.push(event.clone());
+                            }
+                            if let Some(chunk) = event.get("content").and_then(Value::as_str) {
+                                state.committed_content.push_str(chunk);
+                            }
+                            if let Some(chunk) = event.get("thinking").and_then(Value::as_str) {
+                                state.committed_thinking.push_str(chunk);
+                            }
+                            state.flushing = false;
+                            self.cond.notify_all();
                         }
-                        if let Some(chunk) = event.get("thinking").and_then(Value::as_str) {
-                            state.committed_thinking.push_str(chunk);
+                        Err(error) => {
+                            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            state.dropped_uncommitted = true;
+                            if is_fatal_fence_store_error(&error) && state.fatal_error.is_none() {
+                                state.fatal_error = Some(error);
+                            }
+                            state.flushing = false;
+                            self.cond.notify_all();
                         }
-                        state.flushing = false;
-                        self.cond.notify_all();
-                    } else {
-                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        state.dropped_uncommitted = true;
-                        state.flushing = false;
-                        self.cond.notify_all();
                     }
                 }
                 FlushSlot::ToolStart { event, ack } => {
-                    let committed = loop {
+                    let result = loop {
                         match store.record_events(std::slice::from_ref(&event)) {
                             Err(error) if error.transient && !cancel.is_cancelled() => continue,
-                            other => break other.is_ok(),
+                            other => break other,
                         }
                     };
-                    if committed {
-                        sink.publish(&event);
-                    }
-                    {
-                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        state.flushing = false;
-                        self.cond.notify_all();
-                    }
+                    let committed = match result {
+                        Ok(()) => {
+                            sink.publish(&event);
+                            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            if state.capture_trace {
+                                state.trace_events.push(event);
+                            }
+                            state.flushing = false;
+                            self.cond.notify_all();
+                            true
+                        }
+                        Err(error) => {
+                            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            if is_fatal_fence_store_error(&error) && state.fatal_error.is_none() {
+                                state.fatal_error = Some(error);
+                            }
+                            state.flushing = false;
+                            self.cond.notify_all();
+                            false
+                        }
+                    };
                     let _ = ack.send(committed);
                 }
             }
         }
     }
+}
+
+fn is_fatal_fence_store_error(error: &StoreError) -> bool {
+    !error.transient
+        && matches!(
+            error.code.as_str(),
+            "turn_attempt_stale_fence"
+                | "conversation_attempt_stale_fence"
+                | "worker_lease_lost"
+                | "storage_authority_integrity"
+                | "storage_frame_overflow"
+                | "dispatch_grant_revoked"
+        )
+}
+
+fn is_verbatim_l0_turn1_watermark(w: LedgerViewWatermark) -> bool {
+    if w.sealed_count != 0 || w.active_watermark > 1 {
+        return false;
+    }
+    let mut clean_meta = tofu_compaction::context_ledger::span_ledger::FrameMeta::new(
+        tofu_compaction::context_ledger::span_ledger::FrameId(0),
+        None,
+    );
+    clean_meta.saved_l0_start_group =
+        tofu_compaction::context_ledger::span_ledger::TurnGroupId(w.active_watermark);
+    let (expected_gen, _, _) =
+        tofu_compaction::context_ledger::ops::view_state_watermark(&clean_meta);
+    w.ledger_generation == expected_gen
 }
 
 /// Report a refused non-contract event without panicking when stderr is
@@ -8009,6 +8278,8 @@ mod streaming_delta_tests {
             cached_ledger_watermark: None,
             ledger_last_msg_is_l0: false,
             ledger_unmarked_tail: None,
+            local_overflow_override: false,
+            flusher_fatal_error: None,
             checkpoint_cache: CheckpointMessageCache::new(),
             history: vec![Arc::new(assistant), Arc::new(tool_msg.clone())],
             prior_turn_tool_count: 0,
@@ -8177,6 +8448,8 @@ mod streaming_delta_tests {
             cached_ledger_watermark: None,
             ledger_last_msg_is_l0: false,
             ledger_unmarked_tail: None,
+            local_overflow_override: false,
+            flusher_fatal_error: None,
             checkpoint_cache: CheckpointMessageCache::new(),
             history: Vec::new(),
             prior_turn_tool_count: 0,
@@ -12610,7 +12883,7 @@ mod smart_429_failover_tests {
                 _: &mut dyn FnMut(StreamItem),
                 cancel: &CancelToken,
             ) -> ProviderOutcome {
-                cancel.cancel(super::super::abort::PLANNED_RESTART);
+                cancel.cancel("user_abort");
                 ProviderOutcome::Cancelled {
                     partial_text: String::new(),
                 }
@@ -12906,760 +13179,13 @@ mod smart_429_failover_tests {
 }
 
 #[cfg(test)]
-mod session_shape_guard_tests {
-    use super::*;
-
-    #[test]
-    fn missing_planned_tool_slot_returns_typed_error_instead_of_panicking() {
-        let error = planned_tool_slot(None, 3).expect_err("missing slot must be typed error");
-        assert_eq!(error.code, "invalid_session_state");
-        assert!(!error.transient);
-        assert!(error.message.contains("call index 3"));
-    }
-
-    #[test]
-    fn malformed_done_event_fields_return_typed_error_instead_of_panicking() {
-        let error = parse_done_event_fields(json!({"finishReason": 42}))
-            .expect_err("non-string finishReason must be a typed error");
-        assert_eq!(error.code, "invalid_session_state");
-        assert!(error.message.contains("done event"));
-        let valid = parse_done_event_fields(json!({"finishReason": "stop", "model": "m"}))
-            .expect("valid fields still parse");
-        assert_eq!(valid.finish_reason.as_deref(), Some("stop"));
-        assert_eq!(valid.model.as_deref(), Some("m"));
-    }
-
-    #[test]
-    fn push_into_missing_open_wave_returns_typed_error_instead_of_panicking() {
-        let mut waves: Vec<Vec<u32>> = Vec::new();
-        let error = push_open_wave(&mut waves, 1).expect_err("missing open wave is typed error");
-        assert_eq!(error.code, "invalid_session_state");
-        assert!(!error.transient);
-        waves.push(Vec::new());
-        push_open_wave(&mut waves, 1).expect("open wave accepts the item");
-        assert_eq!(waves, vec![vec![1]]);
-    }
-
-    #[test]
-    fn second_emitter_take_returns_typed_error_instead_of_panicking() {
-        let shared = StreamingDeltaShared::new(Emitter::new("task-1", "attempt-1"), false);
-        assert!(
-            shared.take_emitter_and_trace().is_ok(),
-            "first take owns the emitter"
-        );
-        let error = match shared.take_emitter_and_trace() {
-            Err(error) => error,
-            Ok(_) => panic!("second take must be a typed error"),
-        };
-        assert_eq!(error.code, "invalid_session_state");
-        assert!(error.message.contains("emitter ownership"));
-    }
-
-    #[test]
-    fn context_overflow_switches_to_strictly_larger_healthy_fallback_model() {
-        use super::smart_429_failover_tests::{NoopSink, NoopStore, NoopTools};
-        struct OverflowThenLargerProvider;
-        impl ProviderPort for OverflowThenLargerProvider {
-            fn stream(
-                &self,
-                request: &ProviderRequest,
-                on_item: &mut dyn FnMut(StreamItem),
-                _cancel: &CancelToken,
-            ) -> ProviderOutcome {
-                if request.model == "small-128k" {
-                    ProviderOutcome::ContextOverflow {
-                        detail: "prompt exceeds 128k context".into(),
-                    }
-                } else if request.model == "large-1m" {
-                    on_item(StreamItem::Text("handled by 1M context model".into()));
-                    ProviderOutcome::Completed {
-                        text: "handled by 1M context model".into(),
-                        tool_calls: Vec::new(),
-                        finish_reason: "stop".into(),
-                        usage: Value::Null,
-                        reasoning_blocks: Vec::new(),
-                    }
-                } else {
-                    ProviderOutcome::Internal {
-                        detail: format!("unexpected model {}", request.model),
-                    }
-                }
-            }
-        }
-        let cancel = CancelToken::new();
-        let provider = OverflowThenLargerProvider;
-        let redactor = super::super::redaction::ExactValueRedactor::new([]);
-        let pause = |_: f64| {};
-        let config = SessionConfig {
-            task_id: "t-overflow".into(),
-            attempt_id: "a-overflow".into(),
-            turn_id: "turn-overflow".into(),
-            owner_user_id: 1,
-            primary_model: "small-128k".into(),
-            fallback_model: Some("large-1m".into()),
-            resumed_accepted_model: None,
-            auto_turn_retry_max: 0,
-        };
-        let runtime = RuntimeOptions {
-            fallback_models: vec!["tiny-64k".into(), "large-1m".into()],
-            model_context_windows: HashMap::from([
-                ("small-128k".into(), 128_000),
-                ("tiny-64k".into(), 64_000),
-                ("large-1m".into(), 1_000_000),
-            ]),
-            ..RuntimeOptions::default()
-        };
-        let outcome = run_with_runtime(
-            &config,
-            vec![Message::text(Role::User, "analyze large document")],
-            String::new(),
-            &Ports {
-                provider: &provider,
-                tools: &NoopTools,
-                store: &NoopStore,
-                sink: &NoopSink,
-                redactor: &redactor,
-                pause: &pause,
-            },
-            &runtime,
-            &cancel,
-        );
-        assert_eq!(outcome.kind, TerminalKind::Done);
-        assert_eq!(outcome.content, "handled by 1M context model");
-        assert!(outcome
-            .fallbacks
-            .iter()
-            .any(|f| f.from == "small-128k" && f.to == "large-1m" && f.kind == "context_limit"));
-    }
-
-    #[test]
-    fn mid_stream_rate_limit_preserves_emitted_prefix_and_continues_on_fallback_without_delta_reset(
-    ) {
-        use super::smart_429_failover_tests::{NoopSink, NoopStore, NoopTools};
-        struct MidStreamFailProvider;
-        impl ProviderPort for MidStreamFailProvider {
-            fn stream(
-                &self,
-                request: &ProviderRequest,
-                on_item: &mut dyn FnMut(StreamItem),
-                _cancel: &CancelToken,
-            ) -> ProviderOutcome {
-                if request.model == "primary-m" {
-                    on_item(StreamItem::Text("Hello ".into()));
-                    ProviderOutcome::HttpError {
-                        status: 429,
-                        partial_text: "Hello ".into(),
-                        detail:
-                            r#"{"error":{"code":"insufficient_quota","message":"quota exhausted"}}"#
-                                .into(),
-                    }
-                } else {
-                    assert!(
-                        request
-                            .messages
-                            .iter()
-                            .any(|m| m.role == Role::Assistant && m.content == "Hello "),
-                        "fallback request must receive the already-emitted continuation prefix"
-                    );
-                    on_item(StreamItem::Text("world!".into()));
-                    ProviderOutcome::Completed {
-                        text: "world!".into(),
-                        tool_calls: Vec::new(),
-                        finish_reason: "stop".into(),
-                        usage: Value::Null,
-                        reasoning_blocks: Vec::new(),
-                    }
-                }
-            }
-        }
-        let cancel = CancelToken::new();
-        let provider = MidStreamFailProvider;
-        let redactor = super::super::redaction::ExactValueRedactor::new([]);
-        let pause = |_: f64| {};
-        let config = SessionConfig {
-            task_id: "t-mid".into(),
-            attempt_id: "a-mid".into(),
-            turn_id: "turn-mid".into(),
-            owner_user_id: 1,
-            primary_model: "primary-m".into(),
-            fallback_model: Some("backup-m".into()),
-            resumed_accepted_model: None,
-            auto_turn_retry_max: 0,
-        };
-        let runtime = RuntimeOptions {
-            fallback_models: vec!["backup-m".into()],
-            ..RuntimeOptions::default()
-        };
-        let outcome = run_with_runtime(
-            &config,
-            vec![Message::text(Role::User, "greet")],
-            String::new(),
-            &Ports {
-                provider: &provider,
-                tools: &NoopTools,
-                store: &NoopStore,
-                sink: &NoopSink,
-                redactor: &redactor,
-                pause: &pause,
-            },
-            &runtime,
-            &cancel,
-        );
-        assert_eq!(outcome.kind, TerminalKind::Done);
-        assert_eq!(outcome.content, "Hello world!");
-        assert!(
-            !outcome.events.iter().any(|e| e["type"] == "delta_reset"),
-            "must never emit delta_reset when preserving mid-stream continuation prefix"
-        );
-    }
-
-    #[test]
-    fn supply_wait_event_is_emitted_when_supply_authority_is_attached_and_rate_limited() {
-        use super::smart_429_failover_tests::{NoopSink, NoopStore, NoopTools};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        struct Flaky429Provider {
-            calls: AtomicUsize,
-        }
-        impl ProviderPort for Flaky429Provider {
-            fn stream(
-                &self,
-                _request: &ProviderRequest,
-                on_item: &mut dyn FnMut(StreamItem),
-                _cancel: &CancelToken,
-            ) -> ProviderOutcome {
-                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    ProviderOutcome::HttpError {
-                        status: 429,
-                        partial_text: String::new(),
-                        detail: "Rate limit exceeded; retry after 5s".into(),
-                    }
-                } else {
-                    on_item(StreamItem::Text("ok after wait".into()));
-                    ProviderOutcome::Completed {
-                        text: "ok after wait".into(),
-                        tool_calls: Vec::new(),
-                        finish_reason: "stop".into(),
-                        usage: Value::Null,
-                        reasoning_blocks: Vec::new(),
-                    }
-                }
-            }
-        }
-        let cancel = CancelToken::new();
-        let provider = Flaky429Provider {
-            calls: AtomicUsize::new(0),
-        };
-        let redactor = super::super::redaction::ExactValueRedactor::new([]);
-        let pause = |_: f64| {};
-        let config = SessionConfig {
-            task_id: "t-wait".into(),
-            attempt_id: "a-wait".into(),
-            turn_id: "turn-wait".into(),
-            owner_user_id: 1,
-            primary_model: "solo-m".into(),
-            fallback_model: None,
-            resumed_accepted_model: None,
-            auto_turn_retry_max: 1,
-        };
-        let runtime = RuntimeOptions {
-            fallback_disabled: true,
-            supply_authority: Some(Arc::new(
-                tofu_model_routing::resilience::SupplyHealthAuthority::new(),
-            )),
-            ..RuntimeOptions::default()
-        };
-        let outcome = run_with_runtime(
-            &config,
-            vec![Message::text(Role::User, "ping")],
-            String::new(),
-            &Ports {
-                provider: &provider,
-                tools: &NoopTools,
-                store: &NoopStore,
-                sink: &NoopSink,
-                redactor: &redactor,
-                pause: &pause,
-            },
-            &runtime,
-            &cancel,
-        );
-        assert_eq!(outcome.kind, TerminalKind::Done);
-        assert_eq!(outcome.content, "ok after wait");
-        let wait_ev = outcome
-            .events
-            .iter()
-            .find(|e| e["type"] == "supply_wait")
-            .expect("expected supply_wait SSE event before rate-limit wait");
-        assert!(wait_ev["waitMs"].as_u64().unwrap_or(0) > 0);
-        assert_eq!(wait_ev["resumingModel"], "solo-m");
-    }
-
-    #[test]
-    fn failover_selector_prefers_context_fitting_and_reasoning_capable_models_while_degrading_cleanly(
-    ) {
-        let mut caps: HashMap<String, Vec<String>> = HashMap::new();
-        caps.insert("qwen2.5-7b-instruct".into(), vec!["text".into()]);
-        caps.insert(
-            "non-reasoning-large".into(),
-            vec!["text".into(), "vision".into()],
-        );
-        caps.insert(
-            "reasoning-small".into(),
-            vec!["text".into(), "vision".into(), "thinking".into()],
-        );
-        caps.insert(
-            "reasoning-large".into(),
-            vec!["text".into(), "vision".into(), "thinking".into()],
-        );
-
-        let mut windows: HashMap<String, u64> = HashMap::new();
-        windows.insert("qwen2.5-7b-instruct".into(), 32_768);
-        windows.insert("non-reasoning-large".into(), 500_000);
-        windows.insert("reasoning-small".into(), 128_000);
-        windows.insert("reasoning-large".into(), 1_000_000);
-
-        let mut reasoning_support: HashMap<String, bool> = HashMap::new();
-        reasoning_support.insert("qwen2.5-7b-instruct".into(), false);
-        reasoning_support.insert("non-reasoning-large".into(), false);
-        reasoning_support.insert("reasoning-small".into(), true);
-        reasoning_support.insert("reasoning-large".into(), true);
-
-        let mut providers: HashMap<String, Vec<String>> = HashMap::new();
-        providers.insert("qwen2.5-7b-instruct".into(), vec!["auto_vllm_8000".into()]);
-        providers.insert("non-reasoning-large".into(), vec!["provider_a".into()]);
-        providers.insert("reasoning-small".into(), vec!["provider_b".into()]);
-        providers.insert("reasoning-large".into(), vec!["provider_c".into()]);
-
-        let runtime = RuntimeOptions {
-            model_capabilities: caps,
-            model_context_windows: windows,
-            model_reasoning_supported: reasoning_support,
-            model_providers: providers,
-            request_wants_reasoning: true,
-            ..Default::default()
-        };
-        let remaining = vec![
-            "qwen2.5-7b-instruct".to_owned(),
-            "reasoning-small".to_owned(),
-            "non-reasoning-large".to_owned(),
-            "reasoning-large".to_owned(),
-        ];
-        let deprioritized: HashSet<String> = HashSet::new();
-
-        // 386k-token vision + reasoning prompt (mxxth1ow102our):
-        // - rejects text-only qwen2.5-7b-instruct,
-        // - ranks context-fitting (>= 386k) ahead of 128k reasoning-small,
-        // - ranks reasoning-large ahead of non-reasoning-large!
-        let picked = select_best_fallback_candidate(
-            &runtime,
-            &remaining,
-            "gemini-4-neon",
-            true,
-            false,
-            true,
-            386_406,
-            &deprioritized,
-        );
-        assert_eq!(picked, Some(3), "must pick reasoning-large");
-
-        // Text-only small prompt with reasoning active: prefers reasoning-small over qwen2.5-7b-instruct.
-        let picked_small_reasoning = select_best_fallback_candidate(
-            &runtime,
-            &remaining[..2],
-            "gemini-4-neon",
-            false,
-            false,
-            true,
-            4_000,
-            &deprioritized,
-        );
-        assert_eq!(picked_small_reasoning, Some(1), "must pick reasoning-small");
-
-        // When every remaining candidate is smaller than 386k, picks the largest context window
-        // (128k reasoning-small ahead of 32k qwen2.5-7b-instruct).
-        let picked_overflow = select_best_fallback_candidate(
-            &runtime,
-            &remaining[..2],
-            "gemini-4-neon",
-            false,
-            false,
-            true,
-            386_406,
-            &deprioritized,
-        );
-        assert_eq!(picked_overflow, Some(1));
-
-        // When ONLY a non-reasoning model remains for a text-only prompt, gracefully falls back to it.
-        let picked_degraded = select_best_fallback_candidate(
-            &runtime,
-            &remaining[..1],
-            "gemini-4-neon",
-            false,
-            false,
-            true,
-            4_000,
-            &deprioritized,
-        );
-        assert_eq!(picked_degraded, Some(0));
-
-        // Vision prompt NEVER falls back to text-only qwen2.5-7b-instruct.
-        let picked_vision_blocked = select_best_fallback_candidate(
-            &runtime,
-            &remaining[..1],
-            "gemini-4-neon",
-            true,
-            false,
-            true,
-            4_000,
-            &deprioritized,
-        );
-        assert_eq!(picked_vision_blocked, None);
-    }
-
-    #[test]
-    fn parallel_fast_tool_records_own_t_end_not_slow_sibling_duration() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Duration;
-
-        struct TwoToolProvider(AtomicUsize);
-        impl ProviderPort for TwoToolProvider {
-            fn stream(
-                &self,
-                _req: &ProviderRequest,
-                on_item: &mut dyn FnMut(StreamItem),
-                _cancel: &CancelToken,
-            ) -> ProviderOutcome {
-                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-                    let fast_call = ToolCall {
-                        id: "call_fast".into(),
-                        name: "read_file".into(),
-                        arguments: r#"{"path":"a.rs"}"#.into(),
-                    };
-                    let slow_call = ToolCall {
-                        id: "call_slow".into(),
-                        name: "grep_search".into(),
-                        arguments: r#"{"query":"x"}"#.into(),
-                    };
-                    on_item(StreamItem::ToolCall(fast_call.clone()));
-                    on_item(StreamItem::ToolCall(slow_call.clone()));
-                    ProviderOutcome::Completed {
-                        text: String::new(),
-                        reasoning_blocks: Vec::new(),
-                        tool_calls: vec![fast_call, slow_call],
-                        finish_reason: "tool_calls".into(),
-                        usage: json!({"prompt_tokens": 10, "completion_tokens": 5}),
-                    }
-                } else {
-                    ProviderOutcome::Completed {
-                        text: "all-done".into(),
-                        reasoning_blocks: Vec::new(),
-                        tool_calls: Vec::new(),
-                        finish_reason: "stop".into(),
-                        usage: json!({"prompt_tokens": 20, "completion_tokens": 4}),
-                    }
-                }
-            }
-        }
-
-        struct FastAndSlowTools;
-        impl ToolPort for FastAndSlowTools {
-            fn effect_class(&self, _name: &str) -> EffectClass {
-                EffectClass::ReadOnly
-            }
-            fn run(&self, call: &ToolCall, _cancel: &CancelToken) -> ToolRun {
-                if call.id == "call_slow" {
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-                ToolRun::Finished {
-                    output: format!("ok:{}", call.id),
-                    is_error: false,
-                }
-            }
-        }
-
-        struct NullStore;
-        impl DurableStore for NullStore {
-            fn commit_tool_intent(&self, _event: &Value) -> Result<(), StoreError> {
-                Ok(())
-            }
-            fn commit_tool_settlement(&self, _event: &Value) -> Result<(), StoreError> {
-                Ok(())
-            }
-            fn save_checkpoint(&self, _checkpoint: &Value) -> Result<(), StoreError> {
-                Ok(())
-            }
-            fn record_events(&self, _events: &[Value]) -> Result<(), StoreError> {
-                Ok(())
-            }
-            fn settle_terminal(
-                &self,
-                _terminal: &Value,
-                _projection: &Value,
-            ) -> Result<(), StoreError> {
-                Ok(())
-            }
-            fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
-                Ok(Vec::new())
-            }
-            fn confirm_steers(&self, _steers: &[Value]) -> Result<(), StoreError> {
-                Ok(())
-            }
-            fn requeue_steers(&self, _steers: &[Value]) -> Result<(), StoreError> {
-                Ok(())
-            }
-        }
-
-        struct CaptureSink(Mutex<Vec<Value>>);
-        impl EventSink for CaptureSink {
-            fn publish(&self, event: &Value) {
-                self.0.lock().unwrap().push(event.clone());
-            }
-        }
-
-        let provider = TwoToolProvider(AtomicUsize::new(0));
-        let tools = FastAndSlowTools;
-        let store = NullStore;
-        let sink = CaptureSink(Mutex::new(Vec::new()));
-        let redactor = super::super::redaction::ExactValueRedactor::new([]);
-        let cfg = SessionConfig {
-            task_id: "t-timing".into(),
-            attempt_id: "a-timing".into(),
-            turn_id: "turn-timing".into(),
-            owner_user_id: 1,
-            primary_model: "gpt-5.4".into(),
-            fallback_model: None,
-            resumed_accepted_model: None,
-            auto_turn_retry_max: 0,
-        };
-        let outcome = run_with_runtime(
-            &cfg,
-            vec![Message::text(Role::User, "go")],
-            String::new(),
-            &Ports {
-                provider: &provider,
-                tools: &tools,
-                store: &store,
-                sink: &sink,
-                redactor: &redactor,
-                pause: &|_| {},
-            },
-            &RuntimeOptions::default(),
-            &CancelToken::new(),
-        );
-        assert!(outcome.terminal_committed);
-        let events = sink.0.lock().unwrap();
-        let fast_complete = events
-            .iter()
-            .find(|e| e["type"] == "tool_complete" && e["toolCallId"] == "call_fast")
-            .expect("call_fast tool_complete");
-        let slow_complete = events
-            .iter()
-            .find(|e| e["type"] == "tool_complete" && e["toolCallId"] == "call_slow")
-            .expect("call_slow tool_complete");
-        assert_eq!(fast_complete["toolArgs"], json!(r#"{"path":"a.rs"}"#));
-        assert_eq!(slow_complete["toolArgs"], json!(r#"{"query":"x"}"#));
-        for complete in [fast_complete, slow_complete] {
-            let query = complete["query"].as_str().expect("tool_complete query");
-            assert!(!query.trim().is_empty() && query != "$", "query={query:?}");
-        }
-        let fast_dur =
-            fast_complete["tEnd"].as_f64().unwrap() - fast_complete["tStart"].as_f64().unwrap();
-        let slow_dur =
-            slow_complete["tEnd"].as_f64().unwrap() - slow_complete["tStart"].as_f64().unwrap();
-        assert!(
-            slow_dur >= 200.0,
-            "slow tool duration should reflect its ~250ms sleep, got {slow_dur}ms"
-        );
-        assert!(
-            fast_dur < 150.0,
-            "fast sibling tool must record its own completion tEnd (~0ms), not the 250ms slow sibling's tEnd: fast_dur={fast_dur}ms slow_dur={slow_dur}ms"
-        );
-    }
-
-    #[test]
-    fn post_failover_reconfigures_context_budget_and_ledger_window() {
-        use super::super::agent_runner::InMemoryContextLedgerPort;
-        use super::super::ledger_runtime::LedgerStorageConfig;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct FailoverThenReplyProvider {
-            calls: AtomicUsize,
-            seen_models: Mutex<Vec<String>>,
-        }
-        impl ProviderPort for FailoverThenReplyProvider {
-            fn stream(
-                &self,
-                request: &ProviderRequest,
-                on_item: &mut dyn FnMut(StreamItem),
-                _cancel: &CancelToken,
-            ) -> ProviderOutcome {
-                self.seen_models.lock().unwrap().push(request.model.clone());
-                let n = self.calls.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
-                    ProviderOutcome::HttpError {
-                        status: 503,
-                        partial_text: String::new(),
-                        detail: "connection refused on local 32K primary".into(),
-                    }
-                } else {
-                    on_item(StreamItem::Text("ok after failover".into()));
-                    ProviderOutcome::Completed {
-                        text: "ok after failover".into(),
-                        reasoning_blocks: Vec::new(),
-                        tool_calls: Vec::new(),
-                        finish_reason: "stop".into(),
-                        usage: json!({"prompt_tokens": 200, "completion_tokens": 12}),
-                    }
-                }
-            }
-        }
-
-        struct EmptyTools;
-        impl ToolPort for EmptyTools {
-            fn effect_class(&self, _name: &str) -> EffectClass {
-                EffectClass::ReadOnly
-            }
-            fn run(&self, _call: &ToolCall, _cancel: &CancelToken) -> ToolRun {
-                ToolRun::Finished {
-                    output: String::new(),
-                    is_error: false,
-                }
-            }
-        }
-
-        struct NullStore;
-        impl DurableStore for NullStore {
-            fn commit_tool_intent(&self, _event: &Value) -> Result<(), StoreError> {
-                Ok(())
-            }
-            fn commit_tool_settlement(&self, _event: &Value) -> Result<(), StoreError> {
-                Ok(())
-            }
-            fn save_checkpoint(&self, _checkpoint: &Value) -> Result<(), StoreError> {
-                Ok(())
-            }
-            fn record_events(&self, _events: &[Value]) -> Result<(), StoreError> {
-                Ok(())
-            }
-            fn settle_terminal(
-                &self,
-                _terminal: &Value,
-                _projection: &Value,
-            ) -> Result<(), StoreError> {
-                Ok(())
-            }
-            fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
-                Ok(Vec::new())
-            }
-            fn confirm_steers(&self, _steers: &[Value]) -> Result<(), StoreError> {
-                Ok(())
-            }
-            fn requeue_steers(&self, _steers: &[Value]) -> Result<(), StoreError> {
-                Ok(())
-            }
-        }
-
-        struct NullSink;
-        impl EventSink for NullSink {
-            fn publish(&self, _event: &Value) {}
-        }
-
-        // Start on a dead 32K primary (`qwen2.5-7b-instruct`), with a 1M fallback
-        // (`deepseek-v4.1-flash-1214`) in `model_context_windows`.
-        let initial_ledger_cfg = LedgerStorageConfig::select_for_model(
-            Some(32_768),
-            16_384,
-            1_000,
-            None,
-            Some("task_worker_l2"),
-            0,
-            false,
-            true,
-            Some("qwen2.5-7b-instruct"),
-            Some("auto_vllm_8000"),
-        );
-        assert!(
-            initial_ledger_cfg.b_hist_tokens < 20_000,
-            "32K primary should start clamped (~14K): {}",
-            initial_ledger_cfg.b_hist_tokens
-        );
-        let ledger_port = InMemoryContextLedgerPort::new(initial_ledger_cfg);
-        let provider = FailoverThenReplyProvider {
-            calls: AtomicUsize::new(0),
-            seen_models: Mutex::new(Vec::new()),
-        };
-        let tools = EmptyTools;
-        let store = NullStore;
-        let sink = NullSink;
-        let redactor = super::super::redaction::ExactValueRedactor::new([]);
-        let cfg = SessionConfig {
-            task_id: "t-failover-win".into(),
-            attempt_id: "a-failover-win".into(),
-            turn_id: "turn-failover-win".into(),
-            owner_user_id: 1,
-            primary_model: "qwen2.5-7b-instruct".into(),
-            fallback_model: Some("deepseek-v4.1-flash-1214".into()),
-            resumed_accepted_model: None,
-            auto_turn_retry_max: 0,
-        };
-        let mut budget = ContextBudgetConfig::new("conv-failover-win", 32_768, 16_384)
-            .with_model("qwen2.5-7b-instruct", Some("auto_vllm_8000".into()));
-        budget.tool_schema_tokens = 1_000;
-        let runtime = RuntimeOptions {
-            context_budget: Some(budget),
-            model_context_windows: HashMap::from([
-                ("qwen2.5-7b-instruct".into(), 32_768),
-                ("deepseek-v4.1-flash-1214".into(), 1_000_000),
-            ]),
-            ledger: Some(LedgerBinding {
-                port: &ledger_port,
-                worker: None,
-                conversation_id: "conv-failover-win".into(),
-                frame_id: 0,
-                append_initial: true,
-                cold_resume: false,
-            }),
-            ..RuntimeOptions::default()
-        };
-        let outcome = run_with_runtime(
-            &cfg,
-            vec![Message::text(Role::User, "hello after local dead")],
-            String::new(),
-            &Ports {
-                provider: &provider,
-                tools: &tools,
-                store: &store,
-                sink: &sink,
-                redactor: &redactor,
-                pause: &|_| {},
-            },
-            &runtime,
-            &CancelToken::new(),
-        );
-        assert!(
-            outcome.terminal_committed,
-            "turn must finish after failover"
-        );
-        assert_eq!(
-            *provider.seen_models.lock().unwrap(),
-            vec![
-                "qwen2.5-7b-instruct".to_owned(),
-                "deepseek-v4.1-flash-1214".to_owned()
-            ]
-        );
-        // After failing over to the 1M fallback, the ledger budget must expand
-        // immediately out of the dead 32K primary's ~14K amnesia clamp!
-        let reconfigured = ledger_port.current_config();
-        assert!(
-            reconfigured.b_hist_tokens > 200_000,
-            "ledger b_hist_tokens must expand to fallback's 1M window, got {}",
-            reconfigured.b_hist_tokens
-        );
-        assert_eq!(reconfigured.policy, "subagent_swarm");
-    }
-}
+mod session_shape_guard_tests;
 
 #[cfg(test)]
 mod ledger_compaction_event_tests;
 #[cfg(test)]
 mod prior_turn_and_h2_tests;
+
+#[cfg(test)]
+#[path = "session/w2c_session_regression_tests.rs"]
+mod w2c_session_regression_tests;

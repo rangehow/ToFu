@@ -849,6 +849,7 @@ pub fn traverse_candidates(
                         continue;
                     }
                 }
+                let cred_kind = py_text_or_empty(credential.get("kind"));
                 let accounts = if !account_fingerprints.is_empty() {
                     let rows = subscription_accounts.as_ref().map_err(Clone::clone)?;
                     let mut eligible = candidate::eligible_accounts(
@@ -868,20 +869,66 @@ pub fn traverse_candidates(
                         py_text_or_empty(plan_acct.get("account_id")),
                         py_truthy(plan_acct.get("is_default")),
                     )]
+                } else if cred_kind == "oauth" && !subscription_account_rows.is_empty() {
+                    let canonical_sub = subscriptions::canonical_subscription_id(&provider_id);
+                    let mut oauth_rows: Vec<(String, bool)> = subscription_account_rows
+                        .iter()
+                        .filter_map(as_plain_object)
+                        .filter(|row| {
+                            let r_method = row.get("method").and_then(Value::as_str).unwrap_or("");
+                            if matches!(r_method, "api_key" | "api_credit" | "local_cli") {
+                                return false;
+                            }
+                            let r_prov = py_text_or_empty(row.get("provider"));
+                            let prov_match = r_prov == provider_id
+                                || (!canonical_sub.is_empty() && r_prov == canonical_sub);
+                            if !prov_match {
+                                return false;
+                            }
+                            let r_cred = py_text_or_empty(row.get("credential_id"));
+                            r_cred.is_empty() || r_cred == credential_id
+                        })
+                        .filter_map(|row| {
+                            let aid = py_text_or_empty(row.get("account_id"));
+                            if aid.is_empty() {
+                                return None;
+                            }
+                            let exp = row
+                                .get("expires_at")
+                                .and_then(Value::as_f64)
+                                .filter(|f| f.is_finite())
+                                .unwrap_or(0.0);
+                            if exp > 0.0 && opts.now > 0.0 && exp <= opts.now {
+                                return None;
+                            }
+                            Some((aid, py_truthy(row.get("is_default"))))
+                        })
+                        .collect();
+                    if oauth_rows.is_empty() {
+                        vec![(String::new(), false)]
+                    } else {
+                        oauth_rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                        oauth_rows
+                    }
                 } else {
                     vec![(String::new(), false)]
                 };
 
+                let logical_model_id = if !offering_model_id.is_empty() {
+                    offering_model_id
+                } else {
+                    target_model
+                        .as_ref()
+                        .map(|m| m.model_id.as_str())
+                        .unwrap_or("")
+                };
                 for (account_id, account_default) in accounts {
-                    let scoped_account_id = if account_fingerprints.is_empty() {
-                        String::new()
-                    } else {
-                        account_id.clone()
-                    };
+                    let scoped_account_id = account_id.clone();
                     let (unavailable, health_penalty, health_reasons) = match health.as_deref_mut()
                     {
-                        Some(h) => h.candidate_state(
+                        Some(h) => h.candidate_state_with_model(
                             &provider_id,
+                            logical_model_id,
                             &deployment_id,
                             &connection_id,
                             &credential_id,

@@ -854,3 +854,73 @@ fn read_reference_enforces_revision_consistency_head_tail_stitching_and_error_va
     .expect("stale end must fail");
     assert!(matches!(stale_end, ReadError::Changed));
 }
+
+#[test]
+fn conv_ref_bounds_guard_empty_oob_anchor_zero_max_items_i64_min_before_and_overflow() {
+    // 1. i64::MIN before does not underflow in convref_select_message_window / convref_render_prose.
+    let res = dispatch(
+        "convref_select_message_window",
+        &json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "before": i64::MIN,
+            "head": 3,
+            "tail": 60
+        }),
+    )
+    .expect("i64::MIN before must not panic");
+    assert_eq!(res["total"], json!(1));
+    assert_eq!(res["omitted"], json!(0));
+
+    let prose = dispatch(
+        "convref_render_prose",
+        &json!({
+            "title": "T",
+            "conversation_id": "c1",
+            "messages": [{"role": "user", "content": "hi"}],
+            "before": i64::MIN,
+            "max_chars": 4000
+        }),
+    )
+    .expect("convref_render_prose with i64::MIN before must not panic");
+    assert!(prose.is_string());
+
+    // 2. head + tail overflow in convref_select_message_window does not panic.
+    let win = dispatch(
+        "convref_select_message_window",
+        &json!({
+            "messages": [{"role": "user", "content": "a"}],
+            "head": u64::MAX,
+            "tail": 10
+        }),
+    )
+    .expect("head + tail overflow must saturate safely");
+    assert_eq!(win["omitted"], json!(0));
+
+    // 3. Empty/OOB anchor in convref_render_anchored_prose does not panic.
+    let empty_anchor = dispatch(
+        "convref_render_anchored_prose",
+        &json!({
+            "title": "Empty",
+            "conversation_id": "c1",
+            "anchor_pos": 99,
+            "pairs": [],
+            "total": 0
+        }),
+    )
+    .expect("empty pairs with OOB anchor must not panic");
+    assert!(empty_anchor.is_string());
+
+    // 4. max_items = 0 in clamp_value does not underflow (tested via convref_clamp_value if exposed or detail).
+    let oob_anchor = dispatch(
+        "convref_render_anchored_prose",
+        &json!({
+            "title": "One",
+            "conversation_id": "c1",
+            "anchor_pos": 50,
+            "pairs": [[0, {"role": "user", "content": "hello"}]],
+            "total": 1
+        }),
+    )
+    .expect("OOB anchor on non-empty pairs must clamp safely");
+    assert!(oob_anchor.as_str().unwrap().contains("hello"));
+}

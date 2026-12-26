@@ -657,11 +657,15 @@ impl Poll<'_> {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect::<Vec<_>>();
+        let sender_kind = match event["sender_kind"].as_str() {
+            Some("bot") => "bot",
+            _ => "user",
+        };
         let disposition = policy::classify_event(
             "github",
             false,
             sender,
-            "user",
+            sender_kind,
             &mentions,
             false,
             event["reply_to_sender_id"].as_str().unwrap_or_default(),
@@ -676,7 +680,7 @@ impl Poll<'_> {
         let key = format!("u{owner}/event/{thread}/{order}");
         let event_id = format!("{thread}/{external}");
         let value = json!({"eventId":event_id,"thread":thread,"externalId":external,
-            "senderId":sender,"senderName":event["sender_name"],"senderKind":"user",
+            "senderId":sender,"senderName":event["sender_name"],"senderKind":sender_kind,
             "text":event["text"],"sentAtMs":event["sent_at_ms"],"threadTitle":event["thread_title"],
             "messageType":event["message_type"],"mentionedIds":mentions,"mentionsAll":false,
             "replyToExternalId":event["reply_to_external_id"].as_str().unwrap_or_default(),

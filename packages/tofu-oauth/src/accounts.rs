@@ -1054,11 +1054,28 @@ pub fn project_directory(
             )
         } else {
             let token_obj = oauth_tokens.get(&provider_id).and_then(Value::as_object);
-            let has_token = token_obj.is_some_and(|t| !t.is_empty());
+            let token_invalidated = token_obj.is_some_and(|t| {
+                t.get("refresh_invalidated_at").is_some_and(|v| {
+                    !v.is_null()
+                        && (safe_expiry_f64(Some(v)) > 0.0
+                            || v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                }) || t.get("access_invalidated_at").is_some_and(|v| {
+                    !v.is_null()
+                        && (safe_expiry_f64(Some(v)) > 0.0
+                            || v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                })
+            });
             let token_expire = token_obj
                 .map(|t| safe_expiry_f64(t.get("expire")))
                 .unwrap_or(0.0);
-            let token_ready = has_token && (token_expire == 0.0 || token_expire > now);
+            let has_explicit_expire = token_obj.is_some_and(|t| t.contains_key("expire"));
+            let has_token = token_obj.is_some_and(|t| {
+                !t.is_empty()
+                    && !py_str_or_empty(t.get("access_token")).is_empty()
+                    && !token_invalidated
+                    && (!has_explicit_expire || token_expire > 0.0)
+            });
+            let token_ready = has_token && (!has_explicit_expire || token_expire > now);
             let mut oauth_ready = 0usize;
             let mut cli_ready = 0usize;
             for row in &primary_accounts {
@@ -1633,7 +1650,33 @@ pub fn accounts_apply_update(
                     c.get("credential_id").and_then(Value::as_str) != Some(cred_id.as_str())
                 });
             }
+            let removed_was_default = out_rows
+                .iter()
+                .find(|r| r.get("account_id").and_then(Value::as_str) == Some(account_id))
+                .and_then(|r| r.get("is_default"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            let removed_provider = out_rows
+                .iter()
+                .find(|r| r.get("account_id").and_then(Value::as_str) == Some(account_id))
+                .and_then(|r| r.get("provider"))
+                .and_then(Value::as_str)
+                .unwrap_or(namespace)
+                .to_owned();
             out_rows.retain(|r| r.get("account_id").and_then(Value::as_str) != Some(account_id));
+            if removed_was_default {
+                if let Some(sibling) = out_rows.iter_mut().find_map(|item| {
+                    let obj = item.as_object_mut()?;
+                    let same_prov = obj.get("provider").and_then(Value::as_str)
+                        == Some(removed_provider.as_str());
+                    let same_scope = account_default_scope(
+                        obj.get("method").and_then(Value::as_str).unwrap_or(""),
+                    ) == scope;
+                    (same_prov && same_scope).then_some(obj)
+                }) {
+                    sibling.insert("is_default".to_owned(), Value::Bool(true));
+                }
+            }
             let sec_ref = py_str_or_empty(cred.get("secret_reference"));
             if !sec_ref.is_empty() {
                 cleanup.push(sec_ref);
@@ -1699,7 +1742,28 @@ pub fn accounts_apply_update(
             }
         }
     } else {
-        out_rows.remove(idx);
+        let removed = out_rows.remove(idx);
+        let sec_ref = py_str_or_empty(removed.get("secret_reference"));
+        if !sec_ref.is_empty() {
+            cleanup.push(sec_ref);
+        }
+        if removed.get("is_default").and_then(Value::as_bool) == Some(true) {
+            let removed_provider = removed
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or(namespace);
+            if let Some(sibling) = out_rows.iter_mut().find_map(|item| {
+                let obj = item.as_object_mut()?;
+                let same_prov =
+                    obj.get("provider").and_then(Value::as_str) == Some(removed_provider);
+                let same_scope =
+                    account_default_scope(obj.get("method").and_then(Value::as_str).unwrap_or(""))
+                        == "primary";
+                (same_prov && same_scope).then_some(obj)
+            }) {
+                sibling.insert("is_default".to_owned(), Value::Bool(true));
+            }
+        }
     }
     Ok(json!({
         "document": Value::Null,
@@ -1967,417 +2031,5 @@ pub fn connected_plan_targets(document: &Value, plan_provider_ids: &[String]) ->
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn account_id_and_subject_fingerprints_are_deterministic() {
-        let id = account_id_for_credential("opencode_go", "cred_123");
-        assert!(id.starts_with("oa_"));
-        assert_eq!(id.len(), 35);
-        assert_eq!(id, account_id_for_credential("opencode_go", "cred_123"));
-        assert_eq!(subject_fingerprint("opencode_go", "sk-test").len(), 64);
-        assert_eq!(
-            credit_subject_fingerprint("oauth_codex", "sk-test", "https://api.openai.com/v1/"),
-            credit_subject_fingerprint("codex", "sk-test", "https://api.openai.com/v1")
-        );
-    }
-
-    #[test]
-    fn alias_validation_rejects_control_chars_and_oversized() {
-        assert_eq!(validate_alias(Some(&json!("  Work  "))).unwrap(), "Work");
-        assert_eq!(validate_alias(None).unwrap(), "");
-        assert_eq!(validate_alias(Some(&json!(null))).unwrap(), "");
-
-        let ctrl_err = validate_alias(Some(&json!("bad\nalias"))).unwrap_err();
-        assert_eq!(ctrl_err.error_type(), "ModelRoutingError");
-        assert_eq!(ctrl_err.message(), "Invalid account alias");
-        assert_eq!(
-            ctrl_err.to_response_map().get("kind"),
-            Some(&json!("subscription_account_alias_invalid"))
-        );
-
-        let long = "a".repeat(129);
-        let long_err = validate_alias(Some(&Value::String(long))).unwrap_err();
-        assert_eq!(long_err.error_type(), "ModelRoutingError");
-        assert_eq!(
-            long_err.to_response_map().get("kind"),
-            Some(&json!("subscription_account_alias_invalid"))
-        );
-    }
-
-    fn sample_plan_document() -> Value {
-        json!({
-            "providers": [
-                {"provider_id": "opencode_go", "name": "OpenCode Go"},
-                {"provider_id": "sub_credit_opencode_go", "name": "OpenCode Zen API"}
-            ],
-            "provider_accesses": [
-                {"provider_access_id": "pa_plan", "provider_id": "opencode_go"},
-                {"provider_access_id": "pa_credit", "provider_id": "sub_credit_opencode_go"}
-            ],
-            "connections": [
-                {"connection_id": "c_plan", "provider_access_id": "pa_plan", "enabled": true, "base_url": "https://opencode.ai/go/v1"},
-                {"connection_id": "c_plan_off", "provider_access_id": "pa_plan", "enabled": false, "base_url": "https://disabled.invalid"},
-                {"connection_id": "c_credit", "provider_access_id": "pa_credit", "enabled": true, "base_url": "https://opencode.ai/zen/v1"}
-            ],
-            "offerings": [
-                {
-                    "offering_id": "off_confirmed",
-                    "provider_access_id": "pa_plan",
-                    "identity_state": "confirmed",
-                    "enabled": true,
-                    "model": {"creator_id": "openai", "model_id": "gpt-5"}
-                },
-                {
-                    "offering_id": "off_draft",
-                    "provider_access_id": "pa_plan",
-                    "identity_state": "draft",
-                    "enabled": true,
-                    "model": {"creator_id": "openai", "model_id": "gpt-draft"}
-                },
-                {
-                    "offering_id": "off_removed",
-                    "provider_access_id": "pa_plan",
-                    "identity_state": "confirmed",
-                    "enabled": true,
-                    "model": {"creator_id": "anthropic", "model_id": "claude-retired"}
-                }
-            ],
-            "deployments": [
-                {"deployment_id": "dep_1", "offering_id": "off_confirmed", "connection_id": "c_plan", "wire_model_id": "gpt-5"},
-                {"deployment_id": "dep_2", "offering_id": "off_removed", "connection_id": "c_plan", "wire_model_id": "claude-retired"}
-            ],
-            "credentials": [],
-            "subscription_accounts": []
-        })
-    }
-
-    #[test]
-    fn oauth_account_lifecycle_duplicates_reauth_rejection_and_revalidation() {
-        let rows: Vec<Value> = Vec::new();
-        // Linking a fresh OAuth account records deterministic subject fingerprint.
-        let rows = accounts_complete_oauth(
-            &rows,
-            "codex",
-            "oa_1",
-            false,
-            "oauth",
-            "acct-subject-1",
-            &json!(2000.0),
-            "sec_ref_1",
-        )
-        .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["account_id"], "oa_1");
-        assert_eq!(rows[0]["secret_reference"], "sec_ref_1");
-
-        // Linking the same subject again is refused with subscription_account_exists.
-        let dup_err = accounts_complete_oauth(
-            &rows,
-            "codex",
-            "oa_2",
-            false,
-            "oauth",
-            "acct-subject-1",
-            &json!(2500.0),
-            "sec_ref_2",
-        )
-        .unwrap_err();
-        assert_eq!(
-            dup_err.to_response_map().get("kind"),
-            Some(&json!("subscription_account_exists"))
-        );
-
-        // Reauth with a DIFFERENT subject fails closed with subscription_account_unavailable!
-        let wrong_sub = accounts_complete_oauth(
-            &rows,
-            "codex",
-            "oa_1",
-            true,
-            "oauth",
-            "acct-subject-other",
-            &json!(3000.0),
-            "sec_ref_3",
-        )
-        .unwrap_err();
-        assert_eq!(
-            wrong_sub.to_response_map().get("kind"),
-            Some(&json!("subscription_account_unavailable"))
-        );
-
-        // Reauth with matching subject rotates secret_reference and expires_at.
-        let rows = accounts_complete_oauth(
-            &rows,
-            "codex",
-            "oa_1",
-            true,
-            "oauth",
-            "acct-subject-1",
-            &json!(3000.0),
-            "sec_ref_gen2",
-        )
-        .unwrap();
-        assert_eq!(rows[0]["secret_reference"], "sec_ref_gen2");
-        assert_eq!(rows[0]["expires_at"], 3000.0);
-
-        // Mark oa_1 as default, then verify bind + revalidate + reject_generation.
-        let updated = accounts_apply_update(
-            &json!({}),
-            &rows,
-            "codex",
-            "codex",
-            "oa_1",
-            "default",
-            None,
-            "oauth",
-            None,
-            None,
-        )
-        .unwrap();
-        let rows = updated["rows"].as_array().unwrap().clone();
-        assert_eq!(rows[0]["is_default"], true);
-
-        let bound = accounts_bind_row(&rows, "codex", None).unwrap();
-        assert_eq!(bound["account_id"], "oa_1");
-        assert_eq!(bound["secret_reference"], "sec_ref_gen2");
-
-        // Revalidate accepts matching active generation, rejects wrong generation or expired.
-        let fp = accounts_revalidate_row(&rows, "codex", "oa_1", "sec_ref_gen2", 2999.0).unwrap();
-        assert_eq!(fp, account_fingerprint("acct-subject-1"));
-        assert_eq!(
-            accounts_revalidate_row(&rows, "codex", "oa_1", "sec_ref_old", 2999.0)
-                .unwrap_err()
-                .to_response_map()
-                .get("kind"),
-            Some(&json!("subscription_account_unavailable"))
-        );
-        assert_eq!(
-            accounts_revalidate_row(&rows, "codex", "oa_1", "sec_ref_gen2", 3000.0)
-                .unwrap_err()
-                .to_response_map()
-                .get("kind"),
-            Some(&json!("subscription_account_unavailable"))
-        );
-
-        // Reject generation ignores stale reference, zeroes expires_at on matching reference.
-        let stale_rej = accounts_reject_generation(&rows, "codex", "oa_1", "sec_ref_1").unwrap();
-        assert_eq!(stale_rej["changed"], false);
-        let active_rej =
-            accounts_reject_generation(&rows, "codex", "oa_1", "sec_ref_gen2").unwrap();
-        assert_eq!(active_rej["changed"], true);
-        assert_eq!(active_rej["rows"][0]["expires_at"], 0);
-    }
-
-    #[test]
-    fn plan_and_credit_accounts_lifecycle_rekey_reconcile_and_selection() {
-        let doc = sample_plan_document();
-        let rows: Vec<Value> = Vec::new();
-
-        // Adding first plan credential automatically marks it default and authorizes only
-        // enabled connections + confirmed offerings.
-        let added = accounts_apply_plan_add(
-            &doc,
-            &rows,
-            "opencode_go",
-            "opencode_go",
-            "subj_1",
-            Some(&json!("Primary")),
-            "cred_1",
-            "mrs_1",
-            "sk-...1111",
-            false,
-        )
-        .unwrap();
-        let doc = added["document"].clone();
-        let rows = added["rows"].as_array().unwrap().clone();
-        let acct1 = added["account_id"].as_str().unwrap().to_owned();
-        assert_eq!(rows[0]["is_default"], true);
-        assert_eq!(rows[0]["alias"], "Primary");
-        let cred_auth = &doc["credentials"][0]["authorization"];
-        assert_eq!(cred_auth["connection_ids"], json!(["c_plan"]));
-        assert_eq!(cred_auth["models"].as_array().unwrap().len(), 2);
-
-        // Duplicate subject check catches both existing row and legacy subject, excluding self on rekey.
-        assert_eq!(
-            accounts_check_duplicate_subject(&rows, "subj_1", None, &[], false)
-                .unwrap_err()
-                .to_response_map()
-                .get("kind"),
-            Some(&json!("subscription_account_exists"))
-        );
-        assert_eq!(
-            accounts_check_duplicate_subject(&rows, "subj_1", Some(&acct1), &[], false),
-            Ok(())
-        );
-        assert_eq!(
-            accounts_check_duplicate_subject(
-                &rows,
-                "subj_legacy",
-                None,
-                &["subj_legacy".into()],
-                true
-            )
-            .unwrap_err()
-            .message(),
-            "Companion API credit key already linked"
-        );
-
-        // Reconcile plan supply removes authored offerings absent from probed_models and strips
-        // their grants from credential authorization.
-        let (reconciled, withdrawn) = reconcile_plan_supply(
-            &doc,
-            "opencode_go",
-            &["gpt-5".into(), "claude-retired".into()],
-            &[json!({"model_id": "gpt-5"})],
-        );
-        assert_eq!(withdrawn, vec!["claude-retired".to_owned()]);
-        assert_eq!(reconciled["offerings"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            reconciled["credentials"][0]["authorization"]["models"],
-            json!([{"creator_id": "openai", "model_id": "gpt-5"}])
-        );
-
-        // Rekey updates secret_reference, key_hint, alias, and returns old_reference for cleanup.
-        let rekeyed = accounts_apply_plan_rekey(
-            &reconciled,
-            &rows,
-            "opencode_go",
-            "opencode_go",
-            &acct1,
-            "cred_1",
-            "subj_2",
-            Some(&json!("Rotated")),
-            true,
-            "mrs_2",
-            "sk-...2222",
-            false,
-            None,
-        )
-        .unwrap();
-        assert_eq!(rekeyed["old_reference"], "mrs_1");
-        assert_eq!(rekeyed["rows"][0]["alias"], "Rotated");
-        assert_eq!(
-            rekeyed["document"]["credentials"][0]["secret_reference"],
-            "mrs_2"
-        );
-
-        // Removing the sole plan credential returns cleanup reference and remove_provider_id.
-        let cred_obj = rekeyed["document"]["credentials"][0].as_object().unwrap();
-        let removed = accounts_apply_update(
-            &rekeyed["document"],
-            rekeyed["rows"].as_array().unwrap(),
-            "opencode_go",
-            "opencode_go",
-            &acct1,
-            "remove",
-            None,
-            "plan",
-            Some(cred_obj),
-            None,
-        )
-        .unwrap();
-        assert_eq!(removed["cleanup_references"], json!(["mrs_2"]));
-        assert_eq!(removed["remove_provider_id"], "opencode_go");
-        assert!(removed["rows"].as_array().unwrap().is_empty());
-
-        // Unknown command fails with ValueError.
-        let bad_cmd = accounts_apply_update(
-            &doc,
-            &rows,
-            "opencode_go",
-            "opencode_go",
-            &acct1,
-            "invalid_cmd",
-            None,
-            "plan",
-            None,
-            None,
-        )
-        .unwrap_err();
-        assert_eq!(bad_cmd.error_type(), "ValueError");
-    }
-
-    #[test]
-    fn rekey_bundle_identity_inventory_directory_and_tier_changes_work_end_to_end() {
-        let bundle = json!({
-            "provider": {"provider_id": "old"},
-            "provider_access": {"provider_access_id": "pa_old"},
-            "connections": [{"connection_id": "c_old", "base_url": "https://old.example"}],
-            "offerings": [{"offering_id": "o_old"}],
-            "deployments": [{"deployment_id": "d_old", "offering_id": "o_old", "connection_id": "c_old"}]
-        });
-        let rekeyed = rekey_bundle_identity(
-            &bundle,
-            "sub_credit_codex",
-            "OpenAI API",
-            "openai",
-            "https://api.openai.com/v1",
-        );
-        assert_eq!(
-            rekeyed["provider_access"]["provider_access_id"],
-            "access_sub_credit_codex"
-        );
-        assert_eq!(
-            rekeyed["connections"][0]["connection_id"],
-            "conn_sub_credit_codex_0"
-        );
-        assert_eq!(
-            rekeyed["connections"][0]["base_url"],
-            "https://api.openai.com/v1"
-        );
-        assert_eq!(
-            rekeyed["deployments"][0]["offering_id"],
-            "off_sub_credit_codex_0"
-        );
-        assert_eq!(
-            rekeyed["deployments"][0]["connection_id"],
-            "conn_sub_credit_codex_0"
-        );
-
-        // Inventory projection separates authorized vs needs_reauth and sorts default first.
-        let inv = project_inventory(
-            &json!({}),
-            5,
-            "codex",
-            &[
-                json!({"account_id": "oa_b", "method": "oauth", "is_default": false, "expires_at": 100.0}),
-                json!({"account_id": "oa_a", "method": "oauth", "is_default": true, "expires_at": 2000.0}),
-            ],
-            false,
-            1000.0,
-        );
-        assert_eq!(inv["default_account_id"], "oa_a");
-        assert_eq!(inv["accounts"][0]["account_id"], "oa_a");
-        assert_eq!(inv["accounts"][0]["status"], "authorized");
-        assert_eq!(inv["accounts"][1]["status"], "needs_reauth");
-
-        // Tier selection change & idempotent clear.
-        let sel = accounts_apply_tier_change(&json!({}), "codex", Some("Plus"), false).unwrap();
-        assert_eq!(sel["changed"], true);
-        let doc_with_tier = json!({"subscription_tiers": sel["selections"]});
-        let sel_same =
-            accounts_apply_tier_change(&doc_with_tier, "codex", Some("Plus"), false).unwrap();
-        assert_eq!(sel_same["changed"], false);
-        let cleared = accounts_apply_tier_change(&doc_with_tier, "codex", None, true).unwrap();
-        assert_eq!(cleared["changed"], true);
-        assert_eq!(cleared["selections"]["codex"], Value::Null);
-
-        // Credit base URL error mapping preserves required vs invalid kinds and field tag.
-        let req_err = resolve_credit_base_url_checked("unknown_plan", None, true).unwrap_err();
-        assert_eq!(
-            req_err.to_response_map().get("kind"),
-            Some(&json!("subscription_account_base_url_required"))
-        );
-        assert_eq!(
-            req_err.to_response_map().get("field"),
-            Some(&json!("base_url"))
-        );
-        let inv_err =
-            resolve_credit_base_url_checked("codex", Some("ftp://bad.example"), false).unwrap_err();
-        assert_eq!(
-            inv_err.to_response_map().get("kind"),
-            Some(&json!("subscription_account_base_url_invalid"))
-        );
-    }
-}
+#[path = "accounts_tests.rs"]
+mod tests;

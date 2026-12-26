@@ -36,15 +36,15 @@ pub fn resolve_event_queue_capacity(override_value: Option<&str>) -> usize {
     }
 }
 
-struct LatestSlot {
-    stream: Stream,
-    key: String,
-    value: Mutex<Arc<str>>,
-}
+/// Unified per-socket outbound byte ceiling across all lanes (`events`,
+/// `control`, `rpc`), matching `WINDOW_BYTES_MAX` (16 MiB) in
+/// `contracts/conversation_sync_v3.yaml` so a stalled WebSocket peer cannot
+/// pin unbounded RAM via control/rpc bursts.
+pub const MAX_CLIENT_QUEUED_BYTES: usize = 16 * 1024 * 1024;
 
 enum Event {
     Prepared(Arc<str>),
-    Latest(Arc<LatestSlot>),
+    Latest { id: u64, stream: Stream },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,31 +59,50 @@ struct Lanes {
     control: VecDeque<Arc<str>>,
     rpc: VecDeque<Arc<str>>,
     events: VecDeque<Event>,
-    latest_open: HashMap<Stream, Arc<LatestSlot>>,
+    latest_open: HashMap<Stream, (String, u64)>,
+    latest_values: HashMap<u64, Arc<str>>,
+    next_latest_id: u64,
+    queued_bytes: usize,
 }
 
 pub struct PushClient {
     pub user_id: String,
     pub req_id: String,
     capacity: usize,
+    max_queued_bytes: usize,
     lanes: Mutex<Lanes>,
     wake: Notify,
+    closed: Notify,
 }
 
 impl PushClient {
     pub fn new(user_id: String, req_id: String, capacity: usize) -> Self {
+        Self::with_byte_budget(user_id, req_id, capacity, MAX_CLIENT_QUEUED_BYTES)
+    }
+
+    pub fn with_byte_budget(
+        user_id: String,
+        req_id: String,
+        capacity: usize,
+        max_queued_bytes: usize,
+    ) -> Self {
         Self {
             user_id,
             req_id,
-            capacity,
+            capacity: capacity.max(1),
+            max_queued_bytes: max_queued_bytes.max(1),
             lanes: Mutex::new(Lanes {
                 connected: true,
                 control: VecDeque::new(),
                 rpc: VecDeque::new(),
                 events: VecDeque::new(),
                 latest_open: HashMap::new(),
+                latest_values: HashMap::new(),
+                next_latest_id: 0,
+                queued_bytes: 0,
             }),
             wake: Notify::new(),
+            closed: Notify::new(),
         }
     }
 
@@ -97,6 +116,17 @@ impl PushClient {
         self.lanes().connected
     }
 
+    fn disconnect_on_overflow(&self, lanes: &mut Lanes, lane_name: &str) {
+        eprintln!(
+            "[Push] Client {lane_name} backlog full (capacity={}, queued_bytes={}/{}); disconnecting stalled socket for durable reconciliation (rid={})",
+            self.capacity,
+            lanes.queued_bytes,
+            self.max_queued_bytes,
+            if self.req_id.is_empty() { "?" } else { &self.req_id }
+        );
+        Self::clear(lanes);
+    }
+
     pub fn enqueue_prepared(&self, text: Arc<str>, stream: Option<&Stream>) {
         let mut lanes = self.lanes();
         if !lanes.connected {
@@ -105,7 +135,20 @@ impl PushClient {
         if let Some(stream) = stream {
             lanes.latest_open.remove(stream);
         }
-        self.put(lanes, Event::Prepared(text));
+        let added_bytes = text.len();
+        if lanes.events.len() >= self.capacity
+            || lanes.queued_bytes.saturating_add(added_bytes) > self.max_queued_bytes
+        {
+            self.disconnect_on_overflow(&mut lanes, "event");
+            drop(lanes);
+            self.wake.notify_one();
+            self.closed.notify_waiters();
+            return;
+        }
+        lanes.queued_bytes = lanes.queued_bytes.saturating_add(added_bytes);
+        lanes.events.push_back(Event::Prepared(text));
+        drop(lanes);
+        self.wake.notify_one();
     }
 
     pub fn enqueue_latest(&self, stream: &Stream, key: &str, text: Arc<str>) {
@@ -113,34 +156,46 @@ impl PushClient {
         if !lanes.connected {
             return;
         }
-        if let Some(queued) = lanes.latest_open.get(stream) {
-            if queued.key == key {
-                *queued.value.lock().unwrap_or_else(|p| p.into_inner()) = text;
+        if let Some((existing_key, slot_id)) = lanes.latest_open.get(stream).cloned() {
+            if existing_key == key {
+                let prev_bytes = lanes.latest_values.get(&slot_id).map_or(0, |old| old.len());
+                let next_total = lanes
+                    .queued_bytes
+                    .saturating_sub(prev_bytes)
+                    .saturating_add(text.len());
+                if next_total > self.max_queued_bytes {
+                    self.disconnect_on_overflow(&mut lanes, "event");
+                    drop(lanes);
+                    self.wake.notify_one();
+                    self.closed.notify_waiters();
+                    return;
+                }
+                lanes.queued_bytes = next_total;
+                lanes.latest_values.insert(slot_id, text);
                 return;
             }
         }
-        let slot = Arc::new(LatestSlot {
-            stream: stream.clone(),
-            key: key.to_string(),
-            value: Mutex::new(text),
-        });
-        lanes.latest_open.insert(stream.clone(), Arc::clone(&slot));
-        self.put(lanes, Event::Latest(slot));
-    }
-
-    fn put(&self, mut lanes: std::sync::MutexGuard<'_, Lanes>, event: Event) {
-        if lanes.events.len() >= self.capacity {
-            eprintln!(
-                "[Push] Client event backlog full ({}); disconnecting stalled socket for durable reconciliation (rid={})",
-                self.capacity,
-                if self.req_id.is_empty() { "?" } else { &self.req_id }
-            );
-            Self::clear(&mut lanes);
+        let added_bytes = text.len();
+        if lanes.events.len() >= self.capacity
+            || lanes.queued_bytes.saturating_add(added_bytes) > self.max_queued_bytes
+        {
+            self.disconnect_on_overflow(&mut lanes, "event");
             drop(lanes);
             self.wake.notify_one();
+            self.closed.notify_waiters();
             return;
         }
-        lanes.events.push_back(event);
+        lanes.next_latest_id = lanes.next_latest_id.wrapping_add(1);
+        let slot_id = lanes.next_latest_id;
+        lanes.queued_bytes = lanes.queued_bytes.saturating_add(added_bytes);
+        lanes.latest_values.insert(slot_id, text);
+        lanes
+            .latest_open
+            .insert(stream.clone(), (key.to_owned(), slot_id));
+        lanes.events.push_back(Event::Latest {
+            id: slot_id,
+            stream: stream.clone(),
+        });
         drop(lanes);
         self.wake.notify_one();
     }
@@ -150,6 +205,17 @@ impl PushClient {
         if !lanes.connected {
             return;
         }
+        let added_bytes = text.len();
+        if lanes.control.len() >= self.capacity
+            || lanes.queued_bytes.saturating_add(added_bytes) > self.max_queued_bytes
+        {
+            self.disconnect_on_overflow(&mut lanes, "control");
+            drop(lanes);
+            self.wake.notify_one();
+            self.closed.notify_waiters();
+            return;
+        }
+        lanes.queued_bytes = lanes.queued_bytes.saturating_add(added_bytes);
         lanes.control.push_back(text);
         drop(lanes);
         self.wake.notify_one();
@@ -161,6 +227,17 @@ impl PushClient {
         if !lanes.connected {
             return false;
         }
+        let added_bytes = text.len();
+        if lanes.rpc.len() >= self.capacity
+            || lanes.queued_bytes.saturating_add(added_bytes) > self.max_queued_bytes
+        {
+            self.disconnect_on_overflow(&mut lanes, "rpc");
+            drop(lanes);
+            self.wake.notify_one();
+            self.closed.notify_waiters();
+            return false;
+        }
+        lanes.queued_bytes = lanes.queued_bytes.saturating_add(added_bytes);
         lanes.rpc.push_back(text);
         drop(lanes);
         self.wake.notify_one();
@@ -173,11 +250,14 @@ impl PushClient {
         lanes.rpc.clear();
         lanes.events.clear();
         lanes.latest_open.clear();
+        lanes.latest_values.clear();
+        lanes.queued_bytes = 0;
     }
 
     pub fn disconnect(&self) {
         Self::clear(&mut self.lanes());
         self.wake.notify_one();
+        self.closed.notify_waiters();
     }
 
     /// The next frame in lane priority order, without waiting.
@@ -187,23 +267,29 @@ impl PushClient {
             return Some(Outgoing::Closed);
         }
         if let Some(text) = lanes.control.pop_front() {
+            lanes.queued_bytes = lanes.queued_bytes.saturating_sub(text.len());
             return Some(Outgoing::Text(text));
         }
         if let Some(text) = lanes.rpc.pop_front() {
+            lanes.queued_bytes = lanes.queued_bytes.saturating_sub(text.len());
             return Some(Outgoing::Text(text));
         }
         match lanes.events.pop_front()? {
-            Event::Prepared(text) => Some(Outgoing::Text(text)),
-            Event::Latest(slot) => {
+            Event::Prepared(text) => {
+                lanes.queued_bytes = lanes.queued_bytes.saturating_sub(text.len());
+                Some(Outgoing::Text(text))
+            }
+            Event::Latest { id, stream } => {
                 // Dequeued means sending: this value is final for this socket.
                 if lanes
                     .latest_open
-                    .get(&slot.stream)
-                    .is_some_and(|open| Arc::ptr_eq(open, &slot))
+                    .get(&stream)
+                    .is_some_and(|(_, open_id)| *open_id == id)
                 {
-                    lanes.latest_open.remove(&slot.stream);
+                    lanes.latest_open.remove(&stream);
                 }
-                let text = Arc::clone(&slot.value.lock().unwrap_or_else(|p| p.into_inner()));
+                let text = lanes.latest_values.remove(&id)?;
+                lanes.queued_bytes = lanes.queued_bytes.saturating_sub(text.len());
                 Some(Outgoing::Text(text))
             }
         }
@@ -221,15 +307,24 @@ impl PushClient {
     }
 
     /// During a write the socket waits here instead of calling `next`.
-    /// Wake on overflow or shutdown without taking another queued frame.
+    /// Uses a dedicated closure signal so normal event enqueues never cause
+    /// spurious wake storms on a stalled writer.
     pub(super) async fn disconnected(&self) {
-        while self.is_connected() {
-            self.wake.notified().await;
+        loop {
+            let notified = self.closed.notified();
+            if !self.is_connected() {
+                return;
+            }
+            notified.await;
         }
     }
 
     pub fn queued_events(&self) -> usize {
         self.lanes().events.len()
+    }
+
+    pub fn queued_bytes(&self) -> usize {
+        self.lanes().queued_bytes
     }
 }
 
@@ -326,5 +421,35 @@ mod tests {
         tokio::task::yield_now().await;
         client.enqueue_prepared(text("late"), None);
         assert_eq!(waiter.await.unwrap(), Outgoing::Text(text("late")));
+    }
+
+    #[test]
+    fn control_rpc_and_unified_byte_budget_disconnect_stalled_clients() {
+        // Control lane capacity overflow disconnects cleanly.
+        let ctrl_client = PushClient::new("1".into(), "ctrl".into(), 2);
+        ctrl_client.enqueue_control(text("c1"));
+        ctrl_client.enqueue_control(text("c2"));
+        assert!(ctrl_client.is_connected());
+        ctrl_client.enqueue_control(text("c3"));
+        assert!(!ctrl_client.is_connected());
+        assert_eq!(ctrl_client.queued_bytes(), 0);
+
+        // RPC lane capacity overflow disconnects cleanly and returns false.
+        let rpc_client = PushClient::new("1".into(), "rpc".into(), 2);
+        assert!(rpc_client.enqueue_rpc(text("r1")));
+        assert!(rpc_client.enqueue_rpc(text("r2")));
+        assert!(!rpc_client.enqueue_rpc(text("r3")));
+        assert!(!rpc_client.is_connected());
+        assert_eq!(rpc_client.queued_bytes(), 0);
+
+        // Unified byte ceiling across control + rpc + events disconnects stalled client.
+        let byte_client = PushClient::with_byte_budget("1".into(), "bytes".into(), 64, 100);
+        byte_client.enqueue_prepared(text(&"e".repeat(40)), None);
+        assert!(byte_client.enqueue_rpc(text(&"r".repeat(40))));
+        assert_eq!(byte_client.queued_bytes(), 80);
+        // Pushing 30 more bytes on control crosses the 100-byte unified ceiling.
+        byte_client.enqueue_control(text(&"c".repeat(30)));
+        assert!(!byte_client.is_connected());
+        assert_eq!(byte_client.queued_bytes(), 0);
     }
 }

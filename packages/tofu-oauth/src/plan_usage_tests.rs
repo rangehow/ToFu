@@ -272,6 +272,19 @@ fn plan_usage_summary_and_unreadable_plan_handle_empty_single_and_multi_accounts
     assert!(multi.get("windows").is_none());
     assert_eq!(multi["accounts"]["oa_2"]["reason"], "http_500");
 
+    // Multi-account where ALL accounts are unavailable must report status="unavailable", not "ok".
+    let multi_all_bad = op_summarize_plan_usage(&json!({
+        "accounts": {
+            "oa_1": {"status": "unavailable", "reason": "unauthorized"},
+            "oa_2": {"status": "unavailable", "reason": "http_500"}
+        },
+        "default_account_id": "oa_1",
+        "now": 500
+    }))
+    .unwrap();
+    assert_eq!(multi_all_bad["status"], "unavailable");
+    assert_eq!(multi_all_bad["reason"], "unauthorized");
+
     // Unreadable plan summaries cover null ids, empty ids, provider-specific reasons, and sorted keys.
     assert_eq!(
         op_unreadable_plan_summary(&json!({"provider_id": "codex"})).unwrap()["reason"],

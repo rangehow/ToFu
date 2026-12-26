@@ -100,20 +100,21 @@ pub fn data_url_image_size(url: &str) -> Option<(u32, u32)> {
     if !url[..comma].contains(";base64") {
         return None;
     }
-    let b64 = &url[comma + 1..];
+    let b64_bytes = url.as_bytes().get(comma + 1..)?;
 
     let read_bytes = |offset: usize, size: usize| -> Vec<u8> {
-        let first = (offset / 3) * 4;
-        let last = (offset + size).div_ceil(3) * 4;
-        if first >= b64.len() {
+        let first = (offset / 3).saturating_mul(4);
+        let last = offset.saturating_add(size).div_ceil(3).saturating_mul(4);
+        if first >= b64_bytes.len() {
             return Vec::new();
         }
-        let end = last.min(b64.len());
-        let slice = &b64[first..end];
-        // Python base64.b64decode ignores whitespace / non-base64 padding gracefully
-        let cleaned: String = slice
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        let end = last.min(b64_bytes.len());
+        // Filter raw ASCII bytes directly so multi-byte UTF-8 payloads can never
+        // panic on non-char-boundary slicing.
+        let cleaned: Vec<u8> = b64_bytes[first..end]
+            .iter()
+            .copied()
+            .filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
             .collect();
         let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&cleaned) else {
             return Vec::new();
@@ -122,7 +123,7 @@ pub fn data_url_image_size(url: &str) -> Option<(u32, u32)> {
         if sub_start >= raw.len() {
             return Vec::new();
         }
-        let sub_end = (sub_start + size).min(raw.len());
+        let sub_end = sub_start.saturating_add(size).min(raw.len());
         raw[sub_start..sub_end].to_vec()
     };
 
@@ -137,33 +138,46 @@ pub fn data_url_image_size(url: &str) -> Option<(u32, u32)> {
         let w = u16::from_le_bytes([head[6], head[7]]) as u32;
         let h = u16::from_le_bytes([head[8], head[9]]) as u32;
         size = Some((w, h));
-    } else if head.len() == 30 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+    } else if head.len() >= 25 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
         let chunk = &head[12..16];
-        if chunk == b"VP8X" {
+        if chunk == b"VP8X" && head.len() >= 30 {
             let w = 1 + (head[24] as u32 | ((head[25] as u32) << 8) | ((head[26] as u32) << 16));
             let h = 1 + (head[27] as u32 | ((head[28] as u32) << 8) | ((head[29] as u32) << 16));
             size = Some((w, h));
-        } else if chunk == b"VP8L" {
+        } else if chunk == b"VP8L" && head.len() >= 25 {
             let bits = u32::from_le_bytes([head[21], head[22], head[23], head[24]]);
             let w = (bits & 0x3FFF) + 1;
             let h = ((bits >> 14) & 0x3FFF) + 1;
             size = Some((w, h));
-        } else if chunk == b"VP8 " {
+        } else if chunk == b"VP8 " && head.len() >= 30 {
             let w = (u16::from_le_bytes([head[26], head[27]]) & 0x3FFF) as u32;
             let h = (u16::from_le_bytes([head[28], head[29]]) & 0x3FFF) as u32;
             size = Some((w, h));
         }
     } else if head.len() >= 2 && head[0] == 0xFF && head[1] == 0xD8 {
         let mut offset = 2usize;
-        while size.is_none() {
+        let max_offset = (b64_bytes.len() / 4).saturating_mul(3).saturating_add(3);
+        while size.is_none() && offset < max_offset {
             let segment = read_bytes(offset, 9);
             if segment.len() < 4 || segment[0] != 0xFF {
                 return None;
             }
+            if segment[1] == 0xFF {
+                // Skip contiguous JPEG 0xFF fill-byte runs in batches to avoid
+                // O(N) single-byte decode loops on crafted headers.
+                let mut skip = segment.iter().skip(1).take_while(|&&b| b == 0xFF).count();
+                if skip == segment.len() - 1 {
+                    let probe = read_bytes(offset, 256);
+                    skip = probe.iter().skip(1).take_while(|&&b| b == 0xFF).count();
+                    if skip == 0 {
+                        return None;
+                    }
+                }
+                offset = offset.checked_add(skip)?;
+                continue;
+            }
             let marker = segment[1];
-            if marker == 0xFF {
-                offset += 1;
-            } else if is_jpeg_sof_marker(marker) {
+            if is_jpeg_sof_marker(marker) {
                 if segment.len() < 9 {
                     return None;
                 }

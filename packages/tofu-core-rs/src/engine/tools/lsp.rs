@@ -21,9 +21,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,17 +33,27 @@ use super::ast_parser::{
     check_syntax_for_path, extract_doc_comment, parse_file, Language, SymbolNode,
 };
 use super::command::{
-    default_toolchain_tmp_roots, execute_native_program_with_env, COMMAND_POLL_MS, REAP_GRACE_MS,
+    default_toolchain_tmp_roots, execute_native_program_with_env, ProcessGroupReaperGuard,
+    COMMAND_POLL_MS, REAP_GRACE_MS,
 };
 use super::command_background::{
-    read_pipe_bounded_and_drain, wait_child_for_reap_grace, JoinableTask, PIPE_CAPTURE_MAX_BYTES,
+    read_pipe_bounded_and_drain, JoinableTask, PIPE_CAPTURE_MAX_BYTES,
 };
+
+#[path = "lsp_helpers.rs"]
+mod lsp_helpers;
+
 use super::fs_ops::{
     atomic_write_file, looks_binary, resolve_confined_path, workspace_relative_display,
     FileEditMutex,
 };
 use super::repo_map::{index_workspace_ast, IndexedSourceFile};
 use crate::engine::cancel::CancelToken;
+use lsp_helpers::{
+    build_scrubbed_lsp_command, char_col_to_lsp_utf16, encode_lsp_frame, lsp_utf16_to_char_col,
+    path_to_file_uri, percent_decode_uri_path, spawn_isolated_lsp_command, write_lsp_loop,
+    LspWriteMsg,
+};
 use tofu_core_utils::network_auth::sync_http::{
     merge_content_length_header, read_http_line_bounded, MAX_HEADER_BYTES,
 };
@@ -337,26 +347,13 @@ enum PullDiagOutcome {
 }
 
 struct LspSession {
-    stdin: Arc<Mutex<ChildStdin>>,
-    child: Mutex<Child>,
+    writer_tx: Mutex<Option<mpsc::Sender<LspWriteMsg>>>,
+    child_guard: Mutex<ProcessGroupReaperGuard>,
     next_id: AtomicI64,
     doc_versions: Mutex<HashMap<String, i64>>,
     state: Arc<(Mutex<LspSharedState>, Condvar)>,
     initialized: Mutex<bool>,
     last_active: Mutex<Instant>,
-}
-
-fn write_lsp_frame(stdin: &Mutex<ChildStdin>, msg: &Value) -> Result<(), String> {
-    let body = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
-    let header = format!("Content-Length: {}\r\n\r\n", body.len());
-    let mut guard = stdin
-        .lock()
-        .map_err(|_| "LSP stdin lock poisoned".to_owned())?;
-    guard
-        .write_all(header.as_bytes())
-        .and_then(|_| guard.write_all(&body))
-        .and_then(|_| guard.flush())
-        .map_err(|e| format!("LSP write failed: {e}"))
 }
 
 fn build_server_request_reply(method: &str, params: Option<&Value>, id: Value) -> Value {
@@ -426,28 +423,21 @@ impl LspSession {
         lang_id: &str,
         extra_env: &BTreeMap<String, String>,
     ) -> Result<Arc<Self>, String> {
-        let mut cmd = Command::new(bin);
-        cmd.args(args)
-            .current_dir(workspace)
-            .stdin(Stdio::piped())
+        let mut cmd = build_scrubbed_lsp_command(Path::new(bin), args, workspace, extra_env);
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("failed spawning {bin}: {e}"))?;
-        let stdin = child
-            .stdin
-            .take()
+        let mut child_guard =
+            spawn_isolated_lsp_command(cmd).map_err(|e| format!("failed spawning {bin}: {e}"))?;
+        let stdin = child_guard
+            .child_mut()
+            .and_then(|c| c.stdin.take())
             .ok_or_else(|| format!("{bin} stdin unavailable"))?;
-        let stdout = child
-            .stdout
-            .take()
+        let stdout = child_guard
+            .child_mut()
+            .and_then(|c| c.stdout.take())
             .ok_or_else(|| format!("{bin} stdout unavailable"))?;
 
-        let stdin = Arc::new(Mutex::new(stdin));
         let state = Arc::new((
             Mutex::new(LspSharedState {
                 pending: HashMap::new(),
@@ -461,16 +451,22 @@ impl LspSession {
             }),
             Condvar::new(),
         ));
+        let (writer_tx, writer_rx) = mpsc::channel::<LspWriteMsg>();
+        let writer_state = Arc::clone(&state);
+        thread::Builder::new()
+            .name(format!("tofu-lsp-writer-{lang_id}"))
+            .spawn(move || write_lsp_loop(stdin, writer_rx, writer_state))
+            .map_err(|e| format!("failed spawning LSP writer thread: {e}"))?;
         let reader_state = Arc::clone(&state);
-        let reader_stdin = Arc::clone(&stdin);
+        let reader_tx = writer_tx.clone();
         thread::Builder::new()
             .name(format!("tofu-lsp-{lang_id}"))
-            .spawn(move || read_lsp_loop(stdout, reader_stdin, reader_state))
+            .spawn(move || read_lsp_loop(stdout, reader_tx, reader_state))
             .map_err(|e| format!("failed spawning LSP reader thread: {e}"))?;
 
         let session = Arc::new(Self {
-            stdin,
-            child: Mutex::new(child),
+            writer_tx: Mutex::new(Some(writer_tx)),
+            child_guard: Mutex::new(child_guard),
             next_id: AtomicI64::new(1),
             doc_versions: Mutex::new(HashMap::new()),
             state,
@@ -479,6 +475,32 @@ impl LspSession {
         });
         session.initialize(workspace)?;
         Ok(session)
+    }
+
+    fn terminate(&self) {
+        if let Some(tx) = self
+            .writer_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            if let Ok(exit_frame) = encode_lsp_frame(&json!({
+                "jsonrpc": "2.0",
+                "method": "exit",
+                "params": Value::Null,
+            })) {
+                let _ = tx.send(LspWriteMsg::Frame(exit_frame));
+            }
+            let _ = tx.send(LspWriteMsg::Close);
+        }
+        {
+            let (lock, cv) = &*self.state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            cv.notify_all();
+        }
+        let mut child_guard = self.child_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = child_guard.reap_now();
     }
 
     fn touch(&self) {
@@ -516,7 +538,15 @@ impl LspSession {
 
     fn send_json(&self, msg: &Value) -> Result<(), String> {
         self.touch();
-        write_lsp_frame(&self.stdin, msg)
+        let frame = encode_lsp_frame(msg)?;
+        let tx = self
+            .writer_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| "LSP writer channel closed".to_owned())?;
+        tx.send(LspWriteMsg::Frame(frame))
+            .map_err(|_| "LSP write failed: writer thread closed".to_owned())
     }
 
     fn request_raw(
@@ -947,9 +977,7 @@ fn progress_token_key(val: &Value) -> Option<String> {
 
 impl Drop for LspSession {
     fn drop(&mut self) {
-        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = child.kill();
-        let _ = wait_child_for_reap_grace(&mut child, "lsp_session_drop");
+        self.terminate();
     }
 }
 
@@ -1008,7 +1036,7 @@ fn read_lsp_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
 
 fn read_lsp_loop(
     stdout: std::process::ChildStdout,
-    stdin: Arc<Mutex<ChildStdin>>,
+    writer_tx: mpsc::Sender<LspWriteMsg>,
     state: Arc<(Mutex<LspSharedState>, Condvar)>,
 ) {
     let mut reader = BufReader::new(stdout);
@@ -1058,7 +1086,9 @@ fn read_lsp_loop(
             }
             let req_id = msg.get("id").cloned().unwrap_or(Value::Null);
             let reply = build_server_request_reply(method, msg.get("params"), req_id);
-            let _ = write_lsp_frame(&stdin, &reply);
+            if let Ok(frame) = encode_lsp_frame(&reply) {
+                let _ = writer_tx.send(LspWriteMsg::Frame(frame));
+            }
             continue;
         }
         let (lock, cv) = &*state;
@@ -1109,42 +1139,6 @@ fn read_lsp_loop(
     if let Ok(mut g) = lock.lock() {
         g.closed = true;
         cv.notify_all();
-    }
-}
-
-fn path_to_file_uri(path: &Path) -> String {
-    let s = path.to_string_lossy().replace('\\', "/");
-    if s.starts_with('/') {
-        format!("file://{s}")
-    } else {
-        format!("file:///{s}")
-    }
-}
-
-fn percent_decode_uri_path(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
     }
 }
 
@@ -1265,10 +1259,37 @@ pub fn prune_lsp_sessions(idle_retention: Option<Duration>) -> usize {
     if let Ok(mut counts) = warm_trigger_counts().lock() {
         counts.retain(|(root, _), _| root.is_dir());
     }
-    // Drop evicted sessions strictly outside `lsp_pool()` lock so `child.kill()`/`wait()` never
+    // Drop evicted sessions strictly outside `lsp_pool()` lock so `reap_now()` never
     // blocks concurrent LSP lookups.
     drop(evicted);
     removed_slots
+}
+
+/// Evict and terminate every pooled LSP session and its full process group tree
+/// (invoked on engine shutdown so no orphan LSP / compiler subtrees leak).
+pub fn shutdown_all_lsp_sessions() -> usize {
+    let mut evicted: Vec<Arc<LspSession>> = Vec::new();
+    let removed = {
+        let mut pool = lsp_pool().lock().unwrap_or_else(|e| e.into_inner());
+        let count = pool.len();
+        for (_, slot) in pool.drain() {
+            if let PoolSlot::Ready(sess) = slot {
+                evicted.push(sess);
+            }
+        }
+        count
+    };
+    if let Ok(mut counts) = warm_trigger_counts().lock() {
+        counts.clear();
+    }
+    if let Ok(mut cache) = lsp_discovery_cache::unavailable_cache().lock() {
+        cache.clear();
+    }
+    for sess in &evicted {
+        sess.terminate();
+    }
+    drop(evicted);
+    removed
 }
 
 fn get_warm_session(canonical_root: &Path, lang: LspLang) -> Option<Arc<LspSession>> {
@@ -1392,19 +1413,6 @@ struct WorkspaceToolchainSearch {
 
 impl WorkspaceToolchainSearch {
     fn collect(workspace: &Path, tmp_roots: &[String]) -> Self {
-        let mut repo_local_dirs = vec![
-            workspace.join("node_modules").join(".bin"),
-            workspace.join(".venv").join("bin"),
-            workspace.join("venv").join("bin"),
-            workspace.join(".cargo").join("bin"),
-        ];
-        #[cfg(windows)]
-        {
-            repo_local_dirs.push(workspace.join(".venv").join("Scripts"));
-            repo_local_dirs.push(workspace.join("venv").join("Scripts"));
-        }
-        repo_local_dirs.retain(|d| d.is_dir());
-
         let mut tc_prepend_dirs = Vec::new();
         let mut tc_append_dirs = Vec::new();
         let mut env_updates = BTreeMap::new();
@@ -1412,7 +1420,9 @@ impl WorkspaceToolchainSearch {
         let registry_res =
             tofu_project::toolchains_core::load_registry(Some(root_str.as_ref()), tmp_roots);
         let registry_read_ok = registry_res.is_ok();
+        let mut workspace_trusted = false;
         if let Ok(Some(Value::Object(reg))) = registry_res {
+            workspace_trusted = true;
             for (_name, spec) in reg {
                 let loc = spec.get("location").and_then(Value::as_str).unwrap_or("");
                 if loc.is_empty() || !Path::new(loc).is_dir() {
@@ -1449,6 +1459,28 @@ impl WorkspaceToolchainSearch {
                 }
             }
         }
+
+        // Never auto-discover or prefer untrusted workspace-local binaries
+        // (`node_modules/.bin`, `.venv/bin`, `.cargo/bin`) unless the workspace
+        // declares an explicitly validated `tofu.toolchains.json`.
+        let mut repo_local_dirs = if workspace_trusted {
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut dirs = vec![
+                workspace.join("node_modules").join(".bin"),
+                workspace.join(".venv").join("bin"),
+                workspace.join("venv").join("bin"),
+                workspace.join(".cargo").join("bin"),
+            ];
+            #[cfg(windows)]
+            {
+                dirs.push(workspace.join(".venv").join("Scripts"));
+                dirs.push(workspace.join("venv").join("Scripts"));
+            }
+            dirs
+        } else {
+            Vec::new()
+        };
+        repo_local_dirs.retain(|d| d.is_dir());
 
         let system_path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
             .map(|p| std::env::split_paths(&p).collect())
@@ -1956,19 +1988,16 @@ fn run_program_with_stdin_timeout(
     stdin_bytes: &[u8],
     timeout: Duration,
 ) -> Option<(i64, String, String)> {
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut cmd = build_scrubbed_lsp_command(bin, &arg_refs, cwd, extra_env);
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    let mut child = cmd.spawn().ok()?;
-    let mut child_stdin = child.stdin.take();
-    let child_stdout = child.stdout.take();
-    let child_stderr = child.stderr.take();
+    let mut guard = spawn_isolated_lsp_command(cmd).ok()?;
+    let (mut child_stdin, child_stdout, child_stderr) = {
+        let child = guard.child_mut()?;
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    };
 
     let input_owned = stdin_bytes.to_vec();
     let stdin_handle = JoinableTask::spawn(move || {
@@ -1996,20 +2025,25 @@ fn run_program_with_stdin_timeout(
     let reap_grace = Duration::from_millis(REAP_GRACE_MS);
     let poll = Duration::from_millis(COMMAND_POLL_MS);
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
+        let wait_res = match guard.child_mut() {
+            Some(c) => c.try_wait(),
+            None => break None,
+        };
+        match wait_res {
+            Ok(Some(st)) => {
+                let _ = guard.reap_now();
+                break Some(st);
+            }
             Ok(None) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    let _ = child.kill();
-                    let _ = wait_child_for_reap_grace(&mut child, "lsp");
+                    let _ = guard.reap_now();
                     break None;
                 }
                 thread::sleep(remaining.min(poll));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = wait_child_for_reap_grace(&mut child, "lsp");
+                let _ = guard.reap_now();
                 break None;
             }
         }
@@ -2611,8 +2645,8 @@ fn apply_text_edits_to_string(text: &str, edits: &[LspTextEdit]) -> Result<Strin
     if edits.is_empty() {
         return Ok(text.to_owned());
     }
-    let mut resolved: Vec<(usize, usize, &str)> = Vec::with_capacity(edits.len());
-    for edit in edits {
+    let mut resolved: Vec<(usize, usize, usize, &str)> = Vec::with_capacity(edits.len());
+    for (orig_idx, edit) in edits.iter().enumerate() {
         let start = lsp_pos_to_byte_offset(text, edit.start_line, edit.start_char)?;
         let end = lsp_pos_to_byte_offset(text, edit.end_line, edit.end_char)?;
         if start > end || end > text.len() {
@@ -2621,10 +2655,16 @@ fn apply_text_edits_to_string(text: &str, edits: &[LspTextEdit]) -> Result<Strin
                 text.len()
             ));
         }
-        resolved.push((start, end, edit.new_text.as_str()));
+        resolved.push((start, end, orig_idx, edit.new_text.as_str()));
     }
-    // Sort descending by (start, end) so reverse-offset splicing preserves all earlier indices
-    resolved.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    // Sort descending by (start, end, original_index) so reverse-offset splicing
+    // preserves earlier indices AND keeps multi-insertions at identical positions
+    // in their original `[A, B]` order (`AB`, not `BA`).
+    resolved.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
     for pair in resolved.windows(2) {
         // pair[0] is later in file than pair[1]; ensure non-overlapping
         if pair[0].0 < pair[1].1 {
@@ -2632,7 +2672,7 @@ fn apply_text_edits_to_string(text: &str, edits: &[LspTextEdit]) -> Result<Strin
         }
     }
     let mut buf = text.to_owned();
-    for (start, end, replacement) in resolved {
+    for (start, end, _, replacement) in resolved {
         buf.replace_range(start..end, replacement);
     }
     Ok(buf)
@@ -3090,6 +3130,7 @@ fn execute_code_symbols_inner(
                             mutex,
                             session,
                             file,
+                            &text,
                             &uri,
                             since,
                             action,
@@ -3128,6 +3169,7 @@ fn dispatch_live_lsp_action(
     mutex: &FileEditMutex,
     session: &LspSession,
     file: &Path,
+    text: &str,
     uri: &str,
     since_epoch: u64,
     action: &str,
@@ -3141,7 +3183,7 @@ fn dispatch_live_lsp_action(
     let caps = session.capabilities();
     let pos = json!({
         "line": line.saturating_sub(1),
-        "character": col.saturating_sub(1)
+        "character": char_col_to_lsp_utf16(text, line, col)
     });
     match action {
         "diagnostics" => {
@@ -3179,7 +3221,15 @@ fn dispatch_live_lsp_action(
                     let lines: Vec<String> = diags
                         .into_iter()
                         .map(|d| {
-                            format!("{rel}:{}:{}: [{}] {}", d.line, d.col, d.severity, d.message)
+                            let char_col = lsp_utf16_to_char_col(
+                                text,
+                                d.line.saturating_sub(1),
+                                d.col.saturating_sub(1),
+                            );
+                            format!(
+                                "{rel}:{}:{char_col}: [{}] {}",
+                                d.line, d.severity, d.message
+                            )
                         })
                         .collect();
                     Some((lines.join("\n"), false, Vec::new()))
@@ -3338,12 +3388,13 @@ fn dispatch_live_lsp_action(
                 return None;
             }
             let start_line_0 = line.saturating_sub(1);
-            let start_char_0 = col.saturating_sub(1);
+            let start_char_0 = char_col_to_lsp_utf16(text, line, col);
             let end_line_0 = end_line.saturating_sub(1).max(start_line_0);
+            let end_utf16 = char_col_to_lsp_utf16(text, end_line_0 + 1, end_col);
             let end_char_0 = if end_line_0 == start_line_0 {
-                end_col.saturating_sub(1).max(start_char_0)
+                end_utf16.max(start_char_0)
             } else {
-                end_col.saturating_sub(1)
+                end_utf16
             };
             let diags = session.cached_raw_diagnostics(uri, start_line_0, end_line_0);
             let res = match session.request(
@@ -4348,6 +4399,9 @@ fn extract_ident_at(path: &Path, line: usize, col: usize) -> Option<String> {
 fn format_document_symbols(val: &Value) -> String {
     let mut lines = Vec::new();
     fn walk(items: &[Value], depth: usize, out: &mut Vec<String>) {
+        if depth >= 128 {
+            return;
+        }
         for item in items {
             let name = item.get("name").and_then(Value::as_str).unwrap_or("");
             let line = item
@@ -4385,21 +4439,24 @@ fn format_locations(canonical_root: &Path, val: &Value) -> String {
             .or_else(|| loc.get("targetUri"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let line = loc
+        let line_0 = loc
             .pointer("/range/start/line")
             .or_else(|| loc.pointer("/targetSelectionRange/start/line"))
             .and_then(Value::as_u64)
-            .unwrap_or(0)
-            + 1;
-        let col = loc
+            .unwrap_or(0);
+        let utf16_char = loc
             .pointer("/range/start/character")
             .or_else(|| loc.pointer("/targetSelectionRange/start/character"))
             .and_then(Value::as_u64)
-            .unwrap_or(0)
-            + 1;
+            .unwrap_or(0);
         if !uri.is_empty() {
             let rel = file_uri_to_rel(canonical_root, uri);
-            lines.push(format!("{rel}:{line}:{col}"));
+            let col = file_uri_to_confined_path(canonical_root, uri)
+                .ok()
+                .and_then(|p| fs::read_to_string(p).ok())
+                .map(|src| lsp_utf16_to_char_col(&src, line_0, utf16_char))
+                .unwrap_or(utf16_char + 1);
+            lines.push(format!("{rel}:{}:{col}", line_0 + 1));
         }
     }
     lines.join("\n")
@@ -4833,103 +4890,6 @@ done
         }
     }
 
-    struct InterruptOnceReader {
-        data: Vec<u8>,
-        pos: usize,
-        interrupted_header: bool,
-        interrupted_body: bool,
-        body_start: usize,
-    }
-
-    impl Read for InterruptOnceReader {
-        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-            if !self.interrupted_header && self.pos > 0 && self.pos < self.body_start {
-                self.interrupted_header = true;
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "retry header"));
-            }
-            if !self.interrupted_body && self.pos > self.body_start {
-                self.interrupted_body = true;
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "retry body"));
-            }
-            let remaining = self.data.len().saturating_sub(self.pos);
-            let n = remaining.min(out.len()).min(3);
-            out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
-            self.pos += n;
-            Ok(n)
-        }
-    }
-
-    #[test]
-    fn read_lsp_frame_parses_valid_and_identical_duplicate_headers_and_retries_eintr() {
-        let mut cursor = io::Cursor::new(
-            b"Content-Length: 11\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{\"ok\":true}Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
-        );
-        assert_eq!(
-            read_lsp_frame(&mut cursor).expect("first frame"),
-            Some(br#"{"ok":true}"#.to_vec())
-        );
-        assert_eq!(
-            read_lsp_frame(&mut cursor).expect("second frame with identical duplicate CL"),
-            Some(b"{}".to_vec())
-        );
-        assert_eq!(read_lsp_frame(&mut cursor).expect("clean eof"), None);
-
-        // Exact MAX_HEADER_BYTES header block succeeds.
-        let max_hdr = tofu_core_utils::network_auth::sync_http::MAX_HEADER_BYTES;
-        let prefix = b"Content-Length: 2\r\nX-Pad: ";
-        let suffix = b"\r\n\r\n";
-        let pad_len = max_hdr - prefix.len() - suffix.len();
-        let mut exact = Vec::with_capacity(max_hdr + 2);
-        exact.extend_from_slice(prefix);
-        exact.resize(prefix.len() + pad_len, b'a');
-        exact.extend_from_slice(suffix);
-        exact.extend_from_slice(b"{}");
-        let mut exact_cursor = io::Cursor::new(exact);
-        assert_eq!(
-            read_lsp_frame(&mut exact_cursor).expect("exact header limit"),
-            Some(b"{}".to_vec())
-        );
-
-        // One byte over MAX_HEADER_BYTES fails with InvalidData.
-        let mut over = Vec::with_capacity(max_hdr + 3);
-        over.extend_from_slice(prefix);
-        over.resize(prefix.len() + pad_len + 1, b'a');
-        over.extend_from_slice(suffix);
-        over.extend_from_slice(b"{}");
-        let mut over_cursor = io::Cursor::new(over);
-        let err = read_lsp_frame(&mut over_cursor).expect_err("header 1 byte over limit");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-
-        // Zero-length body and mid-header EOF.
-        let mut empty_body = io::Cursor::new(b"Content-Length: 0\r\n\r\n".as_slice());
-        assert_eq!(
-            read_lsp_frame(&mut empty_body).expect("zero-length body"),
-            Some(Vec::new())
-        );
-        let mut mid_header_eof = io::Cursor::new(b"Content-Length: 5\r\n".as_slice());
-        assert_eq!(
-            read_lsp_frame(&mut mid_header_eof).expect("mid-header eof"),
-            None
-        );
-
-        // Interrupted reads mid-header and mid-body are retried.
-        let wire = b"Content-Length: 10\r\n\r\n{\"id\":123}".to_vec();
-        let mut eintr = BufReader::with_capacity(
-            4,
-            InterruptOnceReader {
-                data: wire,
-                pos: 0,
-                interrupted_header: false,
-                interrupted_body: false,
-                body_start: 22,
-            },
-        );
-        assert_eq!(
-            read_lsp_frame(&mut eintr).expect("retries interrupted"),
-            Some(br#"{"id":123}"#.to_vec())
-        );
-    }
-
     #[test]
     fn read_lsp_frame_rejects_oversized_single_line_and_header_flood() {
         let max_hdr = tofu_core_utils::network_auth::sync_http::MAX_HEADER_BYTES;
@@ -4957,44 +4917,8 @@ done
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(blank_flood.consumed <= max_hdr);
     }
-
-    #[test]
-    fn read_lsp_frame_rejects_conflicting_malformed_and_oversized_content_length() {
-        for bad in [
-            b"Content-Length: 5\r\nContent-Length: 6\r\n\r\nhello".as_slice(),
-            b"Content-Length: 5, 6\r\n\r\nhello".as_slice(),
-            b"Content-Length: \r\n\r\n".as_slice(),
-            b"Content-Length: abc\r\n\r\n".as_slice(),
-            b"Content-Length: +5\r\n\r\nhello".as_slice(),
-            b"Content-Length: 99999999999999999999999999\r\n\r\n".as_slice(),
-            b"Content-Length: 18446744073709551615\r\n\r\n".as_slice(),
-            b"Content-Length: 67108865\r\n\r\n".as_slice(),
-            b"X-Bad: \xff\xfe\r\n\r\n".as_slice(),
-        ] {
-            let mut cursor = io::Cursor::new(bad);
-            let err = read_lsp_frame(&mut cursor).expect_err("must reject invalid Content-Length");
-            assert_eq!(
-                err.kind(),
-                io::ErrorKind::InvalidData,
-                "for {:?}",
-                String::from_utf8_lossy(bad)
-            );
-        }
-    }
-
-    #[test]
-    fn read_lsp_frame_returns_none_on_eof_or_truncated_64mib_body() {
-        let mut eof_64m = io::Cursor::new(b"Content-Length: 67108864\r\n\r\n".as_slice());
-        assert_eq!(
-            read_lsp_frame(&mut eof_64m).expect("eof returns None"),
-            None
-        );
-
-        let mut trunc_64m =
-            io::Cursor::new(b"Content-Length: 67108864\r\n\r\n{\"a\":1}".as_slice());
-        assert_eq!(
-            read_lsp_frame(&mut trunc_64m).expect("truncated returns None"),
-            None
-        );
-    }
 }
+
+#[cfg(test)]
+#[path = "lsp_w3a_tests.rs"]
+mod w3a_tests;

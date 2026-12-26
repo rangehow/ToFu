@@ -175,7 +175,8 @@ monogram, domain and title (card click opens the same excerpt preview), and rend
 Markdown paragraphs (`p.md-image-only[data-image-count]`) as responsive
 side-by-side grids or horizontal snap strips with shared Lightbox zoom.
 Each media component owns image sizing and borders on desktop and mobile.
-Single Turn images fit their frame without cropping.
+Single Turn images fit their frame without cropping. Media Studio owns result
+metadata; batch slots own their loading state and retry control.
 Turn media hidden until load must not depend on viewport intersection. Published
 assets expose a download link while loading and on failure, independent of decode.
 

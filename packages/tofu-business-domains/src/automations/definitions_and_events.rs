@@ -113,7 +113,8 @@ pub fn builtin_actions_op(_payload: &Value) -> RpcResult<Value> {
 
 // ── Definition Compilation (`definitions`) ────────────────────────────────
 
-fn collect_sources<'a>(value: &'a Value, out: &mut Vec<&'a Value>) -> RpcResult<()> {
+/// Collect condition sources and every reference that argument resolution can visit.
+pub fn collect_sources<'a>(value: &'a Value, out: &mut Vec<&'a Value>) -> RpcResult<()> {
     match value {
         Value::Object(map) => {
             if let Some(src) = map.get("$source") {
@@ -125,9 +126,10 @@ fn collect_sources<'a>(value: &'a Value, out: &mut Vec<&'a Value>) -> RpcResult<
                     ));
                 }
                 out.push(src);
-            } else if let (Some(src), Some(_)) = (map.get("source"), map.get("operator")) {
-                out.push(src);
             } else {
+                if let (Some(src), Some(_)) = (map.get("source"), map.get("operator")) {
+                    out.push(src);
+                }
                 for child in map.values() {
                     collect_sources(child, out)?;
                 }
@@ -143,7 +145,26 @@ fn collect_sources<'a>(value: &'a Value, out: &mut Vec<&'a Value>) -> RpcResult<
     Ok(())
 }
 
-fn reference_schema(schema: &Value, source_def: &Value) -> Value {
+/// Publication and compilation must validate the same literal fields even
+/// when a sibling argument is a reference to a previous step.
+pub fn validate_action_template(
+    contract_doc: &Value,
+    step_args: &Value,
+    key: &str,
+) -> RpcResult<()> {
+    let source_def = &definition_schema()["$defs"]["source"];
+    let ref_schema = reference_schema(&contract_doc["input"], source_def);
+    if let Err(v) = validate_schema(&ref_schema, &ref_schema, step_args) {
+        return Err(RpcError::automation_error(
+            "invalid_action_arguments",
+            v.message,
+            Some(format!("/steps/{key}/arguments")),
+        ));
+    }
+    Ok(())
+}
+
+fn reference_schema_inner(schema: &Value, source_def: &Value, allow_self_source: bool) -> Value {
     let Some(obj) = schema.as_object() else {
         return schema.clone();
     };
@@ -151,21 +172,34 @@ fn reference_schema(schema: &Value, source_def: &Value) -> Value {
     if let Some(Value::Object(props)) = literal.get("properties").cloned() {
         let mut new_props = Map::new();
         for (k, child) in props {
-            new_props.insert(k, reference_schema(&child, source_def));
+            new_props.insert(k, reference_schema_inner(&child, source_def, true));
         }
         literal.insert("properties".to_owned(), Value::Object(new_props));
     }
     if let Some(items @ Value::Object(_)) = literal.get("items").cloned() {
-        literal.insert("items".to_owned(), reference_schema(&items, source_def));
+        literal.insert(
+            "items".to_owned(),
+            reference_schema_inner(&items, source_def, true),
+        );
     }
     for kw in ["oneOf", "anyOf", "allOf"] {
         if let Some(Value::Array(arr)) = literal.get(kw).cloned() {
             let mapped: Vec<Value> = arr
                 .iter()
-                .map(|c| reference_schema(c, source_def))
+                .map(|c| reference_schema_inner(c, source_def, allow_self_source))
                 .collect();
             literal.insert(kw.to_owned(), Value::Array(mapped));
         }
+    }
+    if !allow_self_source {
+        if let Some(Value::Object(defs)) = obj.get("$defs") {
+            let mut new_defs = Map::new();
+            for (k, child) in defs {
+                new_defs.insert(k.clone(), reference_schema_inner(child, source_def, true));
+            }
+            literal.insert("$defs".to_owned(), Value::Object(new_defs));
+        }
+        return Value::Object(literal);
     }
     let mut result = Map::new();
     result.insert(
@@ -183,11 +217,15 @@ fn reference_schema(schema: &Value, source_def: &Value) -> Value {
     if let Some(Value::Object(defs)) = obj.get("$defs") {
         let mut new_defs = Map::new();
         for (k, child) in defs {
-            new_defs.insert(k.clone(), reference_schema(child, source_def));
+            new_defs.insert(k.clone(), reference_schema_inner(child, source_def, true));
         }
         result.insert("$defs".to_owned(), Value::Object(new_defs));
     }
     Value::Object(result)
+}
+
+fn reference_schema(schema: &Value, source_def: &Value) -> Value {
+    reference_schema_inner(schema, source_def, false)
 }
 
 pub fn prepare_definition_op(payload: &Value) -> RpcResult<Value> {
@@ -404,14 +442,7 @@ pub fn prepare_definition_op(payload: &Value) -> RpcResult<Value> {
         contracts.insert(action_id.to_owned(), contract_doc.clone());
 
         let step_args = step.get("arguments").unwrap_or(&Value::Null);
-        let ref_schema = reference_schema(&contract_doc["input"], source_def);
-        if let Err(v) = validate_schema(&ref_schema, &ref_schema, step_args) {
-            return Err(RpcError::automation_error(
-                "invalid_action_arguments",
-                v.message,
-                Some(format!("/steps/{key}/arguments")),
-            ));
-        }
+        validate_action_template(contract_doc, step_args, key)?;
         let mut arg_sources = Vec::new();
         collect_sources(step_args, &mut arg_sources)?;
         for src in arg_sources {
@@ -692,6 +723,37 @@ pub fn publication_validate_op(payload: &Value) -> RpcResult<Value> {
     let ab_len = approved_by.chars().count();
     if !(1..=256).contains(&ab_len) {
         return Err(err());
+    }
+    let Some(principal) = grant.get("principal").and_then(Value::as_object) else {
+        return Err(err());
+    };
+    if principal.is_empty() {
+        return Err(err());
+    }
+    if let Some(kind_val) = principal.get("kind") {
+        if kind_val
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty() || s.chars().count() > 64)
+        {
+            return Err(err());
+        }
+    }
+    if let Some(scopes_val) = principal.get("scopes") {
+        let Some(scopes_arr) = scopes_val.as_array() else {
+            return Err(err());
+        };
+        let mut granted_scopes: HashSet<&str> = HashSet::with_capacity(scopes_arr.len());
+        for sv in scopes_arr {
+            let Some(s) = sv.as_str().filter(|s| !s.trim().is_empty()) else {
+                return Err(err());
+            };
+            granted_scopes.insert(s);
+        }
+        for req in &required_scopes {
+            if !granted_scopes.contains(req.as_str()) {
+                return Err(err());
+            }
+        }
     }
     let mut req_vec: Vec<String> = required_scopes.into_iter().collect();
     req_vec.sort();

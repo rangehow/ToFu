@@ -224,33 +224,29 @@ pub fn native_route_prepare(
             c.get("deployment"),
         )
     };
-    let (_, first) = filtered[0];
-    let first_meta = meta_of(first)?;
-    if !route_is_supported(first, resolver_present, &first_meta) {
-        let proto = first
-            .get("connection")
-            .and_then(|c| c.get("protocol"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if !NATIVE_PROTOCOLS.contains(&proto) {
-            return Err(native_err("native_route_protocol_unsupported"));
-        }
-        return Err(native_err("native_route_credential_unsupported"));
-    }
     let mut chosen: Option<(usize, &Map<String, Value>, Value)> = None;
+    let mut first_unsupported_err: Option<RoutingError> = None;
     for (idx, cand) in filtered {
-        let meta = if idx == 0 {
-            first_meta.clone()
-        } else {
-            meta_of(cand)?
-        };
+        let meta = meta_of(cand)?;
         if route_is_supported(cand, resolver_present, &meta) {
             chosen = Some((idx, cand, meta));
             break;
         }
+        if first_unsupported_err.is_none() {
+            let proto = cand
+                .get("connection")
+                .and_then(|c| c.get("protocol"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            first_unsupported_err = Some(if !NATIVE_PROTOCOLS.contains(&proto) {
+                native_err("native_route_protocol_unsupported")
+            } else {
+                native_err("native_route_credential_unsupported")
+            });
+        }
     }
     let Some((chosen_index, cand, metadata)) = chosen else {
-        return Err(native_err("native_route_unavailable"));
+        return Err(first_unsupported_err.unwrap_or_else(|| native_err("native_route_unavailable")));
     };
     let conn = cand
         .get("connection")

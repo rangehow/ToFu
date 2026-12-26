@@ -6,3 +6,4 @@
 
 pub mod core_ops;
 pub mod native_ops;
+mod usage_totals;

@@ -69,6 +69,15 @@ pub fn assert_acyclic(facts: &Map<String, Value>) -> Result<(), String> {
     validate_links(facts, true)
 }
 
+/// Assert global acyclicity while tolerating historical facts whose earlier
+/// dependencies were pruned/withdrawn, matching `project_graph`'s semantics so
+/// retained stale dependencies never wedge new fact writes.
+pub(crate) fn assert_acyclic_allowing_historical_missing(
+    facts: &Map<String, Value>,
+) -> Result<(), String> {
+    validate_links(facts, false)
+}
+
 fn validate_links(facts: &Map<String, Value>, require_present: bool) -> Result<(), String> {
     let mut visited = HashSet::new();
     let mut visiting = HashSet::new();

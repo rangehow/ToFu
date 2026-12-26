@@ -712,9 +712,10 @@ async fn handle_status(
     };
 
     if let Some(execution) = routes.task_execution().cloned() {
-        let principal = principal.clone();
+        let principal_for_call = principal.clone();
         let task = task_id.to_owned();
-        let status = crate::spawn_blocking(move || execution.swarm_status(&principal, &task)).await;
+        let status =
+            crate::spawn_blocking(move || execution.swarm_status(&principal_for_call, &task)).await;
         match status {
             Ok(Ok(Some(live)))
                 if swarm_run_id.is_empty() || live["swarm_run_id"] == swarm_run_id =>
@@ -727,6 +728,31 @@ async fn handle_status(
                 ));
             }
             Ok(Ok(_)) => {}
+            Ok(Err(error)) if error.status == StatusCode::NOT_FOUND => {
+                // Reject explicit cross-tenant mismatches against the bound
+                // storage partition; otherwise fall back cleanly to durable
+                // storage when the live resident lookup reports not-found.
+                let bound_tenant = routes.store.bound_tenant_id().map(|id| id.to_string());
+                let explicit_tenant = principal
+                    .tenant_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let (Some(req_tenant), Some(authority_tenant)) = (explicit_tenant, bound_tenant)
+                {
+                    if req_tenant != authority_tenant {
+                        return Some(crate::routes::v4_problem(
+                            method,
+                            error.status,
+                            &error.code,
+                            &error.title,
+                            &error.detail,
+                            path,
+                            request_id,
+                        ));
+                    }
+                }
+            }
             Ok(Err(error)) => {
                 return Some(crate::routes::v4_problem(
                     method,

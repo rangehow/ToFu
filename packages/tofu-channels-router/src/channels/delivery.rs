@@ -349,7 +349,7 @@ pub fn render_events(
             .and_then(Value::as_str)
             .unwrap_or("user");
         let kind_attr = if sender_kind != "user" {
-            format!(" sender_kind=\"{sender_kind}\"")
+            format!(" sender_kind=\"{}\"", html_escape(sender_kind))
         } else {
             String::new()
         };
@@ -390,13 +390,14 @@ pub fn render_events(
         };
 
         lines.push(format!(
-            "<channel-event id=\"{}\" thread=\"{}\" sender=\"{}\" sender_id=\"{}\"{kind_attr} owner_authored=\"{}\" time=\"{}\" disposition=\"{disposition}\" private_chat=\"{}\" mentions_owner=\"{}\" replies_to_owner=\"{}\"{reply}{link}{attrs}>{quoted_xml}\n{body}{media_xml}\n</channel-event>",
+            "<channel-event id=\"{}\" thread=\"{}\" sender=\"{}\" sender_id=\"{}\"{kind_attr} owner_authored=\"{}\" time=\"{}\" disposition=\"{}\" private_chat=\"{}\" mentions_owner=\"{}\" replies_to_owner=\"{}\"{reply}{link}{attrs}>{quoted_xml}\n{body}{media_xml}\n</channel-event>",
             html_escape(&eid),
             html_escape(&thread_str),
             html_escape(sender_display),
             html_escape(&sender_id),
             owner_authored,
             local_iso_seconds(sent_at_ms),
+            html_escape(disposition),
             tk.is_private(),
             mentions_owner,
             replies_to_owner,
@@ -414,10 +415,10 @@ pub fn command_id(prefix: &str, conversation_id: &str, event_ids: &[String]) -> 
 }
 
 pub fn observe_router_payload(thread: &str, event_ids: &[String], subscribers: &[String]) -> Value {
-    let span = if event_ids.len() == 1 {
-        event_ids[0].clone()
-    } else {
-        format!("{} … {}", event_ids[0], event_ids[event_ids.len() - 1])
+    let span = match event_ids {
+        [] => "(none)".to_string(),
+        [only] => only.clone(),
+        [first, .., last] => format!("{first} … {last}"),
     };
     let content = format!(
         "Channel passthrough (nonhuman observation, no action required): {} event(s) of thread {thread} ({span}) were delivered directly to its {} subscriber conversation(s). channel_read(thread=\"{thread}\") shows the events and subscribers.",

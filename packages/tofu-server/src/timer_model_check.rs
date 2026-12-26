@@ -41,16 +41,6 @@ fn pending() -> TaskExecutionFailure {
     )
 }
 
-#[allow(dead_code)]
-pub(crate) fn check(
-    client: &Arc<StorageV2Client>,
-    config_dir: &Path,
-    request: PaidTimerCheckRequest,
-    transport: Arc<dyn StreamingTransportPort>,
-) -> Result<Value, TaskExecutionFailure> {
-    check_with_resilience(client, config_dir, request, transport, None, None)
-}
-
 pub(crate) fn check_with_resilience(
     client: &Arc<StorageV2Client>,
     config_dir: &Path,

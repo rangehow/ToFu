@@ -678,6 +678,9 @@ fn multipanel_generates_unique_legend_names_and_supports_2x2_grid() {
         mp1.contains("legend to name=tofuLeg") && mp2.contains("legend to name=tofuLeg"),
         "must use scoped legend names"
     );
+    for tex in [&mp1, &mp2] {
+        assert!(tex.contains(r"\node[anchor=south] at (current bounding box.north)"));
+    }
     let extract_leg = |s: &str| {
         let start = s.find("legend to name=").unwrap() + "legend to name=".len();
         let end = s[start..].find([',', '\n']).unwrap();

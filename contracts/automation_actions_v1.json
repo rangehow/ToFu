@@ -486,6 +486,26 @@
       ]
     },
     {
+      "id": "condition.evaluate",
+      "version": 1,
+      "input": {
+        "type": "object", "additionalProperties": false,
+        "required": ["input", "condition"],
+        "properties": {
+          "input": {},
+          "condition": {"oneOf": [{"type": "boolean"}, {"type": "object"}]}
+        }
+      },
+      "output": {
+        "type": "object", "additionalProperties": false,
+        "required": ["passed"],
+        "properties": {"passed": {"type": "boolean"}}
+      },
+      "effect": "read",
+      "recovery": "replay",
+      "requiredScopes": ["automations:execute"]
+    },
+    {
       "id": "result.verify",
       "version": 1,
       "input": {

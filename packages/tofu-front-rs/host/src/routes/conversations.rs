@@ -71,6 +71,7 @@ mod lifecycle_mutations;
 mod queue_and_branches;
 mod read_list;
 mod reference_export;
+mod session_clear;
 mod settings_resolution;
 pub(crate) mod supervision;
 mod sync_projection;
@@ -158,6 +159,7 @@ const SIDECAR_BLOCK_FIELDS: &[(&str, &str)] = &[
     ("origin", "origin"),
     ("contextSnapshot", "turn-context"),
     ("compaction", "compaction"),
+    ("sessionBoundary", "session-boundary"),
     ("imageGeneration", "image-generation"),
     ("proposedPlan", "proposed-plan"),
     ("planExecution", "plan-execution"),
@@ -210,6 +212,7 @@ fn settings_vocabulary() -> &'static SettingsVocabulary {
             .clone();
         // Matches `packages/tofu-conversation-sync/src`.
         private_keys.insert("_portableImport".to_owned());
+        private_keys.insert(session_clear::SESSION_BOUNDARY_SETTING_KEY.to_owned());
         SettingsVocabulary {
             catalog_keys,
             catalog_set,
@@ -315,6 +318,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             [raw_id, "restore"]
             | [raw_id, "clone"]
             | [raw_id, "compact"]
+            | [raw_id, "clear-session"]
             | [raw_id, "intervene"] => {
                 method == Method::POST && percent_decode_segment(raw_id).is_some()
             }
@@ -908,6 +912,16 @@ async fn handle_inner(
             }
             let conv_id = percent_decode_segment(raw_conv_id)?;
             handle_compact_conversation(
+                routes, &conv_id, method, path, headers, body, principal, request_id,
+            )
+            .await
+        }
+        [raw_conv_id, "clear-session"] => {
+            if method != Method::POST {
+                return None;
+            }
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            session_clear::handle_clear_session(
                 routes, &conv_id, method, path, headers, body, principal, request_id,
             )
             .await

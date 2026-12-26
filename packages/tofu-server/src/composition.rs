@@ -16,7 +16,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{json, Value};
 use tofu_core_rs::engine::tools::McpHostClient;
@@ -32,6 +32,7 @@ use crate::execution::{ExecutionCapability, ExecutionGate, ExecutionPort};
 use crate::execution_host::{
     deliver_swarm_complete, CoreSessionLauncher, EnginePortsFactory, EventSink, NativeEngineConfig,
     NativeEnginePortsFactory, NativeExecutionHost, PushHubEventSink, SessionLauncher,
+    StorageReadinessFence,
 };
 use crate::lifecycle::{Lifecycle, LifecycleState};
 use crate::manager::{ExternalSupervisor, ManagerPort, ManagerStatus};
@@ -67,6 +68,8 @@ pub struct Composition {
     pub conversation_sse: bool,
     pub log_file: Option<PathBuf>,
     pub(crate) native_routes: Arc<NativeRoutes>,
+    pub(crate) storage_fence: Arc<StorageReadinessFence>,
+    pub(crate) local_kernel_authority: Option<Arc<OnceLock<String>>>,
     #[cfg(unix)]
     pub(crate) knowledge_enrichment: Option<KnowledgeEnrichmentSupervisor>,
     #[cfg(target_os = "linux")]
@@ -84,7 +87,12 @@ fn native_execution(
     browser: Option<Arc<tofu_browser::bridge::BrowserBridge>>,
     resident_control: Option<PathBuf>,
     push_hub: Arc<PushHub>,
-) -> (Arc<NativeExecution>, Arc<NativeEnginePortsFactory>) {
+) -> (
+    Arc<NativeExecution>,
+    Arc<NativeEnginePortsFactory>,
+    Arc<StorageReadinessFence>,
+) {
+    let storage_fence = StorageReadinessFence::shared();
     let data_root = config
         .static_root
         .parent()
@@ -113,7 +121,8 @@ fn native_execution(
     let mut factory = NativeEnginePortsFactory::new(engine_config)
         .with_public_page_data_dir(config.data_dir.clone())
         .with_model_routing_config_dir(config.data_dir.join("config"))
-        .with_push_hub(Arc::clone(&push_hub));
+        .with_push_hub(Arc::clone(&push_hub))
+        .with_storage_readiness_fence(Arc::clone(&storage_fence));
     if let Some(client) = storage_client.clone() {
         factory = factory.with_paid_headless_admitter(Arc::new(move |route, round_id| {
             let admitted = crate::direct_chat_billing::admit_headless(
@@ -151,6 +160,7 @@ fn native_execution(
             launcher,
             Arc::clone(&push_sink) as Arc<dyn EventSink>,
         )
+        .with_storage_readiness_fence(Arc::clone(&storage_fence))
         .with_command_registry(Arc::clone(&commands))
         .with_human_gates(Arc::clone(&human_gates))
         .with_compact_settled_reports(storage_client.is_some()),
@@ -171,10 +181,12 @@ fn native_execution(
         None => execution,
     });
     execution.log_capability_handshake();
-    (execution, factory)
+    (execution, factory, storage_fence)
 }
 
-/// Attach the manager's resident record, or discover a live standalone record.
+/// Attach the manager's resident record, or discover a live standalone record
+/// strictly inside `config.data_dir` (never preferring `TOFU_PROJECT_PATH/data`
+/// so isolated/ephemeral servers never attach to a live production engine).
 /// A bound API worker keeps its exact path while the resident is unavailable.
 fn discover_resident_control(
     config: &ServerConfig,
@@ -186,10 +198,8 @@ fn discover_resident_control(
         }
         return Ok(Some(path));
     }
-    let candidate = std::env::var_os("TOFU_PROJECT_PATH")
-        .filter(|path| !path.is_empty())
-        .map(|project| PathBuf::from(project).join("data"))
-        .unwrap_or_else(|| config.data_dir.clone())
+    let candidate = config
+        .data_dir
         .join(crate::execution_host::engine::EXECUTION_SERVICE_STATE_NAME);
     if std::env::var("TOFU_PROCESS_ROLE").as_deref() == Ok("api") {
         return Ok(Some(candidate));
@@ -223,10 +233,19 @@ fn discover_resident_control(
 /// Build the composition. Configuration/storage errors are typed and abort
 /// startup; no fallback owner is selected.
 pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
+    compose_with_local_kernel(config, None)
+}
+
+/// Build the composition with an optional per-install Android local kernel
+/// secret read from stdin (`TOFU_LOCAL_KERNEL=1`).
+pub fn compose_with_local_kernel(
+    config: ServerConfig,
+    local_kernel_secret: Option<&str>,
+) -> Result<Composition, ServerError> {
     let managed_state_file =
         std::env::var_os(tofu_contracts::MANAGED_EXECUTION_STATE_FILE_ENV).map(PathBuf::from);
     let resident_control = discover_resident_control(&config, managed_state_file)?;
-    compose_with_resident(config, resident_control)
+    compose_with_resident_and_local_kernel(config, resident_control, local_kernel_secret)
 }
 
 /// Compose the API against an explicitly selected resident state file.
@@ -234,6 +253,14 @@ pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
 pub fn compose_with_resident(
     config: ServerConfig,
     resident_control: Option<PathBuf>,
+) -> Result<Composition, ServerError> {
+    compose_with_resident_and_local_kernel(config, resident_control, None)
+}
+
+fn compose_with_resident_and_local_kernel(
+    config: ServerConfig,
+    resident_control: Option<PathBuf>,
+    local_kernel_secret: Option<&str>,
 ) -> Result<Composition, ServerError> {
     let storage = storage::open(&config)?;
     let owner_id = config
@@ -253,7 +280,7 @@ pub fn compose_with_resident(
     let dispatch_resident_control = resident_control.clone();
     let live_attempts_resident_control = resident_control.clone();
     let push_hub = Arc::new(PushHub::new());
-    let (execution, model_factory) = native_execution(
+    let (execution, model_factory, storage_fence) = native_execution(
         &config,
         storage.client.clone(),
         local_browser,
@@ -271,6 +298,7 @@ pub fn compose_with_resident(
                 )) as Arc<dyn crate::dispatch_effects::WorkerConversationPort>
             }),
         )
+        .with_data_dir(config.data_dir.clone())
         .with_worktree_root(config.data_dir.join("integration/dag-workers"))
         .with_resident_control(dispatch_resident_control),
     );
@@ -444,6 +472,16 @@ pub fn compose_with_resident(
         let router_routes = Arc::downgrade(&routes);
         let tool_runtime = runtime.clone();
         model_factory.install_router_project(Arc::new(move |task| {
+            // Public HTTP `/api/v4/tasks/start` payloads can never unlock the
+            // owner's standing-delegation `router_project` capability.
+            if task
+                .context
+                .get(crate::native_execution::start_request::PUBLIC_HTTP_START_KEY)
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return None;
+            }
             let project = task.context["projectPath"]
                 .as_str()
                 .or_else(|| task.context["workspace"].as_str())?;
@@ -689,6 +727,14 @@ pub fn compose_with_resident(
                         );
                     }
                 }
+                if task
+                    .context
+                    .get(crate::native_execution::start_request::PUBLIC_HTTP_START_KEY)
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    return;
+                }
                 let (
                     Some(routes),
                     Some(project),
@@ -790,7 +836,13 @@ pub fn compose_with_resident(
     let process_agent_token = std::env::var("TOFU_DESKTOP_AGENT_TOKEN").ok();
     // The capability is resolved once and never inherited by tool children.
     std::env::remove_var("TOFU_DESKTOP_AGENT_TOKEN");
-    let mut auth_gate = AuthGate::new(storage::auth_owner(&storage, owner_id));
+    let credential_validator = if local_kernel_secret.is_some() && storage.client.is_none() {
+        Arc::new(storage::LocalKernelOnlyCredentials)
+            as Arc<dyn tofu_front_host::storage_auth::CredentialValidator>
+    } else {
+        storage::auth_owner(&storage, owner_id)
+    };
+    let mut auth_gate = AuthGate::new(credential_validator);
     if let Some(client) = storage
         .client
         .as_ref()
@@ -800,7 +852,18 @@ pub fn compose_with_resident(
             .with_open_mode_owner(client.owner_id())
             .map_err(ServerError::Host)?;
     }
+    let local_kernel_authority = if let Some(secret) = local_kernel_secret {
+        auth_gate = auth_gate
+            .with_local_kernel_admin_secret(secret, owner_id)
+            .map_err(ServerError::Host)?;
+        Some(Arc::new(OnceLock::new()))
+    } else {
+        None
+    };
     let mut host = FrontHost::new(front_config).map_err(ServerError::Host)?;
+    if let Some(authority) = &local_kernel_authority {
+        host = host.with_local_kernel_authority(Arc::clone(authority));
+    }
     host = host
         .with_native_push(Arc::clone(&push_hub))
         .with_auth(Arc::new(
@@ -829,6 +892,8 @@ pub fn compose_with_resident(
         conversation_sse: storage.client.is_some(),
         log_file: None,
         native_routes: routes,
+        storage_fence,
+        local_kernel_authority,
         #[cfg(unix)]
         knowledge_enrichment,
         #[cfg(target_os = "linux")]
@@ -915,6 +980,10 @@ impl Composition {
             .ok_or_else(|| ServerError::Host("front host is already shared".to_owned()))?;
         host.set_request_error_log(log);
         Ok(())
+    }
+
+    pub(crate) fn storage_client(&self) -> Option<Arc<StorageV2Client>> {
+        self._storage.client.clone()
     }
 
     pub(crate) fn uses_sql_sidecar(&self) -> bool {
@@ -1452,343 +1521,6 @@ fn resolve_media_provider_tenant_id(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::logging::LogLevel;
-
-    fn test_config() -> ServerConfig {
-        ServerConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            static_root: std::env::temp_dir().join("tofu-server-composition-static"),
-            data_dir: std::env::temp_dir().join("tofu-server-composition-data"),
-            index_file: std::env::temp_dir().join("tofu-server-composition-index.html"),
-            storage: None,
-            log_level: LogLevel::Info,
-        }
-    }
-
-    #[test]
-    fn unconfigured_composition_mounts_native_routes_and_fails_closed() {
-        let composition = compose(test_config()).unwrap();
-        assert_eq!(composition.storage_mode, StorageMode::Unconfigured);
-        assert!(!composition.conversation_sse);
-        let report = composition.boot_report();
-        let json = report.to_json();
-        assert_eq!(json["pythonProxy"], "disabled");
-        assert_eq!(json["nativeRoutes"]["mounted"], true);
-        assert_eq!(json["conversationSse"]["mounted"], false);
-        assert_eq!(json["push"]["wakeHub"], true);
-        assert_eq!(json["push"]["socketDoor"], true);
-        assert_eq!(json["execution"]["available"], true);
-        assert_eq!(json["execution"]["owner"], "native-core");
-        assert_eq!(json["engine"]["available"], false);
-        assert_eq!(json["engine"]["owner"], "tofu-core-rs");
-        assert_eq!(json["manager"]["kind"], "external-supervisor");
-        assert_eq!(json["manager"]["restartSupported"], false);
-        assert_eq!(json["lifecycle"], "starting");
-    }
-
-    #[test]
-    fn discover_resident_control_attaches_when_live_and_ignores_stale_without_api_role() {
-        use tofu_core_rs::engine::resident::{
-            ActiveTurnRegistry, CommandControlServer, ResidentControlHandler,
-        };
-
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = test_config();
-        cfg.data_dir = tmp.path().to_path_buf();
-
-        // Missing file -> None.
-        assert!(discover_resident_control(&cfg, None).unwrap().is_none());
-
-        // Stale/dead file -> None.
-        let state_path = tmp
-            .path()
-            .join(crate::execution_host::engine::EXECUTION_SERVICE_STATE_NAME);
-        std::fs::write(
-            &state_path,
-            json!({
-                "format": "tofu.execution-service/v1",
-                "serviceId": "stale-svc",
-                "state": "ready",
-                "pid": 999_999,
-                "processStartTime": 1,
-                "commandControl": {
-                    "format": "tofu.execution-command-control/v1",
-                    "serviceId": "stale-svc",
-                    "token": "tok",
-                    "host": "127.0.0.1",
-                    "port": 1
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(discover_resident_control(&cfg, None).unwrap().is_none());
-
-        // Live healthy resident server -> attaches even without TOFU_PROCESS_ROLE=api.
-        let registry = ActiveTurnRegistry::new();
-        let handler = ResidentControlHandler::new(Arc::clone(&registry));
-        let server = CommandControlServer::start_with_token(
-            "live-svc",
-            "live-tok",
-            handler.clone(),
-            Some(registry),
-        )
-        .unwrap();
-        let ep = server.endpoint().clone();
-        handler.bind_endpoint(ep.clone());
-        let mut state = json!({
-            "format": "tofu.execution-service/v1",
-            "serviceId": ep.service_id,
-            "state": "ready",
-            "commandControl": ep.to_json(),
-            "pid": std::process::id(),
-        });
-        #[cfg(target_os = "linux")]
-        {
-            if let Some(started) =
-                tofu_core_rs::engine::serve::read_proc_start_ticks(std::process::id())
-            {
-                state["processStartTime"] = json!(started);
-            }
-        }
-        std::fs::write(&state_path, state.to_string()).unwrap();
-        assert_eq!(
-            discover_resident_control(&cfg, None).unwrap(),
-            Some(state_path)
-        );
-
-        // An explicit manager binding still owns the attachment while its
-        // record is temporarily absent, even with another live record nearby.
-        let managed = tmp.path().join("manager/data/execution-service.json");
-        assert_eq!(
-            discover_resident_control(&cfg, Some(managed.clone())).unwrap(),
-            Some(managed)
-        );
-        let relative = PathBuf::from("execution-service.json");
-        assert_eq!(
-            discover_resident_control(&cfg, Some(relative.clone())),
-            Err(ConfigError::InvalidExecutionStatePath(relative))
-        );
-
-        server.close();
-    }
-
-    #[tokio::test]
-    async fn active_owner_enumeration_and_timer_sweeps_isolate_multiple_owners() {
-        use std::sync::Mutex;
-        use tofu_front_host::routes::{ApiStoragePort, RouteStorageError};
-
-        struct MultiOwnerStore {
-            users: Value,
-            queried_timer_owners: Mutex<Vec<u64>>,
-            saw_admin_scope: Mutex<bool>,
-            failing_owner: Option<u64>,
-        }
-
-        impl ApiStoragePort for MultiOwnerStore {
-            fn query(
-                &self,
-                operation: &str,
-                payload: &serde_json::Map<String, Value>,
-            ) -> Result<Value, RouteStorageError> {
-                match operation {
-                    "tenant.user.list" => {
-                        if payload
-                            .contains_key(tofu_contracts::account_read::ADMIN_USER_SCOPE_FIELD)
-                        {
-                            *self.saw_admin_scope.lock().unwrap() = true;
-                        }
-                        Ok(self.users.clone())
-                    }
-                    "timer.index.list" | "timer.list" => {
-                        let owner = payload.get("user_id").and_then(Value::as_u64).unwrap_or(0);
-                        self.queried_timer_owners.lock().unwrap().push(owner);
-                        if self.failing_owner == Some(owner) {
-                            return Err(RouteStorageError::new(
-                                "database_unavailable",
-                                "simulated per-owner failure",
-                                true,
-                                None,
-                                None,
-                            ));
-                        }
-                        Ok(json!([]))
-                    }
-                    _ => Ok(json!([])),
-                }
-            }
-
-            fn command(
-                &self,
-                _operation: &str,
-                _payload: &serde_json::Map<String, Value>,
-                _command_id: Option<&str>,
-            ) -> Result<Value, RouteStorageError> {
-                Ok(json!({}))
-            }
-        }
-
-        // 1. Multi-owner enumeration preserves primary owner first, deduplicates,
-        //    and includes every active owner in the directory.
-        let store = Arc::new(MultiOwnerStore {
-            users: json!([
-                {"id": "u-1", "owner_user_id": 1, "status": "active"},
-                {"id": "u-2", "owner_user_id": 22, "status": "active"},
-                {"id": "u-3", "owner_user_id": 33, "status": "active"},
-                {"id": "u-dup", "owner_user_id": 22, "status": "active"},
-                {"id": "u-zero", "owner_user_id": 0, "status": "active"},
-            ]),
-            queried_timer_owners: Mutex::new(Vec::new()),
-            saw_admin_scope: Mutex::new(false),
-            failing_owner: Some(22),
-        });
-        let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>);
-        let owners = enumerate_active_owners(&routes, Some(1), true).await;
-        assert_eq!(owners, vec![1, 22, 33]);
-        assert!(*store.saw_admin_scope.lock().unwrap());
-
-        // 2. Per-owner timer sweeps visit EVERY active owner with explicit owner_id
-        //    isolation: a failure on owner 22 never prevents owner 33 from running.
-        let errors = Mutex::new(Vec::<(u64, String)>::new());
-        let (horizon, had_error) =
-            advance_due_timers_for_owners(&routes, &owners, &|| false, &|owner, code| {
-                errors.lock().unwrap().push((owner, code.to_owned()));
-            })
-            .await;
-        assert!(had_error);
-        assert!(horizon.is_some());
-        let visited = store.queried_timer_owners.lock().unwrap().clone();
-        assert!(visited.contains(&1));
-        assert!(visited.contains(&22));
-        assert!(visited.contains(&33));
-        assert!(errors
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(owner, code)| *owner == 22 && code == "database_unavailable"));
-
-        // 3. Single-user fallback when directory returns empty / unsupported.
-        let empty_store = Arc::new(MultiOwnerStore {
-            users: json!([]),
-            queried_timer_owners: Mutex::new(Vec::new()),
-            saw_admin_scope: Mutex::new(false),
-            failing_owner: None,
-        });
-        let single_routes =
-            NativeRoutes::with_store(Arc::clone(&empty_store) as Arc<dyn ApiStoragePort>);
-        assert_eq!(
-            enumerate_active_owners(&single_routes, Some(7), false).await,
-            vec![7]
-        );
-    }
-
-    #[test]
-    fn media_provider_tenant_aligns_with_personal_and_enterprise_contracts() {
-        use tofu_contracts::working_facts_records::{capture_attempt_scope, ATTEMPT_SCOPE};
-
-        // Omitted, null, empty, and whitespace-only tenants normalize to "" (never "default").
-        for ctx in [
-            json!({}),
-            json!({"_conversationExecutionIdentity": {"principal": {"tenant_id": null}}}),
-            json!({"_conversationExecutionIdentity": {"principal": {"tenant_id": ""}}}),
-            json!({"_conversationExecutionIdentity": {"principal": {"tenant_id": "   "}}}),
-        ] {
-            assert_eq!(
-                resolve_media_provider_tenant_id(&ctx, 1, "conv-1", None),
-                Ok(String::new()),
-                "ctx={ctx}"
-            );
-        }
-
-        // Personal TofuDB (`principal.tenant_id = "1"` from storage partition, `_workingFactsScope.tenant = null`).
-        let personal_tofudb = json!({
-            "_conversationExecutionIdentity": {"principal": {"tenant_id": "1"}},
-            "_turnPrincipalTenantId": "1",
-            ATTEMPT_SCOPE: capture_attempt_scope(1, None, "conv-1"),
-        });
-        assert_eq!(
-            resolve_media_provider_tenant_id(&personal_tofudb, 1, "conv-1", Some(1)),
-            Ok(String::new())
-        );
-
-        // Explicit multi-user tenant matching storage partition stays "1".
-        let enterprise_partition = json!({
-            "_conversationExecutionIdentity": {"principal": {"tenant_id": "1"}},
-            "_turnPrincipalTenantId": "1",
-            ATTEMPT_SCOPE: capture_attempt_scope(1, Some("1"), "conv-1"),
-        });
-        assert_eq!(
-            resolve_media_provider_tenant_id(&enterprise_partition, 1, "conv-1", Some(1)),
-            Ok("1".to_owned())
-        );
-
-        // Explicit named tenant trims surrounding whitespace.
-        let named = json!({
-            "_conversationExecutionIdentity": {"principal": {"tenant_id": "  acme  "}},
-            "_turnPrincipalTenantId": "acme",
-            ATTEMPT_SCOPE: capture_attempt_scope(1, Some("acme"), "conv-1"),
-        });
-        assert_eq!(
-            resolve_media_provider_tenant_id(&named, 1, "conv-1", Some(1)),
-            Ok("acme".to_owned())
-        );
-
-        // Conflicting scope vs principal tenant fails closed.
-        let mismatch = json!({
-            "_conversationExecutionIdentity": {"principal": {"tenant_id": "acme"}},
-            "_turnPrincipalTenantId": "acme",
-            ATTEMPT_SCOPE: capture_attempt_scope(1, Some("beta"), "conv-1"),
-        });
-        assert!(resolve_media_provider_tenant_id(&mismatch, 1, "conv-1", Some(1)).is_err());
-
-        let null_vs_non_partition = json!({
-            "_conversationExecutionIdentity": {"principal": {"tenant_id": "2"}},
-            "_turnPrincipalTenantId": "2",
-            ATTEMPT_SCOPE: capture_attempt_scope(1, None, "conv-1"),
-        });
-        assert!(
-            resolve_media_provider_tenant_id(&null_vs_non_partition, 1, "conv-1", Some(1)).is_err()
-        );
-
-        // Conflicting envelope vs `_turnPrincipalTenantId` and non-string values fail closed.
-        let envelope_vs_turn = json!({
-            "_conversationExecutionIdentity": {"principal": {"tenant_id": "acme"}},
-            "_turnPrincipalTenantId": "beta",
-        });
-        assert!(resolve_media_provider_tenant_id(&envelope_vs_turn, 1, "conv-1", None).is_err());
-
-        let null_envelope_vs_turn = json!({
-            "_conversationExecutionIdentity": {"principal": {"tenant_id": null}},
-            "_turnPrincipalTenantId": "beta",
-        });
-        assert!(
-            resolve_media_provider_tenant_id(&null_envelope_vs_turn, 1, "conv-1", None).is_err()
-        );
-
-        let non_string = json!({
-            "_conversationExecutionIdentity": {"principal": {"tenant_id": 42}},
-        });
-        assert!(resolve_media_provider_tenant_id(&non_string, 1, "conv-1", None).is_err());
-
-        // Legacy/non-envelope context honors `_turnPrincipalTenantId` and ignores unreserved keys.
-        let legacy = json!({
-            "_turnPrincipalTenantId": " acme ",
-            "tenantId": "spoofed",
-        });
-        assert_eq!(
-            resolve_media_provider_tenant_id(&legacy, 1, "conv-1", None),
-            Ok("acme".to_owned())
-        );
-
-        let unreserved_only = json!({
-            "tenantId": "spoofed",
-            "tenant_id": "spoofed",
-        });
-        assert_eq!(
-            resolve_media_provider_tenant_id(&unreserved_only, 1, "conv-1", Some(1)),
-            Ok(String::new())
-        );
-    }
-}
+#[cfg(test)]
+#[path = "composition_tests.rs"]
+mod tests;

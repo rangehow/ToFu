@@ -280,7 +280,7 @@ fn attempt_started_at_ms(attempt: &Value) -> Option<u64> {
 
 /// The authority owns the idle lane, queued human intent, command replay and
 /// worker publication checks in the same transaction.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn admit(
     storage: &StorageV2Client,
     conversation: &str,

@@ -73,17 +73,23 @@ pub fn shell_find(
             .unwrap_or(root);
         if name_matches(base_name) && type_matches(true, false) {
             if limit.map(|l| entries.len() >= l).unwrap_or(false) {
-                return Some(json!({"entries": entries, "complete": true, "exhausted": false}));
+                return Some(
+                    json!({"entries": entries, "complete": true, "exhausted": false, "truncated": false}),
+                );
             }
             entries.push(render_path(root, &[]));
         }
     }
     if max_depth == Some(0) {
-        return Some(json!({"entries": entries, "complete": true, "exhausted": false}));
+        return Some(
+            json!({"entries": entries, "complete": true, "exhausted": false, "truncated": false}),
+        );
     }
 
     let Ok(root_iter) = fs::read_dir(&root_abs) else {
-        return Some(json!({"entries": entries, "complete": false, "exhausted": true}));
+        return Some(
+            json!({"entries": entries, "complete": false, "exhausted": true, "truncated": true}),
+        );
     };
     let mut stack: Vec<(ReadDir, Vec<String>, usize)> = vec![(root_iter, Vec::new(), 0)];
     let depth_cap = max_depth.unwrap_or(1 << 30);
@@ -115,7 +121,9 @@ pub fn shell_find(
 
         if entry_depth >= min_depth && name_matches(&name) && type_matches(is_dir, is_file) {
             if limit.map(|l| entries.len() >= l).unwrap_or(false) {
-                return Some(json!({"entries": entries, "complete": true, "exhausted": false}));
+                return Some(
+                    json!({"entries": entries, "complete": true, "exhausted": false, "truncated": false}),
+                );
             }
             entries.push(render_path(root, &child_parts));
         }
@@ -130,5 +138,6 @@ pub fn shell_find(
         "entries": entries,
         "complete": !exhausted,
         "exhausted": exhausted,
+        "truncated": exhausted,
     }))
 }

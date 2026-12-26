@@ -334,7 +334,7 @@ fn extract_zip_reader_with_limit<R: Read + Seek>(
         ));
     }
 
-    if cd_offset.saturating_add(cd_size) > eocd_abs || cd_size > max_bytes.max(64 * 1024 * 1024) {
+    if cd_offset.saturating_add(cd_size) > eocd_abs || cd_size > max_bytes.min(64 * 1024 * 1024) {
         return Err(ReleaseError::Archive(
             "zip central directory out of bounds or exceeds safety limit".to_owned(),
         ));

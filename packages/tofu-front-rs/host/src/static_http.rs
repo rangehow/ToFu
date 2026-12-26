@@ -21,9 +21,9 @@ use http::header::{
 };
 use http::{HeaderMap, Method, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Component, Path};
 use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
 use std::task::{Context, Poll};
@@ -33,6 +33,11 @@ use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncSeekExt};
 use crate::{BoxBody, BoxError};
 
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
+/// Evict-only retention bounds for static UI asset representation caches
+/// (populated strictly when `StaticOptions::cache_representation` is true).
+const VALIDATOR_CACHE_MAX_ENTRIES: usize = 1024;
+const GZIP_CACHE_MAX_ENTRIES: usize = 256;
+const GZIP_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Exact-identity key for the validator (Adler-32 checksum) cache: the file
 /// identity plus the observed size and full-resolution modification time.
@@ -61,37 +66,119 @@ struct ValidatorKey {
     stamp: FileStamp,
 }
 
-fn validator_cache() -> &'static Mutex<HashMap<InodeKey, (FileStamp, u32)>> {
-    static CACHE: OnceLock<Mutex<HashMap<InodeKey, (FileStamp, u32)>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+struct LruInodeCache<V> {
+    entries: HashMap<InodeKey, (FileStamp, V, usize)>,
+    order: VecDeque<InodeKey>,
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
 }
 
-/// Exact-invalidation cache for gzip-compressed static representations keyed
-/// by `(dev, ino)` with `(size, modified)` stamp verification. Stores
-/// `Some(bytes)` only when gzip strictly shrinks the payload, and `None` when
-/// raw bytes are already smaller or equal (zero arbitrary size thresholds).
-fn gzip_cache() -> &'static Mutex<HashMap<InodeKey, (FileStamp, Option<Bytes>)>> {
-    static CACHE: OnceLock<Mutex<HashMap<InodeKey, (FileStamp, Option<Bytes>)>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+impl<V: Clone> LruInodeCache<V> {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+            max_bytes,
+            total_bytes: 0,
+        }
+    }
+
+    fn get(&mut self, key: ValidatorKey) -> Option<V> {
+        let value = self
+            .entries
+            .get(&key.inode)
+            .filter(|(stamp, _, _)| *stamp == key.stamp)
+            .map(|(_, v, _)| v.clone())?;
+        if let Some(pos) = self.order.iter().position(|k| *k == key.inode) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.inode);
+        Some(value)
+    }
+
+    fn insert(&mut self, key: ValidatorKey, value: V, byte_cost: usize) {
+        if self.max_bytes > 0 && byte_cost > self.max_bytes {
+            return;
+        }
+        if let Some((_, _, old_cost)) = self.entries.remove(&key.inode) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_cost);
+            if let Some(pos) = self.order.iter().position(|k| *k == key.inode) {
+                self.order.remove(pos);
+            }
+        }
+        while self.entries.len() >= self.max_entries
+            || (self.max_bytes > 0
+                && self.total_bytes.saturating_add(byte_cost) > self.max_bytes
+                && !self.entries.is_empty())
+        {
+            if let Some(evicted) = self.order.pop_front() {
+                if let Some((_, _, old_cost)) = self.entries.remove(&evicted) {
+                    self.total_bytes = self.total_bytes.saturating_sub(old_cost);
+                }
+            } else {
+                self.entries.clear();
+                self.total_bytes = 0;
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(byte_cost);
+        self.entries
+            .insert(key.inode, (key.stamp, value, byte_cost));
+        self.order.push_back(key.inode);
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &InodeKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    #[cfg(test)]
+    fn remove(&mut self, key: &InodeKey) {
+        if let Some((_, _, old_cost)) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_cost);
+        }
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+    }
+}
+
+fn validator_cache() -> &'static Mutex<LruInodeCache<u32>> {
+    static CACHE: OnceLock<Mutex<LruInodeCache<u32>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LruInodeCache::new(VALIDATOR_CACHE_MAX_ENTRIES, 0)))
+}
+
+/// Exact-invalidation bounded LRU cache for gzip-compressed static
+/// representations keyed by `(dev, ino)` with `(size, modified)` stamp
+/// verification. Stores `Some(bytes)` only when gzip strictly shrinks the
+/// payload, and `None` when raw bytes are already smaller or equal.
+fn gzip_cache() -> &'static Mutex<LruInodeCache<Option<Bytes>>> {
+    static CACHE: OnceLock<Mutex<LruInodeCache<Option<Bytes>>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(LruInodeCache::new(
+            GZIP_CACHE_MAX_ENTRIES,
+            GZIP_CACHE_MAX_BYTES,
+        ))
+    })
 }
 
 fn cached_gzip(key: Option<ValidatorKey>) -> Option<Option<Bytes>> {
     let key = key?;
-    let guard = gzip_cache()
+    let mut guard = gzip_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard
-        .get(&key.inode)
-        .filter(|(stamp, _)| *stamp == key.stamp)
-        .map(|(_, bytes)| bytes.clone())
+    guard.get(key)
 }
 
 fn store_gzip(key: Option<ValidatorKey>, compressed: Option<Bytes>) {
     let Some(key) = key else { return };
+    let cost = compressed.as_ref().map_or(0, Bytes::len);
     let mut guard = gzip_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.insert(key.inode, (key.stamp, compressed));
+    guard.insert(key, compressed, cost);
 }
 
 /// RFC 9110 §12.5.3 `Accept-Encoding` negotiation for `gzip` / `x-gzip`.
@@ -193,13 +280,10 @@ fn validator_key(_meta: &std::fs::Metadata) -> Option<ValidatorKey> {
 
 fn cached_checksum(key: Option<ValidatorKey>) -> Option<u32> {
     let key = key?;
-    let guard = validator_cache()
+    let mut guard = validator_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard
-        .get(&key.inode)
-        .filter(|(stamp, _)| *stamp == key.stamp)
-        .map(|(_, checksum)| *checksum)
+    guard.get(key)
 }
 
 fn store_checksum(key: Option<ValidatorKey>, checksum: u32) {
@@ -207,7 +291,7 @@ fn store_checksum(key: Option<ValidatorKey>, checksum: u32) {
     let mut guard = validator_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.insert(key.inode, (key.stamp, checksum));
+    guard.insert(key, checksum, 0);
 }
 
 /// Streaming `hyper` body over a file slice: emits at most `remaining` bytes
@@ -390,7 +474,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(1900..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
     let days = tofu_bytes_util::civil::days_from_civil(year, month, day);
@@ -399,6 +483,15 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
         return None;
     }
     Some(days)
+}
+
+fn unix_secs_checked(days: i64, hour: u32, minute: u32, second: u32) -> Option<i64> {
+    let day_secs = days.checked_mul(86_400)?;
+    let time_secs = i64::from(hour)
+        .checked_mul(3600)?
+        .checked_add(i64::from(minute).checked_mul(60)?)?
+        .checked_add(i64::from(second))?;
+    day_secs.checked_add(time_secs)
 }
 
 /// Format Unix seconds as an RFC 9110 §5.6.7 IMF-fixdate (`Day, DD Mon YYYY HH:MM:SS GMT`).
@@ -453,7 +546,7 @@ pub fn parse_http_date(raw: &str) -> Option<i64> {
             let year: i64 = parts[2].parse().ok()?;
             let (hour, minute, second) = parse_hms(parts[3])?;
             let days = days_from_civil(year, month, day)?;
-            return Some(days * 86_400 + i64::from(hour * 3600 + minute * 60 + second));
+            return unix_secs_checked(days, hour, minute, second);
         }
         if parts.len() == 3 && parts[2].eq_ignore_ascii_case("GMT") {
             // Obsolete RFC 850: "06-Nov-94 08:49:37 GMT"
@@ -467,7 +560,7 @@ pub fn parse_http_date(raw: &str) -> Option<i64> {
             let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
             let (hour, minute, second) = parse_hms(parts[1])?;
             let days = days_from_civil(year, month, day)?;
-            return Some(days * 86_400 + i64::from(hour * 3600 + minute * 60 + second));
+            return unix_secs_checked(days, hour, minute, second);
         }
         return None;
     }
@@ -479,7 +572,7 @@ pub fn parse_http_date(raw: &str) -> Option<i64> {
         let (hour, minute, second) = parse_hms(parts[3])?;
         let year: i64 = parts[4].parse().ok()?;
         let days = days_from_civil(year, month, day)?;
-        return Some(days * 86_400 + i64::from(hour * 3600 + minute * 60 + second));
+        return unix_secs_checked(days, hour, minute, second);
     }
     None
 }
@@ -745,6 +838,115 @@ pub async fn serve_file_result(
     serve_open_file_result(method, request_headers, handle, options).await
 }
 
+/// Serve one relative file strictly beneath `root` using component-wise
+/// `openat(..., O_NOFOLLOW)` directory traversal on Unix so neither intermediate
+/// symlinked directories nor leaf symlinks can escape `root`.
+pub async fn serve_relative_file_result(
+    method: &Method,
+    request_headers: &HeaderMap,
+    root: &Path,
+    relative: &Path,
+    options: StaticOptions,
+) -> Result<Response<BoxBody>, StatusCode> {
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_os_string()),
+            _ => return Err(StatusCode::NOT_FOUND),
+        }
+    }
+    if parts.is_empty() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+
+    #[cfg(unix)]
+    let handle = {
+        use rustix::fs::{open, openat, Mode, OFlags};
+        use rustix::io::Errno;
+
+        let root_buf = root.to_path_buf();
+        let opened = crate::spawn_blocking(move || -> Result<std::fs::File, Errno> {
+            let mut dir_fd = open(
+                &root_buf,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            let last_idx = parts.len() - 1;
+            for part in &parts[..last_idx] {
+                dir_fd = openat(
+                    &dir_fd,
+                    part.as_os_str(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?;
+            }
+            let file_fd = openat(
+                &dir_fd,
+                parts[last_idx].as_os_str(),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            Ok(std::fs::File::from(file_fd))
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        match opened {
+            Ok(file) => tokio::fs::File::from_std(file),
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::ISDIR | Errno::NXIO) => {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    };
+    #[cfg(not(unix))]
+    let handle = {
+        let mut cursor = root.to_path_buf();
+        let last_idx = parts.len() - 1;
+        for (idx, part) in parts.iter().enumerate() {
+            cursor.push(part);
+            let meta = match tokio::fs::symlink_metadata(&cursor).await {
+                Ok(meta) => meta,
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                {
+                    return Err(StatusCode::NOT_FOUND);
+                }
+                Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+            };
+            if meta.file_type().is_symlink() {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            if idx < last_idx && !meta.file_type().is_dir() {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            if idx == last_idx && !meta.file_type().is_file() {
+                return Err(StatusCode::NOT_FOUND);
+            }
+        }
+        match tokio::fs::File::open(&cursor).await {
+            Ok(file) => file,
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    };
+    serve_open_file_result(method, request_headers, handle, options).await
+}
+
+#[cfg(unix)]
+fn weak_metadata_etag(meta: &std::fs::Metadata, mtime_secs: i64, size: u64) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!("W/\"{mtime_secs}-{size}-{}\"", meta.ino())
+}
+
+#[cfg(not(unix))]
+fn weak_metadata_etag(_meta: &std::fs::Metadata, mtime_secs: i64, size: u64) -> String {
+    format!("W/\"{mtime_secs}-{size}\"")
+}
+
 /// Serve a file that was opened below an authenticated directory descriptor.
 pub(crate) async fn serve_open_file_result(
     method: &Method,
@@ -763,7 +965,7 @@ pub(crate) async fn serve_open_file_result(
         return Err(StatusCode::NOT_FOUND);
     }
 
-    let total = meta.len();
+    let mut total = meta.len();
     let mtime_secs = meta.modified().map(system_time_to_unix_secs).unwrap_or(0);
     let last_modified = format_http_date(mtime_secs);
 
@@ -777,58 +979,72 @@ pub(crate) async fn serve_open_file_result(
     let want_gzip = !has_range && compressible && accepts_gzip(request_headers);
 
     // Only cache validators & pre-compressed gzip bytes when explicitly opted
-    // into (`cache_representation: true`, finite UI asset bundles). Dynamic
-    // files and user attachments stream in constant 64 KiB chunks with zero
-    // process-wide cache retention.
+    // into (`cache_representation: true`, finite UI asset bundles). Large
+    // uncached dynamic files / user attachments (`total > HASH_CHUNK_BYTES`)
+    // derive an O(1) weak metadata ETag from `(mtime, size, ino)` so
+    // HEAD/304/narrow Range requests never scan megabytes/gigabytes on disk.
+    // Small uncached files (`<= HASH_CHUNK_BYTES`) still hash their fresh bytes
+    // without touching global caches so same-size same-mtime in-place rewrites
+    // invalidate immediately.
     let key = options
         .cache_representation
         .then(|| validator_key(&meta))
         .flatten();
-    let cached = cached_checksum(key);
 
-    // Stream-hash in fixed 64 KiB chunks for non-cached files (so large
-    // uploads/attachments/text downloads never buffer whole files in RAM) as
-    // well as HEAD/conditional/range requests; only preload when caching a
-    // finite static asset's gzip representation.
-    let (checksum, preloaded_body) = if let Some(checksum) = cached {
-        (checksum, None)
-    } else if options.cache_representation
-        && want_gzip
-        && *method != Method::HEAD
-        && !has_conditional
-        && cached_gzip(key).is_none()
-    {
-        let mut data = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
-        if handle.read_to_end(&mut data).await.is_err() {
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-        let checksum = adler32(&data);
-        store_checksum(key, checksum);
-        (checksum, Some(Bytes::from(data)))
-    } else {
-        let mut state = (1u32, 0u32);
-        let mut buf = vec![0u8; HASH_CHUNK_BYTES];
-        loop {
-            let read = match handle.read(&mut buf).await {
-                Ok(n) => n,
-                Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+    let (etag, gz_etag, preloaded_body) =
+        if !options.cache_representation && total > HASH_CHUNK_BYTES as u64 {
+            let weak = weak_metadata_etag(&meta, mtime_secs, total);
+            let weak_gz = if want_gzip {
+                Some(format!("{}-gz\"", &weak[..weak.len().saturating_sub(1)]))
+            } else {
+                None
             };
-            if read == 0 {
-                break;
-            }
-            state = adler32_update(state, &buf[..read]);
-        }
-        let checksum = adler32_finish(state);
-        store_checksum(key, checksum);
-        (checksum, None)
-    };
-
-    let etag = format_etag(mtime_secs, total, checksum);
-    let gz_etag = if want_gzip {
-        Some(format_gzip_etag(mtime_secs, total, checksum))
-    } else {
-        None
-    };
+            (weak, weak_gz, None)
+        } else {
+            let cached = cached_checksum(key);
+            let (checksum, preloaded_body) = if let Some(checksum) = cached {
+                (checksum, None)
+            } else if options.cache_representation
+                && want_gzip
+                && *method != Method::HEAD
+                && !has_conditional
+                && cached_gzip(key).is_none()
+            {
+                let mut data = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
+                if handle.read_to_end(&mut data).await.is_err() {
+                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+                // Use the actual read length so concurrent file growth between
+                // `fstat` and `read_to_end` never causes a Content-Length mismatch.
+                total = data.len() as u64;
+                let checksum = adler32(&data);
+                store_checksum(key, checksum);
+                (checksum, Some(Bytes::from(data)))
+            } else {
+                let mut state = (1u32, 0u32);
+                let mut buf = vec![0u8; HASH_CHUNK_BYTES];
+                loop {
+                    let read = match handle.read(&mut buf).await {
+                        Ok(n) => n,
+                        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    state = adler32_update(state, &buf[..read]);
+                }
+                let checksum = adler32_finish(state);
+                store_checksum(key, checksum);
+                (checksum, None)
+            };
+            let strong = format_etag(mtime_secs, total, checksum);
+            let strong_gz = if want_gzip {
+                Some(format_gzip_etag(mtime_secs, total, checksum))
+            } else {
+                None
+            };
+            (strong, strong_gz, preloaded_body)
+        };
 
     // Conditional evaluation (RFC 9110 §13.2.2): If-None-Match supersedes If-Modified-Since.
     if request_headers.contains_key(IF_NONE_MATCH) {
@@ -954,20 +1170,21 @@ pub(crate) async fn serve_open_file_result(
     // Full 200 OK response. When the body was not preloaded on the hashing
     // pass (or served from the validator cache), stream the file from disk
     // instead of buffering it whole in memory.
-    let body = if *method == Method::HEAD {
-        full_body(Bytes::new())
+    let (body, content_length) = if *method == Method::HEAD {
+        (full_body(Bytes::new()), total)
     } else if let Some(bytes) = preloaded_body {
-        full_body(bytes)
+        let actual_len = bytes.len() as u64;
+        (full_body(bytes), actual_len)
     } else {
         if handle.seek(SeekFrom::Start(0)).await.is_err() {
             return Err(StatusCode::INTERNAL_SERVER_ERROR);
         }
-        file_stream_body(handle, total)
+        (file_stream_body(handle, total), total)
     };
 
     Ok(ok_response(
         body,
-        Some(total),
+        Some(content_length),
         &etag,
         &last_modified,
         &options,
@@ -1500,5 +1717,106 @@ mod tests {
             .await
             .expect_err("symlink must be rejected");
         assert_eq!(err, StatusCode::NOT_FOUND);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_relative_file_rejects_symlinked_intermediate_directory() {
+        let outer = tempfile::tempdir().unwrap();
+        let secret = outer.path().join("secret.txt");
+        std::fs::write(&secret, b"top-secret").unwrap();
+        let static_root = outer.path().join("static");
+        std::fs::create_dir_all(static_root.join("real")).unwrap();
+        std::fs::write(static_root.join("real/ok.js"), b"console.log(1);").unwrap();
+        std::os::unix::fs::symlink(outer.path(), static_root.join("escape")).unwrap();
+
+        let headers = HeaderMap::new();
+        let ok = serve_relative_file_result(
+            &Method::GET,
+            &headers,
+            &static_root,
+            Path::new("real/ok.js"),
+            StaticOptions::default(),
+        )
+        .await
+        .expect("regular nested file serves");
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        let err = serve_relative_file_result(
+            &Method::GET,
+            &headers,
+            &static_root,
+            Path::new("escape/secret.txt"),
+            StaticOptions::default(),
+        )
+        .await
+        .expect_err("symlinked subdir must not escape static_root");
+        assert_eq!(err, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn parse_http_date_bounds_years_without_overflow_and_lru_cache_evicts() {
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 999999999999999999 08:49:37 GMT"),
+            None
+        );
+        assert_eq!(parse_http_date("Sun, 06 Nov 1899 08:49:37 GMT"), None);
+        assert_eq!(parse_http_date("Sun, 06 Nov 10000 08:49:37 GMT"), None);
+        assert_eq!(parse_http_date("Sun Nov  6 08:49:37 999999999"), None);
+
+        let stamp = FileStamp {
+            size: 10,
+            modified: UNIX_EPOCH,
+        };
+        let mut cache = LruInodeCache::<u32>::new(2, 0);
+        let k1 = ValidatorKey {
+            inode: InodeKey { dev: 1, ino: 1 },
+            stamp,
+        };
+        let k2 = ValidatorKey {
+            inode: InodeKey { dev: 1, ino: 2 },
+            stamp,
+        };
+        let k3 = ValidatorKey {
+            inode: InodeKey { dev: 1, ino: 3 },
+            stamp,
+        };
+        cache.insert(k1, 10, 0);
+        cache.insert(k2, 20, 0);
+        assert_eq!(cache.get(k1), Some(10));
+        cache.insert(k3, 30, 0);
+        assert_eq!(cache.get(k2), None);
+        assert_eq!(cache.get(k1), Some(10));
+        assert_eq!(cache.get(k3), Some(30));
+    }
+
+    #[tokio::test]
+    async fn large_uncached_file_uses_weak_metadata_etag_without_caching() {
+        let tmp = tempfile::tempdir().unwrap();
+        let big = tmp.path().join("big.bin");
+        let payload = vec![b'x'; HASH_CHUNK_BYTES + 1024];
+        std::fs::write(&big, &payload).unwrap();
+        let file = tokio::fs::File::open(&big).await.unwrap();
+        let resp = serve_open_file_result(
+            &Method::HEAD,
+            &HeaderMap::new(),
+            file,
+            StaticOptions {
+                cache_representation: false,
+                ..StaticOptions::default()
+            },
+        )
+        .await
+        .expect("large uncached HEAD serves");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("weak ETag present");
+        assert!(
+            etag.starts_with("W/\""),
+            "expected weak metadata ETag for large uncached file, got {etag}"
+        );
     }
 }

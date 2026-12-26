@@ -188,6 +188,19 @@ fn blueprint_compiles_all_four_categories_without_ai_slop() {
     };
 
     let html = compile_figure_blueprint_html(&spec).expect("compile blueprint");
+    assert!(!html.contains("class=\"ab-shared-legend\""));
+    let mut pair = spec.clone();
+    pair.panels = vec![spec.panels[2].clone(); 2];
+    pair.panels[0].width_weight = 2.0;
+    let shared = compile_figure_blueprint_html(&pair).unwrap();
+    assert!(shared.contains(r#"class="ab-shared-legend""#));
+    assert_eq!(shared.matches("CCK-Scale (256B)").count(), 1);
+    assert!(shared.contains("flex-wrap: wrap; justify-content: center"));
+    if let PanelContent::ParetoChart { curves, .. } = &mut pair.panels[1].content {
+        curves[0].color_idx = Some(1);
+    }
+    let local = compile_figure_blueprint_html(&pair).unwrap();
+    assert_eq!(local.matches("CCK-Scale (256B)").count(), 2);
     assert!(html.contains("@page { size: 165.0mm 68.0mm; margin: 0; }"));
     assert!(html.contains("{{MATH:D_{\\max}(N)"));
     assert!(!html.contains("✓") && !html.contains("✗"));

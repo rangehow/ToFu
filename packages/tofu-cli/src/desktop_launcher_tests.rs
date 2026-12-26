@@ -161,7 +161,17 @@ fn app_root_and_binary_discovery_follow_precedence_and_fail_closed() {
     }
     fs::create_dir_all(root.join("nested/sub")).expect("create nested");
     assert!(!looks_like_app_root(&root));
-    assert_eq!(find_checkout_upward(&root.join("nested/sub")), None);
+    // Scratch can itself live inside a checkout. Exercise both a finite miss
+    // and the real walk through the fixture to its enclosing ancestors.
+    let nested = root.join("nested/sub");
+    assert_eq!(
+        checkout_in(nested.ancestors().take_while(|p| p.starts_with(&root))),
+        None
+    );
+    assert_eq!(
+        find_checkout_upward(&nested),
+        find_checkout_upward(root.parent().unwrap())
+    );
 
     // Source checkout requires both Cargo.toml and packages/tofu-server/Cargo.toml.
     fs::write(root.join("Cargo.toml"), "[workspace]\n").expect("write root Cargo.toml");
@@ -528,6 +538,20 @@ fn desktop_stop_calls_recorded_manager_port_and_cleans_meta_on_drop() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake supervisor");
     let mgr_port = listener.local_addr().expect("addr").port();
     let seen_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lock = match try_acquire_desktop_instance(&project).expect("acquire") {
+        DesktopInstanceState::Acquired(l) => l,
+        DesktopInstanceState::AlreadyRunning { .. } => panic!("expected fresh lock"),
+    };
+    lock.publish_url("http://127.0.0.1:15000");
+    lock.publish_meta(
+        &project,
+        "http://127.0.0.1:15000",
+        15000,
+        mgr_port,
+        Some(4321),
+        None,
+    );
+    assert!(project.join("data/.desktop-launcher.meta.json").is_file());
     let seen_clone = std::sync::Arc::clone(&seen_stop);
     let srv = std::thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
@@ -535,6 +559,7 @@ fn desktop_stop_calls_recorded_manager_port_and_cleans_meta_on_drop() {
             let mut line = String::new();
             let _ = reader.read_line(&mut line);
             if line.starts_with("POST /stop") {
+                assert!(lock.stop_requested());
                 seen_clone.store(true, Ordering::SeqCst);
             }
             let mut len = 0usize;
@@ -559,43 +584,18 @@ fn desktop_stop_calls_recorded_manager_port_and_cleans_meta_on_drop() {
         }
     });
 
-    let lock = match try_acquire_desktop_instance(&project).expect("acquire") {
-        DesktopInstanceState::Acquired(l) => l,
-        DesktopInstanceState::AlreadyRunning { .. } => panic!("expected fresh lock"),
-    };
-    lock.publish_url("http://127.0.0.1:15000");
-    lock.publish_meta(
-        &project,
-        "http://127.0.0.1:15000",
-        15000,
-        mgr_port,
-        Some(4321),
-        None,
-    );
-    assert!(project.join("data/.desktop-launcher.meta.json").is_file());
-    // Release lock asynchronously right after /stop arrives, simulating real launcher exit.
-    drop(lock);
-    // Re-write meta for stop_running_desktop_instance to discover the manager port.
-    fs::write(
-        project.join("data/.desktop-launcher.meta.json"),
-        json!({
-            "pid": 12345,
-            "projectPath": project.to_string_lossy(),
-            "url": "http://127.0.0.1:15000",
-            "appPort": 15000,
-            "managerPort": mgr_port,
-        })
-        .to_string(),
-    )
-    .expect("write meta");
-
-    let rc = stop_running_desktop_instance_with_wait(&project, Duration::from_secs(2));
-    assert_eq!(rc, 0);
+    let rc = stop_desktop_at(&project, &project, [], Duration::from_secs(2));
+    // If no request arrived, unblock accept so a regression fails instead of hanging.
+    if !seen_stop.load(Ordering::SeqCst) {
+        let _ = std::net::TcpStream::connect(("127.0.0.1", mgr_port));
+    }
     srv.join().expect("server thread");
+    assert_eq!(rc, 0);
     assert!(
         seen_stop.load(Ordering::SeqCst),
         "expected POST /stop on recorded managerPort"
     );
+    assert!(!project.join("data/.desktop-launcher.meta.json").exists());
 }
 
 #[test]
@@ -619,7 +619,7 @@ fn desktop_stop_signals_sentinel_to_release_lock_and_fails_nonzero_if_stuck() {
         }
         false
     });
-    let rc = stop_running_desktop_instance_with_wait(&project, Duration::from_secs(2));
+    let rc = stop_desktop_at(&project, &project, [], Duration::from_secs(2));
     assert_eq!(
         rc, 0,
         "stop should succeed once launcher observes sentinel and releases lock"
@@ -638,7 +638,7 @@ fn desktop_stop_signals_sentinel_to_release_lock_and_fails_nonzero_if_stuck() {
         DesktopInstanceState::Acquired(l) => l,
         DesktopInstanceState::AlreadyRunning { .. } => panic!("expected re-acquire"),
     };
-    let stuck_rc = stop_running_desktop_instance_with_wait(&project, Duration::from_millis(250));
+    let stuck_rc = stop_desktop_at(&project, &project, [], Duration::from_millis(250));
     assert_eq!(
         stuck_rc, 1,
         "must return non-zero when launcher lock stays held"

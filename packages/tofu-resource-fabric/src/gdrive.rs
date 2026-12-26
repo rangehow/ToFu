@@ -185,12 +185,13 @@ impl OAuthClientConfig {
                     && (s.ends_with(CALLBACK_PATH) || s.ends_with(crate::colab::CALLBACK_PATH))
             });
 
+        // Never let a downloaded Google JSON redirect_uris list override the caller's fallback callback.
         let redirect_uri = explicit_redirect
-            .or(section_redirect)
-            .or(from_google_uris)
             .or(fallback_redirect_uri
                 .map(str::trim)
                 .filter(|s| !s.is_empty()))
+            .or(section_redirect)
+            .or(from_google_uris)
             .ok_or("Missing redirect_uri ending with /api/v4/resources/gdrive/oauth/callback.")?
             .to_owned();
 
@@ -888,5 +889,25 @@ mod tests {
         assert_eq!(q["include_granted_scopes"], "true");
         assert!(q["scope"].contains(SCOPE_DRIVE));
         assert!(q["scope"].contains(crate::colab::SCOPE));
+    }
+
+    #[test]
+    fn fallback_redirect_takes_precedence_over_downloaded_redirect_uris() {
+        let input = json!({
+            "web": {
+                "client_id": "cid-1",
+                "client_secret": "sec-1",
+                "redirect_uris": ["https://other.example.com/api/v4/resources/gdrive/oauth/callback"]
+            }
+        });
+        let cfg = OAuthClientConfig::from_input_value(
+            &input,
+            Some("http://127.0.0.1:15000/api/v4/resources/gdrive/oauth/callback"),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.redirect_uri,
+            "http://127.0.0.1:15000/api/v4/resources/gdrive/oauth/callback"
+        );
     }
 }

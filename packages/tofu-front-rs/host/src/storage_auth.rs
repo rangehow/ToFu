@@ -845,6 +845,12 @@ impl Drop for AsyncInflightLeaderGuard {
     }
 }
 
+#[derive(Clone)]
+struct LocalKernelAdminCredential {
+    secret_hash: String,
+    context: AuthContext,
+}
+
 pub struct AuthGate {
     validator: Arc<dyn CredentialValidator>,
     /// `Some(mode)` pins a fixed policy (tests and explicit overrides);
@@ -859,6 +865,11 @@ pub struct AuthGate {
     /// One-shot capability handed by the native desktop launcher to its own
     /// server child. It is accepted only at the desktop poll boundary.
     process_agent_token: Option<String>,
+    /// Direct per-install private admin credential supplied on stdin when
+    /// running under `TOFU_LOCAL_KERNEL=1`. Forces `AuthMode::Private` and
+    /// admits matching Bearer / x-api-key / `tofu_session` cookie immediately
+    /// via constant-time SHA-256 comparison without minting a random token.
+    local_kernel_admin: Option<LocalKernelAdminCredential>,
     /// Active managed public-tunnel hostnames that must never bypass auth.
     protected_hosts: ProtectedHosts,
     /// Bounded concurrency budget for background best-effort `credential.touch`
@@ -879,6 +890,7 @@ impl AuthGate {
             open_allow_remote: open_mode_allows_remote(),
             open_mode_admin: local_admin_context(),
             process_agent_token: None,
+            local_kernel_admin: None,
             protected_hosts: ProtectedHosts::default(),
             touch_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TOUCHES)),
             async_inflight: Arc::new(Mutex::new(BTreeMap::new())),
@@ -897,10 +909,47 @@ impl AuthGate {
             open_allow_remote,
             open_mode_admin: local_admin_context(),
             process_agent_token: None,
+            local_kernel_admin: None,
             protected_hosts: ProtectedHosts::default(),
             touch_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TOUCHES)),
             async_inflight: Arc::new(Mutex::new(BTreeMap::new())),
         }
+    }
+
+    /// Install the per-install stdin secret for `TOFU_LOCAL_KERNEL=1`.
+    /// Forces `AuthMode::Private` and admits matching Bearer / cookie / header
+    /// credentials directly as the personal owner's admin principal.
+    pub fn with_local_kernel_admin_secret(
+        mut self,
+        secret: &str,
+        owner_id: u64,
+    ) -> Result<Self, String> {
+        let trimmed = secret.trim();
+        if trimmed.is_empty() {
+            return Err("local kernel admin secret must not be empty".to_owned());
+        }
+        let owner_i64 = i64::try_from(owner_id)
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| "local kernel owner_id must be a positive integer".to_owned())?;
+        let context = AuthContext {
+            key_id: "k_local_kernel".to_owned(),
+            name: "local-kernel".to_owned(),
+            scopes: BTreeSet::from([ADMIN_SCOPE.to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(owner_i64),
+            account_user_id: String::new(),
+            tenant_id: None,
+        }
+        .validate()?;
+        self.fixed_mode = Some(AuthMode::Private);
+        self.local_kernel_admin = Some(LocalKernelAdminCredential {
+            secret_hash: sha256_hex(trimmed),
+            context,
+        });
+        Ok(self)
     }
 
     /// Bind the personal open-mode grant to the selected native authority's owner.
@@ -927,9 +976,11 @@ impl AuthGate {
             return mode;
         }
         if let Some(path) = &self.live_auth_path {
-            return crate::auth_mode::read_file_state_cached(path)
-                .map(|state| state.mode)
-                .unwrap_or(AuthMode::Open);
+            return match crate::auth_mode::read_file_state_result_cached(path) {
+                crate::auth_mode::AuthFileLoad::Loaded(state) => state.mode,
+                crate::auth_mode::AuthFileLoad::Missing => AuthMode::Open,
+                crate::auth_mode::AuthFileLoad::Invalid => AuthMode::Private,
+            };
         }
         AuthMode::current()
     }
@@ -1000,8 +1051,8 @@ impl AuthGate {
         }
     }
 
-    fn spawn_best_effort_touch(&self, touch: DeferredTouch) {
-        let Ok(permit) = Arc::clone(&self.touch_permits).try_acquire_owned() else {
+    fn spawn_best_effort_touch_with_permits(touch_permits: &Arc<Semaphore>, touch: DeferredTouch) {
+        let Ok(permit) = Arc::clone(touch_permits).try_acquire_owned() else {
             return;
         };
         crate::spawn_task(async move {
@@ -1013,8 +1064,11 @@ impl AuthGate {
         });
     }
 
-    fn spawn_best_effort_touch_async(&self, touch: AsyncDeferredTouch) {
-        let Ok(permit) = Arc::clone(&self.touch_permits).try_acquire_owned() else {
+    fn spawn_best_effort_touch_async_with_permits(
+        touch_permits: &Arc<Semaphore>,
+        touch: AsyncDeferredTouch,
+    ) {
+        let Ok(permit) = Arc::clone(touch_permits).try_acquire_owned() else {
             return;
         };
         crate::spawn_task(async move {
@@ -1027,79 +1081,99 @@ impl AuthGate {
         &self,
         token: String,
     ) -> Result<Option<AuthContext>, GateDecision> {
+        if let Some(local_admin) = &self.local_kernel_admin {
+            let candidate_hash = sha256_hex(token.trim());
+            if constant_time_eq(
+                candidate_hash.as_bytes(),
+                local_admin.secret_hash.as_bytes(),
+            ) {
+                return Ok(Some(local_admin.context.clone()));
+            }
+        }
         if let Some(context) = self.validator.try_cached(&token) {
             return Ok(Some(context));
         }
         let key = sha256_hex(token.trim());
-        enum Role {
-            Leader(AsyncInflightLeaderGuard),
-            Follower(watch::Receiver<Option<AsyncInflightOutcome>>),
-        }
-        let role = {
+        let mut rx = {
             let mut map = self
                 .async_inflight
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(rx) = map.get(&key) {
-                Role::Follower(rx.clone())
+            if let Some(existing) = map.get(&key) {
+                existing.clone()
             } else {
                 let (tx, rx) = watch::channel(None);
-                map.insert(key.clone(), rx);
-                Role::Leader(AsyncInflightLeaderGuard {
+                map.insert(key.clone(), rx.clone());
+                let leader_guard = AsyncInflightLeaderGuard {
                     map: Arc::clone(&self.async_inflight),
                     key,
                     tx: Some(tx),
-                })
+                };
+                let validator = Arc::clone(&self.validator);
+                let touch_permits = Arc::clone(&self.touch_permits);
+                // Run leader validation on a detached task so one aborted HTTP
+                // client request never cancels in-flight validation and poisons
+                // healthy concurrent followers with a spurious 503.
+                crate::spawn_task(async move {
+                    let async_outcome = match validator.validate_async(&token) {
+                        Some(fut) => Some(fut.await),
+                        None => None,
+                    };
+                    let outcome = if let Some(result) = async_outcome {
+                        match result {
+                            Ok((context, touch)) => {
+                                if let Some(touch) = touch {
+                                    Self::spawn_best_effort_touch_async_with_permits(
+                                        &touch_permits,
+                                        touch,
+                                    );
+                                }
+                                Ok(context)
+                            }
+                            Err(AuthError::Storage(code)) => {
+                                Err(GateDecision::Unavailable { code })
+                            }
+                            Err(_) => Ok(None),
+                        }
+                    } else {
+                        match crate::spawn_blocking(move || {
+                            validator.validate_with_deferred_touch(&token)
+                        })
+                        .await
+                        {
+                            Ok(Ok((context, touch))) => {
+                                if let Some(touch) = touch {
+                                    Self::spawn_best_effort_touch_with_permits(
+                                        &touch_permits,
+                                        touch,
+                                    );
+                                }
+                                Ok(context)
+                            }
+                            Ok(Err(AuthError::Storage(code))) => {
+                                Err(GateDecision::Unavailable { code })
+                            }
+                            Ok(Err(_)) => Ok(None),
+                            Err(_) => Err(GateDecision::Unavailable {
+                                code: "validator_task_failed".to_string(),
+                            }),
+                        }
+                    };
+                    leader_guard.publish(outcome);
+                });
+                rx
             }
         };
-        let leader_guard = match role {
-            Role::Follower(mut rx) => loop {
-                if let Some(outcome) = rx.borrow().clone() {
-                    return outcome;
-                }
-                if rx.changed().await.is_err() {
-                    return Err(GateDecision::Unavailable {
-                        code: "validator_task_failed".to_string(),
-                    });
-                }
-            },
-            Role::Leader(guard) => guard,
-        };
-        let async_outcome = match self.validator.validate_async(&token) {
-            Some(fut) => Some(fut.await),
-            None => None,
-        };
-        let outcome = if let Some(result) = async_outcome {
-            match result {
-                Ok((context, touch)) => {
-                    if let Some(touch) = touch {
-                        self.spawn_best_effort_touch_async(touch);
-                    }
-                    Ok(context)
-                }
-                Err(AuthError::Storage(code)) => Err(GateDecision::Unavailable { code }),
-                Err(_) => Ok(None),
+        loop {
+            if let Some(outcome) = rx.borrow().clone() {
+                return outcome;
             }
-        } else {
-            let validator = Arc::clone(&self.validator);
-            match crate::spawn_blocking(move || validator.validate_with_deferred_touch(&token))
-                .await
-            {
-                Ok(Ok((context, touch))) => {
-                    if let Some(touch) = touch {
-                        self.spawn_best_effort_touch(touch);
-                    }
-                    Ok(context)
-                }
-                Ok(Err(AuthError::Storage(code))) => Err(GateDecision::Unavailable { code }),
-                Ok(Err(_)) => Ok(None),
-                Err(_) => Err(GateDecision::Unavailable {
+            if rx.changed().await.is_err() {
+                return Err(GateDecision::Unavailable {
                     code: "validator_task_failed".to_string(),
-                }),
+                });
             }
-        };
-        leader_guard.publish(outcome.clone());
-        outcome
+        }
     }
 
     /// Validate a bridge secret for `/api/browser/ws`, enforcing the exact same
@@ -1147,11 +1221,13 @@ impl AuthGate {
         }
         let candidate = select_credential(headers, None);
         if !candidate.token.is_empty() {
-            match self.validate_credential(candidate.token).await {
-                Ok(Some(context)) => return decide_push_scopes(&context),
-                Ok(None) => {}
-                Err(refusal) => return refusal,
-            }
+            return match self.validate_credential(candidate.token).await {
+                Ok(Some(context)) => decide_push_scopes(&context),
+                // Never upgrade an explicitly presented invalid/revoked token
+                // to open-mode admin.
+                Ok(None) => GateDecision::Unauthorized,
+                Err(refusal) => refusal,
+            };
         }
         // An untrusted hostname pointing at loopback must not acquire an open
         // local-admin socket. Explicit remote-open mode is the existing opt-in;
@@ -1191,6 +1267,24 @@ impl AuthGate {
         peer: SocketAddr,
         host: &str,
     ) -> GateDecision {
+        self.authorize_with_source(headers, method, path, query, peer, host)
+            .await
+            .0
+    }
+
+    /// Variant of [`Self::authorize`] that also returns the matched credential
+    /// [`Source`] (or [`Source::None`] when authorized via open mode or a
+    /// public endpoint without a credential) and the validated token when
+    /// authenticated via [`Source::Query`].
+    pub async fn authorize_with_source(
+        &self,
+        headers: &HeaderMap,
+        method: &str,
+        path: &str,
+        query: Option<&str>,
+        peer: SocketAddr,
+        host: &str,
+    ) -> (GateDecision, Source, Option<String>) {
         // `/` and `/index.html` are the authenticated SPA shell, not a
         // published API operation. They still accept a bearer, cookie or
         // first-link `?token=` credential; open mode keeps its loopback grant.
@@ -1200,7 +1294,9 @@ impl AuthGate {
             let candidate = select_credential(headers, query);
             let has_token = candidate.source != Source::None && !candidate.token.is_empty();
             if has_token {
-                return match self.validate_credential(candidate.token).await {
+                let source = candidate.source;
+                let query_token = (source == Source::Query).then(|| candidate.token.clone());
+                let decision = match self.validate_credential(candidate.token).await {
                     Ok(Some(context)) => {
                         if context.via_open_mode
                             || context.scopes.iter().any(|scope| scope != MOBILE_APK_SCOPE)
@@ -1215,33 +1311,50 @@ impl AuthGate {
                     Ok(None) => GateDecision::Unauthorized,
                     Err(refusal) => refusal,
                 };
+                let validated_query = if matches!(decision, GateDecision::Allow(Some(_))) {
+                    query_token
+                } else {
+                    None
+                };
+                return (decision, source, validated_query);
             }
             let tunneled = self.protected_hosts.request_is_tunneled(headers, host);
             if self.mode() == AuthMode::Open
                 && !tunneled
                 && (self.open_allow_remote || address_is_loopback(peer))
             {
-                return GateDecision::Allow(Some(self.open_mode_admin.clone()));
+                return (
+                    GateDecision::Allow(Some(self.open_mode_admin.clone())),
+                    Source::None,
+                    None,
+                );
             }
-            return GateDecision::Unauthorized;
+            return (GateDecision::Unauthorized, Source::None, None);
         }
         let Some(operation) = authz::operation_for(method, path) else {
-            return if authz::path_has_any_operation(path) {
+            let decision = if authz::path_has_any_operation(path) {
                 GateDecision::MethodNotAllowed
             } else {
                 GateDecision::NotFound
             };
+            return (decision, Source::None, None);
         };
         if operation.bridge {
-            return self.authorize_bridge(operation, headers, path).await;
+            return (
+                self.authorize_bridge(operation, headers, path).await,
+                Source::None,
+                None,
+            );
         }
         let public = operation.public == Some(true);
         let candidate = select_credential(headers, query);
         let has_token = candidate.source != Source::None && !candidate.token.is_empty();
+        let source = candidate.source;
+        let query_token = (source == Source::Query).then(|| candidate.token.clone());
         let context = if has_token {
             match self.validate_credential(candidate.token).await {
                 Ok(context) => context,
-                Err(refusal) => return refusal,
+                Err(refusal) => return (refusal, source, None),
             }
         } else {
             None
@@ -1250,13 +1363,28 @@ impl AuthGate {
         let tunneled = self.protected_hosts.request_is_tunneled(headers, host);
         if self.mode() == AuthMode::Open && !tunneled {
             if let Some(context) = &context {
-                return decide_scopes(operation, context);
+                let decision = decide_scopes(operation, context);
+                let validated_query = if matches!(decision, GateDecision::Allow(Some(_))) {
+                    query_token
+                } else {
+                    None
+                };
+                return (decision, source, validated_query);
+            }
+            // Reject explicitly presented invalid/revoked credentials even in
+            // open mode rather than silently upgrading to `open_mode_admin`.
+            if has_token {
+                return (GateDecision::Unauthorized, source, None);
             }
             if !is_safe_method(method) && browser_request_is_cross_site(headers, host) {
-                return GateDecision::ForbiddenCrossSite;
+                return (GateDecision::ForbiddenCrossSite, Source::None, None);
             }
             if self.open_allow_remote || address_is_loopback(peer) {
-                return decide_scopes(operation, &self.open_mode_admin);
+                return (
+                    decide_scopes(operation, &self.open_mode_admin),
+                    Source::None,
+                    None,
+                );
             }
         }
 
@@ -1264,14 +1392,30 @@ impl AuthGate {
             // Python validates a presented token before the public shortcut in
             // private modes; an explicitly bad credential is a 401 even here.
             if has_token && context.is_none() {
-                return GateDecision::Unauthorized;
+                return (GateDecision::Unauthorized, source, None);
             }
-            return GateDecision::Allow(context);
+            let matched_source = if context.is_some() {
+                source
+            } else {
+                Source::None
+            };
+            let validated_query = if context.is_some() { query_token } else { None };
+            return (
+                GateDecision::Allow(context),
+                matched_source,
+                validated_query,
+            );
         }
         let Some(context) = context else {
-            return GateDecision::Unauthorized;
+            return (GateDecision::Unauthorized, source, None);
         };
-        decide_scopes(operation, &context)
+        let decision = decide_scopes(operation, &context);
+        let validated_query = if matches!(decision, GateDecision::Allow(Some(_))) {
+            query_token
+        } else {
+            None
+        };
+        (decision, source, validated_query)
     }
 }
 
@@ -1360,1590 +1504,13 @@ pub fn contains_scope(context: &AuthContext, scope: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::auth::local_admin_context;
-    use http::header::HeaderValue;
-    use serde_json::json;
-
-    struct FakeValidator {
-        token: String,
-        result: Result<Option<AuthContext>, AuthError>,
-    }
-
-    impl CredentialValidator for FakeValidator {
-        fn validate(&self, token: &str) -> Result<Option<AuthContext>, AuthError> {
-            if token == self.token {
-                self.result.clone()
-            } else {
-                Ok(None)
-            }
-        }
-    }
-
-    fn header(value: &str) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert("authorization", HeaderValue::from_str(value).unwrap());
-        headers
-    }
-
-    fn context_with(scopes: &[&str]) -> AuthContext {
-        AuthContext {
-            key_id: "key".to_string(),
-            name: "key".to_string(),
-            scopes: scopes.iter().map(|scope| (*scope).to_string()).collect(),
-            rate_limit_rpm: 0,
-            rate_limit_tpd: 0,
-            via_open_mode: false,
-            owner_user_id: Some(7),
-            account_user_id: String::new(),
-            tenant_id: None,
-        }
-        .validate()
-        .unwrap()
-    }
-
-    fn peer() -> SocketAddr {
-        SocketAddr::from(([127, 0, 0, 1], 50000))
-    }
-
-    fn make_gate(result: Result<Option<AuthContext>, AuthError>) -> AuthGate {
-        AuthGate::with_policy(
-            Arc::new(FakeValidator {
-                token: "tofu_live_valid".to_string(),
-                result,
-            }),
-            AuthMode::Private,
-            false,
-        )
-    }
-
-    #[tokio::test]
-    async fn protected_route_requires_a_credential() {
-        let usage = context_with(&["usage"]);
-        let gate = make_gate(Ok(Some(usage.clone())));
-        assert_eq!(
-            gate.authorize(
-                &HeaderMap::new(),
-                "GET",
-                "/api/v4/usage",
-                None,
-                peer(),
-                "front"
-            )
-            .await,
-            GateDecision::Unauthorized
-        );
-        assert_eq!(
-            gate.authorize(
-                &header("Bearer tofu_live_unknown"),
-                "GET",
-                "/api/v4/usage",
-                None,
-                peer(),
-                "front"
-            )
-            .await,
-            GateDecision::Unauthorized
-        );
-        assert_eq!(
-            gate.authorize(
-                &header("Bearer tofu_live_valid"),
-                "GET",
-                "/api/v4/usage",
-                None,
-                peer(),
-                "front"
-            )
-            .await,
-            GateDecision::Allow(Some(usage))
-        );
-    }
-
-    #[tokio::test]
-    async fn scope_and_admin_are_decided_from_the_generated_table() {
-        let gate = make_gate(Ok(Some(context_with(&["chat"]))));
-        assert_eq!(
-            gate.authorize(
-                &header("Bearer tofu_live_valid"),
-                "GET",
-                "/api/v4/usage",
-                None,
-                peer(),
-                "front"
-            )
-            .await,
-            GateDecision::Forbidden {
-                missing_scope: "usage".to_string()
-            }
-        );
-        let admin = local_admin_context();
-        let gate = make_gate(Ok(Some(admin.clone())));
-        assert_eq!(
-            gate.authorize(
-                &header("Bearer tofu_live_valid"),
-                "GET",
-                "/api/v4/oauth/subscriptions",
-                None,
-                peer(),
-                "front"
-            )
-            .await,
-            GateDecision::Allow(Some(admin))
-        );
-    }
-
-    #[tokio::test]
-    async fn native_owner_applies_to_open_mode_grants_only() {
-        let credential = AuthContext {
-            owner_user_id: Some(9),
-            ..context_with(&["usage"])
-        };
-        let validator: Arc<dyn CredentialValidator> = Arc::new(FakeValidator {
-            token: "tofu_live_valid".to_string(),
-            result: Ok(Some(credential.clone())),
-        });
-        let open = AuthGate::with_policy(Arc::clone(&validator), AuthMode::Open, false)
-            .with_open_mode_owner(7)
-            .unwrap();
-        let expected = GateDecision::Allow(Some(open_mode_admin_context(7, None).unwrap()));
-        for path in ["/", "/api/v4/model-routing"] {
-            assert_eq!(
-                open.authorize(&HeaderMap::new(), "GET", path, None, peer(), "localhost")
-                    .await,
-                expected
-            );
-        }
-        assert_eq!(
-            open.authorize_push(&HeaderMap::new(), peer(), "localhost")
-                .await,
-            expected
-        );
-        assert!(open.with_open_mode_owner(u64::MAX).is_err());
-
-        for mode in [AuthMode::Private, AuthMode::MultiUser] {
-            let gate = AuthGate::with_policy(Arc::clone(&validator), mode, false)
-                .with_open_mode_owner(7)
-                .unwrap();
-            assert_eq!(
-                gate.authorize(
-                    &HeaderMap::new(),
-                    "GET",
-                    "/api/v4/usage",
-                    None,
-                    peer(),
-                    "localhost"
-                )
-                .await,
-                GateDecision::Unauthorized
-            );
-            assert_eq!(
-                gate.authorize(
-                    &header("Bearer tofu_live_valid"),
-                    "GET",
-                    "/api/v4/usage",
-                    None,
-                    peer(),
-                    "localhost",
-                )
-                .await,
-                GateDecision::Allow(Some(credential.clone()))
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn open_mode_is_loopback_only_and_rejects_cross_site_writes() {
-        let validator: Arc<dyn CredentialValidator> = Arc::new(FakeValidator {
-            token: "tofu_live_valid".to_string(),
-            result: Ok(Some(context_with(&["usage"]))),
-        });
-        let open = AuthGate::with_policy(Arc::clone(&validator), AuthMode::Open, false);
-        let loopback = SocketAddr::from(([127, 0, 0, 1], 50000));
-        let remote = SocketAddr::from(([192, 168, 1, 2], 50000));
-        assert_eq!(
-            open.authorize(
-                &HeaderMap::new(),
-                "GET",
-                "/api/v4/usage",
-                None,
-                loopback,
-                "front"
-            )
-            .await,
-            GateDecision::Allow(Some(local_admin_context()))
-        );
-        assert_eq!(
-            open.authorize(
-                &HeaderMap::new(),
-                "GET",
-                "/api/v4/usage",
-                None,
-                remote,
-                "front"
-            )
-            .await,
-            GateDecision::Unauthorized
-        );
-        let allow_remote = AuthGate::with_policy(Arc::clone(&validator), AuthMode::Open, true);
-        assert_eq!(
-            allow_remote
-                .authorize(
-                    &HeaderMap::new(),
-                    "GET",
-                    "/api/v4/usage",
-                    None,
-                    remote,
-                    "front"
-                )
-                .await,
-            GateDecision::Allow(Some(local_admin_context()))
-        );
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            http::header::ORIGIN,
-            http::HeaderValue::from_static("http://evil.test"),
-        );
-        assert_eq!(
-            open.authorize(
-                &headers,
-                "POST",
-                "/v1/chat/completions",
-                None,
-                loopback,
-                "front"
-            )
-            .await,
-            GateDecision::ForbiddenCrossSite
-        );
-    }
-
-    #[tokio::test]
-    async fn bridge_paths_require_the_header_even_in_open_mode() {
-        let bridge = context_with(&["agents:bridge"]);
-        let open = AuthGate::with_policy(
-            Arc::new(FakeValidator {
-                token: "tofu_live_bridge".to_string(),
-                result: Ok(Some(bridge.clone())),
-            }),
-            AuthMode::Open,
-            true,
-        );
-        let loopback = SocketAddr::from(([127, 0, 0, 1], 50000));
-        assert_eq!(
-            open.authorize(
-                &HeaderMap::new(),
-                "POST",
-                "/api/browser/poll",
-                None,
-                loopback,
-                "front"
-            )
-            .await,
-            GateDecision::Unauthorized
-        );
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-bridge-secret",
-            http::HeaderValue::from_static("tofu_live_bridge"),
-        );
-        assert_eq!(
-            open.authorize(
-                &headers,
-                "POST",
-                "/api/browser/poll",
-                None,
-                loopback,
-                "front"
-            )
-            .await,
-            GateDecision::Allow(Some(bridge))
-        );
-        let mut wrong = HeaderMap::new();
-        wrong.insert(
-            "x-bridge-secret",
-            http::HeaderValue::from_static("tofu_live_wrong"),
-        );
-        assert_eq!(
-            open.authorize(&wrong, "POST", "/api/browser/poll", None, loopback, "front")
-                .await,
-            GateDecision::Unauthorized
-        );
-    }
-
-    #[tokio::test]
-    async fn process_capability_is_scoped_to_the_desktop_poll() {
-        let gate = make_gate(Ok(None)).with_process_agent_token(Some("launcher-token".into()));
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-bridge-secret",
-            HeaderValue::from_static("launcher-token"),
-        );
-        assert_eq!(
-            gate.authorize(&headers, "POST", "/api/desktop/poll", None, peer(), "front")
-                .await,
-            GateDecision::Allow(Some(crate::auth::process_agent_context()))
-        );
-        // The same capability cannot authenticate another bridge surface.
-        assert_eq!(
-            gate.authorize(&headers, "POST", "/api/browser/poll", None, peer(), "front")
-                .await,
-            GateDecision::Unauthorized
-        );
-        let disabled = make_gate(Ok(None));
-        assert_eq!(
-            disabled
-                .authorize(&headers, "POST", "/api/desktop/poll", None, peer(), "front")
-                .await,
-            GateDecision::Unauthorized
-        );
-    }
-
-    #[tokio::test]
-    async fn private_public_paths_accept_no_token_but_reject_a_bad_token() {
-        let usage = context_with(&["usage"]);
-        let gate = make_gate(Ok(Some(usage.clone())));
-        let peer = peer();
-        assert_eq!(
-            gate.authorize(&HeaderMap::new(), "GET", "/api/health", None, peer, "front")
-                .await,
-            GateDecision::Allow(None)
-        );
-        assert_eq!(
-            gate.authorize(
-                &header("Bearer tofu_live_valid"),
-                "GET",
-                "/api/health",
-                None,
-                peer,
-                "front"
-            )
-            .await,
-            GateDecision::Allow(Some(usage))
-        );
-        assert_eq!(
-            gate.authorize(
-                &header("Bearer tofu_live_bad"),
-                "GET",
-                "/api/health",
-                None,
-                peer,
-                "front"
-            )
-            .await,
-            GateDecision::Unauthorized
-        );
-    }
-
-    #[tokio::test]
-    async fn storage_failure_is_unavailable_not_unauthorized() {
-        let gate = make_gate(Err(AuthError::Storage("database_timeout".to_string())));
-        assert_eq!(
-            gate.authorize(
-                &header("Bearer tofu_live_valid"),
-                "GET",
-                "/api/v4/usage",
-                None,
-                peer(),
-                "front"
-            )
-            .await,
-            GateDecision::Unavailable {
-                code: "database_timeout".to_string()
-            }
-        );
-        assert_eq!(
-            gate.authorize(
-                &HeaderMap::new(),
-                "GET",
-                "/api/v4/nope",
-                None,
-                peer(),
-                "front"
-            )
-            .await,
-            GateDecision::NotFound
-        );
-        assert_eq!(
-            gate.authorize(
-                &HeaderMap::new(),
-                "GET",
-                "/api/health",
-                None,
-                peer(),
-                "front"
-            )
-            .await,
-            GateDecision::Allow(None)
-        );
-    }
-
-    #[test]
-    fn token_hash_and_prefix_are_python_compatible() {
-        assert_eq!(
-            sha256_hex("tofu_live_abc"),
-            "f360d3ae5ad2e941106832ef9843dd64e89bb523cfb164e01bebd6425cf279ab"
-        );
-        assert!(["tofu_live_", "tofu_admin_"]
-            .iter()
-            .any(|prefix| "tofu_live_x".starts_with(prefix)));
-        assert!(context_from_row(&json!({
-            "id": "key",
-            "name": "name",
-            "scopes": ["usage"],
-            "rate_limit_rpm": 1,
-            "rate_limit_tpd": 2,
-            "owner_user_id": 7,
-            "account_user_id": "",
-            "tenant_id": null
-        }))
-        .is_ok());
-    }
-
-    #[test]
-    fn open_mode_shell_grant_follows_mode_and_peer_policy() {
-        let validator = || {
-            Arc::new(FakeValidator {
-                token: "tofu_live_valid".to_string(),
-                result: Ok(None),
-            }) as Arc<dyn CredentialValidator>
-        };
-        let open = AuthGate::with_policy(validator(), AuthMode::Open, false);
-        assert!(open.open_mode_grants_shell(peer()));
-        assert!(!open.open_mode_grants_shell(SocketAddr::from(([192, 168, 1, 7], 50000))));
-        let open_remote = AuthGate::with_policy(validator(), AuthMode::Open, true);
-        assert!(open_remote.open_mode_grants_shell(SocketAddr::from(([192, 168, 1, 7], 50000))));
-        let private = AuthGate::with_policy(validator(), AuthMode::Private, true);
-        assert!(!private.open_mode_grants_shell(peer()));
-    }
-}
+#[path = "storage_auth_tests.rs"]
+mod tests;
 
 #[cfg(test)]
-mod credential_store_tests {
-    use super::*;
-    use serde_json::json;
-
-    struct FakeStore {
-        row: Option<Value>,
-        validate_error: Option<AuthError>,
-        touch_error: Option<AuthError>,
-        seen_hash: Mutex<Option<String>>,
-        touches: Mutex<Vec<Map<String, Value>>>,
-    }
-
-    impl CredentialStore for FakeStore {
-        fn validate(&self, secret_hash: &str, _now: f64) -> Result<Option<Value>, AuthError> {
-            *self.seen_hash.lock().unwrap() = Some(secret_hash.to_string());
-            if let Some(error) = &self.validate_error {
-                return Err(error.clone());
-            }
-            Ok(self.row.clone())
-        }
-
-        fn touch(&self, payload: &Map<String, Value>) -> Result<(), AuthError> {
-            self.touches.lock().unwrap().push(payload.clone());
-            if let Some(error) = &self.touch_error {
-                return Err(error.clone());
-            }
-            Ok(())
-        }
-    }
-
-    fn auth(store: FakeStore) -> StorageAuth {
-        StorageAuth::with_store(Arc::new(store), 1)
-    }
-
-    fn row() -> Value {
-        json!({
-            "id": "key-1",
-            "name": "owner key",
-            "scopes": ["usage"],
-            "rate_limit_rpm": 10,
-            "rate_limit_tpd": 20,
-            "owner_user_id": 7,
-            "account_user_id": "acct-1",
-            "tenant_id": "tenant-1",
-            "last_used_at": 1.0
-        })
-    }
-
-    #[test]
-    fn unknown_prefix_never_reaches_storage() {
-        let store = Arc::new(FakeStore {
-            row: Some(row()),
-            validate_error: None,
-            touch_error: None,
-            seen_hash: Mutex::new(None),
-            touches: Mutex::new(Vec::new()),
-        });
-        let auth = StorageAuth::with_store(store.clone(), 1);
-        assert_eq!(auth.validate("not-a-tofu-token").unwrap(), None);
-        assert!(store.seen_hash.lock().unwrap().is_none());
-    }
-
-    #[test]
-    fn valid_token_hashes_and_returns_the_auth_context() {
-        let auth = auth(FakeStore {
-            row: Some(row()),
-            validate_error: None,
-            touch_error: None,
-            seen_hash: Mutex::new(None),
-            touches: Mutex::new(Vec::new()),
-        });
-        let context = auth.validate("  tofu_live_abc  ").unwrap().unwrap();
-        assert_eq!(context.key_id, "key-1");
-        assert_eq!(context.owner_user_id, Some(7));
-        assert_eq!(context.tenant_id.as_deref(), Some("tenant-1"));
-    }
-
-    #[test]
-    fn unknown_token_and_storage_failure_are_distinct() {
-        let absent = auth(FakeStore {
-            row: None,
-            validate_error: None,
-            touch_error: None,
-            seen_hash: Mutex::new(None),
-            touches: Mutex::new(Vec::new()),
-        });
-        assert_eq!(absent.validate("tofu_live_none").unwrap(), None);
-        let failed = auth(FakeStore {
-            row: None,
-            validate_error: Some(AuthError::Storage("database_timeout".to_string())),
-            touch_error: None,
-            seen_hash: Mutex::new(None),
-            touches: Mutex::new(Vec::new()),
-        });
-        assert!(matches!(
-            failed.validate("tofu_live_none"),
-            Err(AuthError::Storage(code)) if code == "database_timeout"
-        ));
-    }
-
-    #[test]
-    fn concurrent_validations_of_one_token_coalesce_to_one_store_call() {
-        struct GatedCountingStore {
-            row: Value,
-            calls: std::sync::atomic::AtomicUsize,
-            entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-        }
-
-        impl CredentialStore for GatedCountingStore {
-            fn validate(&self, _secret_hash: &str, _now: f64) -> Result<Option<Value>, AuthError> {
-                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if let Some(tx) = self.entered.lock().unwrap().take() {
-                    let _ = tx.send(());
-                }
-                if let Some(rx) = self.release.lock().unwrap().take() {
-                    let _ = rx.recv_timeout(Duration::from_secs(5));
-                }
-                Ok(Some(self.row.clone()))
-            }
-
-            fn touch(&self, _payload: &Map<String, Value>) -> Result<(), AuthError> {
-                Ok(())
-            }
-        }
-
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let store = Arc::new(GatedCountingStore {
-            row: row(),
-            calls: std::sync::atomic::AtomicUsize::new(0),
-            entered: Mutex::new(Some(entered_tx)),
-            release: Mutex::new(Some(release_rx)),
-        });
-        let auth = Arc::new(StorageAuth::with_store(store.clone(), 1));
-        let secret_hash = sha256_hex("tofu_live_abc");
-
-        // Start leader thread and wait deterministically until it is inside `store.validate`.
-        let leader_auth = Arc::clone(&auth);
-        let leader = std::thread::spawn(move || {
-            leader_auth
-                .validate("tofu_live_abc")
-                .unwrap()
-                .unwrap()
-                .key_id
-        });
-        entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("leader must enter store.validate");
-
-        // Spawn 7 followers and wait until every follower has attached to the
-        // single in-flight entry (leader + InflightGuard + inflight map + 7 followers = 10).
-        let mut handles = Vec::with_capacity(8);
-        handles.push(leader);
-        for _ in 0..7 {
-            let follower_auth = Arc::clone(&auth);
-            handles.push(std::thread::spawn(move || {
-                follower_auth
-                    .validate("tofu_live_abc")
-                    .unwrap()
-                    .unwrap()
-                    .key_id
-            }));
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let count = auth
-                .inflight
-                .lock()
-                .unwrap()
-                .get(&secret_hash)
-                .map(Arc::strong_count)
-                .unwrap_or(0);
-            if count >= 10 {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "followers did not attach to in-flight validation (strong_count={count})"
-            );
-            std::thread::yield_now();
-        }
-        release_tx.send(()).expect("release leader");
-
-        for handle in handles {
-            assert_eq!(handle.join().unwrap(), "key-1");
-        }
-        assert_eq!(
-            store.calls.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "concurrent same-token validations must share one storage RPC"
-        );
-
-        // A later sequential validation re-checks the authority directly so
-        // any revocation committed in-process or out-of-process takes effect
-        // immediately (no stale TTL window).
-        assert!(auth.validate("tofu_live_abc").unwrap().is_some());
-        assert_eq!(store.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn revoked_desktop_session_and_api_credentials_immediately_return_unauthorized() {
-        struct RevocableStore {
-            rows: Mutex<BTreeMap<String, Value>>,
-            calls: std::sync::atomic::AtomicUsize,
-        }
-
-        impl RevocableStore {
-            fn new() -> Self {
-                Self {
-                    rows: Mutex::new(BTreeMap::new()),
-                    calls: std::sync::atomic::AtomicUsize::new(0),
-                }
-            }
-
-            fn insert_token(&self, token: &str, row: Value) {
-                self.rows
-                    .lock()
-                    .unwrap()
-                    .insert(sha256_hex(token.trim()), row);
-            }
-
-            fn revoke_token(&self, token: &str) {
-                self.rows.lock().unwrap().remove(&sha256_hex(token.trim()));
-            }
-        }
-
-        impl CredentialStore for RevocableStore {
-            fn validate(&self, secret_hash: &str, _now: f64) -> Result<Option<Value>, AuthError> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                Ok(self.rows.lock().unwrap().get(secret_hash).cloned())
-            }
-
-            fn touch(&self, _payload: &Map<String, Value>) -> Result<(), AuthError> {
-                Ok(())
-            }
-
-            fn validate_async<'a>(
-                &'a self,
-                secret_hash: String,
-                _now: f64,
-            ) -> Option<Pin<Box<dyn Future<Output = Result<Option<Value>, AuthError>> + Send + 'a>>>
-            {
-                Some(Box::pin(async move {
-                    self.calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(self.rows.lock().unwrap().get(&secret_hash).cloned())
-                }))
-            }
-        }
-
-        let store = Arc::new(RevocableStore::new());
-        let desktop_token = "tofu_live_desktop_bridge_1";
-        let session_token = "tofu_live_password_session_1";
-        let api_token = "tofu_live_owner_api_key_1";
-        store.insert_token(
-            desktop_token,
-            json!({
-                "id": "desktop-1",
-                "name": "Desktop Node",
-                "scopes": ["agents:bridge"],
-                "owner_user_id": 7,
-                "account_user_id": "",
-                "tenant_id": null,
-            }),
-        );
-        store.insert_token(
-            session_token,
-            json!({
-                "id": "session-1",
-                "name": "Browser Session",
-                "scopes": ["usage", "chat"],
-                "owner_user_id": 7,
-                "account_user_id": "acct-1",
-                "tenant_id": null,
-            }),
-        );
-        store.insert_token(
-            api_token,
-            json!({
-                "id": "api-key-1",
-                "name": "API Key",
-                "scopes": ["usage", "conversations"],
-                "owner_user_id": 7,
-                "account_user_id": "acct-1",
-                "tenant_id": null,
-            }),
-        );
-
-        let auth = Arc::new(StorageAuth::with_store(
-            Arc::clone(&store) as Arc<dyn CredentialStore>,
-            7,
-        ));
-        let gate = AuthGate::with_policy(
-            Arc::clone(&auth) as Arc<dyn CredentialValidator>,
-            AuthMode::Private,
-            false,
-        );
-        let loopback = SocketAddr::from(([127, 0, 0, 1], 50000));
-
-        // 1. Desktop bridge token: allowed before revocation, IMMEDIATELY 401 after revoke/replace.
-        let mut desktop_headers = HeaderMap::new();
-        desktop_headers.insert(
-            "x-bridge-secret",
-            http::HeaderValue::from_static(desktop_token),
-        );
-        assert!(matches!(
-            gate.authorize(
-                &desktop_headers,
-                "POST",
-                "/api/desktop/poll",
-                None,
-                loopback,
-                "front"
-            )
-            .await,
-            GateDecision::Allow(Some(_))
-        ));
-        assert!(auth.try_cached(desktop_token).is_none());
-        store.revoke_token(desktop_token);
-        gate.invalidate_key_id("desktop-1");
-        assert_eq!(
-            gate.authorize(
-                &desktop_headers,
-                "POST",
-                "/api/desktop/poll",
-                None,
-                loopback,
-                "front"
-            )
-            .await,
-            GateDecision::Unauthorized,
-            "revoked desktop token must never return a stale cached 200 OK"
-        );
-
-        // 2. Session cookie token: allowed before logout, IMMEDIATELY 401 after logout/revoke
-        //    (even when revoked out-of-process without calling gate.invalidate_*).
-        let mut session_headers = HeaderMap::new();
-        session_headers.insert(
-            http::header::COOKIE,
-            http::HeaderValue::from_str(&format!("tofu_session={session_token}")).unwrap(),
-        );
-        assert!(matches!(
-            gate.authorize(
-                &session_headers,
-                "GET",
-                "/api/v4/usage",
-                None,
-                loopback,
-                "front"
-            )
-            .await,
-            GateDecision::Allow(Some(_))
-        ));
-        store.revoke_token(session_token);
-        assert_eq!(
-            gate.authorize(
-                &session_headers,
-                "GET",
-                "/api/v4/usage",
-                None,
-                loopback,
-                "front"
-            )
-            .await,
-            GateDecision::Unauthorized,
-            "logged-out session cookie must immediately fail with 401"
-        );
-
-        // 3. API bearer token: allowed before revocation, IMMEDIATELY 401 on HTTP & push after revoke.
-        let mut api_headers = HeaderMap::new();
-        api_headers.insert(
-            http::header::AUTHORIZATION,
-            http::HeaderValue::from_str(&format!("Bearer {api_token}")).unwrap(),
-        );
-        assert!(matches!(
-            gate.authorize(
-                &api_headers,
-                "GET",
-                "/api/v4/usage",
-                None,
-                loopback,
-                "front"
-            )
-            .await,
-            GateDecision::Allow(Some(_))
-        ));
-        assert!(matches!(
-            gate.authorize_push(&api_headers, loopback, "front").await,
-            GateDecision::Allow(Some(_))
-        ));
-        store.revoke_token(api_token);
-        assert_eq!(
-            gate.authorize(
-                &api_headers,
-                "GET",
-                "/api/v4/usage",
-                None,
-                loopback,
-                "front"
-            )
-            .await,
-            GateDecision::Unauthorized
-        );
-        assert_eq!(
-            gate.authorize_push(&api_headers, loopback, "front").await,
-            GateDecision::Unauthorized
-        );
-        assert!(auth.validate(api_token).unwrap().is_none());
-        assert_eq!(auth.invalidation_generation(), 1);
-        gate.invalidate_all();
-        assert_eq!(auth.invalidation_generation(), 2);
-    }
-
-    #[test]
-    fn audit_touch_failure_never_rejects_a_validated_credential() {
-        let auth = auth(FakeStore {
-            row: Some(row()),
-            validate_error: None,
-            touch_error: Some(AuthError::Storage("database_busy".to_string())),
-            seen_hash: Mutex::new(None),
-            touches: Mutex::new(Vec::new()),
-        });
-        assert!(auth.validate("tofu_live_abc").unwrap().is_some());
-    }
-
-    #[tokio::test]
-    async fn authorize_push_does_not_block_on_slow_audit_touch() {
-        struct BlockingTouchStore {
-            row: Value,
-            started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-        }
-
-        impl CredentialStore for BlockingTouchStore {
-            fn validate(&self, _secret_hash: &str, _now: f64) -> Result<Option<Value>, AuthError> {
-                Ok(Some(self.row.clone()))
-            }
-
-            fn touch(&self, _payload: &Map<String, Value>) -> Result<(), AuthError> {
-                if let Some(tx) = self.started.lock().unwrap().take() {
-                    let _ = tx.send(());
-                }
-                let rx = self.release.lock().unwrap().take();
-                if let Some(rx) = rx {
-                    let _ = rx.recv_timeout(Duration::from_secs(5));
-                }
-                Ok(())
-            }
-        }
-
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let mut push_row = row();
-        push_row["scopes"] = json!(["usage", "conversations"]);
-        let store = Arc::new(BlockingTouchStore {
-            row: push_row,
-            started: Mutex::new(Some(started_tx)),
-            release: Mutex::new(Some(release_rx)),
-        });
-        let gate = AuthGate::with_policy(
-            Arc::new(StorageAuth::with_store(store, 1)),
-            AuthMode::Private,
-            false,
-        );
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "authorization",
-            http::header::HeaderValue::from_static("Bearer tofu_live_abc"),
-        );
-        let decision = gate
-            .authorize_push(&headers, SocketAddr::from(([127, 0, 0, 1], 50000)), "front")
-            .await;
-        assert!(matches!(decision, GateDecision::Allow(Some(_))));
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(2), started_rx).await,
-            Ok(Ok(()))
-        ));
-        let _ = release_tx.send(());
-    }
-
-    #[tokio::test]
-    async fn tunnel_traffic_never_bypasses_auth_in_open_mode() {
-        let protected = ProtectedHosts::default();
-        let store = Arc::new(FakeStore {
-            row: Some(row()),
-            validate_error: None,
-            touch_error: None,
-            seen_hash: Mutex::new(None),
-            touches: Mutex::new(Vec::new()),
-        });
-        let gate = AuthGate::with_policy(
-            Arc::new(StorageAuth::with_store(store, 1)),
-            AuthMode::Open,
-            true, // even with open_allow_remote, tunneled requests MUST require auth
-        )
-        .with_protected_hosts(protected.clone());
-        let loopback = SocketAddr::from(([127, 0, 0, 1], 51234));
-
-        // 1. Plain loopback request without tunnel headers is allowed in Open mode.
-        let plain = HeaderMap::new();
-        assert!(matches!(
-            gate.authorize(&plain, "GET", "/", None, loopback, "localhost:15000")
-                .await,
-            GateDecision::Allow(Some(_))
-        ));
-
-        // 2. Cloudflare tunnel headers force auth even from loopback TCP peer.
-        let mut cf_headers = HeaderMap::new();
-        cf_headers.insert(
-            "cf-connecting-ip",
-            http::header::HeaderValue::from_static("203.0.113.10"),
-        );
-        assert!(matches!(
-            gate.authorize(&cf_headers, "GET", "/", None, loopback, "localhost:15000")
-                .await,
-            GateDecision::Unauthorized
-        ));
-        assert!(matches!(
-            gate.authorize(
-                &cf_headers,
-                "GET",
-                "/api/v4/resources/hub",
-                None,
-                loopback,
-                "localhost:15000"
-            )
-            .await,
-            GateDecision::Unauthorized
-        ));
-        assert!(matches!(
-            gate.authorize_push(&cf_headers, loopback, "localhost:15000")
-                .await,
-            GateDecision::Unauthorized
-        ));
-
-        // 3. *.trycloudflare.com host blocks open bypass even without CF headers.
-        assert!(matches!(
-            gate.authorize(
-                &plain,
-                "GET",
-                "/",
-                None,
-                loopback,
-                "campus-demo-42.trycloudflare.com"
-            )
-            .await,
-            GateDecision::Unauthorized
-        ));
-
-        // 4. Registered custom tunnel host blocks open bypass until cleared.
-        protected.replace_single(Some("tofu.lab.example.com"));
-        assert!(matches!(
-            gate.authorize(
-                &plain,
-                "GET",
-                "/api/v4/resources/hub",
-                None,
-                loopback,
-                "tofu.lab.example.com"
-            )
-            .await,
-            GateDecision::Unauthorized
-        ));
-
-        // 5. Valid bearer token passes cleanly through the protected tunnel host.
-        let mut authed = HeaderMap::new();
-        authed.insert(
-            "authorization",
-            http::header::HeaderValue::from_static("Bearer tofu_live_abc"),
-        );
-        authed.insert(
-            "cf-ray",
-            http::header::HeaderValue::from_static("9abc1234-HKG"),
-        );
-        assert!(matches!(
-            gate.authorize(&authed, "GET", "/", None, loopback, "tofu.lab.example.com")
-                .await,
-            GateDecision::Allow(Some(_))
-        ));
-
-        // 6. Stopping the tunnel clears the custom host protection.
-        protected.replace_single(None);
-        assert!(matches!(
-            gate.authorize(&plain, "GET", "/", None, loopback, "tofu.lab.example.com")
-                .await,
-            GateDecision::Allow(Some(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn authorize_push_accepts_valid_origin_proof_across_proxy_host_rewrite_and_rejects_forged(
-    ) {
-        let store = Arc::new(FakeStore {
-            row: Some(row()),
-            validate_error: None,
-            touch_error: None,
-            seen_hash: Mutex::new(None),
-            touches: Mutex::new(Vec::new()),
-        });
-        let gate = AuthGate::with_policy(
-            Arc::new(StorageAuth::with_store(store, 1)),
-            AuthMode::Open,
-            false,
-        );
-        let loopback = SocketAddr::from(([127, 0, 0, 1], 51235));
-        let nonce = "abcdef0123456789abcdef0123456789";
-        let secret = std::env::var("TOFU_PUSH_SECRET")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_PUSH_PROOF_SECRET.to_owned());
-        let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
-        mac.update(b"push-origin-proof::");
-        mac.update(nonce.as_bytes());
-        let valid_proof = hex::encode(mac.finalize().into_bytes());
-
-        // 1. Reverse-proxied / port-forwarded browser: Origin != Host, valid proof + cookie -> Allow.
-        let mut proxied = HeaderMap::new();
-        proxied.insert(
-            http::header::ORIGIN,
-            http::header::HeaderValue::from_static("https://ide.example.com"),
-        );
-        proxied.insert(
-            http::header::COOKIE,
-            http::header::HeaderValue::from_str(&format!("{PUSH_SESSION_COOKIE}={nonce}")).unwrap(),
-        );
-        proxied.insert(
-            http::header::SEC_WEBSOCKET_PROTOCOL,
-            http::header::HeaderValue::from_str(&format!(
-                "tofu.push.v1, tofu.origin-proof.{valid_proof}"
-            ))
-            .unwrap(),
-        );
-        assert!(matches!(
-            gate.authorize_push(&proxied, loopback, "127.0.0.1:15000")
-                .await,
-            GateDecision::Allow(Some(_))
-        ));
-        // Also works when reverse proxy forwards external/LAN Host to loopback.
-        assert!(matches!(
-            gate.authorize_push(&proxied, loopback, "10.0.0.5:15000")
-                .await,
-            GateDecision::Allow(Some(_))
-        ));
-
-        // 2. Missing proof when Origin != Host -> 403 ForbiddenCrossSite.
-        let mut missing_proof = HeaderMap::new();
-        missing_proof.insert(
-            http::header::ORIGIN,
-            http::header::HeaderValue::from_static("https://evil.example.com"),
-        );
-        missing_proof.insert(
-            http::header::COOKIE,
-            http::header::HeaderValue::from_str(&format!("{PUSH_SESSION_COOKIE}={nonce}")).unwrap(),
-        );
-        assert_eq!(
-            gate.authorize_push(&missing_proof, loopback, "127.0.0.1:15000")
-                .await,
-            GateDecision::ForbiddenCrossSite
-        );
-
-        // 3. Forged proof -> 403 ForbiddenCrossSite.
-        let mut forged = proxied.clone();
-        forged.insert(
-            http::header::SEC_WEBSOCKET_PROTOCOL,
-            http::header::HeaderValue::from_str(&format!(
-                "tofu.push.v1, tofu.origin-proof.{}",
-                "0".repeat(64)
-            ))
-            .unwrap(),
-        );
-        assert_eq!(
-            gate.authorize_push(&forged, loopback, "127.0.0.1:15000")
-                .await,
-            GateDecision::ForbiddenCrossSite
-        );
-
-        // 4. Explicit Sec-Fetch-Site: cross-site -> always 403 even with proof.
-        let mut cross_fetch = proxied.clone();
-        cross_fetch.insert(
-            "sec-fetch-site",
-            http::header::HeaderValue::from_static("cross-site"),
-        );
-        assert_eq!(
-            gate.authorize_push(&cross_fetch, loopback, "127.0.0.1:15000")
-                .await,
-            GateDecision::ForbiddenCrossSite
-        );
-    }
-
-    #[tokio::test]
-    async fn authorize_push_and_shell_enforce_scope_boundary() {
-        struct FixedContextValidator(AuthContext);
-        impl CredentialValidator for FixedContextValidator {
-            fn validate(&self, _token: &str) -> Result<Option<AuthContext>, AuthError> {
-                Ok(Some(self.0.clone()))
-            }
-        }
-        let make_gate = |scopes: &[&str]| {
-            let ctx = AuthContext {
-                key_id: "k-push".to_string(),
-                name: "push".to_string(),
-                scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
-                rate_limit_rpm: 0,
-                rate_limit_tpd: 0,
-                via_open_mode: false,
-                owner_user_id: Some(7),
-                account_user_id: "acct-7".to_string(),
-                tenant_id: None,
-            };
-            AuthGate::with_policy(
-                Arc::new(FixedContextValidator(ctx)),
-                AuthMode::Private,
-                false,
-            )
-        };
-        let loopback = SocketAddr::from(([127, 0, 0, 1], 51236));
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            http::header::AUTHORIZATION,
-            http::HeaderValue::from_static("Bearer tofu_live_push_scope_test"),
-        );
-
-        for denied in [&[][..], &["mobile:apk"][..], &["usage"][..]] {
-            let decision = make_gate(denied)
-                .authorize_push(&headers, loopback, "127.0.0.1:15000")
-                .await;
-            assert!(
-                matches!(decision, GateDecision::Forbidden { .. }),
-                "authorize_push must reject {denied:?} with Forbidden, got {decision:?}"
-            );
-        }
-        for allowed in [&["conversations"][..], &["admin"][..]] {
-            let decision = make_gate(allowed)
-                .authorize_push(&headers, loopback, "127.0.0.1:15000")
-                .await;
-            assert!(
-                matches!(decision, GateDecision::Allow(Some(_))),
-                "authorize_push must allow {allowed:?}, got {decision:?}"
-            );
-        }
-        for shell_denied in [&[][..], &["mobile:apk"][..]] {
-            let decision = make_gate(shell_denied)
-                .authorize(&headers, "GET", "/", None, loopback, "127.0.0.1:15000")
-                .await;
-            assert!(
-                matches!(decision, GateDecision::Forbidden { .. }),
-                "GET / must reject {shell_denied:?} with Forbidden, got {decision:?}"
-            );
-        }
-        let usage_shell = make_gate(&["usage"])
-            .authorize(&headers, "GET", "/", None, loopback, "127.0.0.1:15000")
-            .await;
-        assert!(matches!(usage_shell, GateDecision::Allow(Some(_))));
-    }
-}
+#[path = "storage_auth_store_tests.rs"]
+mod credential_store_tests;
 
 #[cfg(test)]
-mod real_storage_tests {
-    use super::*;
-    use serde_json::json;
-    use std::io::BufReader;
-    use std::net::TcpListener;
-    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-    use tofu_contracts::storage_protocol::{
-        derive_auth_token, read_frame_or_eof_with_admission, write_frame, Message, Response,
-    };
-
-    /// Minimal hermetic loopback `storage.v2` wire responder for end-to-end
-    /// `StorageAuth::from_connection_file` -> `StorageV2Client` -> `AuthGate` testing.
-    struct MockStorageV2Server {
-        addr: SocketAddr,
-        unavailable: Arc<AtomicBool>,
-        seen_hashes: Arc<Mutex<Vec<String>>>,
-        shutdown: Arc<AtomicBool>,
-        handle: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl MockStorageV2Server {
-        fn start(secret: &[u8], known_hash: String, known_row: Value) -> Self {
-            let expected_auth = derive_auth_token(secret).expect("valid storage secret");
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind storage.v2 listener");
-            let addr = listener.local_addr().expect("listener local_addr");
-            let unavailable = Arc::new(AtomicBool::new(false));
-            let seen_hashes = Arc::new(Mutex::new(Vec::new()));
-            let shutdown = Arc::new(AtomicBool::new(false));
-
-            let srv_unavailable = Arc::clone(&unavailable);
-            let srv_hashes = Arc::clone(&seen_hashes);
-            let srv_shutdown = Arc::clone(&shutdown);
-
-            let handle = std::thread::spawn(move || {
-                while !srv_shutdown.load(AtomicOrdering::Acquire) {
-                    let Ok((mut stream, _)) = listener.accept() else {
-                        break;
-                    };
-                    if srv_shutdown.load(AtomicOrdering::Acquire) {
-                        break;
-                    }
-                    let expected_auth = expected_auth;
-                    let known_hash = known_hash.clone();
-                    let known_row = known_row.clone();
-                    let unavailable = Arc::clone(&srv_unavailable);
-                    let seen_hashes = Arc::clone(&srv_hashes);
-                    let shutdown = Arc::clone(&srv_shutdown);
-
-                    std::thread::spawn(move || {
-                        let Ok(reader_stream) = stream.try_clone() else {
-                            return;
-                        };
-                        let mut reader = BufReader::new(reader_stream);
-                        let Ok(Some(Message::Hello(hello))) =
-                            read_frame_or_eof_with_admission(&mut reader, |_| Ok(()))
-                        else {
-                            return;
-                        };
-                        let schema_id = *hello.schema_ids.last().unwrap_or(&1);
-                        let hello_resp = if hello.auth_token == expected_auth {
-                            Message::Response(Response {
-                                correlation_id: hello.correlation_id,
-                                schema_id,
-                                payload: Vec::new(),
-                                status: 0,
-                                error_code: None,
-                                error_message: None,
-                                retryable: false,
-                            })
-                        } else {
-                            Message::Response(Response {
-                                correlation_id: hello.correlation_id,
-                                schema_id,
-                                payload: Vec::new(),
-                                status: 1,
-                                error_code: Some("authentication_failed".to_owned()),
-                                error_message: Some("invalid storage token".to_owned()),
-                                retryable: false,
-                            })
-                        };
-                        if write_frame(&mut stream, &hello_resp).is_err() {
-                            return;
-                        }
-                        if hello.auth_token != expected_auth {
-                            return;
-                        }
-
-                        while !shutdown.load(AtomicOrdering::Acquire) {
-                            let Ok(Some(Message::Request(req))) =
-                                read_frame_or_eof_with_admission(&mut reader, |_| Ok(()))
-                            else {
-                                break;
-                            };
-                            let response = if unavailable.load(AtomicOrdering::Acquire) {
-                                Response {
-                                    correlation_id: req.correlation_id,
-                                    schema_id: req.schema_id,
-                                    payload: Vec::new(),
-                                    status: 1,
-                                    error_code: Some("database_unavailable".to_owned()),
-                                    error_message: Some("storage authority unavailable".to_owned()),
-                                    retryable: false,
-                                }
-                            } else {
-                                match req.operation.as_str() {
-                                    "credential.validate" => {
-                                        let body: Value = serde_json::from_slice(&req.payload)
-                                            .unwrap_or(Value::Null);
-                                        let hash = body
-                                            .get("secret_hash")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or_default()
-                                            .to_owned();
-                                        seen_hashes.lock().unwrap().push(hash.clone());
-                                        let payload = if hash == known_hash {
-                                            serde_json::to_vec(&known_row).unwrap()
-                                        } else {
-                                            b"null".to_vec()
-                                        };
-                                        Response {
-                                            correlation_id: req.correlation_id,
-                                            schema_id: req.schema_id,
-                                            payload,
-                                            status: 0,
-                                            error_code: None,
-                                            error_message: None,
-                                            retryable: false,
-                                        }
-                                    }
-                                    "credential.touch" => Response {
-                                        correlation_id: req.correlation_id,
-                                        schema_id: req.schema_id,
-                                        payload: b"{}".to_vec(),
-                                        status: 0,
-                                        error_code: None,
-                                        error_message: None,
-                                        retryable: false,
-                                    },
-                                    other => Response {
-                                        correlation_id: req.correlation_id,
-                                        schema_id: req.schema_id,
-                                        payload: Vec::new(),
-                                        status: 1,
-                                        error_code: Some("unsupported_operation".to_owned()),
-                                        error_message: Some(format!("unexpected op: {other}")),
-                                        retryable: false,
-                                    },
-                                }
-                            };
-                            if write_frame(&mut stream, &Message::Response(response)).is_err() {
-                                break;
-                            }
-                        }
-                    });
-                }
-            });
-
-            Self {
-                addr,
-                unavailable,
-                seen_hashes,
-                shutdown,
-                handle: Some(handle),
-            }
-        }
-    }
-
-    impl Drop for MockStorageV2Server {
-        fn drop(&mut self) {
-            self.shutdown.store(true, AtomicOrdering::Release);
-            let _ = std::net::TcpStream::connect(self.addr);
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn real_storage_unknown_token_fails_closed() {
-        let secret = "tofu_storage_v2_hermetic_test_secret_0123456789abcdef";
-        let known_token = "tofu_live_valid_wire_token_1234";
-        let unknown_token = "tofu_live_this_token_does_not_exist";
-        let known_hash = sha256_hex(known_token);
-        let unknown_hash = sha256_hex(unknown_token);
-
-        let server = MockStorageV2Server::start(
-            secret.as_bytes(),
-            known_hash.clone(),
-            json!({
-                "id": "wire-key-1",
-                "name": "Wire Key",
-                "scopes": ["usage", "chat"],
-                "rate_limit_rpm": 0,
-                "rate_limit_tpd": 0,
-                "owner_user_id": 7,
-                "account_user_id": "acct-wire",
-                "tenant_id": null,
-            }),
-        );
-
-        let dir = tempfile::tempdir().expect("temp dir");
-        let conn_path = dir.path().join("storage.connection.json");
-        std::fs::write(
-            &conn_path,
-            json!({
-                "host": "127.0.0.1",
-                "port": server.addr.port(),
-                "owner_user_id": 7,
-                "backend": "tofudb",
-                "protocol": "storage.v2",
-                "token": secret,
-            })
-            .to_string(),
-        )
-        .expect("write connection file");
-
-        let auth = Arc::new(
-            StorageAuth::from_connection_file(&conn_path, 7)
-                .expect("hermetic storage.v2 connection"),
-        );
-        let gate = AuthGate::with_policy(
-            Arc::clone(&auth) as Arc<dyn CredentialValidator>,
-            AuthMode::Private,
-            false,
-        );
-        let loopback = SocketAddr::from(([127, 0, 0, 1], 50001));
-
-        // 1. Valid credential authenticates over real storage.v2 framing.
-        let mut valid_headers = HeaderMap::new();
-        valid_headers.insert(
-            http::header::AUTHORIZATION,
-            http::HeaderValue::from_str(&format!("Bearer {known_token}")).unwrap(),
-        );
-        match gate
-            .authorize(
-                &valid_headers,
-                "GET",
-                "/api/v4/usage",
-                None,
-                loopback,
-                "front",
-            )
-            .await
-        {
-            GateDecision::Allow(Some(ctx)) => {
-                assert_eq!(ctx.key_id, "wire-key-1");
-                assert_eq!(ctx.owner_user_id, Some(7));
-                assert_eq!(ctx.account_user_id, "acct-wire");
-            }
-            other => panic!("expected Allow for known wire token, got {other:?}"),
-        }
-
-        // 2. Unknown token fails closed with Ok(None) and 401 Unauthorized.
-        assert_eq!(
-            auth.validate(unknown_token).expect("unknown token query"),
-            None
-        );
-        let mut unknown_headers = HeaderMap::new();
-        unknown_headers.insert(
-            http::header::AUTHORIZATION,
-            http::HeaderValue::from_str(&format!("Bearer {unknown_token}")).unwrap(),
-        );
-        let decision = gate
-            .authorize(
-                &unknown_headers,
-                "GET",
-                "/api/v4/usage",
-                None,
-                loopback,
-                "front",
-            )
-            .await;
-        assert_eq!(decision, GateDecision::Unauthorized);
-        assert_eq!(decision.status(), http::StatusCode::UNAUTHORIZED);
-
-        // Verify the exact SHA-256 hashes (never raw tokens) crossed the wire.
-        let seen = server.seen_hashes.lock().unwrap().clone();
-        assert!(seen.contains(&known_hash), "expected known hash on wire");
-        assert!(
-            seen.contains(&unknown_hash),
-            "expected unknown hash on wire"
-        );
-
-        // 3. Storage-unavailable fails closed with Err(AuthError::Storage) and 503 Service Unavailable.
-        server.unavailable.store(true, AtomicOrdering::Release);
-        assert_eq!(
-            auth.validate(known_token),
-            Err(AuthError::Storage("database_unavailable".to_owned()))
-        );
-        let unavailable_decision = gate
-            .authorize(
-                &valid_headers,
-                "GET",
-                "/api/v4/usage",
-                None,
-                loopback,
-                "front",
-            )
-            .await;
-        assert_eq!(
-            unavailable_decision,
-            GateDecision::Unavailable {
-                code: "database_unavailable".to_owned(),
-            }
-        );
-        assert_eq!(
-            unavailable_decision.status(),
-            http::StatusCode::SERVICE_UNAVAILABLE
-        );
-    }
-
-    #[tokio::test]
-    async fn auth_gate_reloads_live_auth_json_without_restart() {
-        struct RejectAllValidator;
-        impl CredentialValidator for RejectAllValidator {
-            fn validate(&self, _token: &str) -> Result<Option<AuthContext>, AuthError> {
-                Ok(None)
-            }
-        }
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let auth_path = dir.path().join("auth.json");
-        std::fs::write(&auth_path, r#"{"mode":"open","since":1.0,"set_by":"test"}"#).unwrap();
-
-        let validator: Arc<dyn CredentialValidator> = Arc::new(RejectAllValidator);
-        let mut gate = AuthGate::new(validator);
-        gate.live_auth_path = Some(auth_path.clone());
-        let headers = HeaderMap::new();
-        let loopback = SocketAddr::from(([127, 0, 0, 1], 40000));
-
-        assert_eq!(gate.mode(), AuthMode::Open);
-        assert!(matches!(
-            gate.authorize(&headers, "GET", "/api/v4/usage", None, loopback, "127.0.0.1")
-                .await,
-            GateDecision::Allow(Some(ctx)) if ctx.via_open_mode
-        ));
-
-        // Simulate runtime `PUT /api/v4/auth/mode` switching to private without restart.
-        std::fs::write(
-            &auth_path,
-            r#"{"mode":"private","since":2.0,"set_by":"owner"}"#,
-        )
-        .unwrap();
-        assert_eq!(gate.mode(), AuthMode::Private);
-        assert_eq!(
-            gate.authorize(
-                &headers,
-                "GET",
-                "/api/v4/usage",
-                None,
-                loopback,
-                "127.0.0.1"
-            )
-            .await,
-            GateDecision::Unauthorized
-        );
-
-        // Switching back to open takes effect immediately too.
-        std::fs::write(
-            &auth_path,
-            r#"{"mode":"open","since":3.0,"set_by":"owner"}"#,
-        )
-        .unwrap();
-        assert_eq!(gate.mode(), AuthMode::Open);
-        assert!(matches!(
-            gate.authorize(&headers, "GET", "/api/v4/usage", None, loopback, "127.0.0.1")
-                .await,
-            GateDecision::Allow(Some(ctx)) if ctx.via_open_mode
-        ));
-    }
-}
+#[path = "storage_auth_real_tests.rs"]
+mod real_storage_tests;

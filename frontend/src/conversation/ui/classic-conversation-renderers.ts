@@ -15,6 +15,7 @@ import {
   renderPlanExecutionBlock,
 } from './renderers/plan-blocks';
 import { renderCompactionBlock } from './renderers/compaction-block';
+import { renderSessionBoundaryBlock } from './renderers/session-boundary-block';
 import {
   renderTextBlock,
   disposeRichMarkdown,
@@ -130,6 +131,8 @@ export function createClassicConversationRenderers(
         renderContextBlock(node, block, ports);
       } else if (block.kind === 'compaction') {
         renderCompactionBlock(node, block, ports);
+      } else if (block.kind === 'session-boundary') {
+        renderSessionBoundaryBlock(node, block, ports, context.lane);
       } else if (block.kind === 'rolled-back') {
         renderRolledBackBlock(node, block, ports);
       } else if (block.kind === 'image-generation') {

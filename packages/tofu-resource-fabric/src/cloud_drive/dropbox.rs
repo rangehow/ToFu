@@ -162,7 +162,7 @@ pub(super) async fn dropbox_read(
 ) -> Result<CloudDriveReadResult, CloudDriveError> {
     let tok = parse_bearer_token(config.secret.as_deref(), "Dropbox")?;
     let norm = normalize_remote_path(path).map_err(CloudDriveError::InvalidInput)?;
-    let arg = serde_json::to_string(&json!({ "path": norm })).unwrap_or_default();
+    let arg = dropbox_api_arg_json(&json!({ "path": norm }))?;
     let rep = transport
         .send(
             HttpRequest::post("https://content.dropboxapi.com/2/files/download")
@@ -206,13 +206,12 @@ pub(super) async fn dropbox_write(
 ) -> Result<CloudDriveWriteResult, CloudDriveError> {
     let tok = parse_bearer_token(config.secret.as_deref(), "Dropbox")?;
     let norm = normalize_remote_path(path).map_err(CloudDriveError::InvalidInput)?;
-    let arg = serde_json::to_string(&json!({
+    let arg = dropbox_api_arg_json(&json!({
         "path": norm,
         "mode": "overwrite",
         "autorename": false,
         "mute": false,
-    }))
-    .unwrap_or_default();
+    }))?;
     let rep = transport
         .send(
             HttpRequest::post("https://content.dropboxapi.com/2/files/upload")

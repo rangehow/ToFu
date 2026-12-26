@@ -98,6 +98,20 @@ impl CallbackChannel {
     }
 }
 
+struct WaitingGuard<'a> {
+    waiting: &'a Mutex<BTreeMap<u64, oneshot::Sender<Result<Value, CallError>>>>,
+    id: u64,
+}
+
+impl Drop for WaitingGuard<'_> {
+    fn drop(&mut self) {
+        self.waiting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.id);
+    }
+}
+
 #[async_trait]
 impl BindingCalls for CallbackChannel {
     async fn ask(&self, method: &str, params: Value) -> Result<Value, CallError> {
@@ -107,15 +121,15 @@ impl BindingCalls for CallbackChannel {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(id, sender);
+        let _guard = WaitingGuard {
+            waiting: &self.waiting,
+            id,
+        };
         if self
             .out
             .send(json!({"call": id, "method": method, "params": params}))
             .is_err()
         {
-            self.waiting
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&id);
             return Err(CallError::Transport("the binding closed".into()));
         }
         receiver
@@ -125,5 +139,28 @@ impl BindingCalls for CallbackChannel {
 
     fn supports_elicitation(&self) -> bool {
         self.elicitation_enabled.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_ask_removes_waiting_entry_on_drop() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let channel = CallbackChannel::new(tx);
+        {
+            let fut = channel.ask("slow.method", json!({}));
+            tokio::pin!(fut);
+            assert!(futures::poll!(&mut fut).is_pending());
+            let sent = rx.try_recv().expect("request emitted");
+            assert_eq!(sent["method"], "slow.method");
+            assert_eq!(channel.waiting.lock().unwrap().len(), 1);
+        }
+        assert!(
+            channel.waiting.lock().unwrap().is_empty(),
+            "dropping an in-flight ask future must clean up its waiting slot"
+        );
     }
 }

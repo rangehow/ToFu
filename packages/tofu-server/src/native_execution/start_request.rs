@@ -1,10 +1,290 @@
 use crate::execution_host::{Message, ReasoningBlock, Role, StartRequest, TaskIdentity, ToolCall};
 use http::StatusCode;
 use serde_json::{json, Map, Value};
+use tofu_core_rs::engine::fallback::AUTO_TURN_RETRY_MAX;
 use tofu_front_host::routes::execution::TaskExecutionFailure;
 
 use super::*;
 
+/// Internal marker stamped ONLY by public HTTP start parsing so downstream
+/// composition/port factories never grant server-trusted capabilities
+/// (`router_project`, role escalation, DAG settlement, provider URL overrides)
+/// to caller-submitted `/api/v4/tasks/start` payloads.
+pub(crate) const PUBLIC_HTTP_START_KEY: &str = "_publicHttpStart";
+
+/// Privileged internal keys that public HTTP `/api/v4/tasks/start` callers are
+/// strictly forbidden from injecting.
+const FORBIDDEN_PUBLIC_KEYS: &[&str] = &[
+    "headlessCheckpoint",
+    "headlessRoute",
+    "sessionRole",
+    "session_role",
+    "dagNodeId",
+    "dag_node_id",
+    "dagRevision",
+    "dag_revision",
+    "dagSpawnAttempt",
+    "dag_spawn_attempt",
+    "dagCoordinatorWake",
+    "dagLaneBranch",
+    "dagWorktreeBase",
+    "dagIsolation",
+    "workerReadOnly",
+    "writeScopes",
+    "readScopes",
+    "acceptanceChecks",
+    "worktreePath",
+    "worktree_path",
+    "isolatedWorktree",
+    "workerClaim",
+    "projectPath",
+    "project_path",
+    "desktopEnabled",
+    "desktop_enabled",
+];
+
+/// Privileged `provider.*` keys that public HTTP callers may never inject
+/// (SSRF baseUrl, credential apiKey, raw wire headers/tools).
+const FORBIDDEN_PUBLIC_PROVIDER_KEYS: &[&str] = &[
+    "baseUrl",
+    "base_url",
+    "apiKey",
+    "api_key",
+    "extraHeaders",
+    "extra_headers",
+    "wireModel",
+    "wire_model",
+    "tools",
+];
+
+/// Safe public `provider.*` subfields permitted in sanitized public HTTP context.
+const ALLOWED_PUBLIC_PROVIDER_KEYS: &[&str] = &[
+    "protocol",
+    "maxTokens",
+    "max_tokens",
+    "temperature",
+    "reasoning",
+    "providerId",
+    "provider_id",
+    "vendor",
+    "contextWindow",
+    "context_window",
+];
+
+/// Safe public top-level fields copied into `StartRequest.context` for
+/// `native-turn` HTTP starts (never raw `messages`, `prompt`, or internal keys).
+const ALLOWED_NATIVE_TURN_CONTEXT_KEYS: &[&str] = &[
+    "workspace",
+    "swarmAutoContinue",
+    "swarm_autocontinue",
+    "swarmId",
+    "swarm_id",
+    "swarmRunId",
+    "swarm_run_id",
+    "disabledTools",
+    "disabled_tools",
+    "searchEnabled",
+    "webSearchEnabled",
+    "resumed",
+    "frameId",
+    "frame_id",
+    "maxTokens",
+    "max_tokens",
+    "contextWindow",
+    "context_window",
+    "thinkingDepth",
+    "reasoning",
+    "preferredProviderId",
+    "providerId",
+    "provider_id",
+    "supportsVision",
+    "supports_vision",
+    "lang",
+];
+
+/// Safe public top-level fields copied into `StartRequest.context` for
+/// standalone deliverable HTTP starts (`longform-report`, `slides-deck`,
+/// `research`, `research-action`).
+const ALLOWED_DELIVERABLE_CONTEXT_KEYS: &[&str] = &[
+    "topic",
+    "direction",
+    "lang",
+    "creative_mode",
+    "action",
+    "logical_budget",
+    "confirm_external_writes",
+    "expected_revision",
+    "swarmAutoContinue",
+    "swarm_autocontinue",
+    "swarmId",
+    "swarm_id",
+    "swarmRunId",
+    "swarm_run_id",
+    "maxTokens",
+    "max_tokens",
+    "thinkingDepth",
+    "reasoning",
+    "preferredProviderId",
+    "providerId",
+    "provider_id",
+];
+
+fn reject_privileged_public_fields(obj: &Map<String, Value>) -> Result<(), TaskExecutionFailure> {
+    let paid_scope = tofu_core_rs::engine::storage_v2::PAID_CONTEXT;
+    if obj.contains_key("headlessCheckpoint") || obj.contains_key(paid_scope) {
+        return Err(invalid(
+            "headlessCheckpoint",
+            "Only the agent route can admit a headless task.",
+        ));
+    }
+    for key in obj.keys() {
+        if key.starts_with('_') || FORBIDDEN_PUBLIC_KEYS.contains(&key.as_str()) {
+            return Err(invalid(
+                key,
+                "Privileged internal execution fields cannot be supplied on public task start.",
+            ));
+        }
+    }
+    if let Some(provider_val) = obj.get("provider").filter(|v| !v.is_null()) {
+        let Some(provider_obj) = provider_val.as_object() else {
+            return Err(invalid("provider", "`provider` must be an object"));
+        };
+        for key in provider_obj.keys() {
+            if key.starts_with('_') || FORBIDDEN_PUBLIC_PROVIDER_KEYS.contains(&key.as_str()) {
+                return Err(invalid(
+                    &format!("provider.{key}"),
+                    "Provider endpoint/credential overrides cannot be supplied on public task start.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_public_provider(obj: &Map<String, Value>) -> Option<Value> {
+    let provider_obj = obj.get("provider").and_then(Value::as_object)?;
+    let mut sanitized = Map::new();
+    for &key in ALLOWED_PUBLIC_PROVIDER_KEYS {
+        if let Some(val) = provider_obj.get(key) {
+            if !val.is_null() {
+                sanitized.insert(key.to_owned(), val.clone());
+            }
+        }
+    }
+    (!sanitized.is_empty()).then_some(Value::Object(sanitized))
+}
+
+fn build_sanitized_public_context(
+    obj: &Map<String, Value>,
+    kind: &'static str,
+    allowed_keys: &[&str],
+) -> Map<String, Value> {
+    let mut context = Map::new();
+    context.insert("kind".to_owned(), json!(kind));
+    context.insert("taskKind".to_owned(), json!(kind));
+    context.insert(PUBLIC_HTTP_START_KEY.to_owned(), json!(true));
+    for &key in allowed_keys {
+        if let Some(val) = obj.get(key) {
+            if !val.is_null() {
+                context.insert(key.to_owned(), val.clone());
+            }
+        }
+    }
+    if let Some(provider) = sanitize_public_provider(obj) {
+        context.insert("provider".to_owned(), provider);
+    }
+    context
+}
+
+/// Trusted server-side parser used ONLY by `start_headless_client_task_impl`
+/// (never exposed to public `POST /api/v4/tasks/start`). Preserves the
+/// server-resolved provider/headless route and paid billing scope without
+/// cloning `messages` into `StartRequest.context`.
+pub(super) fn parse_headless_start_request(
+    owner_user_id: u64,
+    body: &Value,
+) -> Result<StartRequest, TaskExecutionFailure> {
+    let Some(obj) = body.as_object() else {
+        return Err(invalid("body", "start payload must be a JSON object"));
+    };
+    let field = |name: &str| -> Result<String, TaskExecutionFailure> {
+        obj.get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                TaskExecutionFailure::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Invalid execution request",
+                    format!("`{name}` is required and must be a non-empty string"),
+                )
+            })
+    };
+    let identity = TaskIdentity {
+        owner_user_id,
+        task_id: field("taskId")?,
+        conversation_id: field("conversationId")?,
+        turn_id: field("turnId")?,
+        attempt_id: field("attemptId")?,
+    };
+    let messages = parse_messages(body)?;
+    let content = obj
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let base_revision = obj.get("baseRevision").and_then(Value::as_u64).unwrap_or(0);
+    let fallback_model = obj
+        .get("fallbackModel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned);
+    let paid_scope = tofu_core_rs::engine::storage_v2::PAID_CONTEXT;
+    let has_paid = obj.contains_key(paid_scope);
+    let auto_turn_retry_max = if has_paid {
+        0
+    } else {
+        obj.get("autoTurnRetryMax")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(AUTO_TURN_RETRY_MAX)
+    };
+    let checkpoint = obj
+        .get("checkpoint")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| {
+            invalid(
+                "checkpoint",
+                "Expected the accepted headless task checkpoint.",
+            )
+        })?;
+    let mut context = Map::new();
+    context.insert("kind".to_owned(), json!("native-turn"));
+    context.insert("taskKind".to_owned(), json!("native-turn"));
+    context.insert("headlessCheckpoint".to_owned(), checkpoint.clone());
+    for key in ["provider", "headlessRoute", paid_scope, "workspace"] {
+        if let Some(val) = obj.get(key) {
+            if !val.is_null() {
+                context.insert(key.to_owned(), val.clone());
+            }
+        }
+    }
+    Ok(StartRequest {
+        identity,
+        model: field("model")?,
+        fallback_model,
+        auto_turn_retry_max,
+        messages,
+        content,
+        base_revision,
+        context: Value::Object(context),
+    })
+}
+
+#[cfg(test)]
 pub(super) fn to_start_request(
     owner_user_id: u64,
     body: &Value,
@@ -20,14 +300,7 @@ pub(super) fn parse_start_request(
     let Some(obj) = body.as_object() else {
         return Err(invalid("body", "start payload must be a JSON object"));
     };
-    if obj.contains_key("headlessCheckpoint")
-        || obj.contains_key(tofu_core_rs::engine::storage_v2::PAID_CONTEXT)
-    {
-        return Err(invalid(
-            "headlessCheckpoint",
-            "Only the agent route can admit a headless task.",
-        ));
-    }
+    reject_privileged_public_fields(obj)?;
     let kind_raw = match obj.get("kind") {
         None | Some(Value::Null) => "",
         Some(Value::String(text)) => text.trim(),
@@ -96,7 +369,8 @@ pub(super) fn parse_start_request(
             .get("autoTurnRetryMax")
             .and_then(Value::as_u64)
             .and_then(|value| u32::try_from(value).ok())
-            .unwrap_or(1);
+            .unwrap_or(AUTO_TURN_RETRY_MAX);
+        let context = build_sanitized_public_context(obj, kind, ALLOWED_NATIVE_TURN_CONTEXT_KEYS);
         return Ok((
             kind,
             StartRequest {
@@ -107,7 +381,7 @@ pub(super) fn parse_start_request(
                 messages,
                 content,
                 base_revision,
-                context: body.clone(),
+                context: Value::Object(context),
             },
         ));
     }
@@ -306,11 +580,9 @@ pub(super) fn parse_start_request(
         .get("autoTurnRetryMax")
         .and_then(Value::as_u64)
         .and_then(|value| u32::try_from(value).ok())
-        .unwrap_or(1);
+        .unwrap_or(AUTO_TURN_RETRY_MAX);
 
-    let mut context = obj.clone();
-    context.insert("kind".to_owned(), json!(kind));
-    context.insert("taskKind".to_owned(), json!(kind));
+    let mut context = build_sanitized_public_context(obj, kind, ALLOWED_DELIVERABLE_CONTEXT_KEYS);
     context.insert("deliverableMode".to_owned(), json!(kind));
     if let Some(mode) = &creative_mode {
         context.insert("creative_mode".to_owned(), json!(mode));

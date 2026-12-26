@@ -221,8 +221,16 @@ fn preserve_scoped_grants(
                     .with_field(format!("credentials.authorization.{SCOPED_GRANTS}")),
             );
         }
+        // Only record a credential-wide wire revocation when NO remaining
+        // sibling account on the same credential still holds `(creator, model, wire)`.
+        let remaining_wires: BTreeSet<(&str, &str, &str)> = new_keys
+            .iter()
+            .map(|(_, creator, model, wire)| (creator.as_str(), model.as_str(), wire.as_str()))
+            .collect();
         for (_, creator, model, wire) in old_keys.difference(&new_keys) {
-            removals.insert((cid.clone(), creator.clone(), model.clone(), wire.clone()));
+            if !remaining_wires.contains(&(creator.as_str(), model.as_str(), wire.as_str())) {
+                removals.insert((cid.clone(), creator.clone(), model.clone(), wire.clone()));
+            }
         }
     }
     Ok(removals)

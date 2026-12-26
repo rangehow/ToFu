@@ -34,13 +34,13 @@ const VALID_INITIATORS: &[&str] = &[
 
 /// Sniff a supported raster image MIME type from raw file magic bytes.
 pub fn sniff_image_mime_from_bytes(data: &[u8]) -> Option<&'static str> {
-    if data.len() >= 8 && data.starts_with(b"\x89PNG\r\n\x1a\n") {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some("image/png");
     }
-    if data.len() >= 3 && data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+    if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Some("image/jpeg");
     }
-    if data.len() >= 6 && (data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
         return Some("image/gif");
     }
     if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {

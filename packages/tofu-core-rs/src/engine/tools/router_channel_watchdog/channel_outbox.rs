@@ -19,6 +19,8 @@ pub(in crate::engine::tools) fn tool_channel_outbox(
         return refused;
     }
     let owner = cc.storage.owner_user_id;
+    let turn_ctx = resolve_channel_turn_context(cc);
+    let in_review = turn_ctx.authority == "third_party";
     if let Some(item_id) = args
         .get("item_id")
         .or_else(|| args.get("id"))
@@ -31,6 +33,23 @@ pub(in crate::engine::tools) fn tool_channel_outbox(
             Ok(row) if row.get("value").is_some_and(Value::is_object) => {
                 let item = &row["value"];
                 let thread = item["thread"].as_str().unwrap_or("");
+                if in_review {
+                    let cmd_chats = list_owner_command_chat_threads(cc);
+                    if let Err(err) = tofu_channels_router::channels::runtime::confine_review(
+                        "channel_outbox",
+                        &json!({}),
+                        &turn_ctx.review_threads,
+                        &cmd_chats,
+                        Some(thread),
+                    ) {
+                        return ToolRun::Finished {
+                            output:
+                                json!({"ok": false, "error": err.code(), "detail": err.message})
+                                    .to_string(),
+                            is_error: true,
+                        };
+                    }
+                }
                 let title = record_get(
                     cc.storage.client,
                     owner,
@@ -70,6 +89,33 @@ pub(in crate::engine::tools) fn tool_channel_outbox(
         },
         None => None,
     };
+    if in_review {
+        let Some(ref t) = thread_filter else {
+            return ToolRun::Finished {
+                output: json!({
+                    "ok": false,
+                    "error": "outside_review",
+                    "detail": "Unfiltered channel_outbox listings are not permitted during third-party channel review; specify a reviewed thread or item_id.",
+                })
+                .to_string(),
+                is_error: true,
+            };
+        };
+        let cmd_chats = list_owner_command_chat_threads(cc);
+        if let Err(err) = tofu_channels_router::channels::runtime::confine_review(
+            "channel_outbox",
+            &json!({"thread": t}),
+            &turn_ctx.review_threads,
+            &cmd_chats,
+            None,
+        ) {
+            return ToolRun::Finished {
+                output: json!({"ok": false, "error": err.code(), "detail": err.message})
+                    .to_string(),
+                is_error: true,
+            };
+        }
+    }
     let state_filter = args
         .get("state")
         .or_else(|| args.get("status"))
@@ -203,6 +249,41 @@ pub(in crate::engine::tools) fn tool_channel_outbox_approve(
         .and_then(Value::as_str)
         .unwrap_or("approve")
         .trim();
+    if !matches!(decision, "approve" | "discard" | "cancel") {
+        return ToolRun::Finished {
+            output: format!(
+                "Error: invalid decision {decision:?}; expected `approve` or `discard`"
+            ),
+            is_error: true,
+        };
+    }
+
+    // Block LLM self-approval / self-discard: require a genuine human owner Turn
+    // (or active human steer) that explicitly names this draft's approval code.
+    let turn_ctx = resolve_channel_turn_context(cc);
+    let Some(owner_turn_id) = turn_ctx.owner_turn_id.as_deref() else {
+        let code = tofu_channels_router::channels::model::approval_code(item_id);
+        return ToolRun::Finished {
+            output: json!({
+                "ok": false,
+                "error": "approval_code_required",
+                "detail": format!(
+                    "Outbox decisions require a genuine human owner Turn naming approval code {code}; autonomous or synthetic turns may not decide drafts."
+                ),
+            })
+            .to_string(),
+            is_error: true,
+        };
+    };
+    if let Err(err) = tofu_channels_router::channels::delivery::require_owner_named(
+        &turn_ctx.owner_texts,
+        item_id,
+    ) {
+        return ToolRun::Finished {
+            output: json!({"ok": false, "error": err.code(), "detail": err.message}).to_string(),
+            is_error: true,
+        };
+    }
 
     let outbox_key = format!("u{owner}/outbox/{item_id}");
 
@@ -303,8 +384,8 @@ pub(in crate::engine::tools) fn tool_channel_outbox_approve(
                     &item,
                     i64::try_from(now_ms).unwrap_or(0),
                     i64::try_from(next_seq).unwrap_or(0),
-                    "global_router_tool",
-                    "",
+                    "owner_message",
+                    owner_turn_id,
                 ) {
                     Ok(Some(rec)) => Value::Object(rec),
                     Ok(None) => item.clone(),
@@ -393,8 +474,8 @@ pub(in crate::engine::tools) fn tool_channel_outbox_approve(
             let transitioned = match tofu_channels_router::channels::outbox::transition_discard(
                 item,
                 i64::try_from(now_ms).unwrap_or(0),
-                "global_router_tool",
-                "",
+                "owner_message",
+                owner_turn_id,
             ) {
                 Ok(v) => v,
                 Err(err) => {

@@ -110,8 +110,18 @@ pub fn parse_webdav_multistatus(
             .map(|u| u.path().to_owned())
             .unwrap_or_else(|_| href_raw.clone());
         let decoded = percent_decode_utf8(&href_path);
-        let rel = if !base_path.is_empty() && decoded.starts_with(base_path) {
-            &decoded[base_path.len()..]
+        let rel = if !base_path.is_empty() {
+            if decoded == base_path {
+                "/"
+            } else if let Some(rest) = decoded.strip_prefix(base_path) {
+                if rest.starts_with('/') {
+                    rest
+                } else {
+                    decoded.as_str()
+                }
+            } else {
+                decoded.as_str()
+            }
         } else {
             decoded.as_str()
         };

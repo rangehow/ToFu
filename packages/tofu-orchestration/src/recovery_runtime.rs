@@ -654,11 +654,14 @@ pub fn plan_continuation_resolution(
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
     let expired = expires_at != 0.0 && now_ts >= expires_at;
+    if expired && !answer.is_null() {
+        return json!({"action": "return", "value": false, "expired": true});
+    }
     let name = request
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or("Human");
-    if mode == "input" {
+    if !expired && mode == "input" {
         let ans_str = answer.as_str().unwrap_or("");
         if !context.is_empty() {
             context.push_str("\n\n");
@@ -675,7 +678,15 @@ pub fn plan_continuation_resolution(
     } else {
         "rejected"
     };
-    human_wait_completion(request, answer, claim_hex, &context, aborted, resolution)
+    let effective_answer = if expired { &Value::Null } else { answer };
+    human_wait_completion(
+        request,
+        effective_answer,
+        claim_hex,
+        &context,
+        aborted,
+        resolution,
+    )
 }
 
 pub fn plan_cancel_human_wait(request: &Value, claim_hex: &str) -> Option<Value> {

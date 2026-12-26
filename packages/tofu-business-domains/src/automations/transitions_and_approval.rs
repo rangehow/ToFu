@@ -266,13 +266,15 @@ pub fn prepare_approval_op(payload: &Value) -> RpcResult<Value> {
 
     let mut result = run.clone();
     let req_digest = compute_approval_request_digest(req)?;
+    let arg_digest = canon_digest(&parsed_args)?;
+    let act_digest = canon_digest(&parsed_action)?;
     let approval_doc = json!({
         "requestId": request_id,
         "requestDigest": req_digest,
         "actorSubjectId": actor_subject_id,
         "approvedAt": now_s,
-        "argumentsDigest": sha256_hex(args_json_str.as_bytes()),
-        "actionDigest": sha256_hex(action_json_str.as_bytes()),
+        "argumentsDigest": arg_digest,
+        "actionDigest": act_digest,
         "effectKey": state.get("effectKey").cloned().unwrap_or(Value::Null),
     });
     let step_mut = step_state_mut(&mut result, step_id)

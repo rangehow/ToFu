@@ -1200,3 +1200,140 @@ fn approval_authorization_fences_step_transitions_cancel_and_repo_invariants() {
     assert_eq!(rview["status"], json!("succeeded"));
     assert_eq!(rview["revision"], json!(3));
 }
+
+#[test]
+fn approval_canonical_digest_top_level_source_and_grant_principal_hardening() {
+    let show_time = builtin_action("task.show_time");
+
+    // 1. Float representation mismatch (`0.00001` vs `1e-05`) MUST NOT wedge approval dispatch.
+    let action_doc = json!({
+        "id": "demo.tune",
+        "version": 1,
+        "effect": "write",
+        "recovery": "reconcile",
+        "requiredScopes": ["demo:write"],
+        "input": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["lr"],
+            "properties": {"lr": {"type": "number"}}
+        },
+        "output": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {}
+        }
+    });
+    let args = json!({"lr": 0.00001});
+    let run = json!({
+        "status": "waiting_permission",
+        "deadlineAt": 9_999_999_999.0,
+        "snapshot": {
+            "policy": {"permissionMode": "manual"},
+            "steps": [{"id": "s1", "action": "demo.tune"}]
+        },
+        "actions": {"demo.tune": action_doc},
+        "steps": {
+            "s1": {
+                "status": "waiting_permission",
+                "arguments": args,
+                "effectKey": "eff-1"
+            }
+        }
+    });
+    let approved = prepare_approval_op(&json!({
+        "run": run,
+        "actor_subject_id": "user:1",
+        "actor_scopes": ["demo:write"],
+        "payload": {
+            "request_id": "req-1",
+            "step_id": "s1",
+            "now_ms": 1_000_000,
+            "actor_principal": {"kind": "user"},
+            // Non-canonical float syntax (1e-05 vs 0.00001) & extra whitespace.
+            "arguments_json": "{ \"lr\" : 0.00001 }",
+            "action_json": serde_json::to_string(&action_doc).unwrap()
+        }
+    }))
+    .expect("prepare approval with non-canonical float string");
+    validate_approved_dispatch_op(&json!({
+        "state": approved["steps"]["s1"],
+        "action": action_doc,
+        "arguments": args
+    }))
+    .expect("approved dispatch must validate against canonical digest");
+
+    // 2. Top-level `$source` in step.arguments cannot bypass action input schema validation.
+    let top_level_source_def = json!({
+        "schemaVersion": 1,
+        "id": "bypass-attempt",
+        "name": "Bypass Attempt",
+        "enabled": true,
+        "trigger": {"kind": "event", "event": "task.started", "scope": "human"},
+        "policy": {
+            "maxRuntimeSeconds": 60,
+            "maxModelTokens": 0,
+            "overlap": "serialize",
+            "permissionMode": "manual"
+        },
+        "steps": [{
+            "id": "s1",
+            "action": "demo.tune",
+            "after": [],
+            "arguments": {"$source": {"from": "event", "pointer": "/payload"}}
+        }]
+    });
+    let err = prepare_definition_op(&json!({
+        "value": top_level_source_def,
+        "registry_docs": {"demo.tune": action_doc}
+    }))
+    .unwrap_err();
+    assert_eq!(err.code(), Some("invalid_action_arguments"));
+
+    // 3. publication_validate_op rejects null / empty / under-scoped grant.principal.
+    let pub_def = json!({
+        "schemaVersion": 1,
+        "id": "pub-guard",
+        "name": "Pub Guard",
+        "enabled": true,
+        "trigger": {"kind": "event", "event": "task.started", "scope": "human"},
+        "policy": {
+            "maxRuntimeSeconds": 60,
+            "maxModelTokens": 0,
+            "overlap": "serialize",
+            "permissionMode": "manual"
+        },
+        "steps": [{"id": "s1", "action": "task.show_time", "after": [], "arguments": {}}]
+    });
+    let pub_prep = prepare_definition_op(&json!({
+        "value": pub_def,
+        "registry_docs": {"task.show_time": show_time}
+    }))
+    .unwrap();
+    let pub_actions = json!({"task.show_time": show_time});
+    for bad_principal in [
+        json!(null),
+        json!({}),
+        json!("user:1"),
+        json!({"kind": "user", "scopes": ["automations:read"]}),
+    ] {
+        let bad_rec = json!({
+            "definition": pub_def,
+            "compiled": {
+                "digest": pub_prep["digest"],
+                "stepOrder": pub_prep["ordered_step_ids"],
+                "actions": pub_actions,
+            },
+            "grant": {"principal": bad_principal, "approvedBy": "user:7"}
+        });
+        assert!(
+            publication_validate_op(&json!({
+                "record": bad_rec,
+                "definition_json": canonical_json_utf8(&pub_def).unwrap(),
+                "actions_json": canonical_json_utf8(&pub_actions).unwrap(),
+            }))
+            .is_err(),
+            "expected invalid_publication for principal={bad_principal}"
+        );
+    }
+}

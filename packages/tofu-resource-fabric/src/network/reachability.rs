@@ -146,7 +146,11 @@ impl NetworkObservation {
     }
 
     pub fn is_expired(&self, now: f64) -> bool {
-        now > self.observed_at + self.ttl_seconds
+        if !now.is_finite() || !self.observed_at.is_finite() || !self.ttl_seconds.is_finite() {
+            return true;
+        }
+        let expires_at = self.observed_at + self.ttl_seconds;
+        !expires_at.is_finite() || now > expires_at
     }
 
     /// Evaluate the effective state at `now` and node liveness.
@@ -180,6 +184,12 @@ pub fn should_replace(
     incoming: &NetworkObservation,
     now: f64,
 ) -> bool {
+    if !now.is_finite() || !incoming.observed_at.is_finite() || !incoming.ttl_seconds.is_finite() {
+        return false;
+    }
+    if !current.observed_at.is_finite() || !current.ttl_seconds.is_finite() {
+        return true;
+    }
     let current_expired = current.is_expired(now);
     let incoming_expired = incoming.is_expired(now);
     if incoming_expired && !current_expired {
@@ -196,7 +206,7 @@ pub fn should_replace(
             incoming.observed_at > current.observed_at && incoming.revision > current.revision
         }
         (EvidenceSource::Probe, EvidenceSource::RealRequest) => {
-            incoming.observed_at >= current.observed_at || incoming.revision >= current.revision
+            incoming.observed_at >= current.observed_at
         }
         _ => {
             incoming.observed_at > current.observed_at
@@ -409,5 +419,38 @@ mod tests {
             ),
             ReachabilityState::Unavailable
         );
+    }
+
+    #[test]
+    fn nan_timestamps_fail_closed_and_stale_real_request_does_not_overwrite_newer_probe() {
+        let newer_probe = obs(
+            "overseas-b",
+            "registered:github",
+            ReachabilityState::Unavailable,
+            EvidenceSource::Probe,
+            1020.0,
+            300.0,
+            1,
+        );
+        let older_real_higher_rev = obs(
+            "overseas-b",
+            "registered:github",
+            ReachabilityState::Reachable,
+            EvidenceSource::RealRequest,
+            1000.0,
+            300.0,
+            99,
+        );
+        assert!(newer_probe.is_expired(f64::NAN));
+        assert!(!should_replace(
+            &newer_probe,
+            &older_real_higher_rev,
+            f64::NAN
+        ));
+        assert!(!should_replace(
+            &newer_probe,
+            &older_real_higher_rev,
+            1025.0
+        ));
     }
 }

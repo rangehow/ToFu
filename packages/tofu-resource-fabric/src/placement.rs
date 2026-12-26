@@ -504,6 +504,13 @@ fn evaluate<'a>(
     if !node.is_reachable() {
         return Err("node has no usable access path".into());
     }
+    if !resource.health.is_usable() {
+        return Err(format!(
+            "resource {} is {}",
+            resource.id,
+            health_word(resource.health)
+        ));
+    }
     let missing_labels: Vec<&str> = request
         .required_labels
         .iter()
@@ -514,10 +521,27 @@ fn evaluate<'a>(
         return Err(format!("missing labels: {}", missing_labels.join(", ")));
     }
 
+    let requires_writable_binding = matches!(
+        request.operation,
+        OperationKind::Write | OperationKind::Execute
+    ) || required.iter().any(|cap| {
+        matches!(
+            cap.as_str(),
+            crate::capability::WORKSPACE_WRITE
+                | crate::capability::WORKSPACE_EXEC
+                | crate::capability::WORKSPACE_TEST
+        )
+    });
+
+    let mut binding_read_only_reason: Option<String> = None;
     let caps = match (&resource.kind, &request.path, &request.workspace_id) {
         (ResourceKind::Workspace, Some(path), Some(workspace_id)) => {
             let located = crate::workspace::locate(index.inventory(), workspace_id, path)
                 .map_err(|error| format!("{} ({})", error.message, error.code))?;
+            if requires_writable_binding && located.read_only {
+                binding_read_only_reason =
+                    Some(format!("workspace binding {} is read-only", located.alias));
+            }
             let relative = if located.resource == resource.id {
                 located.relative
             } else {
@@ -541,10 +565,24 @@ fn evaluate<'a>(
                 .usable_capabilities_for_path_on_node(node, resource, &relative, now)
                 .map_err(|error| error.message)?
         }
-        _ => match precomputed_usable {
-            Some(usable) => usable,
-            None => index.usable_capabilities_on_node(node, resource, now),
-        },
+        _ => {
+            if requires_writable_binding && resource.kind == ResourceKind::Workspace {
+                let binding_read_only = workspace.is_some_and(|ws| {
+                    ws.bindings.iter().any(|b| {
+                        b.resource_id == resource.id
+                            && b.mode == crate::workspace::WorkspaceMode::ReadOnly
+                    })
+                });
+                if binding_read_only || resource.is_read_only() {
+                    binding_read_only_reason =
+                        Some(format!("workspace resource {} is read-only", resource.id));
+                }
+            }
+            match precomputed_usable {
+                Some(usable) => usable,
+                None => index.usable_capabilities_on_node(node, resource, now),
+            }
+        }
     };
     let missing: Vec<String> = required
         .iter()
@@ -553,6 +591,9 @@ fn evaluate<'a>(
         .collect();
     if !missing.is_empty() {
         return Err(format!("missing capabilities: {}", missing.join(", ")));
+    }
+    if let Some(reason) = binding_read_only_reason {
+        return Err(reason);
     }
 
     // One transport must carry the whole step.

@@ -1142,20 +1142,3 @@ pub(in crate::engine::tools) struct LandFailure {
     pub(in crate::engine::tools) branch_tip: Option<String>,
     pub(in crate::engine::tools) base: Option<String>,
 }
-
-/// True when a canonical checkout landing refusal/error is caused by dirty
-/// local edits, target checkout write denial, stale CLI pin, or checkout lock
-/// contention — conditions where Layer 1 zero-mutation integration-ref landing
-/// succeeds cleanly without touching human working files.
-pub(in crate::engine::tools) fn should_fallback_to_integration_ref(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("local edits overlap")
-        || lower.contains("cannot-write-target-checkout")
-        || lower.contains("cannot_write_target_checkout")
-        || lower.contains("tool-stale")
-        || lower.contains("an interrupted landing is pending")
-        || lower.contains("has local edits")
-        || lower.contains("acquired local edits")
-        || lower.contains("workspace busy")
-        || lower.contains("landing changes a file into a directory")
-}

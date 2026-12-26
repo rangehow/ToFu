@@ -82,7 +82,6 @@ pub mod write_lease_arbiter;
 
 pub use error::{ProjectError, ProjectResult};
 
-#[cfg(test)]
 pub(crate) mod tempdir_guard {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -120,7 +119,7 @@ pub(crate) mod tempdir_guard {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(test, unix))]
     #[test]
     fn new_creates_private_0700_directory() {
         let guard = TempDirGuard::new("tofu-tdg-mode-").expect("create tempdir");

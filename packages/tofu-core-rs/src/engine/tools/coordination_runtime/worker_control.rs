@@ -1750,53 +1750,26 @@ pub(in crate::engine::tools) fn tool_review_project_work(
                 );
             }
             let worktree_cleanup = if !proj_for_cleanup.is_empty() && !workspace_str.is_empty() {
-                if landed && landed_tier == Some("integration_ref") {
-                    // Safely reclaim clean worktree once commit is verified on the integration ref;
-                    // keep branch until canonical HEAD catches up.
-                    let merged_into_int = integration_ref.as_deref().is_some_and(|int_ref| {
-                        git_output(
-                            Path::new(&workspace_str),
-                            &["rev-parse", "--verify", "HEAD^{commit}"],
-                        )
-                        .ok()
-                        .is_some_and(|wt_head| {
-                            git_is_ancestor(Path::new(&proj_for_cleanup), &wt_head, int_ref)
-                                .unwrap_or(false)
-                        })
-                    });
-                    if merged_into_int {
-                        cleanup_managed_worker_worktree(
-                            Path::new(&proj_for_cleanup),
-                            Path::new(&workspace_str),
-                            branch_for_cleanup.as_deref(),
-                            false,
-                            false,
-                        )
-                    } else {
-                        Value::Null
-                    }
+                let is_already_merged = already_merged
+                    || (!land
+                        && dirty_in_worktree.is_empty()
+                        && matches!(
+                            worker_worktree_is_merged_into_head(
+                                Path::new(&proj_for_cleanup),
+                                Path::new(&workspace_str),
+                                branch_for_cleanup.as_deref(),
+                            ),
+                            Ok(true)
+                        ));
+                if landed || is_already_merged {
+                    cleanup_settled_worker_worktree_if_merged(
+                        Path::new(&proj_for_cleanup),
+                        Path::new(&workspace_str),
+                        branch_for_cleanup.as_deref(),
+                        true,
+                    )
                 } else {
-                    let is_already_merged = already_merged
-                        || (!land
-                            && dirty_in_worktree.is_empty()
-                            && matches!(
-                                worker_worktree_is_merged_into_head(
-                                    Path::new(&proj_for_cleanup),
-                                    Path::new(&workspace_str),
-                                    branch_for_cleanup.as_deref(),
-                                ),
-                                Ok(true)
-                            ));
-                    if landed || is_already_merged {
-                        cleanup_settled_worker_worktree_if_merged(
-                            Path::new(&proj_for_cleanup),
-                            Path::new(&workspace_str),
-                            branch_for_cleanup.as_deref(),
-                            true,
-                        )
-                    } else {
-                        Value::Null
-                    }
+                    Value::Null
                 }
             } else {
                 Value::Null

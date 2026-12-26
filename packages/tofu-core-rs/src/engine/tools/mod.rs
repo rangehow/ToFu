@@ -3013,15 +3013,19 @@ impl ProductionToolPort {
                             reason: "integration_checkpoint accepts an optional note".into(),
                         };
                     }
-                    let Some(owner) = i64::try_from(self.owner_user_id).ok()
+                    let Some(_owner) = i64::try_from(self.owner_user_id).ok()
                         .filter(|owner| *owner > 0 && self.storage_client.is_some())
                     else {
                         return ToolRun::RefusedBeforeEntry {
                             reason: "integration_checkpoint requires an owned conversation".into(),
                         };
                     };
-                    match tofu_project::git_landing_engine::queue::LandingQueue::checkpoint(
-                        &self.workspace, &self.conversation_id, owner, std::env::vars().collect(),
+                    let env: HashMap<String, String> = std::env::vars().collect();
+                    match tofu_project::git_landing_engine::verify_worktree_checkpoint(
+                        &self.workspace,
+                        &self.conversation_id,
+                        None,
+                        &env,
                     ) {
                         Ok(mut receipt) => {
                             if let Some(note) = args.get("note") {
@@ -3043,7 +3047,7 @@ impl ProductionToolPort {
                             reason: "integration_submit requires a non-empty 'summary'".into(),
                         };
                     };
-                    let Some(owner) = i64::try_from(self.owner_user_id).ok()
+                    let Some(_owner) = i64::try_from(self.owner_user_id).ok()
                         .filter(|owner| *owner > 0 && self.storage_client.is_some())
                     else {
                         return ToolRun::RefusedBeforeEntry {
@@ -3051,33 +3055,17 @@ impl ProductionToolPort {
                         };
                     };
                     let env: HashMap<String, String> = std::env::vars().collect();
-                    let outcome = if let Some(explicit_branch) = args
+                    let explicit_branch = args
                         .get("branch")
                         .and_then(Value::as_str)
                         .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        tofu_project::git_landing_engine::queue::LandingQueue::open(
-                            &self.workspace,
-                            env,
-                        )
-                        .and_then(|queue| {
-                            let mut record =
-                                queue.submit(explicit_branch, &self.conversation_id, owner)?;
-                            // This path only enqueues: nothing here drives the
-                            // queue, so the receipt names who would.
-                            queue.annotate_submission(&mut record)?;
-                            Ok(record)
-                        })
-                    } else {
-                        tofu_project::git_landing_engine::queue::LandingQueue::checkpoint(
-                            &self.workspace,
-                            &self.conversation_id,
-                            owner,
-                            env,
-                        )
-                    };
-                    match outcome {
+                        .filter(|s| !s.is_empty());
+                    match tofu_project::git_landing_engine::verify_worktree_checkpoint(
+                        &self.workspace,
+                        &self.conversation_id,
+                        explicit_branch,
+                        &env,
+                    ) {
                         Ok(mut receipt) => {
                             receipt["summary"] = json!(summary);
                             receipt["submitted"] = json!(true);

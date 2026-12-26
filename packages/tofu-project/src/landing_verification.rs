@@ -6,48 +6,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::error::{ProjectError, ProjectResult};
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> ProjectResult<Self> {
-        let base = std::env::temp_dir();
-        let pid = std::process::id();
-        for _ in 0..64 {
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate = base.join(format!("{prefix}{pid}-{seq}"));
-            match fs::create_dir(&candidate) {
-                Ok(()) => return Ok(Self(candidate)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(ProjectError::os(format!(
-                        "failed to create temp dir {}: {e}",
-                        candidate.display()
-                    )));
-                }
-            }
-        }
-        Err(ProjectError::os("failed to allocate temp dir"))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::tempdir_guard::TempDirGuard;
 
 struct CmdOut {
     code: i32,

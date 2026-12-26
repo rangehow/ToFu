@@ -26,8 +26,10 @@
 //! demonstrably moved on since the build. Everywhere else the literal scan is
 //! the proof, and it names the missing fix instead of saying "stale".
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
@@ -37,6 +39,12 @@ pub mod source_identity;
 
 /// Exact command that replaces a stale binary with one built from this source.
 pub const REBUILD: &str = "cargo build --locked --release -p tofu-project --bin tofu-project-cli";
+
+/// Space-separated `// landing-fix:` literals present in this crate's source at
+/// compile time. Embedded verbatim in `.rodata` so LLVM `--release` optimizations
+/// (such as splitting 12-byte strings like `recordsKnown` into `movabs`
+/// immediates) can never cause false-positive `tool-stale` refusals.
+pub const COMPILED_LANDING_FIXES: &str = env!("TOFU_PROJECT_COMPILED_LANDING_FIXES");
 
 /// Prefix of a landing-fix declaration in this crate's source.
 pub const MARKER: &str = "// landing-fix:";
@@ -253,17 +261,59 @@ fn short(fingerprint: &str) -> &str {
     fingerprint.get(..12).unwrap_or(fingerprint)
 }
 
-fn checked_fixes(own: &[u8], markers: &[FixMarker]) -> Vec<Value> {
-    markers
+/// Process-lifetime cache of `// landing-fix:` literal occurrence counts in
+/// this process's own executable bytes. A running binary's executable image is
+/// immutable for the lifetime of the process, so caching per-literal counts
+/// avoids repeatedly reading multi-hundred-MiB `tofu-engine`/`tofu-server`
+/// binaries on every landing while retaining zero binary payload in memory.
+static OWN_BINARY_LITERAL_COUNTS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+
+fn checked_fixes_cached(markers: &[FixMarker]) -> io::Result<Vec<Value>> {
+    // Keep `COMPILED_LANDING_FIXES` live in `.rodata` for both self-checks and
+    // external scanners running against `--release` binaries.
+    let compiled = std::hint::black_box(COMPILED_LANDING_FIXES);
+    let cache = OWN_BINARY_LITERAL_COUNTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let missing_literals: Vec<&str> = {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        markers
+            .iter()
+            .filter(|m| !guard.contains_key(&m.literal))
+            .map(|m| m.literal.as_str())
+            .collect()
+    };
+    if !missing_literals.is_empty() {
+        let own = own_binary_bytes()?;
+        let computed: Vec<(String, usize)> = missing_literals
+            .into_iter()
+            .map(|lit| {
+                let raw = occurrences(&own, lit.as_bytes());
+                let count = if raw > 0 {
+                    raw
+                } else if compiled.split_whitespace().any(|tok| tok == lit) {
+                    1
+                } else {
+                    0
+                };
+                (lit.to_owned(), count)
+            })
+            .collect();
+        drop(own);
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        for (lit, count) in computed {
+            guard.insert(lit, count);
+        }
+    }
+    let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(markers
         .iter()
         .map(|marker| {
             json!({
                 "fix": marker.fix,
                 "literal": marker.literal,
-                "occurrencesInBinary": occurrences(own, marker.literal.as_bytes()),
+                "occurrencesInBinary": guard.get(&marker.literal).copied().unwrap_or(0),
             })
         })
-        .collect()
+        .collect())
 }
 
 fn missing(checked: &[Value]) -> Vec<Value> {
@@ -335,11 +385,10 @@ fn verify_inner(
             "rebuild": REBUILD,
         }));
     }
-    let own = own_binary_bytes();
     // A generation match is proof on its own; counts are reported either way so
     // `landing-source-pin` shows what the binary carries without grepping.
-    let checked = match &own {
-        Ok(bytes) => checked_fixes(bytes, &declared),
+    let checked = match checked_fixes_cached(&declared) {
+        Ok(counts) => counts,
         Err(_) if current => Vec::new(),
         Err(error) => {
             return Err(ProjectError::tool_stale(
@@ -353,8 +402,19 @@ fn verify_inner(
         .filter(|fix| fix["occurrencesInBinary"] != 0)
         .count();
     let summary = format!("checked {found}/{} landing fixes", checked.len());
+    let missing = missing(&checked);
+    let named = named(&missing);
+    let status = if current {
+        "current"
+    } else if !missing.is_empty() {
+        "stale"
+    } else if built_here {
+        "current-markers"
+    } else {
+        "built-from-another-checkout"
+    };
     let mut report = json!({
-        "status": if current { "current" } else { "built-from-another-checkout" },
+        "status": status,
         "checkout": checkout.display().to_string(),
         "embeddedSourceFingerprint": pin.fingerprint,
         "checkoutSourceFingerprint": fingerprint,
@@ -365,32 +425,28 @@ fn verify_inner(
     if current {
         return Ok(report);
     }
-    let missing = missing(&checked);
-    let named = named(&missing);
     report["missing"] = json!(missing);
-    if built_here {
-        report["status"] = json!("stale");
-        return Err(ProjectError::tool_stale(
+    // Refuse ONLY when a declared `// landing-fix:` marker is actually absent
+    // from this binary. Unrelated edits (comments, tests, or other modules in
+    // `packages/tofu-project`) must never falsely wedge in-process `tofu-engine`
+    // or `tofu-project-cli` landings once every declared fix is compiled in.
+    if !missing.is_empty() {
+        let context = if built_here {
             format!(
                 "this binary was built from {} (source {} but that source is now {}); {summary}{}",
                 crate_dir.display(),
                 short(pin.fingerprint()),
                 short(&fingerprint),
                 suffix(&named),
-            ),
-            details(&report),
-        ));
-    }
-    if !missing.is_empty() {
-        report["status"] = json!("stale");
-        return Err(ProjectError::tool_stale(
+            )
+        } else {
             format!(
                 "the checkout at {} declares landing fixes this binary does not contain; {summary}{}",
                 checkout.display(),
                 suffix(&named),
-            ),
-            details(&report),
-        ));
+            )
+        };
+        return Err(ProjectError::tool_stale(context, details(&report)));
     }
     Ok(report)
 }

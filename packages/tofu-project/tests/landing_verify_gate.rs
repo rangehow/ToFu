@@ -256,7 +256,7 @@ fn delivery_harness_exports_base_sha_for_verify_cmd() {
 }
 
 #[test]
-fn publication_land_rejects_failing_verify_cmd_without_mutating_main_or_checkout() {
+fn publication_land_is_fast_by_default_and_rejects_failing_verify_cmd_when_opted_in() {
     let tmp = TestDir::new("land-reject");
     let verify_script = tmp.path().join("verify.sh");
     write_exec(
@@ -278,7 +278,18 @@ fn publication_land_rejects_failing_verify_cmd_without_mutating_main_or_checkout
     create_branch(&main_dir, "broken", "a.txt", "BROKEN\n", "introduce bug");
 
     let env = base_env();
-    let receipt = publication::land(&main_dir, "broken", &env).expect("land returns refusal");
+    // Opt-in `verify: true` enforces tofu.delivery.json's verifyCmd without mutating main.
+    let receipt = publication::land_with_options(
+        &main_dir,
+        "broken",
+        &publication::LandOptions {
+            verify: true,
+            verify_cmd: None,
+            skip_verify: false,
+        },
+        &env,
+    )
+    .expect("land returns refusal");
     assert_eq!(receipt["status"], json!("refused"), "{receipt}");
     assert_eq!(receipt["repair_kind"], json!("verify_failed"), "{receipt}");
     assert_eq!(receipt["exit_code"], json!(1), "{receipt}");
@@ -303,6 +314,127 @@ fn publication_land_rejects_failing_verify_cmd_without_mutating_main_or_checkout
         1,
         "no temporary worktrees should remain:\n{worktrees}"
     );
+
+    // Default `publication::land` is fast-by-default (does not run heavy verifyCmd inline).
+    let fast_receipt = publication::land(&main_dir, "broken", &env).expect("fast default lands");
+    assert_eq!(fast_receipt["status"], json!("landed"), "{fast_receipt}");
+    assert_eq!(
+        fs::read_to_string(main_dir.join("a.txt")).unwrap(),
+        "BROKEN\n"
+    );
+}
+
+#[test]
+fn pre_verify_staged_change_check_refuses_before_running_verify_cmd() {
+    let tmp = TestDir::new("pre-verify-staged");
+    let marker = tmp.path().join("verify-ran.marker");
+    let verify_script = tmp.path().join("verify.sh");
+    write_exec(
+        &verify_script,
+        &format!("#!/bin/sh\nset -eu\n: > \"{}\"\n", marker.display()),
+    );
+    let manifest = json!({
+        "schemaVersion": 1,
+        "landBranch": "main",
+        "generators": [],
+        "verifyCmd": verify_script.to_str().expect("utf8 verify"),
+        "shipCmd": null,
+        "postLandPolicy": "verify_only",
+        "cleanupWorktree": false,
+        "probes": []
+    });
+    let main_dir = init_base_repo(tmp.path(), Some(&manifest));
+    // Multi-line file so branch edits line 1 while checkout stages a disjoint edit on line 10;
+    // cl_plan_steps_rust carries the disjoint edit forward, and precheck_index_before_verify
+    // catches the staged index modification BEFORE verifyCmd spawns.
+    let base_lines = (1..=10).map(|i| format!("line-{i}\n")).collect::<String>();
+    fs::write(main_dir.join("a.txt"), &base_lines).unwrap();
+    git(&main_dir, &["add", "a.txt"]);
+    git(&main_dir, &["commit", "-qm", "multiline a.txt"]);
+    let branch_lines = base_lines.replacen("line-1\n", "branch-line-1\n", 1);
+    create_branch(&main_dir, "topic", "a.txt", &branch_lines, "topic change");
+    let staged_lines = base_lines.replacen("line-10\n", "staged-line-10\n", 1);
+    fs::write(main_dir.join("a.txt"), &staged_lines).unwrap();
+    git(&main_dir, &["add", "a.txt"]);
+
+    let env = base_env();
+    let refused = publication::land_with_options(
+        &main_dir,
+        "topic",
+        &publication::LandOptions {
+            verify: true,
+            verify_cmd: None,
+            skip_verify: false,
+        },
+        &env,
+    )
+    .expect("staged conflict returns refusal");
+    assert_eq!(refused["status"], json!("refused"), "{refused}");
+    assert!(
+        refused["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("staged changes"),
+        "{refused}"
+    );
+    assert!(
+        !marker.exists(),
+        "verifyCmd must not even spawn when the checkout already has staged changes on touched paths"
+    );
+}
+
+#[test]
+fn large_pending_landing_record_over_8mib_does_not_wedge_recovery() {
+    use sha2::{Digest, Sha256};
+
+    let tmp = TestDir::new("large-pending");
+    let main_dir = init_base_repo(tmp.path(), None);
+    let base_blob = "A".repeat(3_500_000);
+    let next_blob = "B".repeat(3_500_000);
+    fs::write(main_dir.join("big.bin"), &base_blob).unwrap();
+    git(&main_dir, &["add", "big.bin"]);
+    git(&main_dir, &["commit", "-qm", "add big.bin"]);
+    create_branch(
+        &main_dir,
+        "big-update",
+        "big.bin",
+        &next_blob,
+        "update big.bin",
+    );
+
+    let env = base_env();
+    let receipt = publication::land(&main_dir, "big-update", &env).expect("land large diff");
+    assert_eq!(receipt["status"], json!("landed"), "{receipt}");
+    assert_eq!(
+        fs::read_to_string(main_dir.join("big.bin")).unwrap().len(),
+        3_500_000
+    );
+    let huge_pad = "x".repeat(9 * 1024 * 1024);
+    let pending_path = main_dir.join(".git/tofu-landing-pending.json");
+    let head = git(&main_dir, &["rev-parse", "refs/heads/main"]);
+    let index_bytes = fs::read(main_dir.join(".git/index")).unwrap();
+    let index_hash = format!("{:x}", Sha256::digest(&index_bytes));
+    let synthetic = json!({
+        "branch_ref": "refs/heads/main",
+        "head": head,
+        "commit": head,
+        "source": head,
+        "index_before": index_hash,
+        "index_after": index_hash,
+        "prepared_index": "",
+        "steps": [{"action": "keep", "path": "big.bin", "pad": huge_pad}],
+        "state": "aborted-before-mutation"
+    });
+    fs::write(&pending_path, serde_json::to_vec(&synthetic).unwrap()).unwrap();
+    assert!(fs::metadata(&pending_path).unwrap().len() > 8 * 1024 * 1024);
+    let recovered = publication::recover(&main_dir, &env)
+        .expect("recover must read >8 MiB pending record cleanly instead of wedging");
+    assert_eq!(
+        recovered["status"],
+        json!("no_pending_landing"),
+        "{recovered}"
+    );
+    assert!(!pending_path.exists());
 }
 
 #[test]
@@ -334,7 +466,7 @@ if [ "$a" = "1" ] && [ "$b" = "1" ]; then
 fi
 if [ "$TOFU_DELIVERY_BRANCH" = "branch-b" ] && [ ! -f "{marker}" ]; then
   : > "{marker}"
-  "{cli}" land branch-a --into "$TOFU_DELIVERY_CHECKOUT" >/dev/null
+  "{cli}" land branch-a --into "$TOFU_DELIVERY_CHECKOUT" --verify >/dev/null
 fi
 "#,
             verify_log = verify_log.display(),
@@ -359,7 +491,17 @@ fi
     create_branch(&main_dir, "branch-b", "b.txt", "1\n", "worker B sets b=1");
 
     let env = base_env();
-    let receipt = publication::land(&main_dir, "branch-b", &env).expect("land returns refusal");
+    let receipt = publication::land_with_options(
+        &main_dir,
+        "branch-b",
+        &publication::LandOptions {
+            verify: true,
+            verify_cmd: None,
+            skip_verify: false,
+        },
+        &env,
+    )
+    .expect("land returns refusal");
 
     // Worker A landed cleanly while Worker B was verifying on main@0.
     let head_after = git(&main_dir, &["rev-parse", "refs/heads/main"]);
@@ -431,6 +573,7 @@ fn publication_land_without_delivery_manifest_preserves_existing_behavior() {
         &main_dir,
         "bad-explicit",
         &publication::LandOptions {
+            verify: false,
             verify_cmd: Some("! grep -q BAD a.txt".into()),
             skip_verify: false,
         },
@@ -459,7 +602,7 @@ b=$(cat b.txt)
 printf 'branch=%s base=%s a=%s b=%s\n' "$TOFU_DELIVERY_BRANCH" "$TOFU_DELIVERY_BASE_SHA" "$a" "$b" >> "{verify_log}"
 if [ "$TOFU_DELIVERY_BRANCH" = "branch-b" ] && [ ! -f "{marker}" ]; then
   : > "{marker}"
-  "{cli}" land branch-a --into "$TOFU_DELIVERY_CHECKOUT" >/dev/null
+  "{cli}" land branch-a --into "$TOFU_DELIVERY_CHECKOUT" --verify >/dev/null
 fi
 "#,
             verify_log = verify_log.display(),
@@ -482,7 +625,17 @@ fi
     create_branch(&main_dir, "branch-b", "b.txt", "1\n", "B sets b=1");
 
     let env = base_env();
-    let receipt = publication::land(&main_dir, "branch-b", &env).expect("land after replan");
+    let receipt = publication::land_with_options(
+        &main_dir,
+        "branch-b",
+        &publication::LandOptions {
+            verify: true,
+            verify_cmd: None,
+            skip_verify: false,
+        },
+        &env,
+    )
+    .expect("land after replan");
     assert_eq!(receipt["status"], json!("landed"), "{receipt}");
     assert_eq!(fs::read_to_string(main_dir.join("a.txt")).unwrap(), "1\n");
     assert_eq!(fs::read_to_string(main_dir.join("b.txt")).unwrap(), "1\n");
@@ -534,8 +687,17 @@ fn landing_queue_and_cli_enforce_verify_cmd_and_support_emergency_skip_verify() 
     let env = base_env();
     let queue = LandingQueue::open(&main_dir, env.clone()).expect("open queue");
     let refused = queue
-        .land_branch("hotfix-queue", "conv-q", 1)
-        .expect("queue land_branch refuses");
+        .land_branch_with_options(
+            "hotfix-queue",
+            "conv-q",
+            1,
+            &publication::LandOptions {
+                verify: true,
+                verify_cmd: None,
+                skip_verify: false,
+            },
+        )
+        .expect("queue land_branch with verify: true refuses");
     assert_eq!(refused["status"], json!("refused"), "{refused}");
     assert_eq!(refused["landed"], json!(false), "{refused}");
     assert_eq!(refused["repair_kind"], json!("verify_failed"), "{refused}");
@@ -544,13 +706,14 @@ fn landing_queue_and_cli_enforce_verify_cmd_and_support_emergency_skip_verify() 
         head_before
     );
 
-    // Explicit `skip_verify: true` bypasses the gate for emergency ops.
+    // Explicit `skip_verify: true` bypasses the gate even when `verify: true`.
     let bypassed = queue
         .land_branch_with_options(
             "hotfix-queue",
             "conv-q",
             1,
             &publication::LandOptions {
+                verify: true,
                 verify_cmd: None,
                 skip_verify: true,
             },
@@ -559,15 +722,21 @@ fn landing_queue_and_cli_enforce_verify_cmd_and_support_emergency_skip_verify() 
     assert_eq!(bypassed["status"], json!("landed"), "{bypassed}");
     assert_eq!(bypassed["landed"], json!(true), "{bypassed}");
 
-    // CLI `tofu-project-cli land` refuses by default and succeeds with `--skip-verify`.
+    // CLI `tofu-project-cli land --verify` refuses; `--skip-verify` bypasses it.
     let cli_bin = env!("CARGO_BIN_EXE_tofu-project-cli");
     let blocked_cli = Command::new(cli_bin)
-        .args(["land", "hotfix-cli", "--into", main_dir.to_str().unwrap()])
+        .args([
+            "land",
+            "hotfix-cli",
+            "--into",
+            main_dir.to_str().unwrap(),
+            "--verify",
+        ])
         .output()
-        .expect("run cli land");
+        .expect("run cli land --verify");
     assert!(
         !blocked_cli.status.success(),
-        "cli land must fail without --skip-verify: {}",
+        "cli land --verify must fail when verifyCmd fails: {}",
         String::from_utf8_lossy(&blocked_cli.stdout)
     );
     let skipped_cli = Command::new(cli_bin)
@@ -576,13 +745,14 @@ fn landing_queue_and_cli_enforce_verify_cmd_and_support_emergency_skip_verify() 
             "hotfix-cli",
             "--into",
             main_dir.to_str().unwrap(),
+            "--verify",
             "--skip-verify",
         ])
         .output()
-        .expect("run cli land --skip-verify");
+        .expect("run cli land --verify --skip-verify");
     assert!(
         skipped_cli.status.success(),
-        "cli land --skip-verify must succeed:\nstdout={}\nstderr={}",
+        "cli land --verify --skip-verify must succeed:\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&skipped_cli.stdout),
         String::from_utf8_lossy(&skipped_cli.stderr)
     );
@@ -610,7 +780,7 @@ if [ "$a" = "1" ] && [ "$b" = "1" ]; then
 fi
 if [ "$TOFU_DELIVERY_BRANCH" = "branch-b" ] && [ ! -f "{marker}" ]; then
   : > "{marker}"
-  "{cli}" land branch-a --into "$TOFU_DELIVERY_CHECKOUT" >/dev/null
+  "{cli}" land branch-a --into "$TOFU_DELIVERY_CHECKOUT" --verify >/dev/null
 fi
 "#,
             verify_log = verify_log.display(),
@@ -666,8 +836,17 @@ fn publication_land_fails_closed_on_malformed_delivery_manifest() {
     create_branch(&main_dir, "topic", "a.txt", "1\n", "topic");
 
     let env = base_env();
-    let err = publication::land(&main_dir, "topic", &env)
-        .expect_err("corrupt tofu.delivery.json must fail closed");
+    let err = publication::land_with_options(
+        &main_dir,
+        "topic",
+        &publication::LandOptions {
+            verify: true,
+            verify_cmd: None,
+            skip_verify: false,
+        },
+        &env,
+    )
+    .expect_err("corrupt tofu.delivery.json must fail closed when verify is enabled");
     assert!(
         err.to_string().contains("invalid delivery manifest"),
         "{err}"

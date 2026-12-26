@@ -1,310 +1,87 @@
-//! Worker git worktree preparation, branch landing, and integration-ref fallback.
+//! Worker git worktree preparation and direct transactional branch landing.
 
 use super::*;
 
-pub(in crate::engine::tools) fn fallback_land_to_integration_ref(
-    project_path: &Path,
-    branch: &str,
-    env: &std::collections::HashMap<String, String>,
-) -> Result<LandOutcome, LandFailure> {
-    let receipt = tofu_project::git_landing_engine::land_to_integration_ref_with_env(
-        project_path,
-        branch,
-        "",
-        env,
-    )
-    .map_err(|err| LandFailure {
-        error: "merge_failed",
-        detail: format!("integration-ref landing failed for {branch}: {err}"),
-        branch_tip: None,
-        base: None,
-    })?;
-    let base = receipt["base"]
-        .as_str()
-        .or_else(|| receipt["canonicalHead"].as_str())
-        .unwrap_or("")
-        .to_owned();
-    let branch_tip = receipt["branchTip"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let integration_ref = receipt["integrationRef"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let canonical_overlap_paths: Vec<String> = receipt["canonicalOverlapPaths"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    let canonical_synced = receipt["canonicalSynced"].as_bool().unwrap_or(false);
-    match receipt["status"].as_str() {
-        Some("landed_integration") => {
-            let merge_commit = receipt["mergeCommit"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .ok_or_else(|| LandFailure {
-                    error: "merged_head_unavailable",
-                    detail: format!(
-                        "integration-ref landing of {branch} succeeded without mergeCommit"
-                    ),
-                    branch_tip: branch_tip.clone(),
-                    base: (!base.is_empty()).then_some(base.clone()),
-                })?;
-            let tip = branch_tip.unwrap_or_else(|| merge_commit.clone());
-            let int_ref_label = integration_ref
-                .as_deref()
-                .unwrap_or("refs/heads/tofu/integration/main");
-            let overlap_clause = if canonical_overlap_paths.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "; canonical checkout preserved with {} overlapping local edit(s): [{}]",
-                    canonical_overlap_paths.len(),
-                    canonical_overlap_paths.join(", ")
-                )
-            };
-            Ok(LandOutcome {
-                landed: true,
-                already_merged: false,
-                landed_sha: Some(merge_commit.clone()),
-                branch_tip: tip,
-                base,
-                reason: None,
-                note: format!(
-                    "Merged {branch} onto integration ref {int_ref_label} (verified {merge_commit}, zero working-tree mutation{overlap_clause})"
-                ),
-                landed_tier: "integration_ref",
-                integration_ref,
-                canonical_synced,
-                canonical_overlap_paths,
-            })
-        }
-        Some("already-merged") => {
-            let tip = branch_tip.unwrap_or_else(|| base.clone());
-            let reason = receipt["reason"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    format!("branch {branch} has no commits beyond base; nothing to land")
-                });
-            Ok(LandOutcome {
-                landed: false,
-                already_merged: true,
-                landed_sha: None,
-                branch_tip: tip,
-                base: base.clone(),
-                reason: Some(reason),
-                note: format!(
-                    "Landing skipped: {branch} has no commits beyond base ({base}); nothing to merge into {}",
-                    project_path.display()
-                ),
-                landed_tier: if canonical_synced {
-                    "canonical"
-                } else {
-                    "integration_ref"
-                },
-                integration_ref,
-                canonical_synced,
-                canonical_overlap_paths,
-            })
-        }
-        Some("branch_tip_unavailable") => Err(LandFailure {
-            error: "branch_tip_unavailable",
-            detail: receipt["reason"]
-                .as_str()
-                .unwrap_or("branch tip unavailable")
-                .to_owned(),
-            branch_tip: None,
-            base: (!base.is_empty()).then_some(base),
-        }),
-        _ => {
-            let reason = receipt["reason"]
-                .as_str()
-                .unwrap_or("integration_landing_refused");
-            let paths = receipt["paths"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            let mut detail = format!("landing refused ({reason})");
-            if !paths.is_empty() {
-                detail.push_str(&format!(": [{paths}]"));
-            }
-            Err(LandFailure {
-                error: "merge_failed",
-                detail,
-                branch_tip,
-                base: (!base.is_empty()).then_some(base),
-            })
-        }
-    }
-}
-
-/// Land a Worker branch into the canonical checkout in-process through the
-/// unified transactional `tofu_project::git_landing_engine::queue::LandingQueue`
-/// / `publication::land`, automatically falling back to Layer 1 zero-mutation
-/// `land_to_integration_ref` (`refs/heads/tofu/integration/<slug>`) whenever
-/// the canonical checkout has overlapping dirty local edits, target-write
-/// denials, or a stale binary pin — so multi-wave autonomous work never stalls
-/// on a dirty human checkout.
+/// Land a Worker branch directly into the target project checkout through the
+/// single serialized transactional publisher (`publication::land`), carrying
+/// forward unrelated and disjoint local edits cleanly and advancing `HEAD` by
+/// compare-and-swap. Never dumps records into a driverless merge queue and
+/// never silently diverges onto a separate `refs/heads/tofu/integration/*` ref.
 pub(in crate::engine::tools) fn land_worker_branch(
     project_path: &Path,
     branch: &str,
     assignment_id: &str,
-    owner: &str,
-    user_id: i64,
+    _owner: &str,
+    _user_id: i64,
 ) -> Result<LandOutcome, LandFailure> {
+    if git_output(project_path, &["symbolic-ref", "--quiet", "HEAD"]).is_err() {
+        return land_worker_branch_detached(project_path, branch, assignment_id);
+    }
+    let base = git_output(project_path, &["rev-parse", "HEAD"]).map_err(|err| LandFailure {
+        error: "base_head_unavailable",
+        detail: format!(
+            "cannot resolve HEAD in {} before landing {branch}: {err}",
+            project_path.display()
+        ),
+        branch_tip: None,
+        base: None,
+    })?;
+    let branch_tip = git_output(
+        project_path,
+        &["rev-parse", "--verify", &format!("{branch}^{{commit}}")],
+    )
+    .map_err(|err| LandFailure {
+        error: "branch_tip_unavailable",
+        detail: format!(
+            "cannot resolve branch tip {branch:?} in {}: {err}",
+            project_path.display()
+        ),
+        branch_tip: None,
+        base: Some(base.clone()),
+    })?;
+    if branch_tip == base
+        || git_is_ancestor(project_path, &branch_tip, "HEAD").map_err(|err| LandFailure {
+            error: "ancestor_check_failed",
+            detail: err,
+            branch_tip: Some(branch_tip.clone()),
+            base: Some(base.clone()),
+        })?
+    {
+        return Ok(LandOutcome {
+            landed: false,
+            already_merged: true,
+            landed_sha: None,
+            reason: Some(format!(
+                "branch {branch} has no commits beyond base; nothing to land"
+            )),
+            note: format!(
+                "Landing skipped: {branch} has no commits beyond base ({base}); nothing to merge into {}",
+                project_path.display()
+            ),
+            branch_tip,
+            base,
+            landed_tier: "canonical",
+            integration_ref: None,
+            canonical_synced: true,
+            canonical_overlap_paths: Vec::new(),
+        });
+    }
     let env: std::collections::HashMap<String, String> = std::env::vars().collect();
-
-    match tofu_project::git_landing_engine::queue::LandingQueue::open(project_path, env.clone()) {
-        Ok(queue) => match queue.land_branch(branch, owner, user_id) {
-            Ok(receipt) => {
-                match interpret_landing_receipt(project_path, branch, receipt, "landing queue") {
-                    Ok(outcome) => Ok(outcome),
-                    Err(fail) if should_fallback_to_integration_ref(&fail.detail) => {
-                        fallback_land_to_integration_ref(project_path, branch, &env)
-                    }
-                    Err(fail) => Err(fail),
-                }
+    match tofu_project::git_landing_engine::publication::land(project_path, branch, &env) {
+        Ok(mut receipt) => {
+            if let Some(obj) = receipt.as_object_mut() {
+                obj.entry("base".to_owned()).or_insert_with(|| json!(base));
+                obj.entry("branch_tip".to_owned())
+                    .or_insert_with(|| json!(branch_tip));
             }
-            Err(err) => {
-                let err_text = err.to_string();
-                if should_fallback_to_integration_ref(&err_text) {
-                    return fallback_land_to_integration_ref(project_path, branch, &env);
-                }
-                Err(LandFailure {
-                    error: "merge_failed",
-                    detail: err_text,
-                    branch_tip: None,
-                    base: None,
-                })
-            }
-        },
-        Err(open_err) => {
-            let err_text = open_err.to_string();
-            let detached = git_output(project_path, &["symbolic-ref", "--quiet", "HEAD"]).is_err();
-            if detached {
-                return land_worker_branch_detached(project_path, branch, assignment_id);
-            }
-            if should_fallback_to_integration_ref(&err_text) {
-                return fallback_land_to_integration_ref(project_path, branch, &env);
-            }
-            if err_text.contains("different integration checkout") {
-                let base = git_output(project_path, &["rev-parse", "HEAD"]).map_err(|err| {
-                    LandFailure {
-                        error: "base_head_unavailable",
-                        detail: format!(
-                            "cannot resolve HEAD in {} before landing {branch}: {err}",
-                            project_path.display()
-                        ),
-                        branch_tip: None,
-                        base: None,
-                    }
-                })?;
-                let branch_tip = git_output(
-                    project_path,
-                    &["rev-parse", "--verify", &format!("{branch}^{{commit}}")],
-                )
-                .map_err(|err| LandFailure {
-                    error: "branch_tip_unavailable",
-                    detail: format!(
-                        "cannot resolve branch tip {branch:?} in {}: {err}",
-                        project_path.display()
-                    ),
-                    branch_tip: None,
-                    base: Some(base.clone()),
-                })?;
-                if branch_tip == base
-                    || git_is_ancestor(project_path, &branch_tip, "HEAD").map_err(|err| {
-                        LandFailure {
-                            error: "ancestor_check_failed",
-                            detail: err,
-                            branch_tip: Some(branch_tip.clone()),
-                            base: Some(base.clone()),
-                        }
-                    })?
-                {
-                    return Ok(LandOutcome {
-                        landed: false,
-                        already_merged: true,
-                        landed_sha: None,
-                        reason: Some(format!(
-                            "branch {branch} has no commits beyond base; nothing to land"
-                        )),
-                        note: format!(
-                            "Landing skipped: {branch} has no commits beyond base ({base}); nothing to merge into {}",
-                            project_path.display()
-                        ),
-                        branch_tip,
-                        base,
-                        landed_tier: "canonical",
-                        integration_ref: None,
-                        canonical_synced: true,
-                        canonical_overlap_paths: Vec::new(),
-                    });
-                }
-                match tofu_project::git_landing_engine::publication::land(
-                    project_path,
-                    branch,
-                    &env,
-                ) {
-                    Ok(mut receipt) => {
-                        if let Some(obj) = receipt.as_object_mut() {
-                            obj.entry("base".to_owned()).or_insert_with(|| json!(base));
-                            obj.entry("branch_tip".to_owned())
-                                .or_insert_with(|| json!(branch_tip));
-                        }
-                        match interpret_landing_receipt(
-                            project_path,
-                            branch,
-                            receipt,
-                            "transactional publisher",
-                        ) {
-                            Ok(outcome) => return Ok(outcome),
-                            Err(fail) if should_fallback_to_integration_ref(&fail.detail) => {
-                                return fallback_land_to_integration_ref(
-                                    project_path,
-                                    branch,
-                                    &env,
-                                );
-                            }
-                            Err(fail) => return Err(fail),
-                        }
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        if should_fallback_to_integration_ref(&msg) {
-                            return fallback_land_to_integration_ref(project_path, branch, &env);
-                        }
-                        return Err(LandFailure {
-                            error: "merge_failed",
-                            detail: msg,
-                            branch_tip: Some(branch_tip),
-                            base: Some(base),
-                        });
-                    }
-                }
-            }
-            Err(LandFailure {
-                error: "base_head_unavailable",
-                detail: format!(
-                    "cannot open landing queue in {} before landing {branch}: {err_text}",
-                    project_path.display()
-                ),
-                branch_tip: None,
-                base: None,
-            })
+            interpret_landing_receipt(project_path, branch, receipt, "direct publisher")
         }
+        Err(err) => Err(LandFailure {
+            error: "merge_failed",
+            detail: err.to_string(),
+            branch_tip: Some(branch_tip),
+            base: Some(base),
+        }),
     }
 }
 
@@ -955,39 +732,9 @@ pub(in crate::engine::tools) fn prepare_worker_workspace_from_ref(
     };
     let worktree_dir = worktree_parent.join(assignment_id);
     let branch = format!("worker/{assignment_id}");
-    // When no explicit prerequisite base_ref is given, check whether the Layer 1
-    // integration ref is strictly ahead of canonical HEAD so multi-wave workers
-    // stack onto verified landed work even while the canonical checkout is dirty.
-    let integration_ahead_tip = if base_ref.is_none_or(|s| s.trim().is_empty()) {
-        tofu_project::git_landing_engine::default_integration_ref_name(project_path)
-            .ok()
-            .and_then(|int_ref| {
-                let int_sha = git_output(
-                    project_path,
-                    &[
-                        "rev-parse",
-                        "--verify",
-                        "--quiet",
-                        &format!("{int_ref}^{{commit}}"),
-                    ],
-                )
-                .ok()?;
-                let head_sha = git_output(project_path, &["rev-parse", "HEAD"]).ok()?;
-                if int_sha != head_sha
-                    && git_is_ancestor(project_path, &head_sha, &int_sha).unwrap_or(false)
-                {
-                    Some(int_sha)
-                } else {
-                    None
-                }
-            })
-    } else {
-        None
-    };
     let target_ref = base_ref
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or(integration_ahead_tip.as_deref())
         .unwrap_or("HEAD");
 
     // Pin the immutable starting commit before contending for registration.

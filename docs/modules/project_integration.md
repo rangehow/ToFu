@@ -297,20 +297,89 @@ that owns it. Reporting the raw errno plus a hint: rejected, because the receipt
 is machine-read and a worker cannot distinguish an unwritable tree from a disk
 failure.
 
+### Unified fast-by-default landing overhaul (2026-12-26)
+
+- **Problem**: Landing accumulated 9 overlapping layers (`publication::land`,
+  `LandingQueue` + `tofu-merge-queue.json`, `DeliveryHarness`, two-tier
+  `refs/heads/tofu/integration/*` fallback, and inline `verifyCmd` inside
+  `publication::land`'s replan loop) plus ~5,200 lines of retired Python-era
+  dead helpers (`delivery_verify_core.rs`, `git_landing_engine.rs`,
+  `landing_ops_core.rs`, `landing_core.rs`). In production this caused:
+  1. `tofu-project-cli land` and `review_project_work(land=true)` stalling for
+     over an hour inside unserialized `tofu.delivery.json` `verifyCmd`
+     (`test-behavior` Cargo builds contending on `target/`) and re-running from
+     scratch on every `replan` iteration, with staged/unmerged checks only
+     discovered after verification.
+  2. `landing_source_pin` hashing workspace `Cargo.toml`/`Cargo.lock` and
+     refusing `built_here` binaries even when every declared `// landing-fix:`
+     marker was present, wedging in-process `tofu-engine` landings after any
+     unrelated crate edit.
+  3. `LandingQueue::land_branch` and `integration_checkpoint` dumping zombie
+     records into a driverless canonical `.git/tofu-merge-queue.json` and
+     failing on non-blocking `driver_lock`, while `land_worker_branch` silently
+     diverted commits onto `refs/heads/tofu/integration/main` with no automatic
+     sync back to `main`.
+  4. `PendingLanding` reading `<gitdir>/tofu-landing-pending.json` with an
+     8 MiB subprocess-stdout cap despite unbounded writes, permanently wedging
+     recovery on large diffs; non-HEAD working-tree stat changes returning raw
+     `{"status":"replan"}`; and generated-file merge conflicts returning
+     unhandled Python-era `{"status":"need_generated"}`.
+- **Decision**:
+  1. **Fast-by-default atomic merge, opt-in heavy verify**: `publication::land`
+     and `tofu-project-cli land` default to fast atomic 3-way merge + safe
+     disjoint carry-forward without running `tofu.delivery.json`'s `verifyCmd`.
+     Pass `--verify` (`LandOptions { verify: true, .. }`) or `deliver` when
+     pre-land candidate verification is requested; opt-in `--verify` runs a
+     fast pre-verify `ls-files -u`/`-s` check first and serializes verification
+     via blocking flock on `tofu-landing-verify.lock` so concurrent `--verify`
+     runs never O(N²)-stampede `CARGO_TARGET_DIR`.
+  2. **Single direct runtime landing path**: `review_project_work(land=true)`
+     (`land_worker_branch`), Swarm (`land_subagent_branch`), DAG
+     (`dispatch_effects`), and CLI `land` all publish directly through
+     serialized `publication::land` onto the target branch (`main`).
+     `integration_checkpoint` and `integration_submit` validate and pin the
+     local worktree branch (`verify_worktree_checkpoint`) without writing to a
+     driverless `tofu-merge-queue.json`. Silent fallback to
+     `refs/heads/tofu/integration/*` is removed; genuine same-line overlap with
+     human WIP refuses clearly with the exact paths and preserves the dirty
+     file untouched. Historical `sync_integration_ref_to_checkout` now allows
+     disjoint carry-forward, reports non-overlap refusals accurately, and
+     deletes the synced integration ref via CAS.
+  3. **Zero-false-positive marker-based source pin**: `source_identity::inputs`
+     excludes workspace `Cargo.toml`/`Cargo.lock`; `landing_source_pin` caches
+     per-literal own-binary counts in-process (zero retained binary buffer) and
+     refuses with `ToolStale` strictly when a declared `// landing-fix:` marker
+     is actually absent from the running binary.
+  4. **Hardened recovery & dead-code retirement**: Removed the mismatched
+     8 MiB read cap on `PendingLanding`, fixed single-replan handling for
+     same-HEAD stat races (returning a typed refusal on sustained concurrent
+     writes instead of raw `"replan"`), removed the dead `"need_generated"`
+     merge-tree status, batched `cl_target_write_denial` once per
+     `finish_inner`, consolidated `TempDirGuard` into one crate-wide guard, and
+     pruned ~5,200+ lines of retired Python-era dead helpers across
+     `delivery_verify_core.rs`, `git_landing_engine.rs`, `landing_ops_core.rs`,
+     and `landing_core.rs`.
+- **Alternatives considered**: Running a mandatory background integration
+  worktree daemon on every repo (adds operational complexity and splits branch
+  authority from the developer checkout); keeping heavy `test-behavior` inline
+  in default `land` (blocks multi-worker throughput behind Cargo locks even when
+  workers already verified inside their isolated worktrees).
+
 ### The landing tool is a binary, so a stale one reinstates fixed behavior
 
 The tool that lands is the executed artifact, not the source beside it: on
 2026-12-12 a `target/release/tofu-project-cli` built at 14:25 reproduced the
 byte-level `recover-landing` refusal that merge `7b0483e45` removed at 15:30.
-`land`/`prepare-landing`/`recover-landing` now verify the binary before they
-plan, lock or write, refusing with `tool-stale: landings would run pre-fix
-behavior; ...; rebuild with: cargo build --locked --release -p tofu-project
---bin tofu-project-cli` (exit 1, refs and journal untouched). `build.rs`
-embeds `TOFU_PROJECT_SOURCE_FINGERPRINT` (crate `src/`, `Cargo.toml`,
-`build.rs`, workspace `Cargo.toml`/`Cargo.lock`); because a worktree-built
-binary legitimately differs from canonical, each landing fix also declares
-`// landing-fix: <commit> <literal>` beside the literal's code and the guard
-counts it in its own bytes, naming the fix when it finds none.
+`land`/`prepare-landing`/`recover-landing` verify before planning, locking or
+writing that the running binary carries every `// landing-fix: <commit> <literal>`
+marker declared in `packages/tofu-project/src/`, refusing with `tool-stale:
+landings would run pre-fix behavior; ...; rebuild with: cargo build --locked
+--release -p tofu-project --bin tofu-project-cli` (exit 1, refs and journal
+untouched) whenever a declared fix is absent. `build.rs` embeds
+`TOFU_PROJECT_SOURCE_FINGERPRINT` (`packages/tofu-project/{Cargo.toml,build.rs,src/}`,
+excluding workspace `Cargo.toml`/`Cargo.lock`) as a fast-path check; when the
+source fingerprint differs, per-literal binary scan counts are cached once per
+process and unrelated edits never trigger false `tool-stale` refusals.
 `tofu-project-cli landing-source-pin --into <checkout>` prints the verdict and
 counts instead of a hand grep of the release binary.
 

@@ -9,9 +9,11 @@
 //! combined `merge(A, B)` tree.
 
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use fs2::FileExt;
 use serde_json::{json, Value};
 
 use super::{
@@ -24,17 +26,28 @@ use crate::candidate_worktree::{
 use crate::delivery_manifest::load_manifest;
 use crate::error::{ProjectError, ProjectResult};
 use crate::git_lanes_engine;
+use crate::landing_core::cl_check_staged;
+
+/// Landing-fix marker guaranteeing this binary includes the fast-by-default
+/// atomic merge overhaul (opt-in `--verify`, serialized verify flock, pre-verify
+/// index check, unbounded recovery journal reads, and marker-only source pin).
+// landing-fix: land-overhaul tofu-land-fast-default-v2
+pub(crate) const LAND_FAST_DEFAULT_MARKER: &str = "tofu-land-fast-default-v2";
 
 /// Verification controls for checkout landings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LandOptions {
+    /// Run `tofu.delivery.json`'s `verifyCmd` against the materialized merged
+    /// candidate tree before acquiring `IndexLock`. Defaults to `false` so
+    /// `land` and `review_project_work(land=true)` operate as a fast, atomic
+    /// Git merge primitive without running heavy build/test suites inline.
+    pub verify: bool,
     /// Explicit verification command to run against the materialized merged
-    /// candidate tree before acquiring `IndexLock`. When `None` and
-    /// `skip_verify` is `false`, `tofu.delivery.json`'s `verifyCmd` is loaded
-    /// from the target checkout when present.
+    /// candidate tree before acquiring `IndexLock`. Runs unless `skip_verify`
+    /// is `true`.
     pub verify_cmd: Option<String>,
-    /// Emergency ops bypass: skip candidate verification even when
-    /// `tofu.delivery.json` defines `verifyCmd` or `verify_cmd` is supplied.
+    /// Emergency ops bypass: skips candidate verification (and generated-family
+    /// verification) even when `verify` is `true` or `verify_cmd` is supplied.
     pub skip_verify: bool,
 }
 
@@ -207,11 +220,32 @@ struct ResolvedVerify {
     probes: Option<Vec<String>>,
 }
 
+struct VerifyLock(File);
+
+impl VerifyLock {
+    fn acquire(index: &Path) -> ProjectResult<Self> {
+        let mut opts = OpenOptions::new();
+        opts.create(true).truncate(false).write(true);
+        crate::fs_compat::set_open_mode(&mut opts, 0o600);
+        let file = opts.open(index.with_file_name("tofu-landing-verify.lock"))?;
+        FileExt::lock_exclusive(&file)?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for VerifyLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
 fn resolve_verify(
     top: &Path,
     options: &LandOptions,
     env: &HashMap<String, String>,
 ) -> ProjectResult<Option<ResolvedVerify>> {
+    // Keep the overhaul marker reachable in release builds.
+    let _ = std::hint::black_box(LAND_FAST_DEFAULT_MARKER);
     if options.skip_verify {
         return Ok(None);
     }
@@ -228,6 +262,9 @@ fn resolve_verify(
             probes: None,
         }));
     }
+    if !options.verify {
+        return Ok(None);
+    }
     match load_manifest(top, None, env) {
         Ok((manifest, path)) => Ok(manifest.verify_cmd.map(|command| ResolvedVerify {
             command,
@@ -239,24 +276,92 @@ fn resolve_verify(
     }
 }
 
+/// Fast pre-verify index guard: catches unresolved merge conflicts and staged
+/// changes on touched paths in milliseconds BEFORE creating a candidate
+/// worktree and running a potentially expensive `verifyCmd`.
+fn precheck_index_before_verify(
+    top: &Path,
+    steps: &[Value],
+    env: &HashMap<String, String>,
+) -> ProjectResult<Option<Value>> {
+    let step_paths: Vec<&str> = steps
+        .iter()
+        .filter_map(|step| step.get("path").and_then(Value::as_str))
+        .filter(|path| !path.is_empty())
+        .collect();
+    let (unmerged_res, listed_res) = std::thread::scope(|scope| {
+        let h_unmerged =
+            scope.spawn(|| cl_git(top, &["ls-files", "-u", "-z"], env, &[], None, true));
+        let h_listed = (!step_paths.is_empty()).then(|| {
+            let step_paths = &step_paths;
+            scope.spawn(move || {
+                let mut args = vec!["ls-files", "-s", "-v", "-z", "--"];
+                args.extend(step_paths.iter().copied());
+                cl_git(top, &args, env, &[], None, true)
+            })
+        });
+        let unmerged = h_unmerged
+            .join()
+            .unwrap_or_else(|_| Err(landing_err("pre-verify ls-files -u worker panicked")));
+        let listed = h_listed.map(|h| {
+            h.join()
+                .unwrap_or_else(|_| Err(landing_err("pre-verify ls-files -s worker panicked")))
+        });
+        (unmerged, listed)
+    });
+    if !unmerged_res?.stdout_str().is_empty() {
+        return Ok(Some(refused_json(
+            "the checkout has unresolved merge conflicts",
+            Vec::new(),
+            "",
+        )));
+    }
+    if let Some(listed_out) = listed_res {
+        let staged = cl_check_staged(&listed_out?.stdout_str(), steps);
+        if !staged.is_empty() {
+            return Ok(Some(refused_json(
+                "the checkout has staged changes on paths this landing changes",
+                staged,
+                "Rerun after that change is committed or unstaged by its owner.",
+            )));
+        }
+    }
+    Ok(None)
+}
+
 /// Materialize `commit` into an isolated candidate worktree and run the
 /// resolved verification command before acquiring `IndexLock`.
 ///
-/// Returns `Ok(None)` when verification is not configured, skipped, or passes;
-/// returns `Ok(Some(refusal_receipt))` when `verifyCmd` exits non-zero.
+/// Serializes competing opt-in `--verify` runs via `tofu-landing-verify.lock`
+/// (avoiding O(N²) concurrent `CARGO_TARGET_DIR` storms) unless already invoked
+/// from inside a candidate verification subprocess.
+///
+/// Returns `Ok(None)` when verification is not enabled, skipped, or passes;
+/// returns `Ok(Some(refusal_receipt))` when pre-verify checks or `verifyCmd`
+/// fail.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_before_lock(
     top: &Path,
+    index: &Path,
     target_ref: &str,
     head: &str,
     source: &str,
     label: &str,
     commit: &str,
+    steps: &[Value],
     options: &LandOptions,
     env: &HashMap<String, String>,
 ) -> ProjectResult<Option<Value>> {
     let Some(resolved) = resolve_verify(top, options, env)? else {
         return Ok(None);
+    };
+    if let Some(refusal) = precheck_index_before_verify(top, steps, env)? {
+        return Ok(Some(refusal));
+    }
+    let _verify_lock = if env.contains_key("TOFU_DELIVERY_CANDIDATE") {
+        None
+    } else {
+        Some(VerifyLock::acquire(index)?)
     };
     let land_branch = target_ref.strip_prefix("refs/heads/").unwrap_or(target_ref);
     let candidate = CandidateWorktree::create(top, commit, env)?;

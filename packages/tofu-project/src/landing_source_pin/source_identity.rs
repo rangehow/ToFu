@@ -13,11 +13,6 @@ use std::path::{Path, PathBuf};
 /// Crate directory relative to the checkout root this binary lands into.
 pub const CRATE: &str = "packages/tofu-project";
 
-/// Files outside the crate directory that still change compiled landing
-/// behavior: the workspace manifest and the lockfile that pins every crate the
-/// binary links.
-const INPUTS: &[&str] = &["Cargo.toml", "Cargo.lock"];
-
 fn modules(root: &Path, dir: &Path, inputs: &mut Vec<PathBuf>) -> io::Result<()> {
     for entry in std::fs::read_dir(root.join(dir))? {
         let entry = entry?;
@@ -32,16 +27,14 @@ fn modules(root: &Path, dir: &Path, inputs: &mut Vec<PathBuf>) -> io::Result<()>
     Ok(())
 }
 
-/// Every source input of the landing tool present in `root`, sorted, relative
-/// to `root`. A checkout that vendors the crate without the workspace manifest
-/// or lockfile still fingerprints its own bytes.
+/// Every source input of the landing tool crate present in `root`, sorted,
+/// relative to `root`. Workspace-wide `Cargo.toml`/`Cargo.lock` are deliberately
+/// excluded so unrelated crate or dependency edits never falsely invalidate
+/// compiled landing binaries.
 pub fn inputs(root: &Path) -> io::Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
-    let mut candidates: Vec<PathBuf> = INPUTS.iter().map(PathBuf::from).collect();
     for name in ["Cargo.toml", "build.rs"] {
-        candidates.push(Path::new(CRATE).join(name));
-    }
-    for candidate in candidates {
+        let candidate = Path::new(CRATE).join(name);
         if root.join(&candidate).is_file() {
             paths.push(candidate);
         }
@@ -69,4 +62,31 @@ pub fn fingerprint(root: &Path, paths: &[PathBuf]) -> io::Result<String> {
         digest.update(bytes);
     }
     Ok(format!("{:x}", digest.finalize()))
+}
+
+/// Extract every declared `// landing-fix: <commit> <literal>` literal from
+/// `.rs` files under `packages/tofu-project/src/` so `build.rs` can embed them
+/// verbatim in `.rodata` (preventing LLVM `--release` short-string immediate
+/// splitting from hiding a compiled-in literal like `recordsKnown`).
+pub fn declared_literals(root: &Path, paths: &[PathBuf]) -> io::Result<Vec<String>> {
+    let src_prefix = Path::new(CRATE).join("src");
+    let mut literals = Vec::new();
+    for path in paths {
+        if !path.starts_with(&src_prefix) || path.extension().is_none_or(|ext| ext != "rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(root.join(path))?;
+        for line in text.lines() {
+            if let Some(rest) = line.trim_start().strip_prefix("// landing-fix:") {
+                let mut fields = rest.split_whitespace();
+                if let (Some(_fix), Some(lit), None) = (fields.next(), fields.next(), fields.next())
+                {
+                    if lit.len() >= 8 && !literals.iter().any(|existing| existing == lit) {
+                        literals.push(lit.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    Ok(literals)
 }

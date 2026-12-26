@@ -393,6 +393,7 @@ pub(super) async fn handle_turn_read(
     conv_id: &str,
     turn_id: &str,
     method: &Method,
+    headers: &HeaderMap,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
@@ -498,8 +499,9 @@ pub(super) async fn handle_turn_read(
         "{{\"ok\":true,\"contract\":\"tofu.conversation-sync.turn-read/v1\",\"turn\":{turn_json}}}"
     )
     .into_bytes();
-    Some(json_bytes_response(
+    Some(json_bytes_gzip_response(
         method,
+        headers,
         StatusCode::OK,
         body,
         Some("private, no-store"),
@@ -542,6 +544,7 @@ pub(super) async fn handle_turn_history_page(
     conv_id: &str,
     method: &Method,
     query: Option<&str>,
+    headers: &HeaderMap,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
@@ -1061,8 +1064,9 @@ pub(super) async fn handle_turn_history_page(
         );
     }
     let body = serde_json::to_vec(&page).unwrap_or_else(|_| b"{}".to_vec());
-    Some(json_bytes_response(
+    Some(json_bytes_gzip_response(
         method,
+        headers,
         StatusCode::OK,
         body,
         Some("private, no-store"),

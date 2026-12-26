@@ -833,11 +833,10 @@ fn conversation_stop_fences_admission_and_worker_entry_without_stopping_the_next
     let provider = MockHttpServer::start(move |mut socket| {
         calls.fetch_add(1, Ordering::Relaxed);
         let request = read_http_post_json(&mut socket);
-        assert!(request["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|message| { message["content"] == "Next send" }));
+        assert_eq!(
+            current_user_prompt(request["messages"].as_array().unwrap()),
+            Some("Next send")
+        );
         socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         sse_chunk(
             &mut socket,
@@ -3092,17 +3091,37 @@ fn exercise_resident_handoff_stop(sqlite: bool) {
         || (quiescent(&leader) == Ok(true) && quiescent(&resistant) == Ok(true)).then_some(()),
     );
     let completed = wait_until("stored interruption of a manual handoff", || {
-        let scope = json!({"user_id":OWNER_ID,"conv_id":conversation,"mode":"background_page"});
-        let rows = client
-            .query("queue.list", scope.as_object(), None, None)
+        let turns = client
+            .query(
+                "turn.list",
+                json!({"user_id": OWNER_ID, "conversation_id": conversation, "include_projection": true})
+                    .as_object(),
+                None,
+                None,
+            )
             .ok()?;
-        rows["items"]
-            .as_array()?
-            .first()
-            .map(|row| row["backgroundCommand"].clone())
+        turns.as_array()?.iter().find_map(|turn| {
+            turn["projection"]["_bgCommandInjects"]
+                .as_array()?
+                .iter()
+                .flat_map(|block| block["previews"].as_array().into_iter().flatten())
+                .map(|preview| &preview["backgroundCommand"])
+                .find(|bg| bg["commandId"] == id && bg["interrupted"] == true)
+                .cloned()
+        })
     });
     assert_eq!(completed["commandId"], id);
     assert_eq!(completed["interrupted"], true);
+    let queue_rows = client
+        .query(
+            "queue.list",
+            json!({"user_id": OWNER_ID, "conv_id": conversation, "mode": "background_page"})
+                .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(queue_rows["items"], json!([]));
     assert!(!stop_from(conversation, "handoff-stop-finished").contains("kill signalled"));
     child.terminate_and_expect_clean_exit();
     drop(client);
@@ -7243,27 +7262,43 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
 fn public_desktop_poll_confirms_only_the_bound_pending_node() {
     let root = unique_test_dir("native-pending-desktop-poll");
     let storage = root.join("storage.json");
-    let db = IsolatedTofuDb::open_or_init(root.join("db"));
-    db.write_storage_config(&storage);
-    let client = db.client();
     let node_id = "pending-gpu-01";
     let credential = "matching-desktop-credential";
     let token = "tofu_live_pending_desktop_fixture";
     let stale = "tofu_live_stale_desktop_fixture";
     let foreign = "tofu_live_foreign_desktop_fixture";
     let admin = "tofu_live_desktop_owner_fixture";
+    let db_dir = {
+        let foreign_db = IsolatedTofuDb::open_or_init_for_owner(root.join("db"), OWNER_ID + 1);
+        let foreign_client = foreign_db.client();
+        foreign_client
+            .command(
+                "credential.create",
+                json!({
+                    "owner_user_id": OWNER_ID + 1, "tenant_id": "",
+                    "credential_id": "foreign-desktop-credential", "name": "foreign-desktop-credential",
+                    "prefix": "tofu_live_", "scopes": json!(["agents:bridge"]),
+                    "rate_limit_rpm": 0, "rate_limit_tpd": 0,
+                    "created_at": now_unix_ms() as f64 / 1000.0,
+                    "secret_hash": format!("{:x}", sha2::Sha256::digest(foreign)),
+                })
+                .as_object(),
+                Some("foreign-desktop-credential"),
+                None,
+            )
+            .unwrap();
+        drop(foreign_client);
+        foreign_db.shutdown()
+    };
+    let db = IsolatedTofuDb::open_or_init(db_dir);
+    db.write_storage_config(&storage);
+    let client = db.client();
     for (owner, key, bearer, scopes) in [
         (OWNER_ID, credential, token, json!(["agents:bridge"])),
         (
             OWNER_ID,
             "old-desktop-credential",
             stale,
-            json!(["agents:bridge"]),
-        ),
-        (
-            OWNER_ID + 1,
-            "foreign-desktop-credential",
-            foreign,
             json!(["agents:bridge"]),
         ),
         (OWNER_ID, "desktop-owner", admin, json!(["admin"])),
@@ -10359,19 +10394,6 @@ fn exercise_fenced_project_consultation(
                 "user_id":OWNER_ID + 1,"project_path":project,"head":{},"expected_revision":0,"changes":[foreign],
             }),
         );
-        client
-            .command(
-                "turn.create_pair",
-                json!({
-                    "user_id":OWNER_ID,"conversation_id":"busy","command_id":"busy",
-                    "expected_conversation_revision":0,"input_actor":"human","input_kind":"input",
-                    "input_projection":{"content":"Occupied recipient"},"config":{},
-                })
-                .as_object(),
-                Some("busy"),
-                None,
-            )
-            .unwrap();
         let batch_worker_budget =
             json!({"deadline":now + 60.0,"maxTokens":192,"maxModelRequests":1});
         let batch = json!({
@@ -10657,6 +10679,22 @@ fn exercise_fenced_project_consultation(
         assert_eq!(undersized["data"]["dispatch"], "accepted");
         let task = undersized["data"]["execution"]["taskId"].as_str().unwrap();
         staged.insert("undersized", task.to_owned());
+
+        // Create the occupying turn on "busy" after boot so startup orphan recovery
+        // does not retire it before the batch dispatch inspects live occupancy.
+        client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "user_id":OWNER_ID,"conversation_id":"busy","command_id":"busy",
+                    "expected_conversation_revision":0,"input_actor":"human","input_kind":"input",
+                    "input_projection":{"content":"Occupied recipient"},"config":{},
+                })
+                .as_object(),
+                Some("busy"),
+                None,
+            )
+            .unwrap();
 
         let batch = dispatch("batches", &batch_id, 200);
         assert_eq!(batch["data"]["dispatches"][0]["status"], "accepted");

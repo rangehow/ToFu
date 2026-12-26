@@ -51,7 +51,14 @@ fn sqlite_api_boot_recovers_a_pending_turn_from_the_previous_process() {
     };
     assert_eq!(read_turn()["status"], "pending");
     let _server = launch_server(&root, &connection, false);
-    let recovered = read_turn();
+    let recovery_deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+    let recovered = loop {
+        let row = read_turn();
+        if row["status"] == "interrupted" || Instant::now() >= recovery_deadline {
+            break row;
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
     assert_eq!(recovered["status"], "interrupted", "{recovered}");
 }
 

@@ -712,7 +712,7 @@
                     "phase": "tool_exec",
                     "tools": [
                       "execute",
-                      "grep_search"
+                      "read_file"
                     ]
                   },
                   "projectionPatch": {
@@ -729,10 +729,10 @@
                           {
                             "roundNum": 8700000,
                             "llmRound": 0,
-                            "toolCallId": "batch-grep-1",
-                            "toolName": "grep_search",
-                            "query": "Search /GOLDEN_MARKER/",
-                            "toolArgs": "{\"query\":\"GOLDEN_MARKER\"}",
+                            "toolCallId": "batch-read-1",
+                            "toolName": "read_file",
+                            "query": "Read alpha.txt",
+                            "toolArgs": "{\"path\":\"alpha.txt\"}",
                             "tStart": 1700000000000,
                             "attentionKind": "routine",
                             "source": "execute_calls",
@@ -751,10 +751,10 @@
                         ],
                         "value": {
                           "type": "tool_use",
-                          "blockId": "tool:batch-grep-1",
-                          "id": "batch-grep-1",
-                          "name": "grep_search",
-                          "input": "{\"query\":\"GOLDEN_MARKER\"}",
+                          "blockId": "tool:batch-read-1",
+                          "id": "batch-read-1",
+                          "name": "read_file",
+                          "input": "{\"path\":\"alpha.txt\"}",
                           "llmRound": 0,
                           "result": {
                             "content": null,
@@ -814,8 +814,8 @@
                     "phase": "tool_exec",
                     "tools": [
                       "execute",
-                      "grep_search",
-                      "read_file"
+                      "read_file",
+                      "grep_search"
                     ]
                   },
                   "projectionPatch": {
@@ -832,10 +832,10 @@
                           {
                             "roundNum": 8700001,
                             "llmRound": 0,
-                            "toolCallId": "batch-read-1",
-                            "toolName": "read_file",
-                            "query": "Read alpha.txt",
-                            "toolArgs": "{\"path\":\"alpha.txt\"}",
+                            "toolCallId": "batch-grep-1",
+                            "toolName": "grep_search",
+                            "query": "Search /GOLDEN_MARKER/",
+                            "toolArgs": "{\"query\":\"GOLDEN_MARKER\"}",
                             "tStart": 1700000000000,
                             "attentionKind": "routine",
                             "source": "execute_calls",
@@ -854,10 +854,10 @@
                         ],
                         "value": {
                           "type": "tool_use",
-                          "blockId": "tool:batch-read-1",
-                          "id": "batch-read-1",
-                          "name": "read_file",
-                          "input": "{\"path\":\"alpha.txt\"}",
+                          "blockId": "tool:batch-grep-1",
+                          "id": "batch-grep-1",
+                          "name": "grep_search",
+                          "input": "{\"query\":\"GOLDEN_MARKER\"}",
                           "llmRound": 0,
                           "result": {
                             "content": null,
@@ -917,7 +917,7 @@
                     "phase": "tool_exec",
                     "tools": [
                       "execute",
-                      "grep_search"
+                      "read_file"
                     ]
                   },
                   "projectionPatch": {
@@ -932,7 +932,7 @@
                           3,
                           "toolContent"
                         ],
-                        "value": "   1\tline 1: setup\n   2\tline 2: GOLDEN_MARKER value=42\n[Showing lines 1-2 of 2]"
+                        "value": "alpha.txt:2:line 2: GOLDEN_MARKER value=42"
                       },
                       {
                         "op": "set",
@@ -969,13 +969,13 @@
                         ],
                         "value": {
                           "type": "tool_use",
-                          "blockId": "tool:batch-read-1",
-                          "id": "batch-read-1",
-                          "name": "read_file",
-                          "input": "{\"path\":\"alpha.txt\"}",
+                          "blockId": "tool:batch-grep-1",
+                          "id": "batch-grep-1",
+                          "name": "grep_search",
+                          "input": "{\"query\":\"GOLDEN_MARKER\"}",
                           "llmRound": 0,
                           "result": {
-                            "content": "   1\tline 1: setup\n   2\tline 2: GOLDEN_MARKER value=42\n[Showing lines 1-2 of 2]",
+                            "content": "alpha.txt:2:line 2: GOLDEN_MARKER value=42",
                             "status": "done"
                           },
                           "roundNum": 8700001,
@@ -1031,7 +1031,7 @@
                           2,
                           "toolContent"
                         ],
-                        "value": "alpha.txt:2:line 2: GOLDEN_MARKER value=42"
+                        "value": "   1\tline 1: setup\n   2\tline 2: GOLDEN_MARKER value=42\n[Showing lines 1-2 of 2]"
                       },
                       {
                         "op": "set",
@@ -1068,13 +1068,13 @@
                         ],
                         "value": {
                           "type": "tool_use",
-                          "blockId": "tool:batch-grep-1",
-                          "id": "batch-grep-1",
-                          "name": "grep_search",
-                          "input": "{\"query\":\"GOLDEN_MARKER\"}",
+                          "blockId": "tool:batch-read-1",
+                          "id": "batch-read-1",
+                          "name": "read_file",
+                          "input": "{\"path\":\"alpha.txt\"}",
                           "llmRound": 0,
                           "result": {
-                            "content": "alpha.txt:2:line 2: GOLDEN_MARKER value=42",
+                            "content": "   1\tline 1: setup\n   2\tline 2: GOLDEN_MARKER value=42\n[Showing lines 1-2 of 2]",
                             "status": "done"
                           },
                           "roundNum": 8700000,
@@ -2024,6 +2024,52 @@
                   "updateKind": "done",
                   "phase": null,
                   "modelContinuationStatus": "unavailable",
+                  "settlement": {
+                    "outcome": "completed",
+                    "finishReason": "stop",
+                    "usage": {
+                      "rounds": 0,
+                      "inputTokens": 0,
+                      "outputTokens": 0,
+                      "totalTokens": 0,
+                      "cacheReadTokens": 0,
+                      "cacheWriteTokens": 0,
+                      "thinkingTokens": 0,
+                      "estimatedCostUsd": 0.0,
+                      "prompt_tokens": 0,
+                      "completion_tokens": 0,
+                      "total_tokens": 0,
+                      "cache_read_tokens": 0,
+                      "cache_write_tokens": 0
+                    }
+                  },
+                  "turnState": {
+                    "turnId": "turn-execute-json-batch-assistant",
+                    "status": "completed",
+                    "actor": "assistant",
+                    "kind": "reply",
+                    "currentAttemptId": "att-execute-json-batch-1",
+                    "settlement": {
+                      "outcome": "completed",
+                      "finishReason": "stop",
+                      "usage": {
+                        "rounds": 0,
+                        "inputTokens": 0,
+                        "outputTokens": 0,
+                        "totalTokens": 0,
+                        "cacheReadTokens": 0,
+                        "cacheWriteTokens": 0,
+                        "thinkingTokens": 0,
+                        "estimatedCostUsd": 0.0,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "cache_write_tokens": 0
+                      }
+                    },
+                    "updatedAt": 1700000000000
+                  },
                   "projectionPatch": {
                     "version": 1,
                     "baseRevision": 28,
@@ -2203,12 +2249,12 @@
                               "parent": "round-1",
                               "depth": 2,
                               "kind": "tool",
-                              "name": "grep_search",
+                              "name": "read_file",
                               "tStart": 1700000000000,
                               "tEnd": 1700000000000,
                               "status": "done",
                               "attrs": {
-                                "query": "Search /GOLDEN_MARKER/"
+                                "query": "Read alpha.txt"
                               }
                             },
                             {
@@ -2216,12 +2262,12 @@
                               "parent": "round-1",
                               "depth": 2,
                               "kind": "tool",
-                              "name": "read_file",
+                              "name": "grep_search",
                               "tStart": 1700000000000,
                               "tEnd": 1700000000000,
                               "status": "done",
                               "attrs": {
-                                "query": "Read alpha.txt"
+                                "query": "Search /GOLDEN_MARKER/"
                               }
                             },
                             {
@@ -2628,24 +2674,6 @@
                 {
                   "roundNum": 8700000,
                   "llmRound": 0,
-                  "toolCallId": "batch-grep-1",
-                  "toolName": "grep_search",
-                  "query": "Search /GOLDEN_MARKER/",
-                  "toolArgs": "{\"query\":\"GOLDEN_MARKER\"}",
-                  "tStart": 1700000000000,
-                  "attentionKind": "routine",
-                  "source": "execute_calls",
-                  "parentToolCallId": "call-exec-readonly",
-                  "taskId": "golden-task:att-execute-json-batch-1",
-                  "attemptId": "att-execute-json-batch-1",
-                  "status": "done",
-                  "toolContent": "alpha.txt:2:line 2: GOLDEN_MARKER value=42",
-                  "tEnd": 1700000000000,
-                  "isError": false
-                },
-                {
-                  "roundNum": 8700001,
-                  "llmRound": 0,
                   "toolCallId": "batch-read-1",
                   "toolName": "read_file",
                   "query": "Read alpha.txt",
@@ -2658,6 +2686,24 @@
                   "attemptId": "att-execute-json-batch-1",
                   "status": "done",
                   "toolContent": "   1\tline 1: setup\n   2\tline 2: GOLDEN_MARKER value=42\n[Showing lines 1-2 of 2]",
+                  "tEnd": 1700000000000,
+                  "isError": false
+                },
+                {
+                  "roundNum": 8700001,
+                  "llmRound": 0,
+                  "toolCallId": "batch-grep-1",
+                  "toolName": "grep_search",
+                  "query": "Search /GOLDEN_MARKER/",
+                  "toolArgs": "{\"query\":\"GOLDEN_MARKER\"}",
+                  "tStart": 1700000000000,
+                  "attentionKind": "routine",
+                  "source": "execute_calls",
+                  "parentToolCallId": "call-exec-readonly",
+                  "taskId": "golden-task:att-execute-json-batch-1",
+                  "attemptId": "att-execute-json-batch-1",
+                  "status": "done",
+                  "toolContent": "alpha.txt:2:line 2: GOLDEN_MARKER value=42",
                   "tEnd": 1700000000000,
                   "isError": false
                 },
@@ -2765,9 +2811,9 @@
                 },
                 {
                   "type": "tool_use",
-                  "blockId": "tool:batch-grep-1",
-                  "id": "batch-grep-1",
-                  "name": "grep_search",
+                  "blockId": "tool:batch-read-1",
+                  "id": "batch-read-1",
+                  "name": "read_file",
                   "taskId": "golden-task:att-execute-json-batch-1",
                   "llmRound": 0,
                   "result": {
@@ -2778,9 +2824,9 @@
                 },
                 {
                   "type": "tool_use",
-                  "blockId": "tool:batch-read-1",
-                  "id": "batch-read-1",
-                  "name": "read_file",
+                  "blockId": "tool:batch-grep-1",
+                  "id": "batch-grep-1",
+                  "name": "grep_search",
                   "taskId": "golden-task:att-execute-json-batch-1",
                   "llmRound": 0,
                   "result": {
@@ -2963,24 +3009,6 @@
               {
                 "roundNum": 8700000,
                 "llmRound": 0,
-                "toolCallId": "batch-grep-1",
-                "toolName": "grep_search",
-                "query": "Search /GOLDEN_MARKER/",
-                "toolArgs": "{\"query\":\"GOLDEN_MARKER\"}",
-                "tStart": 1700000000000,
-                "attentionKind": "routine",
-                "source": "execute_calls",
-                "parentToolCallId": "call-exec-readonly",
-                "taskId": "golden-task:att-execute-json-batch-1",
-                "attemptId": "att-execute-json-batch-1",
-                "status": "done",
-                "toolContent": "alpha.txt:2:line 2: GOLDEN_MARKER value=42",
-                "tEnd": 1700000000000,
-                "isError": false
-              },
-              {
-                "roundNum": 8700001,
-                "llmRound": 0,
                 "toolCallId": "batch-read-1",
                 "toolName": "read_file",
                 "query": "Read alpha.txt",
@@ -2993,6 +3021,24 @@
                 "attemptId": "att-execute-json-batch-1",
                 "status": "done",
                 "toolContent": "   1\tline 1: setup\n   2\tline 2: GOLDEN_MARKER value=42\n[Showing lines 1-2 of 2]",
+                "tEnd": 1700000000000,
+                "isError": false
+              },
+              {
+                "roundNum": 8700001,
+                "llmRound": 0,
+                "toolCallId": "batch-grep-1",
+                "toolName": "grep_search",
+                "query": "Search /GOLDEN_MARKER/",
+                "toolArgs": "{\"query\":\"GOLDEN_MARKER\"}",
+                "tStart": 1700000000000,
+                "attentionKind": "routine",
+                "source": "execute_calls",
+                "parentToolCallId": "call-exec-readonly",
+                "taskId": "golden-task:att-execute-json-batch-1",
+                "attemptId": "att-execute-json-batch-1",
+                "status": "done",
+                "toolContent": "alpha.txt:2:line 2: GOLDEN_MARKER value=42",
                 "tEnd": 1700000000000,
                 "isError": false
               },
@@ -3190,12 +3236,12 @@
                   "parent": "round-1",
                   "depth": 2,
                   "kind": "tool",
-                  "name": "grep_search",
+                  "name": "read_file",
                   "tStart": 1700000000000,
                   "tEnd": 1700000000000,
                   "status": "done",
                   "attrs": {
-                    "query": "Search /GOLDEN_MARKER/"
+                    "query": "Read alpha.txt"
                   }
                 },
                 {
@@ -3203,12 +3249,12 @@
                   "parent": "round-1",
                   "depth": 2,
                   "kind": "tool",
-                  "name": "read_file",
+                  "name": "grep_search",
                   "tStart": 1700000000000,
                   "tEnd": 1700000000000,
                   "status": "done",
                   "attrs": {
-                    "query": "Read alpha.txt"
+                    "query": "Search /GOLDEN_MARKER/"
                   }
                 },
                 {
@@ -3361,9 +3407,9 @@
               },
               {
                 "type": "tool_use",
-                "blockId": "tool:batch-grep-1",
-                "id": "batch-grep-1",
-                "name": "grep_search",
+                "blockId": "tool:batch-read-1",
+                "id": "batch-read-1",
+                "name": "read_file",
                 "taskId": "golden-task:att-execute-json-batch-1",
                 "llmRound": 0,
                 "result": {
@@ -3374,9 +3420,9 @@
               },
               {
                 "type": "tool_use",
-                "blockId": "tool:batch-read-1",
-                "id": "batch-read-1",
-                "name": "read_file",
+                "blockId": "tool:batch-grep-1",
+                "id": "batch-grep-1",
+                "name": "grep_search",
                 "taskId": "golden-task:att-execute-json-batch-1",
                 "llmRound": 0,
                 "result": {
@@ -6030,6 +6076,52 @@
                   "updateKind": "done",
                   "phase": null,
                   "modelContinuationStatus": "unavailable",
+                  "settlement": {
+                    "outcome": "completed",
+                    "finishReason": "stop",
+                    "usage": {
+                      "rounds": 0,
+                      "inputTokens": 0,
+                      "outputTokens": 0,
+                      "totalTokens": 0,
+                      "cacheReadTokens": 0,
+                      "cacheWriteTokens": 0,
+                      "thinkingTokens": 0,
+                      "estimatedCostUsd": 0.0,
+                      "prompt_tokens": 0,
+                      "completion_tokens": 0,
+                      "total_tokens": 0,
+                      "cache_read_tokens": 0,
+                      "cache_write_tokens": 0
+                    }
+                  },
+                  "turnState": {
+                    "turnId": "turn-execute-js-ptc-assistant",
+                    "status": "completed",
+                    "actor": "assistant",
+                    "kind": "reply",
+                    "currentAttemptId": "att-execute-js-ptc-1",
+                    "settlement": {
+                      "outcome": "completed",
+                      "finishReason": "stop",
+                      "usage": {
+                        "rounds": 0,
+                        "inputTokens": 0,
+                        "outputTokens": 0,
+                        "totalTokens": 0,
+                        "cacheReadTokens": 0,
+                        "cacheWriteTokens": 0,
+                        "thinkingTokens": 0,
+                        "estimatedCostUsd": 0.0,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "cache_write_tokens": 0
+                      }
+                    },
+                    "updatedAt": 1700000000000
+                  },
                   "projectionPatch": {
                     "version": 1,
                     "baseRevision": 36,
@@ -8926,133 +9018,33 @@
                           },
                           {
                             "type": "tool_catalog_match",
-                            "toolName": "integration_checkpoint",
-                            "title": "integration_checkpoint",
-                            "namespace": "core",
-                            "snippet": "Commit a verified checkpoint in a delegated Worker git worktree.",
+                            "toolName": "workspace_diff",
+                            "title": "workspace_diff",
+                            "namespace": "checkpoint",
+                            "snippet": "Show stat and unified diff between a shadow-git checkpoint and the current workspace (or another checkpoint).",
                             "arguments": [
                               {
-                                "name": "note",
-                                "type": "string",
-                                "required": false
-                              }
-                            ],
-                            "signature": "integration_checkpoint(note?: string) — Commit a verified checkpoint in a delegated Worker git worktree."
-                          },
-                          {
-                            "type": "tool_catalog_match",
-                            "toolName": "repair_project",
-                            "title": "repair_project",
-                            "namespace": "project",
-                            "snippet": "Inspect and repair project coordination bindings or prune stale git worktrees.",
-                            "arguments": [
-                              {
-                                "name": "project_path",
+                                "name": "from",
                                 "type": "string",
                                 "required": false
                               },
                               {
-                                "name": "prune_worktrees",
-                                "type": "boolean",
-                                "required": false
-                              }
-                            ],
-                            "signature": "repair_project(project_path?: string, prune_worktrees?: boolean) — Inspect and repair project coordination bindings or prune stale git worktrees."
-                          },
-                          {
-                            "type": "tool_catalog_match",
-                            "toolName": "delegate_project_work",
-                            "title": "delegate_project_work",
-                            "namespace": "project",
-                            "snippet": "Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.",
-                            "arguments": [
-                              {
-                                "name": "objective",
-                                "type": "string",
-                                "required": true
-                              },
-                              {
-                                "name": "title",
+                                "name": "to",
                                 "type": "string",
                                 "required": false
                               },
                               {
-                                "name": "project_path",
-                                "type": "string",
-                                "required": false
-                              },
-                              {
-                                "name": "acceptance_criteria",
-                                "type": "string",
-                                "required": false
-                              },
-                              {
-                                "name": "context",
-                                "type": "string",
-                                "required": false
-                              },
-                              {
-                                "name": "role",
-                                "type": "string",
-                                "required": false
-                              },
-                              {
-                                "name": "tier",
-                                "type": "\"fast\" | \"standard\"",
-                                "required": false
-                              },
-                              {
-                                "name": "work_class",
-                                "type": "\"bulk_free\" | \"standard_coding\" | \"deep_reasoning\" | \"independent_review\" | \"local_private\"",
-                                "required": false
-                              },
-                              {
-                                "name": "resource_hints",
+                                "name": "paths",
                                 "type": "string[]",
                                 "required": false
                               },
                               {
-                                "name": "model",
-                                "type": "string",
-                                "required": false
-                              },
-                              {
-                                "name": "runtime",
-                                "type": "\"opencode_acp\" | \"codex_app_server\" | \"claude_code\"",
-                                "required": false
-                              },
-                              {
-                                "name": "use_worktree",
+                                "name": "stat_only",
                                 "type": "boolean",
-                                "required": false
-                              },
-                              {
-                                "name": "read_only",
-                                "type": "boolean",
-                                "required": false
-                              },
-                              {
-                                "name": "dependencies",
-                                "type": "string[]",
-                                "required": false
-                              },
-                              {
-                                "name": "board_task_keys",
-                                "type": "string[]",
-                                "required": false
-                              },
-                              {
-                                "name": "idempotency_key",
-                                "type": "string",
-                                "required": false
-                              },
-                              {
-                                "name": "review",
-                                "type": "{ reviewers: ({ role: \"correctness\" | \"overclaim\" | \"references\" | \"custom\", focus?: string })[], subject?: string }",
                                 "required": false
                               }
                             ],
-                            "signature": "delegate_project_work(objective: string, title?: string, project_path?: string, acceptance_criteria?: string, context?: string, role?: string, tier?: \"fast\" | \"standard\", work_class?: \"bulk_free\" | \"standard_coding\" | \"deep_reasoning\" | \"independent_review\" | \"local_private\", resource_hints?: string[], model?: string, runtime?: \"opencode_acp\" | \"codex_app_server\" | \"claude_code\", use_worktree?: boolean, read_only?: boolean, dependencies?: string[], board_task_keys?: string[], idempotency_key?: string, review?: { reviewers: ({ role: \"correctness\" | \"overclaim\" | \"references\" | \"custom\", focus?: string })[], subject?: string }) — Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools."
+                            "signature": "workspace_diff(from?: string, to?: string, paths?: string[], stat_only?: boolean) — Show stat and unified diff between a shadow-git checkpoint and the current workspace (or another checkpoint)."
                           }
                         ]
                       },
@@ -9081,7 +9073,7 @@
                           2,
                           "toolSearchTotal"
                         ],
-                        "value": 12
+                        "value": 6
                       },
                       {
                         "op": "set",
@@ -9099,7 +9091,7 @@
                           2,
                           "toolSearchNextCursor"
                         ],
-                        "value": "OA"
+                        "value": null
                       },
                       {
                         "op": "set",
@@ -9171,7 +9163,7 @@
                           2,
                           "toolContent"
                         ],
-                        "value": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"detail_level\":\"compact\",\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"signature\":\"git_log(limit?: integer) — Show recent git commits.\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"signature\":\"git_status() — Show git status for the workspace.\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"signature\":\"git_diff(staged?: boolean) — Show git diff (or staged diff when staged=true).\"},{\"name\":\"workspace_checkpoint\",\"namespace\":\"checkpoint\",\"signature\":\"workspace_checkpoint(action?: \\\"create\\\" | \\\"list\\\", label?: string, turn_id?: string) — Create or list zero-interference shadow-git workspace checkpoints without touching .git/index or git status.\"},{\"name\":\"workspace_rewind\",\"namespace\":\"checkpoint\",\"signature\":\"workspace_rewind(checkpoint_id: string, paths?: string[], dry_run?: boolean) — Atomically restore the workspace (or selected paths) to a shadow-git checkpoint while preserving .git and ignored dirs.\"},{\"name\":\"integration_checkpoint\",\"namespace\":\"core\",\"signature\":\"integration_checkpoint(note?: string) — Commit a verified checkpoint in a delegated Worker git worktree.\"},{\"name\":\"repair_project\",\"namespace\":\"project\",\"signature\":\"repair_project(project_path?: string, prune_worktrees?: boolean) — Inspect and repair project coordination bindings or prune stale git worktrees.\"},{\"name\":\"delegate_project_work\",\"namespace\":\"project\",\"signature\":\"delegate_project_work(objective: string, title?: string, project_path?: string, acceptance_criteria?: string, context?: string, role?: string, tier?: \\\"fast\\\" | \\\"standard\\\", work_class?: \\\"bulk_free\\\" | \\\"standard_coding\\\" | \\\"deep_reasoning\\\" | \\\"independent_review\\\" | \\\"local_private\\\", resource_hints?: string[], model?: string, runtime?: \\\"opencode_acp\\\" | \\\"codex_app_server\\\" | \\\"claude_code\\\", use_worktree?: boolean, read_only?: boolean, dependencies?: string[], board_task_keys?: string[], idempotency_key?: string, review?: { reviewers: ({ role: \\\"correctness\\\" | \\\"overclaim\\\" | \\\"references\\\" | \\\"custom\\\", focus?: string })[], subject?: string }) — Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.\"}],\"execute_with\":\"execute\",\"next_cursor\":\"OA\",\"total\":12,\"notice\":\"Call execute with the exact retrieved name and arguments matching its signature/schema, using a JSON calls batch or async JS program. Pass an exact name, describe, detail=\\\"full\\\", or include_schema=true for full JSON Schema.\",\"items_returned\":8}"
+                        "value": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"detail_level\":\"compact\",\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"signature\":\"git_log(limit?: integer) — Show recent git commits.\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"signature\":\"git_status() — Show git status for the workspace.\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"signature\":\"git_diff(staged?: boolean) — Show git diff (or staged diff when staged=true).\"},{\"name\":\"workspace_checkpoint\",\"namespace\":\"checkpoint\",\"signature\":\"workspace_checkpoint(action?: \\\"create\\\" | \\\"list\\\", label?: string, turn_id?: string) — Create or list zero-interference shadow-git workspace checkpoints without touching .git/index or git status.\"},{\"name\":\"workspace_rewind\",\"namespace\":\"checkpoint\",\"signature\":\"workspace_rewind(checkpoint_id: string, paths?: string[], dry_run?: boolean) — Atomically restore the workspace (or selected paths) to a shadow-git checkpoint while preserving .git and ignored dirs.\"},{\"name\":\"workspace_diff\",\"namespace\":\"checkpoint\",\"signature\":\"workspace_diff(from?: string, to?: string, paths?: string[], stat_only?: boolean) — Show stat and unified diff between a shadow-git checkpoint and the current workspace (or another checkpoint).\"}],\"execute_with\":\"execute\",\"next_cursor\":null,\"total\":6,\"notice\":\"Call execute with the exact retrieved name and arguments matching its signature/schema, using a JSON calls batch or async JS program. Pass an exact name, describe, detail=\\\"full\\\", or include_schema=true for full JSON Schema.\",\"items_returned\":6}"
                       },
                       {
                         "op": "set",
@@ -9196,7 +9188,7 @@
                           "input": "{\"query\":\"git\"}",
                           "llmRound": 0,
                           "result": {
-                            "content": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"detail_level\":\"compact\",\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"signature\":\"git_log(limit?: integer) — Show recent git commits.\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"signature\":\"git_status() — Show git status for the workspace.\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"signature\":\"git_diff(staged?: boolean) — Show git diff (or staged diff when staged=true).\"},{\"name\":\"workspace_checkpoint\",\"namespace\":\"checkpoint\",\"signature\":\"workspace_checkpoint(action?: \\\"create\\\" | \\\"list\\\", label?: string, turn_id?: string) — Create or list zero-interference shadow-git workspace checkpoints without touching .git/index or git status.\"},{\"name\":\"workspace_rewind\",\"namespace\":\"checkpoint\",\"signature\":\"workspace_rewind(checkpoint_id: string, paths?: string[], dry_run?: boolean) — Atomically restore the workspace (or selected paths) to a shadow-git checkpoint while preserving .git and ignored dirs.\"},{\"name\":\"integration_checkpoint\",\"namespace\":\"core\",\"signature\":\"integration_checkpoint(note?: string) — Commit a verified checkpoint in a delegated Worker git worktree.\"},{\"name\":\"repair_project\",\"namespace\":\"project\",\"signature\":\"repair_project(project_path?: string, prune_worktrees?: boolean) — Inspect and repair project coordination bindings or prune stale git worktrees.\"},{\"name\":\"delegate_project_work\",\"namespace\":\"project\",\"signature\":\"delegate_project_work(objective: string, title?: string, project_path?: string, acceptance_criteria?: string, context?: string, role?: string, tier?: \\\"fast\\\" | \\\"standard\\\", work_class?: \\\"bulk_free\\\" | \\\"standard_coding\\\" | \\\"deep_reasoning\\\" | \\\"independent_review\\\" | \\\"local_private\\\", resource_hints?: string[], model?: string, runtime?: \\\"opencode_acp\\\" | \\\"codex_app_server\\\" | \\\"claude_code\\\", use_worktree?: boolean, read_only?: boolean, dependencies?: string[], board_task_keys?: string[], idempotency_key?: string, review?: { reviewers: ({ role: \\\"correctness\\\" | \\\"overclaim\\\" | \\\"references\\\" | \\\"custom\\\", focus?: string })[], subject?: string }) — Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.\"}],\"execute_with\":\"execute\",\"next_cursor\":\"OA\",\"total\":12,\"notice\":\"Call execute with the exact retrieved name and arguments matching its signature/schema, using a JSON calls batch or async JS program. Pass an exact name, describe, detail=\\\"full\\\", or include_schema=true for full JSON Schema.\",\"items_returned\":8}",
+                            "content": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"detail_level\":\"compact\",\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"signature\":\"git_log(limit?: integer) — Show recent git commits.\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"signature\":\"git_status() — Show git status for the workspace.\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"signature\":\"git_diff(staged?: boolean) — Show git diff (or staged diff when staged=true).\"},{\"name\":\"workspace_checkpoint\",\"namespace\":\"checkpoint\",\"signature\":\"workspace_checkpoint(action?: \\\"create\\\" | \\\"list\\\", label?: string, turn_id?: string) — Create or list zero-interference shadow-git workspace checkpoints without touching .git/index or git status.\"},{\"name\":\"workspace_rewind\",\"namespace\":\"checkpoint\",\"signature\":\"workspace_rewind(checkpoint_id: string, paths?: string[], dry_run?: boolean) — Atomically restore the workspace (or selected paths) to a shadow-git checkpoint while preserving .git and ignored dirs.\"},{\"name\":\"workspace_diff\",\"namespace\":\"checkpoint\",\"signature\":\"workspace_diff(from?: string, to?: string, paths?: string[], stat_only?: boolean) — Show stat and unified diff between a shadow-git checkpoint and the current workspace (or another checkpoint).\"}],\"execute_with\":\"execute\",\"next_cursor\":null,\"total\":6,\"notice\":\"Call execute with the exact retrieved name and arguments matching its signature/schema, using a JSON calls batch or async JS program. Pass an exact name, describe, detail=\\\"full\\\", or include_schema=true for full JSON Schema.\",\"items_returned\":6}",
                             "status": "done"
                           },
                           "roundNum": 3,
@@ -9560,6 +9552,52 @@
                   "updateKind": "done",
                   "phase": null,
                   "modelContinuationStatus": "unavailable",
+                  "settlement": {
+                    "outcome": "completed",
+                    "finishReason": "stop",
+                    "usage": {
+                      "rounds": 0,
+                      "inputTokens": 0,
+                      "outputTokens": 0,
+                      "totalTokens": 0,
+                      "cacheReadTokens": 0,
+                      "cacheWriteTokens": 0,
+                      "thinkingTokens": 0,
+                      "estimatedCostUsd": 0.0,
+                      "prompt_tokens": 0,
+                      "completion_tokens": 0,
+                      "total_tokens": 0,
+                      "cache_read_tokens": 0,
+                      "cache_write_tokens": 0
+                    }
+                  },
+                  "turnState": {
+                    "turnId": "turn-direct-readonly-assistant",
+                    "status": "completed",
+                    "actor": "assistant",
+                    "kind": "reply",
+                    "currentAttemptId": "att-direct-readonly-1",
+                    "settlement": {
+                      "outcome": "completed",
+                      "finishReason": "stop",
+                      "usage": {
+                        "rounds": 0,
+                        "inputTokens": 0,
+                        "outputTokens": 0,
+                        "totalTokens": 0,
+                        "cacheReadTokens": 0,
+                        "cacheWriteTokens": 0,
+                        "thinkingTokens": 0,
+                        "estimatedCostUsd": 0.0,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "cache_write_tokens": 0
+                      }
+                    },
+                    "updatedAt": 1700000000000
+                  },
                   "projectionPatch": {
                     "version": 1,
                     "baseRevision": 19,
@@ -10206,140 +10244,40 @@
                     },
                     {
                       "type": "tool_catalog_match",
-                      "toolName": "integration_checkpoint",
-                      "title": "integration_checkpoint",
-                      "namespace": "core",
-                      "snippet": "Commit a verified checkpoint in a delegated Worker git worktree.",
+                      "toolName": "workspace_diff",
+                      "title": "workspace_diff",
+                      "namespace": "checkpoint",
+                      "snippet": "Show stat and unified diff between a shadow-git checkpoint and the current workspace (or another checkpoint).",
                       "arguments": [
                         {
-                          "name": "note",
-                          "type": "string",
-                          "required": false
-                        }
-                      ],
-                      "signature": "integration_checkpoint(note?: string) — Commit a verified checkpoint in a delegated Worker git worktree."
-                    },
-                    {
-                      "type": "tool_catalog_match",
-                      "toolName": "repair_project",
-                      "title": "repair_project",
-                      "namespace": "project",
-                      "snippet": "Inspect and repair project coordination bindings or prune stale git worktrees.",
-                      "arguments": [
-                        {
-                          "name": "project_path",
+                          "name": "from",
                           "type": "string",
                           "required": false
                         },
                         {
-                          "name": "prune_worktrees",
-                          "type": "boolean",
-                          "required": false
-                        }
-                      ],
-                      "signature": "repair_project(project_path?: string, prune_worktrees?: boolean) — Inspect and repair project coordination bindings or prune stale git worktrees."
-                    },
-                    {
-                      "type": "tool_catalog_match",
-                      "toolName": "delegate_project_work",
-                      "title": "delegate_project_work",
-                      "namespace": "project",
-                      "snippet": "Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.",
-                      "arguments": [
-                        {
-                          "name": "objective",
-                          "type": "string",
-                          "required": true
-                        },
-                        {
-                          "name": "title",
+                          "name": "to",
                           "type": "string",
                           "required": false
                         },
                         {
-                          "name": "project_path",
-                          "type": "string",
-                          "required": false
-                        },
-                        {
-                          "name": "acceptance_criteria",
-                          "type": "string",
-                          "required": false
-                        },
-                        {
-                          "name": "context",
-                          "type": "string",
-                          "required": false
-                        },
-                        {
-                          "name": "role",
-                          "type": "string",
-                          "required": false
-                        },
-                        {
-                          "name": "tier",
-                          "type": "\"fast\" | \"standard\"",
-                          "required": false
-                        },
-                        {
-                          "name": "work_class",
-                          "type": "\"bulk_free\" | \"standard_coding\" | \"deep_reasoning\" | \"independent_review\" | \"local_private\"",
-                          "required": false
-                        },
-                        {
-                          "name": "resource_hints",
+                          "name": "paths",
                           "type": "string[]",
                           "required": false
                         },
                         {
-                          "name": "model",
-                          "type": "string",
-                          "required": false
-                        },
-                        {
-                          "name": "runtime",
-                          "type": "\"opencode_acp\" | \"codex_app_server\" | \"claude_code\"",
-                          "required": false
-                        },
-                        {
-                          "name": "use_worktree",
+                          "name": "stat_only",
                           "type": "boolean",
-                          "required": false
-                        },
-                        {
-                          "name": "read_only",
-                          "type": "boolean",
-                          "required": false
-                        },
-                        {
-                          "name": "dependencies",
-                          "type": "string[]",
-                          "required": false
-                        },
-                        {
-                          "name": "board_task_keys",
-                          "type": "string[]",
-                          "required": false
-                        },
-                        {
-                          "name": "idempotency_key",
-                          "type": "string",
-                          "required": false
-                        },
-                        {
-                          "name": "review",
-                          "type": "{ reviewers: ({ role: \"correctness\" | \"overclaim\" | \"references\" | \"custom\", focus?: string })[], subject?: string }",
                           "required": false
                         }
                       ],
-                      "signature": "delegate_project_work(objective: string, title?: string, project_path?: string, acceptance_criteria?: string, context?: string, role?: string, tier?: \"fast\" | \"standard\", work_class?: \"bulk_free\" | \"standard_coding\" | \"deep_reasoning\" | \"independent_review\" | \"local_private\", resource_hints?: string[], model?: string, runtime?: \"opencode_acp\" | \"codex_app_server\" | \"claude_code\", use_worktree?: boolean, read_only?: boolean, dependencies?: string[], board_task_keys?: string[], idempotency_key?: string, review?: { reviewers: ({ role: \"correctness\" | \"overclaim\" | \"references\" | \"custom\", focus?: string })[], subject?: string }) — Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools."
+                      "signature": "workspace_diff(from?: string, to?: string, paths?: string[], stat_only?: boolean) — Show stat and unified diff between a shadow-git checkpoint and the current workspace (or another checkpoint)."
                     }
                   ],
                   "tEnd": 1700000000000,
-                  "toolSearchTotal": 12,
+                  "toolSearchTotal": 6,
                   "toolSearchFailOpen": false,
-                  "toolSearchNextCursor": "OA",
-                  "toolContent": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"detail_level\":\"compact\",\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"signature\":\"git_log(limit?: integer) — Show recent git commits.\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"signature\":\"git_status() — Show git status for the workspace.\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"signature\":\"git_diff(staged?: boolean) — Show git diff (or staged diff when staged=true).\"},{\"name\":\"workspace_checkpoint\",\"namespace\":\"checkpoint\",\"signature\":\"workspace_checkpoint(action?: \\\"create\\\" | \\\"list\\\", label?: string, turn_id?: string) — Create or list zero-interference shadow-git workspace checkpoints without touching .git/index or git status.\"},{\"name\":\"workspace_rewind\",\"namespace\":\"checkpoint\",\"signature\":\"workspace_rewind(checkpoint_id: string, paths?: string[], dry_run?: boolean) — Atomically restore the workspace (or selected paths) to a shadow-git checkpoint while preserving .git and ignored dirs.\"},{\"name\":\"integration_checkpoint\",\"namespace\":\"core\",\"signature\":\"integration_checkpoint(note?: string) — Commit a verified checkpoint in a delegated Worker git worktree.\"},{\"name\":\"repair_project\",\"namespace\":\"project\",\"signature\":\"repair_project(project_path?: string, prune_worktrees?: boolean) — Inspect and repair project coordination bindings or prune stale git worktrees.\"},{\"name\":\"delegate_project_work\",\"namespace\":\"project\",\"signature\":\"delegate_project_work(objective: string, title?: string, project_path?: string, acceptance_criteria?: string, context?: string, role?: string, tier?: \\\"fast\\\" | \\\"standard\\\", work_class?: \\\"bulk_free\\\" | \\\"standard_coding\\\" | \\\"deep_reasoning\\\" | \\\"independent_review\\\" | \\\"local_private\\\", resource_hints?: string[], model?: string, runtime?: \\\"opencode_acp\\\" | \\\"codex_app_server\\\" | \\\"claude_code\\\", use_worktree?: boolean, read_only?: boolean, dependencies?: string[], board_task_keys?: string[], idempotency_key?: string, review?: { reviewers: ({ role: \\\"correctness\\\" | \\\"overclaim\\\" | \\\"references\\\" | \\\"custom\\\", focus?: string })[], subject?: string }) — Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.\"}],\"execute_with\":\"execute\",\"next_cursor\":\"OA\",\"total\":12,\"notice\":\"Call execute with the exact retrieved name and arguments matching its signature/schema, using a JSON calls batch or async JS program. Pass an exact name, describe, detail=\\\"full\\\", or include_schema=true for full JSON Schema.\",\"items_returned\":8}",
+                  "toolSearchNextCursor": null,
+                  "toolContent": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"detail_level\":\"compact\",\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"signature\":\"git_log(limit?: integer) — Show recent git commits.\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"signature\":\"git_status() — Show git status for the workspace.\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"signature\":\"git_diff(staged?: boolean) — Show git diff (or staged diff when staged=true).\"},{\"name\":\"workspace_checkpoint\",\"namespace\":\"checkpoint\",\"signature\":\"workspace_checkpoint(action?: \\\"create\\\" | \\\"list\\\", label?: string, turn_id?: string) — Create or list zero-interference shadow-git workspace checkpoints without touching .git/index or git status.\"},{\"name\":\"workspace_rewind\",\"namespace\":\"checkpoint\",\"signature\":\"workspace_rewind(checkpoint_id: string, paths?: string[], dry_run?: boolean) — Atomically restore the workspace (or selected paths) to a shadow-git checkpoint while preserving .git and ignored dirs.\"},{\"name\":\"workspace_diff\",\"namespace\":\"checkpoint\",\"signature\":\"workspace_diff(from?: string, to?: string, paths?: string[], stat_only?: boolean) — Show stat and unified diff between a shadow-git checkpoint and the current workspace (or another checkpoint).\"}],\"execute_with\":\"execute\",\"next_cursor\":null,\"total\":6,\"notice\":\"Call execute with the exact retrieved name and arguments matching its signature/schema, using a JSON calls batch or async JS program. Pass an exact name, describe, detail=\\\"full\\\", or include_schema=true for full JSON Schema.\",\"items_returned\":6}",
                   "isError": false
                 },
                 {
@@ -10698,140 +10636,40 @@
                   },
                   {
                     "type": "tool_catalog_match",
-                    "toolName": "integration_checkpoint",
-                    "title": "integration_checkpoint",
-                    "namespace": "core",
-                    "snippet": "Commit a verified checkpoint in a delegated Worker git worktree.",
+                    "toolName": "workspace_diff",
+                    "title": "workspace_diff",
+                    "namespace": "checkpoint",
+                    "snippet": "Show stat and unified diff between a shadow-git checkpoint and the current workspace (or another checkpoint).",
                     "arguments": [
                       {
-                        "name": "note",
-                        "type": "string",
-                        "required": false
-                      }
-                    ],
-                    "signature": "integration_checkpoint(note?: string) — Commit a verified checkpoint in a delegated Worker git worktree."
-                  },
-                  {
-                    "type": "tool_catalog_match",
-                    "toolName": "repair_project",
-                    "title": "repair_project",
-                    "namespace": "project",
-                    "snippet": "Inspect and repair project coordination bindings or prune stale git worktrees.",
-                    "arguments": [
-                      {
-                        "name": "project_path",
+                        "name": "from",
                         "type": "string",
                         "required": false
                       },
                       {
-                        "name": "prune_worktrees",
-                        "type": "boolean",
-                        "required": false
-                      }
-                    ],
-                    "signature": "repair_project(project_path?: string, prune_worktrees?: boolean) — Inspect and repair project coordination bindings or prune stale git worktrees."
-                  },
-                  {
-                    "type": "tool_catalog_match",
-                    "toolName": "delegate_project_work",
-                    "title": "delegate_project_work",
-                    "namespace": "project",
-                    "snippet": "Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.",
-                    "arguments": [
-                      {
-                        "name": "objective",
-                        "type": "string",
-                        "required": true
-                      },
-                      {
-                        "name": "title",
+                        "name": "to",
                         "type": "string",
                         "required": false
                       },
                       {
-                        "name": "project_path",
-                        "type": "string",
-                        "required": false
-                      },
-                      {
-                        "name": "acceptance_criteria",
-                        "type": "string",
-                        "required": false
-                      },
-                      {
-                        "name": "context",
-                        "type": "string",
-                        "required": false
-                      },
-                      {
-                        "name": "role",
-                        "type": "string",
-                        "required": false
-                      },
-                      {
-                        "name": "tier",
-                        "type": "\"fast\" | \"standard\"",
-                        "required": false
-                      },
-                      {
-                        "name": "work_class",
-                        "type": "\"bulk_free\" | \"standard_coding\" | \"deep_reasoning\" | \"independent_review\" | \"local_private\"",
-                        "required": false
-                      },
-                      {
-                        "name": "resource_hints",
+                        "name": "paths",
                         "type": "string[]",
                         "required": false
                       },
                       {
-                        "name": "model",
-                        "type": "string",
-                        "required": false
-                      },
-                      {
-                        "name": "runtime",
-                        "type": "\"opencode_acp\" | \"codex_app_server\" | \"claude_code\"",
-                        "required": false
-                      },
-                      {
-                        "name": "use_worktree",
+                        "name": "stat_only",
                         "type": "boolean",
-                        "required": false
-                      },
-                      {
-                        "name": "read_only",
-                        "type": "boolean",
-                        "required": false
-                      },
-                      {
-                        "name": "dependencies",
-                        "type": "string[]",
-                        "required": false
-                      },
-                      {
-                        "name": "board_task_keys",
-                        "type": "string[]",
-                        "required": false
-                      },
-                      {
-                        "name": "idempotency_key",
-                        "type": "string",
-                        "required": false
-                      },
-                      {
-                        "name": "review",
-                        "type": "{ reviewers: ({ role: \"correctness\" | \"overclaim\" | \"references\" | \"custom\", focus?: string })[], subject?: string }",
                         "required": false
                       }
                     ],
-                    "signature": "delegate_project_work(objective: string, title?: string, project_path?: string, acceptance_criteria?: string, context?: string, role?: string, tier?: \"fast\" | \"standard\", work_class?: \"bulk_free\" | \"standard_coding\" | \"deep_reasoning\" | \"independent_review\" | \"local_private\", resource_hints?: string[], model?: string, runtime?: \"opencode_acp\" | \"codex_app_server\" | \"claude_code\", use_worktree?: boolean, read_only?: boolean, dependencies?: string[], board_task_keys?: string[], idempotency_key?: string, review?: { reviewers: ({ role: \"correctness\" | \"overclaim\" | \"references\" | \"custom\", focus?: string })[], subject?: string }) — Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools."
+                    "signature": "workspace_diff(from?: string, to?: string, paths?: string[], stat_only?: boolean) — Show stat and unified diff between a shadow-git checkpoint and the current workspace (or another checkpoint)."
                   }
                 ],
                 "tEnd": 1700000000000,
-                "toolSearchTotal": 12,
+                "toolSearchTotal": 6,
                 "toolSearchFailOpen": false,
-                "toolSearchNextCursor": "OA",
-                "toolContent": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"detail_level\":\"compact\",\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"signature\":\"git_log(limit?: integer) — Show recent git commits.\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"signature\":\"git_status() — Show git status for the workspace.\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"signature\":\"git_diff(staged?: boolean) — Show git diff (or staged diff when staged=true).\"},{\"name\":\"workspace_checkpoint\",\"namespace\":\"checkpoint\",\"signature\":\"workspace_checkpoint(action?: \\\"create\\\" | \\\"list\\\", label?: string, turn_id?: string) — Create or list zero-interference shadow-git workspace checkpoints without touching .git/index or git status.\"},{\"name\":\"workspace_rewind\",\"namespace\":\"checkpoint\",\"signature\":\"workspace_rewind(checkpoint_id: string, paths?: string[], dry_run?: boolean) — Atomically restore the workspace (or selected paths) to a shadow-git checkpoint while preserving .git and ignored dirs.\"},{\"name\":\"integration_checkpoint\",\"namespace\":\"core\",\"signature\":\"integration_checkpoint(note?: string) — Commit a verified checkpoint in a delegated Worker git worktree.\"},{\"name\":\"repair_project\",\"namespace\":\"project\",\"signature\":\"repair_project(project_path?: string, prune_worktrees?: boolean) — Inspect and repair project coordination bindings or prune stale git worktrees.\"},{\"name\":\"delegate_project_work\",\"namespace\":\"project\",\"signature\":\"delegate_project_work(objective: string, title?: string, project_path?: string, acceptance_criteria?: string, context?: string, role?: string, tier?: \\\"fast\\\" | \\\"standard\\\", work_class?: \\\"bulk_free\\\" | \\\"standard_coding\\\" | \\\"deep_reasoning\\\" | \\\"independent_review\\\" | \\\"local_private\\\", resource_hints?: string[], model?: string, runtime?: \\\"opencode_acp\\\" | \\\"codex_app_server\\\" | \\\"claude_code\\\", use_worktree?: boolean, read_only?: boolean, dependencies?: string[], board_task_keys?: string[], idempotency_key?: string, review?: { reviewers: ({ role: \\\"correctness\\\" | \\\"overclaim\\\" | \\\"references\\\" | \\\"custom\\\", focus?: string })[], subject?: string }) — Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.\"}],\"execute_with\":\"execute\",\"next_cursor\":\"OA\",\"total\":12,\"notice\":\"Call execute with the exact retrieved name and arguments matching its signature/schema, using a JSON calls batch or async JS program. Pass an exact name, describe, detail=\\\"full\\\", or include_schema=true for full JSON Schema.\",\"items_returned\":8}",
+                "toolSearchNextCursor": null,
+                "toolContent": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"detail_level\":\"compact\",\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"signature\":\"git_log(limit?: integer) — Show recent git commits.\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"signature\":\"git_status() — Show git status for the workspace.\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"signature\":\"git_diff(staged?: boolean) — Show git diff (or staged diff when staged=true).\"},{\"name\":\"workspace_checkpoint\",\"namespace\":\"checkpoint\",\"signature\":\"workspace_checkpoint(action?: \\\"create\\\" | \\\"list\\\", label?: string, turn_id?: string) — Create or list zero-interference shadow-git workspace checkpoints without touching .git/index or git status.\"},{\"name\":\"workspace_rewind\",\"namespace\":\"checkpoint\",\"signature\":\"workspace_rewind(checkpoint_id: string, paths?: string[], dry_run?: boolean) — Atomically restore the workspace (or selected paths) to a shadow-git checkpoint while preserving .git and ignored dirs.\"},{\"name\":\"workspace_diff\",\"namespace\":\"checkpoint\",\"signature\":\"workspace_diff(from?: string, to?: string, paths?: string[], stat_only?: boolean) — Show stat and unified diff between a shadow-git checkpoint and the current workspace (or another checkpoint).\"}],\"execute_with\":\"execute\",\"next_cursor\":null,\"total\":6,\"notice\":\"Call execute with the exact retrieved name and arguments matching its signature/schema, using a JSON calls batch or async JS program. Pass an exact name, describe, detail=\\\"full\\\", or include_schema=true for full JSON Schema.\",\"items_returned\":6}",
                 "isError": false
               },
               {
@@ -13360,6 +13198,52 @@
                   "updateKind": "done",
                   "phase": null,
                   "modelContinuationStatus": "unavailable",
+                  "settlement": {
+                    "outcome": "completed",
+                    "finishReason": "stop",
+                    "usage": {
+                      "rounds": 0,
+                      "inputTokens": 0,
+                      "outputTokens": 0,
+                      "totalTokens": 0,
+                      "cacheReadTokens": 0,
+                      "cacheWriteTokens": 0,
+                      "thinkingTokens": 0,
+                      "estimatedCostUsd": 0.0,
+                      "prompt_tokens": 0,
+                      "completion_tokens": 0,
+                      "total_tokens": 0,
+                      "cache_read_tokens": 0,
+                      "cache_write_tokens": 0
+                    }
+                  },
+                  "turnState": {
+                    "turnId": "turn-direct-mutating-assistant",
+                    "status": "completed",
+                    "actor": "assistant",
+                    "kind": "reply",
+                    "currentAttemptId": "att-direct-mutating-1",
+                    "settlement": {
+                      "outcome": "completed",
+                      "finishReason": "stop",
+                      "usage": {
+                        "rounds": 0,
+                        "inputTokens": 0,
+                        "outputTokens": 0,
+                        "totalTokens": 0,
+                        "cacheReadTokens": 0,
+                        "cacheWriteTokens": 0,
+                        "thinkingTokens": 0,
+                        "estimatedCostUsd": 0.0,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "cache_write_tokens": 0
+                      }
+                    },
+                    "updatedAt": 1700000000000
+                  },
                   "projectionPatch": {
                     "version": 1,
                     "baseRevision": 31,
@@ -15578,6 +15462,52 @@
                   "updateKind": "done",
                   "phase": null,
                   "modelContinuationStatus": "unavailable",
+                  "settlement": {
+                    "outcome": "completed",
+                    "finishReason": "stop",
+                    "usage": {
+                      "rounds": 0,
+                      "inputTokens": 0,
+                      "outputTokens": 0,
+                      "totalTokens": 0,
+                      "cacheReadTokens": 0,
+                      "cacheWriteTokens": 0,
+                      "thinkingTokens": 0,
+                      "estimatedCostUsd": 0.0,
+                      "prompt_tokens": 0,
+                      "completion_tokens": 0,
+                      "total_tokens": 0,
+                      "cache_read_tokens": 0,
+                      "cache_write_tokens": 0
+                    }
+                  },
+                  "turnState": {
+                    "turnId": "turn-multi-round-parity-assistant",
+                    "status": "completed",
+                    "actor": "assistant",
+                    "kind": "reply",
+                    "currentAttemptId": "att-multi-round-parity-1",
+                    "settlement": {
+                      "outcome": "completed",
+                      "finishReason": "stop",
+                      "usage": {
+                        "rounds": 0,
+                        "inputTokens": 0,
+                        "outputTokens": 0,
+                        "totalTokens": 0,
+                        "cacheReadTokens": 0,
+                        "cacheWriteTokens": 0,
+                        "thinkingTokens": 0,
+                        "estimatedCostUsd": 0.0,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "cache_write_tokens": 0
+                      }
+                    },
+                    "updatedAt": 1700000000000
+                  },
                   "projectionPatch": {
                     "version": 1,
                     "baseRevision": 12,
@@ -18345,6 +18275,52 @@
                   "updateKind": "done",
                   "phase": null,
                   "modelContinuationStatus": "unavailable",
+                  "settlement": {
+                    "outcome": "completed",
+                    "finishReason": "stop",
+                    "usage": {
+                      "rounds": 0,
+                      "inputTokens": 0,
+                      "outputTokens": 0,
+                      "totalTokens": 0,
+                      "cacheReadTokens": 0,
+                      "cacheWriteTokens": 0,
+                      "thinkingTokens": 0,
+                      "estimatedCostUsd": 0.0,
+                      "prompt_tokens": 0,
+                      "completion_tokens": 0,
+                      "total_tokens": 0,
+                      "cache_read_tokens": 0,
+                      "cache_write_tokens": 0
+                    }
+                  },
+                  "turnState": {
+                    "turnId": "turn-rejection-legacy-assistant",
+                    "status": "completed",
+                    "actor": "assistant",
+                    "kind": "reply",
+                    "currentAttemptId": "att-rejection-legacy-1",
+                    "settlement": {
+                      "outcome": "completed",
+                      "finishReason": "stop",
+                      "usage": {
+                        "rounds": 0,
+                        "inputTokens": 0,
+                        "outputTokens": 0,
+                        "totalTokens": 0,
+                        "cacheReadTokens": 0,
+                        "cacheWriteTokens": 0,
+                        "thinkingTokens": 0,
+                        "estimatedCostUsd": 0.0,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "cache_write_tokens": 0
+                      }
+                    },
+                    "updatedAt": 1700000000000
+                  },
                   "projectionPatch": {
                     "version": 1,
                     "baseRevision": 18,
@@ -19718,7 +19694,8 @@
         "heartbeatIntervalMs": 15000,
         "settings": {
           "model": "claude-opus-4-6",
-          "thinkingDepth": "high"
+          "thinkingDepth": "high",
+          "preset": "claude-opus-4-6"
         },
         "turns": [
           {
@@ -21229,6 +21206,58 @@
                   "updateKind": "done",
                   "phase": null,
                   "modelContinuationStatus": "unavailable",
+                  "settlement": {
+                    "outcome": "completed",
+                    "finishReason": "stop",
+                    "usage": {
+                      "rounds": 2,
+                      "inputTokens": 19800,
+                      "outputTokens": 570,
+                      "totalTokens": 20370,
+                      "cacheReadTokens": 17700,
+                      "cacheWriteTokens": 500,
+                      "thinkingTokens": 290,
+                      "estimatedCostUsd": 0.0343,
+                      "prompt_tokens": 19800,
+                      "completion_tokens": 570,
+                      "total_tokens": 20370,
+                      "cache_read_tokens": 17700,
+                      "cache_write_tokens": 500,
+                      "reasoning_tokens": 290,
+                      "cost_usd": 0.0343,
+                      "stream_elapsed_ms": 0
+                    }
+                  },
+                  "turnState": {
+                    "turnId": "turn-telemetry-usage-assistant",
+                    "status": "completed",
+                    "actor": "assistant",
+                    "kind": "reply",
+                    "currentAttemptId": "att-telemetry-usage-1",
+                    "settlement": {
+                      "outcome": "completed",
+                      "finishReason": "stop",
+                      "usage": {
+                        "rounds": 2,
+                        "inputTokens": 19800,
+                        "outputTokens": 570,
+                        "totalTokens": 20370,
+                        "cacheReadTokens": 17700,
+                        "cacheWriteTokens": 500,
+                        "thinkingTokens": 290,
+                        "estimatedCostUsd": 0.0343,
+                        "prompt_tokens": 19800,
+                        "completion_tokens": 570,
+                        "total_tokens": 20370,
+                        "cache_read_tokens": 17700,
+                        "cache_write_tokens": 500,
+                        "reasoning_tokens": 290,
+                        "cost_usd": 0.0343,
+                        "stream_elapsed_ms": 0
+                      }
+                    },
+                    "updatedAt": 1700000000000
+                  },
                   "projectionPatch": {
                     "version": 1,
                     "baseRevision": 13,
@@ -21544,7 +21573,8 @@
         "heartbeatIntervalMs": 15000,
         "settings": {
           "model": "claude-opus-4-6",
-          "thinkingDepth": "high"
+          "thinkingDepth": "high",
+          "preset": "claude-opus-4-6"
         },
         "turns": [
           {
@@ -21731,6 +21761,7 @@
                     "cache_read_input_tokens": 8000,
                     "cache_creation_input_tokens": 500,
                     "reasoning_tokens": 180,
+                    "stream_elapsed_ms": 0,
                     "prompt_tokens": 9700,
                     "completion_tokens": 350,
                     "total_tokens": 10050,
@@ -21753,6 +21784,7 @@
                     "output_tokens": 220,
                     "cache_read_input_tokens": 9700,
                     "reasoning_tokens": 110,
+                    "stream_elapsed_ms": 0,
                     "prompt_tokens": 10100,
                     "completion_tokens": 220,
                     "total_tokens": 10320,
@@ -22440,12 +22472,10 @@
               "evidence": "user_abort",
               "resumeOptions": [
                 {
-                  "operation": "continue",
-                  "anchor": {}
-                },
-                {
-                  "operation": "checkpoint_resume",
-                  "anchor": {}
+                  "operation": "regenerate",
+                  "anchor": {
+                    "type": "turn_start"
+                  }
                 }
               ],
               "providerFinishReason": null,

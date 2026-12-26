@@ -2864,10 +2864,6 @@ pub fn list_ahead_integration_refs_with_env(
     env: &HashMap<String, String>,
 ) -> ProjectResult<Vec<Value>> {
     let top = resolve_repo_top(repo_root, env)?;
-    let head_oid = cl_rev(&top, "HEAD", env)?;
-    if head_oid.is_empty() {
-        return Ok(Vec::new());
-    }
     let refs_raw = cl_git(
         &top,
         &[
@@ -2881,7 +2877,14 @@ pub fn list_ahead_integration_refs_with_env(
         true,
     )?
     .stdout_str();
-    let dirty_paths = canonical_dirty_paths(&top, env).unwrap_or_default();
+    if refs_raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let head_oid = cl_rev(&top, "HEAD", env)?;
+    if head_oid.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut dirty_paths: Option<BTreeSet<String>> = None;
     let mut ahead = Vec::new();
     for line in refs_raw.lines() {
         let Some((refname, oid)) = line.split_once('\t') else {
@@ -2899,10 +2902,12 @@ pub fn list_ahead_integration_refs_with_env(
         if ahead_count == 0 {
             continue;
         }
+        let dirty =
+            dirty_paths.get_or_insert_with(|| canonical_dirty_paths(&top, env).unwrap_or_default());
         let changed_paths = diff_changed_paths(&top, &head_oid, oid, env).unwrap_or_default();
         let overlap: Vec<String> = changed_paths
             .iter()
-            .filter(|p| dirty_paths.contains(*p))
+            .filter(|p| dirty.contains(*p))
             .cloned()
             .collect();
         ahead.push(json!({
@@ -2915,6 +2920,96 @@ pub fn list_ahead_integration_refs_with_env(
         }));
     }
     Ok(ahead)
+}
+
+/// Fast single-pass read of `(total_integration_ahead_commits, checkout_is_dirty)`
+/// for Attention Center health reporting. Avoids the duplicate `git status`,
+/// redundant `rev-parse --show-toplevel`, `merge-base --is-ancestor`, and
+/// `diff --name-only` invocations that full `list_ahead_integration_refs` pays
+/// when only the aggregate ahead count and dirty boolean are needed.
+pub fn inspect_repo_integration_ahead_and_dirty(repo_root: &Path) -> (usize, bool) {
+    if !repo_root.is_dir() || !repo_root.join(".git").exists() {
+        return (0, false);
+    }
+    let (ahead, dirty) = std::thread::scope(|scope| {
+        let status_handle = scope.spawn(|| {
+            match Command::new("git")
+                .arg("-C")
+                .arg(repo_root)
+                .args(["status", "--porcelain=v1", "-z", "--untracked-files=normal"])
+                .output()
+            {
+                Ok(out) if out.status.success() => !out.stdout.is_empty(),
+                _ => false,
+            }
+        });
+        let ahead = match Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args([
+                "for-each-ref",
+                "--format=%(objectname)",
+                INTEGRATION_REF_PREFIX,
+            ])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let oids: Vec<&str> = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect();
+                if oids.is_empty() {
+                    0usize
+                } else {
+                    let head_oid = Command::new("git")
+                        .arg("-C")
+                        .arg(repo_root)
+                        .args(["rev-parse", "--verify", "HEAD"])
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                        .unwrap_or_default();
+                    if head_oid.is_empty() {
+                        0usize
+                    } else {
+                        let mut cache: HashMap<&str, usize> = HashMap::new();
+                        let mut total = 0usize;
+                        for oid in oids {
+                            if oid == head_oid {
+                                continue;
+                            }
+                            let count = *cache.entry(oid).or_insert_with(|| {
+                                let range = format!("{head_oid}..{oid}");
+                                Command::new("git")
+                                    .arg("-C")
+                                    .arg(repo_root)
+                                    .args(["rev-list", "--count", &range])
+                                    .output()
+                                    .ok()
+                                    .filter(|o| o.status.success())
+                                    .and_then(|o| {
+                                        String::from_utf8_lossy(&o.stdout)
+                                            .trim()
+                                            .parse::<usize>()
+                                            .ok()
+                                    })
+                                    .unwrap_or(0)
+                            });
+                            total = total.saturating_add(count);
+                        }
+                        total
+                    }
+                }
+            }
+            _ => 0usize,
+        };
+        let dirty = status_handle.join().unwrap_or(false);
+        (ahead, dirty)
+    });
+    (ahead, dirty)
 }
 
 /// Synthesize an ephemeral ref-free multi-parent merge commit combining
@@ -3406,5 +3501,46 @@ mod tests {
         let conflict = synthesize_multi_parent_merge_commit(root, "HEAD", &[p3, p4]).unwrap();
         assert_eq!(conflict["status"], json!("conflict"), "{conflict}");
         assert_eq!(conflict["paths"], json!(["common.txt"]));
+    }
+
+    #[test]
+    fn inspect_repo_integration_ahead_and_dirty_matches_clean_dirty_and_ahead_states() {
+        let dir = TempDirGuard::new("inspect-ahead-dirty-").unwrap();
+        let root = dir.path();
+        git_run(root, &["init", "-b", "main"]);
+        git_run(root, &["config", "user.name", "Test"]);
+        git_run(root, &["config", "user.email", "test@example.test"]);
+        fs::write(root.join("base.txt"), "base\n").unwrap();
+        git_run(root, &["add", "."]);
+        git_run(root, &["commit", "-m", "base"]);
+
+        // Clean repo with no integration refs -> (0, false) via fast path.
+        assert_eq!(inspect_repo_integration_ahead_and_dirty(root), (0, false));
+        assert!(list_ahead_integration_refs(root).unwrap().is_empty());
+
+        // Dirty checkout with no integration refs -> (0, true).
+        fs::write(root.join("base.txt"), "dirty\n").unwrap();
+        assert_eq!(inspect_repo_integration_ahead_and_dirty(root), (0, true));
+
+        // Create a worker branch and land it to the integration ref while checkout is dirty.
+        git_run(root, &["checkout", "--", "base.txt"]);
+        git_run(root, &["checkout", "-b", "worker/w1"]);
+        fs::write(root.join("w1.txt"), "w1\n").unwrap();
+        git_run(root, &["add", "."]);
+        git_run(root, &["commit", "-m", "w1"]);
+        git_run(root, &["checkout", "main"]);
+        let r1 = land_to_integration_ref(root, "worker/w1", "").unwrap();
+        assert_eq!(r1["status"], json!("landed_integration"), "{r1}");
+
+        // Clean checkout with integration ref ahead -> (>0, false).
+        let (ahead_clean, dirty_clean) = inspect_repo_integration_ahead_and_dirty(root);
+        assert!(ahead_clean >= 1, "expected ahead >= 1, got {ahead_clean}");
+        assert!(!dirty_clean);
+
+        // Dirty checkout with integration ref ahead -> (>0, true).
+        fs::write(root.join("untracked.txt"), "local\n").unwrap();
+        let (ahead_dirty, dirty_dirty) = inspect_repo_integration_ahead_and_dirty(root);
+        assert_eq!(ahead_dirty, ahead_clean);
+        assert!(dirty_dirty);
     }
 }

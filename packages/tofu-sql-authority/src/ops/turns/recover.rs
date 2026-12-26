@@ -272,6 +272,20 @@ pub fn turn_recover(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
         if !exclude_task_ids.is_empty() && exclude_task_ids.contains(&row.text("task_id")) {
             continue;
         }
+        let config = load(row.get("config_json"))?;
+        if truthy(&config) && !config.is_object() {
+            return internal("AttributeError: config has no get");
+        }
+        // Preserve unstarted project-dispatched attempts (`status=pending`, `task_id=""`,
+        // `_projectDispatchAdmission` present) during non-worker boot recovery; they are
+        // governed by explicit project dispatch / scope-change cancellation, not orphan boot sweeps.
+        if !include_conversation_attempts
+            && row.text("status") == "pending"
+            && row.text("task_id").is_empty()
+            && config.get("_projectDispatchAdmission").is_some_and(Value::is_object)
+        {
+            continue;
+        }
         let projection_len = recovery_projection_budget(row)?;
         if chunk_rows > 0 && (chunk_rows >= max_rows || chunk_bytes + projection_len > max_bytes) {
             remaining += 1;
@@ -289,10 +303,6 @@ pub fn turn_recover(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
             &identity("attempt_id"),
             &identity("task_id"),
         );
-        let config = load(row.get("config_json"))?;
-        if truthy(&config) && !config.is_object() {
-            return internal("AttributeError: config has no get");
-        }
         let settlement = restart_settlement(&projection);
         let old_revision = row.int("projection_revision")?;
         let new_revision = old_revision + 1;

@@ -11,6 +11,7 @@
  * the mounted subtree via `_applyI18n(modal)`, and bind the tab search filter.
  */
 import { _applyI18n } from '../../i18n';
+import { SETTINGS_PANEL_FRAGMENTS } from './panel-fragments';
 import { installSettingsTabFilter } from './tab-filter';
 
 export const SETTINGS_MODAL_ID = 'settingsModal';
@@ -18,10 +19,27 @@ export const SETTINGS_MODAL_TEMPLATE_ID = 'settingsModalTemplate';
 
 const initializedModals = new WeakSet<HTMLElement>();
 
+function hydrateLazySettingsPanels(root: ParentNode, doc: Document): boolean {
+  const slots = root.querySelectorAll<HTMLTemplateElement>('template[data-settings-panel]');
+  let hydrated = false;
+  for (const slot of slots) {
+    const name = slot.dataset.settingsPanel || '';
+    const markup = SETTINGS_PANEL_FRAGMENTS[name];
+    if (!markup) continue;
+    const parser = doc.createElement('template');
+    parser.innerHTML = markup;
+    slot.replaceWith(parser.content);
+    hydrated = true;
+  }
+  return hydrated;
+}
+
 /**
  * Materialize `#settingsModal`'s inert `<template>` subtree if still unmounted,
- * localize it once, and install its one-time tab-filter listener. Idempotent;
- * returns `true` only on the call that actually moved nodes out of the template.
+ * splice lazy Settings panel fragments into their placeholder slots, localize
+ * the mounted subtree once, and install its one-time tab-filter listener.
+ * Idempotent; returns `true` only on the call that actually moved nodes out of
+ * the template.
  */
 export function ensureSettingsModalMounted(doc: Document = document): boolean {
   const modal = doc.getElementById(SETTINGS_MODAL_ID);
@@ -34,12 +52,15 @@ export function ensureSettingsModalMounted(doc: Document = document): boolean {
     template.remove();
     justMounted = true;
   }
+  const hydratedPanels = hydrateLazySettingsPanels(modal, doc);
   if (!initializedModals.has(modal)) {
     initializedModals.add(modal);
-    if (justMounted) {
+    if (justMounted || hydratedPanels) {
       _applyI18n(modal);
     }
     installSettingsTabFilter(doc);
+  } else if (hydratedPanels) {
+    _applyI18n(modal);
   }
   return justMounted;
 }

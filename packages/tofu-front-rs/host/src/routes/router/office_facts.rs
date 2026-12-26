@@ -4,9 +4,6 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::bindings::*;
 use super::office_facts_support::*;
-use super::proactive_questions::*;
-use super::watchdog_review::*;
-use super::RECORD_LIST_PROTOCOL_MAX_PAGE;
 
 fn is_running_job_status(job: &Value) -> bool {
     let Some(status) = job
@@ -100,111 +97,9 @@ pub(super) async fn read_office_facts(
     let mut watchdog_conv_id = String::new();
     let mut placements: Map<String, Value> = Map::new();
 
-    // Run the 5 independent owner-wide reads concurrently with the per-project
-    // binding resolution + progress/report/assignment fan-out.
-    let mut busy_q = Map::new();
-    busy_q.insert("user_id".to_owned(), Value::from(owner_id));
-    busy_q.insert(
-        "task_kinds".to_owned(),
-        json!([
-            "conversation-attempt",
-            tofu_contracts::conversation_dispatch::PLANNER_JOB_KIND
-        ]),
-    );
-    let q_prefix = format!("{owner_id}:");
-    let owner_prefix = format!("{owner_id}:");
-
-    let projects_fut = async {
-        let mut all_rows: Vec<Value> = Vec::new();
-        let mut after_key = String::new();
-        loop {
-            let rows = coordination_binding_page_with_limit(
-                routes,
-                owner_id,
-                &after_key,
-                RECORD_LIST_PROTOCOL_MAX_PAGE,
-            )
-            .await?;
-            let count = rows.len();
-            let last_key = rows
-                .last()
-                .and_then(|row| row["key"].as_str())
-                .unwrap_or("")
-                .to_owned();
-            all_rows.extend(rows);
-            if count < RECORD_LIST_PROTOCOL_MAX_PAGE || last_key.is_empty() || last_key == after_key
-            {
-                break;
-            }
-            after_key = last_key;
-        }
-        let mut wd_conv = String::new();
-        let mut project_rows: Vec<(String, &Value)> = Vec::new();
-        for row in &all_rows {
-            let project = row["value"]["projectPath"]
-                .as_str()
-                .expect("validated binding path");
-            let project = normalize_project_path(project);
-            if project == watchdog {
-                if let Some(conv_id) = row["value"]["conversationId"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                {
-                    wd_conv = conv_id.to_owned();
-                }
-                continue;
-            }
-            project_rows.push((project, row));
-        }
-        let resolved_bindings =
-            resolve_coordination_binding_rows_batch(routes, owner_id, project_rows).await;
-        let mut available_bindings = Vec::new();
-        let mut unavailable_convs = Vec::new();
-        let mut had_binding_err = false;
-        for res in resolved_bindings {
-            match res {
-                Ok(binding) if binding.availability == "available" => {
-                    available_bindings.push(binding);
-                }
-                Ok(binding) => {
-                    if !binding.conversation_id.is_empty() {
-                        unavailable_convs.push(binding.conversation_id);
-                    }
-                }
-                Err(_) => {
-                    had_binding_err = true;
-                }
-            }
-        }
-        let project_paths: Vec<String> = available_bindings
-            .iter()
-            .map(|binding| binding.project_path.clone())
-            .collect();
-        let (batched_heads, batched_reports, batched_assignments) = tokio::join!(
-            crate::routes::projects::read_progress_heads_batch(
-                routes,
-                owner_id,
-                &available_bindings,
-            ),
-            crate::routes::projects::coordinator_report_metadata_batch(
-                routes,
-                owner_id,
-                &available_bindings,
-            ),
-            read_project_dispatch_assignments_for_office_batch(routes, owner_id, &project_paths),
-        );
-        let project_results: Vec<_> = available_bindings
-            .into_iter()
-            .zip(batched_heads)
-            .zip(batched_reports)
-            .zip(batched_assignments)
-            .map(|(((binding, head_res), report_res), assignments_res)| {
-                (binding, head_res, report_res, assignments_res)
-            })
-            .collect();
-        Ok::<_, RouteStorageError>((wd_conv, unavailable_convs, had_binding_err, project_results))
-    };
-
+    // Reuse the owner-scoped exact-invalidation shared coordination snapshot
+    // (single-flight across `/router/office`, `/coordination/summary`, and `/attention`)
+    // concurrently with in-process background activity.
     let bg_activity_fut = async {
         let execution = routes.task_execution().cloned()?;
         crate::spawn_blocking(move || execution.background_activity(owner_id))
@@ -212,45 +107,48 @@ pub(super) async fn read_office_facts(
             .ok()
             .and_then(Result::ok)
     };
-
-    let (
-        projects_res,
-        worker_rows_res,
-        busy_jobs_res,
-        questions_res,
-        live_sigs,
-        contract_sigs,
-        bg_activity,
-    ) = tokio::join!(
-        projects_fut,
-        list_namespace_records(routes, owner_id, WORKER_ASSIGNMENT_NAMESPACE, ""),
-        routes.query("worker_job.active.list", busy_q),
-        list_namespace_records(routes, owner_id, QUESTIONS_NAMESPACE, &q_prefix),
-        list_namespace_records(routes, owner_id, WATCHDOG_SIGNALS_NAMESPACE, "sig:"),
-        list_namespace_records(
-            routes,
-            owner_id,
-            WATCHDOG_OPEN_SIGNALS_NAMESPACE,
-            &owner_prefix,
-        ),
+    let (shared_res, bg_activity) = tokio::join!(
+        routes
+            .owner_coordination_cache
+            .shared_snapshot(routes, owner_id),
         bg_activity_fut,
     );
-    let (wd_conv, unavailable_convs, had_binding_err, project_results) = projects_res?;
+    let shared = shared_res?;
+    let batched_assignments = shared.dispatch_assignments(routes, owner_id).await;
+    let wd_conv = &shared.watchdog_conv_id;
+    let had_binding_err = shared.had_non_watchdog_binding_err;
+    let worker_rows_res = &shared.worker_rows;
+    let busy_jobs_res = &shared.busy_jobs;
+    let questions_res = &shared.questions;
+    let live_sigs = &shared.watchdog_live_sigs;
+    let contract_sigs = &shared.watchdog_open_sigs;
+
     if !wd_conv.is_empty() {
         watchdog_conv_id = wd_conv.clone();
         tracked_convs.insert(wd_conv.clone());
-        coordinator_convs.insert(wd_conv);
+        coordinator_convs.insert(wd_conv.clone());
     }
-    for conv_id in unavailable_convs {
-        tracked_convs.insert(conv_id.clone());
-        coordinator_convs.insert(conv_id);
+    for binding in &shared.unavailable_bindings {
+        if binding.project_path != watchdog && !binding.conversation_id.is_empty() {
+            tracked_convs.insert(binding.conversation_id.clone());
+            coordinator_convs.insert(binding.conversation_id.clone());
+        }
     }
     if had_binding_err {
         reports.coverage = "unavailable";
         boards.coverage = "unavailable";
         documents.coverage = "unavailable";
     }
-    for (binding, head_res, report_res, assignments_res) in project_results {
+    for (((binding, head_res), report_res), assignments_res) in shared
+        .available_bindings
+        .iter()
+        .zip(shared.progress_heads.iter())
+        .zip(shared.report_views.iter())
+        .zip(batched_assignments.iter())
+    {
+        if binding.project_path == watchdog {
+            continue;
+        }
         coordinator_convs.insert(binding.conversation_id.clone());
         tracked_convs.insert(binding.conversation_id.clone());
         let lead = json!({
@@ -585,7 +483,7 @@ pub(super) async fn read_office_facts(
                 if job_owner.is_some_and(|u| u != owner_id) {
                     continue;
                 }
-                if !is_running_job_status(&job) {
+                if !is_running_job_status(job) {
                     continue;
                 }
                 let conv_id = job

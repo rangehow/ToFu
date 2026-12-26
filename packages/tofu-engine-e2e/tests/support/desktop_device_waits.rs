@@ -778,11 +778,27 @@ enum WaitObservationOrder {
     DelayedPublication,
 }
 
+fn seed_public_v3_wait_foreign_credential(setup: impl Fn(&str, &str, Value) -> Value) {
+    const FOREIGN: &str = "tofu_live_foreign_wait_bridge_fixture";
+    setup(
+        "credential.create",
+        "foreign-wait-bridge",
+        json!({
+            "owner_user_id": OWNER_ID + 1, "tenant_id": "", "credential_id": "foreign-wait-bridge",
+            "name": "foreign-wait-bridge", "prefix": "tofu_live_",
+            "secret_hash": format!("{:x}", Sha256::digest(FOREIGN)),
+            "scopes": json!(["agents:bridge"]), "rate_limit_rpm": 0, "rate_limit_tpd": 0,
+            "created_at": now_unix_ms() as f64 / 1000.0,
+        }),
+    );
+}
+
 fn public_v3_wait_observation(
     root: &std::path::Path,
     storage: &std::path::Path,
     client: &super::StorageV2Client,
     setup: impl Fn(&str, &str, Value) -> Value,
+    seed_foreign: bool,
     order: WaitObservationOrder,
 ) {
     const BRIDGE: &str = "active-wait-bridge";
@@ -798,12 +814,6 @@ fn public_v3_wait_observation(
         ),
         (OWNER_ID, BRIDGE, TOKEN, json!(["agents:bridge"])),
         (OWNER_ID, "old-wait-bridge", STALE, json!(["agents:bridge"])),
-        (
-            OWNER_ID + 1,
-            "foreign-wait-bridge",
-            FOREIGN,
-            json!(["agents:bridge"]),
-        ),
     ] {
         setup(
             "credential.create",
@@ -814,6 +824,9 @@ fn public_v3_wait_observation(
                 "scopes":scopes,"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64 / 1000.0,
             }),
         );
+    }
+    if seed_foreign {
+        seed_public_v3_wait_foreign_credential(&setup);
     }
     let registration = start_registration_attempt(&setup);
     setup(
@@ -1063,6 +1076,7 @@ fn sqlite_public_v3_wait(order: WaitObservationOrder) {
         &storage,
         &client,
         |operation, command, value| fixture_command(&sidecar, operation, command, value),
+        true,
         order,
     );
     drop(client);
@@ -1073,7 +1087,19 @@ fn sqlite_public_v3_wait(order: WaitObservationOrder) {
 fn tofudb_public_v3_wait(order: WaitObservationOrder) {
     let root = unique_test_dir("tofudb-desktop-real-wake");
     let storage = root.join("storage.json");
-    let backend = super::IsolatedTofuDb::open_or_init(root.join("db"));
+    let db_dir = {
+        let foreign_backend =
+            super::IsolatedTofuDb::open_or_init_for_owner(root.join("db"), OWNER_ID + 1);
+        let foreign_client = foreign_backend.client();
+        seed_public_v3_wait_foreign_credential(|operation, command, value| {
+            foreign_client
+                .command(operation, value.as_object(), Some(command), None)
+                .unwrap()
+        });
+        drop(foreign_client);
+        foreign_backend.shutdown()
+    };
+    let backend = super::IsolatedTofuDb::open_or_init(db_dir);
     backend.write_storage_config(&storage);
     let client = backend.client();
     public_v3_wait_observation(
@@ -1085,6 +1111,7 @@ fn tofudb_public_v3_wait(order: WaitObservationOrder) {
                 .command(operation, value.as_object(), Some(command), None)
                 .unwrap()
         },
+        false,
         order,
     );
     drop(client);

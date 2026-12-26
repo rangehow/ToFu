@@ -110,16 +110,16 @@ use dispatch_dag::{
     DAG_VERIFICATION_PATH, LIFECYCLE_PATH,
 };
 pub(in crate::routes) use history_and_continuity::read_progress_head;
-pub(super) use history_and_continuity::{coordinator_progress_summary, read_progress_heads_batch};
 use history_and_continuity::{
-    dispatch_project_key, handle_coordination_assignments, handle_coordination_batches,
-    handle_coordination_conversations, handle_coordination_deliverables,
-    handle_coordination_progress, handle_coordination_progress_history,
+    compute_coordination_progress, dispatch_project_key, handle_coordination_assignments,
+    handle_coordination_batches, handle_coordination_conversations,
+    handle_coordination_deliverables, handle_coordination_progress_history,
     handle_coordination_report_links, handle_coordination_responsibilities,
     handle_coordination_responsibilities_read, handle_coordination_scope_changes,
     load_committed_history_entries, parse_continuity_query, report_links_prefix,
     responsibility_record,
 };
+pub(super) use history_and_continuity::{coordinator_progress_summary, read_progress_heads_batch};
 #[cfg(test)]
 use history_and_continuity::{
     progress_head_key, project_conv_decode_cursor, project_conv_encode_cursor,
@@ -803,6 +803,55 @@ pub(super) fn project_error_response(
             v4_storage_problem(method, &err, path, request_id, false)
         }
     }
+}
+
+async fn handle_coordination_progress(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let owner = match require_scope_owner(method, path, principal, "conversations", request_id) {
+        Ok(id) => id,
+        Err(resp) => return Some(*resp),
+    };
+    let raw_path = match require_path_arg(method, path, query, request_id) {
+        Ok(p) => p,
+        Err(resp) => return Some(*resp),
+    };
+    let project = normalize_project_path(&raw_path);
+    if project.is_empty() {
+        return Some(v4_bad_request(method, "path is required", path, request_id));
+    }
+    let evidence_allowed = principal.is_some_and(|p| p.has_scope("chat"));
+    let tenant_str = principal
+        .and_then(|p| p.tenant_id.as_deref())
+        .unwrap_or("")
+        .to_owned();
+    let cache_key = crate::routes::owner_coordination_cache::ProgressCacheKey {
+        project_path: project.clone(),
+        evidence_allowed,
+        tenant_id: tenant_str.clone(),
+    };
+    let data = match routes
+        .owner_coordination_cache
+        .get_or_compute_progress(owner, cache_key, || {
+            compute_coordination_progress(routes, owner, &project, evidence_allowed, &tenant_str)
+        })
+        .await
+    {
+        Ok(val) => val,
+        Err(err) => return Some(project_error_response(method, path, request_id, err)),
+    };
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        data.as_ref(),
+        request_id,
+    ))
 }
 
 #[cfg(test)]

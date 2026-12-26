@@ -1774,15 +1774,11 @@ pub(crate) fn recover(
         let limit = (MAX_RECOVERY_INDEX_ROWS_PER_OWNER + 1 - rows.len())
             .min(crate::generated_tofudb_ir::MAX_ENTITY_RANGE_ROWS);
         let page = database.entity_scan(transaction, &cursor, &end, limit)?;
-        if page.is_empty() {
+        let Some((last_key, _)) = page.last() else {
             break;
-        }
+        };
         let page_len = page.len();
-        cursor = after_key(
-            &page.last().expect("nonempty recovery page").0,
-            transaction,
-            ATTEMPT_RECOVERY_INDEX_NAMESPACE,
-        )?;
+        cursor = after_key(last_key, transaction, ATTEMPT_RECOVERY_INDEX_NAMESPACE)?;
         rows.extend(page);
         if page_len < limit {
             break;
@@ -1794,17 +1790,15 @@ pub(crate) fn recover(
         ));
     }
 
-    let mut recovered = 0_usize;
-    let mut remaining = 0_usize;
-    let mut projection_bytes = 0_usize;
+    let (mut recovered, mut remaining, mut projection_bytes) = (0_usize, 0_usize, 0_usize);
     for (index_key, encoded_locator) in rows {
         let locator = serde_json::from_slice::<Value>(&encoded_locator)
             .ok()
-            .and_then(|value| value.as_object().cloned())
+            .and_then(|v| v.as_object().cloned())
             .ok_or_else(|| invalid_data("attempt recovery index is malformed"))?;
-        let text = |field: &str| {
+        let text = |f: &str| {
             locator
-                .get(field)
+                .get(f)
                 .and_then(Value::as_str)
                 .ok_or_else(|| invalid_data("attempt recovery identity is malformed"))
         };
@@ -1816,35 +1810,33 @@ pub(crate) fn recover(
         let indexed_projection_bytes = locator
             .get("projectionBytes")
             .and_then(Value::as_u64)
-            .and_then(|value| usize::try_from(value).ok())
+            .and_then(|v| usize::try_from(v).ok())
             .ok_or_else(|| invalid_data("attempt recovery byte evidence is malformed"))?;
-        let created_at_ms = u64::from_be_bytes(
-            index_key
-                .key_bytes()
-                .get(..8)
-                .ok_or_else(|| invalid_data("attempt recovery key is malformed"))?
-                .try_into()
-                .map_err(|_| invalid_data("attempt recovery key is malformed"))?,
-        );
+        let raw_ts = index_key
+            .key_bytes()
+            .get(..8)
+            .and_then(|b| <[u8; 8]>::try_from(b).ok())
+            .ok_or_else(|| invalid_data("attempt recovery key is malformed"))?;
+        let created_at_ms = u64::from_be_bytes(raw_ts);
         if index_key != recovery_index_key(transaction, created_at_ms, &attempt_id)? {
             return Err(invalid_data("attempt recovery key identity differs"));
         }
         let worker_owned = crate::worker_job::owns_conversation_task(task_id);
-        if !worker_owned
-            && recovered > 0
-            && (recovered >= request.max_rows
-                || projection_bytes.saturating_add(indexed_projection_bytes) > request.max_bytes)
-        {
+        let budget_full = recovered >= request.max_rows
+            || projection_bytes.saturating_add(indexed_projection_bytes) > request.max_bytes;
+        if !worker_owned && recovered > 0 && budget_full {
             remaining += 1;
             continue;
         }
         let Some(loaded_attempt) = load_attempt_for_update(database, transaction, &attempt_id)?
         else {
+            let conv = text("conversationId")?;
+            let tid = text("turnId")?;
             if dispatchable_index::deleted_attempt_witness(
                 database,
                 transaction,
-                text("conversationId")?,
-                text("turnId")?,
+                conv,
+                tid,
                 &attempt_id,
                 created_at_ms,
                 None,
@@ -1854,18 +1846,24 @@ pub(crate) fn recover(
             }
             return Err(invalid_data("attempt recovery target is missing"));
         };
+        let expected_loc =
+            recovery_index_value(&loaded_attempt.document, indexed_projection_bytes)?;
         if !attempt_is_live(&loaded_attempt.document)
-            || !index_locator_json_matches(
-                &recovery_index_value(&loaded_attempt.document, indexed_projection_bytes)?,
-                &encoded_locator,
-            )
+            || !index_locator_json_matches(&expected_loc, &encoded_locator)
         {
             return Err(invalid_data("attempt recovery index target differs"));
         }
         if worker_owned {
-            // Repair an older derived index without settling another process's
-            // invocation. The verified canonical attempt remains unchanged.
             database.entity_delete(transaction, index_key)?;
+            continue;
+        }
+        let cfg = &loaded_attempt.document["_config"];
+        if loaded_attempt.document["status"] == "pending"
+            && task_id.is_empty()
+            && cfg
+                .get("_projectDispatchAdmission")
+                .is_some_and(Value::is_object)
+        {
             continue;
         }
         let loaded_turn = load_current_turn_for_attempt(

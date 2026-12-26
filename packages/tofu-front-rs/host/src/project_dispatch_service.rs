@@ -665,6 +665,69 @@ pub async fn load_snapshot(
     })
 }
 
+/// Batched fast-path redline snapshot loader for Attention Center.
+///
+/// Issues a single pipelined `query_many_results("project.dispatch.list", ...)`
+/// for `"decisions"` across all `project_paths`. Projects with zero pending
+/// owner decisions return `Ok(None)` without loading `head`, `task_nodes`,
+/// `decision_memos`, or `scoped_directives`; only projects with at least one
+/// pending decision load the full snapshot for `live_redline_decisions`
+/// validation.
+pub async fn load_live_redline_snapshots_batch(
+    routes: &NativeRoutes,
+    user_id: i64,
+    project_paths: &[String],
+    now_ms: i64,
+) -> Vec<(String, Result<Option<DispatchSnapshot>, DispatchError>)> {
+    if project_paths.is_empty() {
+        return Vec::new();
+    }
+    let payloads: Vec<Map<String, Value>> = project_paths
+        .iter()
+        .map(|pp| dispatch_list_payload(user_id, pp, "decisions", ""))
+        .collect();
+    let first_pages = routes
+        .query_many_results("project.dispatch.list", payloads)
+        .await;
+    let parse_decision = |value: &Value| {
+        serde_json::from_value::<StoredRedlineDecision>(value.clone())
+            .map_err(|error| error.to_string())
+    };
+    let tasks = project_paths
+        .iter()
+        .zip(first_pages)
+        .map(|(pp, first_page_res)| {
+            let pp_owned = pp.clone();
+            async move {
+                let first_page = match first_page_res {
+                    Ok(page) => page,
+                    Err(err) => return (pp_owned, Err(DispatchError::Storage(err))),
+                };
+                let (decisions, _) = match read_collection_with_first_page(
+                    routes,
+                    user_id,
+                    &pp_owned,
+                    "decisions",
+                    Some(first_page),
+                    parse_decision,
+                )
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(err) => return (pp_owned, Err(err)),
+                };
+                if pending_owner_decisions(&decisions, now_ms).is_empty() {
+                    return (pp_owned, Ok(None));
+                }
+                match load_snapshot(routes, user_id, &pp_owned).await {
+                    Ok(snap) => (pp_owned, Ok(Some(snap))),
+                    Err(err) => (pp_owned, Err(err)),
+                }
+            }
+        });
+    futures_util::future::join_all(tasks).await
+}
+
 /// Resolve the optional `project_path` query parameter for the plural
 /// `projects/*` endpoints.
 pub fn query_project_path(query: Option<&str>) -> Result<String, DispatchError> {

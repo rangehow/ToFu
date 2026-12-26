@@ -189,93 +189,32 @@ pub(super) async fn handle_coordination_summary(
         Ok(id) => id,
         Err(resp) => return *resp,
     };
-
-    // 1. Enumerate every owned coordination binding (Router, Watchdog, and all projects).
-    let mut all_rows: Vec<Value> = Vec::new();
-    let mut after_key = String::new();
-    loop {
-        let rows = match router::coordination_binding_page_with_limit(
-            routes,
-            owner,
-            &after_key,
-            router::RECORD_LIST_PROTOCOL_MAX_PAGE,
-        )
+    let payload = match routes
+        .owner_coordination_cache
+        .get_or_compute_summary(owner, || compute_coordination_summary(routes, owner))
         .await
-        {
-            Ok(rows) => rows,
-            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
-        };
-        let count = rows.len();
-        let last_key = rows
-            .last()
-            .and_then(|row| row.get("key"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        all_rows.extend(rows);
-        if count < router::RECORD_LIST_PROTOCOL_MAX_PAGE
-            || last_key.is_empty()
-            || last_key == after_key
-        {
-            break;
-        }
-        after_key = last_key;
-    }
+    {
+        Ok(val) => val,
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
+    v4_conditional_read_response(method, headers, payload.as_ref(), request_id)
+}
 
+async fn compute_coordination_summary(
+    routes: &NativeRoutes,
+    owner: i64,
+) -> Result<Value, RouteStorageError> {
+    // Reuse the owner-scoped exact-invalidation shared coordination snapshot
+    // (single-flight across `/router/office`, `/coordination/summary`, and `/attention`).
+    let shared = routes
+        .owner_coordination_cache
+        .shared_snapshot(routes, owner)
+        .await?;
     let home = router::router_home_location(routes, owner);
     let watchdog = router::watchdog_location(routes, owner);
+    let available_bindings = &shared.available_bindings;
+    let unavailable_bindings = &shared.unavailable_bindings;
 
-    let mut row_items: Vec<(String, &Value)> = Vec::with_capacity(all_rows.len());
-    for row in &all_rows {
-        let Some(raw_proj) = row
-            .get("value")
-            .and_then(|v| v.get("projectPath"))
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
-        let norm = normalize_project_path(raw_proj);
-        if !norm.is_empty() {
-            row_items.push((norm, row));
-        }
-    }
-
-    let resolved_results =
-        router::resolve_coordination_binding_rows_batch(routes, owner, row_items).await;
-    let mut available_bindings: Vec<router::CoordinationBinding> = Vec::new();
-    let mut unavailable_bindings: Vec<router::CoordinationBinding> = Vec::new();
-    for res in resolved_results {
-        match res {
-            Ok(binding) => {
-                if binding.availability == "available" && !binding.conversation_id.is_empty() {
-                    available_bindings.push(binding);
-                } else {
-                    unavailable_bindings.push(binding);
-                }
-            }
-            Err(_) => {
-                // Skip corrupted/malformed single binding row without failing the whole overview.
-            }
-        }
-    }
-
-    let available_paths: Vec<String> = available_bindings
-        .iter()
-        .map(|b| b.project_path.clone())
-        .collect();
-    let q_prefix = format!("{owner}:");
-    let mut busy_q = Map::new();
-    busy_q.insert("user_id".to_owned(), Value::from(owner));
-    busy_q.insert(
-        "task_kinds".to_owned(),
-        json!([
-            "conversation-attempt",
-            tofu_contracts::conversation_dispatch::PLANNER_JOB_KIND
-        ]),
-    );
-
-    // 2. Fetch progress heads, report metadata, dispatch assignments, open questions,
-    //    active worker jobs, worker assignment records, and queue depths concurrently in pipelined batches.
     let queue_depth_payloads: Vec<Map<String, Value>> = available_bindings
         .iter()
         .map(|b| {
@@ -300,23 +239,14 @@ pub(super) async fn handle_coordination_summary(
             Err(_) => vec![0usize; available_bindings.len()],
         }
     };
-    let (
-        progress_heads,
-        report_views,
-        dispatch_batches,
-        questions_res,
-        busy_jobs_res,
-        worker_rows_res,
-        queue_depths,
-    ) = tokio::join!(
-        read_progress_heads_batch(routes, owner, &available_bindings),
-        coordinator_report_metadata_batch(routes, owner, &available_bindings),
-        router::read_project_dispatch_assignments_for_office_batch(routes, owner, &available_paths),
-        router::list_namespace_records(routes, owner, router::QUESTIONS_NAMESPACE, &q_prefix),
-        routes.query("worker_job.active.list", busy_q),
-        router::list_namespace_records(routes, owner, router::WORKER_ASSIGNMENT_NAMESPACE, ""),
-        queue_depths_fut,
-    );
+    let (dispatch_batches, queue_depths) =
+        tokio::join!(shared.dispatch_assignments(routes, owner), queue_depths_fut);
+
+    let progress_heads = &shared.progress_heads;
+    let report_views = &shared.report_views;
+    let questions_res = &shared.questions;
+    let busy_jobs_res = &shared.busy_jobs;
+    let worker_rows_res = &shared.worker_rows;
 
     // 3. Build owner-scoped running conversation set.
     let mut busy_convs: HashSet<String> = HashSet::new();
@@ -329,7 +259,7 @@ pub(super) async fn handle_coordination_summary(
             if job_owner.is_some_and(|u| u != owner) {
                 continue;
             }
-            if !is_running_job_status(&job) {
+            if !is_running_job_status(job) {
                 continue;
             }
             if let Some(cid) = job
@@ -346,7 +276,7 @@ pub(super) async fn handle_coordination_summary(
     // 4. Group owner-scoped open questions by coordinator conversationId.
     let mut questions_by_coord: HashMap<String, Vec<Value>> = HashMap::new();
     if let Ok(rows) = questions_res {
-        for row in &rows {
+        for row in rows {
             if let Some((cid, _gid, entry)) = parse_open_question_record(owner, row) {
                 questions_by_coord.entry(cid).or_default().push(entry);
             }
@@ -415,7 +345,7 @@ pub(super) async fn handle_coordination_summary(
     let mut per_binding_failed_counts: Vec<usize> = Vec::with_capacity(available_bindings.len());
     let mut title_conv_ids: BTreeSet<String> = BTreeSet::new();
 
-    for (binding, dispatch_res) in available_bindings.iter().zip(dispatch_batches) {
+    for (binding, dispatch_res) in available_bindings.iter().zip(dispatch_batches.iter()) {
         let mut desks: Vec<PendingDesk> = Vec::new();
         let mut trophies: Vec<PendingTrophy> = Vec::new();
         let mut seen_recipients: HashSet<String> = HashSet::new();
@@ -486,7 +416,7 @@ pub(super) async fn handle_coordination_summary(
                 let computed_status = if !is_busy && archived_assignment_ids.contains(aid) {
                     None
                 } else {
-                    assignment_desk_status(&asgn, is_busy)
+                    assignment_desk_status(asgn, is_busy)
                 };
                 if computed_status == Some("failed") {
                     failed_assignment_keys.insert(aid.to_owned());
@@ -631,9 +561,9 @@ pub(super) async fn handle_coordination_summary(
 
     for ((((((binding, head_res), report_res), desks), trophies), failed_workers), queue_depth) in
         available_bindings
-            .into_iter()
-            .zip(progress_heads)
-            .zip(report_views)
+            .iter()
+            .zip(progress_heads.iter())
+            .zip(report_views.iter())
             .zip(per_binding_desks)
             .zip(per_binding_trophies)
             .zip(per_binding_failed_counts)
@@ -973,7 +903,7 @@ pub(super) async fn handle_coordination_summary(
             .get(&binding.conversation_id)
             .cloned()
             .filter(|s| !s.is_empty());
-        let summary = build_unavailable_summary(kind, &binding, coordinator_title);
+        let summary = build_unavailable_summary(kind, binding, coordinator_title);
         match kind {
             "router" => {
                 if router_summary.is_null() {
@@ -995,12 +925,11 @@ pub(super) async fn handle_coordination_summary(
         pa.cmp(pb)
     });
 
-    let payload = json!({
+    Ok(json!({
         "router": router_summary,
         "watchdog": watchdog_summary,
         "projects": project_summaries,
-    });
-    v4_conditional_read_response(method, headers, &payload, request_id)
+    }))
 }
 
 #[cfg(test)]

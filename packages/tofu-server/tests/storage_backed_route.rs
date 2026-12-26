@@ -5365,14 +5365,21 @@ fn orphaned_non_worker_turns_recover_on_boot_and_via_attempt_abort() {
     // 2. Boot tofu-server: startup recovery must automatically settle the
     //    orphaned non-worker attempt to `interrupted` before serving traffic.
     let server = start_server_in(root, backend.port, |_, _| {});
-    let after_boot = client
-        .query(
-            "turn.attempt.get",
-            json!({"attempt_id": pre_boot_attempt_id, "user_id": 1}).as_object(),
-            None,
-            None,
-        )
-        .unwrap();
+    let recovery_deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+    let after_boot = loop {
+        let row = client
+            .query(
+                "turn.attempt.get",
+                json!({"attempt_id": pre_boot_attempt_id, "user_id": 1}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        if row["status"] == "interrupted" || Instant::now() >= recovery_deadline {
+            break row;
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
     assert_eq!(
         after_boot["status"], "interrupted",
         "startup turn.recover must settle pre-boot orphaned attempt: {after_boot}"

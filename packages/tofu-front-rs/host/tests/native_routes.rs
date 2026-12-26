@@ -682,30 +682,34 @@ impl ApiStoragePort for MockApiStore {
                     .get("owner_user_id")
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
-                let tenant = payload
+                let src = payload
+                    .get("credential")
+                    .and_then(Value::as_object)
+                    .unwrap_or(payload);
+                let tenant = src
                     .get("tenant_id")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let cid = payload
+                let cid = src
                     .get("credential_id")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
                 let row = json!({
-                    "account_user_id": payload.get("account_user_id").cloned().unwrap_or(json!("")),
-                    "created_at": payload.get("created_at").cloned().unwrap_or(json!(0.0)),
+                    "account_user_id": src.get("account_user_id").cloned().unwrap_or(json!("")),
+                    "created_at": src.get("created_at").cloned().unwrap_or(json!(0.0)),
                     "disabled": false,
-                    "expires_at": payload.get("expires_at").cloned().unwrap_or(Value::Null),
+                    "expires_at": src.get("expires_at").cloned().unwrap_or(Value::Null),
                     "id": cid,
                     "last_used_at": Value::Null,
-                    "metadata": payload.get("metadata").cloned().unwrap_or(json!({})),
-                    "name": payload.get("name").cloned().unwrap_or(json!("")),
+                    "metadata": src.get("metadata").cloned().unwrap_or(json!({})),
+                    "name": src.get("name").cloned().unwrap_or(json!("")),
                     "owner_user_id": owner,
-                    "prefix": payload.get("prefix").cloned().unwrap_or(json!("")),
-                    "rate_limit_rpm": payload.get("rate_limit_rpm").cloned().unwrap_or(json!(0)),
-                    "rate_limit_tpd": payload.get("rate_limit_tpd").cloned().unwrap_or(json!(0)),
-                    "scopes": payload.get("scopes").cloned().unwrap_or(json!([])),
+                    "prefix": src.get("prefix").cloned().unwrap_or(json!("")),
+                    "rate_limit_rpm": src.get("rate_limit_rpm").cloned().unwrap_or(json!(0)),
+                    "rate_limit_tpd": src.get("rate_limit_tpd").cloned().unwrap_or(json!(0)),
+                    "scopes": src.get("scopes").cloned().unwrap_or(json!([])),
                     "tenant_id": tenant,
                 });
                 self.credentials

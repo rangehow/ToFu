@@ -73,6 +73,7 @@ mod resource_tools;
 pub(super) mod response_documents;
 pub(crate) mod router_channel_watchdog;
 pub mod search;
+mod search_availability;
 mod search_multi_root;
 pub mod slides_workshop;
 pub mod storage_tools;
@@ -4321,41 +4322,7 @@ impl ProductionToolPort {
             }
             // Never leak Coordinator/Router/Watchdog/Delegated-Worker-only tools
             // into ordinary `SessionRole::Unspecified` search results.
-            if is_unspecified
-                && (name.starts_with("watchdog_")
-                    || name.starts_with("pd_dag_")
-                    || name.starts_with("router_")
-                    || matches!(
-                        name,
-                        "report_to_user"
-                            | "update_task_progress"
-                            | "delegate_project_work"
-                            | "get_project_workers"
-                            | "get_project_assignment"
-                            | "dispatch_project_assignment"
-                            | "cancel_project_work"
-                            | "review_project_work"
-                            | "finish_project_request"
-                            | "admit_dag"
-                            | "topology_board"
-                            | "verify_dag_node"
-                            | "evaluate_decision_proposal"
-                            | "resolve_decision_proposal"
-                            | "emit_scoped_directive"
-                            | "revoke_scoped_directive"
-                            | "rework_decision_memo"
-                            | "get_router_projects"
-                            | "get_coordinator_task_boards"
-                            | "route_to_project"
-                            | "list_project_leads"
-                            | "repair_project"
-                            | "send_project_message"
-                            | "get_project_messages"
-                            | "consider_project_message"
-                            | "integration_checkpoint"
-                            | "integration_submit"
-                    ))
-            {
+            if is_unspecified && search_availability::is_role_excluded_for_unspecified(name) {
                 return false;
             }
             true
@@ -4373,7 +4340,7 @@ impl ProductionToolPort {
         catalog: &[Value],
         record_disclosed: bool,
     ) -> Value {
-        use crate::tools_catalog::{gateway_schema, gateway_search, tool_lifecycle};
+        use crate::tools_catalog::{gateway_schema, gateway_search};
 
         let owned_describe: String;
         let (query, namespace, limit, cursor, detail, include_schema, describe) =
@@ -4483,30 +4450,22 @@ impl ProductionToolPort {
             res
         };
 
-        // Surface explicit availability note if user disabled the queried tool.
-        if !self.disabled_rules.is_empty() {
-            let ns_hashmap: HashMap<String, String> = namespace_by_name
-                .iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
-                .collect();
-            let avail_query = if !describe.trim().is_empty() {
-                describe
-            } else {
-                query
-            };
-            let avail = tool_lifecycle::disabled_tool_search_availability(
-                avail_query,
-                namespace,
-                &self.disabled_rules,
-                &self.disabled_rules,
-                &ns_hashmap,
-            );
-            if !avail.is_empty() {
-                if let Some(obj) = res.as_object_mut() {
-                    obj.insert("capability_availability".into(), Value::Array(avail));
-                }
-            }
-        }
+        // Surface explicit availability notes when the queried tool is user-disabled,
+        // blocked by Plan Mode, or excluded by the current session role/workspace policy.
+        let avail_ctx = search_availability::PolicyAvailabilityContext {
+            session_role: self.session_role,
+            dag_read_only: self.dag_read_only,
+            disabled_rules: &self.disabled_rules,
+            plan_mode_soft_revoked: &self.plan_mode_soft_revoked,
+        };
+        search_availability::apply_search_availability(
+            &avail_ctx,
+            query,
+            describe,
+            namespace,
+            &namespace_by_name,
+            &mut res,
+        );
 
         let program_inventory = record_disclosed
             && self.ptc_enabled

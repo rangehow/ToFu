@@ -1,5 +1,5 @@
 import { showWorkspace, releaseWorkspace } from '../../application-shell/page-host';
-import { ensureTemplateMounted } from '../../application-shell/template-mount';
+import { ensurePaperWorkspaceMounted } from './workspace-mount';
 import { featureGlobals, translateFeatureStrict as translate } from '../feature-context';
 import { clearLitContainer, html, safeLitRender } from './lit-render';
 import { mountPaperWorkbench, syncPaperWorkbench, openPaperWorkbench, leavePaperWorkbench, renderPaperWorkbench } from './workbench';
@@ -44,7 +44,7 @@ function cancelActiveProjectHandoff(): void {
 
 function setModeChrome(active: boolean): void {
   if (active) {
-    ensureTemplateMounted('paperModeContainer');
+    ensurePaperWorkspaceMounted();
     showWorkspace('paper');
   } else {
     releaseWorkspace('paper');

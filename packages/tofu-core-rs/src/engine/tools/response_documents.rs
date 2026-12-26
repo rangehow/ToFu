@@ -509,18 +509,18 @@ fn sniff_image_dimensions(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
                         + (u32::from(bytes[27])
                             | (u32::from(bytes[28]) << 8)
                             | (u32::from(bytes[29]) << 16));
-                    (w > 0 && h > 0).then_some((w, h))
+                    Some((w, h))
                 }
-                b"VP8 " if bytes.len() >= 30 && bytes[23..26] == [0x9D, 0x01, 0x2A] => {
+                b"VP8 " if bytes[23..26] == [0x9D, 0x01, 0x2A] => {
                     let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
                     let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
                     (w > 0 && h > 0).then_some((w, h))
                 }
-                b"VP8L" if bytes.len() >= 25 && bytes[20] == 0x2F => {
+                b"VP8L" if bytes[20] == 0x2F => {
                     let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
                     let w = (bits & 0x3FFF) + 1;
                     let h = ((bits >> 14) & 0x3FFF) + 1;
-                    (w > 0 && h > 0).then_some((w, h))
+                    Some((w, h))
                 }
                 _ => None,
             }
@@ -900,6 +900,23 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tofu_db::protocol::{read_frame, write_frame, Message, Response};
     use tofu_storage_client::ClientConfig;
+
+    #[test]
+    fn webp_header_dimensions_respect_encoding_and_truncation() {
+        let mut bytes = [0u8; 30];
+        bytes[..4].copy_from_slice(b"RIFF");
+        bytes[8..16].copy_from_slice(b"WEBPVP8X");
+        let dimensions = |data: &[u8]| sniff_image_dimensions("image/webp", data);
+        assert_eq!(dimensions(&bytes[..29]), None);
+        assert_eq!(dimensions(&bytes), Some((1, 1)));
+        bytes[15] = b'L';
+        assert_eq!(dimensions(&bytes), None);
+        bytes[20] = 0x2F;
+        assert_eq!(dimensions(&bytes), Some((1, 1)));
+        bytes[15] = b' ';
+        bytes[23..26].copy_from_slice(&[0x9D, 0x01, 0x2A]);
+        assert_eq!(dimensions(&bytes), None);
+    }
 
     #[test]
     fn publish_and_publish_asset_use_derive_messages_false() {

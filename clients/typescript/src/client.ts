@@ -1,7 +1,7 @@
 /** Public client assembly and chat entry points. Transport and resource owners have independent lifecycles. */
-import type { TofuOptions, ChatRequest, ChatCompletion } from './types.js';
+import type { TofuOptions, ChatRequest, ChatCompletion, RequestSignalOptions } from './types.js';
 import { FetchTransport, responseBody } from './transport.js';
-import { TofuError, nativeRequest } from './protocol.js';
+import { TofuError, chatTerminal, nativeRequest } from './protocol.js';
 import { parseSSE } from './streaming.js';
 import { TasksAPI } from './tasks.js';
 import { AgentsAPI } from './agents.js';
@@ -51,32 +51,38 @@ export class Tofu extends FetchTransport {
 
   // ── Capabilities ──────────────────────────────────────────────
 
-  capabilities(): Promise<Record<string, unknown>> {
-    return this._json('GET', '/api/v4/capabilities');
+  capabilities(opts?: RequestSignalOptions): Promise<Record<string, unknown>> {
+    return this._json('GET', '/api/v4/capabilities', { signal: opts?.signal });
   }
 
   // ── Chat ──────────────────────────────────────────────────────
 
-  chat(req: ChatRequest): Promise<ChatCompletion> {
+  chat(req: ChatRequest, opts?: RequestSignalOptions): Promise<ChatCompletion> {
     return this._json<ChatCompletion>(
       'POST', '/api/v4/chat/completions', {
         json: nativeRequest(req, { modelRequired: true }),
+        signal: opts?.signal,
       });
   }
 
   /** Stream chat completion as parsed SSE events. */
-  async *stream(req: ChatRequest): AsyncIterable<Record<string, unknown>> {
+  async *stream(
+    req: ChatRequest,
+    opts?: RequestSignalOptions,
+  ): AsyncIterable<Record<string, unknown>> {
     const resp = await this._request('POST', '/api/v4/chat/completions', {
       json: {
         ...nativeRequest(req, { modelRequired: true }),
         stream: true,
       },
       headers: { Accept: 'text/event-stream' },
+      signal: opts?.signal,
+      stream: true,
     });
     if (!resp.ok) {
       const err = await responseBody(resp);
-      throw new TofuError(resp.status, err);
+      throw new TofuError(resp.status, err, resp.headers);
     }
-    yield* parseSSE(resp);
+    yield* parseSSE(resp, { signal: opts?.signal, isTerminal: chatTerminal });
   }
 }

@@ -20,6 +20,7 @@ import type { AttentionFocusTarget } from '../../surfaces/attention-center';
 import type { TurnRef } from './brief';
 import type { DeskTab, OfficeDrawer, SessionsFilter } from './drawers';
 import { reportEvents } from './events';
+import { applyAttentionOverlay } from './attention';
 import { createHud, type HudChipKind, type PushState } from './hud';
 import { createWorldLive, type LiveTeam, type PushPort, type WorldLive } from './live';
 import { createJournals } from './journal';
@@ -218,28 +219,57 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   let submissionHubData: SubmissionHubData | null = null;
   let submissionHubUnsub: (() => void) | null = null;
   let refreshSubmissionHub: ((force?: boolean) => void) | null = null;
-  void import('../paper/submission-hub-client').then((mod) => {
+  let submissionHubStarted = false;
+  let editionTierStarted = false;
+  let pendingSubmissionForce = false;
+
+  function ensureSubmissionHub(force = false) {
     if (disposed) return;
-    refreshSubmissionHub = (force = false) => { void mod.loadSubmissionHub(force); };
-    submissionHubData = mod.getSubmissionHubState().data;
-    submissionHubUnsub = mod.subscribeSubmissionHub((st) => {
-      if (disposed) return;
-      submissionHubData = st.data;
-      if (st.data && (st.data.campaigns.length > 0 || st.data.all_papers.length > 0) && !isI18nDomainLoaded('paper')) {
-        void ensureI18nDomains('paper').then(() => { if (!disposed) schedule(); }).catch(() => {});
-      }
-      schedule();
-    });
-    if (mod.getSubmissionHubState().status === 'idle') {
-      void mod.loadSubmissionHub(false);
-    } else if (submissionHubData) {
-      schedule();
+    if (refreshSubmissionHub) {
+      if (force) refreshSubmissionHub(true);
+      return;
     }
-  }).catch(() => {});
-  if (shell.readEditionTier) {
-    void shell.readEditionTier().then(tier => {
-      if (tier) hud.setEditionBadge(tier);
+    if (force) pendingSubmissionForce = true;
+    if (submissionHubStarted) return;
+    submissionHubStarted = true;
+    void import('../paper/submission-hub-client').then((mod) => {
+      if (disposed) return;
+      refreshSubmissionHub = (reload = false) => { void mod.loadSubmissionHub(reload); };
+      submissionHubData = mod.getSubmissionHubState().data;
+      submissionHubUnsub = mod.subscribeSubmissionHub((st) => {
+        if (disposed) return;
+        submissionHubData = st.data;
+        if (st.data && (st.data.campaigns.length > 0 || st.data.all_papers.length > 0) && !isI18nDomainLoaded('paper')) {
+          void ensureI18nDomains('paper').then(() => { if (!disposed) schedule(); }).catch(() => {});
+        }
+        schedule();
+      });
+      const forceReload = pendingSubmissionForce;
+      pendingSubmissionForce = false;
+      if (forceReload || mod.getSubmissionHubState().status === 'idle') {
+        void mod.loadSubmissionHub(forceReload);
+      } else if (submissionHubData) {
+        schedule();
+      }
     }).catch(() => {});
+  }
+
+  function ensureSecondaryHudData() {
+    if (disposed) return;
+    ensureSubmissionHub(false);
+    if (!editionTierStarted && shell.readEditionTier) {
+      editionTierStarted = true;
+      void shell.readEditionTier().then(tier => {
+        if (!disposed && tier) hud.setEditionBadge(tier);
+      }).catch(() => {});
+    }
+  }
+
+  // Defer secondary HUD fetches (paper submission campaigns & edition tier)
+  // while the office's initial floor reads are still loading so they do not
+  // compete for HTTP/1.1 sockets with critical office/attention/font loads.
+  if (!live.state.loading) {
+    ensureSecondaryHudData();
   }
   const journals = createJournals(live.deliverables, schedule);
   // Keep a minimal hidden placeholder until the first payroll/desk open so cold start neither loads ./drawers nor builds drawer DOM.
@@ -1360,7 +1390,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     panel.setWide(dockWide);
     dock('desk');
     if (tab === 'inbox') void shell.attentionStore?.refresh(true);
-    if (tab === 'submissions') refreshSubmissionHub?.(true);
+    if (tab === 'submissions') ensureSubmissionHub(true);
     if (tab === 'sessions') live.readConversations?.();
     if (tab === 'harness') live.readActivity?.();
     live.readPayroll?.();
@@ -1716,69 +1746,13 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     const leadDocuments = new Set(office.documents.map(document => document.id));
     office.documents = [...office.documents, ...arrived.filter(document => !leadDocuments.has(document.id))]
       .filter(document => !opened.has(document.id) && !deniedTeams.has(document.team));
-    // Mirror unified Attention Store items & operations onto seated office agents
-    // so owner_action, live Turn gates, queue backlogs, and failed workers surface on the 2D floor.
     const attState = shell.attentionStore?.getState();
-    if (attState && attState.status === 'ready') {
-      for (const item of attState.snapshot.items) {
-        const cid = item.source.conversationId;
-        if (!cid) continue;
-        const person = office.people.get(cid);
-        if (!person) continue;
-        if (item.tier === 'blocking_gate' || item.tier === 'decision' || item.tier === 'owner_action') {
-          person.emphasis = 'decision';
-        } else if (item.tier === 'exception' && !person.emphasis) {
-          person.emphasis = 'exception';
-        }
-      }
-      for (const failure of attState.operations.workerFailures) {
-        const team = office.teams.find(
-          each => (failure.coordinatorConversationId && each.lead.id === failure.coordinatorConversationId)
-            || (failure.projectPath && each.key.replace(/[\\/]+$/, '') === failure.projectPath.replace(/[\\/]+$/, '')),
-        );
-        if (!team) continue;
-        const list = team.failedIncidents ? [...team.failedIncidents] : [];
-        const id = failure.workerConversationId || failure.assignmentId;
-        if (!list.some(item => item.assignmentId === failure.assignmentId || item.id === id)) {
-          list.push({
-            id,
-            name: failure.title,
-            detail: failure.errorClass && failure.errorClass !== 'unknown' ? failure.errorClass : '',
-            errorSummary: failure.errorSummary || (failure.errorClass && failure.errorClass !== 'unknown' ? failure.errorClass : ''),
-            assignmentId: failure.assignmentId,
-            turnId: null,
-            resultRevision: null,
-          });
-          team.failedIncidents = list;
-          team.failedWorkers = Math.max(team.failedWorkers ?? 0, list.length);
-        }
-      }
-      for (const leadHealth of attState.operations.leads) {
-        const team = office.teams.find(
-          each => each.lead.id === leadHealth.conversationId
-            || (leadHealth.projectPath && each.key.replace(/[\\/]+$/, '') === leadHealth.projectPath.replace(/[\\/]+$/, '')),
-        );
-        if (!team) continue;
-        if (leadHealth.queueDepth > 0) team.queueDepth = Math.max(team.queueDepth ?? 0, leadHealth.queueDepth);
-        if (leadHealth.failedWorkers > 0) team.failedWorkers = Math.max(team.failedWorkers ?? 0, leadHealth.failedWorkers);
-        if (leadHealth.dirtyCheckout) team.dirtyCheckout = true;
-        team.leadPhase = leadHealth.phase;
-        if (leadHealth.phase === 'waiting_human_gate' || leadHealth.phase === 'blocked_owner_decision') {
-          team.lead.emphasis = 'decision';
-        } else if (
-          leadHealth.dirtyCheckout
-          || leadHealth.phase === 'queue_jammed'
-          || leadHealth.phase === 'blocked_dirty_checkout'
-          || leadHealth.phase === 'stalled_fault'
-        ) {
-          team.lead.emphasis = team.lead.emphasis || 'exception';
-        }
-      }
-    }
+    applyAttentionOverlay(office, attState);
     // Until every first read answers (a cold office facts baseline takes seconds), the office says so
     // rather than passing an empty or provisional floor off as the truth, and people fade in where they sit.
     const loading = !live.state.error && (live.state.loading
       || live.state.teams.some(team => sourcesOf(team).some(source => source.status === 'loading')));
+    if (!loading) ensureSecondaryHudData();
     for (const plan of plans) scene.walk(plan, schedule, schedule);
     scene.update(office, loading);
     renderRoomNav();

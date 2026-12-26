@@ -273,6 +273,8 @@ impl NativeRoutes {
         if owner_user_id <= 0 {
             return;
         }
+        self.owner_coordination_cache
+            .invalidate(Some(owner_user_id));
         let Some(hub) = &self.push_hub else {
             return;
         };
@@ -301,6 +303,26 @@ impl NativeRoutes {
                 None,
                 Arc::from(text),
             );
+        }
+    }
+
+    /// Project Office report facts from the existing conversation commit watch.
+    pub(crate) fn observe_office_reports(
+        self: &Arc<Self>,
+        sse: &Arc<crate::conversation_sse::ConversationSse>,
+    ) {
+        if self.owner_coordination_cache.observe(sse) {
+            let routes_weak = Arc::downgrade(self);
+            sse.broker().add_scope_listener(Arc::new(move |scopes| {
+                if let Some(routes) = routes_weak.upgrade() {
+                    routes
+                        .owner_coordination_cache
+                        .invalidate_for_scopes(scopes);
+                }
+            }));
+        }
+        if self.push_hub.is_some() {
+            self.office_reports.observe(self, sse);
         }
     }
 }

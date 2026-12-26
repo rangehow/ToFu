@@ -46,12 +46,19 @@ export function retentionPolicyFromEnvironment(env = process.env) {
 }
 
 // Content-hashed Vite chunks import their siblings as quoted relative URLs
-// (``from"./chunk.js"``, ``import("./chunk.js")``, CSS ``url(./font.woff2)``).
+// (``from"./chunk.js"``, ``import("./chunk.js")``, CSS ``url(./font.woff2)``),
+// and module Workers reference sibling bundles via
+// ``new URL("highlight-worker-<hash>.js", import.meta.url)``.
 // Assets live flat under ``assets/`` so the specifier name IS the file name.
 const ASSET_REFERENCE = new RegExp(
   '["\'(]\\./([A-Za-z0-9_@.-]+(?:\\.(?:js|mjs|css|json|wasm|woff2?|ttf|otf|eot'
   + '|svg|png|jpe?g|webp|avif|gif|mp4|webm)))(?:[?#][^"\')]*)?["\')]',
   'gi',
+);
+const WORKER_URL_REFERENCE = new RegExp(
+  'new\\s+URL\\(\\s*["\'](?:\\./)?([A-Za-z0-9_@.-]+\\.(?:js|mjs|wasm))["\']'
+  + '\\s*,\\s*import\\.meta\\.url\\s*\\)',
+  'g',
 );
 
 /** Names of published sibling assets referenced by one built file's bytes. */
@@ -59,6 +66,9 @@ export function referencedAssets(source) {
   const names = new Set();
   if (typeof source !== 'string' || source.length === 0) return names;
   for (const match of source.matchAll(ASSET_REFERENCE)) {
+    if (match[1] && !match[1].includes('..')) names.add(match[1]);
+  }
+  for (const match of source.matchAll(WORKER_URL_REFERENCE)) {
     if (match[1] && !match[1].includes('..')) names.add(match[1]);
   }
   return names;

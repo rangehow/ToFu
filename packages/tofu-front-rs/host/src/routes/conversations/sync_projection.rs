@@ -193,6 +193,7 @@ pub(super) async fn handle_sync_snapshot(
     conv_id: &str,
     method: &Method,
     query: Option<&str>,
+    headers: &HeaderMap,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
@@ -629,8 +630,9 @@ pub(super) async fn handle_sync_snapshot(
     )) {
         extra.push((HeaderName::from_static("server-timing"), st));
     }
-    Some(json_bytes_response(
+    Some(json_bytes_gzip_response(
         method,
+        headers,
         StatusCode::OK,
         bytes,
         Some("private, no-store"),
@@ -803,6 +805,7 @@ mod tests {
             "conv-42",
             &Method::GET,
             Some("turnWindow=tail-96&windowLimit=1"),
+            &HeaderMap::new(),
             Some(&principal),
             "req-sync-ok",
         )
@@ -850,6 +853,7 @@ mod tests {
             "conv-42",
             &Method::GET,
             Some("turnWindow=tail-96&windowLimit=1"),
+            &HeaderMap::new(),
             Some(&principal),
             "req-sync-err",
         )
@@ -877,6 +881,7 @@ mod tests {
             "conv-42",
             &Method::GET,
             Some("turnWindow=tail-96&windowLimit=1"),
+            &HeaderMap::new(),
             Some(&principal),
             "req-sync-null",
         )
@@ -904,6 +909,7 @@ mod tests {
             "conv-42",
             &Method::GET,
             Some("turnWindow=tail-96&windowLimit=1"),
+            &HeaderMap::new(),
             Some(&principal),
             "req-sync-queue-ok",
         )
@@ -945,6 +951,7 @@ mod tests {
             "conv-42",
             &Method::GET,
             Some("turnWindow=tail-96&windowLimit=1"),
+            &HeaderMap::new(),
             Some(&principal),
             "req-sync-queue-err",
         )

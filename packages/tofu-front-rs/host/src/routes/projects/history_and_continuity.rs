@@ -1705,15 +1705,13 @@ async fn load_history_last_assignments(
     map
 }
 
-pub(super) async fn handle_coordination_progress(
+pub(super) async fn compute_coordination_progress(
     routes: &NativeRoutes,
-    method: &Method,
-    path: &str,
-    query: Option<&str>,
-    headers: &HeaderMap,
-    principal: Option<&AuthContext>,
-    request_id: &str,
-) -> Option<Response<BoxBody>> {
+    owner: i64,
+    project: &str,
+    evidence_allowed: bool,
+    tenant_str: &str,
+) -> Result<Value, ProjectRouteError> {
     use tofu_turn_lifecycle::continuation::{
         phase_for_unlinked_with_questions, progress_stalled_and_unverified,
         progress_wait_key_buckets, unknown_work_evidence,
@@ -1721,24 +1719,9 @@ pub(super) async fn handle_coordination_progress(
     use tofu_turn_lifecycle::mailbox_progress_ops::finalize_progress_read_state;
     use tofu_turn_lifecycle::progress::{classify_pending_wait_kind, summarize_wait_diagnostics};
 
-    let owner = match require_scope_owner(method, path, principal, "conversations", request_id) {
-        Ok(id) => id,
-        Err(resp) => return Some(*resp),
-    };
-    let raw_path = match require_path_arg(method, path, query, request_id) {
-        Ok(p) => p,
-        Err(resp) => return Some(*resp),
-    };
-    let project = normalize_project_path(&raw_path);
-    if project.is_empty() {
-        return Some(v4_bad_request(method, "path is required", path, request_id));
-    }
-    let state = match read_progress_current(routes, owner, &project).await {
-        Ok(s) => s,
-        Err(err) => return Some(project_error_response(method, path, request_id, err)),
-    };
+    let state = read_progress_current(routes, owner, project).await?;
     let mut data = Map::new();
-    data.insert("projectPath".to_owned(), Value::String(project.clone()));
+    data.insert("projectPath".to_owned(), Value::String(project.to_owned()));
     data.insert(
         "conversationId".to_owned(),
         Value::String(state.binding.conversation_id.clone()),
@@ -1761,10 +1744,7 @@ pub(super) async fn handle_coordination_progress(
 
     let Some(head_map) = head.filter(|_| board.is_object()) else {
         data.insert("workEvidence".to_owned(), unknown_work_evidence());
-        let data = Value::Object(data);
-        return Some(v4_conditional_read_response(
-            method, headers, &data, request_id,
-        ));
+        return Ok(Value::Object(data));
     };
 
     let tasks = board
@@ -1797,11 +1777,11 @@ pub(super) async fn handle_coordination_progress(
         );
     }
 
-    let evidence_allowed = principal.is_some_and(|p| p.has_scope("chat"));
-    let tenant_val = principal
-        .and_then(|p| p.tenant_id.as_deref())
-        .map(|s| Value::String(s.to_owned()))
-        .unwrap_or(Value::Null);
+    let tenant_val = if tenant_str.is_empty() {
+        Value::Null
+    } else {
+        Value::String(tenant_str.to_owned())
+    };
     let ((active_by_task, active_by_conv), (open_questions, active_question_ids), history_links) = tokio::join!(
         async {
             if evidence_allowed {
@@ -1811,14 +1791,14 @@ pub(super) async fn handle_coordination_progress(
             }
         },
         load_coordinator_open_questions(routes, owner, &state.binding.conversation_id),
-        load_history_last_assignments(routes, owner, &project, &state.binding),
+        load_history_last_assignments(routes, owner, project, &state.binding),
     );
     let assignments = if evidence_allowed {
         load_progress_assignments(
             routes,
             owner,
             &tenant_val,
-            &project,
+            project,
             &state.binding,
             &active_by_task,
             &active_by_conv,
@@ -2146,10 +2126,7 @@ pub(super) async fn handle_coordination_progress(
         data.insert("idleTaskKeys".to_owned(), Value::Array(idle.clone()));
     }
 
-    let data = Value::Object(data);
-    Some(v4_conditional_read_response(
-        method, headers, &data, request_id,
-    ))
+    Ok(Value::Object(data))
 }
 
 pub(super) async fn handle_coordination_deliverables(

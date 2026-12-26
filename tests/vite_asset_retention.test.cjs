@@ -14,10 +14,14 @@ test('referencedAssets reads only sibling asset specifiers', async () => {
     import{a}from"./application-CHsh-vhv.js";import("./pdf-z6sF223D.js");
     const theme="url(./fonts-DCADp7Ph.css)";const remote="https://x.test/a.js";
     const parent="../outside.js";const text="see ./not-an-asset.txt";
+    new Worker(new URL("highlight-worker-BHbCXioG.js",import.meta.url),{type:"module"});
+    new URL("../escape-worker.js",import.meta.url);
+    new URL("https://x.test/remote-worker.js",import.meta.url);
   `;
   assert.deepEqual([...referencedAssets(source)].sort(), [
     'application-CHsh-vhv.js',
     'fonts-DCADp7Ph.css',
+    'highlight-worker-BHbCXioG.js',
     'pdf-z6sF223D.js',
   ]);
 });

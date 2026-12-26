@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import indexShell from '../../../../index.html?raw';
-import generalPanel from '../../../../static/settings_panels/general.html?raw';
 import knowledgePanel from '../../../../static/settings_panels/knowledge.html?raw';
 import { collectDefaultCommands } from '../../surfaces/command-palette';
 import { ensureSettingsModalMounted, SETTINGS_MODAL_ID, SETTINGS_MODAL_TEMPLATE_ID } from './modal-mount';
@@ -16,9 +15,8 @@ afterEach(() => {
 });
 
 describe('ensureSettingsModalMounted', () => {
-  it('keeps #settingsModal inner markup inert until first mount and mounts idempotently', () => {
+  it('keeps #settingsModal inner markup inert until first mount and splices lazy panels idempotently', () => {
     const assembled = indexShell
-      .replace('<!-- SETTINGS_PANEL:general -->', generalPanel)
       .replace('<!-- SETTINGS_PANEL:knowledge -->', knowledgePanel);
     renderShell(assembled);
 
@@ -39,6 +37,10 @@ describe('ensureSettingsModalMounted', () => {
     expect(document.getElementById('settingsTabSearch')).not.toBeNull();
     expect(document.getElementById('settingLanguage')).not.toBeNull();
     expect(document.getElementById('settingsTab_general')).not.toBeNull();
+    expect(document.getElementById('settingsTab_oauth')).not.toBeNull();
+    expect(document.getElementById('settingsTab_database')).not.toBeNull();
+    expect(document.getElementById('settingsTab_advanced')).not.toBeNull();
+    expect(modal!.querySelectorAll('template[data-settings-panel]').length).toBe(0);
     expect(modal!.querySelectorAll('*').length).toBeGreaterThan(100);
     expect(totalAfter - totalBefore).toBeGreaterThan(100);
 

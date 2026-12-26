@@ -592,12 +592,9 @@ async fn handle_get_server_config(
             .unwrap_or_default();
         let http_proxy = value_as_trimmed_str(saved_pc.get("http_proxy"));
         let https_proxy = value_as_trimmed_str(saved_pc.get("https_proxy"));
-        let env_http = std::env::var("HTTP_PROXY")
-            .or_else(|_| std::env::var("http_proxy"))
-            .unwrap_or_default();
-        let env_https = std::env::var("HTTPS_PROXY")
-            .or_else(|_| std::env::var("https_proxy"))
-            .unwrap_or_default();
+        let env_http = crate::routes::proxy_display::env_proxy_display("HTTP_PROXY", "http_proxy");
+        let env_https =
+            crate::routes::proxy_display::env_proxy_display("HTTPS_PROXY", "https_proxy");
         let proxy_configured = !http_proxy.is_empty()
             || !https_proxy.is_empty()
             || !env_http.is_empty()

@@ -47,11 +47,12 @@ use crate::conversation_sse::{decode_cursor, encode_cursor, is_lineage_value, Re
 mod snapshot_projection;
 use crate::routes::{
     encode_v4_envelope_bytes, http_idempotency_command_id, if_none_match_matches, is_strict_int,
-    json_bytes_response, native_error_response, native_storage_error_response, now_millis,
-    optional_bool, optional_str, parse_json_body, percent_decode_segment, random_hex,
-    require_owner_id, sorted_json_sha256_hex, v4_bad_request, v4_conditional_read_response,
-    v4_conflict, v4_forbidden, v4_json_response, v4_not_found, v4_problem, v4_problem_with_code,
-    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    json_bytes_gzip_response, json_bytes_response, native_error_response,
+    native_storage_error_response, now_millis, optional_bool, optional_str, parse_json_body,
+    percent_decode_segment, random_hex, require_owner_id, sorted_json_sha256_hex, v4_bad_request,
+    v4_conditional_read_response, v4_conflict, v4_forbidden, v4_json_response, v4_not_found,
+    v4_problem, v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    RouteStorageError,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -700,7 +701,10 @@ async fn handle_inner(
                 return None;
             }
             let conv_id = percent_decode_segment(raw_conv_id)?;
-            handle_sync_snapshot(routes, &conv_id, method, query, principal, request_id).await
+            handle_sync_snapshot(
+                routes, &conv_id, method, query, headers, principal, request_id,
+            )
+            .await
         }
         [raw_conv_id, "messages", "by-id", raw_msg_id, "activity"] => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
@@ -934,15 +938,20 @@ async fn handle_inner(
                 return None;
             }
             let conv_id = percent_decode_segment(raw_conv_id)?;
-            handle_turn_history_page(routes, &conv_id, method, query, principal, request_id).await
+            handle_turn_history_page(
+                routes, &conv_id, method, query, headers, principal, request_id,
+            )
+            .await
         }
         [raw_conv_id, "turns", raw_turn_id] => {
             let conv_id = percent_decode_segment(raw_conv_id)?;
             let turn_id = percent_decode_segment(raw_turn_id)?;
             match *method {
                 Method::GET | Method::HEAD => {
-                    handle_turn_read(routes, &conv_id, &turn_id, method, principal, request_id)
-                        .await
+                    handle_turn_read(
+                        routes, &conv_id, &turn_id, method, headers, principal, request_id,
+                    )
+                    .await
                 }
                 Method::PATCH => {
                     handle_update_turn_v3(

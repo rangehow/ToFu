@@ -66,6 +66,16 @@ pub trait ArtifactOffloadPort: Send + Sync {
     ) -> Option<std::path::PathBuf> {
         None
     }
+
+    /// Whether [`Self::offload_tool_result`] still needs to persist an
+    /// owner-scoped durable archive record even after
+    /// [`Self::offload_to_scratch_file`] succeeds (for example, to back
+    /// `working_fact_tool_sources` cryptographic quote verification against
+    /// tamper-proof storage). Pure scratch offloaders return `false` to avoid
+    /// writing the same scratch file twice.
+    fn needs_durable_archive_when_scratch_saved(&self) -> bool {
+        true
+    }
 }
 
 /// Pure-local scratch-file [`ArtifactOffloadPort`] for standalone/headless runs
@@ -150,6 +160,10 @@ impl ArtifactOffloadPort for ScratchArtifactOffloader {
         content: &str,
     ) -> Option<std::path::PathBuf> {
         Self::write_scratch_file(&self.scratch_dir, tool_call_id, tool_name, content).ok()
+    }
+
+    fn needs_durable_archive_when_scratch_saved(&self) -> bool {
+        false
     }
 }
 
@@ -600,10 +614,19 @@ pub fn maybe_offload_large_tool_result(
     }
     let offloader = offloader?;
     let scratch_path = offloader.offload_to_scratch_file(tool_call_id, tool_name, content);
-    let artifact_id = match offloader.offload_tool_result(tool_call_id, tool_name, content) {
-        Ok(id) => id,
-        Err(_) => scratch_path.as_ref()?.to_string_lossy().into_owned(),
-    };
+    // Pure local scratch offloaders avoid writing the same scratch file twice,
+    // while storage-backed offloaders keep writing their tamper-proof
+    // `tool_archive_records` row so `working_fact_tool_sources` can verify
+    // historical quotes cryptographically against durable storage.
+    let artifact_id =
+        if scratch_path.is_some() && !offloader.needs_durable_archive_when_scratch_saved() {
+            scratch_path.as_ref()?.to_string_lossy().into_owned()
+        } else {
+            match offloader.offload_tool_result(tool_call_id, tool_name, content) {
+                Ok(id) => id,
+                Err(_) => scratch_path.as_ref()?.to_string_lossy().into_owned(),
+            }
+        };
     let head: String = content.chars().take(OFFLOAD_HEAD_CHARS).collect();
     let tail: String = content
         .chars()
@@ -1619,6 +1642,8 @@ mod tests {
         assert!(notice.preview.contains("read_artifact"));
         assert!(notice.compacted_chars < notice.original_chars);
     }
+
+    mod offload_tests;
 
     #[test]
     fn failed_summary_settles_with_typed_failed_receipt_not_completed() {

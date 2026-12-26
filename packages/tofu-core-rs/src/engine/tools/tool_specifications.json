@@ -4862,7 +4862,7 @@
     "type": "function",
     "function": {
       "name": "recall_span",
-      "description": "Retrieve full verbatim messages from compacted ledger span [seq_start, seq_end].",
+      "description": "Retrieve full verbatim messages from compacted ledger span [seq_start, seq_end]. Returns plain-text paginated output (NOT JSON — inspect as raw text, do not call JSON.parse).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -5495,7 +5495,7 @@
     "type": "function",
     "function": {
       "name": "rule_board",
-      "description": "Set or remove pinned global sticky rules that survive compaction.",
+      "description": "Set or remove pinned global sticky rules (<= 512 chars, concise actionable constraints; never paste compacted ledger stubs) that survive compaction.",
       "parameters": {
         "type": "object",
         "properties": {

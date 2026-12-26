@@ -4170,11 +4170,17 @@ pub fn tool_rule_board_with_workspace(
                 is_error: true,
             };
         };
-        let mut end = value.len().min(256);
-        while end > 0 && !value.is_char_boundary(end) {
-            end -= 1;
+        if tofu_compaction::context_ledger::l1_skeleton::contains_ledger_stub_artifact(value) {
+            return ToolRun::Finished {
+                output: "Refused: rule_board value contains compacted ledger stub markers; recall verbatim evidence before pinning a rule.".to_owned(),
+                is_error: true,
+            };
         }
-        Some(value[..end].to_owned())
+        let clipped = tofu_compaction::context_ledger::l1_skeleton::utf8_prefix_by_chars(
+            value,
+            tofu_compaction::context_ledger::l1_skeleton::RULE_BOARD_MAX_VALUE_CHARS,
+        );
+        Some(clipped.to_owned())
     } else {
         None
     };
@@ -5218,6 +5224,8 @@ mod tests {
         );
         assert!(ks_out.contains("Architecture Notes"), "{ks_out}");
     }
+
+    mod rule_board_tests;
 }
 
 #[cfg(test)]

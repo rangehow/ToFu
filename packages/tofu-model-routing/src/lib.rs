@@ -10,6 +10,7 @@ pub mod catalog_overlay;
 pub mod cli_catalog;
 pub mod controls;
 pub mod creator_identity;
+mod curated_offering_profiles;
 pub mod display_names;
 pub mod domain;
 pub mod envelope;

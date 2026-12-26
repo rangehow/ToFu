@@ -14,6 +14,10 @@ pub const TOOL_RESULT_STUB_THRESHOLD_BYTES: usize = 768;
 pub const TOOL_ARGS_STUB_THRESHOLD_BYTES: usize = 1024;
 pub const DIAGNOSTICS_MAX_BYTES: usize = 1024;
 pub const RECALL_PAGE_MAX_BYTES: usize = 16_384;
+/// Matches `tofu_memory::project_memory::MAX_RULE_VALUE_CHARS` so pinned
+/// ledger rules and mirrored `.tofu/memory/RULES.md` entries share one
+/// character-based bound without mid-sentence CJK byte chopping.
+pub const RULE_BOARD_MAX_VALUE_CHARS: usize = 512;
 
 pub fn utf8_prefix_by_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
@@ -24,6 +28,24 @@ pub fn utf8_prefix_by_bytes(s: &str, max_bytes: usize) -> &str {
         boundary -= 1;
     }
     &s[..boundary]
+}
+
+pub fn utf8_prefix_by_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}
+
+/// Returns `true` when text contains compacted context-ledger stub markers
+/// that must never be pinned into `rule_board` or mirrored into standing
+/// project rules.
+pub fn contains_ledger_stub_artifact(text: &str) -> bool {
+    text.contains("[L1 ArgStub:")
+        || text.contains("_l1_omitted_bytes")
+        || text.contains("_recall_hint")
+        || text.contains("_l1_truncated_raw_args")
+        || text.contains("recall_span(seq_start=")
 }
 
 pub fn utf8_suffix_by_bytes(s: &str, max_bytes: usize) -> &str {
@@ -130,6 +152,33 @@ pub fn derive_lineage_key(tool_name: &str, call_args_json: &str, is_error: bool)
     };
 
     match tool_name {
+        "execute" | "execute_tools" => {
+            // Unwrap single-call gateway batches so PTC-routed full file reads
+            // and status polls participate in exact L1 lineage tombstoning.
+            let Some(calls) = args.get("calls").and_then(Value::as_array) else {
+                return LineageKey::None;
+            };
+            if calls.len() != 1 {
+                return LineageKey::None;
+            }
+            let Some(call_obj) = calls[0].as_object() else {
+                return LineageKey::None;
+            };
+            let Some(inner_name) = call_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty() && !matches!(*name, "execute" | "execute_tools"))
+            else {
+                return LineageKey::None;
+            };
+            let inner_args_json = match call_obj.get("arguments") {
+                Some(Value::String(raw)) => raw.clone(),
+                Some(other) if !other.is_null() => other.to_string(),
+                _ => "{}".to_owned(),
+            };
+            derive_lineage_key(inner_name, &inner_args_json, is_error)
+        }
         "read_file" | "write_file" if !is_partial => match normalized_path {
             Some(path) => LineageKey::FileFullRead {
                 normalized_path: path,

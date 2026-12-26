@@ -36,7 +36,10 @@ pub struct LegacyArchiveMirror {
     pub summary: String,
     pub receipt_json: Vec<u8>,
     pub round_num: u64,
+    pub tokens_before: u64,
     pub tokens_after: u64,
+    pub msgs_before: u64,
+    pub msgs_after: u64,
     pub at_ms: u64,
 }
 

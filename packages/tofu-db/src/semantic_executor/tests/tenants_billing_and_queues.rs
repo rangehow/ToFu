@@ -977,6 +977,148 @@ fn credential_operations_bind_boundary_owner_to_admitted_request() {
     assert_eq!(revoked_owner11["revoked"], true);
 }
 
+#[test]
+fn credential_admin_user_key_mint_requires_active_admin_and_target_owner_match() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let owner_a = execute(
+        &mut database,
+        &request(
+            "tenant.user.create",
+            2,
+            json!({
+                "user_id": "acct-admin", "email": "admin@example.test",
+                "password_hash": "", "display_name": "Admin", "role": "admin", "created_at": 100,
+            }),
+            Some("create-acct-admin"),
+        ),
+        1_000,
+    )
+    .unwrap();
+    let owner_b = execute(
+        &mut database,
+        &request(
+            "tenant.user.create",
+            2,
+            json!({
+                "user_id": "acct-neighbor", "email": "neighbor@example.test",
+                "password_hash": "", "display_name": "Neighbor", "role": "user", "created_at": 100,
+            }),
+            Some("create-acct-neighbor"),
+        ),
+        1_001,
+    )
+    .unwrap();
+    assert_eq!(owner_a["owner_user_id"], 2);
+    assert_eq!(owner_b["owner_user_id"], 3);
+
+    for (cred_id, secret_char, scope) in [
+        ("k-admin", "1", "admin"),
+        ("k-member", "2", "conversations"),
+    ] {
+        execute(
+            &mut database,
+            &request(
+                "credential.create",
+                2,
+                json!({
+                    "credential_id": cred_id, "owner_user_id": 2, "tenant_id": "",
+                    "account_user_id": "acct-admin", "name": cred_id, "prefix": "tofu_live_",
+                    "secret_hash": secret_char.repeat(64), "scopes": [scope],
+                    "rate_limit_rpm": 60, "rate_limit_tpd": 0, "created_at": 100.0,
+                }),
+                Some(cred_id),
+            ),
+            1_010,
+        )
+        .unwrap();
+    }
+
+    let mint_payload = |actor_cred: &str, requester: u64, target: u64, cred_id: &str, ch: &str| {
+        json!({
+            "user_id": requester,
+            "owner_user_id": target,
+            "actor": {
+                "kind": "credential",
+                "owner_user_id": requester,
+                "credential_id": actor_cred,
+                "tenant_id": "",
+            },
+            "credential": {
+                "account_user_id": "acct-neighbor",
+                "credential_id": cred_id,
+                "name": "Minted neighbor key",
+                "prefix": "tofu_live_",
+                "secret_hash": ch.repeat(64),
+                "scopes": ["conversations"],
+                "rate_limit_rpm": 60,
+                "rate_limit_tpd": 0,
+                "created_at": 100.0,
+            },
+        })
+    };
+
+    // Non-admin actor is rejected.
+    assert!(matches!(
+        execute(
+            &mut database,
+            &request(
+                "credential.create",
+                2,
+                mint_payload("k-member", 2, 3, "k-denied-member", "3"),
+                Some("mint-denied-member"),
+            ),
+            1_020,
+        ),
+        Err(SemanticExecutionError::AuthorityScopeMismatch)
+    ));
+    // Wrong target owner is rejected.
+    assert!(matches!(
+        execute(
+            &mut database,
+            &request(
+                "credential.create",
+                2,
+                mint_payload("k-admin", 2, 2, "k-denied-target", "4"),
+                Some("mint-denied-target"),
+            ),
+            1_021,
+        ),
+        Err(SemanticExecutionError::AuthorityScopeMismatch)
+    ));
+    // Wrong requester owner is rejected.
+    assert!(matches!(
+        execute(
+            &mut database,
+            &request(
+                "credential.create",
+                2,
+                mint_payload("k-admin", 3, 3, "k-denied-requester", "5"),
+                Some("mint-denied-requester"),
+            ),
+            1_022,
+        ),
+        Err(SemanticExecutionError::AuthorityScopeMismatch)
+    ));
+    // Active admin minting for target owner succeeds and populates metadata.
+    let minted = execute(
+        &mut database,
+        &request(
+            "credential.create",
+            2,
+            mint_payload("k-admin", 2, 3, "k-neighbor-minted", "6"),
+            Some("mint-ok"),
+        ),
+        1_030,
+    )
+    .unwrap();
+    assert_eq!(minted["id"], "k-neighbor-minted");
+    assert_eq!(minted["owner_user_id"], 3);
+    assert_eq!(minted["account_user_id"], "acct-neighbor");
+    assert_eq!(minted["metadata"]["origin"], "admin_mint");
+    assert_eq!(minted["metadata"]["email"], "neighbor@example.test");
+}
+
 fn credential_fault_command() -> Request {
     request(
         "credential.create",

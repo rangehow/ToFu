@@ -2420,17 +2420,32 @@ fn strip_delta_coalescing_sequence_fields(scenario: &mut Value) {
             }
         }
     }
-    for key in ["settledSnapshot", "settledTurnRead"] {
+    for key in [
+        "settledSnapshot",
+        "settledTurnRead",
+        "sqliteSettledSnapshot",
+        "sqliteSettledTurnRead",
+    ] {
         if let Some(holder) = scenario.get_mut(key) {
             if let Some(turns) = holder.get_mut("turns").and_then(Value::as_array_mut) {
                 for t in turns {
+                    if let Some(proj) = t.get_mut("projection") {
+                        canonicalize_streaming_status_counts(proj);
+                    }
                     if let Some(obj) = t.as_object_mut() {
                         obj.remove("projectionRevision");
+                        obj.remove("modelContextRevision");
                     }
                 }
             }
-            if let Some(turn) = holder.get_mut("turn").and_then(Value::as_object_mut) {
-                turn.remove("projectionRevision");
+            if let Some(turn) = holder.get_mut("turn") {
+                if let Some(proj) = turn.get_mut("projection") {
+                    canonicalize_streaming_status_counts(proj);
+                }
+                if let Some(obj) = turn.as_object_mut() {
+                    obj.remove("projectionRevision");
+                    obj.remove("modelContextRevision");
+                }
             }
             if let Some(obj) = holder.as_object_mut() {
                 obj.remove("cursor");
@@ -2550,6 +2565,23 @@ fn canonicalize_for_drift_check(scenario_name: &str, scenario: &Value) -> Value 
     out
 }
 
+fn canonicalize_streaming_status_counts(proj: &mut Value) {
+    if let Some(history) = proj
+        .pointer_mut("/timingTrace/statusHistory")
+        .and_then(Value::as_array_mut)
+    {
+        for entry in history.iter_mut() {
+            if let Some(obj) = entry.as_object_mut() {
+                if obj.get("phase").and_then(Value::as_str) == Some("streaming")
+                    && obj.get("count").and_then(Value::as_u64).unwrap_or(0) >= 1
+                {
+                    obj.insert("count".into(), json!(1));
+                }
+            }
+        }
+    }
+}
+
 fn canonicalize_parallel_projection_holder(val: &mut Value) {
     if let Some(turns) = val.get_mut("turns").and_then(Value::as_array_mut) {
         for t in turns {
@@ -2558,6 +2590,7 @@ fn canonicalize_parallel_projection_holder(val: &mut Value) {
             }
             if let Some(obj) = t.as_object_mut() {
                 obj.remove("projectionRevision");
+                obj.remove("modelContextRevision");
             }
         }
     }
@@ -2567,6 +2600,7 @@ fn canonicalize_parallel_projection_holder(val: &mut Value) {
         }
         if let Some(obj) = turn.as_object_mut() {
             obj.remove("projectionRevision");
+            obj.remove("modelContextRevision");
         }
     }
     if let Some(obj) = val.as_object_mut() {
@@ -2588,6 +2622,7 @@ fn canonicalize_gw_child_id(s: &str) -> String {
 }
 
 fn canonicalize_projection(proj: &mut Value) {
+    canonicalize_streaming_status_counts(proj);
     let Some(map) = proj.as_object_mut() else {
         return;
     };

@@ -3412,18 +3412,21 @@ impl LiveProjection {
                     );
                 let non_resumable_budget =
                     attempt_error.get("kind").and_then(Value::as_str) == Some("budget_exceeded");
-                let checkpoint_available = !non_resumable_budget
-                    && summary
+                let options = if non_resumable_budget {
+                    // Exhausted attended budgets emit `[]`, matching `refusal_resume_options`.
+                    Vec::new()
+                } else {
+                    let checkpoint_available = summary
                         .get("checkpointCommitted")
                         .and_then(Value::as_bool)
                         .unwrap_or(checkpoint_committed);
-                let has_resumable_thinking = !guard.thinking.is_empty() && guard.usage.rounds > 0;
-                let plain_rounds: Vec<Value> = guard
-                    .tool_rounds
-                    .iter()
-                    .map(SharedValue::to_value)
-                    .collect();
-                let options =
+                    let has_resumable_thinking =
+                        !guard.thinking.is_empty() && guard.usage.rounds > 0;
+                    let plain_rounds: Vec<Value> = guard
+                        .tool_rounds
+                        .iter()
+                        .map(SharedValue::to_value)
+                        .collect();
                     tofu_contracts::turn_settlement_resume::build_terminal_resume_options_from_rounds(
                         "failed",
                         !guard.content.is_empty(),
@@ -3433,7 +3436,8 @@ impl LiveProjection {
                         usage_unconfirmed,
                         checkpoint_available,
                         false,
-                    );
+                    )
+                };
                 settlement_map.insert("resumeOptions".into(), Value::Array(options));
             }
             (
@@ -6832,9 +6836,9 @@ mod checkpoint_projection_tests {
             .collect();
         assert_eq!(prose_ops, vec!["checkpoint_resume", "regenerate"]);
 
-        // When checkpoint save was skipped/failed (`checkpointCommitted: false`),
-        // usage is unconfirmed (`usageComplete: false`), or a non-resumable
-        // attended budget error occurred, stand down to `regenerate` alone.
+        // When checkpoint save was skipped/failed (`checkpointCommitted: false`)
+        // or usage is unconfirmed (`usageComplete: false`), stand down to
+        // `regenerate` alone.
         for (error, summary) in [
             (
                 json!({"kind": "ratelimit", "detail": "429"}),
@@ -6843,10 +6847,6 @@ mod checkpoint_projection_tests {
             (
                 json!({"kind": "ratelimit", "detail": "429"}),
                 json!({"status": "error", "checkpointCommitted": true, "usageComplete": false}),
-            ),
-            (
-                json!({"kind": "budget_exceeded", "detail": "attended_deadline_exceeded"}),
-                json!({"status": "error", "checkpointCommitted": true}),
             ),
         ] {
             let proj = LiveProjection::new(

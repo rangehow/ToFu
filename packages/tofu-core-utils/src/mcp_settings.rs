@@ -178,6 +178,25 @@ impl<'a> McpSettingsFile<'a> {
     }
 }
 
+impl Drop for McpSettingsFile<'_> {
+    fn drop(&mut self) {
+        // Explicitly release the open-file-description lock before closing the
+        // descriptor. If a sibling thread concurrently calls fork() before
+        // execve() closes O_CLOEXEC descriptors (e.g. launching a stdio MCP
+        // server via pre_exec), closing only the parent's fd would leave the
+        // flock held until the child finishes execve(), causing spurious
+        // `mcp_config_unavailable` rejections.
+        #[cfg(unix)]
+        {
+            let _ = flock(&self._lock, FlockOperation::Unlock);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self._lock.unlock();
+        }
+    }
+}
+
 #[cfg(unix)]
 fn open_error(error: rustix::io::Errno) -> McpSettingsError {
     match error {
@@ -381,5 +400,26 @@ mod tests {
             );
             assert_eq!(result, Some(McpSettingsError::Unavailable));
         }
+    }
+
+    #[test]
+    fn drop_unlocks_even_when_lock_fd_is_duplicated_across_fork() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        fs::write(&path, r#"{"srv":{"enabled":true}}"#).unwrap();
+
+        let held = McpSettingsFile::open(&path).unwrap();
+        // Simulate a forked child briefly inheriting the open file description
+        // before execve() closes O_CLOEXEC fds.
+        let inherited_dup = held._lock.try_clone().unwrap();
+        drop(held);
+
+        let reopened = McpSettingsFile::open(&path);
+        assert!(
+            reopened.is_ok(),
+            "Drop must explicitly unlock the flock even if a duplicated fd outlives it"
+        );
+        drop(reopened);
+        drop(inherited_dup);
     }
 }

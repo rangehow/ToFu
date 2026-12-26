@@ -389,6 +389,17 @@ function recordLivePhase(
   else delete next.liveContentGrowth;
 }
 
+const pendingEventCharLength = new WeakMap<TurnEvent, number>();
+
+function eventCharLength(event: TurnEvent): number {
+  let len = pendingEventCharLength.get(event);
+  if (len === undefined) {
+    len = JSON.stringify(event).length;
+    pendingEventCharLength.set(event, len);
+  }
+  return len;
+}
+
 function reduceEvent(
   draft: TurnStateDraft,
   event: TurnEvent | null | undefined,
@@ -402,11 +413,18 @@ function reduceEvent(
     const queue = next.pendingEventsByTurn[event.turnId] ?? [];
     if (!queue.some((item) => item.attemptId === event.attemptId
         && Number(item.seq) === Number(event.seq))) {
-      const pending = Object.values(next.pendingEventsByTurn).flatMap(
-        (events) => events ?? [],
-      );
-      if (pending.length < MAX_PENDING_EVENTS
-          && JSON.stringify([...pending, event]).length <= MAX_PENDING_EVENT_BYTES / 2) {
+      let pendingCount = 0;
+      let pendingChars = 2; // surrounding "[]"
+      for (const events of Object.values(next.pendingEventsByTurn)) {
+        if (!events) continue;
+        for (const item of events) {
+          pendingCount += 1;
+          pendingChars += eventCharLength(item) + 1;
+        }
+      }
+      const nextChars = pendingChars + eventCharLength(event);
+      if (pendingCount < MAX_PENDING_EVENTS
+          && nextChars <= MAX_PENDING_EVENT_BYTES / 2) {
         draft.events(event.turnId).push(event);
       } else {
         // Drop reconstructible transport data, not durable Turn state. The
@@ -504,7 +522,10 @@ function reduceEvent(
     }
   } else if (event.type === 'projection_updated'
       || event.type === 'interaction_request') {
-    updated.status = 'running';
+    if (updated.status !== 'completed' && updated.status !== 'interrupted'
+        && updated.status !== 'truncated' && updated.status !== 'failed') {
+      updated.status = 'running';
+    }
   }
   // Related authorities are part of the accepted event, not a bypass around
   // duplicate, stale-attempt or patch-base validation.

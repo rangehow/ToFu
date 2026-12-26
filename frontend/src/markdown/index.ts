@@ -244,13 +244,30 @@ export function createMarkdownRenderer(ports: MarkdownRendererPorts) {
     }
   };
 
+  function wrapTablesInDom(html: string, doc: Document | null): string {
+    if (!doc || !/<table\b/i.test(html)) return html;
+    const tpl = doc.createElement('template');
+    tpl.innerHTML = html;
+    const tables = Array.from(tpl.content.querySelectorAll('table'));
+    if (tables.length === 0) return html;
+    const wrapTpl = doc.createElement('template');
+    let wrapped = false;
+    for (const table of tables) {
+      if (table.parentElement?.classList.contains('md-table-wrapper')) continue;
+      wrapTpl.innerHTML = '<div class="md-table-wrapper"><div class="table-header"><span>table</span><button class="copy-btn" data-tofu-action="copyTableMarkdown(this)">Copy</button></div></div>';
+      const wrapper = wrapTpl.content.firstElementChild as HTMLElement;
+      table.replaceWith(wrapper);
+      wrapper.appendChild(table);
+      wrapped = true;
+    }
+    return wrapped ? tpl.innerHTML : html;
+  }
+
   function project(source: string, environment: MarkdownRenderEnvironment,
     streaming: boolean): { html: string; cacheable: boolean } {
-    let html = projectMarkdownHtml(environment.parser!.parse(source), environment);
-    const projectedCode = code.render(html, environment, streaming);
-    html = projectedCode.html.replace(/<table>/g,
-      '<div class="md-table-wrapper"><div class="table-header"><span>table</span><button class="copy-btn" data-tofu-action="copyTableMarkdown(this)">Copy</button></div><table>')
-      .replace(/<\/table>/g, '</table></div>');
+    const sanitized = projectMarkdownHtml(environment.parser!.parse(source), environment);
+    const projectedCode = code.render(sanitized, environment, streaming);
+    const html = wrapTablesInDom(projectedCode.html, environment.document);
     return { html, cacheable: projectedCode.cacheable };
   }
 
@@ -320,7 +337,13 @@ export function createMarkdownRenderer(ports: MarkdownRendererPorts) {
             const grownProjected = project(grownPrepared.source, environment, true);
             if (grownPrepared.math.length && !environment.mathRenderer) ensureMath(environment);
             const grownHtml = renderMathFragments(
-              grownProjected.html, grownPrepared.math, environment, true, code.owner,
+              grownProjected.html,
+              grownPrepared.math,
+              environment,
+              true,
+              code.owner,
+              grownPrepared.mathTokenStart,
+              grownPrepared.mathTokenEnd,
             );
             const htmlPrefix = baseHtmlPrefix + grownHtml;
             nextSnap = {
@@ -342,7 +365,13 @@ export function createMarkdownRenderer(ports: MarkdownRendererPorts) {
                 const remProjected = project(remPrepared.source, environment, true);
                 if (remPrepared.math.length && !environment.mathRenderer) ensureMath(environment);
                 html = htmlPrefix + renderMathFragments(
-                  remProjected.html, remPrepared.math, environment, true, code.owner,
+                  remProjected.html,
+                  remPrepared.math,
+                  environment,
+                  true,
+                  code.owner,
+                  remPrepared.mathTokenStart,
+                  remPrepared.mathTokenEnd,
                 );
               }
             } else {
@@ -387,7 +416,15 @@ export function createMarkdownRenderer(ports: MarkdownRendererPorts) {
                 const prep = prepareMarkdownSource(src, escaped);
                 const proj = project(prep.source, environment, true);
                 if (prep.math.length && !environment.mathRenderer) ensureMath(environment);
-                return renderMathFragments(proj.html, prep.math, environment, true, code.owner);
+                return renderMathFragments(
+                  proj.html,
+                  prep.math,
+                  environment,
+                  true,
+                  code.owner,
+                  prep.mathTokenStart,
+                  prep.mathTokenEnd,
+                );
               };
               const listMatches = reuseList && (
                 (tightSplit?.listTag === reuseList.listTag && tightSplit.marker === reuseList.marker)
@@ -468,7 +505,15 @@ export function createMarkdownRenderer(ports: MarkdownRendererPorts) {
         const prepared = prepareMarkdownSource(rawTail, escaped);
         const tail = project(prepared.source, environment, false);
         if (prepared.math.length && !environment.mathRenderer) ensureMath(environment);
-        const tailHtml = renderMathFragments(tail.html, prepared.math, environment, false, code.owner);
+        const tailHtml = renderMathFragments(
+          tail.html,
+          prepared.math,
+          environment,
+          false,
+          code.owner,
+          prepared.mathTokenStart,
+          prepared.mathTokenEnd,
+        );
         const html = reuse ? reuse.htmlPrefix + tailHtml : tailHtml;
         dropMatchingPrefixes(text, escaped);
         if (tail.cacheable) cache.set(text, escaped, html);

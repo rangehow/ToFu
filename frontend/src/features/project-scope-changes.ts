@@ -7,7 +7,7 @@ import { t } from '../i18n';
 import type { ProjectScopeChangeRequest, ProjectScopeChangeRetry, ProjectScopeChangeView } from '../api/project-continuity.generated';
 import { PROJECT_SCOPE_TARGET_LIMIT } from '../api/project-continuity.generated';
 import type { ProjectDispatchPorts } from './project-dispatch';
-import { assertContinuityScope, createContinuityReadFence, ownsContinuityScope, sameCommandScope,
+import { assertContinuityScope, continuityScopeKey, createContinuityReadFence, isDefinitiveNonCommitError, ownsContinuityScope, sameCommandScope,
   type ContinuityScope, type RetainedCommand } from './project-continuity-scope';
 import { createContinuityButton as createButton, field, showError, sourceField, stack, text } from './project-continuity-view';
 export interface ProjectScopeChangePorts {
@@ -15,12 +15,19 @@ export interface ProjectScopeChangePorts {
   apply(body: ProjectScopeChangeRequest, key: string): Promise<ProjectScopeChangeView>;
   retry(body: ProjectScopeChangeRetry, key: string): Promise<ProjectScopeChangeView>;
 }
-let pending: (RetainedCommand<ProjectScopeChangeRequest> & { kind: 'apply' })
-  | (RetainedCommand<ProjectScopeChangeRetry> & { kind: 'retry'; coordinatorId: string }) | null = null;
+type Pending = (RetainedCommand<ProjectScopeChangeRequest> & { kind: 'apply' })
+  | (RetainedCommand<ProjectScopeChangeRetry> & { kind: 'retry'; coordinatorId: string });
+const pendingByScope = new Map<string, Pending>();
 export function createProjectScopeChanges(ports: ProjectScopeChangePorts, dispatch: ProjectDispatchPorts, scope: ContinuityScope): HTMLElement {
   const root = stack('section'); root.dataset.testid = 'project-scope-changes';
   root.append(text(t('projectScope.title'), 'h3'), text(t('projectScope.help')));
   if (!ownsContinuityScope(scope)) return root;
+  const scopeKey = continuityScopeKey(scope);
+  const currentPending = (): Pending | null => pendingByScope.get(scopeKey) ?? null;
+  const setPending = (next: Pending | null): void => {
+    if (next) pendingByScope.set(scopeKey, next);
+    else pendingByScope.delete(scopeKey);
+  };
   const status = stack(), form = stack(), targets = stack(), history = stack(), retryHost = stack();
   const source = sourceField(form, dispatch.humanTurns, scope.conversationId, 'scopeSource');
   const note = field(form, 'scopeNote', t('projectScope.note'));
@@ -33,24 +40,25 @@ export function createProjectScopeChanges(ports: ProjectScopeChangePorts, dispat
   const consent = createChoice({ label: t('projectScope.consent'), name: 'scopeConsent' });
   const submit = createButton({ label: t('projectScope.submit'), variant: 'danger', disabled: true, onClick: () => {
     const authorizationSource = source.read();
-    if (!authorizationSource || !consent.input.checked || !selected.size || pending) return;
-    pending = { kind: 'apply', busy: false, key: dispatch.commandId(), body: {
+    if (!authorizationSource || !consent.input.checked || !selected.size || currentPending()) return;
+    setPending({ kind: 'apply', busy: false, attempted: false, key: dispatch.commandId(), body: {
       projectPath: scope.path, coordinatorId: scope.conversationId, authorizationSource,
       kind: 'shrink', note: note.value.trim(), targets: [...selected].map(([assignmentId, grantRevision]) => ({ assignmentId, grantRevision })),
-    } };
+    } });
     void send();
   } });
   const stop = createButton({ label: t('projectScope.stop'), variant: 'danger', disabled: true, onClick: () => {
     const authorizationSource = source.read();
-    if (!authorizationSource || !stopConsent.input.checked || !stopConfirm.input.checked || pending || !targetSetComplete) return;
-    pending = { kind: 'apply', busy: false, key: dispatch.commandId(), body: {
+    if (!authorizationSource || !stopConsent.input.checked || !stopConfirm.input.checked || currentPending() || !targetSetComplete) return;
+    setPending({ kind: 'apply', busy: false, attempted: false, key: dispatch.commandId(), body: {
       projectPath: scope.path, coordinatorId: scope.conversationId, authorizationSource, kind: 'stop_project',
       note: note.value.trim(), targets: structuredClone(allTargets),
-    } }; void send();
+    } }); void send();
   } });
   form.append(targets, consent.el, submit, stopConsent.el, stopConfirm.el, stop); root.append(status, retryHost, form, history);
   const fence = createContinuityReadFence(scope.valid);
   const synchronize = () => {
+    const pending = currentPending();
     for (const input of form.querySelectorAll<HTMLInputElement | HTMLSelectElement>('input,select')) input.disabled = !!pending;
     submit.disabled = !!pending || !consent.input.checked || !source.read() || !selected.size || !ownsContinuityScope(scope);
 
@@ -60,8 +68,20 @@ export function createProjectScopeChanges(ports: ProjectScopeChangePorts, dispat
       retryHost.append(createAlert({ variant: 'warning', title: t('projectScope.title'), body: t('projectContinuity.uncertain') }).el);
       const belongs = pending.kind === 'apply' ? sameCommandScope(pending.body, scope)
         : pending.body.projectPath === scope.path && pending.coordinatorId === scope.conversationId;
-      if (belongs) retryHost.append(createButton({ label: t('projectContinuity.retryExact'), disabled: pending.busy,
-        onClick: () => { void send(); } }));
+      if (belongs) {
+        retryHost.append(
+          createButton({ label: t('projectContinuity.retryExact'), disabled: pending.busy,
+            onClick: () => { void send(); } }),
+          createButton({ label: t('projectBrain.integration.discard'), variant: 'ghost', disabled: pending.busy,
+            onClick: () => {
+              if (currentPending() === pending && !pending.busy) {
+                setPending(null);
+                status.replaceChildren();
+                synchronize();
+              }
+            } }),
+        );
+      }
     }
   };
   form.addEventListener('input', event => {
@@ -89,27 +109,33 @@ export function createProjectScopeChanges(ports: ProjectScopeChangePorts, dispat
         state: notification.state, evidence: notification.messageEvidence?.state ?? 'unknown',
       }), 'small'));
       if (!row.stopConfirmed || row.notifications.some(item => item.state !== 'submitted')) card.append(createButton({
-        label: t('projectScope.retry'), disabled: !!pending, onClick: () => {
-          if (pending || !ownsContinuityScope(scope)) return;
-          pending = { kind: 'retry', coordinatorId: scope.conversationId, busy: false, key: dispatch.commandId(),
-            body: { projectPath: scope.path, changeId: row.changeId } }; void send();
+        label: t('projectScope.retry'), disabled: !!currentPending(), onClick: () => {
+          if (currentPending() || !ownsContinuityScope(scope)) return;
+          setPending({ kind: 'retry', coordinatorId: scope.conversationId, busy: false, attempted: false, key: dispatch.commandId(),
+            body: { projectPath: scope.path, changeId: row.changeId } }); void send();
         },
       }));
       history.append(card);
     }
   }
   async function send() {
-    const command = pending; if (!command || command.busy || !scope.valid()) return;
+    const command = currentPending(); if (!command || command.busy || !scope.valid()) return;
     const belongs = command.kind === 'apply' ? sameCommandScope(command.body, scope)
       : command.body.projectPath === scope.path && command.coordinatorId === scope.conversationId;
     if (!belongs) return;
     command.busy = true; synchronize();
     try {
       await assertContinuityScope(scope);
+      command.attempted = true;
       const result = command.kind === 'apply' ? await ports.apply(command.body, command.key) : await ports.retry(command.body, command.key);
-      if (pending === command) pending = null;
+      if (currentPending() === command) setPending(null);
       if (scope.valid()) { consent.input.checked = false; selected.clear(); render([result]); await load(); }
-    } catch (reason) { if (scope.valid()) showError(status, reason); }
+    } catch (reason) {
+      if ((!command.attempted || isDefinitiveNonCommitError(reason)) && currentPending() === command) {
+        setPending(null);
+      }
+      if (scope.valid()) showError(status, reason);
+    }
     finally { command.busy = false; if (scope.valid()) synchronize(); }
   }
   async function load() {

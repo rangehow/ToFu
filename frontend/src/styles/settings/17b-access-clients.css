@@ -62,7 +62,7 @@
   flex-wrap: wrap;
 }
 
-.ac-card,
+.access-center .ac-card,
 .cc-card {
   display: flex;
   flex-direction: column;
@@ -153,7 +153,7 @@
   border-color: var(--accent-border);
 }
 
-.ac-empty,
+.access-center .ac-empty,
 .cc-empty {
   padding: var(--space-3);
   border: 1px dashed var(--s-line-strong);

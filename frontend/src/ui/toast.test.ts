@@ -75,4 +75,27 @@ describe('toast timer hygiene and accessibility', () => {
     expect(handle.el.querySelector('.ui-toast__close')).not.toBeNull();
     expect(handle.el.querySelector('.ui-toast__body')?.parentElement).toBe(handle.el);
   });
+
+  it('uses popover="manual" on toast region, pauses on focusin, and keeps action button outside role="button"', () => {
+    const onJump = vi.fn();
+    const onUndo = vi.fn();
+    const handle = toast('Saved', {
+      duration: 3000,
+      onClick: onJump,
+      action: { label: 'Undo', onClick: onUndo },
+    });
+    const region = document.querySelector<HTMLElement>('.ui-toast-region')!;
+    expect(region.getAttribute('popover')).toBe('manual');
+    const body = handle.el.querySelector<HTMLElement>('.ui-toast__body')!;
+    const actionBtn = handle.el.querySelector<HTMLButtonElement>('.ui-toast__action')!;
+    expect(body.contains(actionBtn)).toBe(false);
+
+    // focusin pauses timer; focusout resumes
+    handle.el.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    vi.advanceTimersByTime(5000);
+    expect(handle.el.isConnected).toBe(true);
+    handle.el.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+    vi.advanceTimersByTime(3100);
+    expect(handle.el.isConnected).toBe(false);
+  });
 });

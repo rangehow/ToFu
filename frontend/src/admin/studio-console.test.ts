@@ -774,6 +774,22 @@ describe('commercial command center intelligence', () => {
     root.querySelector<HTMLButtonElement>('[data-inspector-fill-latest]')!.click();
     expect(root.querySelector('[data-token-inspector-report]')?.textContent).toContain('lic_pro_1');
 
+    // 5. Escape closes slide-over drawer via document listener without focusing backdrop,
+    //    and copying a public key notice preserves unsaved mint form draft inputs.
+    root.querySelector<HTMLButtonElement>('[data-studio-subtab="issuer"]')!.click();
+    const nameField = root.querySelector<HTMLInputElement>('[name="display_name"]')!;
+    nameField.value = '未提交草稿客户';
+    nameField.dispatchEvent(new Event('input', { bubbles: true }));
+    root.querySelector<HTMLButtonElement>('[data-copy-var-name]')!.click();
+    await Promise.resolve();
+    expect(root.querySelector<HTMLInputElement>('[name="display_name"]')?.value).toBe('未提交草稿客户');
+
+    root.querySelector<HTMLButtonElement>('[data-order-inspect="lic_pro_1"]')!.click();
+    expect(root.querySelector('[data-studio-drawer]')).not.toBeNull();
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(root.querySelector('[data-studio-drawer]')).toBeNull();
+
+    ctrl.destroy();
     root.remove();
   });
 });

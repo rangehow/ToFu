@@ -179,4 +179,24 @@ describe('memory panel hybrid semantic search & 3x graduation UI', () => {
     expect(card.querySelector('.memory-graduation-bar')).toBeNull();
     expect(document.getElementById('memoryPromotableBadge')!.hidden).toBe(true);
   });
+
+  it('renders expanded memory body via sanitized renderMarkdown and never raw marked.parse', async () => {
+    const { toggleMemoryBody } = await import('./panel');
+    const reg = featureRegistry as unknown as Record<string, unknown>;
+    const rawMarked = vi.fn(() => '<img src=x onerror=alert(1)>');
+    const safeRender = vi.fn(() => '<p>safe rendered</p>');
+    reg.marked = { parse: rawMarked };
+    reg.renderMarkdown = safeRender;
+
+    await refreshMemoryList('all', 'memoryList');
+    const card = document.querySelector<HTMLElement>('.memory-card[data-id="mem-worktree"]')!;
+    const header = card.querySelector<HTMLElement>('.memory-card-header')!;
+    await toggleMemoryBody(header);
+    expect(rawMarked).not.toHaveBeenCalled();
+    expect(safeRender).toHaveBeenCalledWith(sampleMemories[0].body, { escapeRawHtml: true });
+    const inner = card.querySelector<HTMLElement>('.memory-card-body-inner')!;
+    expect(inner.querySelector('script')).toBeNull();
+    expect(inner.querySelector('img')).toBeNull();
+    expect(inner.textContent).toContain('safe rendered');
+  });
 });

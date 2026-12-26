@@ -223,4 +223,42 @@ describe('Settings -> Models Auto-Discovery strip', () => {
     );
     expect(reg._refreshOpenProviderTemplatePicker).toHaveBeenCalledTimes(1);
   });
+
+  it('clears sync busy state even when a background status refresh overlaps mid-flight', async () => {
+    let resolveSync!: (v: unknown) => void;
+    mockRequest.mockImplementation(async (path: string, opts?: { method?: string }) => {
+      if (path === '/api/v4/model-routing/catalog/status') {
+        return { source: 'builtin', model_count: 100, pricing_count: 80, auto_discovery_enabled: true };
+      }
+      if (path === '/api/v4/model-routing/catalog/sync' && opts?.method === 'POST') {
+        return new Promise((resolve) => { resolveSync = resolve; });
+      }
+      throw new Error(`unexpected ${path}`);
+    });
+    const reg = featureRegistry as unknown as {
+      _renderModelCatalogTab?: () => void;
+      _refreshModelAutoDiscoveryBar?: () => void;
+    };
+    reg._renderModelCatalogTab?.();
+    await settle();
+
+    const bar = document.getElementById('stgModelAutoDiscoveryBar')!;
+    const syncBtn = bar.querySelector<HTMLButtonElement>('.stg-mc-cloud-sync-btn')!;
+    syncBtn.click();
+    expect(bar.querySelector<HTMLButtonElement>('.stg-mc-cloud-sync-btn')!.disabled).toBe(true);
+
+    // Overlapping status refresh increments status generation while sync is still in flight
+    reg._refreshModelAutoDiscoveryBar?.();
+    await settle();
+
+    // When sync settles, its busy flag MUST clear instead of deadlocking forever
+    resolveSync({
+      discovered_models: 1,
+      upgraded_models: 0,
+      confirmed_offerings: 1,
+      status: { source: 'builtin', model_count: 101, pricing_count: 80, auto_discovery_enabled: true },
+    });
+    await settle();
+    expect(bar.querySelector<HTMLButtonElement>('.stg-mc-cloud-sync-btn')!.disabled).toBe(false);
+  });
 });

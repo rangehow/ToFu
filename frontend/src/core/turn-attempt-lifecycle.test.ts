@@ -36,4 +36,32 @@ describe('attempt lifecycle transport leases', () => {
       expect(coordinator.resume).toHaveBeenCalledTimes(1);
     } finally { owner.dispose(); }
   });
+
+  it('delivers terminal events to all concurrent subscribers without overwriting earlier callbacks', () => {
+    const coordinator = { cursor: 'cursor', resume: vi.fn(async () => {}) };
+    const onAutoTerminal = vi.fn();
+    const onCallerA = vi.fn();
+    const onCallerB = vi.fn();
+    const owner = createTurnAttemptLifecycle(createTurnStore('conv'), {
+      coordinator, terminalStatuses: new Set(['completed']), onTerminal: onAutoTerminal,
+    });
+    try {
+      owner.connect('attempt', { onTerminal: onCallerA });
+      owner.connectOnce('attempt');
+      owner.connect('attempt', { onTerminal: onCallerB });
+
+      const terminalEvent = {
+        conversationId: 'conv', turnId: 'turn', attemptId: 'attempt',
+        seq: 2, projectionRevision: 2, type: 'terminal_settlement' as const,
+        payload: { status: 'completed' as const },
+      };
+      owner.deliverTerminal(terminalEvent);
+
+      expect(onCallerA).toHaveBeenCalledTimes(1);
+      expect(onCallerA).toHaveBeenCalledWith(terminalEvent);
+      expect(onAutoTerminal).toHaveBeenCalledTimes(1);
+      expect(onCallerB).toHaveBeenCalledTimes(1);
+      expect(onCallerB).toHaveBeenCalledWith(terminalEvent);
+    } finally { owner.dispose(); }
+  });
 });

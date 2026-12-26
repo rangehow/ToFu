@@ -258,7 +258,7 @@ export function resolveActiveConvId(doc: Document): string | null {
   return null;
 }
 
-const HUNK_HEADER_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
 function syntaxOnlySpans(line: string): DiffTextSpan[] {
   return buildWordDiffSpansPair(line, line).oldSpans;
@@ -272,24 +272,36 @@ function syntaxOnlySpans(line: string): DiffTextSpan[] {
 export function parseUnifiedPatchToHunkItems(patch: string): DiffHunkItem[] {
   if (!patch.trim()) return [];
   const rawLines = patch.split('\n');
+  // Strip only the single trailing empty element produced by a final newline so
+  // we never invent a phantom blank context row at EOF.
+  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') {
+    rawLines.pop();
+  }
   const rows: DiffRowModel[] = [];
 
   let inHunk = false;
   let oldLine = 0;
   let newLine = 0;
+  let oldRemaining = 0;
+  let newRemaining = 0;
   let idx = 0;
 
   while (idx < rawLines.length) {
     const line = rawLines[idx];
-    const headerMatch = HUNK_HEADER_RE.exec(line);
-    if (headerMatch) {
-      inHunk = true;
-      oldLine = Number.parseInt(headerMatch[1], 10);
-      newLine = Number.parseInt(headerMatch[2], 10);
-      idx += 1;
-      continue;
-    }
-    if (!inHunk) {
+    if (!inHunk || (oldRemaining <= 0 && newRemaining <= 0)) {
+      const headerMatch = HUNK_HEADER_RE.exec(line);
+      if (headerMatch) {
+        inHunk = true;
+        oldLine = Number.parseInt(headerMatch[1], 10);
+        oldRemaining = headerMatch[2] !== undefined ? Number.parseInt(headerMatch[2], 10) : 1;
+        newLine = Number.parseInt(headerMatch[3], 10);
+        newRemaining = headerMatch[4] !== undefined ? Number.parseInt(headerMatch[4], 10) : 1;
+        idx += 1;
+        continue;
+      }
+      if (oldRemaining <= 0 && newRemaining <= 0) {
+        inHunk = false;
+      }
       idx += 1;
       continue;
     }
@@ -299,6 +311,8 @@ export function parseUnifiedPatchToHunkItems(patch: string): DiffHunkItem[] {
     }
     if (line.startsWith('diff --git ')) {
       inHunk = false;
+      oldRemaining = 0;
+      newRemaining = 0;
       idx += 1;
       continue;
     }
@@ -313,18 +327,22 @@ export function parseUnifiedPatchToHunkItems(patch: string): DiffHunkItem[] {
       });
       oldLine += 1;
       newLine += 1;
+      oldRemaining = Math.max(0, oldRemaining - 1);
+      newRemaining = Math.max(0, newRemaining - 1);
       idx += 1;
       continue;
     }
-    if (line.startsWith('-') || line.startsWith('+')) {
+    if ((line.startsWith('-') && oldRemaining > 0) || (line.startsWith('+') && newRemaining > 0)) {
       const delLines: string[] = [];
       const addLines: string[] = [];
-      while (idx < rawLines.length && rawLines[idx].startsWith('-') && !rawLines[idx].startsWith('---')) {
+      while (idx < rawLines.length && oldRemaining > 0 && rawLines[idx].startsWith('-')) {
         delLines.push(rawLines[idx].slice(1));
+        oldRemaining -= 1;
         idx += 1;
       }
-      while (idx < rawLines.length && rawLines[idx].startsWith('+') && !rawLines[idx].startsWith('+++')) {
+      while (idx < rawLines.length && newRemaining > 0 && rawLines[idx].startsWith('+')) {
         addLines.push(rawLines[idx].slice(1));
+        newRemaining -= 1;
         idx += 1;
       }
       const pairCount = Math.min(delLines.length, addLines.length);

@@ -10,7 +10,6 @@ const _push = (() => {
   let _ws = null;
   let _reconnectTimer = null;
   let _handlers = new Map();       // key: `${channel}:${taskId}` → Set<fn>
-  let _globalHandlers = new Map(); // key: channel → Set<fn>
   let _connected = false;
   let _connectedAt = 0;            // set on onopen, cleared on onclose; gate for attempt-counter reset
   let _reconnectAttempt = 0;
@@ -555,17 +554,31 @@ const _push = (() => {
       console.info('[Push] ✓ Connected');
 
       // Flush control messages queued while the socket was down.
-      for (const m of _pendingSends) {
-        socket.send(JSON.stringify(m));
-      }
-      _pendingSends = [];
+      let flushed = 0;
+      try {
+        for (; flushed < _pendingSends.length; flushed += 1) {
+          if (!_socketIsOpen() || _ws !== socket) {
+            throw new Error('socket closed during pending flush');
+          }
+          socket.send(JSON.stringify(_pendingSends[flushed]));
+        }
+        _pendingSends = [];
 
-      // Re-subscribe all active handlers
-      for (const [key] of _handlers) {
-        const sep = key.indexOf(':');
-        const channel = key.slice(0, sep);
-        const taskId = key.slice(sep + 1);
-        socket.send(JSON.stringify({action: 'subscribe', channel, taskId}));
+        // Re-subscribe all active handlers
+        for (const [key] of [..._handlers.entries()]) {
+          if (!_socketIsOpen() || _ws !== socket) {
+            throw new Error('socket closed during resubscribe');
+          }
+          const sep = key.indexOf(':');
+          const channel = key.slice(0, sep);
+          const taskId = key.slice(sep + 1);
+          socket.send(JSON.stringify({action: 'subscribe', channel, taskId}));
+        }
+      } catch (error) {
+        if (flushed > 0) _pendingSends = _pendingSends.slice(flushed);
+        console.warn('[Push] onopen send failed; retiring socket:', error && error.message || error);
+        if (_retireSocket(socket)) _scheduleReconnect();
+        return;
       }
 
       _startPinging();

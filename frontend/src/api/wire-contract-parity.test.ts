@@ -13,7 +13,7 @@ import {
   registerUrlResolver,
   resolvePath,
 } from './transport';
-import { isGatewayAuthRejection } from '../core/native-bridge';
+import { isGatewayAuthRejection, isSessionAuthExpired } from '../core/native-bridge';
 import {
   AUTH_EXPIRED_BANNER_ID,
   CONNECTIVITY_HOST_ID,
@@ -76,7 +76,8 @@ describe('frontend-backend wire-contract parity', () => {
     });
 
     expect(isGatewayAuthRejection(401, err.envelope, err.problem)).toBe(false);
-    expect(authEvents).toHaveLength(0);
+    expect(isSessionAuthExpired(401, err.envelope, err.problem)).toBe(true);
+    expect(authEvents).toHaveLength(1);
   });
 
   it('preserves Rust native_storage_error_response (no error.message) and triggers storageUnavailableObserver', async () => {

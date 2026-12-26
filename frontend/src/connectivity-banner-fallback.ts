@@ -10,6 +10,23 @@
 export const CONNECTIVITY_HOST_ID = 'tofu-connectivity-host';
 export const AUTH_EXPIRED_BANNER_ID = 'auth-expired-banner';
 
+function promoteFallbackTopLayer(doc: Document, host: HTMLElement): void {
+  host.setAttribute('popover', 'manual');
+  const popoverEl = host as HTMLElement & {
+    showPopover?: () => void;
+    hidePopover?: () => void;
+  };
+  if (typeof popoverEl.showPopover !== 'function') return;
+  try {
+    if (doc.querySelector('dialog[open]') && typeof popoverEl.hidePopover === 'function') {
+      try { popoverEl.hidePopover(); } catch { /* not open yet */ }
+    }
+    popoverEl.showPopover();
+  } catch {
+    // Already open or unsupported in headless test DOM.
+  }
+}
+
 export function mountConnectivityBannerFallback(
   doc: Document,
   banner: HTMLElement,
@@ -23,6 +40,7 @@ export function mountConnectivityBannerFallback(
     const target = doc.body ?? doc.documentElement;
     target?.prepend(host);
   }
+  promoteFallbackTopLayer(doc, host);
   if (banner.parentElement !== host) {
     host.append(banner);
   }

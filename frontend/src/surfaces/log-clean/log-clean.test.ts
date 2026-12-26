@@ -131,4 +131,23 @@ describe('LogCleanSurface', () => {
     expect(input.value).toBe('condensed');
     expect(document.getElementById('logCleanBanner')!.style.display).toBe('none');
   });
+
+  it('preserves $&, $\x27, and $$ literally during replacement and dispatches an input event', () => {
+    const input = mountFixtureDom();
+    const inputEvents = vi.fn();
+    input.addEventListener('input', inputEvents);
+    input.value = `before\n${SAMPLE_LOG}\nafter`;
+    const ctrl = createLogCleanController({
+      t: key => key,
+      cleanLog: async () => SAMPLE_RESULT,
+      compressLog: async () => null,
+    });
+    ctrl.showLogCleanBanner({
+      ...SAMPLE_RESULT,
+      cleanedText: "awk '{print $& $$ $1}'",
+    });
+    ctrl.applyLogClean();
+    expect(input.value).toBe("before\nawk '{print $& $$ $1}'\nafter");
+    expect(inputEvents).toHaveBeenCalledTimes(1);
+  });
 });

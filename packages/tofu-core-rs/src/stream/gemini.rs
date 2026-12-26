@@ -28,6 +28,7 @@ use super::Translated;
 pub(crate) struct GeminiTranslator {
     next_tool_index: usize,
     saw_tool_call: bool,
+    saw_terminal_finish: bool,
     closed_tool_slots: HashSet<usize>,
     pub response_id: Option<String>,
     pub model_refusal: Option<Value>,
@@ -144,6 +145,7 @@ impl GeminiTranslator {
             .and_then(Value::as_str)
             .filter(|r| !r.is_empty() && *r != "BLOCK_REASON_UNSPECIFIED")
         {
+            self.saw_terminal_finish = true;
             self.model_refusal = Some(json!({
                 "category": py::prefix(block_reason, 64),
                 "explanation": "Gemini prompt blocked by safety policy",
@@ -153,10 +155,15 @@ impl GeminiTranslator {
                 "choices".into(),
                 json!([{"delta": {}, "finish_reason": "content_filter"}]),
             );
+            let has_usage = usage_obj.is_some();
             if let Some(u) = usage_obj {
                 chunk.insert("usage".into(), Value::Object(u));
             }
-            return Ok(vec![Translated::Chunk(Value::Object(chunk))]);
+            let mut items = vec![Translated::Chunk(Value::Object(chunk))];
+            if has_usage {
+                items.push(Translated::Done);
+            }
+            return Ok(items);
         }
 
         let mut out: Vec<Translated> = Vec::new();
@@ -169,7 +176,7 @@ impl GeminiTranslator {
         if let Some(cand) = candidate {
             let mut text_buf = String::new();
             let mut thought_buf = String::new();
-            let mut signature_buf = String::new();
+            let mut part_message_sig: Option<String> = None;
             let mut tool_deltas: Vec<Value> = Vec::new();
 
             if let Some(parts) = cand
@@ -179,14 +186,11 @@ impl GeminiTranslator {
             {
                 for part in parts.iter().filter_map(Value::as_object) {
                     let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
-                    if let Some(sig) = part
+                    let part_sig = part
                         .get("thoughtSignature")
                         .or_else(|| part.get("thought_signature"))
                         .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        signature_buf.push_str(sig);
-                    }
+                        .filter(|s| !s.is_empty());
                     if let Some(text) = part.get("text").and_then(Value::as_str) {
                         if !text.is_empty() {
                             if is_thought {
@@ -230,7 +234,7 @@ impl GeminiTranslator {
                                 Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
                                 _ => "{}".to_owned(),
                             };
-                            tool_deltas.push(json!({
+                            let mut tc = json!({
                                 "index": idx,
                                 "id": id,
                                 "type": "function",
@@ -238,8 +242,19 @@ impl GeminiTranslator {
                                     "name": name,
                                     "arguments": args_json,
                                 },
-                            }));
+                            });
+                            // Preserve opaque per-Part `thoughtSignature` directly
+                            // on this functionCall rather than concatenating base64
+                            // signatures across parts.
+                            if let Some(sig) = part_sig {
+                                tc["extra_content"] = json!({"google": {"thought_signature": sig}});
+                            }
+                            tool_deltas.push(tc);
                         }
+                    } else if let Some(sig) = part_sig {
+                        // Opaque per-Part base64 signature on a thought/text part:
+                        // replace rather than concatenating across parts.
+                        part_message_sig = Some(sig.to_owned());
                     }
                 }
             }
@@ -253,8 +268,8 @@ impl GeminiTranslator {
                 if !thought_buf.is_empty() {
                     out.push(Translated::ThinkingDelta(thought_buf));
                 }
-                if !signature_buf.is_empty() {
-                    out.push(Translated::SignatureDelta(signature_buf));
+                if let Some(sig) = part_message_sig {
+                    out.push(Translated::SignatureDelta(sig));
                 }
                 if !text_buf.is_empty() {
                     out.push(Translated::TextDelta(text_buf));
@@ -264,8 +279,8 @@ impl GeminiTranslator {
                 if !thought_buf.is_empty() {
                     delta.insert("reasoning_content".into(), json!(thought_buf));
                 }
-                if !signature_buf.is_empty() {
-                    delta.insert("thinking_signature".into(), json!(signature_buf));
+                if let Some(sig) = part_message_sig {
+                    delta.insert("thinking_signature".into(), json!(sig));
                 }
                 if !text_buf.is_empty() {
                     delta.insert("content".into(), json!(text_buf));
@@ -274,6 +289,7 @@ impl GeminiTranslator {
                     delta.insert("tool_calls".into(), Value::Array(tool_deltas));
                 }
 
+                let has_usage = usage_obj.is_some();
                 if let Some(raw_finish) = finish_reason {
                     if raw_finish == "MALFORMED_FUNCTION_CALL" {
                         return Ok(vec![Translated::Chunk(json!({
@@ -284,6 +300,7 @@ impl GeminiTranslator {
                             }
                         }))]);
                     }
+                    self.saw_terminal_finish = true;
                     let mapped_finish = if is_refusal_finish_reason(raw_finish) {
                         self.model_refusal = Some(json!({
                             "category": py::prefix(raw_finish, 64),
@@ -304,13 +321,7 @@ impl GeminiTranslator {
                                 }
                             }
                             "MAX_TOKENS" => "length",
-                            other => {
-                                if self.saw_tool_call {
-                                    "tool_calls"
-                                } else {
-                                    other
-                                }
-                            }
+                            other => other,
                         }
                     };
                     let mut choice = Map::new();
@@ -322,13 +333,19 @@ impl GeminiTranslator {
                         chunk.insert("usage".into(), Value::Object(u));
                     }
                     out.push(Translated::Chunk(Value::Object(chunk)));
-                } else if !delta.is_empty() || usage_obj.is_some() {
+                    if has_usage {
+                        out.push(Translated::Done);
+                    }
+                } else if !delta.is_empty() || has_usage {
                     let mut chunk = Map::new();
                     chunk.insert("choices".into(), json!([{"delta": Value::Object(delta)}]));
                     if let Some(u) = usage_obj {
                         chunk.insert("usage".into(), Value::Object(u));
                     }
                     out.push(Translated::Chunk(Value::Object(chunk)));
+                    if self.saw_terminal_finish && has_usage {
+                        out.push(Translated::Done);
+                    }
                 }
             }
         } else if let Some(u) = usage_obj {
@@ -337,6 +354,9 @@ impl GeminiTranslator {
                     "choices": [{"delta": {}}],
                     "usage": Value::Object(u),
                 })));
+                if self.saw_terminal_finish {
+                    out.push(Translated::Done);
+                }
             }
         }
 

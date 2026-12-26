@@ -440,6 +440,9 @@ pub fn stream_decode(
                 }
                 let partial_text = parser.partial_text().to_owned();
                 let response_id = parser.response_id().map(str::to_owned);
+                if let Some(usage) = parser.partial_usage() {
+                    on_item(StreamItem::Usage(usage));
+                }
                 // HTTP 200 response headers already arrived: delivery is known,
                 // and the stream aborted mid-flight (e.g., H2
                 // `RST_STREAM(INTERNAL_ERROR)` or TLS/TCP reset). Emit a plain

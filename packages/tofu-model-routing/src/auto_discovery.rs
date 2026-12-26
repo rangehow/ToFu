@@ -489,15 +489,7 @@ pub fn enrich_upstream_metadata(
     out
 }
 
-fn has_configured_reasoning(profile: Option<&Value>) -> bool {
-    profile
-        .and_then(as_plain_object)
-        .and_then(|ip| ip.get("reasoning"))
-        .and_then(as_plain_object)
-        .and_then(|r| r.get("support"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| matches!(s, "supported" | "unsupported"))
-}
+use crate::curated_offering_profiles::{has_configured_reasoning, CuratedOfferingProfileIndex};
 
 fn today_utc_iso_date() -> String {
     let secs = std::time::SystemTime::now()
@@ -2368,7 +2360,6 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
         BTreeMap::new();
     let mut existing_pending_by_access: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut offering_access_map: BTreeMap<String, String> = BTreeMap::new();
-    let mut wires_by_offering: BTreeMap<String, Vec<String>> = BTreeMap::new();
     if let Some(offs) = document.get("offerings").and_then(Value::as_array) {
         for o in offs.iter().filter_map(as_plain_object) {
             let aid = py_text_or_empty(o.get("provider_access_id"));
@@ -2413,12 +2404,6 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
                 .trim()
                 .to_ascii_lowercase();
             if !wire.is_empty() {
-                if !oid.is_empty() {
-                    wires_by_offering
-                        .entry(oid.clone())
-                        .or_default()
-                        .push(wire.clone());
-                }
                 if let Some(aid) = offering_access_map.get(&oid) {
                     existing_wires_by_access
                         .entry(aid.clone())
@@ -2433,18 +2418,8 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
     let mut new_deployments: Vec<Value> = Vec::new();
     // (credential_id, creator_id, model_id)
     let mut new_grants: Vec<(String, String, String)> = Vec::new();
-    // Existing `oauth_codex` offerings previously marked `stale: true` that are
-    // now confirmed present in the live Codex accessible catalog.
     let mut unstale_codex_pairs: BTreeSet<(String, (String, String))> = BTreeSet::new();
-    // Provider-specific offering `inference_profile` overrides declared on curated
-    // recipes (e.g. `opencode_go`'s always-on `reasoning_effort` overriding a
-    // creator model's official `thinking_type` default), keyed by both canonical
-    // `(access_id, (creator_id, model_id))` and `(access_id, wire_model_id)` so
-    // dated aliases served behind a shared provider wire (e.g.
-    // `deepseek-v4.1-flash-1214` behind wire `deepseek-v4.1-flash`) also inherit
-    // the exact provider offering profile.
-    let mut curated_profile_by_model: BTreeMap<(String, (String, String)), Value> = BTreeMap::new();
-    let mut curated_profile_by_wire: BTreeMap<(String, String), Value> = BTreeMap::new();
+    let mut curated_profiles = CuratedOfferingProfileIndex::default();
 
     for (access_id, provider_id) in accesses {
         let Some(conn_id) = primary_conn_by_access.get(&access_id).cloned() else {
@@ -2507,16 +2482,7 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
                 continue;
             }
             let wire_lower = spec.wire_model_id.to_ascii_lowercase();
-            let validated_spec_ip = spec.inference_profile.as_ref().filter(|ip| {
-                crate::inference::validate_inference_profile(ip, "inference_profile").is_ok()
-            });
-            if let Some(ip) = validated_spec_ip {
-                if !wire_lower.is_empty() {
-                    curated_profile_by_wire
-                        .entry((access_id.clone(), wire_lower.clone()))
-                        .or_insert_with(|| ip.clone());
-                }
-            }
+            curated_profiles.record_wire(&access_id, &wire_lower, spec.inference_profile.as_ref());
             // Resolve canonical (creator_id, model_id) from doc["models"].
             let canonical_pair =
                 if models_by_key.contains_key(&(spec.creator_id.clone(), spec.model_id.clone())) {
@@ -2536,11 +2502,11 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
                 continue;
             }
             let pair_lower = (cid.to_ascii_lowercase(), mid.to_ascii_lowercase());
-            if let Some(ip) = validated_spec_ip {
-                curated_profile_by_model
-                    .entry((access_id.clone(), pair_lower.clone()))
-                    .or_insert_with(|| ip.clone());
-            }
+            curated_profiles.record_model(
+                &access_id,
+                pair_lower.clone(),
+                spec.inference_profile.as_ref(),
+            );
 
             // Respect revocation tombstones: if every reachable enabled credential
             // explicitly revoked this model or wire, never resurrect or grant it.
@@ -2672,11 +2638,6 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
             if let Some(mot) = off_mot.filter(|&v| v > 0) {
                 off["max_output_tokens"] = json!(mot);
             }
-            // Always attach a curated provider recipe's validated offering-level
-            // `inference_profile` — even when the creator model is already `ready`
-            // — because third-party providers (e.g. `opencode_go`) can expose a
-            // different reasoning wire format or `can_disable` contract than the
-            // creator's official API.
             if let Some(ref ip) = spec.inference_profile {
                 if crate::inference::validate_inference_profile(ip, "inference_profile").is_ok() {
                     off["inference_profile"] = ip.clone();
@@ -2760,63 +2721,33 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
         }
     }
 
-    if !unstale_codex_pairs.is_empty()
-        || !curated_profile_by_model.is_empty()
-        || !curated_profile_by_wire.is_empty()
-    {
+    if !unstale_codex_pairs.is_empty() {
         if let Some(offerings) = document
             .as_object_mut()
             .and_then(|d| d.get_mut("offerings"))
             .and_then(Value::as_array_mut)
         {
             for offering in offerings.iter_mut().filter_map(Value::as_object_mut) {
-                let aid = py_text_or_empty(offering.get("provider_access_id"));
-                let oid = py_text_or_empty(offering.get("offering_id"));
-                let pair_opt = offering.get("model").and_then(as_plain_object).map(|m| {
-                    (
-                        py_text_or_empty(m.get("creator_id")).to_ascii_lowercase(),
-                        py_text_or_empty(m.get("model_id")).to_ascii_lowercase(),
-                    )
-                });
-                if offering.get("stale").and_then(Value::as_bool) == Some(true) {
-                    if let Some(ref pair) = pair_opt {
-                        if unstale_codex_pairs.contains(&(aid.clone(), pair.clone())) {
-                            offering.insert("stale".to_owned(), Value::Bool(false));
-                            report.changed = true;
-                        }
-                    }
+                if offering.get("stale").and_then(Value::as_bool) != Some(true) {
+                    continue;
                 }
-                let offering_matches_model_default = offering
-                    .get("inference_profile")
-                    .zip(pair_opt.as_ref().and_then(|pair| {
-                        models_by_lower
-                            .get(&pair.1)
-                            .and_then(|k| models_by_key.get(k))
-                            .and_then(|m| m.get("inference_profile"))
-                    }))
-                    .is_some_and(|(off_ip, model_ip)| off_ip == model_ip);
-                if !has_configured_reasoning(offering.get("inference_profile"))
-                    || offering_matches_model_default
-                {
-                    let matched_profile = pair_opt
-                        .as_ref()
-                        .and_then(|pair| curated_profile_by_model.get(&(aid.clone(), pair.clone())))
-                        .or_else(|| {
-                            wires_by_offering.get(&oid).and_then(|wires| {
-                                wires.iter().find_map(|wire| {
-                                    curated_profile_by_wire.get(&(aid.clone(), wire.clone()))
-                                })
-                            })
-                        });
-                    if let Some(ip) = matched_profile {
-                        if offering.get("inference_profile") != Some(ip) {
-                            offering.insert("inference_profile".to_owned(), ip.clone());
-                            report.changed = true;
-                        }
-                    }
+                let aid = py_text_or_empty(offering.get("provider_access_id"));
+                let Some(m) = offering.get("model").and_then(as_plain_object) else {
+                    continue;
+                };
+                let pair = (
+                    py_text_or_empty(m.get("creator_id")).to_ascii_lowercase(),
+                    py_text_or_empty(m.get("model_id")).to_ascii_lowercase(),
+                );
+                if unstale_codex_pairs.contains(&(aid, pair)) {
+                    offering.insert("stale".to_owned(), Value::Bool(false));
+                    report.changed = true;
                 }
             }
         }
+    }
+    if curated_profiles.apply_to_document(document, &models_by_key, &models_by_lower) {
+        report.changed = true;
     }
 
     // Phase 3: enforce verified provider capability boundaries on existing
@@ -5882,167 +5813,5 @@ mod tests {
         // or `offering_capability_expansion`.
         crate::domain::normalize_document(&doc, Some(2), &ModelDefaultsTable::default(), &[])
             .expect("backfilled document passes normalize_document");
-    }
-
-    #[test]
-    fn curated_offering_reconciliation_propagates_provider_inference_profile_to_ready_and_wire_matched_offerings(
-    ) {
-        let (templates, defaults, pricing_rows, media_facts) = load_repo_authorities();
-        let snapshot = build_builtin_catalog_snapshot(
-            &templates,
-            &defaults,
-            &pricing_rows,
-            &media_facts,
-            None,
-        );
-        let ds1214_model = snapshot
-            .overlay
-            .lookup_model("deepseek", "deepseek-v4.1-flash-1214")
-            .expect("ds1214")
-            .clone();
-        assert_eq!(
-            ds1214_model["inference_profile"]["reasoning"]["wire_format"],
-            json!("thinking_type")
-        );
-        assert_eq!(
-            ds1214_model["inference_profile"]["reasoning"]["can_disable"],
-            json!(true)
-        );
-
-        // Existing `opencode_go` offering binds canonical `deepseek-v4.1-flash-1214`
-        // behind deployment wire `deepseek-v4.1-flash` without an offering-level
-        // `inference_profile`. Reconciliation must attach OpenCode Go's always-on
-        // `reasoning_effort` profile via the wire match AND attach offering-level
-        // profiles to newly surfaced `ready` offerings (`deepseek-v4-pro`, etc.).
-        let mut doc = json!({
-            "contract_version": "tofu.model-routing/v2",
-            "revision": 1,
-            "creators": [{"creator_id": "deepseek", "name": "DeepSeek"}],
-            "models": [ds1214_model],
-            "providers": [
-                {"provider_id": "opencode_go", "name": "OpenCode Go", "brand": "opencode", "scope": "owner"}
-            ],
-            "provider_accesses": [
-                {"provider_access_id": "pa_oc", "provider_id": "opencode_go", "enabled": true, "quota_policy": {}}
-            ],
-            "connections": [
-                {"connection_id": "c_oc", "provider_access_id": "pa_oc", "base_url": "https://opencode.ai/inference/go/openai/v1", "protocol": "openai", "enabled": true, "priority": 0, "extra_headers": {}}
-            ],
-            "credentials": [
-                {"credential_id": "cred_oc", "provider_access_id": "pa_oc", "kind": "api_key", "enabled": true, "authorization": {"mode": "all"}}
-            ],
-            "offerings": [
-                {
-                    "offering_id": "off_ds1214",
-                    "provider_access_id": "pa_oc",
-                    "identity_state": "confirmed",
-                    "model": {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"},
-                    "capabilities": ["text", "vision", "thinking"],
-                    "context_window": 1_000_000,
-                    "max_output_tokens": 384_000,
-                    "metadata_provenance": "official_catalog",
-                    "enabled": true,
-                    "priority": 100
-                }
-            ],
-            "deployments": [
-                {
-                    "deployment_id": "dep_ds1214",
-                    "offering_id": "off_ds1214",
-                    "connection_id": "c_oc",
-                    "wire_model_id": "deepseek-v4.1-flash",
-                    "identity_confidence": "high",
-                    "probe_status": "passed",
-                    "enabled": true,
-                    "priority": 100
-                }
-            ]
-        });
-
-        let report = reconcile_document_with_builtin_and_curated_scoped(
-            &mut doc,
-            &snapshot,
-            &[],
-            &defaults,
-            &pricing_rows,
-            &media_facts,
-            &BTreeSet::new(),
-            ReconcileScope::Targeted,
-        )
-        .expect("reconcile opencode_go");
-        assert!(report.changed);
-
-        let offerings = doc["offerings"].as_array().expect("offerings");
-        let off_ds1214 = offerings
-            .iter()
-            .find(|o| o["offering_id"] == "off_ds1214")
-            .expect("existing ds1214 offering");
-        assert_eq!(
-            off_ds1214["inference_profile"]["reasoning"]["wire_format"],
-            json!("reasoning_effort"),
-            "existing wire-matched offering must receive opencode_go reasoning_effort profile"
-        );
-        assert_eq!(
-            off_ds1214["inference_profile"]["reasoning"]["can_disable"],
-            json!(false)
-        );
-        assert_eq!(
-            off_ds1214["inference_profile"]["reasoning"]["supported_efforts"],
-            json!(["low", "high", "max"])
-        );
-
-        // Merging model (can_disable: true, thinking_type) -> offering (can_disable: false, reasoning_effort)
-        // must validate cleanly and report can_disable: false.
-        let model_row = doc["models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["model_id"] == "deepseek-v4.1-flash-1214")
-            .expect("model row");
-        let merged = crate::inference::resolve_inference_profile(
-            Some(model_row),
-            Some(off_ds1214),
-            None,
-            None,
-        )
-        .expect("merged model->offering profile must validate");
-        assert_eq!(merged["reasoning"]["can_disable"], json!(false));
-        assert_eq!(
-            merged["reasoning"]["wire_format"],
-            json!("reasoning_effort")
-        );
-
-        // Newly surfaced `ready` offering on `opencode_go` (e.g. `deepseek-v4-pro`)
-        // must also carry its curated provider offering `inference_profile`.
-        if let Some(off_v4_pro) = offerings
-            .iter()
-            .find(|o| o["model"]["model_id"] == "deepseek-v4-pro")
-        {
-            assert_eq!(
-                off_v4_pro["inference_profile"]["reasoning"]["can_disable"],
-                json!(false)
-            );
-            assert_eq!(
-                off_v4_pro["inference_profile"]["reasoning"]["wire_format"],
-                json!("reasoning_effort")
-            );
-        }
-
-        // Second pass must be idempotent.
-        let report2 = reconcile_document_with_builtin_and_curated_scoped(
-            &mut doc,
-            &snapshot,
-            &[],
-            &defaults,
-            &pricing_rows,
-            &media_facts,
-            &BTreeSet::new(),
-            ReconcileScope::Targeted,
-        )
-        .expect("second reconcile");
-        assert!(
-            !report2.changed,
-            "curated profile reconciliation must be idempotent"
-        );
     }
 }

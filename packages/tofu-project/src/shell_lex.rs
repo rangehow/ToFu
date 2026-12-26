@@ -237,39 +237,55 @@ pub struct ShellWord {
 }
 
 pub fn removed_quotes(raw: &str) -> ProjectResult<String> {
-    let chars: Vec<char> = raw.chars().collect();
     let mut out = String::with_capacity(raw.len());
-    let mut index = 0;
+    let mut byte_idx = 0usize;
     let mut quote: Option<char> = None;
-    while index < chars.len() {
-        let ch = chars[index];
+    let n = raw.len();
+    while byte_idx < n {
+        if quote.is_none() && raw[byte_idx..].starts_with("$'") {
+            let next_byte = crate::dangerous_cmd::ansi_c_span(raw, byte_idx, &mut out)
+                .ok_or_else(|| ProjectError::value("No closing quotation"))?;
+            byte_idx = next_byte;
+            continue;
+        }
+        let Some(ch) = raw[byte_idx..].chars().next() else {
+            break;
+        };
+        let ch_len = ch.len_utf8();
         if quote == Some('\'') {
             if ch == '\'' {
                 quote = None;
             } else {
                 out.push(ch);
             }
+            byte_idx += ch_len;
         } else if ch == '\\' {
-            if index + 1 == chars.len() {
+            let next_start = byte_idx + ch_len;
+            if next_start >= n {
                 return Err(ProjectError::value("No escaped character"));
             }
-            let following = chars[index + 1];
+            let Some(following) = raw[next_start..].chars().next() else {
+                return Err(ProjectError::value("No escaped character"));
+            };
             if quote == Some('"') && !matches!(following, '$' | '`' | '"' | '\\' | '\n') {
                 out.push(ch);
+                byte_idx = next_start;
             } else if following != '\n' {
                 out.push(following);
-                index += 1;
+                byte_idx = next_start + following.len_utf8();
             } else {
-                index += 1;
+                byte_idx = next_start + following.len_utf8();
             }
         } else if ch == '"' {
             quote = if quote.is_some() { None } else { Some('"') };
+            byte_idx += ch_len;
         } else if ch == '\'' && quote.is_none() {
             quote = Some('\'');
+            byte_idx += ch_len;
         } else {
             out.push(ch);
+            byte_idx += ch_len;
         }
-        index += 1;
     }
     if quote.is_some() {
         return Err(ProjectError::value("No closing quotation"));
@@ -312,6 +328,25 @@ pub fn shell_words(s: &str, strict: bool, redirects: bool) -> ProjectResult<Vec<
         let mut squote = false;
         let mut dquote = false;
         while i < n {
+            if quote.is_none() && s[i..].starts_with("$'") {
+                squote = true;
+                i += 2;
+                while i < n {
+                    let b = s.as_bytes()[i];
+                    if b == b'\\' && i + 1 < n {
+                        let next_len = s[i + 1..].chars().next().map_or(0, char::len_utf8);
+                        i += 1 + next_len;
+                        continue;
+                    }
+                    if b == b'\'' {
+                        i += 1;
+                        break;
+                    }
+                    let cl = s[i..].chars().next().map_or(1, char::len_utf8);
+                    i += cl;
+                }
+                continue;
+            }
             let ch = s[i..].chars().next().expect("char");
             let ch_len = ch.len_utf8();
             if quote.is_none() && (ch.is_whitespace() || (redirects && matches!(ch, '<' | '>'))) {

@@ -20,13 +20,13 @@ use crate::dag_pump::{
     apply_redline_resolution_to_dag, cancel_directive_subtree, compile_dag_plan,
     compute_project_context_sha256, evaluate_coordinator_wake_if_settled, on_worker_code_complete,
     on_worker_verification_failed, on_worker_verified_success, park_node_for_redline,
-    pump_ready_frontier, reconcile_dag_revision, NodeInputSpec, RedlineNodeResolution,
-    TransitionEffects,
+    pump_ready_frontier, reconcile_dag_revision, refresh_dependency_blockers, AbortWorkerCommand,
+    NodeInputSpec, RedlineNodeResolution, TransitionEffects,
 };
 use crate::error::{ProjectError, ProjectResult};
 use crate::topology_tracker::{
     build_topology_board_snapshot, mark_worker_running, record_worker_step_heartbeat,
-    sweep_stalled_workers, DagTaskNode,
+    sweep_stalled_workers, DagTaskNode, TaskNodeState,
 };
 
 fn required<'a>(payload: &'a Value, key: &str) -> ProjectResult<&'a Value> {
@@ -112,19 +112,20 @@ fn parse_nodes(payload: &Value, key: &str) -> ProjectResult<BTreeMap<String, Dag
     Ok(nodes)
 }
 
-fn nodes_json(nodes: &BTreeMap<String, DagTaskNode>) -> Value {
+fn nodes_json(nodes: &BTreeMap<String, DagTaskNode>) -> ProjectResult<Value> {
     let mut out = Map::new();
     for (id, node) in nodes {
-        out.insert(
-            id.clone(),
-            serde_json::to_value(node).expect("DAG node serializes"),
-        );
+        let serialized = serde_json::to_value(node).map_err(|error| {
+            ProjectError::runtime(format!("DAG node '{id}' serialize: {error}"))
+        })?;
+        out.insert(id.clone(), serialized);
     }
-    Value::Object(out)
+    Ok(Value::Object(out))
 }
 
-fn effects_json(effects: &TransitionEffects) -> Value {
-    serde_json::to_value(effects).expect("transition effects serialize")
+fn effects_json(effects: &TransitionEffects) -> ProjectResult<Value> {
+    serde_json::to_value(effects)
+        .map_err(|error| ProjectError::runtime(format!("transition effects serialize: {error}")))
 }
 
 fn parse_specs(payload: &Value) -> ProjectResult<Vec<NodeInputSpec>> {
@@ -163,8 +164,8 @@ pub fn compile_and_pump(payload: &Value) -> ProjectResult<Value> {
         )
         .map_err(ProjectError::value)?;
         return Ok(json!({
-            "nodes": nodes_json(&nodes),
-            "effects": effects_json(&effects),
+            "nodes": nodes_json(&nodes)?,
+            "effects": effects_json(&effects)?,
         }));
     }
 
@@ -173,12 +174,12 @@ pub fn compile_and_pump(payload: &Value) -> ProjectResult<Value> {
     let spawn_commands = pump_ready_frontier(project_path, &mut nodes, max_parallel_slots, now_ms);
     let coordinator_wake = evaluate_coordinator_wake_if_settled(dag_revision, &nodes);
     Ok(json!({
-        "nodes": nodes_json(&nodes),
+        "nodes": nodes_json(&nodes)?,
         "effects": effects_json(&TransitionEffects {
             spawn_commands,
             abort_commands: Vec::new(),
             coordinator_wake,
-        }),
+        })?,
     }))
 }
 
@@ -192,7 +193,7 @@ pub fn mark_running(payload: &Value) -> ProjectResult<Value> {
         required_i64(payload, "now_ms")?,
     )
     .map_err(ProjectError::value)?;
-    Ok(json!({ "nodes": nodes_json(&nodes) }))
+    Ok(json!({ "nodes": nodes_json(&nodes)? }))
 }
 
 /// Decode the optional `touched_files_delta` step counter.
@@ -227,7 +228,7 @@ pub fn step_heartbeat(payload: &Value) -> ProjectResult<Value> {
         required_i64(payload, "now_ms")?,
     )
     .map_err(ProjectError::value)?;
-    Ok(json!({ "nodes": nodes_json(&nodes) }))
+    Ok(json!({ "nodes": nodes_json(&nodes)? }))
 }
 
 pub fn on_code_complete(payload: &Value) -> ProjectResult<Value> {
@@ -239,7 +240,7 @@ pub fn on_code_complete(payload: &Value) -> ProjectResult<Value> {
         required_i64(payload, "now_ms")?,
     )
     .map_err(ProjectError::value)?;
-    Ok(json!({ "nodes": nodes_json(&nodes) }))
+    Ok(json!({ "nodes": nodes_json(&nodes)? }))
 }
 
 /// `pd_dag_on_verified`: the verifier's verdict. `ok=true` needs the worker
@@ -284,8 +285,8 @@ pub fn on_verified(payload: &Value) -> ProjectResult<Value> {
     .map_err(ProjectError::value)?;
 
     Ok(json!({
-        "nodes": nodes_json(&nodes),
-        "effects": effects_json(&effects),
+        "nodes": nodes_json(&nodes)?,
+        "effects": effects_json(&effects)?,
     }))
 }
 
@@ -302,8 +303,8 @@ pub fn park_redline(payload: &Value) -> ProjectResult<Value> {
     )
     .map_err(ProjectError::value)?;
     Ok(json!({
-        "nodes": nodes_json(&nodes),
-        "effects": effects_json(&effects),
+        "nodes": nodes_json(&nodes)?,
+        "effects": effects_json(&effects)?,
     }))
 }
 
@@ -321,8 +322,8 @@ pub fn resolve_redline(payload: &Value) -> ProjectResult<Value> {
     )
     .map_err(ProjectError::value)?;
     Ok(json!({
-        "nodes": nodes_json(&nodes),
-        "effects": effects_json(&effects),
+        "nodes": nodes_json(&nodes)?,
+        "effects": effects_json(&effects)?,
     }))
 }
 
@@ -338,26 +339,74 @@ pub fn cancel_directive(payload: &Value) -> ProjectResult<Value> {
         required_i64(payload, "now_ms")?,
     );
     Ok(json!({
-        "nodes": nodes_json(&nodes),
-        "effects": effects_json(&effects),
+        "nodes": nodes_json(&nodes)?,
+        "effects": effects_json(&effects)?,
     }))
 }
 
 pub fn watchdog_sweep(payload: &Value) -> ProjectResult<Value> {
     let mut nodes = parse_nodes(payload, "nodes")?;
     let now_ms = required_i64(payload, "now_ms")?;
+    let project_path = required_str(payload, "project_path")?;
+    let max_parallel_slots = required_usize(payload, "max_parallel_slots")?;
+    let dag_revision = payload
+        .get("dag_revision")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| nodes.values().map(|n| n.dag_revision).max().unwrap_or(1));
+
+    let active_convs: BTreeMap<String, String> = nodes
+        .iter()
+        .filter_map(|(id, node)| match &node.state {
+            TaskNodeState::Running { worker_conv_id, .. }
+            | TaskNodeState::Verifying { worker_conv_id, .. } => {
+                Some((id.clone(), worker_conv_id.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+
     let report = sweep_stalled_workers(&mut nodes, now_ms);
-    let spawn_commands = pump_ready_frontier(
-        required_str(payload, "project_path")?,
-        &mut nodes,
-        required_usize(payload, "max_parallel_slots")?,
-        now_ms,
-    );
+    let mut abort_commands = Vec::new();
+    for node_id in report
+        .requeued_node_ids
+        .iter()
+        .chain(report.permanently_failed_node_ids.iter())
+    {
+        if let Some(worker_conv_id) = active_convs.get(node_id) {
+            if report.abort_conv_ids.contains(worker_conv_id) {
+                let reason = if report.no_progress_node_ids.contains(node_id) {
+                    "Watchdog recovered stalled worker (no forward progress)".to_owned()
+                } else {
+                    "Watchdog recovered stalled worker".to_owned()
+                };
+                abort_commands.push(AbortWorkerCommand {
+                    node_id: node_id.clone(),
+                    worker_conv_id: worker_conv_id.clone(),
+                    reason,
+                });
+            }
+        }
+    }
+
+    refresh_dependency_blockers(&mut nodes);
+    let spawn_commands = pump_ready_frontier(project_path, &mut nodes, max_parallel_slots, now_ms);
+    let coordinator_wake = evaluate_coordinator_wake_if_settled(dag_revision, &nodes);
+    let effects = TransitionEffects {
+        spawn_commands: spawn_commands.clone(),
+        abort_commands,
+        coordinator_wake,
+    };
+
+    let report_val = serde_json::to_value(&report)
+        .map_err(|error| ProjectError::runtime(format!("watchdog report serialize: {error}")))?;
+    let spawn_val = serde_json::to_value(&spawn_commands)
+        .map_err(|error| ProjectError::runtime(format!("spawn commands serialize: {error}")))?;
+
     Ok(json!({
-        "nodes": nodes_json(&nodes),
-        "report": serde_json::to_value(&report).expect("watchdog report serializes"),
-        "spawn_commands": serde_json::to_value(&spawn_commands)
-            .expect("spawn commands serialize"),
+        "nodes": nodes_json(&nodes)?,
+        "report": report_val,
+        "effects": effects_json(&effects)?,
+        "spawn_commands": spawn_val,
     }))
 }
 

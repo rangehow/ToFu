@@ -1004,11 +1004,14 @@ pub(in crate::engine::tools) fn auto_checkpoint_worker_worktree(
     if !is_managed_worker_worktree(project_path, workspace) || !is_git_repo(workspace) {
         return None;
     }
-    let raw_out = Command::new("git")
-        .current_dir(workspace)
-        .args(["status", "--porcelain=v1", "-z", "--untracked-files=normal"])
-        .output()
-        .ok()?;
+    let timeout = crate::engine::tools::domain_cli::DEFAULT_DOMAIN_CLI_TIMEOUT;
+    let raw_out = run_git_bounded(
+        "git",
+        workspace,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+        timeout,
+    )
+    .ok()?;
     if !raw_out.status.success() || raw_out.stdout.is_empty() {
         return None;
     }
@@ -1040,25 +1043,25 @@ pub(in crate::engine::tools) fn auto_checkpoint_worker_worktree(
     if allowed.is_empty() {
         return None;
     }
-    let mut add_cmd = Command::new("git");
-    add_cmd.current_dir(workspace).args(["add", "-A", "--"]);
+    let mut add_args: Vec<&str> = Vec::with_capacity(allowed.len() + 3);
+    add_args.extend_from_slice(&["add", "-A", "--"]);
     for path in &allowed {
-        add_cmd.arg(path);
+        add_args.push(path.as_str());
     }
-    if !add_cmd.output().ok()?.status.success() {
+    if !run_git_bounded("git", workspace, &add_args, timeout)
+        .ok()?
+        .status
+        .success()
+    {
         return None;
     }
-    let has_staged = Command::new("git")
-        .current_dir(workspace)
-        .args(["diff", "--cached", "--quiet"])
-        .status()
+    let has_staged = run_git_bounded("git", workspace, &["diff", "--cached", "--quiet"], timeout)
         .ok()
-        .is_some_and(|st| !st.success());
+        .is_some_and(|out| out.status.code() == Some(1));
     if !has_staged {
         return None;
     }
-    let mut commit_cmd = Command::new("git");
-    commit_cmd.current_dir(workspace);
+    let mut commit_args: Vec<&str> = Vec::with_capacity(11);
     let has_name = git_output(workspace, &["config", "--get", "user.name"])
         .ok()
         .is_some_and(|s| !s.trim().is_empty());
@@ -1066,19 +1069,18 @@ pub(in crate::engine::tools) fn auto_checkpoint_worker_worktree(
         .ok()
         .is_some_and(|s| !s.trim().is_empty());
     if !has_name {
-        commit_cmd.args(["-c", "user.name=ToFu Worker"]);
+        commit_args.extend_from_slice(&["-c", "user.name=ToFu Worker"]);
     }
     if !has_email {
-        commit_cmd.args(["-c", "user.email=worker@tofu.local"]);
+        commit_args.extend_from_slice(&["-c", "user.email=worker@tofu.local"]);
     }
-    commit_cmd.args([
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "-m",
-        &format!("chore(worker): auto-checkpoint verified edits for {assignment_id}"),
-    ]);
-    if !commit_cmd.output().ok()?.status.success() {
+    let commit_msg = format!("chore(worker): auto-checkpoint verified edits for {assignment_id}");
+    commit_args.extend_from_slice(&["-c", "commit.gpgsign=false", "commit", "-m", &commit_msg]);
+    if !run_git_bounded("git", workspace, &commit_args, timeout)
+        .ok()?
+        .status
+        .success()
+    {
         return None;
     }
     git_output(workspace, &["rev-parse", "HEAD"]).ok()
@@ -1160,47 +1162,34 @@ pub(in crate::engine::tools) fn auto_advance_review_loops_on_settlement(
     advanced
 }
 
+struct SettlementGitEvidence<'a> {
+    auto_checkpoint_commit: Option<String>,
+    head_sha: Option<String>,
+    diff_stat: Option<String>,
+    settled_empty: bool,
+    mapped_status: &'static str,
+    error_detail: Option<&'a str>,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn settle_delegated_worker_attempt(
-    client: &StorageV2Client,
-    owner: u64,
-    worker_conv_id: &str,
-    worker_attempt_id: Option<&str>,
-    scope: &Value,
-    terminal_status: &str,
+fn collect_settlement_git_evidence<'a>(
+    declared_status: &'static str,
+    read_only: bool,
+    workspace: &str,
+    scope_project_path: &str,
+    assignment_id: &str,
+    base_commit: Option<&str>,
     final_content: &str,
-    error_detail: Option<&str>,
-    data_root: &Path,
-    // The stop that settled this attempt, when a stop of this process is what
-    // cancelled it (`engine::stop_attribution`). Its cause, the restart that
-    // asked for it and whether the attempt was force-settled are written into the
-    // assignment record, so the Worker's own record names why it ended instead of
-    // reading as a bare `cancelled`.
-    stop_attribution: Option<&crate::engine::stop_attribution::StopAttribution>,
-) {
-    let Some(assignment_id) = scope["assignmentId"].as_str() else {
-        return;
-    };
-    let Some(parent_conv_id) = scope["parentConversationId"].as_str() else {
-        return;
-    };
-    let workspace = scope["workspace"].as_str().unwrap_or("");
-    let scope_project_path = scope["projectPath"].as_str().unwrap_or("");
-    let read_only = scope["readOnly"].as_bool().unwrap_or(false);
-    let branch = scope["branch"].as_str();
-    let base_commit = scope["baseCommit"].as_str();
-    let title = scope["title"].as_str().unwrap_or(assignment_id);
-
-    let declared_status = match terminal_status {
-        "done" | "completed" => "completed",
-        "aborted" | "cancelled" => "cancelled",
-        _ => "failed",
-    };
-
+    error_detail: Option<&'a str>,
+    allow_auto_checkpoint: bool,
+) -> SettlementGitEvidence<'a> {
     // Auto-stage and commit verified worker changes in writable isolated
     // worktrees on `completed` settlement so `review_project_work(accept, land=true)`
-    // never hits `uncommitted_worktree_changes`.
-    let auto_checkpoint_commit = if declared_status == "completed"
+    // never hits `uncommitted_worktree_changes`. Callers invoke this strictly
+    // AFTER `find_assignment` + stale-attempt fencing so a late predecessor
+    // never commits a live successor's WIP edits.
+    let auto_checkpoint_commit = if allow_auto_checkpoint
+        && declared_status == "completed"
         && !read_only
         && !workspace.is_empty()
         && !scope_project_path.is_empty()
@@ -1238,7 +1227,7 @@ pub fn settle_delegated_worker_attempt(
             (Some(head), Some(base)) if !base.trim().is_empty() => head.trim() == base.trim(),
             _ => true,
         };
-    let mut settled_empty =
+    let settled_empty =
         declared_status == "completed" && final_content.trim().is_empty() && no_new_commit_or_diff;
     let mapped_status = if settled_empty {
         "failed"
@@ -1250,6 +1239,52 @@ pub fn settle_delegated_worker_attempt(
     } else {
         error_detail
     };
+    SettlementGitEvidence {
+        auto_checkpoint_commit,
+        head_sha,
+        diff_stat,
+        settled_empty,
+        mapped_status,
+        error_detail,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn settle_delegated_worker_attempt(
+    client: &StorageV2Client,
+    owner: u64,
+    worker_conv_id: &str,
+    worker_attempt_id: Option<&str>,
+    scope: &Value,
+    terminal_status: &str,
+    final_content: &str,
+    error_detail: Option<&str>,
+    data_root: &Path,
+    // The stop that settled this attempt, when a stop of this process is what
+    // cancelled it (`engine::stop_attribution`). Its cause, the restart that
+    // asked for it and whether the attempt was force-settled are written into the
+    // assignment record, so the Worker's own record names why it ended instead of
+    // reading as a bare `cancelled`.
+    stop_attribution: Option<&crate::engine::stop_attribution::StopAttribution>,
+) {
+    let Some(assignment_id) = scope["assignmentId"].as_str() else {
+        return;
+    };
+    let Some(parent_conv_id) = scope["parentConversationId"].as_str() else {
+        return;
+    };
+    let workspace = scope["workspace"].as_str().unwrap_or("");
+    let scope_project_path = scope["projectPath"].as_str().unwrap_or("");
+    let read_only = scope["readOnly"].as_bool().unwrap_or(false);
+    let branch = scope["branch"].as_str();
+    let base_commit = scope["baseCommit"].as_str();
+    let title = scope["title"].as_str().unwrap_or(assignment_id);
+
+    let declared_status = match terminal_status {
+        "done" | "completed" => "completed",
+        "aborted" | "cancelled" => "cancelled",
+        _ => "failed",
+    };
 
     let mut cancellation: Option<String> = stop_attribution.map(|stop| stop.render());
     let explicit_attempt = worker_attempt_id.map(str::trim).filter(|s| !s.is_empty());
@@ -1260,24 +1295,42 @@ pub fn settle_delegated_worker_attempt(
     let mut settled_record: Option<(String, Value, Option<u64>)> = None;
     let mut trace_turn_id = String::new();
     let mut trace_task_id = String::new();
+    let mut cached_evidence: Option<SettlementGitEvidence<'_>> = None;
+    let mut settled_empty_override: Option<bool> = None;
 
-    if let Ok(Some((stored_key, mut doc, version))) = find_assignment(client, owner, assignment_id)
-    {
-        if let Some(p) = doc["project_path"].as_str().filter(|s| !s.is_empty()) {
-            proj_for_cleanup = p.to_owned();
-        }
+    // Retry on `database_conflict` (e.g., concurrent `delegate_work` `pending -> running`
+    // bump or concurrent sibling writer), re-reading the fresh assignment row and
+    // re-checking every stale-attempt and terminal-finality fence before writing.
+    const SETTLE_CAS_ATTEMPTS: u32 = 8;
+    for cas_attempt in 0..SETTLE_CAS_ATTEMPTS {
+        let (stored_key, mut doc, version) = match find_assignment(client, owner, assignment_id) {
+            Ok(Some(found)) => found,
+            Ok(None) => break,
+            Err(_) => {
+                if cas_attempt == 0 {
+                    break;
+                }
+                return;
+            }
+        };
+        proj_for_cleanup = doc["project_path"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| scope["projectPath"].as_str().unwrap_or("").to_owned());
         trace_turn_id = doc["turn_id"].as_str().unwrap_or("").to_owned();
         trace_task_id = doc["task_id"].as_str().unwrap_or("").to_owned();
-        cancellation = cancellation.or_else(|| cancellation_attribution(&doc));
-        if resolved_attempt_key.is_none() {
-            resolved_attempt_key = doc
-                .get("attempt_id")
+        cancellation = stop_attribution
+            .map(|stop| stop.render())
+            .or_else(|| cancellation_attribution(&doc));
+        resolved_attempt_key = explicit_attempt.map(str::to_owned).or_else(|| {
+            doc.get("attempt_id")
                 .or_else(|| doc.get("turn_id"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-        }
+                .map(str::to_owned)
+        });
         let attempt_token = resolved_attempt_key.as_deref().unwrap_or("initial");
         // Idempotent terminal settlement fence: if this assignment is already
         // in the exact terminal status AND this attempt was already notified to
@@ -1290,11 +1343,9 @@ pub fn settle_delegated_worker_attempt(
         // already settled this row (idempotent terminal replay/retry), nor a
         // storage-issued restart successor of the current attempt that settled
         // before the assignment's handoff record was updated. This blocks a
-        // late predecessor settlement from overwriting a live successor while
-        // still letting the successor complete first and wake the parent.
-        // Rework/re-dispatch resets `status` to `"running"` with a fresh
-        // `attempt_id`, and `worker_attempt_id == None` (legacy / orphan
-        // reconciliation callers) is never blocked here.
+        // late predecessor settlement from overwriting a live successor or
+        // committing its worktree WIP edits while still letting the successor
+        // complete first and wake the parent.
         if let Some(caller_attempt) = explicit_attempt {
             let current_attempt = doc
                 .get("attempt_id")
@@ -1317,29 +1368,10 @@ pub fn settle_delegated_worker_attempt(
                 .filter(|s| !s.is_empty())
                 == Some(caller_attempt);
             let current_is_terminal = is_terminal_assignment_status(current_status);
-            // A handoff records every attempt it replaced in the append-only
-            // `restart_predecessors` list (with `restart_resumed_from` naming
-            // the latest one) and clears the predecessor's `settled_attempt_id`
-            // / `parent_notified_*` markers, so the marker fence alone cannot
-            // recognize a late predecessor settlement. Any recorded predecessor
-            // is never the live successor (the handoff refuses
-            // `successor == previous`), so a caller named by that history while
-            // another attempt is current is stale.
             let caller_is_handoff_predecessor = !caller_is_current
                 && restart_predecessor_attempts(&doc)
                     .iter()
                     .any(|predecessor| predecessor == caller_attempt);
-            // A non-terminal row keeps the base settlement behavior: rework and
-            // re-dispatch reset `status = "running"` with a fresh attempt, and a
-            // pending row with an empty `attempt_id` accepts its first explicit
-            // attempt settlement. Only a predecessor that already settled or
-            // notified this row, or that the handoff recorded as replaced, may
-            // not replay over the live attempt that replaced it. Once the
-            // assignment is terminal (including coordinator-cancelled rows whose
-            // `settled_attempt_id` was cleared), replay/retry is limited to
-            // `current == caller` or `settled == caller`, so an unrecorded
-            // successor can never overwrite the terminal outcome or wake the
-            // parent.
             let caller_is_stale_settled_predecessor =
                 !caller_is_current && (caller_already_settled_row || caller_already_notified_row);
             let caller_owns_terminal_row = caller_is_current || caller_already_settled_row;
@@ -1351,19 +1383,6 @@ pub fn settle_delegated_worker_attempt(
                 return;
             }
         }
-        // Same-attempt terminal finality fence: once this exact attempt has a
-        // durable terminal outcome, a later settlement of the same attempt must
-        // not rewrite that outcome (status, error, final answer, commit
-        // evidence) or emit another parent wake. The worker job's own terminal
-        // path, orphan reconciliation and admission/refusal settling race on one
-        // attempt and can label it differently (`failed` vs `cancelled`); the
-        // first observed outcome is authoritative. The one exception is an
-        // orphan-inferred fallback (`orphaned_no_live_worker` /
-        // `orphaned_launching_no_payload`), which is not an observed attempt
-        // outcome: a later observed settlement for the same attempt supersedes it
-        // so completed work is not lost. Same-status replays still fall through
-        // to the idempotent parent-wake retry below, and rework/re-dispatch
-        // resets `status` to `"running"` with a fresh `attempt_id`.
         let settled_this_attempt = doc
             .get("settled_attempt_id")
             .and_then(Value::as_str)
@@ -1374,10 +1393,36 @@ pub fn settle_delegated_worker_attempt(
             doc.get("error_detail").and_then(Value::as_str),
             Some("orphaned_no_live_worker" | "orphaned_launching_no_payload")
         );
+        let already_terminally_settled_for_attempt = is_terminal_assignment_status(current_status)
+            && settled_this_attempt
+            && !inferred_orphan_settlement;
+
+        // Collect git evidence (including auto-checkpointing writable worktree edits)
+        // strictly AFTER `find_assignment` + stale-attempt fencing, and cache it
+        // across CAS retries so git runs at most once per settlement.
+        let evidence = cached_evidence.get_or_insert_with(|| {
+            collect_settlement_git_evidence(
+                declared_status,
+                read_only,
+                workspace,
+                scope_project_path,
+                assignment_id,
+                base_commit,
+                final_content,
+                error_detail,
+                !already_terminally_settled_for_attempt,
+            )
+        });
+        let mapped_status = evidence.mapped_status;
+        let effective_error_detail = evidence.error_detail;
         let incoming_inferred_orphan = matches!(
-            error_detail,
+            effective_error_detail,
             Some("orphaned_no_live_worker" | "orphaned_launching_no_payload")
         );
+        // Same-attempt terminal finality fence: once this exact attempt has a
+        // durable terminal outcome, a later settlement of the same attempt must
+        // not rewrite that outcome (status, error, final answer, commit
+        // evidence) or emit another parent wake.
         if is_terminal_assignment_status(current_status)
             && settled_this_attempt
             && current_status != Some(mapped_status)
@@ -1396,122 +1441,147 @@ pub fn settle_delegated_worker_attempt(
         {
             return;
         }
-        let already_settled_this_attempt = current_status == Some(mapped_status)
-            && doc.get("settled_attempt_id").and_then(Value::as_str) == Some(attempt_token);
+        let already_settled_this_attempt =
+            current_status == Some(mapped_status) && settled_this_attempt;
         if already_settled_this_attempt {
             // Terminal state already persisted, but the prior parent wake failed
             // or crashed before acknowledgment; retry the idempotent wake below.
             just_settled = false;
-            settled_empty = doc
-                .get("settled_empty")
-                .and_then(Value::as_bool)
-                .unwrap_or(settled_empty);
-            auto_retry_requested = settled_empty
+            settled_empty_override = doc.get("settled_empty").and_then(Value::as_bool);
+            let effective_empty = settled_empty_override.unwrap_or(evidence.settled_empty);
+            auto_retry_requested = effective_empty
                 && doc
                     .get("auto_retry_requested")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
             settled_record = Some((stored_key, doc, version));
-        } else {
-            let now_ms = now_unix_ms();
-            let now_str = now_iso();
-            let prior_retry_count = doc
-                .get("auto_retry_decision")
-                .and_then(|d| d.get("retry_count"))
-                .and_then(Value::as_u64)
-                .or_else(|| doc.get("auto_retry_count").and_then(Value::as_u64))
-                .unwrap_or(0);
-            let (decision_eligible, decision_reason, decision_retry_count, decision_requested) =
-                if declared_status == "completed" {
-                    if settled_empty {
-                        if prior_retry_count == 0 {
-                            (true, "empty_settlement_retry_requested", 1u64, true)
-                        } else {
-                            (false, "retry_attempt_also_empty", prior_retry_count, false)
-                        }
+            break;
+        }
+        let now_ms = now_unix_ms();
+        let now_str = now_iso();
+        let prior_retry_count = doc
+            .get("auto_retry_decision")
+            .and_then(|d| d.get("retry_count"))
+            .and_then(Value::as_u64)
+            .or_else(|| doc.get("auto_retry_count").and_then(Value::as_u64))
+            .unwrap_or(0);
+        let (decision_eligible, decision_reason, decision_retry_count, decision_requested) =
+            if declared_status == "completed" {
+                if evidence.settled_empty {
+                    if prior_retry_count == 0 {
+                        (true, "empty_settlement_retry_requested", 1u64, true)
                     } else {
-                        (false, "valid_completion", prior_retry_count, false)
+                        (false, "retry_attempt_also_empty", prior_retry_count, false)
                     }
                 } else {
-                    (false, "not_empty_settlement", prior_retry_count, false)
-                };
-            auto_retry_requested = settled_empty && decision_requested;
-            if let Some(obj) = doc.as_object_mut() {
-                obj.entry("owner".to_owned())
-                    .or_insert_with(|| json!(owner));
-                obj.insert("status".into(), json!(mapped_status));
-                obj.insert("settled_attempt_id".into(), json!(attempt_token));
-                if settled_empty {
-                    obj.insert("settled_empty".into(), json!(true));
-                } else {
-                    obj.remove("settled_empty");
+                    (false, "valid_completion", prior_retry_count, false)
                 }
-                if declared_status == "completed" {
-                    obj.insert(
-                        "auto_retry_decision".into(),
-                        json!({
-                            "eligible": decision_eligible,
-                            "reason": decision_reason,
-                            "retry_count": decision_retry_count,
-                        }),
-                    );
-                    obj.insert("auto_retry_count".into(), json!(decision_retry_count));
-                    obj.insert("auto_retry_requested".into(), json!(decision_requested));
-                }
-                // Do NOT stamp `parent_notified_*` until `enqueue_or_steer_live_turn`
-                // durably succeeds below; clear any stale markers from prior attempts.
-                obj.remove("parent_notified_attempt_id");
-                obj.remove("parent_notified_status");
-                if declared_status == "completed" {
-                    obj.insert("parent_notified".into(), json!(false));
-                }
-                obj.remove("pending_launch");
-                obj.remove("waiting_on");
-                obj.insert("updated_at".into(), json!(now_str));
-                obj.insert("updated_at_ms".into(), json!(now_ms));
-                obj.insert("completed_at".into(), json!(now_str));
-                obj.insert("head_commit".into(), json!(head_sha));
-                obj.insert("diff_stat".into(), json!(diff_stat));
-                if let Some(ref cp_sha) = auto_checkpoint_commit {
-                    obj.insert("auto_checkpoint_commit".into(), json!(cp_sha));
-                }
-                let summary: String = final_content
-                    .chars()
-                    .take(FINAL_ANSWER_SUMMARY_CHARS)
-                    .collect();
-                obj.insert("final_answer".into(), json!(summary));
-                if let Some(err) = error_detail {
-                    obj.insert("error_detail".into(), json!(err));
-                } else {
-                    // A clean outcome carries no error code; never leave a
-                    // previous attempt's or an orphan inference's code behind.
-                    obj.remove("error_detail");
-                }
-                // The stop that ended this attempt, in the attempt's own record: the
-                // closed-set cause, the restart that asked for it (or the fact that
-                // none was passed) and whether it was force-settled.
-                if let Some(stop) = stop_attribution {
-                    obj.insert("cancel_stop".into(), stop.to_json());
-                }
-            }
-            let cmd = format!("worker-settle:{assignment_id}:{attempt_token}:{mapped_status}");
-            let Ok(rec) = record_put(
-                client,
-                owner,
-                WORKER_ASSIGNMENT_NAMESPACE,
-                &stored_key,
-                doc.clone(),
-                version,
-                &cmd,
-            ) else {
-                // Another concurrent settlement call already won the version CAS on
-                // this assignment record; skip emitting a duplicate parent wake.
-                return;
+            } else {
+                (false, "not_empty_settlement", prior_retry_count, false)
             };
-            let settled_ver = rec.get("version").and_then(Value::as_u64);
-            settled_record = Some((stored_key, doc, settled_ver));
+        auto_retry_requested = evidence.settled_empty && decision_requested;
+        if let Some(obj) = doc.as_object_mut() {
+            obj.entry("owner".to_owned())
+                .or_insert_with(|| json!(owner));
+            obj.insert("status".into(), json!(mapped_status));
+            obj.insert("settled_attempt_id".into(), json!(attempt_token));
+            if evidence.settled_empty {
+                obj.insert("settled_empty".into(), json!(true));
+            } else {
+                obj.remove("settled_empty");
+            }
+            if declared_status == "completed" {
+                obj.insert(
+                    "auto_retry_decision".into(),
+                    json!({
+                        "eligible": decision_eligible,
+                        "reason": decision_reason,
+                        "retry_count": decision_retry_count,
+                    }),
+                );
+                obj.insert("auto_retry_count".into(), json!(decision_retry_count));
+                obj.insert("auto_retry_requested".into(), json!(decision_requested));
+            }
+            // Do NOT stamp `parent_notified_*` until `enqueue_or_steer_live_turn`
+            // durably succeeds below; clear any stale markers from prior attempts.
+            obj.remove("parent_notified_attempt_id");
+            obj.remove("parent_notified_status");
+            if declared_status == "completed" {
+                obj.insert("parent_notified".into(), json!(false));
+            }
+            obj.remove("pending_launch");
+            obj.remove("waiting_on");
+            obj.insert("updated_at".into(), json!(now_str));
+            obj.insert("updated_at_ms".into(), json!(now_ms));
+            obj.insert("completed_at".into(), json!(now_str));
+            obj.insert("head_commit".into(), json!(evidence.head_sha));
+            obj.insert("diff_stat".into(), json!(evidence.diff_stat));
+            if let Some(ref cp_sha) = evidence.auto_checkpoint_commit {
+                obj.insert("auto_checkpoint_commit".into(), json!(cp_sha));
+            }
+            let summary: String = final_content
+                .chars()
+                .take(FINAL_ANSWER_SUMMARY_CHARS)
+                .collect();
+            obj.insert("final_answer".into(), json!(summary));
+            if let Some(err) = effective_error_detail {
+                obj.insert("error_detail".into(), json!(err));
+            } else {
+                // A clean outcome carries no error code; never leave a
+                // previous attempt's or an orphan inference's code behind.
+                obj.remove("error_detail");
+            }
+            // The stop that ended this attempt, in the attempt's own record: the
+            // closed-set cause, the restart that asked for it (or the fact that
+            // none was passed) and whether it was force-settled.
+            if let Some(stop) = stop_attribution {
+                obj.insert("cancel_stop".into(), stop.to_json());
+            }
+        }
+        let cmd = format!("worker-settle:{assignment_id}:{attempt_token}:{mapped_status}");
+        match record_put(
+            client,
+            owner,
+            WORKER_ASSIGNMENT_NAMESPACE,
+            &stored_key,
+            doc.clone(),
+            version,
+            &cmd,
+        ) {
+            Ok(rec) => {
+                let settled_ver = rec.get("version").and_then(Value::as_u64);
+                settled_record = Some((stored_key, doc, settled_ver));
+                break;
+            }
+            Err(err)
+                if err.contains("database_conflict") && cas_attempt + 1 < SETTLE_CAS_ATTEMPTS =>
+            {
+                continue;
+            }
+            Err(_) => {
+                return;
+            }
         }
     }
+
+    let evidence = cached_evidence.unwrap_or_else(|| {
+        collect_settlement_git_evidence(
+            declared_status,
+            read_only,
+            workspace,
+            scope_project_path,
+            assignment_id,
+            base_commit,
+            final_content,
+            error_detail,
+            true,
+        )
+    });
+    let settled_empty = settled_empty_override.unwrap_or(evidence.settled_empty);
+    let mapped_status = evidence.mapped_status;
+    let error_detail = evidence.error_detail;
+    let head_sha = evidence.head_sha;
+    let diff_stat = evidence.diff_stat;
 
     // First empty settlement requests an automatic retry decision and stays
     // silent to the parent; only a subsequent empty (or non-retryable)
@@ -1521,7 +1591,7 @@ pub fn settle_delegated_worker_attempt(
     }
 
     if just_settled
-        && matches!(mapped_status, "failed" | "cancelled")
+        && matches!(mapped_status, "completed" | "failed" | "cancelled")
         && !proj_for_cleanup.is_empty()
         && !workspace.is_empty()
     {

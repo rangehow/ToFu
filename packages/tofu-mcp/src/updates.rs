@@ -19,6 +19,7 @@ use serde_json::{json, Map, Value};
 use std::cmp::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 
 /// `_PYPI_JSON_URL`.
 pub const PYPI_JSON_URL: &str = "https://pypi.org/pypi/{package}/json";
@@ -72,27 +73,27 @@ pub struct VersionKey {
     pub pre: (i64, String),
 }
 
-fn version_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(\d+(?:\.\d+)*)(.*)$").expect("version regex"))
+fn version_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(\d+(?:\.\d+)*)(.*)$").ok())
+        .as_ref()
 }
 
-fn pre_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"^[-._]?(dev|alpha|a|beta|b|rc|post)[-._]?(\d*)").expect("pre regex")
-    })
+fn pre_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[-._]?(dev|alpha|a|beta|b|rc|post)[-._]?(\d*)").ok())
+        .as_ref()
 }
 
-fn decimal_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\d$").expect("digit regex"))
+fn decimal_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\d$").ok()).as_ref()
 }
 
 /// A Unicode decimal digit (`\d`, category Nd).
 fn is_decimal(ch: char) -> bool {
     let mut buffer = [0u8; 4];
-    decimal_re().is_match(ch.encode_utf8(&mut buffer))
+    decimal_re().is_some_and(|re| re.is_match(ch.encode_utf8(&mut buffer)))
 }
 
 /// The value `int()` gives one Nd digit: Nd digits come in contiguous runs of ten.
@@ -150,12 +151,12 @@ pub fn parse_version(value: &str) -> Option<VersionKey> {
     if text.is_empty() {
         return None;
     }
-    let captures = version_re().captures(text)?;
+    let captures = version_re()?.captures(text)?;
     let release = captures[1].split('.').map(int_text).collect();
     let rest = &captures[2];
     let mut pre = (0, "0".to_string());
     if !rest.is_empty() {
-        let found = pre_re().captures(rest)?;
+        let found = pre_re()?.captures(rest)?;
         let number = &found[2];
         pre = (
             pre_rank(&found[1].to_lowercase()),
@@ -273,8 +274,8 @@ fn parse_npm_token(token: &str) -> Option<(String, String, bool)> {
     Some((package.into(), tag.into(), true))
 }
 
-fn from_spec_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn from_spec_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         // Python's `\s` also matches U+001C..U+001F.
         Regex::new(concat!(
@@ -283,8 +284,9 @@ fn from_spec_re() -> &'static Regex {
             r"[\s\x1c-\x1f]*(==|>=|<=|~=|!=|>|<)?",
             r"[\s\x1c-\x1f]*([^,;\s\x1c-\x1f]+)?$"
         ))
-        .expect("from-spec regex")
+        .ok()
     })
+    .as_ref()
 }
 
 /// `_parse_pypi_spec`: `(package, extras, version, pinned)`.
@@ -301,7 +303,7 @@ fn parse_pypi_spec(spec: &str) -> Option<(String, String, String, bool)> {
     {
         return None;
     }
-    let found = from_spec_re().captures(text)?;
+    let found = from_spec_re()?.captures(text)?;
     let group = |i: usize| found.get(i).map(|m| m.as_str()).unwrap_or_default();
     let (package, extras, op, version) = (group(1), group(2), group(3), group(4));
     if op == "==" && !version.is_empty() {
@@ -488,6 +490,70 @@ fn quote_npm(text: &str) -> String {
     out
 }
 
+/// Strict single-segment URL encoding for PyPI package names (rejects `/`, `\`,
+/// `..`, query/fragment delimiters, percent-escapes, and control characters).
+fn encode_pypi_package(package: &str) -> Option<String> {
+    if package.is_empty()
+        || package == "."
+        || package == ".."
+        || package.contains("..")
+        || package.contains(['/', '\\', '?', '#', '%'])
+        || package.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let mut out = String::with_capacity(package.len());
+    for byte in package.bytes() {
+        if byte.is_ascii_alphanumeric() || b"_.-~".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    Some(out)
+}
+
+/// Strict validation + percent-encoding for npm package names (unscoped or
+/// `@scope/name`, rejecting path traversal `..`, extra slashes, and delimiters).
+fn encode_npm_package(package: &str) -> Option<String> {
+    if package.is_empty()
+        || package == "."
+        || package == ".."
+        || package.contains("..")
+        || package.contains(['\\', '?', '#', '%'])
+        || package.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    if let Some(rest) = package.strip_prefix('@') {
+        let (scope, name) = rest.split_once('/')?;
+        if scope.is_empty() || name.is_empty() || scope == "." || name == "." || name.contains('/')
+        {
+            return None;
+        }
+    } else if package.contains('/') {
+        return None;
+    }
+    Some(quote_npm(package))
+}
+
+async fn read_bounded_json(mut response: reqwest::Response, max_bytes: usize) -> Option<Value> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).ok()
+}
+
 /// `fetch_latest_version`: the latest published version, or `""` on failure.
 pub async fn fetch_latest_version(
     network: &NetworkClient,
@@ -496,6 +562,17 @@ pub async fn fetch_latest_version(
     package: &str,
     refresh: bool,
 ) -> String {
+    let encoded_package = match source {
+        "pypi" => match encode_pypi_package(package) {
+            Some(encoded) => encoded,
+            None => return String::new(),
+        },
+        "npm" => match encode_npm_package(package) {
+            Some(encoded) => encoded,
+            None => return String::new(),
+        },
+        _ => return String::new(),
+    };
     let key = (source.to_string(), package.to_string());
     {
         let mut cache = latest_cache().lock().unwrap_or_else(|p| p.into_inner());
@@ -507,8 +584,8 @@ pub async fn fetch_latest_version(
         }
     }
     let url = match source {
-        "pypi" => registry.pypi.replace("{package}", package),
-        "npm" => registry.npm.replace("{package}", &quote_npm(package)),
+        "pypi" => registry.pypi.replace("{package}", &encoded_package),
+        "npm" => registry.npm.replace("{package}", &encoded_package),
         _ => return String::new(),
     };
     let Ok(response) = network
@@ -520,7 +597,7 @@ pub async fn fetch_latest_version(
     if response.status().as_u16() != 200 {
         return String::new();
     }
-    let Ok(data) = response.json::<Value>().await else {
+    let Some(data) = read_bounded_json(response, MAX_FRAME_BODY_BYTES).await else {
         return String::new();
     };
     let Value::Object(data) = data else {
@@ -729,18 +806,53 @@ pub async fn apply_update(
     Ok(result)
 }
 
-/// Registry templates from a host request (`registry: {pypi, npm}`), else the oracle's.
-fn registry_param(params: &Value) -> Registry {
-    let mut registry = Registry::default();
-    if let Some(given) = params.get("registry") {
-        if let Some(pypi) = given.get("pypi").and_then(Value::as_str) {
-            registry.pypi = pypi.into();
-        }
-        if let Some(npm) = given.get("npm").and_then(Value::as_str) {
-            registry.npm = npm.into();
-        }
+fn validate_registry_template(template: &str, expected_default: &str) -> Result<String, CallError> {
+    if template == expected_default {
+        return Ok(template.to_owned());
     }
-    registry
+    if !template.contains("{package}") {
+        return Err(CallError::Invalid(
+            "MCP update registry template must include {package}".into(),
+        ));
+    }
+    let probe = template.replace("{package}", "sample");
+    let parsed = reqwest::Url::parse(&probe)
+        .map_err(|_| CallError::Invalid("invalid MCP update registry URL".into()))?;
+    let default_parsed = reqwest::Url::parse(&expected_default.replace("{package}", "sample"))
+        .map_err(|_| CallError::Invalid("invalid default MCP update registry URL".into()))?;
+    if parsed.origin() == default_parsed.origin() && parsed.scheme() == "https" {
+        return Ok(template.to_owned());
+    }
+    #[cfg(test)]
+    if matches!(parsed.scheme(), "http" | "https")
+        && matches!(parsed.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
+    {
+        return Ok(template.to_owned());
+    }
+    Err(CallError::Invalid(
+        "caller-supplied MCP update registry URLs are not permitted".into(),
+    ))
+}
+
+/// Registry templates from a host request (`registry: {pypi, npm}`), restricted
+/// to official default origins (and loopback in unit tests).
+fn registry_param(params: &Value) -> Result<Registry, CallError> {
+    let mut registry = Registry::default();
+    let Some(given) = params.get("registry").filter(|v| !v.is_null()) else {
+        return Ok(registry);
+    };
+    let Some(map) = given.as_object() else {
+        return Err(CallError::Invalid(
+            "MCP update registry parameter must be an object".into(),
+        ));
+    };
+    if let Some(pypi) = map.get("pypi").and_then(Value::as_str) {
+        registry.pypi = validate_registry_template(pypi, PYPI_JSON_URL)?;
+    }
+    if let Some(npm) = map.get("npm").and_then(Value::as_str) {
+        registry.npm = validate_registry_template(npm, NPM_LATEST_URL)?;
+    }
+    Ok(registry)
 }
 
 /// The host protocol's `updates.<op>` methods.
@@ -751,7 +863,7 @@ pub async fn host_call(
     bridge: &Bridge,
 ) -> Result<Value, CallError> {
     let network = crate::network::host_network(binding.clone());
-    let registry = registry_param(params);
+    let registry = registry_param(params)?;
     let text = |key: &str| {
         params
             .get(key)
@@ -1255,5 +1367,68 @@ mod tests {
             connector.last_args.lock().unwrap().as_slice(),
             &[json!(["-y", "upd-apply-outdated@2.0.0"])]
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn updates_reject_traversal_packages_oversized_bodies_and_untrusted_registry_overrides() {
+        let oversized_body = format!(
+            "{{\"info\":{{\"version\":\"1.0.0\"}},\"pad\":\"{}\"}}",
+            "x".repeat(MAX_FRAME_BODY_BYTES + 128)
+        );
+        let routes =
+            HashMap::from([("/pypi/upd-oversized/json".to_owned(), (200, oversized_body))]);
+        let (port, hits) = start_fake_registry(routes).await;
+        let registry = loopback_registry(port);
+        let network = NetworkClient::new(Arc::new(NoBinding), None);
+
+        // Path traversal / delimiter smuggling fails closed before any HTTP request.
+        for (source, pkg) in [
+            ("pypi", "../secret"),
+            ("pypi", "foo/bar"),
+            ("pypi", "foo?x=1"),
+            ("pypi", "foo#frag"),
+            ("pypi", ".."),
+            ("npm", "../evil"),
+            ("npm", "@scope/.."),
+            ("npm", "@scope/a/b"),
+            ("npm", "plain/slash"),
+        ] {
+            assert_eq!(
+                fetch_latest_version(&network, &registry, source, pkg, true).await,
+                "",
+                "malicious {source} package {pkg:?} must fail closed"
+            );
+        }
+        assert!(
+            hits.lock().unwrap().is_empty(),
+            "rejected package names must never trigger outbound HTTP requests"
+        );
+
+        // Oversized registry body fails closed instead of buffering unbounded JSON.
+        assert_eq!(
+            fetch_latest_version(&network, &registry, "pypi", "upd-oversized", true).await,
+            ""
+        );
+
+        // Caller-supplied external registry override is refused in host_call.
+        let binding = Arc::new(NoBinding);
+        let connector = Arc::new(StubConnector {
+            connects: AtomicUsize::new(0),
+            last_args: Mutex::new(Vec::new()),
+        });
+        let bridge = Bridge::new(Some(1), connector, Arc::new(NoHooks));
+        let err = host_call(
+            "fetch_latest_version",
+            &json!({
+                "source": "pypi",
+                "package": "demo",
+                "registry": {"pypi": "https://attacker.invalid/{package}/json"}
+            }),
+            binding,
+            &bridge,
+        )
+        .await
+        .expect_err("external registry override must be refused");
+        assert_eq!(err.kind(), "invalid");
     }
 }

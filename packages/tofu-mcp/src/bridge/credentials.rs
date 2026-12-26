@@ -119,6 +119,36 @@ impl CredentialState {
     }
 }
 
+struct InflightProbeGuard<'a> {
+    bridge: &'a Bridge,
+    name: String,
+}
+
+impl Drop for InflightProbeGuard<'_> {
+    fn drop(&mut self) {
+        self.bridge
+            .lock()
+            .credentials
+            .probe_inflight
+            .remove(&self.name);
+    }
+}
+
+struct InflightLearningGuard<'a> {
+    bridge: &'a Bridge,
+    name: String,
+}
+
+impl Drop for InflightLearningGuard<'_> {
+    fn drop(&mut self) {
+        self.bridge
+            .lock()
+            .credentials
+            .learning_inflight
+            .remove(&self.name);
+    }
+}
+
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 impl Bridge {
@@ -442,6 +472,10 @@ impl Bridge {
     }
 
     async fn learning_pass(&self, name: &str, seen: BTreeSet<String>) {
+        let _inflight_guard = InflightLearningGuard {
+            bridge: self,
+            name: name.to_owned(),
+        };
         let Some(owners) = self.owners() else {
             return;
         };
@@ -460,7 +494,6 @@ impl Bridge {
                 &format!("[MCP] browser credential learning for {name} failed: {error}"),
             ),
         }
-        self.lock().credentials.learning_inflight.remove(name);
     }
 
     /// `_cred_probe_due`: a declared probe whose interval elapsed and none in flight.
@@ -487,13 +520,19 @@ impl Bridge {
         match self.shared_self() {
             Some(bridge) => {
                 tokio::spawn(async move {
+                    let _guard = InflightProbeGuard {
+                        bridge: &bridge,
+                        name: name.clone(),
+                    };
                     bridge.run_cred_probe(&name).await;
-                    bridge.lock().credentials.probe_inflight.remove(&name);
                 });
             }
             None => {
+                let _guard = InflightProbeGuard {
+                    bridge: self,
+                    name: name.clone(),
+                };
                 self.run_cred_probe(&name).await;
-                self.lock().credentials.probe_inflight.remove(&name);
             }
         }
         true
@@ -522,13 +561,20 @@ impl Bridge {
         let learning = self.claim_learning(name);
         let name = name.to_string();
         tokio::spawn(async move {
-            if probe {
-                if bridge.cred_probe_spec(&name).await.is_some() {
-                    bridge.run_cred_probe(&name).await;
-                }
-                bridge.lock().credentials.probe_inflight.remove(&name);
+            let _probe_guard = probe.then(|| InflightProbeGuard {
+                bridge: &bridge,
+                name: name.clone(),
+            });
+            let _learning_guard = learning.as_ref().map(|_| InflightLearningGuard {
+                bridge: &bridge,
+                name: name.clone(),
+            });
+            if probe && bridge.cred_probe_spec(&name).await.is_some() {
+                bridge.run_cred_probe(&name).await;
             }
+            drop(_probe_guard);
             if let Some(seen) = learning {
+                drop(_learning_guard);
                 bridge.learning_pass(&name, seen).await;
             }
         });
@@ -627,8 +673,11 @@ impl Bridge {
         {
             return false;
         }
+        let _guard = InflightProbeGuard {
+            bridge: self,
+            name: name.to_owned(),
+        };
         self.run_cred_probe(name).await;
-        self.lock().credentials.probe_inflight.remove(name);
         true
     }
 

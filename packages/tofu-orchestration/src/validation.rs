@@ -146,6 +146,14 @@ pub fn validate_subflow_node_impl(
         return;
     }
 
+    if child.is_some() && ref_val.is_some() {
+        errors.push(Diagnostic::error(
+            "subflow.source.ambiguous",
+            params_path.clone(),
+            format!("{where_label} subflow cannot specify both params.definition and params.ref"),
+        ));
+    }
+
     if let Some(rv) = ref_val {
         match rv.as_str() {
             Some(s) if !s.is_empty() => {
@@ -168,7 +176,9 @@ pub fn validate_subflow_node_impl(
                 ));
             }
         }
-        return;
+        if child.is_none() {
+            return;
+        }
     }
 
     let child_depth = depth + 1;
@@ -184,7 +194,15 @@ pub fn validate_subflow_node_impl(
     }
 
     if let Some(child_def) = child {
-        let verdict = validate_definition(child_def, child_depth, seen_refs);
+        let mut next_seen = seen_refs.clone();
+        if let Some(cid) = child_def
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            next_seen.insert(cid.to_owned());
+        }
+        let verdict = validate_definition(child_def, child_depth, &next_seen);
         report_nested_verdict(
             &verdict,
             &format!("{where_label} subflow: "),
@@ -584,15 +602,19 @@ pub fn parallel_verdict_channel_issues(
         }
     }
 
-    let reachable = |start: &str| -> HashSet<String> {
+    let reachable_bounded = |start: &str, stop_at: &HashSet<&str>| -> HashSet<String> {
         let mut seen: HashSet<String> = HashSet::new();
         let mut stack: Vec<&str> = vec![start];
         while let Some(nid) = stack.pop() {
-            if !seen.insert(nid.to_string()) {
+            if stop_at.contains(nid) || !seen.insert(nid.to_string()) {
                 continue;
             }
             if let Some(nexts) = forward.get(nid) {
-                stack.extend(nexts.iter().copied());
+                for &next in nexts {
+                    if !stop_at.contains(next) {
+                        stack.push(next);
+                    }
+                }
             }
         }
         seen
@@ -620,9 +642,16 @@ pub fn parallel_verdict_channel_issues(
             continue;
         }
 
-        let branch_reach: Vec<HashSet<String>> = branches.iter().map(|b| reachable(b)).collect();
-        let mut common = branch_reach.first().cloned().unwrap_or_default();
-        for set in branch_reach.iter().skip(1) {
+        // First stop traversal at `parallel_id` itself so an enclosing loop's back-edge
+        // cannot bounce through `parallel_id` into sibling branches and falsely mark
+        // hop-2+ branch nodes as common post-join nodes.
+        let stop_parallel: HashSet<&str> = HashSet::from([parallel_id.as_str()]);
+        let raw_reach: Vec<HashSet<String>> = branches
+            .iter()
+            .map(|b| reachable_bounded(b, &stop_parallel))
+            .collect();
+        let mut common = raw_reach.first().cloned().unwrap_or_default();
+        for set in raw_reach.iter().skip(1) {
             common = common.intersection(set).cloned().collect();
         }
         let barriers: HashSet<String> = common
@@ -638,13 +667,28 @@ pub fn parallel_verdict_channel_issues(
             .cloned()
             .collect();
 
+        // Bound each branch region at both `parallel_id` and any common join barrier
+        // so nodes strictly inside a branch before the barrier are retained even inside loops.
+        let mut stop_at: HashSet<&str> = HashSet::from([parallel_id.as_str()]);
+        for b in &barriers {
+            stop_at.insert(b.as_str());
+        }
+        let branch_reach: Vec<HashSet<String>> = branches
+            .iter()
+            .map(|b| reachable_bounded(b, &stop_at))
+            .collect();
+        let mut pre_barrier_common = branch_reach.first().cloned().unwrap_or_default();
+        for set in branch_reach.iter().skip(1) {
+            pre_barrier_common = pre_barrier_common.intersection(set).cloned().collect();
+        }
+
         let mut region: HashSet<String> = HashSet::new();
         for set in &branch_reach {
             for nid in set {
                 region.insert(nid.clone());
             }
         }
-        for nid in &common {
+        for nid in &pre_barrier_common {
             region.remove(nid);
         }
         for b in &branches {
@@ -790,7 +834,15 @@ pub fn validate_definition(defn: &Value, depth: usize, seen_refs: &BTreeSet<Stri
         ));
     }
 
-    let node_res = validate_nodes_impl(&nodes, depth, seen_refs, &mut errors, &mut warnings);
+    let mut effective_seen = seen_refs.clone();
+    if let Some(def_id) = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        effective_seen.insert(def_id.to_owned());
+    }
+    let node_res = validate_nodes_impl(&nodes, depth, &effective_seen, &mut errors, &mut warnings);
     validate_edges_impl(
         &edges,
         &node_res.ids,
@@ -1183,6 +1235,12 @@ pub fn validate_subflow_node_header(
             format!(
                 "{where_label} subflow needs params.definition (embedded) or params.ref (stored id)"
             ),
+        ));
+    } else if child.is_some() && ref_val.is_some() {
+        errors.push(Diagnostic::error(
+            "subflow.source.ambiguous",
+            params_path.clone(),
+            format!("{where_label} subflow cannot specify both params.definition and params.ref"),
         ));
     } else if let Some(rv) = ref_val {
         match rv.as_str() {

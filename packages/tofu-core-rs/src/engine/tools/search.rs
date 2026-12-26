@@ -9,7 +9,7 @@
 //! skip binary files on content grep, and emit Top-8 withheld-file distribution
 //! summaries via `tofu_project::read_tools_core::render_withheld` on truncation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -213,6 +213,36 @@ fn is_index_fresh(root: &Path, entry: &CachedTreeIndex) -> bool {
     true
 }
 
+fn is_safe_tfix_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.bytes().any(|b| b == 0) || rel.starts_with('/') || rel.contains('\\') {
+        return false;
+    }
+    let path = Path::new(rel);
+    if path.is_absolute() {
+        return false;
+    }
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(_) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn open_grep_file(path: &Path, nofollow: bool) -> std::io::Result<File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    if nofollow {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    let _ = nofollow;
+    opts.open(path)
+}
+
 fn try_load_tfix_disk_index(canonical_root: &Path) -> Option<CachedTreeIndex> {
     let tfix_path = canonical_root.join(".tofu").join("tree_index.tfix");
     if !tfix_path.is_file() {
@@ -231,6 +261,18 @@ fn try_load_tfix_disk_index(canonical_root: &Path) -> Option<CachedTreeIndex> {
     // Reject disk snapshot if workspace root was modified after snapshot build.
     if root_mtime_s > built_at {
         return None;
+    }
+    let gitignore_path = canonical_root.join(".gitignore");
+    if let Ok(gi_meta) = fs::metadata(&gitignore_path) {
+        let gi_mtime_s = gi_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(f64::MAX);
+        if gi_mtime_s > built_at {
+            return None;
+        }
     }
     let partial_dirs = loaded
         .get("partial_dirs")
@@ -255,10 +297,41 @@ fn try_load_tfix_disk_index(canonical_root: &Path) -> Option<CachedTreeIndex> {
     if paths.len() != sizes.len() {
         return None;
     }
+    // Validate every relative path (no `..`, NUL, or absolute escapes) and
+    // collect all referenced ancestor directories for exact mtime tracking.
+    let mut ancestor_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for rel in &paths {
+        if !is_safe_tfix_rel_path(rel) {
+            return None;
+        }
+        let mut cur = Path::new(rel).parent();
+        while let Some(parent) = cur {
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            let abs_dir = canonical_root.join(parent);
+            if !ancestor_dirs.insert(abs_dir) {
+                break;
+            }
+            cur = parent.parent();
+        }
+    }
+    let mut dir_mtimes = Vec::with_capacity(ancestor_dirs.len());
+    for dir in ancestor_dirs {
+        let meta = fs::symlink_metadata(&dir).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+        let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        if modified.as_secs_f64() > built_at {
+            return None;
+        }
+        dir_mtimes.push((dir, modified.as_nanos() as i128));
+    }
     Some(CachedTreeIndex {
         root_mtime_ns: dir_mtime_ns(canonical_root),
-        gitignore_mtime_ns: dir_mtime_ns(&canonical_root.join(".gitignore")),
-        dir_mtimes: Vec::new(),
+        gitignore_mtime_ns: dir_mtime_ns(&gitignore_path),
+        dir_mtimes,
         paths,
         sizes,
     })
@@ -904,24 +977,28 @@ pub fn glob_matches(pattern: &str, rel_path: &str) -> bool {
 }
 
 fn glob_match_segments(pat: &[&str], path: &[&str]) -> bool {
-    match (pat.first(), path.first()) {
-        (None, None) => true,
-        (Some(&"**"), _) => {
-            if glob_match_segments(&pat[1..], path) {
-                return true;
+    let path_chars: Vec<Vec<char>> = path.iter().map(|s| s.chars().collect()).collect();
+    let s_len = path_chars.len();
+    let mut dp = vec![false; s_len + 1];
+    dp[0] = true;
+    for &p in pat {
+        let mut next = vec![false; s_len + 1];
+        if p == "**" {
+            next[0] = dp[0];
+            for j in 1..=s_len {
+                next[j] = dp[j] || next[j - 1];
             }
-            if !path.is_empty() {
-                return glob_match_segments(pat, &path[1..]);
-            }
-            false
-        }
-        (Some(_), None) | (None, Some(_)) => false,
-        (Some(p), Some(s)) => {
+        } else {
             let pc: Vec<char> = p.chars().collect();
-            let sc: Vec<char> = s.chars().collect();
-            match_segment(&pc, &sc) && glob_match_segments(&pat[1..], &path[1..])
+            for j in 0..s_len {
+                if dp[j] && match_segment(&pc, &path_chars[j]) {
+                    next[j + 1] = true;
+                }
+            }
         }
+        dp = next;
     }
+    dp[s_len]
 }
 
 fn run_single_glob(workspace: &Path, args: &Value, cancel: &CancelToken) -> (String, bool) {
@@ -1241,13 +1318,29 @@ fn run_rg_command_with_cancel(
     cmd: &mut Command,
     cancel: &CancelToken,
     timeout: Duration,
-) -> Option<std::process::Output> {
-    super::domain_cli::run_domain_command(cmd, cancel, Some(Instant::now() + timeout)).ok()
+) -> std::io::Result<std::process::Output> {
+    super::domain_cli::run_domain_command(cmd, cancel, Some(Instant::now() + timeout))
 }
 
 fn run_rg_command(cmd: &mut Command, timeout: Duration) -> Option<std::process::Output> {
     let cancel = CancelToken::new();
-    run_rg_command_with_cancel(cmd, &cancel, timeout)
+    run_rg_command_with_cancel(cmd, &cancel, timeout).ok()
+}
+
+fn classify_rg_exec_result(
+    res: std::io::Result<std::process::Output>,
+) -> Result<Option<std::process::Output>, (String, bool)> {
+    match res {
+        Ok(out) => Ok(Some(out)),
+        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+            Err(("Error: search cancelled".into(), true))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => Err((
+            "Error: search timed out (narrow path or pattern and retry)".into(),
+            true,
+        )),
+        Err(_) => Ok(None),
+    }
 }
 
 fn rg_binary_available() -> bool {
@@ -1275,6 +1368,9 @@ fn try_rg_search(
     max_results: usize,
     cancel: &CancelToken,
 ) -> Option<(String, bool)> {
+    if cancel.is_cancelled() {
+        return Some(("Error: search cancelled".into(), true));
+    }
     if !rg_binary_available() || from_line.is_some() {
         return None;
     }
@@ -1326,11 +1422,15 @@ fn try_rg_search(
         .unwrap_or_else(|_| ".".to_owned());
     cmd.arg(&rel_target);
 
-    let output = run_rg_command_with_cancel(
+    let output = match classify_rg_exec_result(run_rg_command_with_cancel(
         &mut cmd,
         cancel,
         super::domain_cli::DEFAULT_DOMAIN_CLI_TIMEOUT,
-    )?;
+    )) {
+        Ok(Some(out)) => out,
+        Ok(None) => return None,
+        Err(err_res) => return Some(err_res),
+    };
     let code = output.status.code().unwrap_or(2);
     if code == 2 {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1738,6 +1838,9 @@ fn run_single_grep(workspace: &Path, args: &Value, cancel: &CancelToken) -> (Str
                         continue;
                     }
                     let rel = &idx.paths[i];
+                    if !is_safe_tfix_rel_path(rel) {
+                        continue;
+                    }
                     if let Some(glob_pat) = file_glob {
                         if !glob_matches(glob_pat, rel) {
                             continue;
@@ -1809,7 +1912,7 @@ fn run_single_grep(workspace: &Path, args: &Value, cancel: &CancelToken) -> (Str
         if cancel.is_cancelled() {
             break;
         }
-        let Ok(file) = File::open(&file_path) else {
+        let Ok(file) = open_grep_file(&file_path, size_checked) else {
             continue;
         };
         if !size_checked {
@@ -2390,164 +2493,8 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&ws);
     }
-
-    #[test]
-    fn root_anchored_gitignore_and_explicit_ignored_worktree_target_find_matches() {
-        let ws = scratch_dir("anchored_and_worktree");
-        fs::write(ws.join(".gitignore"), "/tools/\n/data/\n.tofu*\n*.log\n").unwrap();
-
-        // Root-anchored ignored trees vs legitimate nested directories of the same name.
-        fs::create_dir_all(ws.join("tools")).unwrap();
-        fs::write(ws.join("tools/root_ignored.rs"), "needle_anchor\n").unwrap();
-        fs::create_dir_all(ws.join("packages/core/src/tools")).unwrap();
-        fs::write(
-            ws.join("packages/core/src/tools/search.rs"),
-            "fn needle_anchor() {}\n",
-        )
-        .unwrap();
-        fs::create_dir_all(ws.join("data")).unwrap();
-        fs::write(ws.join("data/root_data.json"), "needle_anchor\n").unwrap();
-        fs::create_dir_all(ws.join("lib/model_info/data")).unwrap();
-        fs::write(
-            ws.join("lib/model_info/data/openai.json"),
-            "\"needle_anchor\"\n",
-        )
-        .unwrap();
-
-        // Nested linked worktree under `.tofu/worktrees/wt1` (ignored at root by `.tofu*`).
-        let wt = ws.join(".tofu/worktrees/wt1");
-        fs::create_dir_all(wt.join("src")).unwrap();
-        fs::create_dir_all(wt.join("target")).unwrap();
-        fs::write(wt.join(".git"), "gitdir: ../../../.git/worktrees/wt1\n").unwrap();
-        fs::write(wt.join(".gitignore"), "*.log\n").unwrap();
-        fs::write(wt.join("src/app.rs"), "fn needle_worktree() {}\n").unwrap();
-        fs::write(wt.join("src/noise.log"), "needle_worktree\n").unwrap();
-        fs::write(wt.join("target/gen.rs"), "needle_worktree\n").unwrap();
-
-        // 1. Root grep finds nested `packages/.../tools/` & `lib/.../data/`, skips root `tools/`, `data/`, `.tofu/`.
-        let (root_out, root_err) = tool_grep_search(&ws, &json!({"query": "needle_anchor"}));
-        assert!(!root_err, "{root_out}");
-        assert!(
-            root_out.contains("packages/core/src/tools/search.rs:1:"),
-            "{root_out}"
-        );
-        assert!(
-            root_out.contains("lib/model_info/data/openai.json:1:"),
-            "{root_out}"
-        );
-        assert!(!root_out.contains("tools/root_ignored.rs"), "{root_out}");
-        assert!(!root_out.contains("data/root_data.json"), "{root_out}");
-
-        // 2. Direct subdir grep on nested `tools/` finds matches.
-        let (sub_out, sub_err) = tool_grep_search(
-            &ws,
-            &json!({"query": "needle_anchor", "path": "packages/core/src/tools"}),
-        );
-        assert!(!sub_err, "{sub_out}");
-        assert!(
-            sub_out.contains("packages/core/src/tools/search.rs:1:"),
-            "{sub_out}"
-        );
-
-        // 3. Explicitly targeting a worktree under `.tofu/worktrees/wt1/src` finds
-        //    its source matches while still respecting the worktree's own `.gitignore` & `target/`.
-        let (wt_out, wt_err) = tool_grep_search(
-            &ws,
-            &json!({"query": "needle_worktree", "path": ".tofu/worktrees/wt1"}),
-        );
-        assert!(!wt_err, "{wt_out}");
-        assert!(
-            wt_out.contains(".tofu/worktrees/wt1/src/app.rs:1:"),
-            "explicitly targeted worktree must return matches: {wt_out}"
-        );
-        assert!(!wt_out.contains("noise.log"), "{wt_out}");
-        assert!(!wt_out.contains("target/gen.rs"), "{wt_out}");
-
-        // 4. Glob targeting `.tofu/worktrees/wt1` likewise finds `src/app.rs`.
-        let (glob_out, glob_err) = tool_glob(
-            &ws,
-            &json!({"pattern": "*.rs", "path": ".tofu/worktrees/wt1"}),
-        );
-        assert!(!glob_err, "{glob_out}");
-        assert!(
-            glob_out.contains(".tofu/worktrees/wt1/src/app.rs"),
-            "{glob_out}"
-        );
-        assert!(!glob_out.contains("target/gen.rs"), "{glob_out}");
-
-        let _ = fs::remove_dir_all(&ws);
-    }
-
-    #[test]
-    fn subdir_grep_does_not_build_root_tree_index_on_cold_cache() {
-        let ws = scratch_dir("subdir_no_root_index");
-        let canon = fs::canonicalize(&ws).unwrap();
-        fs::create_dir_all(ws.join("sub")).unwrap();
-        fs::create_dir_all(ws.join("other")).unwrap();
-        fs::write(ws.join("sub/hit.rs"), "const TARGET_SUB: u32 = 42;\n").unwrap();
-        fs::write(ws.join("other/big.rs"), "const OTHER: u32 = 1;\n").unwrap();
-
-        if let Ok(mut cache) = tree_index_cache().lock() {
-            cache.remove(&canon);
-        }
-        let (out, err) = tool_grep_search(&ws, &json!({"query": "TARGET_SUB", "path": "sub"}));
-        assert!(!err, "{out}");
-        assert!(out.contains("sub/hit.rs:1:"), "{out}");
-        let cached_after_subdir = tree_index_cache().lock().unwrap().contains_key(&canon);
-        assert!(
-            !cached_after_subdir,
-            "subdirectory grep on a cold cache must walk only the subdirectory, not build the full root tree index"
-        );
-
-        let _ = fs::remove_dir_all(&ws);
-    }
-
-    #[test]
-    fn grep_prefilter_handles_crlf_anchors_inline_flags_and_parallel_batches() {
-        let ws = scratch_dir("prefilter_crlf_batch");
-        fs::create_dir_all(ws.join("src")).unwrap();
-        fs::write(
-            ws.join("src/crlf.txt"),
-            "first_line\r\nexact_end\r\nthird\r\n",
-        )
-        .unwrap();
-        fs::write(ws.join("src/mixed.txt"), "Alpha\nBETA\n").unwrap();
-
-        let (crlf_out, crlf_err) = tool_grep_search(&ws, &json!({"query": "^exact_end$"}));
-        assert!(!crlf_err, "{crlf_out}");
-        assert!(crlf_out.contains("src/crlf.txt:2:exact_end"), "{crlf_out}");
-
-        let (flag_out, flag_err) = tool_grep_search(&ws, &json!({"query": "(?i)^beta$"}));
-        assert!(!flag_err, "{flag_out}");
-        assert!(flag_out.contains("src/mixed.txt:2:BETA"), "{flag_out}");
-
-        let (batch_out, batch_err) = tool_grep_search(
-            &ws,
-            &json!({
-                "searches": [
-                    {"query": "first_line", "path": "src"},
-                    {"query": "BETA", "path": "src"},
-                    {"query": "exact_end", "path": "src", "context_lines": 1}
-                ]
-            }),
-        );
-        assert!(!batch_err, "{batch_out}");
-        let idx0 = batch_out.find("=== search[0]").expect("search[0]");
-        let idx1 = batch_out.find("=== search[1]").expect("search[1]");
-        let idx2 = batch_out.find("=== search[2]").expect("search[2]");
-        assert!(
-            idx0 < idx1 && idx1 < idx2,
-            "batch order must be deterministic: {batch_out}"
-        );
-        assert!(
-            batch_out.contains("src/crlf.txt-1-first_line"),
-            "{batch_out}"
-        );
-        assert!(
-            batch_out.contains("src/crlf.txt:2:exact_end"),
-            "{batch_out}"
-        );
-
-        let _ = fs::remove_dir_all(&ws);
-    }
 }
+
+#[cfg(test)]
+#[path = "search_w3a_tests.rs"]
+mod w3a_tests;

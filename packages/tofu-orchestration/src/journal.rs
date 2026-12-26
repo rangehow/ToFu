@@ -391,10 +391,16 @@ pub fn read_journal_segment(
         if kind == "execution_effect_started" {
             if let Some(prep_val) = prepared.remove(key) {
                 if let Some(prep_obj) = prep_val.as_object() {
-                    let mismatch = prep_obj
+                    const ADMISSION_FIELDS: &[&str] = &[
+                        "key",
+                        "kind",
+                        "input_hash",
+                        "invocation_id",
+                        "invocation_completion",
+                    ];
+                    let mismatch = ADMISSION_FIELDS
                         .iter()
-                        .filter(|(f, _)| f.as_str() != "type")
-                        .any(|(f, v)| ev_obj.get(f) != Some(v));
+                        .any(|f| prep_obj.get(*f) != ev_obj.get(*f));
                     if mismatch {
                         return Err("Execution admission changed its preparation".to_string());
                     }
@@ -542,12 +548,22 @@ pub fn select_recovery_account_frontier(
         return Ok(None);
     }
     const COUNTERS: &[&str] = &["tokens", "tool_calls", "model_ordinal", "tool_ordinal"];
-    let counter_of = |row: &Value, key: &str| -> u64 {
-        row.as_object()
-            .and_then(|o| o.get(key))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-    };
+    let mut parsed_counters: Vec<[u64; 4]> = Vec::with_capacity(snapshots.len());
+    for row in snapshots {
+        let Some(obj) = row.as_object() else {
+            return Err("Corrupt consumption frontier snapshot".to_string());
+        };
+        let mut vals = [0u64; 4];
+        for (ci, key) in COUNTERS.iter().enumerate() {
+            vals[ci] = match obj.get(*key) {
+                None => 0,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| format!("Corrupt consumption frontier counter '{key}'"))?,
+            };
+        }
+        parsed_counters.push(vals);
+    }
     let mut eligible: Vec<usize> = Vec::new();
     for (idx, row) in snapshots.iter().enumerate() {
         let complete = row
@@ -558,11 +574,10 @@ pub fn select_recovery_account_frontier(
         if !complete || !settled {
             continue;
         }
-        let dominates_all = snapshots.iter().all(|prior| {
-            COUNTERS
-                .iter()
-                .all(|key| counter_of(row, key) >= counter_of(prior, key))
-        });
+        let cur = parsed_counters[idx];
+        let dominates_all = parsed_counters
+            .iter()
+            .all(|prior| (0..4).all(|ci| cur[ci] >= prior[ci]));
         if dominates_all {
             eligible.push(idx);
         }

@@ -695,13 +695,25 @@ fn validate_inner(
                 if let Some(pp_map) = pattern_props {
                     for (k, v) in map {
                         for (pat, sub_schema) in pp_map {
-                            if match_regex_pattern(pat, k).unwrap_or(false) {
+                            let matched =
+                                match_regex_pattern(pat, k).map_err(|msg| SchemaViolation {
+                                    path: path.clone(),
+                                    message: msg,
+                                })?;
+                            if matched {
                                 matched_keys.insert(k.as_str());
                                 path.push(k.clone());
                                 let res = validate_inner(root, sub_schema, v, path, depth + 1);
                                 path.pop();
                                 res?;
                             }
+                        }
+                    }
+                }
+                if let Some(Value::Object(dep_schemas)) = obj.get("dependentSchemas") {
+                    for (trigger_key, dep_schema) in dep_schemas {
+                        if map.contains_key(trigger_key) {
+                            validate_inner(root, dep_schema, value, path, depth + 1)?;
                         }
                     }
                 }

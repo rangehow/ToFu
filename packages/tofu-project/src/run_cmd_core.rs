@@ -340,8 +340,22 @@ pub fn parse_safe_file_find_command(command: &str) -> Option<Value> {
         patterns
     };
     let primary_pattern = final_patterns[0].clone();
+    let tail_ops_objects: Option<Vec<Value>> = tail_ops.as_ref().map(|ops| {
+        ops.iter()
+            .filter_map(|op| {
+                let arr = op.as_array()?;
+                match arr.first()?.as_str()? {
+                    "head" => Some(json!({"op": "head", "n": arr.get(1).and_then(Value::as_i64).unwrap_or(10)})),
+                    "sort" => Some(json!({"op": "sort"})),
+                    "wc" => Some(json!({"op": "wc_l"})),
+                    _ => None,
+                }
+            })
+            .collect()
+    });
     Some(json!({
         "path": path,
+        "root": path,
         "patterns": final_patterns,
         "pattern": primary_pattern,
         "case_sensitive": case_sensitive,
@@ -349,6 +363,7 @@ pub fn parse_safe_file_find_command(command: &str) -> Option<Value> {
         "max_depth": max_depth,
         "min_depth": min_depth,
         "tail": tail_ops,
+        "tail_ops": tail_ops_objects.unwrap_or_default(),
         "max_results": 500,
         "remote_safe": remote_safe,
     }))
@@ -422,23 +437,26 @@ pub fn maybe_wrap_rm_with_trash(
     if ws.as_deref() == Some("/") {
         ws = None;
     }
+    let trash_root_q = shlex_compat::shlex_quote(&trash_root);
     let prune = if ttl_days > 0 {
         format!(
-            "find \"{trash_root}\" -mindepth 1 -maxdepth 1 -type d -mtime +{ttl_days} -exec rm -rf {{}} + 2>/dev/null; "
+            "find {trash_root_q} -mindepth 1 -maxdepth 1 -type d -mtime +{ttl_days} -exec rm -rf -- {{}} + 2>/dev/null; "
         )
     } else {
         String::new()
     };
     let outside_branch = if let Some(ref ws_str) = ws {
         let real = shlex_compat::posix_realpath(ws_str);
+        let ws_q = shlex_compat::shlex_quote(ws_str);
+        let real_q = shlex_compat::shlex_quote(&real);
         format!(
-            "case \"$_a\" in /*) _p=$_a;; *) _p=${{PWD:+$PWD/}}$_a;; esac; case \"$_p\" in \"{ws_str}\"|\"{ws_str}/\"*|\"{real}\"|\"{real}/\"*) ;; /*) command rm -rf -- \"$_a\" || _rc=$?; continue;; esac; "
+            "_ws={ws_q}; _ws_r={real_q}; case \"$_a\" in /*) _p=$_a;; *) _p=${{PWD:+$PWD/}}$_a;; esac; _rp=$(readlink -m -- \"$_p\" 2>/dev/null || readlink -f -- \"$_p\" 2>/dev/null || printf '%s' \"$_p\"); case \"$_rp/\" in \"$_ws\"/*|\"$_ws_r\"/*) ;; /*) command rm $_cflags -- \"$_a\" || _rc=$?; continue;; esac; "
         )
     } else {
         String::new()
     };
     let body = format!(
-        "{prune}rm() {{ _td=; _rc=0; for _a in \"$@\"; do case \"$_a\" in -*) continue;; esac; [ -e \"$_a\" ] || [ -L \"$_a\" ] || continue; _b=$_a; while [ \"${{_b%/}}\" != \"$_b\" ] && [ -n \"${{_b%/}}\" ]; do _b=${{_b%/}}; done; case \"/$_b\" in */.|*/..) printf \"rm: refusing to remove '.' or '..' directory: skipping '%s'\\n\" \"$_a\" >&2; _rc=1; continue;; esac; {outside_branch}if [ -d \"$_a\" ] && [ ! -L \"$_a\" ] && [ -f \"$_a/CACHEDIR.TAG\" ]; then command rm -rf -- \"$_a\" || _rc=$?; continue; fi; if [ -z \"$_td\" ]; then _td=\"{trash_root}/$(date +%Y%m%d_%H%M%S_%N)\"; mkdir -p \"$_td\"; [ -f \"{trash_root}/.gitignore\" ] || printf \"*\\n\" > \"{trash_root}/.gitignore\" 2>/dev/null; fi; mkdir -p \"$_td/$(dirname \"$_a\")\" 2>/dev/null; mv \"$_a\" \"$_td/$_a\" 2>/dev/null || cp -a \"$_a\" \"$_td/$_a\" 2>/dev/null; done; return $_rc; }}; {command}"
+        "{prune}rm() {{ _tr={trash_root_q}; _td=; _rc=0; _rec=0; _frc=0; _dir=0; _end=0; _cflags=; for _a in \"$@\"; do if [ \"$_end\" -eq 0 ]; then case \"$_a\" in --) _end=1; continue;; --recursive) _rec=1; _cflags=\"$_cflags -r\"; continue;; --force) _frc=1; _cflags=\"$_cflags -f\"; continue;; --dir) _dir=1; _cflags=\"$_cflags -d\"; continue;; -*) case \"$_a\" in *[rR]*) _rec=1; _cflags=\"$_cflags -r\";; esac; case \"$_a\" in *f*) _frc=1; _cflags=\"$_cflags -f\";; esac; case \"$_a\" in *d*) _dir=1; _cflags=\"$_cflags -d\";; esac; continue;; esac; fi; if [ ! -e \"$_a\" ] && [ ! -L \"$_a\" ]; then if [ \"$_frc\" -eq 0 ]; then printf \"rm: cannot remove '%s': No such file or directory\\n\" \"$_a\" >&2; _rc=1; fi; continue; fi; _b=$_a; while [ \"${{_b%/}}\" != \"$_b\" ] && [ -n \"${{_b%/}}\" ]; do _b=${{_b%/}}; done; case \"/$_b\" in */.|*/..) printf \"rm: refusing to remove '.' or '..' directory: skipping '%s'\\n\" \"$_a\" >&2; _rc=1; continue;; esac; if [ -d \"$_a\" ] && [ ! -L \"$_a\" ] && [ \"$_rec\" -eq 0 ] && [ \"$_dir\" -eq 0 ]; then printf \"rm: cannot remove '%s': Is a directory\\n\" \"$_a\" >&2; _rc=1; continue; fi; {outside_branch}if [ -d \"$_a\" ] && [ ! -L \"$_a\" ] && [ -f \"$_a/CACHEDIR.TAG\" ]; then command rm $_cflags -- \"$_a\" || _rc=$?; continue; fi; if [ -z \"$_td\" ]; then _td=\"$_tr/$(date +%Y%m%d_%H%M%S_%N)\"; mkdir -p -- \"$_td\" || {{ _rc=1; continue; }}; [ -f \"$_tr/.gitignore\" ] || printf \"*\\n\" > \"$_tr/.gitignore\" 2>/dev/null; fi; _rel=${{_a#/}}; [ -n \"$_rel\" ] || _rel=root; mkdir -p -- \"$_td/$(dirname -- \"$_rel\")\" || {{ _rc=1; continue; }}; if ! mv -- \"$_a\" \"$_td/$_rel\"; then _rc=1; fi; done; return $_rc; }}; {command}"
     );
     body
 }

@@ -1680,47 +1680,46 @@ pub fn canonicalize_field_params(schema: &[Value], params: &Value) -> Value {
 }
 
 pub fn canonicalize_definition_field_values(definition: &Value) -> Value {
+    canonicalize_definition_field_values_depth(definition, 0)
+}
+
+fn canonicalize_definition_field_values_depth(definition: &Value, depth: usize) -> Value {
     let Some(def_obj) = definition.as_object() else {
         return json!({});
     };
     let mut snapshot = def_obj.clone();
-    let Some(nodes_val) = snapshot.get_mut("nodes") else {
-        return Value::Object(snapshot);
-    };
-    let Some(nodes) = nodes_val.as_array_mut() else {
+    let Some(nodes) = snapshot.get_mut("nodes").and_then(Value::as_array_mut) else {
         return Value::Object(snapshot);
     };
     for node in nodes.iter_mut() {
         let Some(node_obj) = node.as_object_mut() else {
             continue;
         };
-        let Some(params_val) = node_obj.get("params") else {
+        let Some(params_val) = node_obj.get("params").filter(|v| v.is_object()) else {
             continue;
         };
-        if !params_val.is_object() {
-            continue;
-        }
         let node_type = node_obj
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let mut new_params = if node_type == "role" {
-            let role = node_obj.get("role").and_then(Value::as_str).unwrap_or("");
-            canonicalize_field_params(&role_param_schema(role), params_val)
-        } else if node_type == "control" {
-            let kind = node_obj.get("kind").and_then(Value::as_str).unwrap_or("");
-            canonicalize_field_params(&control_param_schema(kind), params_val)
-        } else {
-            params_val.clone()
+        let mut new_params = match node_type.as_str() {
+            "role" => canonicalize_field_params(
+                &role_param_schema(node_obj.get("role").and_then(Value::as_str).unwrap_or("")),
+                params_val,
+            ),
+            "control" => canonicalize_field_params(
+                &control_param_schema(node_obj.get("kind").and_then(Value::as_str).unwrap_or("")),
+                params_val,
+            ),
+            _ => params_val.clone(),
         };
-        if node_type == "subflow" {
+        if node_type == "subflow" && depth < MAX_SUBFLOW_DEPTH {
             if let Some(p_obj) = new_params.as_object_mut() {
-                if let Some(child) = p_obj.get("definition") {
-                    if child.is_object() {
-                        let canonical_child = canonicalize_definition_field_values(child);
-                        p_obj.insert("definition".into(), canonical_child);
-                    }
+                if let Some(child) = p_obj.get("definition").filter(|v| v.is_object()) {
+                    let canonical_child =
+                        canonicalize_definition_field_values_depth(child, depth + 1);
+                    p_obj.insert("definition".into(), canonical_child);
                 }
             }
         }

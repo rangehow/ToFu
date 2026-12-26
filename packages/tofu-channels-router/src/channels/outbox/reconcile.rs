@@ -38,7 +38,9 @@ pub fn reconcile_text(
     for ev in history {
         let ev_marker = py_str_or_empty(ev.get("outbox_marker"));
         let ev_cid = py_str_or_empty(ev.get("client_id"));
-        if ev_marker == item_id || (!item_cid.is_empty() && ev_cid == item_cid) {
+        if (!item_id.is_empty() && ev_marker == item_id)
+            || (!item_cid.is_empty() && ev_cid == item_cid)
+        {
             found = Some(ev);
             break;
         }

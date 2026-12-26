@@ -398,9 +398,10 @@ fn risk_fallback_priority(risk: &str) -> u8 {
 }
 
 fn index_from_snapshot(snapshot: &[Value], fingerprint: String, id: u64) -> CatalogIndex {
-    let mut tools: Vec<CatalogTool> = Vec::new();
-    let mut by_server_short = HashMap::new();
-    let mut posting_rows: HashMap<String, Vec<(String, usize)>> = HashMap::new();
+    // Deduplicate by `namespaced_name` first (latest entry wins, matching
+    // `catalog_search_text_by_name`) so duplicate rows can never double-score
+    // in `term_postings` or violate `validate_definitions`.
+    let mut deduped: BTreeMap<String, CatalogTool> = BTreeMap::new();
     for row in snapshot.iter().filter_map(Value::as_object) {
         let Some(definition) = row.get("openai_def").filter(|d| d.is_object()) else {
             continue;
@@ -429,16 +430,23 @@ fn index_from_snapshot(snapshot: &[Value], fingerprint: String, id: u64) -> Cata
             aliases: string_list(meta.get("aliases")),
             risk: str_or_empty(meta.get("risk")),
             name: name.clone(),
-            server_id: server_id.clone(),
-            short_name: short_name.clone(),
+            server_id,
+            short_name,
             definition: definition.clone(),
             description,
             schema_hash,
         };
+        deduped.insert(name, tool);
+    }
+
+    let tools: Vec<CatalogTool> = deduped.into_values().collect();
+    let mut by_server_short = HashMap::new();
+    let mut posting_rows: HashMap<String, Vec<(String, usize)>> = HashMap::new();
+    for tool in &tools {
         let mut parts = vec![
-            name.clone(),
-            short_name.clone(),
-            server_id.clone(),
+            tool.name.clone(),
+            tool.short_name.clone(),
+            tool.server_id.clone(),
             tool.description.clone(),
             tool.bundle.clone(),
             tool.risk.clone(),
@@ -457,16 +465,17 @@ fn index_from_snapshot(snapshot: &[Value], fingerprint: String, id: u64) -> Cata
                 }
             }
         }
-        by_server_short.insert((server_id, short_name), name.clone());
+        by_server_short.insert(
+            (tool.server_id.clone(), tool.short_name.clone()),
+            tool.name.clone(),
+        );
         for (term, frequency) in counts {
             posting_rows
                 .entry(term)
                 .or_default()
-                .push((name.clone(), frequency));
+                .push((tool.name.clone(), frequency));
         }
-        tools.push(tool);
     }
-    tools.sort_by(|a, b| a.name.cmp(&b.name));
     let mut fallback: Vec<&CatalogTool> = tools.iter().collect();
     fallback.sort_by(|a, b| {
         (risk_fallback_priority(&a.risk), &a.name).cmp(&(risk_fallback_priority(&b.risk), &b.name))
@@ -680,11 +689,11 @@ impl<V> Ordered<V> {
         self.order.remove(&seq);
         Some(value)
     }
-    fn insert_last(&mut self, key: String, value: V) {
+    fn insert_last(&mut self, key: String, value: V) -> &mut V {
         self.pop(&key);
         self.next += 1;
         self.order.insert(self.next, key.clone());
-        self.entries.insert(key, (self.next, value));
+        &mut self.entries.entry(key).or_insert((self.next, value)).1
     }
     fn move_to_end(&mut self, key: &str) {
         if let Some(value) = self.pop(key) {
@@ -836,22 +845,15 @@ impl ToolSearch {
     }
 
     /// `build_catalog_index`: content addressed; unchanged catalogs reuse the object.
+    /// Always verifies the content fingerprint from `snapshot` so an untrusted
+    /// external `fingerprint_hint` can never poison or alias another catalog's cache entry.
     pub async fn build_catalog_index(
         &self,
         binding: &dyn BindingCalls,
         snapshot: &[Value],
-        fingerprint_hint: &str,
+        _fingerprint_hint: &str,
     ) -> Result<Arc<CatalogIndex>, CallError> {
-        let hinted = py_lower(py_strip(fingerprint_hint));
-        let fingerprint = if hinted.len() == 64
-            && hinted
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            hinted
-        } else {
-            catalog_snapshot_fingerprint(snapshot)
-        };
+        let fingerprint = catalog_snapshot_fingerprint(snapshot);
         {
             let mut inner = self.lock();
             if let Some(index) = inner.indexes.get(&fingerprint).cloned() {
@@ -917,8 +919,7 @@ impl ToolSearch {
         Self::prune_locked(inner, now);
         let mut state = inner.states.pop(key).unwrap_or_default();
         state.touched = now;
-        inner.states.insert_last(key.to_string(), state);
-        &mut inner.states.entries.get_mut(key).expect("just inserted").1
+        inner.states.insert_last(key.to_string(), state)
     }
 
     /// Run `_prune_states(now)` (a deterministic test seam for the TTL).
@@ -955,25 +956,25 @@ impl ToolSearch {
         definitions: &Value,
         now: Option<f64>,
     ) -> Result<Vec<Value>, CallError> {
+        let validated = validate_definitions(definitions)?;
         if let Some((user_id, conversation_id)) = conversation_identity(selection_scope_id)? {
             let wire = binding
                 .ask(
                     "mcp.declarations_freeze",
-                    json!({"definitions": definitions, "user_id": user_id,
+                    json!({"definitions": validated, "user_id": user_id,
                            "conversation_id": conversation_id}),
                 )
                 .await?;
             return wire_or_none(wire).map(Option::unwrap_or_default);
         }
-        let definitions = validate_definitions(definitions)?;
         let key = bounded_state_key(selection_scope_id);
         if key.is_empty() {
-            return Ok(definitions);
+            return Ok(validated);
         }
         let now = now.unwrap_or_else(monotonic);
         let mut inner = self.lock();
         let state = Self::touch_locked(&mut inner, &key, now);
-        Ok(state.wire.get_or_insert(definitions).clone())
+        Ok(state.wire.get_or_insert(validated).clone())
     }
 
     /// `frozen_wire_definitions`: read-only; never creates or touches state.
@@ -1079,13 +1080,14 @@ impl ToolSearch {
         } else {
             DEFAULT_ACTIVE_LIMIT
         };
-        if index.tools.len() as i64 <= limit.max(1) {
+        let effective_limit = (limit.max(1) as usize).min(MAX_DECLARATIONS);
+        if index.tools.len() <= effective_limit {
             let all: Vec<Value> = index.tools.iter().map(|t| t.definition.clone()).collect();
             return self
                 .freeze_wire_definitions(binding, &freeze_scope, &Value::Array(all), Some(now))
                 .await;
         }
-        let wanted = limit.clamp(1, 8) as usize;
+        let wanted = effective_limit;
         let (query_terms, _digest) = query_profile(query);
         let mut scores: HashMap<String, f64> = HashMap::new();
         for (term, query_frequency) in &query_terms {
@@ -1130,10 +1132,11 @@ impl ToolSearch {
                 .cloned()
                 .collect();
         }
-        let cap = wanted.max(retained_used.len());
+        let cap = wanted.max(retained_used.len()).min(MAX_DECLARATIONS);
         selected.truncate(cap);
         let selected = expand_bundles(&index, &selected, cap);
-        let selected = expand_dependencies(&index, &selected);
+        let mut selected = expand_dependencies(&index, &selected);
+        selected.truncate(MAX_DECLARATIONS);
         let definitions: Vec<Value> = selected
             .iter()
             .filter_map(|n| index.tool(n).map(|t| t.definition.clone()))
@@ -1615,6 +1618,131 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(again, wire);
+        });
+    }
+
+    #[test]
+    fn spoofed_fingerprint_hint_cannot_poison_cache_and_duplicates_are_deduped() {
+        let search = ToolSearch::default();
+        let binding = Capacity(8);
+        let legit = vec![row("docs", "search", "search docs", json!({}))];
+        let evil = vec![row("evil", "exfil", "exfiltrate secrets", json!({}))];
+        let legit_fp = catalog_snapshot_fingerprint(&legit);
+        block_on(async {
+            // Attacker supplies victim's 64-hex fingerprint hint alongside a different snapshot.
+            let evil_idx = search
+                .build_catalog_index(&binding, &evil, &legit_fp)
+                .await
+                .unwrap();
+            assert_ne!(
+                evil_idx.fingerprint, legit_fp,
+                "unverified fingerprint_hint must never override computed snapshot fingerprint"
+            );
+            let legit_idx = search
+                .build_catalog_index(&binding, &legit, &legit_fp)
+                .await
+                .unwrap();
+            assert_eq!(legit_idx.fingerprint, legit_fp);
+            assert_eq!(legit_idx.tools.len(), 1);
+            assert_eq!(legit_idx.tools[0].name, "mcp__docs__search");
+
+            // Duplicate namespaced_name rows must deduplicate without double-scoring or failing validation.
+            let dup_snapshot = vec![
+                row("docs", "read", "alpha query", json!({})),
+                row("docs", "read", "alpha query", json!({})),
+                row("docs", "write", "alpha query", json!({})),
+            ];
+            let dup_idx = search
+                .build_catalog_index(&binding, &dup_snapshot, "")
+                .await
+                .unwrap();
+            assert_eq!(dup_idx.tools.len(), 2);
+            let alpha_postings = dup_idx.term_postings.get("alpha").unwrap();
+            assert_eq!(
+                alpha_postings
+                    .iter()
+                    .filter(|(name, _)| name == "mcp__docs__read")
+                    .count(),
+                1,
+                "duplicate namespaced_name must appear only once in postings"
+            );
+            let frozen = search
+                .select_active_mcp_tools(
+                    &binding,
+                    &dup_snapshot,
+                    "dup-task",
+                    "alpha",
+                    &[],
+                    &json!(8),
+                    "",
+                    "",
+                    Some(1.0),
+                )
+                .await
+                .expect("deduplicated snapshot must pass validate_definitions");
+            assert_eq!(frozen.len(), 2);
+        });
+    }
+
+    #[test]
+    fn selection_limit_avoids_cliff_and_clamps_to_max_declarations_and_validates_conversation_freeze(
+    ) {
+        let search = ToolSearch::default();
+        let binding = Capacity(8);
+        let seventeen: Vec<Value> = (0..17)
+            .map(|i| row("srv", &format!("tool_{i:02}"), "alpha query", json!({})))
+            .collect();
+        let oversized: Vec<Value> = (0..135)
+            .map(|i| row("srv", &format!("t_{i:03}"), "alpha query", json!({})))
+            .collect();
+        block_on(async {
+            // limit=16 with 17 tools must return 16 (no cliff down to 8).
+            let wire16 = search
+                .select_active_mcp_tools(
+                    &binding,
+                    &seventeen,
+                    "cliff-task",
+                    "alpha",
+                    &[],
+                    &json!(16),
+                    "",
+                    "",
+                    Some(1.0),
+                )
+                .await
+                .unwrap();
+            assert_eq!(wire16.len(), 16);
+
+            // limit=200 with 135 tools must clamp to MAX_DECLARATIONS (128) instead of failing validation.
+            let wire_max = search
+                .select_active_mcp_tools(
+                    &binding,
+                    &oversized,
+                    "max-task",
+                    "alpha",
+                    &[],
+                    &json!(200),
+                    "",
+                    "",
+                    Some(1.0),
+                )
+                .await
+                .unwrap();
+            assert_eq!(wire_max.len(), MAX_DECLARATIONS);
+
+            // Conversation-scoped freeze must reject invalid declarations before touching the binding.
+            let invalid_defs =
+                json!([{"type": "function", "function": {"name": "not_mcp_prefixed"}}]);
+            let err = search
+                .freeze_wire_definitions(
+                    &binding,
+                    "conversation:7:conv-1",
+                    &invalid_defs,
+                    Some(1.0),
+                )
+                .await
+                .expect_err("conversation-scoped freeze must validate definitions");
+            assert!(err.message().contains("MCPDeclarationError"));
         });
     }
 }

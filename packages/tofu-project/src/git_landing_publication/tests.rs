@@ -1156,7 +1156,7 @@ fn recover_retires_superseded_pending_record_only_when_source_is_ancestor_and_cl
     //    and step paths are clean, so `recover` retires the superseded journal cleanly!
     fs::write(root.join("feat.txt"), b"feature\n").unwrap();
     let retired = recover(root, &env).unwrap();
-    assert_eq!(retired["status"], "already-landed", "{retired}");
+    assert_eq!(retired["status"], "already-merged", "{retired}");
     assert_eq!(retired["source"], source);
     assert!(!journal.exists());
 }

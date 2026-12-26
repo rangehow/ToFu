@@ -289,7 +289,9 @@ impl Bridge {
     /// `connect_server` / `_launch_and_register`: replace any live transport,
     /// connect, and publish unless a shutdown crossed the handshake.
     pub async fn connect_server(&self, name: &str, config: Value) -> Result<Vec<String>, String> {
-        self.connect_server_before_publish(name, config, || Ok(()))
+        let lock = self.reconnect_lock(name);
+        let _guard = lock.lock().await;
+        self.connect_server_before_publish_locked(name, config, || Ok(()))
             .await
             .map_err(|error| match error {
                 ConnectError::Handshake(message) => message,
@@ -297,7 +299,7 @@ impl Bridge {
             })
     }
 
-    async fn connect_server_before_publish<T>(
+    async fn connect_server_before_publish_locked<T>(
         &self,
         name: &str,
         config: Value,
@@ -318,7 +320,7 @@ impl Bridge {
                 "info",
                 &format!("[MCP] Reconnecting server {name} (was already connected)"),
             );
-            if let Err(error) = self.disconnect_one(name, false, was_parked).await {
+            if let Err(error) = self.disconnect_one_locked(name, false, was_parked).await {
                 self.hooks.log(
                     "warning",
                     &format!("[MCP] Error disconnecting old {name}: {error}"),
@@ -416,7 +418,7 @@ impl Bridge {
             }
         }
         match self
-            .connect_server_before_publish(name, config, before_publish)
+            .connect_server_before_publish_locked(name, config, before_publish)
             .await
         {
             Ok(tools) => json!({"tools":tools,"reused":false}),
@@ -574,10 +576,29 @@ impl Bridge {
         if forget && preserve_catalog {
             return Err("forget and preserve_catalog are mutually exclusive".into());
         }
+        let lock = self.reconnect_lock(name);
+        let closed = {
+            let _guard = lock.lock().await;
+            self.disconnect_one_locked(name, forget, preserve_catalog)
+                .await
+        };
+        drop(lock);
+        if forget {
+            self.prune_reconnect_lock(name);
+        }
+        closed
+    }
+
+    async fn disconnect_one_locked(
+        &self,
+        name: &str,
+        forget: bool,
+        preserve_catalog: bool,
+    ) -> Result<bool, String> {
+        if forget && preserve_catalog {
+            return Err("forget and preserve_catalog are mutually exclusive".into());
+        }
         let Some(session) = self.detach_server(name, forget, preserve_catalog) else {
-            if forget {
-                self.prune_reconnect_lock(name);
-            }
             return Ok(true);
         };
         if tokio::time::timeout(MCP_DISCONNECT_TIMEOUT, session.close())
@@ -591,13 +612,7 @@ impl Bridge {
                     crate::pyjson::float_repr(MCP_DISCONNECT_TIMEOUT.as_secs_f64())
                 ),
             );
-            if forget {
-                self.prune_reconnect_lock(name);
-            }
             return Ok(false);
-        }
-        if forget {
-            self.prune_reconnect_lock(name);
         }
         Ok(true)
     }
@@ -611,8 +626,9 @@ impl Bridge {
         if !preserve_catalog {
             self.credential_teardown(name);
         }
-        {
+        let (session, catalog_changed) = {
             let mut state = self.lock();
+            let mut catalog_changed = false;
             let session = if preserve_catalog {
                 state.servers.get_mut(name).and_then(|h| h.session.take())
             } else {
@@ -623,6 +639,7 @@ impl Bridge {
                     .retain(|_, info| info["server_name"] != name);
                 if state.tool_index.len() != before {
                     state.generation += 1;
+                    catalog_changed = true;
                 }
                 state.parked.remove(name);
                 state.last_activity.remove(name);
@@ -633,10 +650,16 @@ impl Bridge {
             if forget {
                 state.breaker.remove(name);
                 state.configs.remove(name);
+                state.pinned_tool_hashes.remove(name);
+                state.quarantined_tools.remove(name);
             }
             state.probe_method.remove(name);
-            session
+            (session, catalog_changed)
+        };
+        if catalog_changed {
+            crate::tool_search::global().invalidate_server_catalog(name);
         }
+        session
     }
 
     /// `disconnect_all`: close every transport, then clear all lifecycle state.
@@ -670,6 +693,8 @@ impl Bridge {
             state.last_activity.clear();
             state.active_calls.clear();
             state.subscribed_resources.clear();
+            state.pinned_tool_hashes.clear();
+            state.quarantined_tools.clear();
             state.started = false;
         }
         self.credential_clear();
@@ -679,8 +704,10 @@ impl Bridge {
 
     /// Close a server's transport, keeping its catalog until a call wakes it.
     pub async fn park(&self, name: &str) {
+        let lock = self.reconnect_lock(name);
+        let _guard = lock.lock().await;
         self.lock().parked.insert(name.into());
-        let _ = self.disconnect_one(name, false, true).await;
+        let _ = self.disconnect_one_locked(name, false, true).await;
     }
 
     // ── reconnect ────────────────────────────────────────────────────────────
@@ -742,7 +769,10 @@ impl Bridge {
         let config = match self.reconnect_config(name, config, stored, failing).await {
             Ok(config) => config,
             Err(disabled) => {
-                let _ = self.disconnect_one(name, true, false).await;
+                let _ = self.disconnect_one_locked(name, true, false).await;
+                drop(_guard);
+                drop(lock);
+                self.prune_reconnect_lock(name);
                 return Err(disabled);
             }
         };
@@ -751,7 +781,14 @@ impl Bridge {
         self.hooks.audit("mcp_reconnect", fields);
         self.hooks
             .log("info", &format!("[MCP] Reconnecting server {name}"));
-        if let Err(error) = self.connect_server(name, config).await {
+        if let Err(error) = self
+            .connect_server_before_publish_locked(name, config, || Ok(()))
+            .await
+            .map_err(|error| match error {
+                ConnectError::Handshake(message) => message,
+                ConnectError::Configuration(code) => code.to_owned(),
+            })
+        {
             let delay = self.breaker_record_failure(name);
             let failures = self.lock().breaker.get(name).map_or(0, |e| e.0);
             self.hooks.log(
@@ -817,7 +854,10 @@ impl Bridge {
             state.parked.insert(name.into());
             idle_for
         };
-        if !matches!(self.disconnect_one(name, false, true).await, Ok(true)) {
+        if !matches!(
+            self.disconnect_one_locked(name, false, true).await,
+            Ok(true)
+        ) {
             let now = self.monotonic();
             let mut state = self.lock();
             state.parked.remove(name);
@@ -1167,11 +1207,17 @@ impl Bridge {
             .map_err(|_| CallError::Timeout("tools/list timed out".into()))??;
         let (config, declared_list_changed) = {
             let state = self.lock();
-            let handle = state.servers.get(name);
-            (
-                handle.map(|h| h.config.clone()).unwrap_or(Value::Null),
-                handle.is_some_and(|h| h.tools_list_changed),
-            )
+            let Some(handle) = state.servers.get(name) else {
+                return Ok(false);
+            };
+            if !handle
+                .session
+                .as_ref()
+                .is_some_and(|live| same_session(live, session))
+            {
+                return Ok(false);
+            }
+            (handle.config.clone(), handle.tools_list_changed)
         };
         let strict_pin = config
             .get("pin_tool_schemas")
@@ -1180,8 +1226,21 @@ impl Bridge {
         self.audit_and_quarantine_catalog_drift(name, &tools, declared_list_changed, strict_pin);
         let mut reviewed = self.hooks.reviewed_read_only(name, &config);
         reviewed.extend(self.registry_reviewed(name));
-        let diff =
-            Self::replace_catalog_locked(&mut self.lock(), name, &tools, &version, &reviewed);
+        let diff = {
+            let mut state = self.lock();
+            if !state.servers.get(name).is_some_and(|handle| {
+                handle
+                    .session
+                    .as_ref()
+                    .is_some_and(|live| same_session(live, session))
+            }) {
+                return Ok(false);
+            }
+            Self::replace_catalog_locked(&mut state, name, &tools, &version, &reviewed)
+        };
+        if diff.changed {
+            crate::tool_search::global().invalidate_server_catalog(name);
+        }
         self.hooks.log(
             "info",
             &format!(

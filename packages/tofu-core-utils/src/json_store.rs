@@ -1,7 +1,7 @@
 //! Private atomic file and JSON replacement for owners that serialize their mutations.
 
 use serde::Serialize;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::path::Path;
 use tofu_bytes_util::fs_safe::{self, AtomicWriteOptions};
@@ -62,17 +62,11 @@ pub fn replace_json_atomically(path: &Path, value: &impl Serialize) -> io::Resul
     write_private_bytes_atomic(path, &encoded)
 }
 
-#[cfg(unix)]
 pub(crate) fn sync_parent_dir(parent: &Path) -> io::Result<()> {
     if parent.as_os_str().is_empty() {
         return Ok(());
     }
-    fs::File::open(parent)?.sync_all()
-}
-
-#[cfg(not(unix))]
-pub(crate) fn sync_parent_dir(_parent: &Path) -> io::Result<()> {
-    Ok(())
+    fs_safe::sync_parent_dir(parent)
 }
 
 #[cfg(all(test, unix))]
@@ -117,6 +111,7 @@ pub(crate) fn test_run_nonblocking<T: Send + 'static>(
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+    use std::fs;
 
     fn temp_leftovers(dir: &Path) -> Vec<String> {
         fn walk(dir: &Path, out: &mut Vec<String>) {

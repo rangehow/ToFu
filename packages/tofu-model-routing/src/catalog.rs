@@ -230,7 +230,7 @@ pub fn reconcile_catalog_identities(
         }
     }
 
-    let mut confirmed_offering_ids: Vec<(String, String, String, String)> = Vec::new();
+    let mut confirmed_offering_ids: Vec<(String, String, String, String, bool)> = Vec::new();
     let mut dep_indices_to_confirm: Vec<usize> = Vec::new();
 
     if let Some(offerings) = doc.get_mut("offerings").and_then(Value::as_array_mut) {
@@ -339,7 +339,11 @@ pub fn reconcile_catalog_identities(
             if let Some(didxs) = deps_by_offering_idx.get(&oid) {
                 dep_indices_to_confirm.extend(didxs.iter().copied());
             }
-            confirmed_offering_ids.push((oid, off_access, creator_id, model_id));
+            let off_enabled = off_obj
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            confirmed_offering_ids.push((oid, off_access, creator_id, model_id, off_enabled));
         }
     }
 
@@ -368,7 +372,10 @@ pub fn reconcile_catalog_identities(
         .unwrap_or_default();
 
     let mut groups: BTreeMap<(String, String, String), Vec<&Value>> = BTreeMap::new();
-    for (oid, off_access, creator_id, model_id) in &confirmed_offering_ids {
+    for (oid, off_access, creator_id, model_id, off_enabled) in &confirmed_offering_ids {
+        if !off_enabled {
+            continue;
+        }
         let entry = groups
             .entry((off_access.clone(), creator_id.clone(), model_id.clone()))
             .or_default();
@@ -378,6 +385,32 @@ pub fn reconcile_catalog_identities(
                     entry.push(dep);
                 }
             }
+        }
+    }
+
+    let mut revoked_map: BTreeMap<(String, String, String), (bool, BTreeSet<String>)> =
+        BTreeMap::new();
+    if let Some(revs) = doc.get("revocation_history").and_then(Value::as_array) {
+        for rev in revs.iter().filter_map(as_plain_object) {
+            let key = (
+                py_text_or_empty(rev.get("credential_id")),
+                py_text_or_empty(rev.get("creator_id")),
+                py_text_or_empty(rev.get("model_id")),
+            );
+            let model_revoked = rev
+                .get("model_revoked")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let excl_wires: BTreeSet<String> = rev
+                .get("excluded_wire_model_ids")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            revoked_map.insert(key, (model_revoked, excl_wires));
         }
     }
 
@@ -426,7 +459,15 @@ pub fn reconcile_catalog_identities(
                 let Some(cobj) = cred.as_object_mut() else {
                     continue;
                 };
+                if cobj.get("enabled").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
                 if py_text_or_empty(cobj.get("provider_access_id")) != provider_access_id {
+                    continue;
+                }
+                let cred_id = py_text_or_empty(cobj.get("credential_id"));
+                let rev_entry = revoked_map.get(&(cred_id, creator_id.clone(), model_id.clone()));
+                if rev_entry.is_some_and(|(revoked, _)| *revoked) {
                     continue;
                 }
                 let Some(auth) = cobj.get_mut("authorization").and_then(Value::as_object_mut)
@@ -456,7 +497,7 @@ pub fn reconcile_catalog_identities(
                             .collect()
                     })
                     .unwrap_or_default();
-                let reachable: BTreeSet<String> = newly_bound
+                let mut reachable: BTreeSet<String> = newly_bound
                     .iter()
                     .filter(|d| {
                         d.get("connection_id")
@@ -469,6 +510,9 @@ pub fn reconcile_catalog_identities(
                             .map(str::to_owned)
                     })
                     .collect();
+                if let Some((_, excl_wires)) = rev_entry {
+                    reachable.retain(|w| !excl_wires.contains(w));
+                }
                 if reachable.is_empty() {
                     continue;
                 }

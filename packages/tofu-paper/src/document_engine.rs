@@ -789,6 +789,72 @@ pub fn pgfplots_figure_quality_audit(figures: &[(String, String)]) -> Value {
     })
 }
 
+/// A venue stamp in a method label (or a separate venue column) attributes
+/// results to prior work. Years alone, dataset versions and metric headings
+/// aren't enough evidence to demand a reference.
+fn audit_table_row_citations(name: &str, tex: &str, errors: &mut Vec<String>) {
+    static BODY: OnceLock<Regex> = OnceLock::new();
+    static ROW_END: OnceLock<Regex> = OnceLock::new();
+    static STAMP: OnceLock<Regex> = OnceLock::new();
+    static NON_METHOD: OnceLock<Regex> = OnceLock::new();
+    let body = BODY.get_or_init(|| {
+        Regex::new(r"(?s)\\begin\{tabular[*x]?\}(.*?)\\end\{tabular[*x]?\}").expect("table body")
+    });
+    let row_end = ROW_END
+        .get_or_init(|| Regex::new(r"\\\\|\\(?:tabularnewline|cr)\b").expect("table row end"));
+    let stamp = STAMP.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:ACL|NAACL|EACL|EMNLP|COLING|TACL|IJCNLP|NLPCC|",
+            r"NeurIPS|NIPS|ICML|ICLR|AISTATS|UAI|AAAI|IJCAI|JMLR|TMLR|",
+            r"CVPR|ICCV|ECCV|WACV|TPAMI|IJCV|ICPR|MICCAI|ICASSP|Interspeech|",
+            r"KDD|WWW|SIGIR|WSDM|CIKM|RecSys|SIGMOD|VLDB|ICDE|SIGGRAPH|",
+            r"SOSP|OSDI|NSDI|ICSE|FSE|ISSTA|CCS|NDSS|arXiv)",
+            r"[\s~,:–-]*(?:(?:19|20)[0-9]{2}|['’`]?[0-9]{2})\b",
+        ))
+        .expect("venue-year stamp")
+    });
+    let non_method = NON_METHOD.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:ours|our (?:work|method|model)|this (?:work|paper)|proposed|",
+            r"dataset|benchmark|tofuTintBlue)\b|",
+            r"\b(?:methods?|models?|systems?|venue|year)\b[}\s]*$",
+        ))
+        .expect("table heading or own method")
+    });
+    // Strip even comments immediately following scores. A caption, footnote
+    // outside the tabular, or another row's cite cannot satisfy this check.
+    let active = tex
+        .lines()
+        .map(strip_line_unescaped_comment)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let active = strip_verb_spans(&active);
+    for tab in body.captures_iter(&active) {
+        for (index, row) in row_end.split(&tab[1]).enumerate() {
+            let Some((method, rest)) = row.split_once('&') else {
+                continue;
+            };
+            if method.contains(r"\multicolumn") || non_method.is_match(method) {
+                continue;
+            }
+            let second = rest.split('&').next().unwrap_or_default();
+            // Multiple venue headings describe columns, not one prior method.
+            if stamp.is_match(second) && rest.split('&').skip(1).any(|cell| stamp.is_match(cell)) {
+                continue;
+            }
+            let Some(venue) = stamp.find(method).or_else(|| stamp.find(second)) else {
+                continue;
+            };
+            if !crate::bib_citations::has_printed_citation(row) {
+                errors.push(format!(
+                    "table {name:?}: [table_missing_row_citation] row {} ({}) names previous work without a row-local citation. Add \\cite{{key}} in that row or set the paper_table row's citation field to a BibTeX key.",
+                    index + 1, venue.as_str()
+                ));
+            }
+        }
+    }
+}
+
 /// Deterministic ACL/CCF-A publication quality audit over LaTeX tables.
 /// Checks: zero vertical rules (`|`), `booktabs` (`\toprule`/`\bottomrule`, no `\hline`),
 /// shrink-only `adjustbox` on wide tables (`>= 5` columns), `\label`, and caption terminal punctuation.
@@ -817,6 +883,7 @@ pub fn booktabs_table_quality_audit_in_project<'a>(
         if !tex.contains("\\begin{tabular") {
             continue;
         }
+        audit_table_row_citations(name, tex, &mut errors);
         let mut max_cols = 0usize;
         for cap in tab_re.captures_iter(tex) {
             let spec = &cap[1];

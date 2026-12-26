@@ -1206,7 +1206,18 @@ pub(super) async fn discover_ssh(
     .await;
     let observation = match probe {
         Ok(Ok(manifest)) => manifest,
-        Ok(Err(_)) | Err(_) => return v4_problem_with_code(
+        Ok(Err(transport_err)) => {
+            let (code, detail) = ssh_discovery_transport_problem(&transport_err);
+            return v4_problem_with_code(
+                method,
+                StatusCode::BAD_GATEWAY,
+                code,
+                detail,
+                path,
+                request_id,
+            );
+        }
+        Err(_) => return v4_problem_with_code(
             method,
             StatusCode::BAD_GATEWAY,
             "resource_probe_failed",
@@ -1248,5 +1259,79 @@ pub(super) async fn discover_ssh(
             )
         }
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+    }
+}
+
+fn ssh_discovery_transport_problem(
+    err: &tofu_resource_fabric::adapters::TransportError,
+) -> (&'static str, &'static str) {
+    use tofu_resource_fabric::adapters::TransportError;
+    match err {
+        TransportError::ExecutedThenFailed { .. } => (
+            "ssh_command_failed",
+            "The SSH discovery command failed or returned no recognizable facts. Check the registered host, pinned key and access.",
+        ),
+        TransportError::Refused { .. } => (
+            "ssh_discovery_refused",
+            "The SSH discovery was refused before execution. Check the registered host configuration, pinned key and access.",
+        ),
+        TransportError::NotSent { .. } => (
+            "ssh_connection_failed",
+            "Could not reach the SSH host before running discovery. Check the registered host, network, pinned key and access.",
+        ),
+        TransportError::Unknown { .. } => (
+            "ssh_discovery_timeout",
+            "The SSH discovery did not return a reply (connection dropped or timed out). Check the registered host and network.",
+        ),
+        TransportError::VersionConflict { .. } => (
+            "ssh_version_conflict",
+            "Remote file version conflict during SSH discovery.",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ssh_discovery_transport_problem;
+    use tofu_resource_fabric::adapters::TransportError;
+
+    #[test]
+    fn ssh_discovery_transport_problem_maps_every_variant_distinctly() {
+        assert_eq!(
+            ssh_discovery_transport_problem(&TransportError::ExecutedThenFailed {
+                detail: "exit 127".into(),
+            })
+            .0,
+            "ssh_command_failed"
+        );
+        assert_eq!(
+            ssh_discovery_transport_problem(&TransportError::Refused {
+                detail: "bad host".into(),
+            })
+            .0,
+            "ssh_discovery_refused"
+        );
+        assert_eq!(
+            ssh_discovery_transport_problem(&TransportError::NotSent {
+                detail: "conn refused".into(),
+                retryable: true,
+            })
+            .0,
+            "ssh_connection_failed"
+        );
+        assert_eq!(
+            ssh_discovery_transport_problem(&TransportError::Unknown {
+                detail: "eof".into(),
+            })
+            .0,
+            "ssh_discovery_timeout"
+        );
+        assert_eq!(
+            ssh_discovery_transport_problem(&TransportError::VersionConflict {
+                current_digest: None,
+            })
+            .0,
+            "ssh_version_conflict"
+        );
     }
 }

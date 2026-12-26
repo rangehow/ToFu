@@ -1109,18 +1109,19 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
             total_non_v4 += 1;
         }
 
-        // Conversation SSE endpoints are owned natively by `ConversationSse` in `FrontHost`.
+        // Conversation SSE and workspace terminal WS endpoints are owned natively by `FrontHost`.
         if method == Method::GET
             && (path == "/api/v4/conversation-events"
-                || path == "/api/v4/conversations/<conversation_id>/events")
+                || path == "/api/v4/conversations/<conversation_id>/events"
+                || path == "/api/v4/conversations/<conv_id>/terminal/ws")
         {
             native_v4 += 1;
             continue;
         }
 
-        // The browser bridge WebSocket is upgraded by `FrontHost` before the
-        // JSON router (with its own agents:bridge secret check).
-        if method == Method::GET && path == "/api/browser/ws" {
+        // The browser and paired-desktop bridge WebSockets are upgraded by `FrontHost`
+        // before the JSON router (each with its own agents:bridge secret check).
+        if method == Method::GET && (path == "/api/browser/ws" || path == "/api/desktop/ws") {
             native_non_v4 += 1;
             continue;
         }

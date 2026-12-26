@@ -86,6 +86,13 @@ path for the native engine and the SQL/native authorities.
   mirrors and restores fresh head/meta/rule-board defaults. A crash therefore
   cannot leave a rewritten Turn beside pre-rewrite ledger spans, and the next
   ledger-bound Attempt takes the empty-ledger backfill from canonical Turns.
+  Similarly, `POST /api/v4/conversations/{conv_id}/clear-session` appends a
+  canonical `kind = "session_boundary"` Turn on `main` via `turn.append_settled`,
+  which atomically runs `reset_frame` for frame 0 inside the same storage
+  transaction (on both TofuDB and SQL authority) and forces connected SSE
+  clients to re-anchor on the floor-sliced `/sync` snapshot; subsequent engine
+  attempts stop history traversal at that boundary Turn and backfill only
+  post-boundary context into the fresh ledger frame.
 - **Host:** `packages/tofu-server/src/execution_host/compaction_worker.rs` owns the
   two-thread single-flight worker: it seals the server's `actual_seq_end`
   right edge, retries a validated `ProviderCompactionSummarizer` summary twice,

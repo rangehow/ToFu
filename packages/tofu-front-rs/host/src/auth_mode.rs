@@ -56,6 +56,10 @@ impl AuthMode {
     }
 
     /// Resolve the full auth-mode state (`packages/tofu-front-rs/host/src/auth_mode.rs`).
+    ///
+    /// Fails closed to [`AuthMode::Private`] whenever `auth.json` exists but is
+    /// corrupt, unreadable, oversized, or non-regular (symlink/FIFO/directory).
+    /// Defaults to [`AuthMode::Open`] only when `auth.json` is genuinely absent.
     pub fn current_state() -> AuthModeState {
         if let Ok(value) = std::env::var("TOFU_AUTH_MODE") {
             if let Some(mode) = Self::parse(&value) {
@@ -67,14 +71,20 @@ impl AuthMode {
                 };
             }
         }
-        if let Some(state) = read_file_state() {
-            return state;
-        }
-        AuthModeState {
-            mode: Self::Open,
-            since: 0.0,
-            set_by: "default".to_owned(),
-            source: "default",
+        match read_file_state_result() {
+            AuthFileLoad::Loaded(state) => state,
+            AuthFileLoad::Missing => AuthModeState {
+                mode: Self::Open,
+                since: 0.0,
+                set_by: "default".to_owned(),
+                source: "default",
+            },
+            AuthFileLoad::Invalid => AuthModeState {
+                mode: Self::Private,
+                since: 0.0,
+                set_by: "corrupt_auth_config".to_owned(),
+                source: "fail_closed",
+            },
         }
     }
 
@@ -115,43 +125,66 @@ impl AuthFileStamp {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AuthFileLoad {
+    Missing,
+    Loaded(AuthModeState),
+    Invalid,
+}
+
 struct CachedAuthFileState {
     path: PathBuf,
     stamp: AuthFileStamp,
-    state: Option<AuthModeState>,
+    load: AuthFileLoad,
 }
 
-fn read_file_state() -> Option<AuthModeState> {
+fn read_file_state_result() -> AuthFileLoad {
     let path = auth_config_path();
-    read_file_state_cached(&path)
+    read_file_state_result_cached(&path)
 }
 
-/// Exact-invalidation cached read of `auth.json` keyed by `(path, mtime, len)`.
-/// Returns immediately on hot requests via a single `lstat`, and reflects
-/// runtime `PUT /api/v4/auth/mode` writes on the very next request without restart.
-pub(crate) fn read_file_state_cached(path: &Path) -> Option<AuthModeState> {
+/// Exact-invalidation cached read of `auth.json` keyed by `(path, mtime, len)`,
+/// preserving the security boundary between a genuinely absent config file
+/// (`Missing` -> default `Open`) and a corrupt/unreadable/non-regular file
+/// (`Invalid` -> fail closed to `Private`).
+pub(crate) fn read_file_state_result_cached(path: &Path) -> AuthFileLoad {
     static CACHE: OnceLock<Mutex<Option<CachedAuthFileState>>> = OnceLock::new();
     let stamp = AuthFileStamp::read(path);
     let lock = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = lock.lock() {
         if let Some(entry) = guard.as_ref() {
             if entry.path == path && entry.stamp == stamp {
-                return entry.state.clone();
+                return entry.load.clone();
             }
         }
     }
-    let state = match stamp {
-        AuthFileStamp::Regular { .. } => read_file_state_from_path(path),
-        AuthFileStamp::Missing | AuthFileStamp::Invalid => None,
+    let load = match stamp {
+        AuthFileStamp::Regular { .. } => match read_file_state_from_path(path) {
+            Some(state) => AuthFileLoad::Loaded(state),
+            None => AuthFileLoad::Invalid,
+        },
+        AuthFileStamp::Missing => AuthFileLoad::Missing,
+        AuthFileStamp::Invalid => AuthFileLoad::Invalid,
     };
     if let Ok(mut guard) = lock.lock() {
         *guard = Some(CachedAuthFileState {
             path: path.to_path_buf(),
             stamp,
-            state: state.clone(),
+            load: load.clone(),
         });
     }
-    state
+    load
+}
+
+/// Exact-invalidation cached read of `auth.json` keyed by `(path, mtime, len)`.
+/// Returns `Some(state)` when validly loaded; callers resolving runtime mode
+/// must prefer [`read_file_state_result_cached`] so invalid files fail closed.
+#[allow(dead_code)]
+pub(crate) fn read_file_state_cached(path: &Path) -> Option<AuthModeState> {
+    match read_file_state_result_cached(path) {
+        AuthFileLoad::Loaded(state) => Some(state),
+        AuthFileLoad::Missing | AuthFileLoad::Invalid => None,
+    }
 }
 
 fn read_file_state_from_path(path: &std::path::Path) -> Option<AuthModeState> {
@@ -433,6 +466,51 @@ mod tests {
                 let _ = rx.recv_timeout(Duration::from_secs(1));
                 panic!("read_file_state_from_path blocked on FIFO");
             }
+        }
+    }
+
+    #[test]
+    fn cached_file_load_distinguishes_missing_from_invalid_and_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing.json");
+        assert_eq!(
+            read_file_state_result_cached(&missing),
+            AuthFileLoad::Missing
+        );
+
+        let corrupt = tmp.path().join("corrupt.json");
+        std::fs::write(&corrupt, "{not valid json").unwrap();
+        assert_eq!(
+            read_file_state_result_cached(&corrupt),
+            AuthFileLoad::Invalid
+        );
+
+        let unknown_mode = tmp.path().join("unknown_mode.json");
+        std::fs::write(&unknown_mode, r#"{"mode":"bogus"}"#).unwrap();
+        assert_eq!(
+            read_file_state_result_cached(&unknown_mode),
+            AuthFileLoad::Invalid
+        );
+
+        let dir_path = tmp.path().join("auth_dir");
+        std::fs::create_dir(&dir_path).unwrap();
+        assert_eq!(
+            read_file_state_result_cached(&dir_path),
+            AuthFileLoad::Invalid
+        );
+
+        let valid = tmp.path().join("valid.json");
+        std::fs::write(&valid, r#"{"mode":"private","since":1.0,"set_by":"cli"}"#).unwrap();
+        assert!(matches!(
+            read_file_state_result_cached(&valid),
+            AuthFileLoad::Loaded(state) if state.mode == AuthMode::Private
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link.json");
+            std::os::unix::fs::symlink(&valid, &link).unwrap();
+            assert_eq!(read_file_state_result_cached(&link), AuthFileLoad::Invalid);
         }
     }
 }

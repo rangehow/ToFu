@@ -133,8 +133,9 @@ fn value_as_trimmed_str(v: Option<&Value>) -> String {
 }
 
 /// The save-owned Feishu block as Settings renders it. Secrets are never
-/// echoed; only their presence is reported.
-fn feishu_config_view(saved: &Map<String, Value>) -> Value {
+/// echoed; only their presence is reported (checked in encrypted vault first,
+/// then legacy plaintext field, then `FEISHU_APP_SECRET` env).
+fn feishu_config_view(config_dir: &std::path::Path, saved: &Map<String, Value>) -> Value {
     let saved_feishu = saved.get("feishu").and_then(Value::as_object);
     let env_app_id = std::env::var("FEISHU_APP_ID").unwrap_or_default();
     let env_app_secret = std::env::var("FEISHU_APP_SECRET").unwrap_or_default();
@@ -145,10 +146,15 @@ fn feishu_config_view(saved: &Map<String, Value>) -> Value {
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| env_app_id.trim().to_owned());
-    let has_secret = saved_feishu
-        .and_then(|f| f.get("app_secret"))
-        .and_then(Value::as_str)
-        .is_some_and(|value| !value.trim().is_empty())
+    let vault_secret = crate::routes::fernet::vault_get_entry(config_dir, "feishu_app_secret")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let has_secret = vault_secret.is_some()
+        || saved_feishu
+            .and_then(|f| f.get("app_secret"))
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
         || !env_app_secret.trim().is_empty();
     let configured = !app_id.is_empty() && has_secret;
     let app_id_masked = if app_id.chars().count() > 4 {
@@ -333,7 +339,10 @@ async fn handle_cost_experiment_report(
             request_id,
         ));
     }
-    let saved = read_saved_server_config(routes);
+    let config_dir = routes.config_dir();
+    let saved = crate::spawn_blocking(move || server_config::read_saved(&config_dir))
+        .await
+        .unwrap_or_default();
     let report_error = || {
         v4_internal_error(
             method,
@@ -368,7 +377,7 @@ async fn handle_cost_experiment_report(
     })
 }
 
-fn search_gateway_view(routes: &NativeRoutes, saved: &Map<String, Value>) -> Value {
+fn search_gateway_view(config_dir: &std::path::Path, saved: &Map<String, Value>) -> Value {
     let Some(gateway) = saved
         .get("search")
         .and_then(Value::as_object)
@@ -395,7 +404,7 @@ fn search_gateway_view(routes: &NativeRoutes, saved: &Map<String, Value>) -> Val
         .and_then(Value::as_str)
         .map(|id| format!("search_gateway_{id}_key"))
         .unwrap_or_else(|| "search_gateway_key".to_owned());
-    let stored = crate::routes::fernet::vault_get_entry(&routes.config_dir(), &name)
+    let stored = crate::routes::fernet::vault_get_entry(config_dir, &name)
         .ok()
         .flatten();
     let secret = stored.or(inline_key);
@@ -411,6 +420,43 @@ fn search_gateway_view(routes: &NativeRoutes, saved: &Map<String, Value>) -> Val
     view.insert("has_key".to_owned(), Value::Bool(has_key));
     view.insert("key_hint".to_owned(), Value::String(hint));
     Value::Object(view)
+}
+
+fn mt_provider_config_view(config_dir: &std::path::Path, saved: &Map<String, Value>) -> Value {
+    let mt_saved = saved
+        .get("mt_provider")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let vault_key = crate::routes::fernet::vault_get_entry(config_dir, "mt_provider_api_key")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let legacy_key = mt_saved
+        .get("api_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let secret = vault_key.or(legacy_key);
+    let has_api_key = secret.is_some()
+        || mt_saved
+            .get("has_api_key")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let api_key_hint = secret
+        .as_deref()
+        .map(crate::routes::fernet::vault_hint)
+        .unwrap_or_default();
+    json!({
+        "provider": mt_saved.get("provider").and_then(Value::as_str).unwrap_or("niutrans"),
+        "api_url": mt_saved.get("api_url").and_then(Value::as_str).unwrap_or(""),
+        "api_key": "",
+        "has_api_key": has_api_key,
+        "api_key_hint": api_key_hint,
+        "app_id": mt_saved.get("app_id").and_then(Value::as_str).unwrap_or(""),
+        "enabled": mt_saved.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+    })
 }
 
 #[inline(never)]
@@ -444,7 +490,50 @@ async fn handle_get_server_config(
         return Some(v4_unauthorized(method, path, request_id));
     };
     let is_admin = principal.is_some_and(|ctx| ctx.has_scope("admin"));
-    let saved = read_saved_server_config(routes);
+    let config_dir = routes.config_dir();
+    let (saved, search_gateway_admin, feishu_admin, mt_provider_admin, sandbox_info) =
+        crate::spawn_blocking(move || {
+            let saved = server_config::read_saved(&config_dir);
+            let search_gw = if is_admin {
+                Some(search_gateway_view(&config_dir, &saved))
+            } else {
+                None
+            };
+            let feishu = if is_admin {
+                Some(feishu_config_view(&config_dir, &saved))
+            } else {
+                None
+            };
+            let mt_provider = if is_admin {
+                Some(mt_provider_config_view(&config_dir, &saved))
+            } else {
+                None
+            };
+            let sandbox = sandbox_posture_view();
+            (saved, search_gw, feishu, mt_provider, sandbox)
+        })
+        .await
+        .unwrap_or_else(|_| (Map::new(), None, None, None, sandbox_posture_view()));
+    let feature_flags = {
+        let data_dir = routes.data_dir().to_path_buf();
+        crate::spawn_blocking(move || {
+            let path = data_dir.join("config").join("features.json");
+            let text = crate::routes::database_panel::read_regular_nofollow_to_string_bounded(
+                &path,
+                crate::MAX_NATIVE_JSON_BODY_BYTES,
+            )
+            .ok();
+            let parsed = text
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.as_object().cloned());
+            parsed
+        })
+        .await
+        .ok()
+        .flatten()
+        .map(Value::Object)
+        .unwrap_or_else(|| Value::Object(read_features_flags(routes)))
+    };
 
     let cost_experiment_raw = if is_admin {
         saved.get("cost_experiment").unwrap_or(&Value::Null)
@@ -500,7 +589,7 @@ async fn handle_get_server_config(
             .unwrap_or_default();
         json!({
             "skip_domains": skip_domains,
-            "gateway": search_gateway_view(routes, &saved),
+            "gateway": search_gateway_admin.unwrap_or_else(|| json!({})),
             "gateway_catalog": sdoc.get("gateway_catalog").cloned().unwrap_or_else(|| json!({})),
         })
     } else {
@@ -527,19 +616,17 @@ async fn handle_get_server_config(
         json!({
             "Runtime": "Rust",
             "Config Path": cfg_path_str,
-            "Model Routing": "/api/v1/model-routing",
+            "Model Routing": "/api/v4/model-routing",
         })
     } else {
         json!({
             "Runtime": "Rust",
-            "Model Routing": "/api/v1/model-routing",
+            "Model Routing": "/api/v4/model-routing",
         })
     };
 
-    let sandbox_info = sandbox_posture_view();
-
     let feishu_info = if is_admin {
-        feishu_config_view(&saved)
+        feishu_admin.unwrap_or_else(|| json!({}))
     } else {
         json!({
             "enabled": false,
@@ -626,23 +713,14 @@ async fn handle_get_server_config(
     };
 
     let mt_provider_info = if is_admin {
-        let mt_saved = saved
-            .get("mt_provider")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        json!({
-            "provider": mt_saved.get("provider").and_then(Value::as_str).unwrap_or("niutrans"),
-            "api_url": mt_saved.get("api_url").and_then(Value::as_str).unwrap_or(""),
-            "api_key": mt_saved.get("api_key").and_then(Value::as_str).unwrap_or(""),
-            "app_id": mt_saved.get("app_id").and_then(Value::as_str).unwrap_or(""),
-            "enabled": mt_saved.get("enabled").and_then(Value::as_bool).unwrap_or(false),
-        })
+        mt_provider_admin.unwrap_or_else(|| json!({}))
     } else {
         json!({
             "provider": "",
             "api_url": "",
             "api_key": "",
+            "has_api_key": false,
+            "api_key_hint": "",
             "app_id": "",
             "enabled": false,
         })
@@ -704,7 +782,6 @@ async fn handle_get_server_config(
     }
     context_policy.insert("per_model".to_owned(), Value::Object(per_model_ctx));
 
-    let feature_flags = read_features_flags(routes);
     let mut external_runtimes: Vec<_> = super::oauth::antigravity_runtime_catalog_with_doc(
         routes,
         principal,
@@ -845,7 +922,7 @@ async fn handle_post_server_config(
             method,
             StatusCode::BAD_REQUEST,
             "legacy_model_routing_state_removed",
-            "providers[].models, server-config models, and model_catalog/v1 were removed as write authorities; use /api/v1/model-routing with revision CAS",
+            "providers[].models, server-config models, and model_catalog/v1 were removed as write authorities; use /api/v4/model-routing with revision CAS",
             path,
             request_id,
         ));
@@ -865,9 +942,12 @@ async fn handle_post_server_config(
     }
     let mut data = data;
 
-    // Proxy pool credentials are split into the encrypted vault before the
-    // config write, exactly as the retired Python owner did.
+    // Validate proxy_pool and collect pending vault mutations WITHOUT writing
+    // to credentials_vault.json until server_config.json is locked and every
+    // field (including cost_experiment transitions) has been validated.
     let mut pool_prep: Option<Value> = None;
+    let mut pending_vault_writes: Vec<(String, String, &'static str)> = Vec::new();
+    let mut pending_vault_deletes: Vec<String> = Vec::new();
     if let Some(raw_pool) = data.get("proxy_pool") {
         let sanitized = tofu_core_utils::network_auth::sanitize_proxy_pool(raw_pool);
         let error = sanitized
@@ -892,25 +972,11 @@ async fn handle_post_server_config(
             let Some(secret) = secret.as_str().filter(|s| !s.is_empty()) else {
                 continue;
             };
-            if let Err(error) = crate::routes::fernet::vault_set_entry_async(
-                routes.config_dir(),
+            pending_vault_writes.push((
                 format!("proxy_{id}_auth"),
                 secret.to_owned(),
-                Some("proxy pool credential".to_owned()),
-            )
-            .await
-            {
-                let detail = match error {
-                    crate::routes::fernet::VaultError::BadInput(detail) => detail,
-                    crate::routes::fernet::VaultError::Internal(detail) => detail,
-                };
-                return Some(v4_bad_request(
-                    method,
-                    &format!("proxy_pool credential: {detail}"),
-                    path,
-                    request_id,
-                ));
-            }
+                "proxy pool credential",
+            ));
         }
         pool_prep = sanitized.get("entries").cloned();
     }
@@ -957,25 +1023,7 @@ async fn handle_post_server_config(
                     .and_then(Value::as_str)
                     .map(|id| format!("search_gateway_{id}_key"))
                     .unwrap_or_else(|| "search_gateway_key".to_owned());
-                if let Err(error) = crate::routes::fernet::vault_set_entry_async(
-                    routes.config_dir(),
-                    name,
-                    api_key,
-                    Some("search gateway api key".to_owned()),
-                )
-                .await
-                {
-                    let detail = match error {
-                        crate::routes::fernet::VaultError::BadInput(detail) => detail,
-                        crate::routes::fernet::VaultError::Internal(detail) => detail,
-                    };
-                    return Some(v4_bad_request(
-                        method,
-                        &format!("search.gateway api_key: {detail}"),
-                        path,
-                        request_id,
-                    ));
-                }
+                pending_vault_writes.push((name, api_key, "search gateway api key"));
                 gateway.insert("has_key".to_owned(), Value::Bool(true));
             }
             if let Some(search) = data.get_mut("search").and_then(Value::as_object_mut) {
@@ -984,10 +1032,52 @@ async fn handle_post_server_config(
         }
     }
 
-    let cfg_path = routes.config_dir().join("server_config.json");
+    if let Some(feishu) = data.get("feishu").and_then(Value::as_object) {
+        let explicit_clear = feishu
+            .get("clear_secret")
+            .or_else(|| feishu.get("clear_app_secret"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let supplied_secret = value_as_trimmed_str(feishu.get("app_secret"));
+        if explicit_clear {
+            pending_vault_deletes.push("feishu_app_secret".to_owned());
+        } else if !supplied_secret.is_empty() {
+            pending_vault_writes.push((
+                "feishu_app_secret".to_owned(),
+                supplied_secret,
+                "feishu app secret",
+            ));
+        }
+    }
+
+    if let Some(mt) = data.get("mt_provider").and_then(Value::as_object) {
+        let explicit_clear = mt
+            .get("clear_api_key")
+            .or_else(|| mt.get("clear_key"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let supplied_key = value_as_trimmed_str(mt.get("api_key"));
+        if explicit_clear {
+            pending_vault_deletes.push("mt_provider_api_key".to_owned());
+        } else if !supplied_key.is_empty() {
+            pending_vault_writes.push((
+                "mt_provider_api_key".to_owned(),
+                supplied_key,
+                "mt provider api key",
+            ));
+        }
+    }
+
+    let config_dir = routes.config_dir();
+    let cfg_path = config_dir.join("server_config.json");
     let data_clone = data.clone();
     let pool_prep = pool_prep.clone();
     let bypass_prep = bypass_prep.clone();
+    enum SaveConfigErr {
+        CostExperiment(CoreUtilsError),
+        VaultBadInput(String),
+        VaultInternal,
+    }
     let res = crate::spawn_blocking(move || {
         update_json_file_atomic(&cfg_path, Value::Object(Map::new()), true, |current| {
             let mut existing = current.as_object().cloned().unwrap_or_default();
@@ -999,7 +1089,9 @@ async fn handle_post_server_config(
                     existing.get("cost_experiment"),
                     raw_cost,
                     now_millis(),
-                )? {
+                )
+                .map_err(SaveConfigErr::CostExperiment)?
+                {
                     changes.push(format!(
                         "cost_experiment (lifecycle={} traffic={}% optimized={}%)",
                         updated["lifecycle"].as_str().unwrap_or("draft"),
@@ -1008,6 +1100,26 @@ async fn handle_post_server_config(
                     ));
                     existing.insert("cost_experiment".to_owned(), updated);
                 }
+            }
+
+            // Apply vault mutations ONLY after validating inputs while holding
+            // the `server_config.json` exclusive lock.
+            let mut vault_changed = false;
+            for (name, secret, label) in &pending_vault_writes {
+                crate::routes::fernet::vault_set_entry(&config_dir, name, secret, Some(label))
+                    .map_err(|err| match err {
+                        crate::routes::fernet::VaultError::BadInput(detail) => {
+                            SaveConfigErr::VaultBadInput(format!("{label}: {detail}"))
+                        }
+                        crate::routes::fernet::VaultError::Internal(_) => {
+                            SaveConfigErr::VaultInternal
+                        }
+                    })?;
+                vault_changed = true;
+            }
+            for name in &pending_vault_deletes {
+                let _ = crate::routes::fernet::vault_delete_entry(&config_dir, name);
+                vault_changed = true;
             }
 
             if let Some(Value::Object(presets)) = data_clone.get("presets") {
@@ -1045,7 +1157,7 @@ async fn handle_post_server_config(
                 existing.insert("proxy_bypass_domains".to_owned(), bypass);
                 changes.push("proxy_bypass_domains".to_owned());
             }
-            if let Some(pool) = pool_prep.clone() {
+            let retired_legacy_proxy = if let Some(pool) = pool_prep.clone() {
                 let pool_len = pool.as_array().map(Vec::len).unwrap_or(0);
                 existing.insert("proxy_pool".to_owned(), pool);
                 let legacy_has_proxy = existing
@@ -1066,22 +1178,58 @@ async fn handle_post_server_config(
                     changes.push("proxy_config retired (migrated to pool)".to_owned());
                 }
                 changes.push(format!("proxy_pool ({pool_len} entries)"));
-            }
+                pool_len > 0
+            } else {
+                false
+            };
             if let Some(Value::Object(feishu)) = data_clone.get("feishu") {
+                let explicit_clear = feishu
+                    .get("clear_secret")
+                    .or_else(|| feishu.get("clear_app_secret"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let supplied_secret = value_as_trimmed_str(feishu.get("app_secret"));
+                let prior_feishu = existing
+                    .get("feishu")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
                 let mut block = Map::new();
-                for key in ["app_id", "app_secret", "allowed_users"] {
+                for key in ["app_id", "allowed_users"] {
                     if let Some(value) = feishu.get(key) {
                         block.insert(key.to_owned(), value.clone());
+                    } else if let Some(prior_val) = prior_feishu.get(key) {
+                        block.insert(key.to_owned(), prior_val.clone());
                     }
                 }
-                if !block.contains_key("app_secret") {
-                    if let Some(secret) = existing
-                        .get("feishu")
-                        .and_then(Value::as_object)
-                        .and_then(|prior| prior.get("app_secret"))
+                if explicit_clear {
+                    block.insert("has_secret".to_owned(), Value::Bool(false));
+                } else if !supplied_secret.is_empty() {
+                    block.insert("has_secret".to_owned(), Value::Bool(true));
+                } else {
+                    if let Some(legacy_secret) = prior_feishu
+                        .get("app_secret")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                     {
-                        block.insert("app_secret".to_owned(), secret.clone());
+                        let _ = crate::routes::fernet::vault_set_entry(
+                            &config_dir,
+                            "feishu_app_secret",
+                            legacy_secret,
+                            Some("feishu app secret"),
+                        );
                     }
+                    let has_existing =
+                        crate::routes::fernet::vault_get_entry(&config_dir, "feishu_app_secret")
+                            .ok()
+                            .flatten()
+                            .is_some_and(|s| !s.trim().is_empty())
+                            || prior_feishu
+                                .get("has_secret")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                    block.insert("has_secret".to_owned(), Value::Bool(has_existing));
                 }
                 existing.insert("feishu".to_owned(), Value::Object(block));
                 changes.push("feishu".to_owned());
@@ -1127,24 +1275,66 @@ async fn handle_post_server_config(
                 }
                 changes.push("model_defaults".to_owned());
             }
-            if let Some(Value::Object(pc)) = data_clone.get("proxy_config") {
-                existing.insert(
-                    "proxy_config".to_owned(),
-                    json!({
-                        "http_proxy": value_as_trimmed_str(pc.get("http_proxy")),
-                        "https_proxy": value_as_trimmed_str(pc.get("https_proxy")),
-                    }),
-                );
-                changes.push("proxy_config".to_owned());
+            if !retired_legacy_proxy {
+                if let Some(Value::Object(pc)) = data_clone.get("proxy_config") {
+                    existing.insert(
+                        "proxy_config".to_owned(),
+                        json!({
+                            "http_proxy": value_as_trimmed_str(pc.get("http_proxy")),
+                            "https_proxy": value_as_trimmed_str(pc.get("https_proxy")),
+                        }),
+                    );
+                    changes.push("proxy_config".to_owned());
+                }
             }
             if let Some(Value::Object(mt)) = data_clone.get("mt_provider") {
+                let explicit_clear = mt
+                    .get("clear_api_key")
+                    .or_else(|| mt.get("clear_key"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let supplied_key = value_as_trimmed_str(mt.get("api_key"));
+                let prior_mt = existing
+                    .get("mt_provider")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                if !explicit_clear && supplied_key.is_empty() {
+                    if let Some(legacy_key) = prior_mt
+                        .get("api_key")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let _ = crate::routes::fernet::vault_set_entry(
+                            &config_dir,
+                            "mt_provider_api_key",
+                            legacy_key,
+                            Some("mt provider api key"),
+                        );
+                    }
+                }
+                let has_api_key = if explicit_clear {
+                    false
+                } else if !supplied_key.is_empty() {
+                    true
+                } else {
+                    crate::routes::fernet::vault_get_entry(&config_dir, "mt_provider_api_key")
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        || prior_mt
+                            .get("has_api_key")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                };
                 let prov = value_as_trimmed_str(mt.get("provider"));
                 existing.insert(
                     "mt_provider".to_owned(),
                     json!({
                         "provider": if prov.is_empty() { "niutrans".to_owned() } else { prov },
                         "api_url": value_as_trimmed_str(mt.get("api_url")),
-                        "api_key": value_as_trimmed_str(mt.get("api_key")),
+                        "has_api_key": has_api_key,
                         "app_id": value_as_trimmed_str(mt.get("app_id")),
                         "enabled": mt.get("enabled").and_then(Value::as_bool).unwrap_or(false),
                     }),
@@ -1153,8 +1343,10 @@ async fn handle_post_server_config(
             }
 
             let after = serde_json::to_string(&existing).unwrap_or_default();
-            if after == before {
-                Ok::<_, CoreUtilsError>((None, Vec::new()))
+            if after == before && !vault_changed {
+                Ok::<_, SaveConfigErr>((None, Vec::new()))
+            } else if after == before {
+                Ok((None, changes))
             } else {
                 Ok((Some(Value::Object(existing)), changes))
             }
@@ -1172,7 +1364,7 @@ async fn handle_post_server_config(
             }),
             request_id,
         )),
-        Ok(Err(JsonFileError::Mutator(error)))
+        Ok(Err(JsonFileError::Mutator(SaveConfigErr::CostExperiment(error))))
             if matches!(
                 error.error_type.as_str(),
                 "CostExperimentBadRequest" | "CostExperimentTransitionError"
@@ -1184,6 +1376,9 @@ async fn handle_post_server_config(
                 path,
                 request_id,
             ))
+        }
+        Ok(Err(JsonFileError::Mutator(SaveConfigErr::VaultBadInput(detail)))) => {
+            Some(v4_bad_request(method, &detail, path, request_id))
         }
         Ok(Err(_)) | Err(_) => Some(v4_internal_error(
             method,
@@ -1520,8 +1715,34 @@ async fn handle_network_proxy_test(
         (username, password)
     } else {
         let cred = value_as_trimmed_str(data.get("credential"));
-        if let Some((u, p)) = cred.split_once(':') {
-            (u.to_owned(), p.to_owned())
+        let resolved_cred = if !cred.is_empty() {
+            Some(cred)
+        } else {
+            let vault_ref = value_as_trimmed_str(data.get("credential_vault"));
+            let clear_cred = data
+                .get("clear_credential")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !clear_cred && !vault_ref.is_empty() {
+                let cfg_dir = routes.config_dir();
+                crate::spawn_blocking(move || {
+                    crate::routes::fernet::vault_get_entry(&cfg_dir, &vault_ref)
+                        .ok()
+                        .flatten()
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            }
+        };
+        if let Some(secret) = resolved_cred {
+            if let Some((u, p)) = secret.split_once(':') {
+                (u.to_owned(), p.to_owned())
+            } else {
+                (String::new(), secret)
+            }
         } else {
             (String::new(), String::new())
         }
@@ -1602,774 +1823,5 @@ async fn handle_network_proxy_test(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::auth::{local_admin_context, AuthContext};
-    use crate::auth_mode::AuthModeState;
-    use crate::authz::{self, AuthDecision};
-    use crate::routes::{ApiStoragePort, RouteStorageError};
-    use crate::storage_auth::{AuthError, AuthGate, CredentialValidator, GateDecision};
-    use http_body_util::BodyExt;
-    use std::collections::{BTreeSet, HashMap};
-    use std::net::SocketAddr;
-    use std::sync::Arc;
-
-    struct StubStore;
-    impl ApiStoragePort for StubStore {
-        fn query(&self, _: &str, _: &Map<String, Value>) -> Result<Value, RouteStorageError> {
-            Ok(Value::Null)
-        }
-        fn command(
-            &self,
-            _: &str,
-            _: &Map<String, Value>,
-            _: Option<&str>,
-        ) -> Result<Value, RouteStorageError> {
-            Ok(json!({}))
-        }
-    }
-
-    struct MapValidator(HashMap<&'static str, AuthContext>);
-    impl CredentialValidator for MapValidator {
-        fn validate(&self, token: &str) -> Result<Option<AuthContext>, AuthError> {
-            Ok(self.0.get(token).cloned())
-        }
-    }
-
-    fn principal(scopes: &[&str], tenant_id: Option<&str>) -> AuthContext {
-        AuthContext {
-            key_id: "k".into(),
-            name: "u".into(),
-            scopes: scopes
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect::<BTreeSet<_>>(),
-            rate_limit_rpm: 0,
-            rate_limit_tpd: 0,
-            via_open_mode: false,
-            owner_user_id: Some(1),
-            account_user_id: String::new(),
-            tenant_id: tenant_id.map(str::to_owned),
-        }
-    }
-
-    fn routes_with_mode(dir: &std::path::Path, mode: AuthMode) -> Arc<NativeRoutes> {
-        NativeRoutes::with_store(Arc::new(StubStore))
-            .with_data_dir(dir)
-            .with_auth_mode_provider(Arc::new(move || AuthModeState {
-                mode,
-                since: 0.0,
-                set_by: "test".into(),
-                source: "test",
-            }))
-    }
-
-    async fn read_json_resp(resp: Response<BoxBody>) -> (StatusCode, Value) {
-        let status = resp.status();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        (status, body)
-    }
-
-    fn json_headers() -> HeaderMap {
-        let mut h = HeaderMap::new();
-        h.insert(
-            http::header::CONTENT_TYPE,
-            "application/json".parse().unwrap(),
-        );
-        h
-    }
-
-    #[tokio::test]
-    async fn admin_authz_gate_and_server_config_redaction_work_in_private_and_open_modes() {
-        let member = principal(&["chat", "capabilities", "providers"], None);
-        let admin = principal(&["admin"], None);
-        let open = local_admin_context();
-
-        for (method, path) in [
-            ("POST", "/api/v4/server-config"),
-            ("POST", "/api/v4/network/proxy-test"),
-            ("POST", "/api/v4/site-packs"),
-            ("DELETE", "/api/v4/site-packs/demo_pack"),
-            ("POST", "/api/v4/browser/open-extensions"),
-        ] {
-            assert_eq!(
-                authz::decide(method, path, Some(&member)),
-                AuthDecision::Forbidden {
-                    missing_scope: "admin".into()
-                },
-                "{method} {path} must reject non-admin"
-            );
-            assert_eq!(
-                authz::decide(method, path, Some(&admin)),
-                AuthDecision::Allow,
-                "{method} {path} must admit admin"
-            );
-            assert_eq!(
-                authz::decide(method, path, Some(&open)),
-                AuthDecision::Allow,
-                "{method} {path} must admit open mode"
-            );
-        }
-        assert_eq!(
-            authz::decide("GET", "/api/v4/site-packs", Some(&member)),
-            AuthDecision::Allow
-        );
-        assert_eq!(
-            authz::decide("GET", "/api/v4/server-config", Some(&member)),
-            AuthDecision::Allow
-        );
-
-        let mut tokens = HashMap::new();
-        tokens.insert("tofu_live_member", member.clone());
-        tokens.insert("tofu_admin_root", admin.clone());
-        let validator = Arc::new(MapValidator(tokens));
-        let private_gate = AuthGate::with_policy(validator.clone(), AuthMode::Private, false);
-        let open_gate = AuthGate::with_policy(validator, AuthMode::Open, false);
-        let peer = SocketAddr::from(([127, 0, 0, 1], 44444));
-        let mut member_hdr = HeaderMap::new();
-        member_hdr.insert(
-            http::header::AUTHORIZATION,
-            "Bearer tofu_live_member".parse().unwrap(),
-        );
-        assert_eq!(
-            private_gate
-                .authorize(
-                    &member_hdr,
-                    "POST",
-                    "/api/v4/server-config",
-                    None,
-                    peer,
-                    "127.0.0.1:15000"
-                )
-                .await,
-            GateDecision::Forbidden {
-                missing_scope: "admin".into()
-            }
-        );
-        assert!(matches!(
-            open_gate
-                .authorize(
-                    &HeaderMap::new(),
-                    "POST",
-                    "/api/v4/server-config",
-                    None,
-                    peer,
-                    "127.0.0.1:15000"
-                )
-                .await,
-            GateDecision::Allow(Some(ctx)) if ctx.via_open_mode
-        ));
-
-        // Defensive handler checks + GET /api/v4/server-config non-admin redaction.
-        let tmp = tempfile::tempdir().unwrap();
-        let routes = routes_with_mode(tmp.path(), AuthMode::Private);
-        std::fs::create_dir_all(routes.config_dir()).unwrap();
-        std::fs::write(
-            routes.config_dir().join("server_config.json"),
-            serde_json::to_vec(&json!({
-                "feishu": {"app_id": "cli_secret_9999", "app_secret": "fs_sec"},
-                "mt_provider": {"provider": "niutrans", "api_key": "mt_secret_key", "api_url": "https://mt.example", "enabled": true},
-                "proxy_pool": [{"id": "p1", "url": "http://127.0.0.1:17890", "scope": "global", "enabled": true}],
-                "search": {"skip_domains": ["secret.internal"], "gateway": {"id": "gw", "endpoint": "https://gw.example", "enabled": true}},
-                "presets": {"opus": "gpt-6"},
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let (st, _) = read_json_resp(
-            handle(
-                &routes,
-                &Method::POST,
-                "/api/v4/server-config",
-                None,
-                &json_headers(),
-                br#"{"hidden_models":["x"]}"#,
-                Some(&member),
-                "r-post-member",
-            )
-            .await
-            .unwrap(),
-        )
-        .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
-
-        let (st, member_cfg) = read_json_resp(
-            handle(
-                &routes,
-                &Method::GET,
-                "/api/v4/server-config",
-                None,
-                &HeaderMap::new(),
-                b"",
-                Some(&member),
-                "r-get-member",
-            )
-            .await
-            .unwrap(),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        let d = &member_cfg["data"];
-        assert!(d["server_info"].get("Config Path").is_none());
-        assert_eq!(d["mt_provider"]["api_key"], "");
-        assert_eq!(d["feishu"]["app_id"], "");
-        assert_eq!(d["network"]["proxy_pool"], json!([]));
-        assert_eq!(d["search"]["skip_domains"], json!([]));
-        assert_eq!(d["search"]["gateway"]["endpoint"], "");
-        assert_eq!(d["presets"]["opus"], "gpt-6");
-
-        let (st, admin_cfg) = read_json_resp(
-            handle(
-                &routes,
-                &Method::GET,
-                "/api/v4/server-config",
-                None,
-                &HeaderMap::new(),
-                b"",
-                Some(&admin),
-                "r-get-admin",
-            )
-            .await
-            .unwrap(),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert!(admin_cfg["data"]["server_info"]["Config Path"].is_string());
-        assert_eq!(admin_cfg["data"]["mt_provider"]["api_key"], "mt_secret_key");
-        assert_eq!(admin_cfg["data"]["feishu"]["app_id_masked"], "***9999");
-        assert_eq!(
-            admin_cfg["data"]["network"]["proxy_pool"][0]["url"],
-            "http://127.0.0.1:17890"
-        );
-    }
-
-    #[tokio::test]
-    async fn proxy_test_blocks_ssrf_invalid_inputs_and_returns_closed_error_codes() {
-        assert!(probe_target_is_public_https("https://api.openai.com/"));
-        assert!(!probe_target_is_public_https("http://api.openai.com/"));
-        assert!(!probe_target_is_public_https("https://127.0.0.1/"));
-        assert!(!probe_target_is_public_https(
-            "https://169.254.169.254/latest/meta-data/"
-        ));
-        assert!(!probe_target_is_public_https(
-            "https://metadata.google.internal/"
-        ));
-        assert!(!probe_target_is_public_https(
-            "https://user:pass@api.openai.com/"
-        ));
-
-        let tmp = tempfile::tempdir().unwrap();
-        let private_routes = routes_with_mode(tmp.path(), AuthMode::Private);
-        let multi_routes = routes_with_mode(tmp.path(), AuthMode::MultiUser);
-        let member = principal(&["chat"], None);
-        let admin = principal(&["admin"], None);
-        let tenant_admin = principal(&["admin"], Some("tenant-a"));
-        let hdrs = json_headers();
-
-        // Non-admin -> 403
-        let (st, _) = read_json_resp(
-            handle(
-                &private_routes,
-                &Method::POST,
-                "/api/v4/network/proxy-test",
-                None,
-                &hdrs,
-                br#"{"url":"http://127.0.0.1:17890"}"#,
-                Some(&member),
-                "r-member",
-            )
-            .await
-            .unwrap(),
-        )
-        .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
-
-        // Caller-supplied `target`, invalid schemes, path/query, port 0, and blocked SSRF hosts -> 400
-        for (label, routes, actor, payload) in [
-            (
-                "unknown target field",
-                &private_routes,
-                &admin,
-                r#"{"url":"http://127.0.0.1:17890","target":"http://169.254.169.254/"}"#,
-            ),
-            (
-                "file scheme",
-                &private_routes,
-                &admin,
-                r#"{"url":"file:///etc/passwd"}"#,
-            ),
-            (
-                "gopher scheme",
-                &private_routes,
-                &admin,
-                r#"{"url":"gopher://127.0.0.1:70"}"#,
-            ),
-            (
-                "path in proxy",
-                &private_routes,
-                &admin,
-                r#"{"url":"http://127.0.0.1:17890/admin"}"#,
-            ),
-            (
-                "query in proxy",
-                &private_routes,
-                &admin,
-                r#"{"url":"http://127.0.0.1:17890?a=1"}"#,
-            ),
-            (
-                "port zero",
-                &private_routes,
-                &admin,
-                r#"{"url":"http://127.0.0.1:0"}"#,
-            ),
-            (
-                "imds ipv4",
-                &private_routes,
-                &admin,
-                r#"{"url":"http://169.254.169.254:80"}"#,
-            ),
-            (
-                "imds mapped ipv6",
-                &private_routes,
-                &admin,
-                r#"{"url":"http://[::ffff:169.254.169.254]:80"}"#,
-            ),
-            (
-                "rfc1918 10/8",
-                &private_routes,
-                &admin,
-                r#"{"url":"http://10.0.0.1:8080"}"#,
-            ),
-            (
-                "rfc1918 192.168",
-                &private_routes,
-                &admin,
-                r#"{"url":"http://192.168.1.1:8080"}"#,
-            ),
-            (
-                "unspecified",
-                &private_routes,
-                &admin,
-                r#"{"url":"http://0.0.0.0:8080"}"#,
-            ),
-            (
-                "internal suffix",
-                &private_routes,
-                &admin,
-                r#"{"url":"http://metadata.google.internal:80"}"#,
-            ),
-            (
-                "tenant loopback",
-                &private_routes,
-                &tenant_admin,
-                r#"{"url":"http://127.0.0.1:17890"}"#,
-            ),
-            (
-                "multi-user loopback",
-                &multi_routes,
-                &admin,
-                r#"{"url":"http://127.0.0.1:17890"}"#,
-            ),
-        ] {
-            let (st, body) = read_json_resp(
-                handle(
-                    routes,
-                    &Method::POST,
-                    "/api/v4/network/proxy-test",
-                    None,
-                    &hdrs,
-                    payload.as_bytes(),
-                    Some(actor),
-                    "r-bad",
-                )
-                .await
-                .unwrap(),
-            )
-            .await;
-            assert_eq!(st, StatusCode::BAD_REQUEST, "{label}: {body}");
-        }
-
-        // Personal admin targeting a closed loopback port passes SSRF validation,
-        // redacts embedded proxy credentials, and returns closed error codes (no raw OS/reqwest text).
-        let listener = tokio::net::TcpSocket::new_v4().unwrap();
-        listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let closed_port = listener.local_addr().unwrap().port();
-        let body_str = format!(
-            r#"{{"url":"http://alice:super-secret-pw@127.0.0.1:{closed_port}","scope":"global"}}"#
-        );
-        let (st, resp_body) = read_json_resp(
-            handle(
-                &private_routes,
-                &Method::POST,
-                "/api/v4/network/proxy-test",
-                None,
-                &hdrs,
-                body_str.as_bytes(),
-                Some(&admin),
-                "r-closed",
-            )
-            .await
-            .unwrap(),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "{resp_body}");
-        assert_eq!(resp_body["data"]["any_ok"], false);
-        let row = &resp_body["data"]["results"][0];
-        assert_eq!(row["proxy"], format!("http://127.0.0.1:{closed_port}"));
-        assert_eq!(row["verdict"], "network_error");
-        let err_code = row["error_code"].as_str().unwrap_or("");
-        assert!(
-            matches!(
-                err_code,
-                "connect_failed" | "request_failed" | "network_error"
-            ),
-            "unexpected error_code: {err_code}"
-        );
-        let raw_text = resp_body.to_string();
-        assert!(
-            !raw_text.contains("super-secret-pw"),
-            "proxy password leaked"
-        );
-        assert!(
-            !raw_text.contains("Connection refused"),
-            "raw OS error leaked: {raw_text}"
-        );
-        assert!(
-            !raw_text.contains("tcp connect error"),
-            "raw reqwest error leaked: {raw_text}"
-        );
-        assert!(
-            !raw_text.contains("error sending request"),
-            "raw reqwest error leaked: {raw_text}"
-        );
-    }
-
-    struct RecordingRoutingStore {
-        calls: std::sync::Mutex<Vec<(i64, String)>>,
-        row: Value,
-        fail: bool,
-    }
-
-    impl ApiStoragePort for RecordingRoutingStore {
-        fn query(
-            &self,
-            operation: &str,
-            payload: &Map<String, Value>,
-        ) -> Result<Value, RouteStorageError> {
-            if operation == "model_routing.get" {
-                let owner = payload
-                    .get("owner_user_id")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                let tenant = payload
-                    .get("tenant_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                self.calls.lock().unwrap().push((owner, tenant.clone()));
-                if self.fail {
-                    return Err(RouteStorageError::new(
-                        "database_unavailable",
-                        "boom",
-                        true,
-                        None,
-                        None,
-                    ));
-                }
-                return Ok(self.row.clone());
-            }
-            Ok(Value::Null)
-        }
-
-        fn command(
-            &self,
-            _: &str,
-            _: &Map<String, Value>,
-            _: Option<&str>,
-        ) -> Result<Value, RouteStorageError> {
-            Ok(json!({}))
-        }
-    }
-
-    fn routes_with_store(
-        dir: &std::path::Path,
-        mode: AuthMode,
-        store: Arc<dyn ApiStoragePort>,
-    ) -> Arc<NativeRoutes> {
-        NativeRoutes::with_store(store)
-            .with_data_dir(dir)
-            .with_auth_mode_provider(Arc::new(move || AuthModeState {
-                mode,
-                since: 0.0,
-                set_by: "test".into(),
-                source: "test",
-            }))
-    }
-
-    #[tokio::test]
-    async fn server_config_get_is_private_no_store_without_etag_or_gzip() {
-        let tmp = tempfile::tempdir().unwrap();
-        let routes = routes_with_mode(tmp.path(), AuthMode::Private);
-        std::fs::create_dir_all(routes.config_dir()).unwrap();
-        std::fs::write(
-            routes.config_dir().join("server_config.json"),
-            serde_json::to_vec(&json!({
-                "mt_provider": {
-                    "provider": "niutrans",
-                    "api_key": "mt_live_secret",
-                    "api_url": "https://mt.example",
-                    "enabled": true,
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let admin = principal(&["admin"], None);
-        let member = principal(&["chat"], None);
-        let mut req_headers = HeaderMap::new();
-        req_headers.insert(http::header::ACCEPT_ENCODING, "gzip".parse().unwrap());
-        req_headers.insert(
-            http::header::IF_NONE_MATCH,
-            "W/\"anything\"".parse().unwrap(),
-        );
-
-        for (label, actor) in [("admin", &admin), ("member", &member)] {
-            let resp = handle(
-                &routes,
-                &Method::GET,
-                "/api/v4/server-config",
-                None,
-                &req_headers,
-                b"",
-                Some(actor),
-                "r-cache",
-            )
-            .await
-            .unwrap();
-            assert_eq!(resp.status(), StatusCode::OK, "{label}");
-            assert_eq!(
-                resp.headers()
-                    .get(http::header::CACHE_CONTROL)
-                    .and_then(|v| v.to_str().ok()),
-                Some("private, no-store"),
-                "{label}"
-            );
-            assert!(resp.headers().get(http::header::ETAG).is_none(), "{label}");
-            assert!(
-                resp.headers().get(http::header::CONTENT_ENCODING).is_none(),
-                "{label}"
-            );
-            let (_, body) = read_json_resp(resp).await;
-            if label == "admin" {
-                assert_eq!(body["data"]["mt_provider"]["api_key"], "mt_live_secret");
-            } else {
-                assert_eq!(body["data"]["mt_provider"]["api_key"], "");
-            }
-        }
-
-        let head = handle(
-            &routes,
-            &Method::HEAD,
-            "/api/v4/server-config",
-            None,
-            &req_headers,
-            b"",
-            Some(&admin),
-            "r-head",
-        )
-        .await
-        .unwrap();
-        assert_eq!(head.status(), StatusCode::OK);
-        assert_eq!(
-            head.headers()
-                .get(http::header::CACHE_CONTROL)
-                .and_then(|v| v.to_str().ok()),
-            Some("private, no-store")
-        );
-        assert!(head.headers().get(http::header::ETAG).is_none());
-    }
-
-    #[tokio::test]
-    async fn server_config_passes_tenant_id_and_queries_model_routing_once() {
-        let bound = tofu_oauth::accounts::accounts_bind_local_cli(
-            &[],
-            "antigravity",
-            "test-ag-subject",
-            4_102_444_800.0,
-        )
-        .unwrap();
-        let row = json!({
-            "revision": 1,
-            "document": {
-                "offerings": [{
-                    "provider_id": "acme",
-                    "model": {"creator_id": "acme", "model_id": "alpha"},
-                    "context_window": 128_000,
-                    "enabled": true,
-                }],
-                "subscription_accounts": bound["rows"],
-            }
-        });
-
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(RecordingRoutingStore {
-            calls: std::sync::Mutex::new(Vec::new()),
-            row: row.clone(),
-            fail: false,
-        });
-        let routes = routes_with_store(tmp.path(), AuthMode::Private, store.clone());
-
-        // Tenant-scoped admin must forward its tenant_id (never "") and query once.
-        let tenant_admin = principal(&["admin"], Some("tenant-alpha"));
-        let (st, body) = read_json_resp(
-            handle(
-                &routes,
-                &Method::GET,
-                "/api/v4/server-config",
-                None,
-                &HeaderMap::new(),
-                b"",
-                Some(&tenant_admin),
-                "r-tenant",
-            )
-            .await
-            .unwrap(),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(
-            *store.calls.lock().unwrap(),
-            vec![(1, "tenant-alpha".to_owned())]
-        );
-        assert_eq!(body["data"]["context"]["per_model"]["alpha"], 128_000);
-        assert_eq!(body["data"]["context"]["per_model"]["acme::alpha"], 128_000);
-
-        // Personal admin (where supports_antigravity is true on unix) must still query only once
-        // while projecting the verified Antigravity runtime from the same read.
-        store.calls.lock().unwrap().clear();
-        let personal_admin = principal(&["admin"], None);
-        let (st, body) = read_json_resp(
-            handle(
-                &routes,
-                &Method::GET,
-                "/api/v4/server-config",
-                None,
-                &HeaderMap::new(),
-                b"",
-                Some(&personal_admin),
-                "r-personal",
-            )
-            .await
-            .unwrap(),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(*store.calls.lock().unwrap(), vec![(1, String::new())]);
-        #[cfg(unix)]
-        assert!(body["data"]["external_runtimes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["subscription"] == "antigravity" && item["connected"] == true));
-
-        // Even when model_routing.get errors, server-config must not issue a second query.
-        let err_store = Arc::new(RecordingRoutingStore {
-            calls: std::sync::Mutex::new(Vec::new()),
-            row,
-            fail: true,
-        });
-        let err_routes = routes_with_store(tmp.path(), AuthMode::Private, err_store.clone());
-        let (st, body) = read_json_resp(
-            handle(
-                &err_routes,
-                &Method::GET,
-                "/api/v4/server-config",
-                None,
-                &HeaderMap::new(),
-                b"",
-                Some(&personal_admin),
-                "r-err",
-            )
-            .await
-            .unwrap(),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(err_store.calls.lock().unwrap().len(), 1);
-        assert_eq!(body["data"]["context"]["per_model"], json!({}));
-
-        // Passing a preloaded routing row avoids issuing any model_routing.get query.
-        store.calls.lock().unwrap().clear();
-        let (st, pre_body) = read_json_resp(
-            handle_get_with_model_routing(
-                &routes,
-                &Method::GET,
-                "/api/v4/server-config",
-                Some(&personal_admin),
-                "r-preloaded",
-                Some(&store.row),
-            )
-            .await
-            .unwrap(),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert!(store.calls.lock().unwrap().is_empty());
-        assert_eq!(pre_body["data"]["context"]["per_model"]["alpha"], 128_000);
-    }
-
-    #[tokio::test]
-    async fn server_config_omits_python_and_exposes_read_only_sandbox_posture() {
-        let tmp = tempfile::tempdir().unwrap();
-        let routes = routes_with_mode(tmp.path(), AuthMode::Private);
-        let admin = AuthContext {
-            key_id: "k-admin".into(),
-            name: "admin".into(),
-            scopes: ["admin".to_owned()].into_iter().collect(),
-            rate_limit_rpm: 0,
-            rate_limit_tpd: 0,
-            via_open_mode: false,
-            owner_user_id: Some(1),
-            account_user_id: String::new(),
-            tenant_id: None,
-        };
-        let member = AuthContext {
-            scopes: ["chat".to_owned()].into_iter().collect(),
-            ..admin.clone()
-        };
-
-        for actor in [&admin, &member] {
-            let (st, body) = read_json_resp(
-                handle(
-                    &routes,
-                    &Method::GET,
-                    "/api/v4/server-config",
-                    None,
-                    &HeaderMap::new(),
-                    b"",
-                    Some(actor),
-                    "r-sandbox",
-                )
-                .await
-                .unwrap(),
-            )
-            .await;
-            assert_eq!(st, StatusCode::OK);
-            assert!(
-                body["data"]["server_info"].get("Python").is_none(),
-                "stale Python version must not appear in server_info"
-            );
-            let sandbox = &body["data"]["sandbox"];
-            assert_eq!(sandbox["mode"], json!("workspace"));
-            assert!(matches!(
-                sandbox["mechanism"].as_str(),
-                Some("landlock" | "seatbelt" | "static_guards")
-            ));
-            assert!(sandbox["available"].is_boolean());
-            assert_eq!(sandbox["read_only"], json!(true));
-        }
-    }
-}
+#[path = "server_config_tests.rs"]
+mod tests;

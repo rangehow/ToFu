@@ -340,8 +340,9 @@ fn drain_pulses_with<Publish, Log>(
         // deltas across every pulse in the batch so no file edit is lost.
         let mut last = first_tool;
         let mut total_delta = first_delta;
+        let mut reconnect_attempt: u32 = 0;
         loop {
-            if fence.wait_until_ready() == FenceDecision::Draining {
+            if fence.wait_until_ready_or_probe(reconnect_attempt) == FenceDecision::Draining {
                 return;
             }
             // Drain any additional pulses that arrived before or while parked
@@ -358,14 +359,18 @@ fn drain_pulses_with<Publish, Log>(
                 Err(PulseError::Storage { code, message }) => {
                     match fence.report_transient_failure(&code, &message) {
                         Some(TransientFailureAction::LogOnceAndWait { generation }) => {
+                            reconnect_attempt = reconnect_attempt.saturating_add(1);
                             log(&format!(
                                 "tofu-server execution_host: storage unavailable during DAG lease pulse \
                                  (reconnect window {generation}); suspending until ready: {message}"
                             ));
                         }
-                        Some(TransientFailureAction::WaitSilently { .. }) => {}
+                        Some(TransientFailureAction::WaitSilently { .. }) => {
+                            reconnect_attempt = reconnect_attempt.saturating_add(1);
+                        }
                         Some(TransientFailureAction::Draining) => return,
                         None => {
+                            fence.release_reconnect_probe();
                             log(&format!(
                                 "tofu-server execution_host: DAG lease pulse failed: {message}"
                             ));
@@ -374,6 +379,7 @@ fn drain_pulses_with<Publish, Log>(
                     }
                 }
                 Err(PulseError::Other(message)) => {
+                    fence.release_reconnect_probe();
                     log(&format!(
                         "tofu-server execution_host: DAG lease pulse failed: {message}"
                     ));

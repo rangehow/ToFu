@@ -36,12 +36,20 @@ Entry points:
   live runtime undo store. Never delete it during cache cleanup.
 - A rejected command/landing names its cause and leaves the workspace and
   durable rows unchanged.
-- `land`/`recover-landing` first verify the running binary against the target
-  checkout: a `tool-stale` refusal means the binary predates a landing fix, so
-  rebuild it (`cargo build --locked --release -p tofu-project --bin
-  tofu-project-cli`) instead of retrying. A new landing fix declares its
-  behavior marker as `// landing-fix: <commit> <literal>` beside the code that
-  emits the literal (see `src/landing_source_pin.rs`).
+- `land`/`recover-landing` first verify the running binary carries every
+  declared `// landing-fix: <commit> <literal>` marker in `packages/tofu-project/src/`
+  (caching per-literal binary scan counts once per process and excluding
+  workspace `Cargo.toml`/`Cargo.lock` so unrelated edits never falsely wedge
+  in-process `tofu-engine` or CLI landings). A `tool-stale` refusal names the
+  missing fix; rebuild with `cargo build --locked --release -p tofu-project --bin
+  tofu-project-cli`.
+- `publication::land` / `tofu-project-cli land` is a fast, serialized atomic
+  merge primitive by default (heavy `tofu.delivery.json` `verifyCmd` is opt-in
+  via `--verify` / `LandOptions { verify: true, .. }`, serialized under
+  `tofu-landing-verify.lock` with pre-verify staged-change checks). Runtime
+  callers (`review_project_work`, Swarm, DAG) land directly through
+  `publication::land` without writing to a driverless `tofu-merge-queue.json`
+  or silently diverging onto `refs/heads/tofu/integration/*`.
 
 ## Verification
 

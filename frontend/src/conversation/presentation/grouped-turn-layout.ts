@@ -47,6 +47,7 @@ const ZONE_BY_KIND: Readonly<Record<ConversationBlockKind, TurnLayoutZone>> = {
   'rolled-back': 'process',
   text: 'content',
   compaction: 'content',
+  'session-boundary': 'content',
   'proposed-plan': 'content',
   'file-changes': 'trail',
   'plan-execution': 'trail',

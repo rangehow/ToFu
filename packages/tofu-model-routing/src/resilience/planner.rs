@@ -184,10 +184,34 @@ pub fn plan_next_dispatch(
         };
     }
 
+    // Snapshot live availability and observed quota utilization ONCE before
+    // dominance evaluation and sorting so (a) unavailable routes can never
+    // dominate/suppress healthy fallbacks, and (b) `sort_by` never acquires a
+    // mutex or observes concurrent mutations (Rust 1.85 strict weak ordering).
+    let slot_admissible_health: Vec<bool> = candidates
+        .iter()
+        .map(|c| {
+            authority
+                .evaluate_route(
+                    tenant_id,
+                    owner_user_id,
+                    &c.route,
+                    current_routing_revision,
+                    now_ms,
+                )
+                .is_admissible()
+        })
+        .collect();
+    let slot_used_keys: Vec<u64> = candidates
+        .iter()
+        .map(|c| observed_used_sort_key(authority, tenant_id, owner_user_id, c))
+        .collect();
+
     // Precompute exact zero-hyperparameter lineage-supersession and Pareto
-    // dominance flags across admissible non-primary standard slots so legacy
-    // models (e.g. `gemini-3.5-flash`) never outrank newer same-lineage
-    // upgrades (`gemini-3.8-flash`) or strictly stronger cheaper peers.
+    // dominance flags across currently-available non-primary standard slots so
+    // legacy models (e.g. `gemini-3.5-flash`) never outrank newer same-lineage
+    // upgrades (`gemini-3.8-flash`) or strictly stronger cheaper peers, while
+    // unavailable/cooling routes never suppress healthy fallbacks.
     let slot_lineages: Vec<Option<crate::capability_rank::ModelLineageKey>> = candidates
         .iter()
         .map(|c| crate::capability_rank::parse_model_lineage("", &c.route.logical_model_id))
@@ -199,11 +223,11 @@ pub fn plan_next_dispatch(
     let mut slot_superseded_or_dominated = vec![false; candidates.len()];
     for &ia in &admissible_indices {
         let a = &candidates[ia];
-        if a.is_primary_model {
+        if a.is_primary_model || !slot_admissible_health[ia] {
             continue;
         }
         for &ib in &admissible_indices {
-            if ia == ib {
+            if ia == ib || !slot_admissible_health[ib] {
                 continue;
             }
             let b = &candidates[ib];
@@ -262,8 +286,8 @@ pub fn plan_next_dispatch(
             if stick_a != stick_b {
                 return stick_b.cmp(&stick_a);
             }
-            let used_a = observed_used_sort_key(authority, tenant_id, owner_user_id, a);
-            let used_b = observed_used_sort_key(authority, tenant_id, owner_user_id, b);
+            let used_a = slot_used_keys[ia];
+            let used_b = slot_used_keys[ib];
             if used_a != used_b {
                 return used_a.cmp(&used_b);
             }

@@ -9874,7 +9874,13 @@ fn exercise_automation_task_start(sqlite: bool) {
         "requestId":"publish-show-start","expectedRevision":0,"definition":{
             "schemaVersion":1,"id":"show-start","name":"Show actual start time","enabled":true,
             "trigger":{"kind":"event","event":"task.started","scope":"human"},
-            "steps":[{"id":"show","action":"task.show_time","after":[],"arguments":{"timezone":"UTC"}}],
+            "steps":[
+                {"id":"show","action":"task.show_time","after":[],"arguments":{"timezone":"UTC"}},
+                {"id":"verifyZone","action":"condition.evaluate","after":["show"],"arguments":{
+                    "input":{"$source":{"from":"steps/show","pointer":"/timezone"}},
+                    "condition":{"source":{"from":"event","pointer":""},"operator":"eq","value":"UTC"}
+                }}
+            ],
             "policy":{"maxRuntimeSeconds":120,"maxModelTokens":0,"overlap":"serialize",
                 "permissionMode":"auto","maxStepAttempts":1},
         }
@@ -9987,6 +9993,8 @@ fn exercise_automation_task_start(sqlite: bool) {
     });
     assert_eq!(run["status"], "succeeded");
     assert_eq!(run["trigger"]["evidence"]["turnId"], turn);
+    assert_eq!(run["steps"]["verifyZone"]["output"], json!({"passed":true}));
+    assert_eq!(run["steps"]["verifyZone"]["attempts"], 1);
     assert_eq!(
         app.request("GET", &format!("{late_definition}/runs"), token, None, 200)["data"]["items"],
         json!([])

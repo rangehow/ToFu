@@ -109,6 +109,7 @@ use dispatch_dag::{
     claims_dispatch_dag_mutation, handle_dispatch_dag_endpoints, DAG_ADMISSION_PATH,
     DAG_VERIFICATION_PATH, LIFECYCLE_PATH,
 };
+pub(in crate::routes) use history_and_continuity::read_progress_head;
 pub(super) use history_and_continuity::{coordinator_progress_summary, read_progress_heads_batch};
 use history_and_continuity::{
     dispatch_project_key, handle_coordination_assignments, handle_coordination_batches,

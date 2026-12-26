@@ -1039,12 +1039,41 @@ impl HealthTable {
         credential_id: &str,
         subscription_account_id: &str,
     ) {
+        self.record_success_with_model(
+            provider_id,
+            "",
+            deployment_id,
+            connection_id,
+            credential_id,
+            subscription_account_id,
+        );
+    }
+
+    pub fn record_success_with_model(
+        &mut self,
+        provider_id: &str,
+        logical_model_id: &str,
+        deployment_id: &str,
+        connection_id: &str,
+        credential_id: &str,
+        subscription_account_id: &str,
+    ) {
         let mut targets = vec![
             HealthTarget::new("deployment", deployment_id, ""),
             HealthTarget::new("connection", connection_id, ""),
             HealthTarget::new("credential", credential_id, ""),
             HealthTarget::new("credential_deployment", credential_id, deployment_id),
         ];
+        if !provider_id.is_empty() {
+            targets.push(HealthTarget::new("external_runtime", provider_id, ""));
+        }
+        if !provider_id.is_empty() && !logical_model_id.is_empty() {
+            targets.push(HealthTarget::new(
+                "provider_model",
+                logical_model_id,
+                provider_id,
+            ));
+        }
         if !subscription_account_id.is_empty() {
             targets.push(HealthTarget::new(
                 "subscription_account",
@@ -1071,12 +1100,44 @@ impl HealthTable {
         subscription_account_id: &str,
         now: f64,
     ) -> (bool, f64, Vec<String>) {
+        self.candidate_state_with_model(
+            provider_id,
+            "",
+            deployment_id,
+            connection_id,
+            credential_id,
+            subscription_account_id,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn candidate_state_with_model(
+        &mut self,
+        provider_id: &str,
+        logical_model_id: &str,
+        deployment_id: &str,
+        connection_id: &str,
+        credential_id: &str,
+        subscription_account_id: &str,
+        now: f64,
+    ) -> (bool, f64, Vec<String>) {
         let mut targets = vec![
             HealthTarget::new("deployment", deployment_id, ""),
             HealthTarget::new("connection", connection_id, ""),
             HealthTarget::new("credential", credential_id, ""),
             HealthTarget::new("credential_deployment", credential_id, deployment_id),
         ];
+        if !provider_id.is_empty() {
+            targets.push(HealthTarget::new("external_runtime", provider_id, ""));
+        }
+        if !provider_id.is_empty() && !logical_model_id.is_empty() {
+            targets.push(HealthTarget::new(
+                "provider_model",
+                logical_model_id,
+                provider_id,
+            ));
+        }
         if !subscription_account_id.is_empty() {
             targets.push(HealthTarget::new(
                 "subscription_account",

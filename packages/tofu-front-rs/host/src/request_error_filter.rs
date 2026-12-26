@@ -334,6 +334,7 @@ mod tests {
             ),
             None,
             None,
+            None,
             "rid-probe",
             &Method::GET,
             "/api/v4/server-config",
@@ -358,6 +359,7 @@ mod tests {
             ),
             None,
             None,
+            None,
             "rid-real",
             &Method::GET,
             "/api/v4/server-config",
@@ -373,6 +375,7 @@ mod tests {
 
         let probe_404 = crate::finalize_response(
             crate::not_found_response(&Method::GET, "/api/v4/server-config", "rid-404"),
+            None,
             None,
             None,
             "rid-404",

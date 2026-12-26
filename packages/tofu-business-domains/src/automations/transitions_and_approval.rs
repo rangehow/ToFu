@@ -860,13 +860,25 @@ pub fn bind_fence_op(payload: &Value) -> RpcResult<Value> {
         .and_then(Value::as_object_mut)
         .ok_or_else(|| RpcError::value_error("run.steps object required"))?;
     for (step_id, state) in steps_mut.iter_mut() {
-        if state["status"].as_str() == Some("dispatching") && !same_fence {
+        let interrupted = state["status"] == "dispatching";
+        let stranded = run_status == "cancelling" && state["status"] == "reconciliation_required";
+        if !same_fence && (interrupted || stranded) {
             let act_name = step_actions.get(step_id).ok_or_else(|| {
                 RpcError::value_error(format!("snapshot missing step definition for {step_id}"))
             })?;
-            let recovery = actions[act_name]["recovery"].as_str().unwrap_or("");
-            let next_st = if recovery == "replay" && run_status != "cancelling" {
-                "pending"
+            // Only a validated, identity-bound read can be abandoned without
+            // external evidence. A replay flag alone cannot authorize a write.
+            let action = &actions[act_name];
+            let replay = action["id"] == *act_name
+                && action["recovery"] == "replay"
+                && matches!(action["effect"].as_str(), Some("read" | "presentation"))
+                && validate_action_contract_doc(action).is_ok();
+            let next_st = if replay {
+                if run_status == "cancelling" {
+                    "cancelled"
+                } else {
+                    "pending"
+                }
             } else {
                 "reconciliation_required"
             };
@@ -879,7 +891,11 @@ pub fn bind_fence_op(payload: &Value) -> RpcResult<Value> {
             }
         }
     }
-    result.insert("status".to_owned(), Value::String(run_status));
+    if !same_fence && run_status == "cancelling" {
+        settle_cancellation_in_place(&mut result, now)?;
+    } else {
+        result.insert("status".to_owned(), Value::String(run_status));
+    }
     Ok(Value::Object(result))
 }
 

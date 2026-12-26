@@ -139,14 +139,7 @@ impl PushFrontDoor {
         if owner <= 0 {
             return empty(StatusCode::UNAUTHORIZED);
         }
-        let subprotocol = request
-            .headers()
-            .get_all(SEC_WEBSOCKET_PROTOCOL)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(','))
-            .any(|value| value.trim() == "tofu.push.v1")
-            .then(|| "tofu.push.v1".to_owned());
+        let subprotocol = socket::select_push_subprotocol(request.headers());
         let client = Arc::new(client::PushClient::new(
             owner.to_string(),
             request_id,
@@ -214,7 +207,7 @@ impl PushFrontDoor {
                     // The client vanished during the upgrade: release the
                     // registration exactly as a closed socket would.
                     admitted.client.disconnect();
-                    let _ = hub.unregister(admitted.id);
+                    hub.unregister_local(admitted.id);
                 }
             }
         });

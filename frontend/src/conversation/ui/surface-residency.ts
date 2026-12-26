@@ -224,6 +224,12 @@ export function createSurfaceResidency(ports: SurfaceResidencyPorts) {
   ): number | null => {
     const history = lane.history;
     if (!history?.hasMore || history.nextBeforeOrdinal === null) return null;
+    // Never auto-pull archived turns across an explicit session_boundary divider
+    // during passive scrolling; the reader triggers earlier history explicitly
+    // via the divider's "View earlier history" button.
+    const startsAtSessionBoundary = lane.turns[0]?.kind === 'session_boundary'
+      || lane.turns[0]?.blocks.some((b) => b.kind === 'session-boundary');
+    if (startsAtSessionBoundary) return null;
     const flight = historyFlights.get(laneId);
     const failed = flight?.state === 'failed';
     if (flight && !(failed && measure.readerEvent)) return null;
@@ -407,8 +413,11 @@ export function createSurfaceResidency(ports: SurfaceResidencyPorts) {
       // Turn at all must not page its whole history unasked.
       const opening = lane.history;
       const firstBox = windowState.start === 0 ? boxOf(nodes[0]) : null;
+      const startsAtSessionBoundary = lane.turns[0]?.kind === 'session_boundary'
+        || lane.turns[0]?.blocks.some((b) => b.kind === 'session-boundary');
       if (firstBox && firstBox.bottom > -viewportHeight
           && opening?.hasMore && opening.nextBeforeOrdinal !== null
+          && !startsAtSessionBoundary
           && !historyFlights.has(laneId) && !lane.turns.some(turn => turn.role === 'user')) {
         prefetch.push([laneId, opening.nextBeforeOrdinal]);
       }

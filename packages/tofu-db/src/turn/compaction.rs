@@ -27,7 +27,7 @@ use super::keys_and_indexes::{
     encode_lane_state, encode_updated_index_value, global_identity_claim_key, invalid_data,
     invalid_input, lane_compaction_index_key, lane_count_of, lane_state_key, not_found,
     put_lane_compaction_index, read_lane_state, scan_lane_compaction_metadata,
-    store_changed_lane_turn, turn_key, turn_logical_key, updated_index_key,
+    store_changed_lane_turn, store_sync_event, turn_key, turn_logical_key, updated_index_key,
     validate_lane_compaction_metadata_target, LaneState, DOCUMENT_IDENTITY, MAX_DELETE_ROWS,
 };
 use super::metadata_summary;
@@ -36,7 +36,42 @@ use super::mutations::{
     stage_projection_update, store_activity_sync_event,
 };
 use super::projection::{encode_response, materialize_turn, public_turn, ProjectionUpdateMode};
-use super::{CompactRequest, ProjectionUpdateRequest};
+use super::{AppendSettledRequest, CompactRequest, ProjectionUpdateRequest};
+
+pub(super) fn record_settled_turn_sync(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: &AppendSettledRequest,
+    turn_bytes: &[u8],
+    attempt: Option<&Value>,
+    revision: u64,
+) -> io::Result<()> {
+    if request.kind == "session_boundary" && request.lane_id == "main" {
+        reset_main_ledger_frame_if_present(
+            database,
+            transaction,
+            &request.conversation_id,
+            request.committed_at_ms,
+        )?;
+        store_activity_sync_event(
+            database,
+            transaction,
+            &request.conversation_id,
+            &request.turn_id,
+            revision,
+            request.committed_at_ms,
+        )
+    } else {
+        store_sync_event(
+            database,
+            transaction,
+            request,
+            turn_bytes,
+            attempt,
+            revision,
+        )
+    }
+}
 
 pub(crate) fn compact(
     database: &AuthorityDatabase,

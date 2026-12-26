@@ -148,7 +148,7 @@ fn settle(
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn execute(
     storage: Option<&(Arc<StorageV2Client>, PathBuf)>,
     owner: i64,

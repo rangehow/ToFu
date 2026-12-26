@@ -108,7 +108,13 @@ fn atomic_write_text_with_tmp(
             file.sync_all().map_err(|e| e.to_string())?;
         }
         drop(file);
-        fs::rename(tmp_path, path).map_err(|e| e.to_string())
+        fs::rename(tmp_path, path).map_err(|e| e.to_string())?;
+        if fsync {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = tofu_bytes_util::fs_safe::sync_parent_dir(parent);
+            }
+        }
+        Ok(())
     })();
 
     if write_res.is_err() {

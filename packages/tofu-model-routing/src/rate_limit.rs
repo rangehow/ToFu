@@ -399,15 +399,24 @@ where
             }
         }
     }
+    // Transient per-minute RPM/TPM headers (`x-ratelimit-remaining-requests: 0`
+    // or `x-ratelimit-remaining-tokens: 0`) reflect short burst pacing, NOT
+    // durable rolling-plan quota exhaustion: keep their reset times for burst
+    // `retry_after_at_ms` without falsely marking the credential `QuotaExhausted`
+    // on HTTP 200 responses.
+    let mut burst_reset_ms: Option<u64> = None;
     if req_remaining == Some(0) {
         if let Some(reset_ms) = req_reset_ms {
-            exhausted_reset = Some(exhausted_reset.map_or(reset_ms, |p| p.max(reset_ms)));
+            burst_reset_ms = Some(burst_reset_ms.map_or(reset_ms, |p| p.max(reset_ms)));
         }
     }
     if tok_remaining == Some(0) {
         if let Some(reset_ms) = tok_reset_ms {
-            exhausted_reset = Some(exhausted_reset.map_or(reset_ms, |p| p.max(reset_ms)));
+            burst_reset_ms = Some(burst_reset_ms.map_or(reset_ms, |p| p.max(reset_ms)));
         }
+    }
+    if let Some(b_ms) = burst_reset_ms.filter(|&ms| ms > now_ms) {
+        meta.retry_after_at_ms = Some(meta.retry_after_at_ms.map_or(b_ms, |p| p.max(b_ms)));
     }
 
     let primary_window = codex_primary_used

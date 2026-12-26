@@ -331,7 +331,8 @@ pub(super) fn wait_for_handoff_stop(
         let streams_closed = guard.streams_closed;
         drop(guard);
 
-        if !replies.is_empty() || timed_out {
+        let has_stop = !replies.is_empty();
+        if has_stop || timed_out {
             let signalled = signal_verified_process_group_term(pid, &identity);
             for reply in replies {
                 let _ = reply.send(signalled && !timed_out);
@@ -366,17 +367,18 @@ pub(super) fn wait_for_handoff_stop(
                 return reap_child_after_kill(&mut child)
                     .map(|status| (status, timed_out, !timed_out));
             }
-            if timed_out {
+            if timed_out || has_stop {
                 // Even if leader verification failed (e.g. leader already became
                 // a zombie while descendants kept pipes open), the direct Child
                 // is still unreaped and reserves PGID `group` if it owns its
                 // isolated session/process group. SIGKILL lingering descendants
-                // before reaping and preserve `timed_out = true`.
+                // before reaping instead of re-entering an unbounded wait.
                 if unsafe { libc::getsid(group) == group && libc::getpgid(group) == group } {
                     // SAFETY: the direct Child is unreaped and owns PGID `group`.
                     unsafe { libc::kill(-group, libc::SIGKILL) };
                 }
-                return reap_child_after_kill(&mut child).map(|status| (status, true, false));
+                return reap_child_after_kill(&mut child)
+                    .map(|status| (status, timed_out, !timed_out));
             }
             continue;
         }
@@ -432,7 +434,8 @@ pub(super) fn wait_for_handoff_stop(
         let disconnected = guard.stop_disconnected;
         drop(guard);
 
-        if !replies.is_empty() || timed_out {
+        let has_stop = !replies.is_empty();
+        if has_stop || timed_out {
             let signalled = signal_verified_process_group_term(pid, &identity);
             for reply in replies {
                 let _ = reply.send(signalled && !timed_out);
@@ -441,7 +444,7 @@ pub(super) fn wait_for_handoff_stop(
                 return reap_after_sigterm(group, &state, waiter)
                     .map(|status| (status, timed_out, !timed_out));
             }
-            if timed_out {
+            if timed_out || has_stop {
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 return finish_handoff_waiter_bounded(
                     group,
@@ -450,7 +453,7 @@ pub(super) fn wait_for_handoff_stop(
                     waiter,
                     Duration::from_millis(REAP_GRACE_MS),
                 )
-                .map(|status| (status, false, false));
+                .map(|status| (status, timed_out, !timed_out));
             }
             continue;
         }
@@ -691,6 +694,10 @@ impl BackgroundCommandHandle {
                 };
             #[cfg(not(target_os = "linux"))]
             let (status, timed_out, interrupted) = wait(child);
+            // Clear `running` immediately once `child.wait()` / handoff reap
+            // returns — BEFORE draining pipes — so concurrent termination paths
+            // never SIGKILL a recycled PGID after the direct child was reaped.
+            run_flag.store(false, Ordering::SeqCst);
             drop(services);
             let bound_pipes = timed_out
                 || interrupted
@@ -814,12 +821,12 @@ impl BackgroundCommandHandle {
         #[cfg(target_os = "linux")]
         if let Some(handoff_stop) = &self.handoff_stop {
             handoff_stop.request();
-            if handle.task.join().is_none() {
-                eprintln!(
-                    "resident: background command {} reaper thread panicked",
-                    self.command_id
-                );
-            }
+            let join_deadline = Instant::now()
+                + Duration::from_millis(super::super::tools::command::REAP_GRACE_MS * 4);
+            let _ =
+                handle
+                    .task
+                    .join_until(join_deadline, "background_handles", "handoff_terminate");
             return;
         }
         if self.is_running() && self.pid > 0 {

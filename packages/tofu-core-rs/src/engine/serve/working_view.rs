@@ -132,6 +132,9 @@ impl WorkingView {
                 return None;
             }
             before = Some(row["turnId"].as_str()?);
+            if super::session_boundary::is_session_boundary_turn(row) {
+                return None;
+            }
             if tofu_contracts::coordinator_report::is_report_turn(row) {
                 continue;
             }
@@ -257,4 +260,75 @@ fn plain_message(message: &Message) -> bool {
         && message.videos.is_empty()
         && message.tool_calls.is_empty()
         && message.tool_call_id.is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn working_view_declines_when_session_boundary_appears_in_suffix() {
+        let identity = StorageIdentity {
+            owner_user_id: 7,
+            task_id: "task-1".to_owned(),
+            conversation_id: "conv-wv-sb".to_owned(),
+            turn_id: "t-reply".to_owned(),
+            attempt_id: "att-1".to_owned(),
+        };
+        let context = json!({
+            "supported": true,
+            "proofEligible": true,
+            "nextTurnId": null,
+            "covered": 0,
+            "historyProof": { "version": 2, "count": 3, "digest": "a".repeat(64) },
+            "continuation": null,
+            "continuationStatus": "none",
+            "turns": [
+                {
+                    "turnId": "t-0",
+                    "parentTurnId": null,
+                    "status": "completed",
+                    "actor": "human",
+                    "kind": "input",
+                    "projection": { "content": "pre-clear" }
+                },
+                {
+                    "turnId": "sb-1",
+                    "parentTurnId": "t-0",
+                    "status": "completed",
+                    "actor": "assistant",
+                    "kind": "session_boundary",
+                    "projection": {
+                        "content": "",
+                        "sessionBoundary": {
+                            "blockId": "session-boundary",
+                            "epoch": 1,
+                            "mode": "handoff",
+                            "clearedAt": 1000,
+                            "floorOrdinal": 1,
+                            "archivedTurnCount": 1
+                        }
+                    }
+                },
+                {
+                    "turnId": "t-2",
+                    "parentTurnId": "sb-1",
+                    "status": "completed",
+                    "actor": "human",
+                    "kind": "input",
+                    "projection": { "content": "post-clear" }
+                },
+                {
+                    "turnId": "t-reply",
+                    "parentTurnId": "t-2",
+                    "currentAttemptId": "att-1",
+                    "status": "pending",
+                    "actor": "assistant",
+                    "kind": "reply",
+                    "projection": { "content": "" }
+                }
+            ]
+        });
+        assert!(WorkingView::from_context(&context, &identity, "test-model").is_none());
+    }
 }

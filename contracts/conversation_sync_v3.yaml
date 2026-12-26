@@ -1868,6 +1868,60 @@ components:
         reductionPercent: {type: integer, minimum: 0, maximum: 100}
         foldedToolRounds: {type: integer, minimum: 0}
         estimatedPromptTokens: {type: integer, minimum: 0}
+    TurnSessionBoundaryItem:
+      type: object
+      additionalProperties: false
+      required: [title]
+      properties:
+        id: {type: string}
+        title: {type: string}
+        status: {type: string}
+        detail: {type: string}
+    TurnSessionBoundaryHandoff:
+      type: object
+      additionalProperties: false
+      properties:
+        openTasks:
+          type: array
+          items: {$ref: '#/components/schemas/TurnSessionBoundaryItem'}
+        activeWorkers:
+          type: array
+          items: {$ref: '#/components/schemas/TurnSessionBoundaryItem'}
+        openQuestions:
+          type: array
+          items: {$ref: '#/components/schemas/TurnSessionBoundaryItem'}
+        deliverablesCount: {type: integer, minimum: 0}
+        stateBrief: {type: string}
+        recentIntent:
+          type: array
+          items: {type: string}
+    TurnSessionBoundary:
+      type: object
+      additionalProperties: false
+      required: [blockId, epoch, mode, clearedAt, floorOrdinal, archivedTurnCount]
+      properties:
+        blockId: {type: string}
+        epoch: {type: integer, minimum: 1}
+        mode:
+          type: string
+          enum: [handoff, blank]
+        clearedAt: {type: integer, minimum: 0}
+        floorOrdinal: {type: integer, minimum: 0}
+        archivedTurnCount: {type: integer, minimum: 0}
+        summary: {type: string}
+        handoff: {$ref: '#/components/schemas/TurnSessionBoundaryHandoff'}
+    ConversationSessionBoundaryMeta:
+      type: object
+      additionalProperties: false
+      required: [epoch, floorOrdinal, archivedTurnCount, mode]
+      properties:
+        epoch: {type: integer, minimum: 1}
+        floorOrdinal: {type: integer, minimum: 0}
+        archivedTurnCount: {type: integer, minimum: 0}
+        mode:
+          type: string
+          enum: [handoff, blank]
+        boundaryTurnId: {type: string}
     TurnRolledBackEntry:
       type: object
       additionalProperties: false
@@ -2571,6 +2625,7 @@ components:
         origin: {$ref: '#/components/schemas/TurnOrigin'}
         contextSnapshot: {$ref: '#/components/schemas/TurnContextSnapshot'}
         compaction: {$ref: '#/components/schemas/TurnCompaction'}
+        sessionBoundary: {$ref: '#/components/schemas/TurnSessionBoundary'}
         # Rewind history: newest-last entries, present only on turns whose
         # interrupted tail a resume rolled back (continue/checkpoint_resume).
         rolledBack:
@@ -3334,6 +3389,8 @@ components:
             false authorizes the browser to project an empty artifact model.
         turnWindow:
           $ref: '#/components/schemas/ConversationTurnWindow'
+        sessionBoundary:
+          $ref: '#/components/schemas/ConversationSessionBoundaryMeta'
         sharedToolDocuments:
           $ref: '#/components/schemas/SnapshotSharedToolDocuments'
           description: >-

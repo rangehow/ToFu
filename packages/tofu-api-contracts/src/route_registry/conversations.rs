@@ -289,6 +289,11 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .openapi_path("/api/v4/conversations/{conv_id}/compact")
         .describe(&["conversations"], "Compact a conversation's context")
         .handler(CONVERSATIONS_LIFECYCLE_MUTATIONS, "compact_conversation"),
+    v4("POST", "/api/v4/conversations/<conv_id>/clear-session", Require(&["conversations"]))
+        .operation("api_v1_conversations_v4_clear_session_post")
+        .openapi_path("/api/v4/conversations/{conv_id}/clear-session")
+        .describe(&["conversations"], "Clear a conversation view into a fresh session epoch without breaking background continuity")
+        .handler(CONVERSATIONS_LIFECYCLE_MUTATIONS, "clear_session"),
     v4("DELETE", "/api/v4/conversations/<conv_id>/compact/scheduled/<request_id>", Require(&["conversations"]))
         .operation("api_v1_conversations_v4_cancel_scheduled_compaction_23_delete")
         .openapi_path("/api/v4/conversations/{conv_id}/compact/scheduled/{request_id}")

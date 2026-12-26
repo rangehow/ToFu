@@ -685,3 +685,139 @@ fn swarm_lifecycle_transitions_deliver_contracted_swarm_push_frames() {
 
     drop(control);
 }
+
+#[test]
+fn control_tenant_matches_admits_authenticated_personal_session_and_rejects_mismatches() {
+    use std::collections::BTreeSet;
+    use tofu_front_host::auth::AuthContext;
+
+    let make_ctx = |owner: Option<i64>, tenant: Option<&str>, via_open_mode: bool| AuthContext {
+        key_id: "k_test".into(),
+        name: "owner".into(),
+        scopes: BTreeSet::from(["admin".into()]),
+        rate_limit_rpm: 0,
+        rate_limit_tpd: 0,
+        via_open_mode,
+        owner_user_id: owner,
+        account_user_id: String::new(),
+        tenant_id: tenant.map(str::to_owned),
+    };
+
+    // Personal-mode authenticated session (via_open_mode == false, tenant_id == None)
+    // MUST be admitted when owner_user_id matches storage_owner, even when TofuDB binds tenant Some(1).
+    let personal_session = make_ctx(Some(1), None, false);
+    assert!(NativeExecution::control_tenant_matches(
+        &personal_session,
+        Some(1),
+        Some(1),
+        false
+    ));
+    // Foreign owner is still rejected in personal mode.
+    let foreign_owner = make_ctx(Some(2), None, false);
+    assert!(!NativeExecution::control_tenant_matches(
+        &foreign_owner,
+        Some(1),
+        Some(1),
+        false
+    ));
+    // Explicit tenant_id mismatch is ALWAYS rejected even in personal mode.
+    let wrong_tenant = make_ctx(Some(1), Some("99"), false);
+    assert!(!NativeExecution::control_tenant_matches(
+        &wrong_tenant,
+        Some(1),
+        Some(1),
+        false
+    ));
+    // Explicit matching tenant_id is admitted.
+    let exact_tenant = make_ctx(Some(1), Some("1"), false);
+    assert!(NativeExecution::control_tenant_matches(
+        &exact_tenant,
+        Some(1),
+        Some(1),
+        false
+    ));
+    // Multi-tenant mode stays fail-closed when principal.tenant_id is None and storage binds a tenant.
+    assert!(!NativeExecution::control_tenant_matches(
+        &personal_session,
+        Some(1),
+        Some(1),
+        true
+    ));
+    assert!(NativeExecution::control_tenant_matches(
+        &exact_tenant,
+        Some(1),
+        Some(1),
+        true
+    ));
+}
+
+#[test]
+fn remove_task_in_split_process_cancels_active_turn_before_409_and_503s_when_unreachable() {
+    use tofu_core_rs::engine::resident::{
+        ActiveTurnRegistration, ActiveTurnRegistry, CommandControlServer, ResidentControlHandler,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let missing_state_path = tmp.path().join("missing-execution-service.json");
+    let host = Arc::new(NativeExecutionHost::new(Arc::new(RejectingLauncher)));
+    let unreachable_exec =
+        NativeExecution::new(Arc::clone(&host)).with_resident_control(missing_state_path);
+    let err = unreachable_exec
+        .remove_task(7, "task-unreachable-1")
+        .expect_err("unreachable resident must fail with 503");
+    assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // Live resident with an active turn: DELETE cancels it BEFORE returning 409 Conflict.
+    let registry = ActiveTurnRegistry::new();
+    let cancel = CancelToken::new();
+    let _guard = registry
+        .register(ActiveTurnRegistration {
+            owner_user_id: 7,
+            task_id: "conversation-attempt:att-del-1".into(),
+            conversation_id: "conv-del-1".into(),
+            turn_id: "turn-del-1".into(),
+            attempt_id: "att-del-1".into(),
+            status: "running".into(),
+            cancel: cancel.clone(),
+            pid: None,
+        })
+        .unwrap();
+    let handler = ResidentControlHandler::new(Arc::clone(&registry));
+    let server = CommandControlServer::start_with_token(
+        "svc-del-test",
+        "tok-del-test",
+        handler.clone(),
+        Some(Arc::clone(&registry)),
+    )
+    .unwrap();
+    let ep = server.endpoint().clone();
+    handler.bind_endpoint(ep.clone());
+    let state_path = tmp.path().join("execution-service.json");
+    let mut state = json!({
+        "format": "tofu.execution-service/v1",
+        "serviceId": ep.service_id,
+        "state": "ready",
+        "commandControl": ep.to_json(),
+        "pid": std::process::id(),
+    });
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(started) =
+            tofu_core_rs::engine::serve::read_proc_start_ticks(std::process::id())
+        {
+            state["processStartTime"] = json!(started);
+        }
+    }
+    std::fs::write(&state_path, state.to_string()).unwrap();
+
+    let exec = NativeExecution::new(host).with_resident_control(state_path);
+    let err = exec
+        .remove_task(7, "conversation-attempt:att-del-1")
+        .expect_err("active split-process task delete must return 409");
+    assert_eq!(err.status, StatusCode::CONFLICT);
+    assert!(
+        cancel.is_cancelled(),
+        "DELETE /api/v4/tasks/{{id}} must cancel active split-process turn before returning 409"
+    );
+    server.close();
+}

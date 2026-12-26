@@ -854,26 +854,40 @@ pub(super) mod signals {
 
 /// Coordinates waking an in-flight `worker_watch` call without permanently
 /// cancelling subsequent watches (used by `wake` RPC as well as shutdown).
+///
+/// Uses a monotonic wake generation counter plus an explicit shutdown flag
+/// check inside `begin_watch(seen_gen)` so a concurrent `wake()` or
+/// `trigger_shutdown` can never be erased between checking shutdown and
+/// entering `worker_watch`.
 pub(super) struct WatchWake {
     pub(super) current: Mutex<Option<Arc<Cancellation>>>,
-    pub(super) wake_state: Arc<(Mutex<bool>, Condvar)>,
+    pub(super) wake_state: Arc<(Mutex<u64>, Condvar)>,
+    pub(super) shutdown: Arc<AtomicBool>,
 }
 
 impl WatchWake {
-    pub(super) fn new(wake_state: Arc<(Mutex<bool>, Condvar)>) -> Arc<Self> {
+    pub(super) fn new(
+        wake_state: Arc<(Mutex<u64>, Condvar)>,
+        shutdown: Arc<AtomicBool>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             current: Mutex::new(None),
             wake_state,
+            shutdown,
         })
     }
 
-    pub(super) fn begin_watch(&self) -> Arc<Cancellation> {
+    pub(super) fn snapshot_gen(&self) -> u64 {
+        let (lock, _) = &*self.wake_state;
+        *lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn begin_watch(&self, seen_gen: u64) -> Arc<Cancellation> {
         let token = Arc::new(Cancellation::new());
         let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
         let (lock, _) = &*self.wake_state;
-        let mut woken = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if *woken {
-            *woken = false;
+        let gen = *lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutdown.load(Ordering::SeqCst) || gen != seen_gen {
             token.cancel();
         } else {
             *current = Some(Arc::clone(&token));
@@ -892,12 +906,27 @@ impl WatchWake {
         }
         let (lock, cv) = &*self.wake_state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = true;
+        *guard = guard.wrapping_add(1);
         cv.notify_all();
     }
 
-    pub(super) fn reset_sleep_flag(&self) {
-        let (lock, _) = &*self.wake_state;
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    pub(super) fn sleep_unless_woken(&self, seen_gen: u64, duration: Duration) {
+        let (lock, cv) = &*self.wake_state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutdown.load(Ordering::SeqCst) || *guard != seen_gen {
+            return;
+        }
+        let _ = cv.wait_timeout_while(guard, duration, |gen| {
+            !self.shutdown.load(Ordering::SeqCst) && *gen == seen_gen
+        });
+    }
+
+    pub(super) fn sleep_unless_shutdown(&self, duration: Duration) {
+        let (lock, cv) = &*self.wake_state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        let _ = cv.wait_timeout_while(guard, duration, |_| !self.shutdown.load(Ordering::SeqCst));
     }
 }

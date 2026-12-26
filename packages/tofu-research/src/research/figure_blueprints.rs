@@ -1543,8 +1543,24 @@ fn render_architecture_schematic(
     html
 }
 
+// Keep each swatch and label together. Browser font metrics, not equal SVG slots,
+// determine wrapping and the midpoint of each visible row.
+fn curve_key(name: &str, col: &str, dashed: bool, marker: &str) -> String {
+    let dash = if dashed {
+        r#" stroke-dasharray="3 1.8""#
+    } else {
+        ""
+    };
+    format!(
+        r#"<span><svg width="11pt" height="7pt" viewBox="0 0 11 7"><line x1="0" y1="3.5" x2="11" y2="3.5" stroke="{col}" stroke-width="1.5"{dash}/>{}</svg>{}</span>"#,
+        render_marker(marker, 5.5, 3.5, 2.3, col),
+        esc_svg(name)
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_line_chart(
+    legend: &mut String,
     xlabel: &str,
     ylabel: &str,
     log_x: bool,
@@ -1625,12 +1641,7 @@ fn render_line_chart(
     let has_sec = secondary_series.is_some();
     let pl = 34.0;
     let pr = if has_sec { 36.0 } else { 10.0 };
-    let leg_rows = if series_list.len() + usize::from(has_sec) > 3 {
-        2.0
-    } else {
-        1.0
-    };
-    let pt = 6.0 + leg_rows * 11.5;
+    let pt = 6.0;
     let pb = 25.0;
     let pw = (vb_w - pl - pr).max(50.0);
     let ph = (vb_h - pt - pb).max(40.0);
@@ -1660,50 +1671,14 @@ fn render_line_chart(
         r#"<svg viewBox="0 0 {vb_w:.1} {vb_h:.1}" width="100%" height="100%" style="display:block;" xmlns="http://www.w3.org/2000/svg">"#
     );
 
-    // Top borderless horizontal legend
-    let mut leg_items: Vec<(String, &str, bool, &str)> = series_list
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            let c = pal[s.color_idx.unwrap_or(i) % pal.len()];
-            let mk = s.marker.as_deref().unwrap_or(markers[i % markers.len()]);
-            (s.name.clone(), c, s.dashed, mk)
-        })
-        .collect();
-    if let Some(sec) = secondary_series {
-        let c = pal[sec.color_idx.unwrap_or(2) % pal.len()];
-        leg_items.push((sec.name.clone(), c, true, "triangle"));
+    for (i, s) in series_list.iter().enumerate() {
+        let col = pal[s.color_idx.unwrap_or(i) % pal.len()];
+        let marker = s.marker.as_deref().unwrap_or(markers[i % markers.len()]);
+        legend.push_str(&curve_key(&s.name, col, s.dashed, marker));
     }
-    let per_row = if leg_items.len() > 3 {
-        leg_items.len().div_ceil(2)
-    } else {
-        leg_items.len().max(1)
-    };
-    let item_w = (pw / (per_row as f64)).max(38.0);
-    for (idx, (name, col, dashed, mk)) in leg_items.iter().enumerate() {
-        let r = idx / per_row;
-        let c_idx = idx % per_row;
-        let lx = pl + (c_idx as f64) * item_w;
-        let ly = 7.5 + (r as f64) * 11.0;
-        let dash = if *dashed {
-            r#" stroke-dasharray="3 1.8""#
-        } else {
-            ""
-        };
-        let _ = write!(
-            svg,
-            r#"<line x1="{lx:.1}" y1="{ly:.1}" x2="{:.1}" y2="{ly:.1}" stroke="{col}" stroke-width="1.5"{dash}/>"#,
-            lx + 11.0
-        );
-        svg.push_str(&render_marker(mk, lx + 5.5, ly, 2.3, col));
-        let _ = write!(
-            svg,
-            r#"<text x="{:.1}" y="{:.1}" font-size="8.5" fill="{}">{}</text>"#,
-            lx + 14.0,
-            ly + 2.2,
-            theme.ink(),
-            esc_svg(name)
-        );
+    if let Some(sec) = secondary_series {
+        let col = pal[sec.color_idx.unwrap_or(2) % pal.len()];
+        legend.push_str(&curve_key(&sec.name, col, true, "triangle"));
     }
 
     // Horizontal gridlines & y ticks
@@ -2014,6 +1989,7 @@ fn render_line_chart(
 
 #[allow(clippy::too_many_arguments)]
 fn render_bar_chart(
+    legend: &mut String,
     ylabel: &str,
     categories: &[String],
     y_min: Option<f64>,
@@ -2059,9 +2035,9 @@ fn render_bar_chart(
     let pl = 32.0;
     let pr = 8.0;
     let pt = if show_values && !delta_tags.is_empty() {
-        26.0
-    } else {
         18.0
+    } else {
+        10.0
     };
     let pb = 22.0;
     let pw = (vb_w - pl - pr).max(50.0);
@@ -2072,16 +2048,11 @@ fn render_bar_chart(
         r#"<svg viewBox="0 0 {vb_w:.1} {vb_h:.1}" width="100%" height="100%" style="display:block;" xmlns="http://www.w3.org/2000/svg">"#
     );
 
-    // Compact horizontal borderless legend
-    let leg_w = (pw / (n_ser as f64)).max(36.0);
     for (i, s) in series_list.iter().enumerate() {
         let col = pal[s.color_idx.unwrap_or(i) % pal.len()];
-        let lx = pl + (i as f64) * leg_w;
         let _ = write!(
-            svg,
-            r#"<rect x="{lx:.1}" y="4.0" width="7.5" height="5.2" rx="1.0" fill="{col}"/><text x="{:.1}" y="8.8" font-size="8.5" fill="{}">{}</text>"#,
-            lx + 10.0,
-            theme.ink(),
+            legend,
+            r#"<span><i class="ab-sw" style="background:{col}"></i>{}</span>"#,
             esc_svg(&s.name)
         );
     }
@@ -2239,6 +2210,7 @@ fn render_bar_chart(
 
 #[allow(clippy::too_many_arguments)]
 fn render_pareto_chart(
+    legend: &mut String,
     xlabel: &str,
     ylabel: &str,
     log_x: bool,
@@ -2287,7 +2259,7 @@ fn render_pareto_chart(
 
     let pl = 34.0;
     let pr = 10.0;
-    let pt = if curves.is_empty() { 10.0 } else { 18.0 };
+    let pt = 10.0;
     let pb = 25.0;
     let pw = (vb_w - pl - pr).max(50.0);
     let ph = (vb_h - pt - pb).max(40.0);
@@ -2307,27 +2279,14 @@ fn render_pareto_chart(
         r#"<svg viewBox="0 0 {vb_w:.1} {vb_h:.1}" width="100%" height="100%" style="display:block;" xmlns="http://www.w3.org/2000/svg">"#
     );
 
-    // Compact legend for curves
-    if !curves.is_empty() {
-        let lw = (pw / (curves.len() as f64)).max(50.0);
-        for (i, c) in curves.iter().enumerate() {
-            let col = pal[c.color_idx.unwrap_or(i) % pal.len()];
-            let lx = pl + (i as f64) * lw;
-            let dash = if c.dashed {
-                r#" stroke-dasharray="3.5 2""#
-            } else {
-                ""
-            };
-            let _ = write!(
-                svg,
-                r##"<line x1="{lx:.1}" y1="7.0" x2="{:.1}" y2="7.0" stroke="{col}" stroke-width="1.6"{dash}/><circle cx="{:.1}" cy="7.0" r="2.3" fill="{col}" stroke="#FFFFFF" stroke-width="0.6"/><text x="{:.1}" y="9.2" font-size="8.5" fill="{}">{}</text>"##,
-                lx + 11.0,
-                lx + 5.5,
-                lx + 14.0,
-                theme.ink(),
-                esc_svg(&c.name)
-            );
-        }
+    for (i, c) in curves.iter().enumerate() {
+        let col = pal[c.color_idx.unwrap_or(i) % pal.len()];
+        legend.push_str(&curve_key(
+            &c.name,
+            col,
+            c.dashed,
+            if i == 0 { "circle" } else { "square" },
+        ));
     }
 
     // Gridlines & ticks
@@ -2776,7 +2735,7 @@ pub fn compile_figure_blueprint_html(spec: &FigureBlueprintSpec) -> Result<Strin
             .join(" ")
     };
 
-    let mut panels_html = String::new();
+    let mut rendered = Vec::new();
     for panel in &spec.panels {
         let panel_w_mm = if is_grid {
             w / 2.0 - 4.0
@@ -2788,6 +2747,7 @@ pub fn compile_figure_blueprint_html(spec: &FigureBlueprintSpec) -> Result<Strin
         let vb_w = (panel_w_mm * 2.83465).max(110.0);
         let vb_h = (panel_h_mm * 2.83465).max(85.0);
 
+        let mut legend = String::new();
         let body_html = match &panel.content {
             PanelContent::WorkedContrast {
                 shared_input_label,
@@ -2882,6 +2842,7 @@ pub fn compile_figure_blueprint_html(spec: &FigureBlueprintSpec) -> Result<Strin
                 secondary_series,
                 callouts,
             } => render_line_chart(
+                &mut legend,
                 xlabel,
                 ylabel,
                 *log_x,
@@ -2913,6 +2874,7 @@ pub fn compile_figure_blueprint_html(spec: &FigureBlueprintSpec) -> Result<Strin
                 series,
                 delta_tags,
             } => render_bar_chart(
+                &mut legend,
                 ylabel,
                 categories,
                 *y_min,
@@ -2939,6 +2901,7 @@ pub fn compile_figure_blueprint_html(spec: &FigureBlueprintSpec) -> Result<Strin
                 curves,
                 points,
             } => render_pareto_chart(
+                &mut legend,
                 xlabel,
                 ylabel,
                 *log_x,
@@ -2973,6 +2936,24 @@ pub fn compile_figure_blueprint_html(spec: &FigureBlueprintSpec) -> Result<Strin
             ),
         };
 
+        rendered.push((panel, legend, body_html));
+    }
+    // Only hoist identical encodings (including colors, markers and order).
+    let first = &rendered[0].1;
+    let shared =
+        rendered.len() > 1 && !first.is_empty() && rendered.iter().all(|(_, key, _)| key == first);
+    let header = if shared {
+        format!(r#"<div class="ab-shared-legend">{first}</div>"#)
+    } else {
+        String::new()
+    };
+    let mut panels_html = String::new();
+    for (panel, legend, body_html) in rendered {
+        let local = if shared || legend.is_empty() {
+            String::new()
+        } else {
+            format!(r#"<div class="ab-chart-legend">{legend}</div>"#)
+        };
         let tag_html = if panel.tag.trim().is_empty() {
             String::new()
         } else {
@@ -2983,7 +2964,7 @@ pub fn compile_figure_blueprint_html(spec: &FigureBlueprintSpec) -> Result<Strin
         };
         let _ = write!(
             panels_html,
-            r#"<div class="ab-panel"><div class="ab-phead">{tag_html}<span class="ab-ptitle">{}</span></div><div class="ab-pbody">{body_html}</div></div>"#,
+            r#"<div class="ab-panel"><div class="ab-phead">{tag_html}<span class="ab-ptitle">{}</span></div><div class="ab-pbody">{local}{body_html}</div></div>"#,
             esc_preserve_macros(&panel.title)
         );
     }
@@ -3012,8 +2993,15 @@ pub fn compile_figure_blueprint_html(spec: &FigureBlueprintSpec) -> Result<Strin
     color: {ink}; overflow: hidden;
     -webkit-print-color-adjust: exact; print-color-adjust: exact;
   }}
+  body {{ display: flex; flex-direction: column; }}
+  .ab-shared-legend, .ab-chart-legend {{
+    display: flex; flex-wrap: wrap; justify-content: center; gap: 0.6mm 2.2mm; font-size: 8.5pt;
+  }}
+  .ab-shared-legend > span, .ab-chart-legend > span {{ display: inline-flex; align-items: center; white-space: nowrap; }}
+  .ab-shared-legend svg, .ab-chart-legend svg {{ margin-right: 0.6mm; }}
+  .ab-chart-legend + svg {{ flex: 1; min-height: 0; }}
   .ab-canvas {{
-    width: {w:.1}mm; height: {h:.1}mm; padding: 1.4mm 1.8mm;
+    width: {w:.1}mm; flex: 1; min-height: 0; padding: 1.4mm 1.8mm;
     display: grid; grid-template-columns: {cols_css}; gap: 2.8mm;
   }}
   .ab-panel {{ display: flex; flex-direction: column; min-width: 0; min-height: 0; }}
@@ -3096,7 +3084,7 @@ pub fn compile_figure_blueprint_html(spec: &FigureBlueprintSpec) -> Result<Strin
 </style>
 </head>
 <body>
-<div class="ab-canvas">{panels_html}</div>
+{header}<div class="ab-canvas">{panels_html}</div>
 </body>
 </html>"#
     ))

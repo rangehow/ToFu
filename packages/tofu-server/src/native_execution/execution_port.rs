@@ -2,7 +2,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Condvar;
 use std::time::Instant;
 
-use crate::execution_host::{AbortRequest, ExecutionHostPort};
+use crate::execution_host::ExecutionHostPort;
 use http::{Method, StatusCode};
 use serde_json::Value;
 
@@ -247,23 +247,24 @@ impl ExecutionPort for NativeExecution {
         if let Some(task_id) =
             task_segment(&request.path, "/abort").or_else(|| chat_abort_task_id(&request.path))
         {
-            let receipt = self
-                .host
-                .abort(AbortRequest {
-                    owner_user_id,
-                    task_id,
-                    reason: "user_abort".to_owned(),
-                })
-                .map_err(|error| ExecutionError::NativeRefusal {
+            let owner_i64 =
+                i64::try_from(owner_user_id).map_err(|_| ExecutionError::NativeRefusal {
                     endpoint: endpoint.clone(),
-                    status: StatusCode::from_u16(error.status_code())
-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                    code: error.code().to_owned(),
-                    detail: error.detail(),
+                    status: StatusCode::UNAUTHORIZED,
+                    code: "unauthorized".to_owned(),
+                    detail: "invalid owner user id".to_owned(),
+                })?;
+            let receipt = self
+                .abort_task_impl(owner_i64, &task_id)
+                .map_err(|failure| ExecutionError::NativeRefusal {
+                    endpoint: endpoint.clone(),
+                    status: failure.status,
+                    code: failure.code,
+                    detail: failure.detail,
                 })?;
             return Ok(ExecutionReceipt {
-                task_id: receipt.task_id,
-                accepted: receipt.accepted,
+                task_id: receipt["taskId"].as_str().unwrap_or(&task_id).to_owned(),
+                accepted: receipt["aborted"].as_bool().unwrap_or(false),
             });
         }
         Err(ExecutionError::UnsupportedOperation {
@@ -275,6 +276,9 @@ impl ExecutionPort for NativeExecution {
 
     fn begin_shutdown(&self) {
         self.host.cancel_active("server_shutdown");
+        if let Some(factory) = &self.oauth_factory {
+            factory.cancel_compaction("server_shutdown");
+        }
     }
 
     fn shutdown(&self) {
@@ -285,76 +289,119 @@ impl ExecutionPort for NativeExecution {
     }
 }
 
+struct BgShutdownWaiter {
+    handle: std::thread::JoinHandle<()>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    started: Instant,
+}
+
+impl BgShutdownWaiter {
+    fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Option<Self> {
+        let started = Instant::now();
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_done = Arc::clone(&done);
+        let spawned = std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                let _ = catch_unwind(AssertUnwindSafe(work));
+                let (lock, cvar) = &*worker_done;
+                let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *finished = true;
+                cvar.notify_all();
+            });
+        match spawned {
+            Ok(handle) => Some(Self {
+                handle,
+                done,
+                started,
+            }),
+            Err(_) => {
+                eprintln!(
+                    "[tofu-exec-host] failed to spawn {name} helper thread; \
+                     skipping unbounded wait"
+                );
+                None
+            }
+        }
+    }
+
+    fn wait_until(self, label: &str, deadline: Instant) -> bool {
+        let (lock, cvar) = &*self.done;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*finished {
+            let now = Instant::now();
+            if now >= deadline {
+                let thread_id = self.handle.thread().id();
+                if self.started >= deadline {
+                    eprintln!(
+                        "[tofu-exec-host] shutdown deadline already elapsed before {label} \
+                         completed; detaching helper thread thread_id={thread_id:?}"
+                    );
+                } else {
+                    eprintln!(
+                        "[tofu-exec-host] detaching wedged {label} thread past \
+                         deadline thread_id={thread_id:?}"
+                    );
+                }
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (guard, _) = cvar
+                .wait_timeout(finished, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            finished = guard;
+        }
+        drop(finished);
+        let _ = self.handle.join();
+        true
+    }
+}
+
 impl NativeExecution {
-    /// Cancel active tasks, drain worker threads and background commands until
-    /// `deadline`, detaching anything still running past `deadline`. Returns
-    /// `true` when every worker thread and background command finished cleanly
-    /// within `deadline`.
+    /// Cancel active tasks, drain worker threads, compaction workers, and
+    /// background commands CONCURRENTLY until `deadline`, detaching anything
+    /// still running past `deadline`. One wedged worker thread can never starve
+    /// background-command SIGTERM/SIGKILL or compaction pool shutdown.
     pub fn shutdown_until(&self, deadline: Instant) -> bool {
+        if let Some(factory) = &self.oauth_factory {
+            factory.cancel_compaction("server_shutdown");
+        }
+        let bg_waiter = self.commands.as_ref().map(|commands| {
+            let commands = Arc::clone(commands);
+            BgShutdownWaiter::spawn("tofu-exec-bg-shutdown", move || {
+                commands.shutdown_background_commands();
+            })
+        });
+        let compaction_waiter = self.oauth_factory.as_ref().map(|factory| {
+            let factory = Arc::clone(factory);
+            BgShutdownWaiter::spawn("tofu-exec-compaction-shutdown", move || {
+                factory.shutdown_compaction();
+            })
+        });
         let summary = self.host.shutdown_until("server_shutdown", deadline);
         let mut clean = summary.detached == 0;
-        if let Some(commands) = &self.commands {
-            if !shutdown_background_commands_until(Arc::clone(commands), deadline) {
-                clean = false;
+        if let Some(waiter) = bg_waiter {
+            match waiter {
+                Some(w) => {
+                    if !w.wait_until("background-command shutdown", deadline) {
+                        clean = false;
+                    }
+                }
+                None => clean = false,
+            }
+        }
+        if let Some(waiter) = compaction_waiter {
+            match waiter {
+                Some(w) => {
+                    if !w.wait_until("compaction worker shutdown", deadline) {
+                        clean = false;
+                    }
+                }
+                None => clean = false,
             }
         }
         clean
     }
-}
-
-fn shutdown_background_commands_until(
-    commands: Arc<ActiveTurnRegistry>,
-    deadline: Instant,
-) -> bool {
-    let started = Instant::now();
-    let done = Arc::new((Mutex::new(false), Condvar::new()));
-    let worker_done = Arc::clone(&done);
-    let spawned = std::thread::Builder::new()
-        .name("tofu-exec-bg-shutdown".to_owned())
-        .spawn(move || {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                commands.shutdown_background_commands();
-            }));
-            let (lock, cvar) = &*worker_done;
-            let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *finished = true;
-            cvar.notify_all();
-        });
-    let Ok(handle) = spawned else {
-        eprintln!(
-            "[tofu-exec-host] failed to spawn background-command shutdown helper thread; \
-             skipping unbounded wait"
-        );
-        return false;
-    };
-    let (lock, cvar) = &*done;
-    let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while !*finished {
-        let now = Instant::now();
-        if now >= deadline {
-            let thread_id = handle.thread().id();
-            if started >= deadline {
-                eprintln!(
-                    "[tofu-exec-host] shutdown deadline already elapsed before background-command \
-                     cleanup completed; detaching helper thread thread_id={thread_id:?}"
-                );
-            } else {
-                eprintln!(
-                    "[tofu-exec-host] detaching wedged background-command shutdown thread past \
-                     deadline thread_id={thread_id:?}"
-                );
-            }
-            return false;
-        }
-        let remaining = deadline.saturating_duration_since(now);
-        let (guard, _) = cvar
-            .wait_timeout(finished, remaining)
-            .unwrap_or_else(|e| e.into_inner());
-        finished = guard;
-    }
-    drop(finished);
-    let _ = handle.join();
-    true
 }
 
 pub(super) fn swarm_control_target(path: &str) -> Option<(&str, Option<&str>)> {

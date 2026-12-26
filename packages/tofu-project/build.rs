@@ -29,5 +29,11 @@ fn main() {
     );
     let fingerprint =
         source_identity::fingerprint(root, &paths).expect("fingerprint tofu-project source");
+    let literals = source_identity::declared_literals(root, &paths)
+        .expect("extract declared landing-fix literals");
     println!("cargo:rustc-env=TOFU_PROJECT_SOURCE_FINGERPRINT={fingerprint}");
+    println!(
+        "cargo:rustc-env=TOFU_PROJECT_COMPILED_LANDING_FIXES={}",
+        literals.join(" ")
+    );
 }

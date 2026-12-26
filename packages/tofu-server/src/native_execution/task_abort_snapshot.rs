@@ -1,6 +1,7 @@
 use std::collections::HashSet;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::dispatch_effects::content_addressed_command_id;
 use crate::execution_host::engine::{CommandControlClient, ControlEndpoint};
 use crate::execution_host::{
     deliver_swarm_autocontinue_started, deliver_swarm_started, AbortRequest, ExecutionHostPort,
@@ -8,11 +9,49 @@ use crate::execution_host::{
 };
 use http::StatusCode;
 use serde_json::{json, Map, Value};
+use tofu_bytes_util::sha256_hex;
 use tofu_core_rs::engine::provider_routing::ModelRoutingStore;
 use tofu_front_host::routes::execution::TaskExecutionFailure;
 
 use super::start_request::*;
 use super::*;
+
+fn system_time_to_unix_ms(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+fn row_created_at_ms(row: &Value) -> Option<u64> {
+    row.get("createdAtMs")
+        .or_else(|| row.get("created_at_ms"))
+        .or_else(|| row.get("startedAtMs"))
+        .or_else(|| row.get("started_at_ms"))
+        .or_else(|| row.pointer("/payload/createdAtMs"))
+        .or_else(|| row.pointer("/payload/startedAtMs"))
+        .and_then(Value::as_u64)
+}
+
+fn bounded_abort_command_id(
+    prefix: &str,
+    owner_user_id: u64,
+    task_id: &str,
+    now_ms: i64,
+    payload: Value,
+) -> (Value, String) {
+    let candidate = format!("{prefix}:{owner_user_id}:{task_id}:{now_ms}");
+    let fallback = format!(
+        "{prefix}:{owner_user_id}:{}:{now_ms}",
+        &sha256_hex(task_id.as_bytes())[..32]
+    );
+    content_addressed_command_id(
+        "worker_job.request_cancel",
+        owner_user_id as i64,
+        &candidate,
+        &fallback,
+        payload,
+    )
+}
 
 impl NativeExecution {
     pub(super) fn abort_conversation_before_impl(
@@ -27,12 +66,14 @@ impl NativeExecution {
         if owner_user_id == 0 {
             return 0;
         }
+        let stop_at_ms = system_time_to_unix_ms(stop_at);
         let mut aborted =
             self.host
                 .abort_conversation_before(owner_user_id, conversation_id, stop_at);
         let mut resident_task_ids: HashSet<String> = HashSet::new();
+        let mut newer_turn_observed = false;
         let now_ms = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+            .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         if let Some((storage, _)) = &self.compaction_storage {
@@ -56,6 +97,10 @@ impl NativeExecution {
                     if !matches {
                         continue;
                     }
+                    if row_created_at_ms(&row).is_some_and(|created_ms| created_ms > stop_at_ms) {
+                        newer_turn_observed = true;
+                        continue;
+                    }
                     let Some(task_id) = row
                         .get("taskId")
                         .or_else(|| row.get("task_id"))
@@ -65,16 +110,22 @@ impl NativeExecution {
                         continue;
                     };
                     resident_task_ids.insert(task_id.to_owned());
-                    let cid = format!("abort-conv:{owner_user_id}:{task_id}:{now_ms}");
+                    let payload = json!({
+                        "task_id": task_id,
+                        "user_id": owner_user_id,
+                        "now_ms": now_ms,
+                        "reason": "conversation_aborted_by_user",
+                    });
+                    let (payload, cid) = bounded_abort_command_id(
+                        "abort-conv",
+                        owner_user_id,
+                        task_id,
+                        now_ms,
+                        payload,
+                    );
                     if let Ok(res) = storage.command(
                         "worker_job.request_cancel",
-                        json!({
-                            "task_id": task_id,
-                            "user_id": owner_user_id,
-                            "now_ms": now_ms,
-                            "reason": "conversation_aborted_by_user",
-                        })
-                        .as_object(),
+                        payload.as_object(),
                         Some(&cid),
                         None,
                     ) {
@@ -98,6 +149,12 @@ impl NativeExecution {
                     if let Some(turns) = resp["turns"].as_array() {
                         for turn in turns {
                             if turn["conversationId"].as_str() == Some(conversation_id) {
+                                if row_created_at_ms(turn)
+                                    .is_some_and(|started_ms| started_ms > stop_at_ms)
+                                {
+                                    newer_turn_observed = true;
+                                    continue;
+                                }
                                 if let Some(tid) = turn
                                     .get("id")
                                     .or_else(|| turn.get("taskId"))
@@ -125,19 +182,25 @@ impl NativeExecution {
                         aborted += 1;
                     }
                 }
-                if let Ok(bg_res) = CommandControlClient::call(
-                    &endpoint,
-                    "abort_conversation_background_commands",
-                    "",
-                    owner_user_id,
-                    json!({
-                        "conversationId": conversation_id,
-                        "reason": "conversation_aborted_by_user",
-                    }),
-                    None,
-                ) {
-                    let stopped = bg_res["stopped"].as_u64().unwrap_or(0) as usize;
-                    aborted = aborted.saturating_add(stopped);
+                // Only reap resident background commands when no replacement turn
+                // started strictly after `stop_at` (avoiding killing commands
+                // spawned by a newer turn), and pass `stopAtMs` for exact fencing.
+                if !newer_turn_observed {
+                    if let Ok(bg_res) = CommandControlClient::call(
+                        &endpoint,
+                        "abort_conversation_background_commands",
+                        "",
+                        owner_user_id,
+                        json!({
+                            "conversationId": conversation_id,
+                            "reason": "conversation_aborted_by_user",
+                            "stopAtMs": stop_at_ms,
+                        }),
+                        None,
+                    ) {
+                        let stopped = bg_res["stopped"].as_u64().unwrap_or(0) as usize;
+                        aborted = aborted.saturating_add(stopped);
+                    }
                 }
             }
         }
@@ -175,85 +238,138 @@ impl NativeExecution {
         // `conversation-plan`) in storage so split-process workers observe it.
         let mut durable_cancelled = false;
         let mut durable_already_terminal = false;
+        let mut storage_error: Option<String> = None;
+        let mut cancel_ids: Vec<String> = Vec::new();
         let now_ms = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+            .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         if let Some((storage, _)) = &self.compaction_storage {
-            let mut cancel_ids: Vec<String> = Vec::new();
             if task_id.starts_with("conversation-attempt:")
                 || task_id.starts_with("conversation-plan:")
             {
                 cancel_ids.push(task_id.to_owned());
-            } else if let Ok(Value::Array(rows)) = storage.query(
-                "worker_job.active.list",
-                json!({
-                    "user_id": owner_user_id,
-                    "task_kinds": ["conversation-attempt", "conversation-plan"],
-                })
-                .as_object(),
-                None,
-                None,
-            ) {
-                for row in rows {
-                    let row_tid = row
-                        .get("taskId")
-                        .or_else(|| row.get("task_id"))
-                        .and_then(Value::as_str);
-                    let row_attempt = row
-                        .get("attemptId")
-                        .or_else(|| row.pointer("/payload/attemptId"))
-                        .and_then(Value::as_str);
-                    if row_tid == Some(task_id) || row_attempt == Some(task_id) {
-                        if let Some(tid) = row_tid {
-                            cancel_ids.push(tid.to_owned());
+            } else {
+                match storage.query(
+                    "worker_job.active.list",
+                    json!({
+                        "user_id": owner_user_id,
+                        "task_kinds": ["conversation-attempt", "conversation-plan"],
+                    })
+                    .as_object(),
+                    None,
+                    None,
+                ) {
+                    Ok(Value::Array(rows)) => {
+                        for row in rows {
+                            let row_tid = row
+                                .get("taskId")
+                                .or_else(|| row.get("task_id"))
+                                .and_then(Value::as_str);
+                            let row_attempt = row
+                                .get("attemptId")
+                                .or_else(|| row.pointer("/payload/attemptId"))
+                                .and_then(Value::as_str);
+                            if row_tid == Some(task_id) || row_attempt == Some(task_id) {
+                                if let Some(tid) = row_tid {
+                                    if !cancel_ids.iter().any(|existing| existing == tid) {
+                                        cancel_ids.push(tid.to_owned());
+                                    }
+                                }
+                            }
                         }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        storage_error = Some(format!("{}: {}", err.code, err.message));
                     }
                 }
             }
             for tid in &cancel_ids {
-                let cid = format!("abort-task:{owner_user_id}:{tid}:{now_ms}");
-                if let Ok(res) = storage.command(
+                let payload = json!({
+                    "task_id": tid,
+                    "user_id": owner_user_id,
+                    "now_ms": now_ms,
+                    "reason": "user_abort",
+                });
+                let (payload, cid) =
+                    bounded_abort_command_id("abort-task", owner_user_id, tid, now_ms, payload);
+                match storage.command(
                     "worker_job.request_cancel",
-                    json!({
-                        "task_id": tid,
-                        "user_id": owner_user_id,
-                        "now_ms": now_ms,
-                        "reason": "user_abort",
-                    })
-                    .as_object(),
+                    payload.as_object(),
                     Some(&cid),
                     None,
                 ) {
-                    if res["accepted"] == true {
-                        durable_cancelled = true;
-                    } else if res["alreadyTerminal"] == true {
-                        durable_already_terminal = true;
+                    Ok(res) => {
+                        if res["accepted"] == true {
+                            durable_cancelled = true;
+                        } else if res["alreadyTerminal"] == true {
+                            durable_already_terminal = true;
+                        }
+                    }
+                    Err(err) => {
+                        storage_error = Some(format!("{}: {}", err.code, err.message));
                     }
                 }
             }
         }
 
-        // Forward `"abort"` RPC to live `tofu-engine serve` so active turns
-        // cancel immediately without waiting for heartbeat expiry.
+        // Forward `"abort"` RPC to live `tofu-engine serve` for every resolved
+        // task id (and any active turn whose `attemptId` matches `task_id`) so
+        // active turns cancel immediately without waiting for heartbeat expiry.
         let mut resident_aborted = false;
         let mut resident_already_cancelled = false;
         if let Some(path) = &self.resident_control {
             if let Ok(Some(endpoint)) = ControlEndpoint::probe_current_service_state(path) {
-                if let Ok(res) = CommandControlClient::call(
+                let mut resident_targets = cancel_ids.clone();
+                if !resident_targets.iter().any(|existing| existing == task_id) {
+                    resident_targets.push(task_id.to_owned());
+                }
+                if let Ok(resp) = CommandControlClient::call(
                     &endpoint,
-                    "abort",
-                    task_id,
+                    "active_turns",
+                    "",
                     owner_user_id,
-                    json!({"reason": "user_abort"}),
+                    json!({}),
                     None,
                 ) {
-                    if res["aborting"] == true || res["accepted"] == true || res["aborted"] == true
-                    {
-                        resident_aborted = true;
+                    if let Some(turns) = resp["turns"].as_array() {
+                        for turn in turns {
+                            let matches_attempt =
+                                turn.get("attemptId").and_then(Value::as_str) == Some(task_id);
+                            if matches_attempt {
+                                if let Some(tid) = turn
+                                    .get("id")
+                                    .or_else(|| turn.get("taskId"))
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    if !resident_targets.iter().any(|existing| existing == tid) {
+                                        resident_targets.push(tid.to_owned());
+                                    }
+                                }
+                            }
+                        }
                     }
-                    if res["alreadyCancelled"] == true {
-                        resident_already_cancelled = true;
+                }
+                for target_id in &resident_targets {
+                    if let Ok(res) = CommandControlClient::call(
+                        &endpoint,
+                        "abort",
+                        target_id,
+                        owner_user_id,
+                        json!({"reason": "user_abort"}),
+                        None,
+                    ) {
+                        if res["aborting"] == true
+                            || res["accepted"] == true
+                            || res["aborted"] == true
+                        {
+                            resident_aborted = true;
+                        }
+                        if res["alreadyCancelled"] == true {
+                            resident_already_cancelled = true;
+                        }
                     }
                 }
             }
@@ -279,6 +395,14 @@ impl NativeExecution {
                 "taskId": task_id,
                 "alreadyCancelled": true,
             }));
+        }
+        if let Some(detail) = storage_error {
+            return Err(TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                "Storage unavailable",
+                format!("Failed to cancel durable task in storage: {detail}"),
+            ));
         }
         Err(TaskExecutionFailure::not_found(task_id))
     }
@@ -361,31 +485,42 @@ impl NativeExecution {
             )),
             TaskRemoval::Missing => {
                 if let Some(path) = &self.resident_control {
-                    if let Ok(Some(endpoint)) = ControlEndpoint::probe_current_service_state(path) {
-                        if let Ok(result) =
-                            CommandControlClient::remove_settled_task(&endpoint, owner, task_id)
-                        {
-                            if result["removed"] == true {
-                                return Ok(json!({"taskId": task_id, "status": "deleted"}));
-                            }
-                            if result["removed"] == false {
-                                let reason = result["reason"].as_str().unwrap_or("");
-                                if reason == "task_still_active" {
-                                    return Err(TaskExecutionFailure::new(
-                                        StatusCode::CONFLICT,
-                                        "task_active",
-                                        "Task is still active",
-                                        "Cancellation was requested. Delete the task after it reaches a terminal state.",
-                                    ));
-                                }
-                                return Err(TaskExecutionFailure::new(
-                                    StatusCode::CONFLICT,
-                                    "task_settling",
-                                    "Task is still settling",
-                                    "Retry deletion after terminal settlement.",
-                                ));
-                            }
+                    let unavailable = || {
+                        TaskExecutionFailure::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "execution_host_unavailable",
+                            "Execution host unavailable",
+                            "The resident execution owner could not be reached to delete the task.",
+                        )
+                    };
+                    let endpoint = ControlEndpoint::from_current_service_state(path)
+                        .map_err(|_| unavailable())?;
+                    let result =
+                        CommandControlClient::remove_settled_task(&endpoint, owner, task_id)
+                            .map_err(|_| unavailable())?;
+                    if result["removed"] == true {
+                        return Ok(json!({"taskId": task_id, "status": "deleted"}));
+                    }
+                    if result["removed"] == false {
+                        let reason = result["reason"].as_str().unwrap_or("");
+                        if reason == "task_still_active" {
+                            // Actually request cancellation on the active split-process
+                            // task before returning 409 so callers waiting on
+                            // cancellation do not hang indefinitely.
+                            let _ = self.abort_task_impl(owner_user_id, task_id);
+                            return Err(TaskExecutionFailure::new(
+                                StatusCode::CONFLICT,
+                                "task_active",
+                                "Task is still active",
+                                "Cancellation was requested. Delete the task after it reaches a terminal state.",
+                            ));
                         }
+                        return Err(TaskExecutionFailure::new(
+                            StatusCode::CONFLICT,
+                            "task_settling",
+                            "Task is still settling",
+                            "Retry deletion after terminal settlement.",
+                        ));
                     }
                 }
                 Err(TaskExecutionFailure::not_found(task_id))

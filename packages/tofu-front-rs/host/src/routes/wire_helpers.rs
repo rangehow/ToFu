@@ -154,8 +154,13 @@ pub(crate) async fn serve_conditional_file(
     };
     match crate::static_http::serve_file_result(method, request_headers, file, options).await {
         Ok(mut response) => {
-            for (name, value) in extra_headers {
-                response.headers_mut().insert(name.clone(), value.clone());
+            if matches!(
+                response.status(),
+                StatusCode::OK | StatusCode::PARTIAL_CONTENT
+            ) {
+                for (name, value) in extra_headers {
+                    response.headers_mut().insert(name.clone(), value.clone());
+                }
             }
             response
         }
@@ -164,22 +169,62 @@ pub(crate) async fn serve_conditional_file(
     }
 }
 
-/// Format an HTTP `Content-Disposition: attachment; filename="..."` header
-/// sanitized against CR/LF/quote injection.
+/// Format an HTTP `Content-Disposition: attachment` header with both a safe
+/// ASCII fallback `filename="..."` and an RFC 5987 `filename*=UTF-8''...`
+/// parameter so CJK and Unicode filenames are preserved across browsers while
+/// blocking CR/LF/quote/path-separator injection.
 pub(crate) fn attachment_content_disposition(download_name: &str) -> HeaderValue {
-    let safe: String = download_name
+    let clean: String = download_name
         .chars()
-        .filter(|&c| {
-            c >= ' ' && c != '\x7f' && c != '"' && c != '\\' && c != '/' && c != '\r' && c != '\n'
-        })
+        .filter(|&c| !c.is_control() && c != '"' && c != '\\' && c != '/' && c != '\r' && c != '\n')
         .collect();
-    let name = if safe.is_empty() {
+    let trimmed = clean.trim();
+    let effective = if trimmed.is_empty() {
         "download"
     } else {
-        safe.as_str()
+        trimmed
     };
-    HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
-        .unwrap_or_else(|_| HeaderValue::from_static("attachment"))
+    let ascii_fallback: String = effective
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let ascii_fallback = ascii_fallback.trim();
+    let fallback = if ascii_fallback.is_empty() || ascii_fallback.bytes().all(|b| b == b'_') {
+        "download"
+    } else {
+        ascii_fallback
+    };
+    let header_str = if effective.is_ascii() {
+        format!("attachment; filename=\"{fallback}\"")
+    } else {
+        let encoded = rfc5987_encode(effective);
+        format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+    };
+    HeaderValue::from_str(&header_str).unwrap_or_else(|_| HeaderValue::from_static("attachment"))
+}
+
+fn rfc5987_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for byte in input.as_bytes() {
+        let is_attr_char = byte.is_ascii_alphanumeric()
+            || matches!(
+                *byte,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            );
+        if is_attr_char {
+            out.push(*byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 pub(crate) fn query_param(query: Option<&str>, name: &str) -> Option<String> {
@@ -640,6 +685,25 @@ where
     Ok(output)
 }
 
+/// Async wrapper around [`update_json_file_atomic`] that offloads blocking
+/// filesystem locks and atomic temp-file writes to `spawn_blocking`.
+#[allow(dead_code)]
+pub(crate) async fn update_json_file_atomic_async<F, T, E>(
+    path: PathBuf,
+    default: Value,
+    strict: bool,
+    mutator: F,
+) -> Result<T, JsonFileError<E>>
+where
+    F: FnOnce(Value) -> Result<(Option<Value>, T), E> + Send + 'static,
+    T: Send + 'static,
+    E: Send + 'static,
+{
+    crate::spawn_blocking(move || update_json_file_atomic(&path, default, strict, mutator))
+        .await
+        .map_err(|err| JsonFileError::Io(format!("atomic json file task failed: {err}")))?
+}
+
 // ── Pure-Rust local time & RFC 8536 TZif reader (no `unsafe`) ─────────
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -732,6 +796,49 @@ mod tests {
         assert_eq!(percent_decode_segment("a%2Fb"), None);
         assert_eq!(percent_decode_segment("a%00b"), None);
         assert_eq!(percent_decode_segment(""), None);
+    }
+
+    #[test]
+    fn attachment_content_disposition_emits_rfc5987_for_unicode_and_blocks_injection() {
+        let ascii = attachment_content_disposition("report-2026.pdf");
+        assert_eq!(
+            ascii.to_str().unwrap(),
+            "attachment; filename=\"report-2026.pdf\""
+        );
+
+        let cjk = attachment_content_disposition("论文报告.pdf");
+        let cjk_str = cjk.to_str().unwrap();
+        assert!(cjk_str.starts_with("attachment; filename=\""));
+        assert!(cjk_str.contains("filename*=UTF-8''"));
+        assert!(cjk_str.contains("%E8%AE%BA%E6%96%87%E6%8A%A5%E5%91%8A.pdf"));
+
+        let injected = attachment_content_disposition("a\"\r\nX-Evil: 1/b.txt");
+        let inj_str = injected.to_str().unwrap();
+        assert!(!inj_str.contains('\r'));
+        assert!(!inj_str.contains('\n'));
+        assert!(!inj_str.contains('/'));
+    }
+
+    #[tokio::test]
+    async fn update_json_file_atomic_async_persists_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let written: i64 = update_json_file_atomic_async(
+            path.clone(),
+            serde_json::json!({"count": 0}),
+            true,
+            |mut current| -> Result<(Option<Value>, i64), ()> {
+                let next = current["count"].as_i64().unwrap_or(0) + 1;
+                current["count"] = serde_json::json!(next);
+                Ok((Some(current), next))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(written, 1);
+        let on_disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["count"], 1);
     }
 
     #[test]

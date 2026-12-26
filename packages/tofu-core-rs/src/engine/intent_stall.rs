@@ -55,8 +55,17 @@ const VALID_END_REASONS: [&str; 3] = [END_TURN_AWAITING_HUMAN, END_TURN_DONE, EN
 /// `_intent_stall::SILENT_TURN_MARKER`.
 pub const SILENT_TURN_MARKER: &str = "[SILENT]";
 
-/// `_intent_stall::_HUMAN_HANDOFF_TOOLS`.
-const HUMAN_HANDOFF_TOOLS: [&str; 2] = ["ask_user", "request_human_input"];
+/// Human handoff tools that intentionally yield control to a human decision.
+/// Includes current Rust tool names plus legacy names retained for replayed
+/// projections and historical test fixtures.
+const HUMAN_HANDOFF_TOOLS: [&str; 6] = [
+    "ask_human",
+    "ask_user_question",
+    "request_approval",
+    "request_user_decision",
+    "ask_user",
+    "request_human_input",
+];
 /// Round statuses `_awaiting_human` treats as a live handoff (D1b).
 const LIVE_WAIT_STATUSES: [&str; 3] = ["awaiting_human", "awaiting_stdin", "pending_approval"];
 /// `_intent_stall::_NON_RETRYABLE_MARKERS`.
@@ -168,6 +177,20 @@ pub fn has_post_edit_diagnostic_error(tool_name: &str, output: &str) -> bool {
 /// The `should_nudge_intent_stall` reasons, spelled as Python returns them.
 pub const REASON_INTENT_STALL: &str = "intent_stall";
 pub const REASON_COORDINATOR_PLAN_STALL: &str = "coordinator_plan_stall";
+
+/// Targeted nudge when a coordinator announced upcoming dispatch/delegation in
+/// prose without invoking any tool (no prior tool failure occurred).
+pub const COORDINATOR_PLAN_NUDGE_TEXT: &str = concat!(
+    "[SYSTEM: ACTION REQUIRED — EXECUTE ANNOUNCED DISPATCH]\n",
+    "Your previous reply described upcoming delegation or dispatch work in prose, ",
+    "but emitted no tool calls.\n\n",
+    "Invoke the concrete coordination/dispatch tool(s) now to perform the work ",
+    "instead of only describing the plan. ",
+    "If you are genuinely waiting on the user, or the task is finished or ",
+    "blocked, end your turn with [END_TURN: awaiting_human], ",
+    "[END_TURN: done] or [END_TURN: blocked] so this is not ",
+    "mistaken for an interrupted turn."
+);
 pub const REASON_NO_CONTENT: &str = "no_content";
 pub const REASON_HAS_TOOL_CALLS: &str = "has_tool_calls";
 pub const REASON_AWAITING_HUMAN: &str = "awaiting_human";
@@ -581,6 +604,8 @@ fn build_stall_nudge_record(inputs: &StallInputs<'_>, reason: &'static str) -> S
             uncovered_diagnostic_error(inputs.tool_rounds),
             DIAGNOSTIC_NUDGE_TEXT,
         )
+    } else if reason == REASON_COORDINATOR_PLAN_STALL {
+        (None, COORDINATOR_PLAN_NUDGE_TEXT)
     } else {
         (uncovered_failure(inputs.tool_rounds), NUDGE_TEXT)
     };
@@ -608,6 +633,8 @@ pub fn stall_decision(inputs: &StallInputs<'_>) -> StallDecision {
         (true, reason) => {
             let prompt = if reason == REASON_DIAGNOSTIC_STALL {
                 DIAGNOSTIC_NUDGE_TEXT
+            } else if reason == REASON_COORDINATOR_PLAN_STALL {
+                COORDINATOR_PLAN_NUDGE_TEXT
             } else {
                 NUDGE_TEXT
             };

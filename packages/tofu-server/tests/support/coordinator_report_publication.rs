@@ -679,7 +679,11 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
                     })
                     .any(|text| text.starts_with("[Commitment due: nonhuman notice"));
                 if !is_due_notice && is_board_revival {
-                    send(&mut wire, json!({"content":"Board check noted.\n[END_TURN: done]"}), "stop");
+                    send(
+                        &mut wire,
+                        json!({"content":"Board check noted.\n[END_TURN: done]"}),
+                        "stop",
+                    );
                     continue;
                 }
                 break (wire, wake);

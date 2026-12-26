@@ -864,12 +864,18 @@ fn start_server_at_connection_using(
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let stderr_text = Arc::new(Mutex::new(String::new()));
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
     {
         let stderr_text = Arc::clone(&stderr_text);
         thread::spawn(move || {
             let mut reader = BufReader::new(stderr);
             let mut line = String::new();
+            let mut signaled = false;
             while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if !signaled && line.contains("event=server.composition") {
+                    signaled = true;
+                    let _ = ready_tx.send(());
+                }
                 if let Ok(mut sink) = stderr_text.lock() {
                     sink.push_str(&line);
                 }
@@ -904,6 +910,23 @@ fn start_server_at_connection_using(
             }
         }
     };
+    // Wait for `event=server.composition` (logged right after storage
+    // readiness, personal admin key bootstrap, `recover_orphaned_turns_on_boot`,
+    // and `LifecycleState::Ready`) so tests never race boot recovery.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match ready_rx.recv_timeout(remaining) {
+        Ok(()) => {}
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let diagnostics = stderr_text.lock().map(|t| t.clone()).unwrap_or_default();
+            panic!(
+                "server did not complete boot composition before deadline; stderr:\n{diagnostics}"
+            );
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let diagnostics = stderr_text.lock().map(|t| t.clone()).unwrap_or_default();
+            panic!("server exited before completing boot composition; stderr:\n{diagnostics}");
+        }
+    }
     RunningServer {
         child,
         address,
@@ -2828,13 +2851,7 @@ fn supervision_intervene_stop_persists_durable_stop_fence() {
 
     let route = format!("/api/v4/conversations/{conversation}/intervene");
     let body = json!({"action": "stop", "reason": "stale_ship"}).to_string();
-    let response = request_with_body(
-        server.address,
-        "POST",
-        &route,
-        Some("application/json"),
-        &body,
-    );
+    let response = request_with_body(server.address, "POST", &route, None, &body);
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     drop(server);
 

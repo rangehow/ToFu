@@ -659,7 +659,7 @@ async fn dismiss_single_record(
 }
 
 /// Dismiss one owner-scoped open non-blocking proactive question by ID.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(in crate::routes) async fn dismiss_proactive_question(
     routes: &NativeRoutes,
     owner: i64,

@@ -3753,6 +3753,43 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
       security:
       - bearerAuth: []
+  /api/desktop/ws:
+    get:
+      operationId: desktop_ws_get
+      tags:
+      - devices
+      summary: Paired desktop node bridge WebSocket
+      description: Full-duplex command transport for a paired tofu-node desktop host (subprotocol tofu.desktop.v3).
+      parameters: []
+      responses:
+        '101':
+          description: WebSocket upgrade
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Service unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      security:
+      - bearerAuth: []
   /mcp:
     post:
       operationId: mcp_streamable_http_post
@@ -13787,6 +13824,145 @@ paths:
             schema:
               type: object
               additionalProperties: true
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/conversations/{conv_id}/clear-session:
+    post:
+      operationId: api_v1_conversations_v4_clear_session_post
+      tags:
+      - conversations
+      summary: Clear a conversation view into a fresh session epoch without breaking background continuity
+      description: 'Starts a new session epoch on the same conversationId without deleting canonical Turns or
+        rotating coordinator bindings. Running Workers, Task Board items, Deliverables, Proactive Questions,
+        Project Memory, Watches, and IM bindings remain intact. With `dryRun: true`, returns an authoritative
+        preview of what will be archived from the default view vs preserved. On commit (`dryRun: false`),
+        refuses `409 conversation_busy` if this conversation itself has a live running attempt, atomically
+        appends a `session_boundary` Turn on `main` (resetting the Context Ledger frame in the same storage
+        transaction), updates the conversation floor metadata, clears stale tool-disclosure/Layer-1 caches,
+        and notifies connected clients.'
+      parameters:
+      - name: conv_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                mode:
+                  type: string
+                  enum:
+                  - handoff
+                  - blank
+                  default: handoff
+                prunePendingQueue:
+                  type: boolean
+                  default: false
+                dryRun:
+                  type: boolean
+                  default: false
+      responses:
+        '200':
+          description: Session clear preview or committed new session boundary
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    required:
+                    - conversationId
+                    - dryRun
+                    - mode
+                    - epoch
+                    - floorOrdinal
+                    - archivedTurnCount
+                    - preserved
+                    properties:
+                      conversationId:
+                        type: string
+                      dryRun:
+                        type: boolean
+                      mode:
+                        type: string
+                        enum:
+                        - handoff
+                        - blank
+                      epoch:
+                        type: integer
+                        minimum: 0
+                      floorOrdinal:
+                        type: integer
+                        minimum: 0
+                      archivedTurnCount:
+                        type: integer
+                        minimum: 0
+                      boundaryTurnId:
+                        type: string
+                      clearedQueueCount:
+                        type: integer
+                        minimum: 0
+                      busy:
+                        type: boolean
+                      alreadyClear:
+                        type: boolean
+                      preserved:
+                        type: object
+                        required:
+                        - openTasks
+                        - activeWorkers
+                        - openQuestions
+                        - deliverables
+                        properties:
+                          openTasks:
+                            type: integer
+                            minimum: 0
+                          activeWorkers:
+                            type: integer
+                            minimum: 0
+                          openQuestions:
+                            type: integer
+                            minimum: 0
+                          deliverables:
+                            type: integer
+                            minimum: 0
+                          pendingQueue:
+                            type: integer
+                            minimum: 0
+                      turn:
+                        type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid clear-session request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Conversation not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: conversation_busy or watchdog_conversation_protected
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
       security:
       - bearerAuth:
         - conversations

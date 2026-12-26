@@ -18,7 +18,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use tofu_server::config::ConfigError;
-use tofu_server::server::{run_check, run_serve};
+use tofu_server::local_kernel;
+use tofu_server::server::{run_check, run_serve, run_serve_with_local_kernel};
 use tofu_server::{LogLevel, Logger, ServerConfig, ServerError};
 use tofu_storage_client::{read_connection_file, StorageV2Client};
 
@@ -170,19 +171,33 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut config = match ServerConfig::from_env() {
+    let mut config = match ServerConfig::from_env_with_listen(cli.listen) {
         Ok(config) => config,
         Err(error) => {
             eprintln!("tofu-server: {error}");
             return ExitCode::from(2);
         }
     };
-    if let Some(listen) = cli.listen {
-        config = config.with_listen(listen);
-    }
     if let Some(level) = cli.log_level {
         config = config.with_log_level(level);
     }
+    let local_kernel_mode =
+        matches!(cli.command, Command::Serve) && local_kernel::is_local_kernel_env();
+    let local_kernel_secret = if local_kernel_mode {
+        if let Err(error) = local_kernel::validate_loopback_listen(config.listen) {
+            eprintln!("tofu-server: {error}");
+            return ExitCode::from(2);
+        }
+        match local_kernel::read_secret_from_stdin() {
+            Ok(secret) => Some(secret),
+            Err(error) => {
+                eprintln!("tofu-server: {error}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
+    };
     let logger = match Logger::new(config.log_level, cli.log_file.as_deref()) {
         Ok(logger) => logger,
         Err(error) => {
@@ -208,7 +223,12 @@ fn main() -> ExitCode {
             tofu_core_utils::llm_audit::init_logs_dir(
                 tofu_core_utils::llm_audit::resolve_logs_dir_from_data_dir(&config.data_dir),
             );
-            runtime.block_on(run_serve(config, logger)).map(|_| ())
+            match local_kernel_secret {
+                Some(secret) => runtime
+                    .block_on(run_serve_with_local_kernel(config, logger, Some(secret)))
+                    .map(|_| ()),
+                None => runtime.block_on(run_serve(config, logger)).map(|_| ()),
+            }
         }
         Command::Check => {
             let result = run_check(config, logger);
@@ -235,6 +255,7 @@ fn main() -> ExitCode {
             eprintln!("tofu-server: {error}");
             match &error {
                 ServerError::Config(_) => ExitCode::from(2),
+                ServerError::Lock(_) if local_kernel_mode => ExitCode::from(2),
                 _ => ExitCode::FAILURE,
             }
         }

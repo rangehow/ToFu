@@ -208,6 +208,12 @@ pub fn normalize_controller_url(value: &str, require_loopback: bool) -> ProxyCon
         format!("http://{trimmed}")
     };
     let parts = split_url_like_python(&text);
+    if parts.scheme != "http" {
+        return Err(format!(
+            "mihomo external-controller must use http://; refusing scheme {}",
+            py_repr_str(&parts.scheme)
+        ));
+    }
     let mut host = parts.hostname.clone();
     if matches!(host.as_str(), "0.0.0.0" | "::" | "[::]") {
         let mut netloc = "127.0.0.1".to_string();
@@ -471,6 +477,11 @@ fn discover_mihomo_configs() -> Vec<Value> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
+    #[cfg(unix)]
+    let current_uid: Option<u32> = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+    };
     let mut found = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -483,6 +494,14 @@ fn discover_mihomo_configs() -> Vec<Value> {
         let Ok(pid) = name_str.parse::<u64>() else {
             continue;
         };
+        #[cfg(unix)]
+        if let Some(my_uid) = current_uid {
+            use std::os::unix::fs::MetadataExt;
+            let same_uid = entry.metadata().ok().is_some_and(|m| m.uid() == my_uid);
+            if !same_uid {
+                continue;
+            }
+        }
         let cmdline_path = entry.path().join("cmdline");
         let Ok(mut file) = File::open(&cmdline_path) else {
             continue;

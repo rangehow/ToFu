@@ -163,6 +163,7 @@ pub const PUBLIC_PROJECTION_FIELDS: &[&str] = &[
     "origin",
     "contextSnapshot",
     "compaction",
+    "sessionBoundary",
     "imageGeneration",
     "proposedPlan",
     "planExecution",

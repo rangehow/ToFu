@@ -256,9 +256,13 @@ pub fn parse_callback_input(raw: &str) -> Value {
     })
 }
 
+fn redact_upstream_detail(raw: &str, max_chars: usize) -> String {
+    truncate_chars(&tofu_bytes_util::redact::redact_text(raw), max_chars)
+}
+
 /// Turn an upstream non-200 token-exchange response into a clear human-readable message.
 pub fn explain_exchange_failure(status: i64, body: &str, provider: &str) -> String {
-    let upstream = if body.is_empty() {
+    let raw_upstream = if body.is_empty() {
         String::new()
     } else if let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(body) {
         match parsed.get("error") {
@@ -303,6 +307,11 @@ pub fn explain_exchange_failure(status: i64, body: &str, provider: &str) -> Stri
         }
     } else {
         truncate_chars(body, 200)
+    };
+    let upstream = if raw_upstream.is_empty() {
+        raw_upstream
+    } else {
+        redact_upstream_detail(&raw_upstream, 300)
     };
 
     if provider == "claude" {
@@ -724,7 +733,7 @@ pub fn codex_parse_device_usercode(status: i64, body: &str) -> Result<Value, OAu
     if !(200..300).contains(&status) {
         return Err(
             OAuthError::exchange(explain_exchange_failure(status, body, "codex"), status)
-                .with_detail(truncate_chars(body, 500)),
+                .with_detail(redact_upstream_detail(body, 500)),
         );
     }
     let data: Map<String, Value> = match serde_json::from_str::<Value>(body) {
@@ -750,7 +759,7 @@ pub fn codex_parse_device_usercode(status: i64, body: &str) -> Result<Value, OAu
     if device_auth_id.is_empty() || user_code.is_empty() {
         return Err(
             OAuthError::exchange("OpenAI device login did not return a code", status)
-                .with_detail(truncate_chars(body, 300)),
+                .with_detail(redact_upstream_detail(body, 300)),
         );
     }
     let mut interval = CODEX_DEVICE_POLL_INTERVAL;
@@ -781,7 +790,7 @@ pub fn codex_parse_device_poll(status: i64, body: &str) -> Result<Value, OAuthEr
     if !(200..300).contains(&status) {
         return Err(
             OAuthError::exchange(explain_exchange_failure(status, body, "codex"), status)
-                .with_detail(truncate_chars(body, 500)),
+                .with_detail(redact_upstream_detail(body, 500)),
         );
     }
     let data: Map<String, Value> = match serde_json::from_str::<Value>(body) {
@@ -802,7 +811,7 @@ pub fn codex_parse_device_poll(status: i64, body: &str) -> Result<Value, OAuthEr
             "OpenAI device login did not return an authorization code",
             status,
         )
-        .with_detail(truncate_chars(body, 300)));
+        .with_detail(redact_upstream_detail(body, 300)));
     }
     Ok(json!({
         "pending": false,
@@ -828,7 +837,8 @@ pub fn build_claude_token_data(
     let access_token = py_str_or_empty(obj.get("access_token"));
     if access_token.is_empty() {
         if from_browser {
-            let detail = truncate_chars(&serde_json::to_string(data).unwrap_or_default(), 300);
+            let detail =
+                redact_upstream_detail(&serde_json::to_string(data).unwrap_or_default(), 300);
             return Err(OAuthError::exchange(
                 "Token response from the browser contained no access_token",
                 0,
@@ -876,7 +886,8 @@ pub fn build_codex_token_data(
     let access_token = py_str_or_empty(obj.get("access_token"));
     if access_token.is_empty() {
         if from_browser {
-            let detail = truncate_chars(&serde_json::to_string(data).unwrap_or_default(), 300);
+            let detail =
+                redact_upstream_detail(&serde_json::to_string(data).unwrap_or_default(), 300);
             return Err(OAuthError::exchange(
                 "Token response from the browser contained no access_token",
                 0,
@@ -994,6 +1005,8 @@ pub fn codex_apply_refresh_success(
     let new_refresh = data
         .get("refresh_token")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or(refresh_tok)
         .to_owned();
     let id_token = py_str_or_empty(data.get("id_token"));
@@ -1056,6 +1069,8 @@ pub fn claude_apply_refresh_success(
     let new_refresh = data
         .get("refresh_token")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or(refresh_tok)
         .to_owned();
     let expires_in_val = data
@@ -1069,6 +1084,9 @@ pub fn claude_apply_refresh_success(
     out.insert("expire".to_owned(), json!(now + expires_in_f));
     out.insert("expires_in".to_owned(), expires_in_val);
     out.insert("last_refresh".to_owned(), Value::String(utc_iso_z(now)));
+    out.remove("access_invalidated_at");
+    out.remove("refresh_invalidated_at");
+    out.remove("refresh_invalidated_reason");
     json!({"ok": true, "stored": Value::Object(out), "expires_in": expires_in_f as i64})
 }
 
@@ -1080,6 +1098,15 @@ pub fn kimi_apply_refresh_updates(
     let mut out = current.cloned().unwrap_or_default();
     if let Some(updates) = classified.get("updates").and_then(Value::as_object) {
         for (k, v) in updates {
+            if k == "refresh_token"
+                && v.as_str().is_some_and(|s| s.trim().is_empty())
+                && out
+                    .get("refresh_token")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                continue;
+            }
             out.insert(k.clone(), v.clone());
         }
     }

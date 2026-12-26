@@ -70,33 +70,46 @@ impl BoundedExecOutcome {
     }
 }
 
+struct PipeBufferState {
+    kept: Vec<u8>,
+    truncated: bool,
+    finished: bool,
+}
+
 struct BoundedPipeTask {
-    state: Arc<(Mutex<Option<(Vec<u8>, bool)>>, Condvar)>,
+    state: Arc<(Mutex<PipeBufferState>, Condvar)>,
 }
 
 impl BoundedPipeTask {
     fn spawn<R: Read + Send + 'static>(mut reader: R, max_bytes: usize) -> Self {
-        let state = Arc::new((Mutex::new(None), Condvar::new()));
+        let state = Arc::new((
+            Mutex::new(PipeBufferState {
+                kept: Vec::new(),
+                truncated: false,
+                finished: false,
+            }),
+            Condvar::new(),
+        ));
         let bg = Arc::clone(&state);
-        let _ = thread::Builder::new()
+        let spawn_res = thread::Builder::new()
             .name("tofu-pipe-drain".into())
             .spawn(move || {
-                let mut kept = Vec::new();
-                let mut truncated = false;
                 let mut buf = [0u8; PIPE_CHUNK_BYTES];
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            if kept.len() < max_bytes {
-                                let room = max_bytes - kept.len();
+                            let (lock, _) = &*bg;
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.kept.len() < max_bytes {
+                                let room = max_bytes - guard.kept.len();
                                 let take = n.min(room);
-                                kept.extend_from_slice(&buf[..take]);
+                                guard.kept.extend_from_slice(&buf[..take]);
                                 if take < n {
-                                    truncated = true;
+                                    guard.truncated = true;
                                 }
                             } else {
-                                truncated = true;
+                                guard.truncated = true;
                             }
                         }
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -105,9 +118,15 @@ impl BoundedPipeTask {
                 }
                 let (lock, cvar) = &*bg;
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Some((kept, truncated));
+                guard.finished = true;
                 cvar.notify_all();
             });
+        if spawn_res.is_err() {
+            let (lock, cvar) = &*state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.finished = true;
+            cvar.notify_all();
+        }
         Self { state }
     }
 
@@ -115,21 +134,21 @@ impl BoundedPipeTask {
         let (lock, cvar) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(result) = guard.take() {
-                return result;
+            if guard.finished {
+                return (std::mem::take(&mut guard.kept), guard.truncated);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 // A detached grandchild may still hold the write end open;
-                // detach the drainer cleanly instead of hanging the caller.
-                return (Vec::new(), false);
+                // return all bytes captured so far instead of discarding them.
+                return (std::mem::take(&mut guard.kept), guard.truncated);
             }
             let (next, timeout_res) = cvar
                 .wait_timeout(guard, remaining)
                 .unwrap_or_else(|e| e.into_inner());
             guard = next;
             if timeout_res.timed_out() {
-                return guard.take().unwrap_or_default();
+                return (std::mem::take(&mut guard.kept), guard.truncated);
             }
         }
     }
@@ -357,10 +376,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sleeper_pid_file = dir.path().join("sleeper.pid");
         let mut cmd = Command::new("/bin/sh");
+        // Intentionally leave stdout inherited by the background sleeper so the
+        // pipe stays open past `reap_grace`; the caller must return promptly AND
+        // retain bytes already written before detachment.
         cmd.args([
             "-c",
             &format!(
-                "nohup sleep 10 </dev/null >/dev/null 2>&1 & echo $! > '{}'; printf 'ok'",
+                "printf 'ok'; sleep 10 </dev/null 2>/dev/null & echo $! > '{}'",
                 sleeper_pid_file.display()
             ),
         ]);
@@ -373,6 +395,7 @@ mod tests {
         )
         .expect("caller must return promptly even if grandchild survives");
         assert!(res.success());
+        assert_eq!(res.stdout, b"ok");
         assert!(started.elapsed() < Duration::from_secs(3));
 
         if let Ok(raw_pid) = std::fs::read_to_string(&sleeper_pid_file) {

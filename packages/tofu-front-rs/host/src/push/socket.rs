@@ -31,6 +31,14 @@ use tokio_tungstenite::WebSocketStream;
 pub const PUSH_RECEIVE_IDLE_TIMEOUT_SECONDS: u64 = 180;
 /// Outbound idle window in seconds before sending a keepalive ping frame.
 pub const PUSH_DRAIN_PING_SECONDS: u64 = 30;
+/// Fixed protocol bound on flushing a WebSocket Close handshake on teardown so
+/// a non-reading peer never holds socket shutdown for the full 180s idle window.
+const PUSH_CLOSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum echoed string length for ping `t` correlation tokens.
+const MAX_PING_ECHO_BYTES: usize = 128;
+/// Maximum validated length for subscription channel/taskId strings.
+const MAX_SUBSCRIBE_CHANNEL_BYTES: usize = 64;
+const MAX_SUBSCRIBE_TASK_ID_BYTES: usize = 256;
 /// RFC 6455 "going away" close code for server-side release.
 pub const PUSH_SERVER_RELEASE_CLOSE_CODE: u16 = 1001;
 /// Maximum WebSocket message / frame size in bytes.
@@ -165,7 +173,7 @@ struct Registration<'a> {
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
         self.client.disconnect();
-        self.hub.unregister(self.handle.id);
+        self.hub.unregister_local(self.handle.id);
         self.rpc.close(self.handle);
     }
 }
@@ -197,7 +205,6 @@ pub async fn serve_socket<S>(
     let mut ping_at = Instant::now() + timing.ping_after_idle;
     let mut receive_by = Instant::now() + timing.receive_idle;
     let mut batch = Batch::Idle;
-    let mut read_during_write = false;
     let end = loop {
         let idle = matches!(batch, Batch::Idle);
         let progress = tokio::select! {
@@ -214,17 +221,14 @@ pub async fn serve_socket<S>(
                 continue;
             }
             _ = sleep_until(receive_by) => break End::Release,
-            // One socket, one task. A blocked feed or flush must not mask
-            // a peer close, idle expiry, queue overflow or shutdown.
+            // One socket, one task. Keep polling reads during a stalled write
+            // so peer Close/EOF is observed immediately rather than waiting for
+            // the 180s receive idle deadline; outbound backpressure is enforced
+            // by PushClient's unified capacity/byte bounds and by not renewing
+            // `receive_by` while write-stalled.
             progress = poll_fn(|cx| {
                 if let Poll::Ready(result) = batch.poll_write(&mut socket, &client, cx) {
                     return Poll::Ready(Progress::Sent(result));
-                }
-                // Allow a peer Close or an in-flight request through, then
-                // propagate backpressure. A non-reading peer cannot pile up
-                // RPC replies or renew the idle deadline by sending pings.
-                if read_during_write {
-                    return Poll::Pending;
                 }
                 socket.poll_next_unpin(cx).map(Progress::Received)
             }) => progress,
@@ -232,19 +236,24 @@ pub async fn serve_socket<S>(
         let incoming = match progress {
             Progress::Sent(Ok(())) => {
                 batch = Batch::Idle;
-                read_during_write = false;
                 ping_at = Instant::now() + timing.ping_after_idle;
                 continue;
             }
             Progress::Sent(Err(end)) => break end,
-            Progress::Received(incoming) => {
-                read_during_write = !idle;
-                incoming
-            }
+            Progress::Received(incoming) => incoming,
         };
         let message = match incoming {
             Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => msg,
             Some(Ok(Message::Close(_))) => break End::PeerClose,
+            Some(Ok(Message::Ping(_))) => {
+                // Tungstenite queues the matching Pong internally; transition
+                // out of Idle so `poll_flush_unpin` actively drives it out even
+                // under partial writes.
+                if matches!(batch, Batch::Idle) {
+                    batch = Batch::Flush;
+                }
+                continue;
+            }
             Some(Ok(_)) => continue,
             Some(Err(WsError::Capacity(CapacityError::MessageTooLong { .. }))) => {
                 break End::TooBig
@@ -254,7 +263,12 @@ pub async fn serve_socket<S>(
         if !client.is_connected() {
             break End::Release;
         }
-        receive_by = Instant::now() + timing.receive_idle;
+        // Only renew the idle receive deadline when the peer is draining its
+        // outbound buffer; a non-reading peer cannot keep a stalled socket
+        // alive indefinitely by sending pings.
+        if idle {
+            receive_by = Instant::now() + timing.receive_idle;
+        }
         if let Received::Release = receive_frame(
             message.into_data().as_ref(),
             &handle,
@@ -268,7 +282,7 @@ pub async fn serve_socket<S>(
     };
 
     // Releasing the slot never depends on the peer draining its socket.
-    let can_wait = client.is_connected() && matches!(batch, Batch::Idle);
+    let can_wait = !hub.is_draining() && client.is_connected() && matches!(batch, Batch::Idle);
     drop(registration);
     let close = tokio::task::unconstrained(async {
         let code = match end {
@@ -286,7 +300,8 @@ pub async fn serve_socket<S>(
             .await
     });
     if can_wait {
-        let _ = tokio::time::timeout_at(receive_by, close).await;
+        let close_deadline = receive_by.min(Instant::now() + PUSH_CLOSE_HANDSHAKE_TIMEOUT);
+        let _ = tokio::time::timeout_at(close_deadline, close).await;
     } else {
         // Try the normal close even at shutdown, but never park on a stalled write.
         let _ = close.now_or_never();
@@ -319,6 +334,19 @@ fn receive_frame(
     Received::Done
 }
 
+fn valid_subscription_token(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty() && value.len() <= max_bytes && !value.bytes().any(|b| b.is_ascii_control())
+}
+
+fn bounded_ping_echo(value: Option<&Value>) -> Value {
+    match value {
+        None | Some(Value::Null) => Value::Null,
+        Some(v @ (Value::Bool(_) | Value::Number(_))) => v.clone(),
+        Some(Value::String(s)) if s.len() <= MAX_PING_ECHO_BYTES => Value::String(s.clone()),
+        Some(_) => Value::Null,
+    }
+}
+
 fn handle_client_frame(
     frame: &Map<String, Value>,
     handle: &SocketHandle,
@@ -337,14 +365,18 @@ fn handle_client_frame(
         Some(_) => None,
     };
     match action {
-        "subscribe" if !channel.is_empty() => {
-            if let Some(task_id) = task_id {
-                let _ = hub.subscribe(handle.id, channel, task_id);
+        "subscribe" if valid_subscription_token(channel, MAX_SUBSCRIBE_CHANNEL_BYTES) => {
+            if let Some(task_id) =
+                task_id.filter(|id| valid_subscription_token(id, MAX_SUBSCRIBE_TASK_ID_BYTES))
+            {
+                hub.subscribe_local(handle.id, channel, task_id);
             }
         }
-        "unsubscribe" if !channel.is_empty() => {
-            if let Some(task_id) = task_id {
-                let _ = hub.unsubscribe(handle.id, channel, task_id);
+        "unsubscribe" if valid_subscription_token(channel, MAX_SUBSCRIBE_CHANNEL_BYTES) => {
+            if let Some(task_id) =
+                task_id.filter(|id| valid_subscription_token(id, MAX_SUBSCRIBE_TASK_ID_BYTES))
+            {
+                hub.unsubscribe_local(handle.id, channel, task_id);
             }
         }
         "abort" if channel == "chat" && frame.get("taskId").is_some() && task_id != Some("*") => {
@@ -356,7 +388,7 @@ fn handle_client_frame(
             let mut pong = Map::new();
             pong.insert("channel".into(), json!("system"));
             pong.insert("type".into(), json!("pong"));
-            pong.insert("t".into(), frame.get("t").cloned().unwrap_or(Value::Null));
+            pong.insert("t".into(), bounded_ping_echo(frame.get("t")));
             if let Some(current_build) = build_id.and_then(|provider| provider()) {
                 pong.insert("buildId".into(), Value::String(current_build));
             }
@@ -571,5 +603,37 @@ mod tests {
             HeaderValue::from_static("tofu.push.v1, tofu.origin-proof.not-hex"),
         );
         assert_eq!(extract_push_origin_proof(&headers), None);
+    }
+
+    #[tokio::test]
+    async fn peer_close_after_inbound_ping_during_stalled_write_exits_immediately() {
+        let (socket, mut peer) = sockets().await;
+        let hub = Arc::new(PushHub::new());
+        let admitted = admit(&hub);
+        let mut serving = Box::pin(serve_socket(
+            socket,
+            admitted,
+            hub.clone(),
+            Arc::new(TestRpc::default()),
+            PushTiming::default(),
+        ));
+        // Stall outbound flush into 64-byte duplex buffer.
+        assert_eq!(
+            hub.deliver("chat", "task", "1", None, "x".repeat(256).into()),
+            1
+        );
+        assert!(serving.as_mut().now_or_never().is_none());
+        // First inbound frame while write-stalled (previously tripped read_during_write).
+        peer.send(Message::text(r#"{"action":"ping","t":1}"#))
+            .await
+            .unwrap();
+        assert!(serving.as_mut().now_or_never().is_none());
+        // Peer now closes without reading the stalled frame; server must observe Close immediately.
+        peer.close(None).await.unwrap();
+        assert!(
+            serving.as_mut().now_or_never().is_some(),
+            "peer Close after inbound frame during stalled write must release socket immediately"
+        );
+        assert_eq!(hub.client_count(), 0);
     }
 }

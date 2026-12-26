@@ -1000,11 +1000,14 @@ pub fn reconcile_document_with_catalog_overlay(
                     }
                 }
 
-                let is_upstream_auto = mobj
+                let prov_str = mobj
                     .get("metadata_provenance")
                     .and_then(Value::as_str)
-                    .is_some_and(|p| p != "official_catalog");
-                if current_state != "ready" || is_upstream_auto {
+                    .unwrap_or("");
+                let is_owner_override = prov_str == "owner_override";
+                let is_upstream_auto =
+                    !is_owner_override && !prov_str.is_empty() && prov_str != "official_catalog";
+                if !is_owner_override && (current_state != "ready" || is_upstream_auto) {
                     if !mobj.contains_key("registration_metadata") || is_upstream_auto {
                         if let Some(rm) = ov_model.get("registration_metadata") {
                             if mobj.get("registration_metadata") != Some(rm) {

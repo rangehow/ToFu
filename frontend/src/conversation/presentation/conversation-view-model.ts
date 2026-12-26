@@ -75,6 +75,7 @@ export type {
   OriginBlockViewModel,
   ContextBlockViewModel,
   CompactionBlockViewModel,
+  SessionBoundaryBlockViewModel,
   RolledBackBlockViewModel,
   ImageGenerationBlockViewModel,
   ProposedPlanBlockViewModel,

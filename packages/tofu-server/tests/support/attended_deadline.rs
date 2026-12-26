@@ -188,7 +188,11 @@ fn verify(
             "{row}"
         );
     }
-    assert_eq!(expired["settlement"]["resumeOptions"], json!([]), "{expired}");
+    assert_eq!(
+        expired["settlement"]["resumeOptions"],
+        json!([]),
+        "{expired}"
+    );
     assert_eq!(
         active["settlement"]["resumeOptions"],
         json!([{"operation": "regenerate", "anchor": {"type": "turn_start"}}]),

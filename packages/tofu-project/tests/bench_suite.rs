@@ -200,10 +200,8 @@ fn bench_fuse_walk_and_plan_content() {
 
 #[test]
 fn bench_git_landing_and_lanes_ops() {
-    use base64::Engine as _;
-    use serde_json::{Map, Value};
     use std::collections::HashMap;
-    use tofu_project::git_landing_engine::{bl_sanity_check_tree_rust, cl_generated_tree_rust};
+    use tofu_project::git_landing_engine::{publication, verify_worktree_checkpoint};
     use tofu_project::landing_verification::lv_check_revision_prep_rust;
 
     let stamp = SystemTime::now()
@@ -220,35 +218,15 @@ fn bench_git_landing_and_lanes_ops() {
     git(&repo, &["commit", "-m", "initial"]);
     let base_sha = git(&repo, &["rev-parse", "HEAD"]);
 
-    // Commit 20 32-KB blobs (JSON + Rust + Python) on a feature branch for sanity-check bench.
     git(&repo, &["checkout", "-b", "feature/bench"]);
     fs::create_dir_all(repo.join("src")).unwrap();
     for i in 0..20usize {
-        if i % 3 == 0 {
-            let mut entries = Map::new();
-            for j in 0..400usize {
-                entries.insert(
-                    format!("k_{i}_{j}"),
-                    json!(format!("value_payload_{j:04}_abcdef")),
-                );
-            }
-            fs::write(
-                repo.join(format!("src/data_{i:02}.json")),
-                Value::Object(entries).to_string(),
-            )
-            .unwrap();
-        } else if i % 3 == 1 {
-            let body = format!("def fn_{i}(x):\n    return x + {i}\n").repeat(800);
-            fs::write(repo.join(format!("src/mod_{i:02}.py")), body).unwrap();
-        } else {
-            let body = format!("pub fn rust_fn_{i}(x: u64) -> u64 {{ x + {i} }}\n").repeat(700);
-            fs::write(repo.join(format!("src/mod_{i:02}.rs")), body).unwrap();
-        }
+        let body = format!("pub fn rust_fn_{i}(x: u64) -> u64 {{ x + {i} }}\n").repeat(200);
+        fs::write(repo.join(format!("src/mod_{i:02}.rs")), body).unwrap();
     }
     git(&repo, &["add", "."]);
-    git(&repo, &["commit", "-m", "add 20 blobs"]);
+    git(&repo, &["commit", "-m", "add 20 modules"]);
     let head_sha = git(&repo, &["rev-parse", "HEAD"]);
-    let head_tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
     let env: HashMap<String, String> = std::env::vars().collect();
     let repo_str = repo.to_str().unwrap();
 
@@ -260,35 +238,27 @@ fn bench_git_landing_and_lanes_ops() {
     }
     let lv_ms = t_lv.elapsed().as_secs_f64() * 1_000.0;
 
-    // 2. cl_generated_tree_rust (30 files).
-    let mut outputs_b64 = Map::new();
-    let payload_4kb = "generated_contract_line = 1234567890;\n".repeat(100);
-    let b64_4kb = base64::engine::general_purpose::STANDARD.encode(payload_4kb.as_bytes());
-    for i in 0..30usize {
-        outputs_b64.insert(
-            format!("gen/file_{i:02}.rs"),
-            Value::String(b64_4kb.clone()),
-        );
+    // 2. verify_worktree_checkpoint (5 runs).
+    let t_cp = Instant::now();
+    for _ in 0..5 {
+        let cp = verify_worktree_checkpoint(&repo, "bench-worker", None, &env).unwrap();
+        assert_eq!(cp["sourceTip"].as_str(), Some(head_sha.as_str()));
     }
-    let old_modes = HashMap::new();
-    let t_gen = Instant::now();
-    let gen_tree =
-        cl_generated_tree_rust(repo_str, &head_tree, &outputs_b64, &old_modes, &env).unwrap();
-    let gen_ms = t_gen.elapsed().as_secs_f64() * 1_000.0;
-    assert_eq!(gen_tree.len(), 40);
+    let cp_ms = t_cp.elapsed().as_secs_f64() * 1_000.0;
 
-    // 3. bl_sanity_check_tree_rust (20 blobs).
-    let t_sanity = Instant::now();
-    let sanity = bl_sanity_check_tree_rust(repo_str, &base_sha, &head_tree, &env).unwrap();
-    let sanity_ms = t_sanity.elapsed().as_secs_f64() * 1_000.0;
-    assert_eq!(sanity["status"], "ok");
+    // 3. Direct fast-by-default publication::land (20-file branch).
+    git(&repo, &["checkout", "main"]);
+    let t_land = Instant::now();
+    let landed = publication::land(&repo, "feature/bench", &env).unwrap();
+    let land_ms = t_land.elapsed().as_secs_f64() * 1_000.0;
+    assert_eq!(landed["status"], "landed");
 
     let report = json!({
         "suite": "tofu-project",
         "bench": "git_landing_and_lanes_ops",
         "lv_prep_5x_ms": (lv_ms * 100.0).round() / 100.0,
-        "cl_generated_tree_30f_ms": (gen_ms * 100.0).round() / 100.0,
-        "bl_sanity_check_20b_ms": (sanity_ms * 100.0).round() / 100.0,
+        "checkpoint_5x_ms": (cp_ms * 100.0).round() / 100.0,
+        "direct_land_20f_ms": (land_ms * 100.0).round() / 100.0,
     });
     println!("TOFU_BENCH_JSON:{report}");
     let _ = fs::remove_dir_all(&repo);

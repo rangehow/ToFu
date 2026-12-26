@@ -18,8 +18,12 @@ use serde_json::Value;
 
 /// Reconstruct provider-neutral wire messages from stored evidence. Route
 /// selection and live context acquisition belong to the execution owner.
+///
+/// Runs `strip_non_api_fields_messages` LAST so replay-bearing fields
+/// (reasoning/tool metadata) remain intact during empty-assistant filtering
+/// and same-role merging before final API wire projection.
 pub fn reconstruct_snapshot_messages(messages: &[Value]) -> Vec<Value> {
-    let (mut clean, _, _) = fields::strip_non_api_fields_messages(messages, true);
+    let mut clean: Vec<Value> = messages.to_vec();
     let (updates, _, _) = messages::plan_strip_empty_text_blocks(&clean);
     for update in updates {
         let Some(index) = update["index"].as_u64().map(|idx| idx as usize) else {
@@ -50,7 +54,8 @@ pub fn reconstruct_snapshot_messages(messages: &[Value]) -> Vec<Value> {
             }
         }
     }
-    clean
+    let (stripped, _, _) = fields::strip_non_api_fields_messages(&clean, false);
+    stripped
 }
 
 #[cfg(test)]
@@ -343,5 +348,43 @@ mod tests {
             py_compat::dumps_spaced_sorted(&json!({"b": 1, "a": "x\n\"y"})),
             r#"{"a": "x\n\"y", "b": 1}"#
         );
+    }
+
+    #[test]
+    fn reconstruct_snapshot_strips_non_api_fields_after_merge_and_normalization() {
+        let raw = vec![
+            json!({
+                "role": "user",
+                "content": "first",
+                "_isObjectiveAnchor": true,
+                "_privateTag": "drop-me"
+            }),
+            json!({
+                "role": "user",
+                "content": "second",
+                "_privateTag": "drop-me-too"
+            }),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "_responses_items": [{"type": "reasoning", "id": "rs_1"}]
+            }),
+            json!({
+                "role": "assistant",
+                "content": "final answer"
+            }),
+        ];
+        let clean = reconstruct_snapshot_messages(&raw);
+        // Replay-bearing assistant turn must survive ghost drop and must NOT merge into next assistant turn.
+        assert_eq!(clean.len(), 3);
+        assert_eq!(clean[1]["role"], "assistant");
+        assert_eq!(clean[2]["content"], "final answer");
+        for msg in &clean {
+            let obj = msg.as_object().unwrap();
+            assert!(
+                !obj.keys().any(|k| k.starts_with('_')),
+                "reconstructed message leaked private field: {msg}"
+            );
+        }
     }
 }

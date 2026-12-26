@@ -1916,6 +1916,7 @@ pub(super) fn visible_shape(
         "origin",
         "contextSnapshot",
         "compaction",
+        "sessionBoundary",
         "imageGeneration",
         "proposedPlan",
         "planExecution",
@@ -1940,14 +1941,8 @@ pub(super) fn visible_shape(
         }
     }
     if !projection.contains_key("content") {
-        projection.insert(
-            "content".to_owned(),
-            message
-                .get("text")
-                .cloned()
-                .filter(|v| !v.is_null())
-                .unwrap_or_else(|| json!("")),
-        );
+        let fallback = message.get("text").cloned().filter(|v| !v.is_null());
+        projection.insert("content".to_owned(), fallback.unwrap_or_else(|| json!("")));
     }
     projection
         .entry("thinking".to_owned())

@@ -447,21 +447,33 @@ fn signal_verified_launcher_pid(pid: i64, expected_start_ticks: Option<i64>) {
 /// Returns `0` only once the launcher lock is released, or `1` if the instance
 /// did not stop within the drain deadline.
 pub(super) fn stop_running_desktop_instance(project: &Path) -> i32 {
-    stop_running_desktop_instance_with_wait(project, Duration::from_secs(15))
-}
-
-pub(super) fn stop_running_desktop_instance_with_wait(
-    project: &Path,
-    wait_timeout: Duration,
-) -> i32 {
     let canonical = tofu_manager::win32::canonical_path(project);
     let runtime_root = resolve_runtime_root_for_project(&canonical);
+    let configured = std::env::var("TOFU_SUPERVISOR_PORT")
+        .ok()
+        .and_then(|port| port.trim().parse::<u16>().ok())
+        .filter(|port| *port != 0);
+    stop_desktop_at(
+        &canonical,
+        &runtime_root,
+        configured.into_iter().chain([15001]),
+        Duration::from_secs(15),
+    )
+}
+
+// Only the production boundary above resolves ambient paths and fallback ports.
+pub(super) fn stop_desktop_at(
+    project: &Path,
+    runtime_root: &Path,
+    fallback_ports: impl IntoIterator<Item = u16>,
+    wait_timeout: Duration,
+) -> i32 {
     let data_dir = runtime_root.join("data");
     let meta_path = data_dir.join(".desktop-launcher.meta.json");
     let stop_file = data_dir.join(".desktop-launcher.stop");
 
     let mut candidate_ports: Vec<u16> = Vec::new();
-    let mut target_project = canonical.clone();
+    let mut target_project = project.to_path_buf();
     let mut launcher_pid: Option<i64> = None;
     let mut launcher_start_ticks: Option<i64> = None;
     if let Ok(raw) = fs::read_to_string(&meta_path) {
@@ -498,15 +510,10 @@ pub(super) fn stop_running_desktop_instance_with_wait(
     #[cfg(not(unix))]
     let _ = (launcher_pid, launcher_start_ticks);
 
-    if let Ok(env_port) = std::env::var("TOFU_SUPERVISOR_PORT") {
-        if let Ok(port) = env_port.trim().parse::<u16>() {
-            if port > 0 && !candidate_ports.contains(&port) {
-                candidate_ports.push(port);
-            }
+    for port in fallback_ports {
+        if !candidate_ports.contains(&port) {
+            candidate_ports.push(port);
         }
-    }
-    if !candidate_ports.contains(&15001) {
-        candidate_ports.push(15001);
     }
     for port in candidate_ports {
         let body = json!({
@@ -518,7 +525,7 @@ pub(super) fn stop_running_desktop_instance_with_wait(
 
     let deadline = Instant::now() + wait_timeout;
     loop {
-        match try_acquire_desktop_instance(&runtime_root) {
+        match try_acquire_desktop_instance(runtime_root) {
             Ok(DesktopInstanceState::Acquired(lock)) => {
                 drop(lock);
                 return 0;

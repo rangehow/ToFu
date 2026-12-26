@@ -12,7 +12,7 @@ Entry points: `src/rootless_vm/` (with the `tofu-runtime-ops-cli` binary in
 `src/serverctl/common.rs`, `src/error.rs`.
 
 The shipped desktop payload is staged by `scripts/stage_native_bundle.sh`
-and launched by `packages/tofu-cli/src/desktop_launcher.rs`; this crate
+and launched by `packages/tofu-desktop/src/launcher/`; this crate
 owns the bridge operations those payloads speak, not packaging.
 
 ## Boundaries

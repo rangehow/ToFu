@@ -40,6 +40,10 @@ owner (`docs/RUST_REWRITE_EVIDENCE.md`).
   subcommands (`tofu install <pip|conda-deps|requirements|mypyc|wheels|artifacts|deps-json|tx|validate-pkgs>`
   and `tofu repair`) are retired and fail closed pointing to
   `tofu install source` or `install.sh`.
+- **Packaged desktop dispatch (`tofu-desktop`, `tofu-desktop-shell`)**:
+  `Tofu` / `Tofu.exe` / `tofu desktop` delegates cleanly via `tofu_desktop::DesktopHost`
+  into `packages/tofu-desktop/` (launcher, splash/recovery, `tofu://pair`) and
+  `packages/tofu-desktop-shell/` (Chromium `--app=`, Win32 DWM/icons/dialogs/locale).
 - **Subcommand binary dispatch (`src/dispatch.rs`)**: `serve`, `engine`, `db`,
   `sql-authority`, `node`, `mcp-host`, `channel-stdio-link`, `agent-runtime`,
   `fabric`, and `xtask` discover sibling -> unified root `target/{release,debug}`

@@ -1,9 +1,9 @@
 //! Desktop single-instance lock, bundle hardlink materialization, desktop entry
 //! executable resolution, CSPRNG process capability token, and graceful `--stop`
-//! coordination extracted from `desktop_launcher.rs`.
+//! coordination.
 
 use super::{existing_binary, invoked_as_desktop, resolve_runtime_root_for_project};
-use crate::http_client;
+use crate::loopback_http;
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -194,7 +194,7 @@ pub fn materialize_bundle_hardlinks(root: &Path) -> Result<usize, String> {
 /// If the running executable resides inside a deduplicated prebuilt bundle
 /// (either `<root>/Tofu.exe` or `<root>/bin/tofu.exe`), materialize its
 /// `bin/hardlinks.tsv` aliases idempotently.
-pub(crate) fn ensure_bundle_hardlinks_for_current_exe() -> Result<(), String> {
+pub fn ensure_bundle_hardlinks_for_current_exe() -> Result<(), String> {
     let Ok(exe) = std::env::current_exe() else {
         return Ok(());
     };
@@ -219,7 +219,7 @@ pub(crate) fn ensure_bundle_hardlinks_for_current_exe() -> Result<(), String> {
 /// Never returns bare `bin/tofu` / `tofu.exe`, because invoking the CLI alias
 /// with `--no-browser` or a bare `tofu://` URI fails when `argv[0]` is not a
 /// desktop entry name (`invoked_as_desktop`).
-pub(crate) fn resolve_desktop_entry_executable(project: &Path) -> Option<PathBuf> {
+pub fn resolve_desktop_entry_executable(project: &Path) -> Option<PathBuf> {
     let current = std::env::current_exe()
         .ok()
         .map(tofu_manager::win32::normalize_path);
@@ -241,8 +241,6 @@ pub(super) fn resolve_desktop_entry_executable_with_current(
         project.join("current").join("Tofu"),
         project.join("bin").join("tofu-desktop"),
     ];
-    // macOS app bundle: `project` is `Tofu.app/Contents/Resources`, while the
-    // launcher executable lives at `Tofu.app/Contents/MacOS/Tofu`.
     if let Some(contents) = project.parent() {
         candidates.push(contents.join("MacOS").join("Tofu"));
     }
@@ -437,15 +435,7 @@ fn signal_verified_launcher_pid(pid: i64, expected_start_ticks: Option<i64>) {
     }
 }
 
-/// Gracefully stop a running Tofu desktop instance for `project` (used by the
-/// Windows installer before in-place upgrade/uninstall so TofuDB flushes cleanly
-/// before any forceful cleanup, and by `Tofu --stop`).
-///
-/// Signals the running launcher (via the cross-platform `.desktop-launcher.stop`
-/// sentinel + verified Unix `SIGTERM`) so the launcher drains the worker, stops
-/// `tofu-node --tray` and `tofu-manager`, and releases `.desktop-launcher.lock`.
-/// Returns `0` only once the launcher lock is released, or `1` if the instance
-/// did not stop within the drain deadline.
+/// Gracefully stop a running Tofu desktop instance for `project`.
 pub(super) fn stop_running_desktop_instance(project: &Path) -> i32 {
     let canonical = tofu_manager::win32::canonical_path(project);
     let runtime_root = resolve_runtime_root_for_project(&canonical);
@@ -461,7 +451,6 @@ pub(super) fn stop_running_desktop_instance(project: &Path) -> i32 {
     )
 }
 
-// Only the production boundary above resolves ambient paths and fallback ports.
 pub(super) fn stop_desktop_at(
     project: &Path,
     runtime_root: &Path,
@@ -498,8 +487,6 @@ pub(super) fn stop_desktop_at(
         }
     }
 
-    // Write the cross-platform stop sentinel before contacting the supervisor so
-    // the running launcher tears down worker, tray, and manager together.
     if data_dir.is_dir() || fs::create_dir_all(&data_dir).is_ok() {
         let _ = fs::write(&stop_file, format!("{}\n", std::process::id()));
     }
@@ -520,7 +507,7 @@ pub(super) fn stop_desktop_at(
             "projectPath": target_project.to_string_lossy(),
             "source": "installer-stop",
         });
-        let _ = http_client::post_json("127.0.0.1", port, "/stop", &body, 3.0);
+        let _ = loopback_http::post_json("127.0.0.1", port, "/stop", &body, 3.0);
     }
 
     let deadline = Instant::now() + wait_timeout;

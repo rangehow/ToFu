@@ -1,41 +1,45 @@
 //! Native desktop launcher: one packaged app process tree.
 //!
 //! `Tofu` (the bundle copy of the `tofu` binary) starts the lifecycle manager
-//! for the application root, asks it to start the worker, opens the browser
-//! when the worker is ready, and runs `tofu-node --tray --local-server` for the
-//! in-process desktop node. The launcher hands the same one-shot process
-//! capability to the manager environment, so the worker and the local node
-//! agree without a stored credential. Quitting the tray, or the manager
-//! exiting, ends the whole process tree.
-//!
-//! This replaces `desktop/launcher`; storage preparation, restart policy
-//! and resident services stay in `tofu-manager`, and the tray, pairing and
-//! permission owners stay in `packages/tofu-node/`.
+//! for the application root, asks it to start the worker, opens the desktop
+//! window when the worker is ready, and runs `tofu-node --tray --local-server`
+//! for the system tray and local peer node.
 
-use crate::bootstrap_status;
-use crate::desktop_shell::{
-    self, DesktopLang, DesktopSplashServer, DesktopSurfaceOptions, OpenedSurface, SplashAction,
-    SplashStep, SurfaceKind, WindowMode,
+mod instance;
+mod log;
+mod manager_rpc;
+mod port_probe;
+
+pub use instance::{
+    ensure_bundle_hardlinks_for_current_exe, materialize_bundle_hardlinks,
+    resolve_desktop_entry_executable,
 };
-use crate::http_client;
-use serde_json::{json, Value};
+
+use crate::shell::{
+    self, DesktopSplashServer, DesktopSurfaceOptions, OpenedSurface, SplashAction, SplashStep,
+    SurfaceKind, WindowMode,
+};
+use crate::DesktopHost;
+use instance::{
+    parse_loopback_url_addr, process_token, stop_running_desktop_instance,
+    try_acquire_desktop_instance, DesktopInstanceLock, DesktopInstanceState,
+};
+use log::{
+    configure_desktop_log, format_startup_error_dialog, log_desktop_line, report_startup_error,
+};
+use manager_rpc::{
+    spawn_manager, spawn_tray, start_worker, stop_worker, wait_for_application, wait_for_manager,
+};
+use port_probe::{free_loopback_port_excluding, resolve_app_port, PortResolution};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::io::Write;
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tofu_manager::envpolicy::Env;
-
-#[path = "desktop_launcher_instance.rs"]
-mod instance;
-pub use instance::materialize_bundle_hardlinks;
-use instance::*;
-pub(crate) use instance::{
-    ensure_bundle_hardlinks_for_current_exe, resolve_desktop_entry_executable,
-};
+use tofu_desktop_shell::{WindowFrameStyle, WINDOWS_APP_USER_MODEL_ID};
+use tofu_manager::envpolicy::{self, Env};
 
 const USAGE: &str = "usage: Tofu desktop [OPTIONS]
 
@@ -52,150 +56,14 @@ Start the packaged Tofu desktop app (lifecycle manager + tray node + app window)
   --node PATH      explicit tofu-node binary
   -h, --help       show this help";
 
-const WINDOWS_APP_USER_MODEL_ID: &str = "Tofu.Desktop.App";
 #[cfg(windows)]
 const WINDOWS_APP_MUTEX_NAME: &str = r"Local\TofuNativeDesktopInstance";
-const PORT_SCAN_SPAN: u16 = 200;
 const PORT_RACE_MAX_ATTEMPTS: usize = 3;
-
-static DESKTOP_LOG_FILE: Mutex<Option<(PathBuf, fs::File)>> = Mutex::new(None);
-
-fn configure_desktop_log(path: PathBuf) {
-    let mut guard = DESKTOP_LOG_FILE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if guard.as_ref().is_some_and(|(active, _)| *active == path) {
-        return;
-    }
-    if let Some(parent) = path.parent() {
-        if fs::create_dir_all(parent).is_err() {
-            return;
-        }
-    }
-    if let Ok(file) = OpenOptions::new().create(true).append(true).open(&path) {
-        *guard = Some((path, file));
-    }
-}
-
-fn log_desktop_line(message: &str) {
-    // GUI-subsystem Windows processes have no stderr handle; never let a
-    // diagnostic write panic the launcher when launched from Explorer.
-    let _ = writeln!(std::io::stderr().lock(), "{message}");
-    let mut guard = DESKTOP_LOG_FILE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((_, file)) = guard.as_mut() {
-        let body = message.strip_prefix("[desktop] ").unwrap_or(message);
-        let line = tofu_manager::log::format_line(
-            tofu_manager::timing::now(),
-            tofu_manager::log::Level::Info,
-            "desktop",
-            body,
-        );
-        let _ = file.write_all(line.as_bytes());
-        let _ = file.flush();
-    }
-}
 
 macro_rules! desktop_log {
     ($($arg:tt)*) => {
         log_desktop_line(&format!($($arg)*))
     };
-}
-
-fn env_truthy(raw: Option<&str>) -> bool {
-    raw.is_some_and(tofu_bytes_util::is_truthy_env_value)
-}
-
-fn should_show_error_dialog(open_browser: bool, tray: bool, no_dialog_env: Option<&str>) -> bool {
-    if !open_browser && !tray {
-        return false;
-    }
-    !env_truthy(no_dialog_env)
-}
-
-fn read_recent_log_tail(path: &Path, max_lines: usize) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    if len == 0 {
-        return None;
-    }
-    let window = len.min(4096);
-    file.seek(SeekFrom::Start(len - window)).ok()?;
-    let mut buf = Vec::with_capacity(window as usize);
-    file.read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    let lines: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    if lines.is_empty() {
-        return None;
-    }
-    let start = lines.len().saturating_sub(max_lines);
-    Some(lines[start..].join("\n"))
-}
-
-fn format_startup_error_dialog(
-    summary: &str,
-    logs_dir: Option<&Path>,
-    lang: DesktopLang,
-) -> String {
-    let diag = desktop_shell::diagnose_startup_error(summary, lang);
-    let mut body = if lang.is_zh() {
-        format!(
-            "{}\n\n{}\n{}\n\n详细信息：{summary}",
-            diag.title, diag.explanation, diag.hint
-        )
-    } else {
-        format!(
-            "{}\n\n{}\n{}\n\nDetails: {summary}",
-            diag.title, diag.explanation, diag.hint
-        )
-    };
-    if let Some(logs) = logs_dir {
-        let manager_log = logs.join("server-manager.log");
-        if let Some(tail) = read_recent_log_tail(&manager_log, 4) {
-            body.push_str(if lang.is_zh() {
-                "\n\n最近服务日志：\n"
-            } else {
-                "\n\nRecent manager log:\n"
-            });
-            body.push_str(&tail);
-        }
-        body.push_str(&format!(
-            "{}\n  {}\n  {}",
-            if lang.is_zh() {
-                "\n\n日志位置："
-            } else {
-                "\n\nLogs:"
-            },
-            logs.join("desktop.log").display(),
-            manager_log.display()
-        ));
-    }
-    body
-}
-
-fn report_startup_error(
-    options: &Options,
-    logs_dir: Option<&Path>,
-    summary: &str,
-    lang: DesktopLang,
-) {
-    desktop_log!("[desktop] {summary}");
-    let no_dialog = std::env::var("TOFU_DESKTOP_NO_DIALOG").ok();
-    if should_show_error_dialog(options.open_browser, options.tray, no_dialog.as_deref()) {
-        let dialog_text = format_startup_error_dialog(summary, logs_dir, lang);
-        let title = if lang.is_zh() {
-            "Tofu — 启动失败"
-        } else {
-            "Tofu — Startup Failed"
-        };
-        desktop_shell::show_native_error_dialog(title, &dialog_text);
-    }
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -243,6 +111,26 @@ fn install_stop_handlers() {
 #[cfg(not(any(unix, windows)))]
 fn install_stop_handlers() {}
 
+fn load_dotenv_into_env(project: &Path) -> Result<Env, String> {
+    let values = envpolicy::read_dotenv(&project.join(".env"))?;
+    let mut merged = envpolicy::process_environment();
+    for (k, v) in values {
+        merged.entry(k).or_insert(v);
+    }
+    Ok(merged)
+}
+
+fn read_server_endpoint(env: &Env) -> Result<(String, u16), String> {
+    let host = env
+        .get("BIND_HOST")
+        .cloned()
+        .unwrap_or_else(|| "0.0.0.0".into());
+    let raw_port = env.get("PORT").map(String::as_str).unwrap_or("15000");
+    let port = envpolicy::valid_port(raw_port)
+        .ok_or_else(|| format!("PORT must be an integer from 1 to 65535 (got '{raw_port}')"))?;
+    Ok((host, port))
+}
+
 #[derive(Debug)]
 struct Options {
     project: PathBuf,
@@ -256,7 +144,10 @@ struct Options {
     node: Option<PathBuf>,
 }
 
-fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
+fn parse_args_with_fallback(
+    args: &[String],
+    default_root: impl FnOnce() -> PathBuf,
+) -> Result<Option<Options>, String> {
     let mut project = None;
     let mut port = None;
     let mut join = None;
@@ -323,7 +214,7 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
                 tray = false;
                 index += 1;
             }
-            other if crate::desktop_join::is_tofu_uri(other) && join.is_none() => {
+            other if crate::join::is_tofu_uri(other) && join.is_none() => {
                 join = Some(other.to_owned());
                 index += 1;
             }
@@ -331,7 +222,7 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
         }
     }
     Ok(Some(Options {
-        project: project.unwrap_or_else(default_project_root),
+        project: project.unwrap_or_else(default_root),
         port,
         join,
         stop,
@@ -361,10 +252,7 @@ fn looks_like_app_root(dir: &Path) -> bool {
                 .is_file())
 }
 
-/// The packaged app keeps the runtime tree beside the executable. macOS puts
-/// that tree in `Tofu.app/Contents/Resources`; Linux and Windows stage it next
-/// to the executable.
-fn default_project_root() -> PathBuf {
+fn default_project_root(host: &dyn DesktopHost) -> PathBuf {
     if let Ok(explicit) = std::env::var("TOFU_PROJECT_PATH") {
         let explicit = tofu_manager::win32::normalize_path(PathBuf::from(explicit.trim()));
         if looks_like_app_root(&explicit) {
@@ -389,7 +277,7 @@ fn default_project_root() -> PathBuf {
             }
         }
     }
-    crate::resolve_project_root(None)
+    host.resolve_project_root(None)
 }
 
 fn find_checkout_upward(start: &Path) -> Option<PathBuf> {
@@ -415,7 +303,7 @@ fn existing_binary_with_suffix(base: PathBuf, suffix: &str) -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
-fn existing_binary(base: PathBuf) -> Option<PathBuf> {
+pub(super) fn existing_binary(base: PathBuf) -> Option<PathBuf> {
     existing_binary_with_suffix(base, std::env::consts::EXE_SUFFIX)
 }
 
@@ -429,7 +317,11 @@ fn sibling_binary(name: &str, explicit: Option<PathBuf>) -> Option<PathBuf> {
     existing_binary(dir.join(name))
 }
 
-fn discover_from_project(project: &Path, name: &str, explicit: Option<PathBuf>) -> Option<PathBuf> {
+pub(super) fn discover_from_project(
+    project: &Path,
+    name: &str,
+    explicit: Option<PathBuf>,
+) -> Option<PathBuf> {
     if let Some(path) = sibling_binary(name, explicit) {
         return Some(path);
     }
@@ -451,17 +343,17 @@ fn discover_node(project: &Path, explicit: Option<PathBuf>) -> Option<PathBuf> {
     discover_from_project(project, "tofu-node", explicit)
 }
 
-pub(crate) fn default_project_root_for_join() -> PathBuf {
-    default_project_root()
+pub(crate) fn default_project_root_for_join(host: &dyn DesktopHost) -> PathBuf {
+    default_project_root(host)
 }
 
 pub(crate) fn discover_node_for_join(project: &Path, explicit: Option<PathBuf>) -> Option<PathBuf> {
     discover_node(project, explicit)
 }
 
-fn resolve_runtime_root_for_project(project: &Path) -> PathBuf {
-    let mut env = bootstrap_status::load_dotenv_into_env(project)
-        .unwrap_or_else(|_| tofu_manager::envpolicy::process_environment());
+pub(super) fn resolve_runtime_root_for_project(project: &Path) -> PathBuf {
+    let mut env =
+        load_dotenv_into_env(project).unwrap_or_else(|_| envpolicy::process_environment());
     let macos_bundle = project.to_string_lossy().ends_with("Contents/Resources");
     let portable = macos_bundle || !writable_project(project);
     env.insert(
@@ -479,9 +371,7 @@ fn resolve_runtime_root_for_project(project: &Path) -> PathBuf {
 }
 
 /// Ensure the packaged desktop app (and its `tofu-node --tray` Resource Fabric
-/// daemon) is running in the background. Returns `true` when a new background
-/// launcher was spawned, or `false` if one is already running (which will
-/// hot-reload the updated `~/.tofu/desktop_agent.json` automatically).
+/// daemon) is running in the background.
 pub(crate) fn ensure_background_desktop_running(project: &Path) -> bool {
     let canonical = tofu_manager::win32::canonical_path(project);
     let runtime_root = resolve_runtime_root_for_project(&canonical);
@@ -510,58 +400,24 @@ fn discover_manager(project: &Path, explicit: Option<PathBuf>) -> Option<PathBuf
     discover_from_project(project, "tofu-manager", explicit)
 }
 
-fn command_line(program: &Path) -> Command {
+pub(super) fn command_line(program: &Path) -> Command {
     let mut command = Command::new(program);
     command.stdin(Stdio::null());
     tofu_manager::win32::configure_background_command(&mut command);
     command
 }
 
-fn desktop_app_shell_profile_dir(runtime_root: &Path) -> PathBuf {
+pub(super) fn desktop_app_shell_profile_dir(runtime_root: &Path) -> PathBuf {
     runtime_root.join("data").join("app-shell")
 }
 
-fn desktop_icon_path(project: &Path) -> Option<PathBuf> {
+pub(super) fn desktop_icon_path(project: &Path) -> Option<PathBuf> {
     let ico = project.join("static").join("icons").join("tofu.ico");
     ico.is_file().then_some(ico)
 }
 
-fn desktop_workspace_frame_style() -> tofu_manager::win32::WindowFrameStyle {
-    // Match the default landing workspace (#/world walnut chrome) or warm Tofu
-    // parchment cleanly on first paint; index.html <meta name="theme-color">
-    // continues synchronizing dynamically as the user switches views/themes.
-    tofu_manager::win32::WindowFrameStyle::WORLD_WALNUT
-}
-
-fn open_log(directory: &Path) -> Stdio {
-    open_log_file(&directory.join("desktop.log"))
-}
-
-fn open_log_file(path: &Path) -> Stdio {
-    if let Some(directory) = path.parent() {
-        if fs::create_dir_all(directory).is_err() {
-            return Stdio::inherit();
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(directory, fs::Permissions::from_mode(0o700));
-        }
-    }
-    match OpenOptions::new().create(true).append(true).open(path) {
-        Ok(file) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-            }
-            Stdio::from(file)
-        }
-        Err(error) => {
-            desktop_log!("[desktop] could not open {}: {error}", path.display());
-            Stdio::inherit()
-        }
-    }
+fn desktop_workspace_frame_style() -> WindowFrameStyle {
+    WindowFrameStyle::WORLD_WALNUT
 }
 
 fn writable_project(project: &Path) -> bool {
@@ -573,577 +429,6 @@ fn writable_project(project: &Path) -> bool {
         }
         Err(_) => false,
     }
-}
-
-/// Strict cross-platform loopback port availability check:
-/// 1. No OS process holds a listening IPv4/IPv6 TCP socket on `port`.
-/// 2. Neither `127.0.0.1:port` nor `[::1]:port` accepts a connection.
-/// 3. `TcpListener::bind((127.0.0.1, port))` succeeds cleanly.
-fn port_is_available(port: u16) -> bool {
-    if port == 0 {
-        return false;
-    }
-    if !tofu_manager::lockstatus::listener_pids(port).is_empty() {
-        return false;
-    }
-    let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    if TcpStream::connect_timeout(&v4, Duration::from_millis(120)).is_ok() {
-        return false;
-    }
-    let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
-    if TcpStream::connect_timeout(&v6, Duration::from_millis(120)).is_ok() {
-        return false;
-    }
-    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
-}
-
-fn free_loopback_port_excluding(preferred: u16, excluded: &[u16]) -> u16 {
-    let start = preferred.max(1024);
-    let end = start.saturating_add(PORT_SCAN_SPAN);
-    for port in start..=end {
-        if excluded.contains(&port) {
-            continue;
-        }
-        if port_is_available(port) {
-            return port;
-        }
-    }
-    for _ in 0..16 {
-        if let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) {
-            if let Ok(addr) = listener.local_addr() {
-                let port = addr.port();
-                drop(listener);
-                if !excluded.contains(&port) && port_is_available(port) {
-                    return port;
-                }
-            }
-        }
-    }
-    preferred
-}
-
-#[cfg(test)]
-fn free_loopback_port(preferred: u16) -> u16 {
-    free_loopback_port_excluding(preferred, &[])
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PortResolution {
-    Requested(u16),
-    AutoSwitched { requested: u16, selected: u16 },
-}
-
-impl PortResolution {
-    fn port(self) -> u16 {
-        match self {
-            PortResolution::Requested(p) => p,
-            PortResolution::AutoSwitched { selected, .. } => selected,
-        }
-    }
-}
-
-/// Resolve the application loopback port:
-/// - Explicit `--port N`: honor strictly; if occupied, fail clearly with PID info.
-/// - Default / configured port: use it when free, otherwise automatically
-///   select the next open loopback port so a busy port 15000 never blocks launch.
-fn resolve_app_port(
-    explicit_port: Option<u16>,
-    configured_port: u16,
-    excluded: &[u16],
-) -> Result<PortResolution, String> {
-    if let Some(port) = explicit_port {
-        if !excluded.contains(&port) && port_is_available(port) {
-            return Ok(PortResolution::Requested(port));
-        }
-        let pids = tofu_manager::lockstatus::listener_pids(port);
-        let detail = if pids.is_empty() {
-            format!("port {port} is already in use by another process")
-        } else {
-            format!("port {port} owned by pid(s) {pids:?}")
-        };
-        return Err(detail);
-    }
-    if !excluded.contains(&configured_port) && port_is_available(configured_port) {
-        return Ok(PortResolution::Requested(configured_port));
-    }
-    let next_preferred = configured_port.saturating_add(1);
-    let selected = free_loopback_port_excluding(next_preferred, excluded);
-    if selected == configured_port && !port_is_available(selected) {
-        return Err(format!(
-            "port {configured_port} is already in use and no fallback loopback port was available"
-        ));
-    }
-    Ok(PortResolution::AutoSwitched {
-        requested: configured_port,
-        selected,
-    })
-}
-
-fn spawn_manager(
-    project: &Path,
-    binary: &Path,
-    app_port: u16,
-    manager_port: u16,
-    token: &str,
-    logs: &Path,
-    env: &mut Env,
-) -> io::Result<Child> {
-    env.insert(
-        "TOFU_PROJECT_PATH".into(),
-        project.to_string_lossy().into_owned(),
-    );
-    env.insert(
-        "TOFU_SUPERVISOR_PROJECTS".into(),
-        project.to_string_lossy().into_owned(),
-    );
-    env.insert("TOFU_SUPERVISOR_HOST".into(), "127.0.0.1".into());
-    env.insert("TOFU_SUPERVISOR_PORT".into(), manager_port.to_string());
-    env.insert("TOFU_DESKTOP_AGENT_TOKEN".into(), token.to_owned());
-    env.insert("PORT".into(), app_port.to_string());
-    env.insert("BIND_HOST".into(), "127.0.0.1".into());
-    #[cfg(windows)]
-    {
-        for (key, name) in [
-            ("TOFU_SERVER_BINARY", "tofu-server"),
-            ("TOFU_CORE_RS_BIN", "tofu-engine"),
-            ("TOFU_SQL_AUTHORITY_BIN", "tofu-sql-authority"),
-        ] {
-            if let Some(path) = discover_from_project(project, name, None) {
-                env.insert(key.to_owned(), path.to_string_lossy().into_owned());
-            }
-        }
-        let cli_bin = discover_from_project(project, "tofu", None).or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .map(tofu_manager::win32::normalize_path)
-        });
-        if let Some(path) = cli_bin {
-            env.insert(
-                "TOFU_CLI_BINARY".into(),
-                path.to_string_lossy().into_owned(),
-            );
-        }
-        // Windows portable ZIPs omit duplicate `target/release/*.exe` copies;
-        // prepend `bin/` to PATH so companion stdio MCP binaries resolve.
-        let bin_dir = project.join("bin");
-        if bin_dir.is_dir() {
-            let bin_str = bin_dir.to_string_lossy().into_owned();
-            let existing = env.get("PATH").cloned().unwrap_or_default();
-            let already = existing
-                .split(';')
-                .any(|entry| entry.trim().eq_ignore_ascii_case(&bin_str));
-            if !already {
-                let updated = if existing.is_empty() {
-                    bin_str
-                } else {
-                    format!("{bin_str};{existing}")
-                };
-                env.insert("PATH".into(), updated);
-            }
-        }
-    }
-    tofu_manager::resource_policy::install_process_resource_defaults(project, env, None);
-    let mut command = command_line(binary);
-    command
-        .arg("manager")
-        .arg("--source-root")
-        .arg(project)
-        .arg("--stop-source-on-exit")
-        .current_dir(project)
-        .env_clear()
-        .envs(env.iter());
-    let manager_log = logs.join("server-manager.log");
-    command
-        .stdout(open_log_file(&manager_log))
-        .stderr(open_log_file(&manager_log));
-    command.spawn()
-}
-
-fn paths_match(left: &str, right: &str) -> bool {
-    #[cfg(windows)]
-    {
-        left.trim_end_matches(['\\', '/'])
-            .eq_ignore_ascii_case(right.trim_end_matches(['\\', '/']))
-    }
-    #[cfg(not(windows))]
-    {
-        left.trim_end_matches('/') == right.trim_end_matches('/')
-    }
-}
-
-fn wait_for_manager(
-    manager: &mut Child,
-    host: &str,
-    port: u16,
-    project: &Path,
-) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let project_text = project.to_string_lossy();
-    while Instant::now() < deadline {
-        if manager
-            .try_wait()
-            .map_err(|error| format!("manager wait failed: {error}"))?
-            .is_some()
-        {
-            return Err("lifecycle manager exited during startup".to_owned());
-        }
-        if let Ok(response) = http_client::get_json(host, port, "/health", 3.0) {
-            if response.status == 200
-                && response.json.get("ok") == Some(&Value::Bool(true))
-                && response
-                    .json
-                    .get("projects")
-                    .and_then(Value::as_array)
-                    .is_some_and(|projects| {
-                        projects
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .any(|candidate| paths_match(candidate, project_text.as_ref()))
-                    })
-            {
-                return Ok(());
-            }
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    Err(format!(
-        "lifecycle manager did not become ready on http://{host}:{port}"
-    ))
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct StartWorkerOutcome {
-    already_running: bool,
-    port: Option<u16>,
-}
-
-fn start_worker(
-    host: &str,
-    port: u16,
-    project: &Path,
-    app_port: u16,
-) -> Result<StartWorkerOutcome, String> {
-    let body = json!({
-        "projectPath": project.to_string_lossy(),
-        "source": "desktop",
-        "serverArgs": [],
-        "serverEnv": {
-            "PORT": app_port.to_string(),
-            "BIND_HOST": "127.0.0.1",
-        },
-    });
-    let response = http_client::post_json(host, port, "/start", &body, 90.0)
-        .map_err(|error| format!("manager start failed: {error}"))?;
-    if response.json.get("blockedByStorageLease") == Some(&Value::Bool(true))
-        || response.json.get("waitingForMaintenance") == Some(&Value::Bool(true))
-    {
-        let message = response
-            .json
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("storage directory is held by another Tofu process");
-        return Err(message.to_owned());
-    }
-    if response.json.get("ok") == Some(&Value::Bool(true)) {
-        let already_running = response.json.get("alreadyRunning") == Some(&Value::Bool(true));
-        let live_port = response
-            .json
-            .get("port")
-            .and_then(Value::as_u64)
-            .and_then(|p| u16::try_from(p).ok())
-            .filter(|&p| p > 0);
-        return Ok(StartWorkerOutcome {
-            already_running,
-            port: live_port,
-        });
-    }
-    let message = response
-        .json
-        .get("message")
-        .or_else(|| response.json.get("error"))
-        .and_then(Value::as_str)
-        .unwrap_or("manager refused to start the worker");
-    Err(message.to_owned())
-}
-
-fn read_worker_log_tail(status: &Value) -> Option<String> {
-    let path = status
-        .get("workerLog")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|p| !p.is_empty())?;
-    read_recent_log_tail(Path::new(path), 1).map(|line| line.chars().take(240).collect())
-}
-
-fn direct_app_ready(host: &str, app_port: u16) -> bool {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, app_port));
-    if TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_err() {
-        return false;
-    }
-    http_client::get_json(host, app_port, "/api/ready", 2.0)
-        .map(|resp| {
-            (200..300).contains(&resp.status)
-                && resp.json.get("ok") == Some(&Value::Bool(true))
-                && resp.json.get("ready") == Some(&Value::Bool(true))
-        })
-        .unwrap_or(false)
-}
-
-fn wait_for_application(
-    manager: &mut Child,
-    host: &str,
-    manager_port: u16,
-    app_port: u16,
-    project: &Path,
-    splash: Option<&DesktopSplashServer>,
-) -> Result<String, String> {
-    let started_at = Instant::now();
-    let deadline = started_at + Duration::from_secs(120);
-    let project_text = project.to_string_lossy();
-    let query = format!(
-        "/status?projectPath={}&probe=1",
-        crate::http_client::percent_encode(project_text.as_ref())
-    );
-    let mut last_logged_error = String::new();
-    while Instant::now() < deadline {
-        if manager
-            .try_wait()
-            .map_err(|error| format!("manager wait failed: {error}"))?
-            .is_some()
-        {
-            return Err("lifecycle manager exited while starting the worker".to_owned());
-        }
-        // Use a 15s client timeout so a cold-boot Windows surface probe never
-        // drops the response mid-flight and queues duplicate `/status?probe=1`
-        // requests behind the lifecycle manager lock.
-        if let Ok(response) = http_client::get_json(host, manager_port, &query, 15.0) {
-            let status = &response.json;
-            if response.status >= 400 || status.get("ok") == Some(&Value::Bool(false)) {
-                let err = status
-                    .get("message")
-                    .or_else(|| status.get("error"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        format!(
-                            "lifecycle manager status query failed (HTTP {})",
-                            response.status
-                        )
-                    });
-                return Err(err);
-            }
-
-            let effective_port = status
-                .get("port")
-                .and_then(Value::as_u64)
-                .and_then(|p| u16::try_from(p).ok())
-                .filter(|&p| p > 0)
-                .unwrap_or(app_port);
-            let running = status.get("running") == Some(&Value::Bool(true));
-            let observed = status.get("observed").and_then(Value::as_str).unwrap_or("");
-            let ready = status.get("ready") == Some(&Value::Bool(true));
-            let storage_ready = status.get("storageReady").and_then(Value::as_bool);
-            let storage_svc_state = status
-                .pointer("/nativeStorageService/state")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let storage_svc_error = status
-                .pointer("/nativeStorageService/error")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            let last_error = status
-                .get("lastError")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-
-            if running && observed == "running" && ready {
-                if let Some(url) = status
-                    .get("applicationUrl")
-                    .and_then(Value::as_str)
-                    .filter(|url| !url.is_empty())
-                {
-                    return Ok(url.to_owned());
-                }
-                return Ok(format!("http://{host}:{effective_port}"));
-            }
-
-            // Direct `/api/ready` fast-path: handles private/auth-enabled installs
-            // (where `GET /` redirects to `/login` so manager surface probes stay
-            // `ready: false`) AND avoids stalling when `tofu-server` is already
-            // serving on `effective_port` before `.server.lock` settles.
-            if observed != "conflict"
-                && storage_ready != Some(false)
-                && storage_svc_state != "failed"
-                && direct_app_ready(host, effective_port)
-            {
-                return Ok(format!("http://{host}:{effective_port}"));
-            }
-
-            if storage_svc_state == "failed" {
-                let detail = if storage_svc_error.is_empty() {
-                    "native storage engine failed during startup".to_owned()
-                } else {
-                    format!("native storage engine failed: {storage_svc_error}")
-                };
-                return Err(detail);
-            }
-
-            // Fail fast on terminal lifecycle states or an immediate non-zero
-            // exit of the freshly spawned worker instead of spinning 120s.
-            let worker_pid = status.pointer("/worker/pid").and_then(Value::as_i64);
-            let exit_pid = status
-                .pointer("/lastWorkerProcessExit/pid")
-                .and_then(Value::as_i64);
-            let exit_code = status
-                .pointer("/lastWorkerProcessExit/exitCode")
-                .and_then(Value::as_i64);
-            let consecutive_failures = status
-                .get("consecutiveFailures")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let current_worker_crashed = !running
-                && exit_code.is_some_and(|code| code != 0)
-                && (worker_pid.is_some() && worker_pid == exit_pid || consecutive_failures >= 1);
-
-            if matches!(observed, "conflict" | "crashloop")
-                || (observed == "stopped"
-                    && status.get("desired").and_then(Value::as_str) == Some("stopped")
-                    && !last_error.is_empty())
-                || current_worker_crashed
-            {
-                let mut detail = if !last_error.is_empty() {
-                    last_error.to_owned()
-                } else if let Some(code) = exit_code {
-                    format!("worker process exited during startup (exit code {code})")
-                } else {
-                    format!("worker entered terminal state `{observed}`")
-                };
-                if let Some(tail) = read_worker_log_tail(status) {
-                    if !detail.contains(&tail) {
-                        detail = format!("{detail}\n{tail}");
-                    }
-                }
-                return Err(detail);
-            }
-
-            if !last_error.is_empty() && last_error != last_logged_error {
-                desktop_log!("[desktop] worker not ready (observed={observed}): {last_error}");
-                last_logged_error = last_error.to_owned();
-            }
-
-            if let Some(s) = splash {
-                let detail = if !last_error.is_empty() {
-                    last_error.to_owned()
-                } else if s.lang().is_zh() {
-                    match (running, worker_pid) {
-                        (true, Some(pid)) => format!(
-                            "工作进程 (PID {pid}) 已运行，正在校验就绪接口 (127.0.0.1:{effective_port})"
-                        ),
-                        (false, Some(pid)) => format!(
-                            "工作进程 (PID {pid}) 正在初始化监听 (127.0.0.1:{effective_port})"
-                        ),
-                        _ => format!(
-                            "正在启动本地服务 (127.0.0.1:{effective_port}, 状态: {observed})"
-                        ),
-                    }
-                } else {
-                    match (running, worker_pid) {
-                        (true, Some(pid)) => format!(
-                            "Worker (PID {pid}) running — checking readiness on 127.0.0.1:{effective_port}"
-                        ),
-                        (false, Some(pid)) => format!(
-                            "Worker (PID {pid}) initializing listener on 127.0.0.1:{effective_port}"
-                        ),
-                        _ => format!(
-                            "Starting local server on 127.0.0.1:{effective_port} ({observed})"
-                        ),
-                    }
-                };
-                s.set_detail(detail);
-            }
-        } else if direct_app_ready(host, app_port) {
-            return Ok(format!("http://{host}:{app_port}"));
-        }
-        std::thread::sleep(Duration::from_millis(300));
-    }
-    if !last_logged_error.is_empty() {
-        return Err(format!(
-            "application worker did not become ready within 120s: {last_logged_error}"
-        ));
-    }
-    Err("application worker did not become ready within 120s".to_owned())
-}
-
-fn stop_worker(host: &str, port: u16, project: &Path) {
-    let body = json!({"projectPath": project.to_string_lossy(), "source": "desktop"});
-    let _ = http_client::post_json(host, port, "/stop", &body, 15.0);
-}
-
-fn build_tray_command(
-    project: &Path,
-    binary: &Path,
-    url: &str,
-    token: Option<&str>,
-    manager_port: u16,
-    logs: &Path,
-    window_mode: WindowMode,
-) -> Command {
-    let mut command = command_line(binary);
-    command.arg("--tray");
-    if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
-        command
-            .args(["--local-server", url])
-            .env("TOFU_DESKTOP_AGENT_TOKEN", tok);
-    } else {
-        command.env_remove("TOFU_DESKTOP_AGENT_TOKEN");
-    }
-    command
-        .current_dir(project)
-        .env("TOFU_PROJECT_PATH", project)
-        .env("TOFU_SUPERVISOR_PORT", manager_port.to_string())
-        .env("TOFU_LOGS_DIR", logs)
-        .env(
-            "TOFU_DESKTOP_WINDOW_MODE",
-            match window_mode {
-                WindowMode::App => "app",
-                WindowMode::Browser => "browser",
-            },
-        );
-    if let Some(runtime_root) = logs.parent() {
-        command.env(
-            "TOFU_DESKTOP_SHELL_PROFILE",
-            desktop_app_shell_profile_dir(runtime_root),
-        );
-    }
-    if let Some(ico) = desktop_icon_path(project) {
-        command.env("TOFU_DESKTOP_APP_ICON", ico);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        command.env(
-            "TOFU_DESKTOP_LAUNCHER_BIN",
-            tofu_manager::win32::normalize_path(exe),
-        );
-    }
-    command
-}
-
-fn spawn_tray(
-    project: &Path,
-    binary: &Path,
-    url: &str,
-    token: Option<&str>,
-    manager_port: u16,
-    logs: &Path,
-    window_mode: WindowMode,
-) -> io::Result<Child> {
-    let mut command =
-        build_tray_command(project, binary, url, token, manager_port, logs, window_mode);
-    command.stdout(open_log(logs)).stderr(open_log(logs));
-    command.spawn()
 }
 
 fn wait_for_existing_instance_url(runtime_root: &Path, timeout: Duration) -> Option<String> {
@@ -1174,6 +459,7 @@ struct RunningDesktop {
 }
 
 fn attempt_desktop_startup(
+    host_ports: &dyn DesktopHost,
     project: &Path,
     base_env: &Env,
     configured_port: u16,
@@ -1225,9 +511,7 @@ fn attempt_desktop_startup(
             env.insert("TOFUDB_BIN".into(), path.to_string_lossy().into_owned());
         }
     }
-    if let Err(error) =
-        crate::bootstrap_install::native_source::initialize_storage(project, &env, None)
-    {
+    if let Err(error) = host_ports.initialize_storage(project, &env) {
         return Err(format!("storage initialization failed: {error}"));
     }
 
@@ -1282,10 +566,6 @@ fn attempt_desktop_startup(
         return Err(error);
     }
 
-    // Start the worker with explicit PORT/BIND_HOST so any stale port saved in
-    // `server-manager-state.json` is cleanly overridden. If another process
-    // grabbed the chosen port in the TOCTOU window (and `--port` wasn't forced),
-    // automatically pick another open port and retry immediately.
     let mut start_attempt = 0usize;
     let mut adopted_existing = false;
     loop {
@@ -1312,7 +592,7 @@ fn attempt_desktop_startup(
             Err(error) => {
                 start_attempt += 1;
                 let can_retry_port = explicit_port.is_none()
-                    && desktop_shell::is_port_conflict_message(&error)
+                    && shell::is_port_conflict_message(&error)
                     && start_attempt < PORT_RACE_MAX_ATTEMPTS;
                 if can_retry_port {
                     excluded_ports.push(app_port);
@@ -1360,10 +640,6 @@ fn attempt_desktop_startup(
             }
         };
 
-    // When adopting an already-running worker without an inherited shared token,
-    // our freshly generated token does not match the running worker's process
-    // capability. Omit `--local-server` on the tray node so it does not enter an
-    // infinite 401 polling loop against the adopted worker.
     let tray_token = if adopted_existing && !inherited_token {
         desktop_log!(
             "[desktop] adopted existing worker without inherited TOFU_DESKTOP_AGENT_TOKEN; omitting mismatched local-server token for tray node"
@@ -1417,8 +693,8 @@ fn exit_code(status: ExitStatus) -> i32 {
     }
 }
 
-pub fn run(args: &[String]) -> i32 {
-    let options = match parse_args(args) {
+pub fn run(args: &[String], host_ports: &dyn DesktopHost) -> i32 {
+    let options = match parse_args_with_fallback(args, || default_project_root(host_ports)) {
         Ok(Some(options)) => options,
         Ok(None) => {
             let _ = writeln!(std::io::stdout().lock(), "{USAGE}");
@@ -1433,29 +709,25 @@ pub fn run(args: &[String]) -> i32 {
         return stop_running_desktop_instance(&options.project);
     }
     if let Some(join_target) = options.join.as_deref() {
-        return crate::desktop_join::run_join_flow(
+        return crate::join::run_join_flow(
+            host_ports,
             join_target,
             Some(&options.project),
             options.node.clone(),
             options.browser_tab,
         );
     }
-    tofu_manager::win32::set_app_user_model_id(WINDOWS_APP_USER_MODEL_ID);
+    tofu_desktop_shell::set_app_user_model_id(WINDOWS_APP_USER_MODEL_ID);
     install_stop_handlers();
-    let lang = desktop_shell::detect_lang();
-    let window_mode = desktop_shell::configured_window_mode(options.browser_tab);
+    let lang = shell::detect_lang();
+    let window_mode = shell::configured_window_mode(options.browser_tab);
 
     let project = tofu_manager::win32::canonical_path(&options.project);
 
-    // Ensure `tofu://` custom URL protocol is registered for the packaged `Tofu`
-    // desktop entry executable (never bare `bin/tofu`, which cannot accept a
-    // top-level `tofu://` URI argument).
     if let Some(desktop_exe) = resolve_desktop_entry_executable(&project) {
-        let _ = tofu_manager::win32::ensure_url_protocol_registered("tofu", &desktop_exe);
+        let _ = tofu_desktop_shell::ensure_url_protocol_registered("tofu", &desktop_exe);
     }
 
-    // Hold a named Win32 mutex while active so Inno Setup upgrades detect a
-    // running Tofu instance cleanly instead of failing on locked executables.
     #[cfg(windows)]
     let _app_mutex = tofu_manager::win32::NamedMutex::create(WINDOWS_APP_MUTEX_NAME).ok();
 
@@ -1467,21 +739,22 @@ pub fn run(args: &[String]) -> i32 {
         None
     };
 
-    let mut env = match bootstrap_status::load_dotenv_into_env(&project) {
+    let mut env = match load_dotenv_into_env(&project) {
         Ok(env) => env,
         Err(error) => {
             desktop_log!(
                 "[desktop] could not read {}/.env: {error}",
                 project.display()
             );
-            tofu_manager::envpolicy::process_environment()
+            envpolicy::process_environment()
         }
     };
-    let (configured_host, configured_port) = match bootstrap_status::get_config(&env) {
+    let (configured_host, configured_port) = match read_server_endpoint(&env) {
         Ok(config) => config,
         Err(error) => {
             report_startup_error(
-                &options,
+                options.open_browser,
+                options.tray,
                 initial_logs.as_deref(),
                 &format!("invalid configuration: {error}"),
                 lang,
@@ -1493,9 +766,6 @@ pub fn run(args: &[String]) -> i32 {
         desktop_log!("[desktop] forcing loopback binding (configured {configured_host})");
     }
 
-    // A macOS app bundle and a read-only install must never write into the
-    // application tree. Name the per-user runtime root explicitly so the
-    // manager and worker agree; a writable tarball keeps data beside the app.
     let macos_bundle = project.to_string_lossy().ends_with("Contents/Resources");
     let portable = macos_bundle || !writable_project(&project);
     env.insert(
@@ -1541,7 +811,7 @@ pub fn run(args: &[String]) -> i32 {
             if let Some(existing_url) = resolved_url {
                 desktop_log!("[desktop] Tofu is already running at {existing_url}");
                 if options.open_browser {
-                    if let Err(error) = desktop_shell::open_desktop_surface_with_options(
+                    if let Err(error) = shell::open_desktop_surface_with_options(
                         &existing_url,
                         SurfaceKind::Workspace,
                         window_mode,
@@ -1552,8 +822,6 @@ pub fn run(args: &[String]) -> i32 {
                 }
                 return 0;
             }
-            // If the earlier launcher died while booting and released the lock,
-            // seamlessly take over instead of silently exiting with no window.
             match try_acquire_desktop_instance(&runtime_root) {
                 Ok(DesktopInstanceState::Acquired(lock)) => Some(lock),
                 _ => {
@@ -1571,28 +839,23 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
 
-    // Launch the instant branded splash surface BEFORE any slow setup so the
-    // user sees immediate polished feedback (<100ms) across all platforms.
-    // The desktop app window is a single persistent surface: it starts on the
-    // splash page at workspace geometry and navigates in place to the app, so
-    // there is never a second window to race or strand.
     let mut splash: Option<DesktopSplashServer> = None;
     let mut splash_surface: Option<OpenedSurface> = None;
-    let splash_geometry = desktop_shell::compute_surface_geometry(
+    let splash_geometry = shell::compute_surface_geometry(
         SurfaceKind::Workspace,
-        tofu_manager::win32::primary_work_area_dip(),
+        tofu_desktop_shell::primary_work_area_dip(),
     );
     if options.open_browser {
-        match DesktopSplashServer::start(lang, crate::BUILTIN_APP_VERSION.to_owned()) {
+        match DesktopSplashServer::start(lang, host_ports.app_version().to_owned()) {
             Ok(server) => {
                 let initial_url = server.url(window_mode == WindowMode::App);
                 let splash_opts = DesktopSurfaceOptions {
                     profile_dir: Some(workspace_profile_dir.as_path()),
                     icon_path: icon_path.as_deref(),
-                    frame_style: Some(tofu_manager::win32::WindowFrameStyle::TOFU_LIGHT),
+                    frame_style: Some(WindowFrameStyle::TOFU_LIGHT),
                     geometry: Some(splash_geometry),
                 };
-                match desktop_shell::open_desktop_surface_with_options(
+                match shell::open_desktop_surface_with_options(
                     &initial_url,
                     SurfaceKind::Splash,
                     window_mode,
@@ -1623,6 +886,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut explicit_port = options.port;
     let running = loop {
         match attempt_desktop_startup(
+            host_ports,
             &project,
             &env,
             configured_port,
@@ -1637,7 +901,7 @@ pub fn run(args: &[String]) -> i32 {
                 if let Some(ref srv) = splash {
                     let diag = format_startup_error_dialog(&error, Some(&logs), lang);
                     let can_auto_port =
-                        explicit_port.is_some() && desktop_shell::is_port_conflict_message(&error);
+                        explicit_port.is_some() && shell::is_port_conflict_message(&error);
                     srv.mark_error(&error, can_auto_port, Some(&logs), diag);
                     match srv.wait_for_recovery_action(&STOP) {
                         SplashAction::RetrySame => {
@@ -1657,7 +921,13 @@ pub fn run(args: &[String]) -> i32 {
                         }
                     }
                 }
-                report_startup_error(&options, Some(&logs), &error, lang);
+                report_startup_error(
+                    options.open_browser,
+                    options.tray,
+                    Some(&logs),
+                    &error,
+                    lang,
+                );
                 return 1;
             }
         }
@@ -1687,9 +957,7 @@ pub fn run(args: &[String]) -> i32 {
     if options.open_browser {
         match (splash.take(), splash_surface) {
             (Some(srv), Some(OpenedSurface::AppWindow { pid })) => {
-                // Navigate the single existing app window in place to the real
-                // app origin, preserving the standalone desktop-app shell flag.
-                let target = desktop_shell::decorate_desktop_app_url(&url);
+                let target = shell::decorate_desktop_app_url(&url);
                 srv.mark_ready(&target);
                 srv.retire_after_handoff();
                 #[cfg(windows)]
@@ -1700,20 +968,19 @@ pub fn run(args: &[String]) -> i32 {
                         .name("tofu-window-frame-handoff".into())
                         .spawn(move || {
                             std::thread::sleep(Duration::from_millis(900));
-                            tofu_manager::win32::style_app_window_for_pid(pid, icon, style);
+                            tofu_desktop_shell::style_app_window_for_pid(pid, icon, style);
                         });
                 }
                 #[cfg(not(windows))]
                 let _ = pid;
             }
             (Some(srv), Some(OpenedSurface::BrowserTab)) => {
-                // Navigate the already-open splash tab seamlessly into the app.
                 srv.mark_ready(&url);
                 srv.retire_after_handoff();
             }
             (Some(srv), None) => {
                 srv.shutdown_now();
-                let _ = desktop_shell::open_desktop_surface_with_options(
+                let _ = shell::open_desktop_surface_with_options(
                     &url,
                     SurfaceKind::Workspace,
                     window_mode,
@@ -1721,7 +988,7 @@ pub fn run(args: &[String]) -> i32 {
                 );
             }
             (None, _) => {
-                if let Err(error) = desktop_shell::open_desktop_surface_with_options(
+                if let Err(error) = shell::open_desktop_surface_with_options(
                     &url,
                     SurfaceKind::Workspace,
                     window_mode,
@@ -1837,5 +1104,4 @@ pub fn invoked_as_desktop(argv0: &str) -> bool {
 }
 
 #[cfg(test)]
-#[path = "desktop_launcher_tests.rs"]
 mod tests;

@@ -1,4 +1,8 @@
+use super::server::*;
 use super::*;
+use std::net::TcpStream;
+use std::sync::Mutex;
+use std::time::Instant;
 
 #[test]
 fn parses_tofu_pair_uri_and_direct_pairing_links() {
@@ -88,20 +92,17 @@ fn join_server_enforces_csrf_and_transitions_to_joined_with_fingerprint() {
         resp
     };
 
-    // Missing CSRF token must return 403.
     let unauth = send(
         "POST /action HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 17\r\n\r\n{\"action\":\"join\"}",
     );
     assert!(unauth.starts_with("HTTP/1.1 403"), "{unauth}");
 
-    // Oversized body must return 413 Payload Too Large rather than silently truncating.
     let oversized = send(&format!(
         "POST /action HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Tofu-Token: {csrf}\r\nContent-Length: {}\r\n\r\n",
         MAX_JOIN_BODY_BYTES + 1
     ));
     assert!(oversized.starts_with("HTTP/1.1 413"), "{oversized}");
 
-    // Valid CSRF triggers join executor with developer preset + share folder.
     let body = r#"{"action":"join","preset":"developer","shareFolder":"/srv/work","autostart":true,"startBackground":false}"#;
     let ok = send(&format!(
         "POST /action HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Tofu-Token: {csrf}\r\nContent-Length: {}\r\n\r\n{body}",
@@ -109,7 +110,6 @@ fn join_server_enforces_csrf_and_transitions_to_joined_with_fingerprint() {
     ));
     assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
 
-    // Poll /status until phase == "joined".
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut joined = false;
     while Instant::now() < deadline {
@@ -127,7 +127,6 @@ fn join_server_enforces_csrf_and_transitions_to_joined_with_fingerprint() {
     assert!(opts.enable_autostart);
     assert!(!opts.start_background);
 
-    // Close unblocks wait_until_closed.
     let close_body = r#"{"action":"close"}"#;
     let closed = send(&format!(
         "POST /action HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Tofu-Token: {csrf}\r\nContent-Length: {}\r\n\r\n{close_body}",

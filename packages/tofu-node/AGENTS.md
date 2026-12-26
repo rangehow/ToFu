@@ -33,9 +33,12 @@ Tofu Home as an equal paired node (`docs/modules/remote_execution.md`).
   assembly and negotiated `protocol_features`.
 - `src/relay.rs`, `src/peer_page.rs`, `src/tcp_forward.rs` (+ `src/tcp_forward/{command,web}.rs`,
   `src/tcp_forward_tests.rs`) — Unix TCP service forwarding and paired public-page serving.
-- `src/tray/` (`mod.rs`, `native.rs`, `sni.rs`), `src/autostart.rs`,
+- `src/tray/` (`mod.rs`, `i18n.rs`, `menu.rs`, `permissions.rs`, `dialogs.rs`,
+  `dialogs_windows.rs`, `dialogs_unix.rs`, `runtime.rs`, `native.rs`, `sni.rs`, `icon.rs`),
+  `src/autostart/` (`mod.rs`, `unix.rs`, `windows.rs`),
   `src/post_install.rs`, `src/host_identity.rs` — OS integration (Linux D-Bus
-  SNI/X11, macOS AppKit/CoreGraphics, Windows Win32).
+  SNI/X11, macOS AppKit/CoreGraphics, Windows Win32; Chromium/DWM desktop
+  surfaces delegated to `tofu-desktop-shell`).
 
 ## Core data flow
 

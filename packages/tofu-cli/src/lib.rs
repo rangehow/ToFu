@@ -30,9 +30,9 @@ pub mod catalog_bundle;
 pub mod companion;
 pub mod conv;
 pub mod ctl;
-pub mod desktop_join;
-pub mod desktop_launcher;
-pub mod desktop_shell;
+pub use tofu_desktop::join as desktop_join;
+pub use tofu_desktop::launcher as desktop_launcher;
+pub use tofu_desktop::shell as desktop_shell;
 pub mod dispatch;
 pub mod doctor;
 pub mod frontend_artifact;
@@ -300,8 +300,29 @@ fn invoked_as_manager(argv0: &str) -> bool {
     strip_exe_suffix(base).eq_ignore_ascii_case("tofu-manager")
 }
 
+struct CliDesktopHost;
+
+impl tofu_desktop::DesktopHost for CliDesktopHost {
+    fn app_version(&self) -> &'static str {
+        BUILTIN_APP_VERSION
+    }
+
+    fn resolve_project_root(&self, explicit: Option<&Path>) -> PathBuf {
+        resolve_project_root(explicit)
+    }
+
+    fn initialize_storage(
+        &self,
+        project: &Path,
+        env: &tofu_manager::envpolicy::Env,
+    ) -> Result<(), String> {
+        bootstrap_install::native_source::initialize_storage(project, env, None)
+    }
+}
+
 /// Top-level `tofu` CLI dispatcher.
 pub fn run(args: &[String]) -> i32 {
+    let desktop_host = CliDesktopHost;
     // Deduplicated prebuilt bundles (Windows portable ZIPs) store each unique
     // binary once and record multicall aliases in `bin/hardlinks.tsv`. Run this
     // before dispatch (including `--help`/`--version`) so `Tofu.exe --help` and
@@ -322,7 +343,7 @@ pub fn run(args: &[String]) -> i32 {
         // confirmation flow without fighting the desktop single-instance lock.
         if let Some(first_arg) = args.get(1) {
             if desktop_join::is_tofu_uri(first_arg) {
-                return desktop_join::run_join_flow(first_arg, None, None, false);
+                return desktop_join::run_join_flow(&desktop_host, first_arg, None, None, false);
             }
         }
         // Bare `Tofu` and launcher flags start the app; an explicit CLI
@@ -334,7 +355,7 @@ pub fn run(args: &[String]) -> i32 {
             Some(_) => None,
         };
         if let Some(rest) = rest {
-            return desktop_launcher::run(rest);
+            return desktop_launcher::run(rest, &desktop_host);
         }
     }
     if let Some(err) = hardlink_err {
@@ -355,7 +376,7 @@ pub fn run(args: &[String]) -> i32 {
         "run" => tofu_core_rs::engine::headless_cli::run_headless_cli_code(rest),
         "chat" => tofu_core_rs::engine::headless_cli::run_chat_cli_code(rest),
         "browser" => browser_cmd::run(rest),
-        "desktop" => desktop_launcher::run(rest),
+        "desktop" => desktop_launcher::run(rest, &desktop_host),
         "acp" => acp_serve::run(rest),
         "manager" => manager_cmd::run(args, rest),
         "ctl" => ctl::run(rest),

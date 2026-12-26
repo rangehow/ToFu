@@ -35,7 +35,7 @@ the same thing; the tool field keeps the name `device`.
 | Remote project execution | `packages/tofu-tasks/`, `packages/tofu-node/src/commands/`; [paper builds](../PAPER_BUILDS.md#desktop-execution) reuse the bridge and compiler |
 | Subscription egress routing | `packages/tofu-runtime-ops/src/desktop/`, `packages/tofu-node/src/commands/` |
 | Local subscription adapter / borrowed Codex login | `packages/tofu-runtime-ops/src/desktop/adapter.rs`, `packages/tofu-node/src/commands/codex_login.rs`; [Codex login owner](../IDENTITY.md#borrowing-an-existing-codex-login) |
-| Desktop app launcher, join dialog, tray | `packages/tofu-cli/src/desktop_launcher.rs`, `packages/tofu-node/src/tray/` |
+| Desktop app launcher, window shell, join dialog, tray | `packages/tofu-desktop/`, `packages/tofu-desktop-shell/`, `packages/tofu-node/src/tray/` |
 | Installer manifest, download links and file serving | `packages/tofu-front-rs/host/src/routes/devices/`, `devices/distribution.rs` |
 | Browser control | Per-chat consent in `frontend/src/conversation/ui/desktop-control.ts`. Pairing remains in the Devices workspace. |
 

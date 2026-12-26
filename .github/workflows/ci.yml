@@ -150,6 +150,7 @@ jobs:
         run: >-
           node --test
           tests/windows_desktop_packaging.test.cjs
+          tests/unix_desktop_packaging.test.cjs
           tests/android_apk_verification.test.cjs
 
   ios-core:

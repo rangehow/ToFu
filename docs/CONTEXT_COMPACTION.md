@@ -70,11 +70,13 @@ path for the native engine and the SQL/native authorities.
   `provider_wire.rs` passes Anthropic/Gemini reasoning signatures, never puts a
   breakpoint on an empty text block, and caps the global Anthropic
   `cache_control` count at four. Large tool outputs pass through two distinct
-  bounds: ingress scratch-file offload via `ArtifactOffloadPort` (`>64 KiB`
-  saved once to a session scratch file inspected with `read_file`, falling back
-  to `offload_tool_result` only when no scratch path exists; `read_tool_artifact`
-  remains only as a hidden compatibility shim) and L0→L1 ledger dehydration
-  (`>768 B` compacting into a head/tail stub inspectable via `recall_span`).
+  bounds: ingress offload via `ArtifactOffloadPort` (`>64 KiB` saved to a
+  session scratch file inspected with `read_file`, while storage-backed
+  offloaders also keep their owner-scoped `tool_archive_records` row for
+  `working_fact_tool_sources` quote verification and pure scratch offloaders
+  write once; `read_tool_artifact` remains only as a hidden compatibility shim)
+  and L0→L1 ledger dehydration (`>768 B` compacting into a head/tail stub
+  inspectable via `recall_span`).
   The resident binds the ledger only for append-only Attempts;
   `regenerate` and `checkpoint_resume` rewrite or rewind the canonical Turn
   projection, so those Attempts rebuild the prompt from canonical Turns. The
@@ -271,7 +273,7 @@ machine inside `tofu-sql-authority` instead of extracting a shared
 3. **Storage write amplification across ledger terms, archive mirrors, and ingress offloads:**
    - `append_spans` (`packages/tofu-compaction/src/context_ledger/ops.rs`) unconditionally wrote up to 24 `SPAN_TERM_NAMESPACE` rows per span even when `policy.enable_passive_recall == false` (`POLICY_SUBAGENT_SWARM`, ~88% of production rounds).
    - `mirror_episode_archive` duplicated up to 256 L1 messages into `COMPACTION_ARCHIVE_MESSAGES_NAMESPACE` on every Episode seal (bloating a single Coordinator to 91.5 MB of redundant archive mirrors—2× its canonical turns) while both `packages/tofu-db/src/turn/ledger_ops.rs` and `packages/tofu-sql-authority/src/ops/turns/ledger.rs` hardcoded `tokens_before: 0, msgs_before: 0, msgs_after: 0`.
-   - `maybe_offload_large_tool_result` (`packages/tofu-core-rs/src/engine/context.rs`) called both `offload_to_scratch_file` and `offload_tool_result`, writing a dead duplicate `>64 KiB` DB artifact (or double scratch file) even when the scratch-file `read_file` preview succeeded and never surfaced `artifact_id`.
+   - `maybe_offload_large_tool_result` (`packages/tofu-core-rs/src/engine/context.rs`) called both `offload_to_scratch_file` and `offload_tool_result` unconditionally, causing `ScratchArtifactOffloader` to write the exact same `>64 KiB` scratch file to disk twice.
 4. **PTC `execute` blind spots in L1 lineage and deterministic fallback digests:**
    - `derive_lineage_key` returned `LineageKey::None` for all `execute` / `execute_tools` calls, and `fallback_seal::extract_tool_call_brief` recorded bare `execute` without inspecting `calls[]` or `code` `tools.*` invocations, while non-meta `<disclosed_tools>` and `[Mid-reply context injection (nonhuman...` wrappers polluted fallback Episode/Era digests.
 5. **`recall_span` PTC parse failures & `rule_board` CJK truncation / stub poisoning:**
@@ -280,11 +282,11 @@ machine inside `tofu-sql-authority` instead of extracting a shared
 
 **Decision:**
 - **Exact compaction `max_tokens` & curated offering profile reconciliation:** Added `WireEndpointTarget::from_resolved_for_compaction` (`packages/tofu-core-rs/src/engine/provider_wire/circuit_breaker.rs`) so all three compaction summarizer builders enforce `compaction_target_max_tokens` verbatim. Removed the `!is_ready` guard in `auto_discovery.rs`, reconciled curated provider `inference_profile` overrides onto existing offerings by both `(creator_id, model_id)` and deployment `wire_model_id` (upgrading missing or model-default-only offering profiles while preserving custom user edits), cleared stale `disabled_effort` when an offering overrides `can_disable` to `false` in `packages/tofu-model-routing/src/inference.rs`, and copied `inference_profile` / `max_output_tokens` during provider template instantiation (`templates.rs`).
-- **Decoupled KV-cache-optimal L0 cooling (`packages/tofu-compaction/src/context_ledger/reconcile_watermarks.rs`):** Separated Step 2 into (2a) **L0 cooling** (`initial_l0 > b_l0_high`), which shrinks L0 to `b_l0_low` and freezes tombstones strictly inside the newly-cooled band `[old_l0_start, saved_l0_start_group)` via `freeze_tombstones_in_range`—keeping Layer 1 (System), Layer 2 (Archive), Layer 3 (Rules), and all pre-existing L1 (`< old_l0_start`) byte-immutable and KV-cache hot—and (2b) **batched archive adoption** (`post_cool_l1 > b_l1_cap && has_staged`), which atomically adopts staged episodes/eras, anchors `rule_board`, evicts excess eras, and freezes full-L1 tombstones in one prefix rebuild. Zero new tuning hyperparameters are introduced.
+- **Decoupled KV-cache-optimal L0 cooling (`packages/tofu-compaction/src/context_ledger/reconcile_watermarks.rs`):** Separated Step 2 into (2a) **L0 cooling** (`initial_l0 > b_l0_high`), which shrinks L0 to `b_l0_low` and freezes tombstones strictly inside the newly-cooled band `[old_l0_start, saved_l0_start_group)` via `freeze_tombstones_in_range`—keeping Layer 1 (System), Layer 2 (Archive), Layer 3 (Rules), and all pre-existing L1 (`< old_l0_start`) byte-immutable and KV-cache hot—and (2b) **batched archive adoption** (`(post_cool_l1 > b_l1_cap && has_staged) || archive_over_cap`), which atomically adopts staged episodes/eras, anchors `rule_board`, evicts excess eras (whenever `active_eras > MAX_ACTIVE_ERAS` or `era_tokens > b_archive_cap`), and freezes full-L1 tombstones in one prefix rebuild. Zero new tuning hyperparameters are introduced.
 - **Storage write-amplification removal (`ops.rs`, `mod.rs`, `tofu-db/src/turn/ledger_ops.rs`, `tofu-sql-authority/src/ops/turns/ledger.rs`, `tofu-core-rs/src/engine/context.rs`):**
   - Gate `index_span_terms` on `policy.enable_passive_recall && policy.passive_recall_max_bytes > 0`.
   - Align `mirror_episode_archive` with automatic compaction's 2026-12-08 lean-archive contract: emit `messages_json: []` (zero `SPAN_NAMESPACE` reads) and propagate truthful `tokens_before`, `msgs_before`, and `msgs_after: 1` across `LegacyArchiveMirror`, `tofu-db`, and `tofu-sql-authority` (maintaining 100% TofuDB/SQLite/PostgreSQL parity).
-  - In `maybe_offload_large_tool_result`, use the scratch file path as `artifact_id` and skip `offload_tool_result` whenever `offload_to_scratch_file` succeeds, calling `offload_tool_result` only as fallback when no scratch path exists.
+  - In `maybe_offload_large_tool_result`, add `ArtifactOffloadPort::needs_durable_archive_when_scratch_saved` (default `true` for `StorageArtifactOffloader` to preserve tamper-proof `working_fact_tool_sources` quote verification; `false` on `ScratchArtifactOffloader` to eliminate double scratch-file writes).
 - **PTC `execute` visibility (`l1_skeleton.rs`, `fallback_seal.rs`):** Unwrap single-call `execute` / `execute_tools` `calls[]` in `derive_lineage_key`; expand `calls[]` (up to 3 distinct inner briefs) and `code`/`program` `tools.(invoke|call|plan|result)(...)` names in `extract_tool_call_brief`; skip non-meta `<disclosed_tools>` / `[Mid-reply context injection (nonhuman` boilerplate user spans in deterministic Episode synthesis.
 - **`recall_span` & `rule_board` contracts (`l1_skeleton.rs`, `ops.rs`, `storage_tools.rs`, `tool_specifications.json`):** Document `recall_span`'s plain-text paginated return format in its tool schema; add shared `contains_ledger_stub_artifact` refusal to `turn.rule_board.mutate`, `migrate_working_facts_into_rules`, and `tool_rule_board_with_workspace`; align the `rule_board` value bound to `RULE_BOARD_MAX_VALUE_CHARS = 512` characters (matching `tofu-memory`'s `MAX_RULE_VALUE_CHARS`).
 

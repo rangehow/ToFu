@@ -66,6 +66,16 @@ pub trait ArtifactOffloadPort: Send + Sync {
     ) -> Option<std::path::PathBuf> {
         None
     }
+
+    /// Whether [`Self::offload_tool_result`] still needs to persist an
+    /// owner-scoped durable archive record even after
+    /// [`Self::offload_to_scratch_file`] succeeds (for example, to back
+    /// `working_fact_tool_sources` cryptographic quote verification against
+    /// tamper-proof storage). Pure scratch offloaders return `false` to avoid
+    /// writing the same scratch file twice.
+    fn needs_durable_archive_when_scratch_saved(&self) -> bool {
+        true
+    }
 }
 
 /// Pure-local scratch-file [`ArtifactOffloadPort`] for standalone/headless runs
@@ -150,6 +160,10 @@ impl ArtifactOffloadPort for ScratchArtifactOffloader {
         content: &str,
     ) -> Option<std::path::PathBuf> {
         Self::write_scratch_file(&self.scratch_dir, tool_call_id, tool_name, content).ok()
+    }
+
+    fn needs_durable_archive_when_scratch_saved(&self) -> bool {
+        false
     }
 }
 
@@ -600,18 +614,19 @@ pub fn maybe_offload_large_tool_result(
     }
     let offloader = offloader?;
     let scratch_path = offloader.offload_to_scratch_file(tool_call_id, tool_name, content);
-    // When a local session scratch file succeeds, the preview points the model
-    // directly at `read_file` on that path and never surfaces a DB artifact ID;
-    // skip `offload_tool_result` to avoid writing a dead duplicate >64 KiB blob
-    // into storage (or writing the scratch file twice). Fall back to
-    // `offload_tool_result` only when no scratch path is available.
-    let artifact_id = if let Some(ref path) = scratch_path {
-        path.to_string_lossy().into_owned()
-    } else {
-        offloader
-            .offload_tool_result(tool_call_id, tool_name, content)
-            .ok()?
-    };
+    // Pure local scratch offloaders avoid writing the same scratch file twice,
+    // while storage-backed offloaders keep writing their tamper-proof
+    // `tool_archive_records` row so `working_fact_tool_sources` can verify
+    // historical quotes cryptographically against durable storage.
+    let artifact_id =
+        if scratch_path.is_some() && !offloader.needs_durable_archive_when_scratch_saved() {
+            scratch_path.as_ref()?.to_string_lossy().into_owned()
+        } else {
+            match offloader.offload_tool_result(tool_call_id, tool_name, content) {
+                Ok(id) => id,
+                Err(_) => scratch_path.as_ref()?.to_string_lossy().into_owned(),
+            }
+        };
     let head: String = content.chars().take(OFFLOAD_HEAD_CHARS).collect();
     let tail: String = content
         .chars()
@@ -1628,50 +1643,7 @@ mod tests {
         assert!(notice.compacted_chars < notice.original_chars);
     }
 
-    #[test]
-    fn large_tool_result_scratch_offload_skips_redundant_artifact_db_write() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct ScratchFirstOffload {
-            db_calls: AtomicUsize,
-        }
-        impl ArtifactOffloadPort for ScratchFirstOffload {
-            fn offload_tool_result(
-                &self,
-                _id: &str,
-                _tool: &str,
-                _content: &str,
-            ) -> Result<String, String> {
-                self.db_calls.fetch_add(1, Ordering::SeqCst);
-                Ok("should-not-be-written".into())
-            }
-
-            fn offload_to_scratch_file(
-                &self,
-                id: &str,
-                _tool: &str,
-                _content: &str,
-            ) -> Option<std::path::PathBuf> {
-                Some(std::path::PathBuf::from(format!("/scratch/{id}.txt")))
-            }
-        }
-        let offloader = ScratchFirstOffload {
-            db_calls: AtomicUsize::new(0),
-        };
-        let big = format!("HEAD-{}TAIL", "B".repeat(30_000));
-        let notice =
-            maybe_offload_large_tool_result(Some(&offloader), "tc2", "run_command", &big, 10_000)
-                .unwrap();
-        assert_eq!(
-            offloader.db_calls.load(Ordering::SeqCst),
-            0,
-            "successful scratch offload must not write a redundant DB artifact copy"
-        );
-        assert_eq!(notice.artifact_id, "/scratch/tc2.txt");
-        assert!(notice.preview.contains("read_file"));
-        assert!(notice.preview.contains("/scratch/tc2.txt"));
-        assert!(!notice.preview.contains("read_artifact"));
-    }
+    mod offload_tests;
 
     #[test]
     fn failed_summary_settles_with_typed_failed_receipt_not_completed() {

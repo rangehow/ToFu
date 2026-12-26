@@ -542,7 +542,12 @@ pub fn reconcile_watermarks_on_commit(
     let post_cool_l1 = sum_zone_tokens(meta, active_groups, false);
     let has_staged = meta.latest_sealed_seq > meta.projected_sealed_seq
         || meta.latest_era_covered_ep > meta.projected_era_covered_ep;
-    if post_cool_l1 > b_l1_cap && has_staged {
+    let active_eras = meta
+        .projected_era_id_upto
+        .saturating_sub(meta.evicted_era_upto);
+    let archive_over_cap = active_eras > MAX_ACTIVE_ERAS
+        || (active_eras > MIN_ACTIVE_ERAS && archive_tokens_fn(meta).era_tokens > b_archive_cap);
+    if (post_cool_l1 > b_l1_cap && has_staged) || archive_over_cap {
         meta.projected_sealed_seq = meta.latest_sealed_seq;
         meta.projected_era_id_upto = meta.latest_era_id;
         meta.projected_era_covered_ep = meta.latest_era_covered_ep;

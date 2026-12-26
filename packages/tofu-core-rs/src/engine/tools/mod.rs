@@ -2472,7 +2472,13 @@ impl ProductionToolPort {
         );
         payload.insert("owner_user_id".to_owned(), json!(self.owner_user_id));
         payload.insert("conversation_id".to_owned(), json!(self.conversation_id));
-        payload.insert("task_id".to_owned(), json!(self.task_id));
+        if matches!(tool_name, "edit_video" | "revert_video") {
+            payload
+                .entry("task_id".to_owned())
+                .or_insert_with(|| json!(self.task_id));
+        } else {
+            payload.insert("task_id".to_owned(), json!(self.task_id));
+        }
         payload.insert("tool_name".to_owned(), json!(tool_name));
         Ok(payload)
     }

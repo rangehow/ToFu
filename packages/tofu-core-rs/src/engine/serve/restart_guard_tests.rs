@@ -790,8 +790,8 @@ fn join_worker_threads_for_shutdown_bounded_detaches_wedged_non_turn_worker_when
     let wedged = thread::Builder::new()
         .name("wedged-non-turn".to_owned())
         .spawn(move || {
-            let _guard = guard;
             let _ = release_rx.recv();
+            drop(guard);
             let _ = done_tx.send(());
         })
         .unwrap();

@@ -1857,11 +1857,12 @@ pub(crate) fn recover(
             database.entity_delete(transaction, index_key)?;
             continue;
         }
-        let cfg = &loaded_attempt.document["_config"];
-        if loaded_attempt.document["status"] == "pending"
-            && task_id.is_empty()
-            && cfg
-                .get("_projectDispatchAdmission")
+        let doc = &loaded_attempt.document;
+        if task_id.is_empty()
+            && doc.get("status").and_then(Value::as_str) == Some("pending")
+            && doc
+                .get("_config")
+                .and_then(|c| c.get("_projectDispatchAdmission"))
                 .is_some_and(Value::is_object)
         {
             continue;

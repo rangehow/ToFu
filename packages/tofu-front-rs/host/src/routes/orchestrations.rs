@@ -1875,56 +1875,54 @@ fn human_gate_decision_payload(
     now: f64,
     settlement: HumanGateSettlement<'_>,
 ) -> Option<(Value, String)> {
-    use tofu_orchestration::engine_runtime::execution_finish_plan;
-    use tofu_orchestration::journal::fingerprint;
-    use tofu_orchestration::lifecycle::classify_terminal_outcome;
-    use tofu_orchestration::recovery_runtime::{
-        plan_cancel_human_wait, plan_continuation_resolution,
+    use tofu_orchestration::{
+        engine_runtime::execution_finish_plan,
+        journal::fingerprint,
+        lifecycle::classify_terminal_outcome,
+        recovery_runtime::{plan_cancel_human_wait, plan_continuation_resolution},
     };
-
-    let gate_id = gate["request_id"].as_str()?;
-    let mode = gate["mode"].as_str()?;
-    let generation = fingerprint(&json!(gate_id));
+    let (gate_id, mode) = (gate["request_id"].as_str()?, gate["mode"].as_str()?);
+    let gen = fingerprint(&json!(gate_id));
     let answer = match settlement {
         HumanGateSettlement::Answer(answer) => answer,
         _ => &Value::Null,
     };
-    let decision = if matches!(settlement, HumanGateSettlement::Stop) {
-        plan_cancel_human_wait(gate, &generation[..32])?
+    let (decision, settled_expired) = if matches!(settlement, HumanGateSettlement::Stop) {
+        (plan_cancel_human_wait(gate, &gen[..32])?, false)
     } else {
-        plan_continuation_resolution(
-            gate_id,
-            answer,
-            mode,
-            "paused",
-            page["events"].as_array()?,
-            now,
-            &generation[..32],
-        )
+        let evs = page["events"].as_array()?;
+        let plan =
+            |a| plan_continuation_resolution(gate_id, a, mode, "paused", evs, now, &gen[..32]);
+        let d = plan(answer);
+        if d["expired"] == true && !answer.is_null() {
+            (plan(&Value::Null), true)
+        } else {
+            (d, false)
+        }
     };
     if decision["action"] != "claim" {
         return None;
     }
-    let engine_status = if decision["record"]["result"]["aborted"] == true {
-        "aborted"
-    } else {
-        "completed"
-    };
+    let aborted = decision["record"]["result"]["aborted"] == true;
+    let engine_status = if aborted { "aborted" } else { "completed" };
     let outcome = classify_terminal_outcome(engine_status, "", "", "", None, &[], &[]);
     let context = decision["record"]["result"]["context"].as_str()?;
     let finish = execution_finish_plan(&outcome.as_dict(), 0, 0.0, context, &Value::Null);
-    let resolved = match settlement {
-        HumanGateSettlement::Expiry { event, .. } => event,
-        _ => &decision["resolved_request"],
+    let mut resolved = match settlement {
+        HumanGateSettlement::Expiry { event, .. } => event.clone(),
+        _ => decision["resolved_request"].clone(),
     };
-    let mut events = vec![decision["claim"].clone(), resolved.clone()];
+    if settled_expired {
+        resolved["continuation_expired"] = json!(true);
+    }
+    let mut events = vec![decision["claim"].clone(), resolved];
     if engine_status == "completed" {
         events.extend_from_slice(flow.after_gate());
     }
     events.push(finish["flow_complete_event"].clone());
     let mut proof = json!({
         "source_created_at":run["created_at"],"source_cursor":page["next_cursor"],
-        "request_id":gate_id,"mode":mode,"answer":answer,
+        "request_id":gate_id,"mode":mode,"answer":decision["claim"]["decision_answer"],
         "events":events,
     });
     if flow.has_branches() {

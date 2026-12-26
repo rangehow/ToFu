@@ -1069,9 +1069,12 @@ pub fn project_directory(
                 .map(|t| safe_expiry_f64(t.get("expire")))
                 .unwrap_or(0.0);
             let has_explicit_expire = token_obj.is_some_and(|t| t.contains_key("expire"));
+            let has_empty_explicit_token = token_obj.is_some_and(|t| {
+                t.contains_key("access_token") && py_str_or_empty(t.get("access_token")).is_empty()
+            });
             let has_token = token_obj.is_some_and(|t| {
                 !t.is_empty()
-                    && !py_str_or_empty(t.get("access_token")).is_empty()
+                    && !has_empty_explicit_token
                     && !token_invalidated
                     && (!has_explicit_expire || token_expire > 0.0)
             });
@@ -1746,23 +1749,6 @@ pub fn accounts_apply_update(
         let sec_ref = py_str_or_empty(removed.get("secret_reference"));
         if !sec_ref.is_empty() {
             cleanup.push(sec_ref);
-        }
-        if removed.get("is_default").and_then(Value::as_bool) == Some(true) {
-            let removed_provider = removed
-                .get("provider")
-                .and_then(Value::as_str)
-                .unwrap_or(namespace);
-            if let Some(sibling) = out_rows.iter_mut().find_map(|item| {
-                let obj = item.as_object_mut()?;
-                let same_prov =
-                    obj.get("provider").and_then(Value::as_str) == Some(removed_provider);
-                let same_scope =
-                    account_default_scope(obj.get("method").and_then(Value::as_str).unwrap_or(""))
-                        == "primary";
-                (same_prov && same_scope).then_some(obj)
-            }) {
-                sibling.insert("is_default".to_owned(), Value::Bool(true));
-            }
         }
     }
     Ok(json!({

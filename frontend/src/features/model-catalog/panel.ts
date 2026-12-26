@@ -137,7 +137,7 @@ function priceRates(): Record<string, unknown> {
 
 function priceToUsd(value: number, currency: string): number {
   const rate = Number(priceRates()[String(currency || 'USD').toUpperCase()]);
-  return Number.isFinite(rate) && rate > 0 ? value / rate : value;
+  return Number.isFinite(rate) && rate > 0 ? value / rate : Number.NaN;
 }
 
 function formatPrice(value: unknown, currency: unknown): string {
@@ -167,25 +167,28 @@ function modelIdentity(row: ModelCatalogRow): string {
   return `${row.creatorId}/${row.modelId}`;
 }
 
-function renderParetoEntry(groups: VendorGroup[]): HTMLElement {
-  const points = buildParetoPoints(groups, { toUsd: priceToUsd });
+function renderParetoEntry(groups: VendorGroup[], scored: number): HTMLElement {
+  const points = buildParetoPoints(groups);
   const button = element('button', 'stg-mc-pareto-entry');
   button.type = 'button';
-  button.disabled = points.length < 2;
-  button.setAttribute('aria-label', '打开成本与 AA Index 图表');
+  button.disabled = !scored;
+  button.setAttribute('aria-haspopup', 'dialog');
   button.innerHTML = '<span class="stg-mc-pareto-entry-icon" aria-hidden="true">'
     + '<svg viewBox="0 0 32 32"><path d="M5 25V7M5 25h22"/>'
     + '<path class="frontier" d="M8 22l5-5 5 1 8-10"/>'
     + '<circle cx="8" cy="22" r="1.5"/><circle cx="13" cy="17" r="1.5"/>'
     + '<circle cx="18" cy="18" r="1.5"/><circle cx="26" cy="8" r="1.5"/></svg></span>'
-    + '<span class="stg-mc-pareto-entry-text">'
-    + `<strong>成本 × AA Index${aaIndexVersionSuffix(activeAa?.index_version)}</strong>`
-    + `<span>${points.length >= 2
-      ? `${points.length} 个模型 / 思考档位 · 官方价格 · Pareto 前沿`
-      : t('modelCatalog.aa.chartWaiting')}</span></span>`
+    + '<span class="stg-mc-pareto-entry-text"></span>'
     + '<svg class="stg-mc-pareto-entry-chevron" viewBox="0 0 24 24" aria-hidden="true">'
     + '<path d="M9 5l7 7-7 7"/></svg>';
-  if (points.length >= 2) {
+  const caption = button.querySelector('.stg-mc-pareto-entry-text')!;
+  caption.append(
+    element('strong', undefined, t('modelCatalog.aa.chartTitle') + aaIndexVersionSuffix(activeAa?.index_version)),
+    element('span', undefined, scored
+      ? t('modelCatalog.aa.chartTask') + ' · ' + t('modelCatalog.aa.chartCoverage', { n: points.length })
+      : t('modelCatalog.aa.chartWaiting')),
+  );
+  if (scored) {
     button.addEventListener('click', () => openParetoDialog(groups, {
       toUsd: priceToUsd,
       indexVersion: activeAa?.index_version,
@@ -679,33 +682,38 @@ function renderModel(row: ModelCatalogRow, editors: Map<string, HTMLElement>): H
     ));
     const variants = (row.aa.variants ?? [])
       .filter((variant) => variant.intelligence !== null && variant.intelligence !== undefined);
-    if (variants.length > 1) {
+    if (variants.length) {
       const effortName = (effort: string | null, aaName: string): string => {
         if (!effort) return aaName;
         if (effort === 'non_reasoning') return 'Non-reasoning';
         if (effort === 'xhigh') return 'Xhigh';
         return effort.charAt(0).toUpperCase() + effort.slice(1);
       };
-      const ladder = variants
-        .map((variant) => (
-          `${effortName(variant.effort, variant.aa_name)} ${Number(Number(variant.intelligence).toFixed(1))}`
-        ))
-        .join(' · ');
-      const ladderLine = element('p', 'stg-mc-score-source stg-mc-score-ladder', ladder);
+      const ladder = variants.map((variant) => {
+        const name = effortName(variant.effort, variant.aa_name);
+        const cost = variant.cost_per_task;
+        const amount = cost != null && Number.isFinite(cost) && cost >= 0 ? `$${cost}` : '—';
+        return `${name} · AA ${variant.intelligence} · ${amount}`;
+      });
+      const ladderLine = element('div', 'stg-mc-score-source stg-mc-score-ladder');
+      ladderLine.append(element('strong', undefined, t('modelCatalog.aa.chartTask')),
+        ...ladder.map((text) => element('span', undefined, text)));
       ladderLine.title = t('modelCatalog.aa.sourceTitle');
       detail.appendChild(ladderLine);
     }
     if (row.aa.cost_per_task != null || row.aa.total_cost != null) {
       const parts: string[] = [];
-      if (row.aa.cost_per_task != null) {
-        parts.push(`AA 单任务成本 $${Number(row.aa.cost_per_task.toFixed(2))}`);
+      if (!variants.length && row.aa.cost_per_task != null) {
+        parts.push(t('modelCatalog.aa.chartTask') + ' $' + row.aa.cost_per_task);
       }
       if (row.aa.total_cost != null) {
-        parts.push(`Intelligence Index 总成本 $${Math.round(row.aa.total_cost)}`);
+        parts.push(t('modelCatalog.aa.chartIndexTotal') + ' $' + row.aa.total_cost);
       }
-      const costLine = element('p', 'stg-mc-score-source stg-mc-score-cost', parts.join(' · '));
-      costLine.title = t('modelCatalog.aa.sourceTitle');
-      detail.appendChild(costLine);
+      if (parts.length) {
+        const costLine = element('p', 'stg-mc-score-source stg-mc-score-cost', parts.join(' · '));
+        costLine.title = row.aa.aa_name || t('modelCatalog.aa.sourceTitle');
+        detail.appendChild(costLine);
+      }
     }
   }
   if (row.capabilities.length) {
@@ -904,8 +912,10 @@ function render(): void {
   // AA scores and the cost frontier describe conversation models.
   if (!searchQuery && (!kindFilter || kindFilter === 'chat')) {
     const topStrip = element('div', 'stg-mc-top-strip');
-    topStrip.appendChild(renderAaSource(countAaScoredModels(allGroups)));
-    if (allGroups.length) topStrip.appendChild(renderParetoEntry(allGroups));
+    const chatGroups = filterGroupsByKind(allGroups, 'chat');
+    const scored = countAaScoredModels(chatGroups);
+    topStrip.appendChild(renderAaSource(scored));
+    if (chatGroups.length) topStrip.appendChild(renderParetoEntry(chatGroups, scored));
     root.appendChild(topStrip);
   }
   if (!allGroups.length) {

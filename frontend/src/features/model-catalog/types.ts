@@ -69,8 +69,9 @@ export interface AaScore {
   effort?: string | null;
   /** Official AA token pricing (USD per 1M tokens), when published. */
   pricing?: AaPricing | null;
-  /** AA's cost to run the Intelligence Index for the matched row. */
+  /** AA benchmark USD/task for this exact effort, not an account charge. */
   cost_per_task?: number | null;
+  /** USD for the full Intelligence Index run, not a per-task fallback. */
   total_cost?: number | null;
   /** Every scored reasoning-depth row of the same AA model identity. */
   variants?: AaVariant[];

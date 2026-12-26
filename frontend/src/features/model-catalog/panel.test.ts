@@ -117,10 +117,91 @@ describe('model catalog cloud sync bar and 3-tier provenance rendering', () => {
 
   afterEach(() => {
     destroyModelCatalogPanel();
+    vi.restoreAllMocks();
     vi.clearAllMocks();
     const reg = featureRegistry as unknown as Record<string, unknown>;
     delete reg._loadModelRoutingAuthority;
     delete reg._renderModelRoutingTabs;
+  });
+
+  it('switches AA units, frontiers and missing rows together and keeps depth details precise', async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    apiMocks.fetchAaScores.mockResolvedValue({ ok: true, aa: {
+      status: 'ok', index_version: 5.1, scores: {
+        'openai::gpt-6.3-astra': {
+          aa_name: 'Astra (Max)', aa_slug: 'astra', effort: 'max', intelligence: 61,
+          cost_per_task: 8.06, pricing: { input: 8, output: 40, cache_read: 0.4 },
+          variants: [
+            { aa_name: 'Astra (Low)', aa_slug: 'astra-low', effort: 'low', intelligence: 39, cost_per_task: 0.0048 },
+            { aa_name: 'Astra (High)', aa_slug: 'astra-high', effort: 'high', intelligence: 58 },
+            { aa_name: 'Astra (Max)', aa_slug: 'astra', effort: 'max', intelligence: 61, cost_per_task: 8.06 },
+          ],
+        },
+        'nvidia::nemotron-3.5-super-vl': {
+          aa_name: 'Zero', aa_slug: 'zero', intelligence: 9, cost_per_task: 0,
+        },
+      },
+    } });
+    renderModelCatalogPanel(sampleDoc());
+    await vi.waitFor(() => expect(document.querySelector('.stg-mc-pareto-entry')?.textContent).toContain('n=3'));
+    const entry = document.querySelector<HTMLButtonElement>('.stg-mc-pareto-entry')!;
+    entry.focus();
+    entry.click();
+    const dialog = document.querySelector<HTMLElement>('.stg-mc-pareto-dialog')!;
+    const tabs = dialog.querySelectorAll<HTMLButtonElement>('[role=tab]');
+    const active = () => dialog.querySelector<HTMLElement>('[role=tabpanel]:not([hidden])')!;
+    expect(tabs[0].getAttribute('aria-selected')).toBe('true');
+    expect(dialog.querySelector('strong')?.textContent).toContain('v5.1');
+    expect(active().querySelectorAll('.is-frontier')).toHaveLength(3);
+    expect(active().querySelector('.stg-mc-pareto-lane')).not.toBeNull();
+    expect(active().querySelector('.stg-mc-pareto-axis-label')?.textContent).toContain('chartTask');
+    expect(active().querySelector('.stg-mc-pareto-missing')?.textContent).toContain('Astra (High)');
+    const rows = active().querySelectorAll('.stg-mc-pareto-values tbody tr');
+    expect(rows).toHaveLength(3);
+    expect(rows[0].textContent).toContain('Zero');
+    expect(rows[1].textContent).toContain('$0.0048');
+    const low = [...active().querySelectorAll<SVGGElement>('.stg-mc-pareto-point')]
+      .find((point) => point.getAttribute('aria-label')?.includes('Astra (Low)'))!;
+    low.focus();
+    expect(active().querySelector('.stg-mc-pareto-readout')?.textContent).toContain('$0.0048');
+    expect(active().querySelector('.stg-mc-pareto-depth')?.getAttribute('d')).toContain('L');
+    tabs[1].click();
+    expect(active().querySelectorAll('.stg-mc-pareto-point')).toHaveLength(3);
+    expect(active().querySelectorAll('.is-frontier')).toHaveLength(1);
+    expect(active().querySelector('.stg-mc-pareto-point title')?.textContent).toContain('$5.88');
+    expect(active().querySelector('.stg-mc-pareto-axis-label')?.textContent).toContain('1M');
+    expect(active().querySelector('.stg-mc-pareto-missing')?.textContent).toContain('Zero');
+    expect(active().querySelectorAll('.stg-mc-pareto-values tbody tr')).toHaveLength(1);
+    tabs[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    expect(active().querySelectorAll('.is-frontier')).toHaveLength(3);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    expect(dialog.isConnected).toBe(false);
+    expect(document.activeElement).toBe(entry);
+    expect(apiMocks.fetchAaScores).toHaveBeenCalledTimes(1);
+    setModelCatalogSearch('astra');
+    const ladder = document.querySelector('.stg-mc-score-ladder')!;
+    expect(ladder.textContent).toContain('Low · AA 39 · $0.0048');
+    expect(ladder.textContent).toContain('High · AA 58 · —');
+  });
+
+  it('keeps the price tab accessible when AA publishes no task costs', async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    apiMocks.fetchAaScores.mockResolvedValue({ ok: true, aa: {
+      status: 'ok', scores: {
+        'openai::gpt-6.3-astra': { aa_name: 'Astra', aa_slug: 'astra', intelligence: 50 },
+      },
+    } });
+    renderModelCatalogPanel(sampleDoc());
+    await vi.waitFor(() => expect(document.querySelector('.stg-mc-pareto-entry')?.textContent).toContain('n=0'));
+    document.querySelector<HTMLButtonElement>('.stg-mc-pareto-entry')!.click();
+    const dialog = document.querySelector<HTMLElement>('.stg-mc-pareto-dialog')!;
+    expect(dialog.querySelector('.stg-mc-pareto-chart')).toBeNull();
+    expect(dialog.querySelector('details[open]')?.textContent).toContain('Astra');
+    expect(dialog.querySelector('a')?.href).toBe('https://arena.ai/leaderboard/agent');
+    dialog.querySelectorAll<HTMLButtonElement>('[role=tab]')[1].click();
+    expect(dialog.querySelectorAll('.stg-mc-pareto-point')).toHaveLength(1);
+    const ticks = [...dialog.querySelectorAll('.stg-mc-pareto-tick')].map((el) => el.textContent);
+    expect(ticks).toContain('$11.2');
   });
 
   it('renders cloud catalog version, Ed25519 verified badge, one-click sync trigger, and 3-tier provenance pills', async () => {

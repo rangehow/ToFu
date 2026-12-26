@@ -1,11 +1,8 @@
 /**
  * Cost × Artificial Analysis Pareto chart for canonical Models.
  *
- * The chart is a read-only projection. Quality comes only from the external
- * AA enrichment keyed by Creator/Model (exact identity only — a variant AA
- * never benchmarked carries no score); price comes from Model.list_pricing.
- * Duplicate registrations of the same tested model (e.g. a bare id and a
- * provider-namespaced id matched to the same AA row) collapse to one point.
+ * Read-only, exact AA matches. A score and task cost always come from the
+ * same benchmark row. Only the separate price view uses model token rates.
  */
 
 import {
@@ -13,7 +10,8 @@ import {
   MODEL_BRAND_ICONS,
 } from '../../core/model-brand-icons';
 import { t } from '../../i18n';
-import { blendedModelCost, countAaScoredModels } from './model';
+import { createDisclosureSummary, createTabs } from '../../ui';
+import { blendedModelCost, countAaScoredModels, filterGroupsByKind } from './model';
 import type { ModelCatalogRow, VendorGroup } from './types';
 
 export interface ParetoPoint {
@@ -34,7 +32,10 @@ export interface ParetoExclusion {
   quality: number;
 }
 
+type CostMetric = 'task' | 'blended';
+
 export interface ParetoOptions {
+  metric?: CostMetric;
   toUsd?: (value: number, currency: string) => number;
   /** AA Intelligence Index version every plotted score belongs to. */
   indexVersion?: number | null;
@@ -57,6 +58,7 @@ const CLUSTER_FRAME_PAD_X = 13;
 const CLUSTER_FRAME_HALF_HEIGHT = 14;
 let activeOverlay: HTMLElement | null = null;
 let activeEscapeHandler: ((event: KeyboardEvent) => void) | null = null;
+let returnFocus: HTMLElement | null = null;
 
 function svgElement<K extends keyof SVGElementTagNameMap>(
   tag: K,
@@ -69,47 +71,36 @@ function svgElement<K extends keyof SVGElementTagNameMap>(
   return node;
 }
 
-function displayCost(value: number): string {
-  if (value === 0) return '$0';
-  if (value < 0.01) return '<$0.01';
-  if (value < 1) return `$${Number(value.toFixed(3))}`;
-  return `$${Number(value.toFixed(2))}`;
+function metricLabel(metric: CostMetric): string {
+  return metric === 'task' ? t('modelCatalog.aa.chartTask') : t('modelCatalog.aa.chartBlend');
 }
 
-function axisCost(value: number): string {
-  return value >= 1 ? `$${Number(value.toFixed(1))}` : `$${Number(value.toPrecision(1))}`;
+function metricUnit(metric: CostMetric): string {
+  return metric === 'task' ? 'USD / Task' : 'USD / 1M tokens';
 }
 
-/** USD blended cost for one Model, or null when it cannot be plotted. */
-function modelRawCost(
-  model: ModelCatalogRow,
-  toUsd: (value: number, currency: string) => number,
-): number | null {
-  // The chart is Artificial Analysis' own cost × index view; when AA
-  // publishes official pricing for its matched row, prefer that price book
-  // (it includes the cache-hit rate AA's 7:2:1 blend uses) and fall back to
-  // the catalog's maintained official list price.
-  const aaPricing = model.aa?.pricing;
-  const pricing = aaPricing && aaPricing.input != null && aaPricing.output != null
-    ? {
-      input: aaPricing.input,
-      output: aaPricing.output,
-      cache_read: aaPricing.cache_read,
-      currency: 'USD',
-      unit: 'per_million_tokens',
-    }
-    : model.pricing;
-  const blended = blendedModelCost(pricing);
-  if (blended === null) return null;
-  const currency = String(pricing?.currency || 'USD').toUpperCase();
-  const rawCost = toUsd(blended, currency);
-  return Number.isFinite(rawCost) && rawCost >= 0 ? rawCost : null;
+function costLabel(cost: number, metric: CostMetric): string {
+  return '$' + (metric === 'task' ? cost : Number(cost.toPrecision(6)));
+}
+
+/** Token prices are never a substitute for the benchmark's USD/task. */
+function blendedUsd(model: ModelCatalogRow, toUsd: ParetoOptions['toUsd']): number | null {
+  const aaPrice = blendedModelCost(model.aa?.pricing ?? null);
+  if (aaPrice !== null) return aaPrice;
+  const price = blendedModelCost(model.pricing);
+  if (price === null) return null;
+  const currency = (model.pricing?.currency || 'USD').toUpperCase();
+  if (currency === 'USD') return price;
+  const usd = toUsd?.(price, currency);
+  return usd != null && Number.isFinite(usd) && usd > 0 ? usd : null;
 }
 
 interface PlotCandidate {
   model: ModelCatalogRow;
   vendorLabel: string;
-  intelligence: number | null;
+  label: string;
+  effort: string | null;
+  quality: number;
   rawCost: number | null;
 }
 
@@ -119,9 +110,8 @@ interface PlotCandidate {
  * the catalog can name the same benchmarked model (`kimi-k2.5` next to
  * `kimi/kimi-k2.5`); the key is what collapses them to one chart point.
  */
-function plotIdentityKey(model: ModelCatalogRow): string {
-  const slug = String(model.aa?.aa_slug || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-  if (slug) return `${model.creatorId}::${slug}`;
+function plotIdentityKey(model: ModelCatalogRow, slug: string): string {
+  if (slug) return `${model.creatorId}::${slug.toLowerCase()}`;
   const leaf = model.modelId.includes('/')
     ? model.modelId.slice(model.modelId.lastIndexOf('/') + 1)
     : model.modelId;
@@ -147,102 +137,62 @@ function comparePlotCandidates(left: PlotCandidate, right: PlotCandidate): numbe
   return left.model.modelId.localeCompare(right.model.modelId);
 }
 
-/** Scored chat Models, one per AA-tested identity, best registration kept.
- *  The AA Intelligence Index and per-token prices describe conversation
- *  models only; media and retrieval kinds have no position on this chart. */
-function collectPlotCandidates(
-  groups: VendorGroup[],
-  toUsd: (value: number, currency: string) => number,
-): PlotCandidate[] {
+/** Expand before deduplication: one registration can have several distinct
+ * scored efforts, including some without a cost. Never borrow across efforts. */
+function collectPlotCandidates(groups: VendorGroup[], options: ParetoOptions): PlotCandidate[] {
   const best = new Map<string, PlotCandidate>();
   for (const group of groups) {
     for (const model of group.models) {
-      if (model.kind && model.kind !== 'chat') continue;
-      const intelligence = model.aa?.intelligence ?? null;
-      const variants = (model.aa?.variants ?? []).filter(
-        (variant) => variant.intelligence !== null && variant.intelligence !== undefined,
-      );
-      if (intelligence === null && variants.length === 0) continue;
-      const candidate: PlotCandidate = {
-        model,
-        vendorLabel: group.label,
-        intelligence,
-        rawCost: modelRawCost(model, toUsd),
-      };
-      const key = plotIdentityKey(model);
-      const incumbent = best.get(key);
-      if (!incumbent || comparePlotCandidates(candidate, incumbent) < 0) {
-        best.set(key, candidate);
+      const aa = model.aa;
+      if (!aa || model.kind !== 'chat') continue;
+      const variants = aa.variants?.filter((v) => Number.isFinite(v.intelligence)) ?? [];
+      const blended = options.metric === 'blended' ? blendedUsd(model, options.toUsd) : null;
+      for (const row of variants.length ? variants : [aa]) {
+        const quality = row.intelligence;
+        if (quality == null || !Number.isFinite(quality)) continue;
+        const cost = options.metric === 'blended' ? blended : row.cost_per_task;
+        const effort = row.effort ?? null;
+        const candidate = {
+          model, vendorLabel: group.label, quality, effort,
+          label: row.aa_name || model.displayName,
+          rawCost: cost != null && Number.isFinite(cost) && cost >= 0 ? cost : null,
+        };
+        const key = `${plotIdentityKey(model, row.aa_slug || aa.aa_slug)}::${effort ?? ''}`;
+        const previous = best.get(key);
+        if (!previous || comparePlotCandidates(candidate, previous) < 0) best.set(key, candidate);
       }
     }
   }
   return [...best.values()];
 }
 
-/** Project scored/priced Models and flag the increasing-cost frontier. */
-export function buildParetoPoints(
-  groups: VendorGroup[],
-  options: ParetoOptions = {},
-): ParetoPoint[] {
-  const toUsd = options.toUsd ?? ((value: number) => value);
+/** The same partition drives the plotted points, coverage and exclusions. */
+function projectPareto(groups: VendorGroup[], options: ParetoOptions) {
   const points: ParetoPoint[] = [];
-  for (const candidate of collectPlotCandidates(groups, toUsd)) {
-    if (candidate.rawCost === null) continue;
-    const modelId = `${candidate.model.creatorId}/${candidate.model.modelId}`;
-    const variants = (candidate.model.aa?.variants ?? [])
-      .filter((variant) => variant.intelligence !== null && variant.intelligence !== undefined);
-    if (variants.length > 1) {
-      for (const variant of variants) {
-        points.push({
-          modelId,
-          label: variant.aa_name || candidate.model.displayName,
-          vendorLabel: candidate.vendorLabel,
-          brand: candidate.model.brand,
-          rawCost: candidate.rawCost,
-          quality: variant.intelligence as number,
-          effort: variant.effort,
-          onFrontier: false,
-        });
-      }
-      continue;
+  const excluded: ParetoExclusion[] = [];
+  for (const { model, quality, label, vendorLabel, effort, rawCost } of collectPlotCandidates(groups, options)) {
+    const modelId = `${model.creatorId}/${model.modelId}`;
+    if (rawCost === null) {
+      excluded.push({ modelId, label, quality });
+    } else {
+      points.push({ modelId, label, quality, rawCost, vendorLabel, effort, brand: model.brand, onFrontier: false });
     }
-    if (variants.length === 1 && candidate.intelligence === null) {
-      const variant = variants[0];
-      points.push({
-        modelId,
-        label: variant.aa_name || candidate.model.displayName,
-        vendorLabel: candidate.vendorLabel,
-        brand: candidate.model.brand,
-        rawCost: candidate.rawCost,
-        quality: variant.intelligence as number,
-        effort: variant.effort,
-        onFrontier: false,
-      });
-      continue;
-    }
-    if (candidate.intelligence === null) continue;
-    points.push({
-      modelId,
-      label: candidate.model.displayName,
-      vendorLabel: candidate.vendorLabel,
-      brand: candidate.model.brand,
-      rawCost: candidate.rawCost,
-      quality: candidate.intelligence,
-      effort: candidate.model.aa?.effort ?? null,
-      onFrontier: false,
-    });
   }
+  excluded.sort((a, b) => b.quality - a.quality || a.label.localeCompare(b.label));
   const ordered = [...points].sort((left, right) => (
     left.rawCost - right.rawCost || right.quality - left.quality
   ));
-  let bestQuality = -Infinity;
+  let best: ParetoPoint | undefined;
   for (const point of ordered) {
-    if (point.quality > bestQuality) {
-      point.onFrontier = true;
-      bestQuality = point.quality;
-    }
+    if (!best || point.quality > best.quality) best = point;
+    // Two identical measurements are co-optimal, not arbitrary winners by input order.
+    point.onFrontier = point.rawCost === best.rawCost && point.quality === best.quality;
   }
-  return points;
+  return { points, excluded, frontier: ordered.filter((point) => point.onFrontier) };
+}
+
+export function buildParetoPoints(groups: VendorGroup[], options: ParetoOptions = {}): ParetoPoint[] {
+  return projectPareto(groups, options).points;
 }
 
 export interface CostAxisDomain {
@@ -267,32 +217,8 @@ export function costAxisDomain(points: readonly ParetoPoint[]): CostAxisDomain {
   };
 }
 
-/** Scored Models the chart cannot place because no official price is registered. */
-export function buildParetoExclusions(
-  groups: VendorGroup[],
-  options: ParetoOptions = {},
-): ParetoExclusion[] {
-  const toUsd = options.toUsd ?? ((value: number) => value);
-  const excluded: ParetoExclusion[] = [];
-  for (const candidate of collectPlotCandidates(groups, toUsd)) {
-    if (candidate.rawCost !== null) continue;
-    const bestVariant = Math.max(
-      ...(candidate.model.aa?.variants ?? [])
-        .map((variant) => variant.intelligence)
-        .filter((value): value is number => value !== null && value !== undefined),
-      -Infinity,
-    );
-    const quality = candidate.intelligence
-      ?? (Number.isFinite(bestVariant) ? bestVariant : 0);
-    excluded.push({
-      modelId: `${candidate.model.creatorId}/${candidate.model.modelId}`,
-      label: candidate.model.displayName,
-      quality,
-    });
-  }
-  return excluded.sort(
-    (left, right) => right.quality - left.quality || left.label.localeCompare(right.label),
-  );
+export function buildParetoExclusions(groups: VendorGroup[], options: ParetoOptions = {}): ParetoExclusion[] {
+  return projectPareto(groups, options).excluded;
 }
 
 export interface SpreadBounds {
@@ -443,7 +369,6 @@ const CHIP_HEIGHT = 15;
 const CHIP_ROW_PITCH = 17;
 const CHIP_MIN_GAP_X = 10;
 const CHIP_LIFT_PX = 6;
-const CHIP_MAX_ROWS = 8;
 const FRONTIER_GLYPH_RADIUS = 8.5;
 let measureContext: CanvasRenderingContext2D | null | undefined;
 
@@ -503,14 +428,9 @@ function circleOverlapsBox(marker: FrontierLabelMarker, box: LabelBox): boolean 
 }
 
 /**
- * Stack frontier callout chips in rows above their points. The region above
- * the frontier polyline is marker-free by definition (a marker there would
- * dominate the frontier), so rising rows are always safe; each chip is still
- * checked against placed chips, the polyline itself, and every marker. Chips
- * are horizontally centered on their point and clamped inside the plot; when
- * every centered row is blocked the chip keeps climbing and slides sideways
- * until it clears every obstacle, so two chips never stack on top of each
- * other. A displaced chip gets a leader line back to its marker.
+ * Prefer the closest free row over a marker, considering lateral space even
+ * near the top edge. Never overwrite a chip when no slot fits: all frontier
+ * rows remain available by focus, pointer and in the exact-value table.
  */
 export function layoutFrontierLabels(
   anchors: readonly FrontierLabelAnchor[],
@@ -521,12 +441,12 @@ export function layoutFrontierLabels(
     maxX: number;
     minY: number;
   },
-): FrontierLabelPlacement[] {
+): (FrontierLabelPlacement | null)[] {
   const ordered = anchors
     .map((anchor, index) => ({ anchor, index }))
     .sort((left, right) => left.anchor.x - right.anchor.x || left.index - right.index);
   const placed: LabelBox[] = [];
-  const placements = new Array<FrontierLabelPlacement>(anchors.length);
+  const placements = new Array<FrontierLabelPlacement | null>(anchors.length).fill(null);
   const collides = (chip: LabelBox): boolean => {
     const padded: LabelBox = {
       x0: chip.x0 - CHIP_MIN_GAP_X, y0: chip.y0,
@@ -549,40 +469,26 @@ export function layoutFrontierLabels(
     });
     const rowY1 = (row: number) => anchor.y
       - FRONTIER_GLYPH_RADIUS - CHIP_LIFT_PX - row * CHIP_ROW_PITCH;
+    if (chipWidth > obstacles.maxX - obstacles.minX) continue;
+    const maxRow = Math.floor((rowY1(0) - CHIP_HEIGHT - obstacles.minY) / CHIP_ROW_PITCH);
+    const maxShift = Math.ceil((obstacles.maxX - obstacles.minX) / CHIP_ROW_PITCH);
     let chosen: { cx: number; chip: LabelBox; row: number } | null = null;
-    for (let row = 0; row < CHIP_MAX_ROWS; row += 1) {
-      const y1 = rowY1(row);
-      if (y1 - CHIP_HEIGHT < obstacles.minY) break;
-      const cx = clampCx(anchor.x);
-      const chip = chipAt(cx, y1);
-      if (collides(chip)) continue;
-      chosen = { cx, chip, row };
-      break;
-    }
-    if (!chosen) {
-      // A near-vertical frontier blocks the centered rows fast; keep climbing
-      // and slide sideways so the chip never lands on top of another one.
-      const maxStep = Math.ceil((obstacles.maxX - obstacles.minX) / CHIP_ROW_PITCH);
-      for (let row = CHIP_MAX_ROWS; !chosen; row += 1) {
-        const y1 = rowY1(row);
-        if (y1 - CHIP_HEIGHT < obstacles.minY) break;
-        for (let step = 0; step <= maxStep && !chosen; step += 1) {
-          for (const sign of (step === 0 ? [1] : [1, -1])) {
-            const cx = clampCx(anchor.x + sign * step * CHIP_ROW_PITCH);
-            const chip = chipAt(cx, y1);
-            if (collides(chip)) continue;
+    // Search by displacement from the anchor, preferring vertical movement on ties.
+    for (let distance = 0; distance <= maxRow + maxShift && !chosen; distance += 1) {
+      for (let row = Math.min(maxRow, distance); row >= Math.max(0, distance - maxShift); row -= 1) {
+        const shift = (distance - row) * CHIP_ROW_PITCH;
+        for (const dx of shift ? [-shift, shift] : [0]) {
+          const cx = clampCx(anchor.x + dx);
+          const chip = chipAt(cx, rowY1(row));
+          if (!collides(chip)) {
             chosen = { cx, chip, row };
             break;
           }
         }
+        if (chosen) break;
       }
     }
-    if (!chosen) {
-      // The strip above the frontier is packed solid; pin to the top row.
-      const cx = clampCx(anchor.x);
-      const y1 = Math.max(rowY1(CHIP_MAX_ROWS - 1), obstacles.minY + CHIP_HEIGHT);
-      chosen = { cx, chip: chipAt(cx, y1), row: CHIP_MAX_ROWS - 1 };
-    }
+    if (!chosen) continue;
     placed.push(chosen.chip);
     placements[index] = {
       cx: chosen.cx,
@@ -615,7 +521,7 @@ function appendBrandGlyph(marker: SVGGElement, brand: string, size: number): voi
   marker.appendChild(zoom);
 }
 
-function renderChart(points: ParetoPoint[]): SVGSVGElement {
+function renderChart(points: ParetoPoint[], metric: CostMetric, readout: HTMLElement): SVGSVGElement {
   const width = 1240;
   const height = 660;
   const plotWidth = width - MARGIN.left - MARGIN.right;
@@ -638,8 +544,8 @@ function renderChart(points: ParetoPoint[]): SVGSVGElement {
   const svg = svgElement('svg', {
     class: 'stg-mc-pareto-chart',
     viewBox: `0 0 ${width} ${height}`,
-    role: 'img',
-    'aria-label': '模型成本与 AA Index / 质量分 Pareto 图',
+    role: 'group',
+    'aria-label': metricLabel(metric) + ' × AA Index',
   });
   svg.appendChild(svgElement('rect', {
     x: String(MARGIN.left), y: String(MARGIN.top),
@@ -664,8 +570,20 @@ function renderChart(points: ParetoPoint[]): SVGSVGElement {
     }, '$0'));
   }
   if (domain.hasPositive) {
+    const ticks: number[] = [];
     for (let decade = Math.ceil(domain.logMin); decade <= Math.floor(domain.logMax); decade += 1) {
-      const tickX = xLog(10 ** decade);
+      ticks.push(Number((10 ** decade).toPrecision(1)));
+    }
+    // Narrow ranges need at least one meaningful scale mark, even for a single price.
+    if (!ticks.length) {
+      const paid = points.map((point) => point.rawCost).filter((value) => value > 0);
+      const low = Math.min(...paid);
+      const high = Math.max(...paid);
+      ticks.push(low);
+      if (xLog(high) - xLog(low) > measureLabelWidth(costLabel(low, metric)) + CHIP_MIN_GAP_X) ticks.push(high);
+    }
+    for (const tick of ticks) {
+      const tickX = xLog(tick);
       svg.appendChild(svgElement('line', {
         x1: String(tickX), y1: String(MARGIN.top),
         x2: String(tickX), y2: String(MARGIN.top + plotHeight),
@@ -674,7 +592,7 @@ function renderChart(points: ParetoPoint[]): SVGSVGElement {
       svg.appendChild(svgElement('text', {
         x: String(tickX), y: String(MARGIN.top + plotHeight + 22),
         class: 'stg-mc-pareto-tick', 'text-anchor': 'middle',
-      }, axisCost(10 ** decade)));
+      }, costLabel(tick, metric)));
     }
   }
   const yStep = yMax - yMin <= 25 ? 5 : 10;
@@ -693,13 +611,11 @@ function renderChart(points: ParetoPoint[]): SVGSVGElement {
   svg.appendChild(svgElement('text', {
     x: String(MARGIN.left + plotWidth / 2), y: String(height - 14),
     class: 'stg-mc-pareto-axis-label', 'text-anchor': 'middle',
-  }, hasFree
-    ? '7:2:1 缓存/输入/输出混合价 · USD / 1M tokens（log；左列为官方价 $0）'
-    : '7:2:1 缓存/输入/输出混合价 · USD / 1M tokens（log）'));
+  }, `${metricLabel(metric)} · ${metricUnit(metric)}${domain.hasPositive ? ' (log)' : ''}`));
   svg.appendChild(svgElement('text', {
     class: 'stg-mc-pareto-axis-label', 'text-anchor': 'middle',
     transform: `translate(20 ${MARGIN.top + plotHeight / 2}) rotate(-90)`,
-  }, 'AA Index / 模型质量分'));
+  }, 'AA Intelligence Index'));
 
   const anchors = points.map((point) => ({
     point,
@@ -729,13 +645,32 @@ function renderChart(points: ParetoPoint[]): SVGSVGElement {
       class: 'stg-mc-pareto-cluster-frame',
     }));
   }
-  const frontier = positioned.filter(({ point }) => point.onFrontier).sort((a, b) => a.x - b.x);
-  if (frontier.length > 1) {
-    svg.appendChild(svgElement('path', {
-      d: frontier.map(({ x: px, y: py }, index) => `${index ? 'L' : 'M'}${px.toFixed(1)} ${py.toFixed(1)}`).join(' '),
-      class: 'stg-mc-pareto-frontier', fill: 'none',
-    }));
+  // Connect only comparable efforts, not an adjacent provider or a different model.
+  const ladders = new Map<string, typeof positioned>();
+  for (const item of positioned) {
+    const key = item.point.modelId;
+    const ladder = ladders.get(key) ?? [];
+    ladder.push(item);
+    ladders.set(key, ladder);
   }
+  const drawLine = (items: typeof positioned, className: string) => {
+    if (items.length < 2) return;
+    items.sort((a, b) => a.point.rawCost - b.point.rawCost || a.point.quality - b.point.quality);
+    const path = svgElement('path', {
+      d: items.map(({ x, y }, i) => (i ? 'L' : 'M') + x.toFixed(1) + ' ' + y.toFixed(1)).join(' '),
+      class: className, fill: 'none',
+    });
+    svg.appendChild(path);
+    return path;
+  };
+  const depthPaths = new Map<string, SVGPathElement>();
+  for (const [key, ladder] of ladders) {
+    const path = drawLine(ladder, 'stg-mc-pareto-depth');
+    if (path) depthPaths.set(key, path);
+  }
+  const frontier = positioned.filter(({ point }) => point.onFrontier);
+  drawLine(frontier, 'stg-mc-pareto-frontier');
+  let highlighted: SVGPathElement | undefined;
 
   const ordered = [...positioned].sort(
     (left, right) => Number(left.point.onFrontier) - Number(right.point.onFrontier),
@@ -748,8 +683,21 @@ function renderChart(points: ParetoPoint[]): SVGSVGElement {
       class: `stg-mc-pareto-point${point.onFrontier ? ' is-frontier' : ''}`,
       tabindex: '0',
     });
-    marker.appendChild(svgElement('title', {},
-      `${point.label} · ${point.vendorLabel}\nAA/质量 ${Number(point.quality.toFixed(1))} · ${displayCost(point.rawCost)}/1M\n${point.modelId}`));
+    const amount = costLabel(point.rawCost, metric);
+    const suffix = metric === 'task' ? '/Task' : '/1M tokens';
+    const summary = `${point.label} · AA ${point.quality} · ${amount}${suffix}`;
+    marker.setAttribute('role', 'img');
+    marker.setAttribute('aria-label', summary);
+    marker.appendChild(svgElement('title', {}, summary + '\n' + point.vendorLabel + ' · ' + point.modelId));
+    const inspect = () => {
+      readout.textContent = summary;
+      highlighted?.classList.remove('is-active');
+      highlighted = depthPaths.get(point.modelId);
+      highlighted?.classList.add('is-active');
+    };
+    marker.addEventListener('pointerenter', inspect);
+    marker.addEventListener('focus', inspect);
+    marker.addEventListener('click', inspect);
     appendBrandGlyph(marker, point.brand, size);
     marker.appendChild(svgElement('circle', {
       r: String(hitRadius), class: 'stg-mc-pareto-hit',
@@ -782,6 +730,7 @@ function renderChart(points: ParetoPoint[]): SVGSVGElement {
     });
     frontier.forEach(({ point, x: pointX, y: pointY }, index) => {
       const placement = placements[index];
+      if (!placement) return;
       const callout = svgElement('g', { class: 'stg-mc-pareto-callout' });
       if (placement.leader) {
         callout.appendChild(svgElement('line', {
@@ -808,62 +757,135 @@ function renderChart(points: ParetoPoint[]): SVGSVGElement {
   return svg;
 }
 
+function frontierDetails(frontier: ParetoPoint[], metric: CostMetric): HTMLDetailsElement {
+  const details = document.createElement('details');
+  details.className = 'stg-mc-pareto-values';
+  const label = t('modelCatalog.aa.chartFrontier', { n: frontier.length });
+  const table = document.createElement('table');
+  table.setAttribute('aria-label', label);
+  const head = table.createTHead().insertRow();
+  for (const title of [t('settings.matrixModelColSolo'), 'AA Index', metricUnit(metric)]) {
+    const th = document.createElement('th');
+    th.scope = 'col';
+    th.textContent = title;
+    head.appendChild(th);
+  }
+  const body = table.createTBody();
+  for (const point of frontier) {
+    const tr = body.insertRow();
+    tr.insertCell().textContent = point.label;
+    tr.insertCell().textContent = String(point.quality);
+    tr.insertCell().textContent = costLabel(point.rawCost, metric);
+  }
+  details.append(createDisclosureSummary(document, label), table);
+  return details;
+}
+
 export function closeParetoDialog(): void {
   activeOverlay?.remove();
   activeOverlay = null;
   if (activeEscapeHandler) document.removeEventListener('keydown', activeEscapeHandler);
   activeEscapeHandler = null;
+  if (returnFocus?.isConnected) returnFocus.focus();
+  returnFocus = null;
 }
 
 export function openParetoDialog(
   groups: VendorGroup[],
   options: ParetoOptions = {},
 ): HTMLElement | null {
-  const points = buildParetoPoints(groups, options);
-  if (points.length < 2) return null;
+  const chat = filterGroupsByKind(groups, 'chat');
+  const scored = countAaScoredModels(chat);
+  if (!scored) return null;
+  const unscored = chat.reduce((n, group) => n + group.models.length, 0) - scored;
   closeParetoDialog();
+  returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const overlay = document.createElement('div');
   overlay.className = 'stg-mc-pareto-overlay';
   const dialog = document.createElement('section');
   dialog.className = 'stg-mc-pareto-dialog';
   dialog.setAttribute('role', 'dialog');
   dialog.setAttribute('aria-modal', 'true');
-  dialog.setAttribute('aria-label', '成本与 AA Index');
+  const title = t('modelCatalog.aa.chartTitle') + aaIndexVersionSuffix(options.indexVersion);
+  dialog.setAttribute('aria-label', title);
 
   const head = document.createElement('header');
   head.className = 'stg-mc-pareto-head';
-  head.innerHTML = `<div><strong>成本 × AA Index${aaIndexVersionSuffix(options.indexVersion)}</strong>`
-    + `<span>${points.length} 个同时具备质量分和价格的模型 / 思考档位</span></div>`;
+  const heading = document.createElement('div');
+  const name = document.createElement('strong');
+  name.textContent = title;
+  const coverage = document.createElement('span');
+  heading.append(name, coverage);
+  head.appendChild(heading);
   const closeButton = document.createElement('button');
   closeButton.type = 'button';
   closeButton.className = 'stg-mc-pareto-close';
-  closeButton.setAttribute('aria-label', '关闭图表');
+  closeButton.setAttribute('aria-label', t('common.close'));
   closeButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
   closeButton.addEventListener('click', closeParetoDialog);
   head.appendChild(closeButton);
 
   const body = document.createElement('div');
   body.className = 'stg-mc-pareto-body';
-  body.appendChild(renderChart(points));
-  const note = document.createElement('p');
-  note.className = 'stg-mc-pareto-note';
-  note.textContent = '红线是 Pareto 前沿：在同等或更低成本下，没有更高质量分的模型。价格优先取 AA 官方定价，缺省时回退登记的 list_pricing / 官方定价表；混合价按 AA 7:2:1（缓存命中/输入/输出）。';
-  const exclusions = buildParetoExclusions(groups, options);
-  if (exclusions.length) {
-    const names = exclusions.slice(0, 5)
-      .map((entry) => `${entry.label}（AA ${entry.quality.toFixed(1)}）`)
-      .join('、');
-    note.textContent += ` 另有 ${exclusions.length} 个模型有质量分但缺官方价格，未入图：${names}`
-      + `${exclusions.length > 5 ? ' 等' : ''}，补登记 list_pricing 或官方定价表收录后自动出现。`;
-  }
-  const catalogModels = groups.reduce((total, group) => total + group.models.length, 0);
-  const unscored = catalogModels - countAaScoredModels(groups);
-  if (unscored > 0) {
-    note.textContent += ` ${t('modelCatalog.aa.chartUnscored', {
-      n: unscored, s: unscored === 1 ? '' : 's',
-    })}`;
-  }
-  body.appendChild(note);
+  // createTabs activates the first panel immediately. Build the other diagram
+  // only on demand and keep keyboard focus on the tab across view changes.
+  const views = (['task', 'blended'] as const).map((metric) => ({
+    id: metric, label: metricLabel(metric), panel: document.createElement('div'),
+  }));
+  const tabs = createTabs({
+    tabs: views,
+    activeId: options.metric ?? 'task',
+    onChange(id) {
+      const view = views.find((item) => item.id === id)!;
+      const { id: metric, panel } = view;
+      if (!panel.hasChildNodes()) {
+        const { points, excluded, frontier } = projectPareto(chat, { ...options, metric });
+        panel.dataset.coverage = t('modelCatalog.aa.chartCoverage', { n: points.length });
+        if (points.length) {
+          const readout = document.createElement('div');
+          readout.className = 'stg-mc-pareto-readout';
+          readout.textContent = t('modelCatalog.aa.chartLegend');
+          const plot = document.createElement('div');
+          plot.className = 'stg-mc-pareto-scroll';
+          plot.appendChild(renderChart(points, metric, readout));
+          const guide = document.createElement('div');
+          guide.className = 'stg-mc-pareto-guide';
+          guide.append(frontierDetails(frontier, metric), readout);
+          panel.append(guide, plot);
+        }
+        const note = document.createElement('p');
+        note.className = 'stg-mc-pareto-note';
+        note.textContent = metric === 'task'
+          ? t('modelCatalog.aa.chartTaskNote') : t('modelCatalog.aa.chartBlendNote');
+        if (unscored > 0) {
+          note.textContent += ' ' + t('modelCatalog.aa.chartUnscored', {
+            n: unscored, s: unscored === 1 ? '' : 's',
+          });
+        }
+        panel.appendChild(note);
+        if (excluded.length) {
+          const details = document.createElement('details');
+          details.className = 'stg-mc-pareto-missing';
+          details.open = !points.length;
+          const label = metric === 'task'
+            ? t('modelCatalog.aa.chartMissingTask', { n: excluded.length })
+            : t('modelCatalog.aa.chartMissingPrice', { n: excluded.length });
+          const names = document.createElement('p');
+          names.textContent = excluded.map((entry) => entry.label + ' (AA ' + entry.quality + ')').join(' · ');
+          details.append(createDisclosureSummary(document, label), names);
+          panel.appendChild(details);
+        }
+      }
+      coverage.textContent = panel.dataset.coverage + ' · ' + metricUnit(metric);
+    },
+  });
+  const arena = document.createElement('a');
+  arena.className = 'stg-mc-pareto-arena';
+  arena.href = 'https://arena.ai/leaderboard/agent';
+  arena.target = '_blank';
+  arena.rel = 'noopener noreferrer';
+  arena.textContent = t('modelCatalog.aa.chartArena') + ' ↗';
+  body.append(tabs.el, arena);
   dialog.append(head, body);
   overlay.appendChild(dialog);
   overlay.addEventListener('click', (event) => {

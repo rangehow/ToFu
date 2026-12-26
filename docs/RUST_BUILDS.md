@@ -23,6 +23,12 @@ or no name at all. The parallel runner joins artifact IDs to the existing Cargo
 metadata and sets `CARGO_PKG_NAME` alongside `CARGO_MANIFEST_DIR` for each test
 process. Nested directories such as `host` cannot identify the owning crate.
 
+The parallel runner removes inherited live data, supervisor, and worker routing
+from test children without clearing explicit test authorities or Cargo tools.
+It reports each failed binary's output when that binary finishes, rather than
+waiting for the last sibling or discarding evidence on a later build failure.
+Direct Cargo invocations do not use this runner.
+
 All Rust `Makefile` and CI test suites run via `tofu-xtask test-parallel`,
 which streams library unit tests onto worker threads as soon as Cargo links
 them, streams integration/bin test executables as soon as their owning crate's

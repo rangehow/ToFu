@@ -71,6 +71,7 @@ mod resource_tools;
 pub(super) mod response_documents;
 pub(crate) mod router_channel_watchdog;
 pub mod search;
+mod search_multi_root;
 pub mod slides_workshop;
 pub mod storage_tools;
 pub(crate) mod submission_policy;
@@ -983,6 +984,8 @@ impl ProductionToolPort {
                         }
                     }
                 }
+            } else if let Some(root) = self.resolve_relative_fallback_root(raw) {
+                return root;
             }
         }
         self.workspace.clone()
@@ -990,8 +993,9 @@ impl ProductionToolPort {
 
     /// Resolve the read root for a `read_file` / `read_files` call that may
     /// name one path or a `paths` / `reads` batch. A batch of absolute paths
-    /// for the owner-scoped Global Router uses their common existing directory
-    /// as the confinement anchor so reads across several projects still work.
+    /// across multiple approved roots (or any owner-scoped paths for the Global
+    /// Router) uses their common existing directory as the confinement anchor
+    /// so cross-project batch reads succeed in one round.
     fn read_root_for_args(&self, args: &Value) -> PathBuf {
         let mut paths: Vec<&str> = Vec::new();
         if let Some(path) = args
@@ -1025,8 +1029,12 @@ impl ProductionToolPort {
         if paths.len() == 1 {
             return self.read_root_for_path(Some(paths[0]));
         }
-        if self.session_role == SessionRole::GlobalRouterL0
-            && paths.iter().all(|path| Path::new(path).is_absolute())
+        let all_absolute = paths.iter().all(|path| Path::new(path).is_absolute());
+        if all_absolute
+            && (self.session_role == SessionRole::GlobalRouterL0
+                || paths
+                    .iter()
+                    .all(|path| self.is_inside_approved_read_roots(Path::new(path))))
         {
             if let Some(anchor) = owner_read_anchor_for_paths(&paths) {
                 return anchor;
@@ -3084,28 +3092,38 @@ impl ProductionToolPort {
                         workspace_directory::DirectoryListing,
                         workspace_file::{WorkspaceDirectoryRequest, WorkspaceReadRequest},
                     };
-                    let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
-                    let (output, is_error) = search::tool_list_dir_with_cancel(
-                        &root,
-                        args,
-                        cancel,
-                        |uri, options| {
+                    if self.should_search_all_roots(args) {
+                        let roots = self.accessible_search_roots();
+                        let (output, is_error) = search_multi_root::tool_list_dir_multi_root_with_cancel(&roots, args, cancel);
+                        ToolRun::Finished { output, is_error }
+                    } else {
+                        let root = self.read_root_for_path(args.get("path").or_else(|| args.get("directory")).and_then(Value::as_str));
+                        let (output, is_error) = search::tool_list_dir_with_cancel(&root, args, cancel, |uri, options| {
                             let request = WorkspaceDirectoryRequest { uri: uri.into(), directory: options };
                             let prefix = self.read_workspace(WorkspaceReadRequest::Directory(request), cancel)?;
                             DirectoryListing::decode(prefix, options).map_err(|error| error.to_string())
-                        },
-                    );
-                    ToolRun::Finished { output, is_error }
+                        });
+                        ToolRun::Finished { output, is_error }
+                    }
                 }
                 "glob" | "find_files" => {
-                    let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
-                    let (output, is_error) = search::tool_glob_with_cancel(&root, args, cancel);
+                    let (output, is_error) = if self.should_search_all_roots(args) {
+                        let roots = self.accessible_search_roots();
+                        search_multi_root::tool_glob_multi_root_with_cancel(&roots, args, cancel)
+                    } else {
+                        let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
+                        search::tool_glob_with_cancel(&root, args, cancel)
+                    };
                     ToolRun::Finished { output, is_error }
                 }
                 "grep_search" | "search_files" => {
-                    let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
-                    let (output, is_error) =
-                        search::tool_grep_search_with_cancel(&root, args, cancel);
+                    let (output, is_error) = if self.should_search_all_roots(args) {
+                        let roots = self.accessible_search_roots();
+                        search_multi_root::tool_grep_search_multi_root_with_cancel(&roots, args, cancel)
+                    } else {
+                        let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
+                        search::tool_grep_search_with_cancel(&root, args, cancel)
+                    };
                     ToolRun::Finished { output, is_error }
                 }
                 "repo_map" => {

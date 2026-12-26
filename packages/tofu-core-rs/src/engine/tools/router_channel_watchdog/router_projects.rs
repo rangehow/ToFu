@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 
@@ -6,10 +7,11 @@ use tofu_paper::build_runner::toolchain::{subprocess_output_max_bytes, BoundedOu
 
 use crate::engine::tools::coordination_runtime::{
     append_owner_delegation_audit, binding_key, check_owner_standing_delegation,
-    list_owned_assignments, normalize_project_path, now_iso, now_unix_ms, project_dispatch_commit,
-    project_dispatch_get, project_dispatch_load_collection_values, read_conversation_doc,
-    record_get, record_list_all, record_put, resolve_conversation_model, router_home_path,
-    sha256_hex, watchdog_home_path, CoordinationContext, COORDINATION_BINDING_NAMESPACE,
+    list_owned_assignments, normalize_project_path, now_iso, now_unix_ms, owner_registered_folders,
+    project_dispatch_commit, project_dispatch_get, project_dispatch_load_collection_values,
+    read_conversation_doc, record_get, record_list_all, record_put, resolve_conversation_model,
+    router_home_path, sha256_hex, summarize_project_directory, top_level_workspace_entries,
+    watchdog_home_path, CoordinationContext, COORDINATION_BINDING_NAMESPACE,
 };
 use crate::engine::tools::domain_cli::DEFAULT_DOMAIN_CLI_TIMEOUT;
 use crate::engine::tools::paper_studio::run_bounded_subprocess;
@@ -285,18 +287,64 @@ pub(in crate::engine::tools) fn tool_get_router_projects(
                     .or_else(|| d["metadata"]["title"].as_str())
             })
             .unwrap_or("");
-        projects.push(json!({
+        let proj_path_obj = Path::new(proj);
+        let dir_exists = proj_path_obj.is_dir();
+        let summary = dir_exists
+            .then(|| summarize_project_directory(proj_path_obj))
+            .flatten();
+        let mut entry = json!({
             "project_path": proj,
             "conversation_id": conv_id,
             "title": title,
             "status": lifecycle,
-            "directory_exists": Path::new(proj).is_dir(),
+            "directory_exists": dir_exists,
             "active_workers": active_workers,
             "binding_revision": row.get("version"),
-        }));
+        });
+        if let Some(summary_text) = summary {
+            entry["summary"] = json!(summary_text);
+        }
+        projects.push(entry);
+    }
+    let bound_paths: HashSet<String> = projects
+        .iter()
+        .filter_map(|p| p["project_path"].as_str().map(normalize_project_path))
+        .collect();
+    let mut workspace_roots = Vec::new();
+    let mut seen_workspace_roots = HashSet::new();
+    if let Some(data_root) = cc.data_root {
+        for folder in owner_registered_folders(data_root, owner) {
+            for root_path in folder.paths {
+                let norm = normalize_project_path(&root_path.to_string_lossy());
+                if !seen_workspace_roots.insert(norm.clone()) {
+                    continue;
+                }
+                let is_bound = bound_paths.contains(&norm);
+                let mut item = json!({
+                    "name": folder.name,
+                    "path": norm,
+                    "bound": is_bound,
+                });
+                if let Some(summary_text) = summarize_project_directory(&root_path) {
+                    item["summary"] = json!(summary_text);
+                }
+                if !is_bound {
+                    let entries = top_level_workspace_entries(&root_path);
+                    if !entries.is_empty() {
+                        item["entries"] = json!(entries);
+                    }
+                }
+                workspace_roots.push(item);
+            }
+        }
     }
     ToolRun::Finished {
-        output: json!({"count": projects.len(), "projects": projects}).to_string(),
+        output: json!({
+            "count": projects.len(),
+            "projects": projects,
+            "workspace_roots": workspace_roots,
+        })
+        .to_string(),
         is_error: false,
     }
 }

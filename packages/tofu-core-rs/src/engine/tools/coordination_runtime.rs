@@ -109,107 +109,6 @@ pub(super) fn watchdog_home_path(data_root: &Path, owner: u64) -> String {
     )
 }
 
-/// Collect every owner-registered project root for the Global Router's
-/// read/search scope. The Global Router is the owner's home Coordinator, not a
-/// project-bound Coordinator, so its router-home workspace must not fence it
-/// out of the owner's project repositories. Sources are the owner's folder
-/// presets (`data/config/folders.json`) and registered Project Router bindings;
-/// router/watchdog homes and non-directory entries are excluded.
-pub(crate) fn owner_project_workspace_roots(
-    client: &StorageV2Client,
-    data_root: &Path,
-    owner: u64,
-) -> Vec<PathBuf> {
-    let router_home = router_home_path(data_root, owner);
-    let watchdog_home = watchdog_home_path(data_root, owner);
-    let binding_paths: Vec<String> = record_list_all(
-        client,
-        owner,
-        COORDINATION_BINDING_NAMESPACE,
-        Some(&format!("{owner}:")),
-    )
-    .unwrap_or_default()
-    .iter()
-    .filter_map(|row| {
-        row.pointer("/value/projectPath")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    })
-    .collect();
-    owner_project_workspace_roots_from(
-        data_root,
-        owner,
-        &router_home,
-        &watchdog_home,
-        &binding_paths,
-    )
-}
-
-fn owner_project_workspace_roots_from(
-    data_root: &Path,
-    owner: u64,
-    router_home: &str,
-    watchdog_home: &str,
-    binding_paths: &[String],
-) -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    let mut push = |raw: &str| {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let path = Path::new(trimmed);
-        if !path.is_absolute() || path == Path::new("/") {
-            return;
-        }
-        let normalized = normalize_project_path(trimmed);
-        if normalized == router_home || normalized == watchdog_home {
-            return;
-        }
-        let root = PathBuf::from(&normalized);
-        if !root.is_dir() || roots.contains(&root) {
-            return;
-        }
-        roots.push(root);
-    };
-
-    if let Ok(text) = std::fs::read_to_string(data_root.join("config").join("folders.json")) {
-        if let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(&text) {
-            for row in rows {
-                let row_owner = match row.get("ownerUserId") {
-                    None => Some(1),
-                    Some(value) => value.as_i64(),
-                };
-                if row_owner != Some(owner as i64) {
-                    continue;
-                }
-                let mut pushed = false;
-                for key in ["projectPaths", "readOnlyPaths"] {
-                    if let Some(items) = row.get(key).and_then(Value::as_array) {
-                        for item in items {
-                            if let Some(raw) = item.as_str() {
-                                push(raw);
-                                pushed = true;
-                            }
-                        }
-                    }
-                }
-                if !pushed {
-                    if let Some(raw) = row.get("projectPath").and_then(Value::as_str) {
-                        push(raw);
-                    }
-                }
-            }
-        }
-    }
-    for raw in binding_paths {
-        push(raw);
-    }
-    // Most specific root first so a nested project wins over its parent root.
-    roots.sort_by_key(|root| std::cmp::Reverse(root.components().count()));
-    roots
-}
-
 pub(super) fn record_get(
     client: &StorageV2Client,
     owner: u64,
@@ -788,6 +687,7 @@ mod project_mailbox;
 mod review_loops;
 mod worker_control;
 mod worker_settlement;
+mod workspace_atlas;
 
 #[allow(unused_imports)]
 pub use board_revival::*;
@@ -813,6 +713,8 @@ pub(super) use review_loops::*;
 pub(super) use worker_control::*;
 #[allow(unused_imports)]
 pub use worker_settlement::*;
+#[allow(unused_imports)]
+pub use workspace_atlas::*;
 
 #[cfg(test)]
 #[path = "coordination_runtime_tests.rs"]

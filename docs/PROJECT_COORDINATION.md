@@ -38,14 +38,32 @@ human requests, report relay, standing instructions and the separate
 
 ### Workspace scope
 
-A Project Coordinator stays confined to its single bound project root: its
-settings may not add extra `projectPaths` or `readOnlyPaths` at Turn admission.
-The Global Router is the owner's home Coordinator, not a project Coordinator:
-its router-home `projectPath` is only a home/mailbox identity, so extra roots
-are allowed and its read/search tools see every owner-registered project root
-(folder presets plus Project Router bindings) and owner-scoped absolute paths.
-A Worker in a linked Git worktree receives its canonical repository as a
-read-only root; its writable root remains the worktree.
+Write confinement and read-only visibility are deliberately separated (2026-12-26):
+
+- **Write confinement:** A Project Coordinator's admitted writable scope stays
+  strictly confined to its single bound project root (`turn_submit.rs` refuses
+  client-supplied extra `projectPaths`/`readOnlyPaths` on project bindings), and
+  `is_direct_execution_tool` refuses all direct file edits, shell commands, and
+  mutating deliverable tools for every Coordinator role. A Worker in a linked
+  Git worktree keeps writes strictly confined to its worktree (`read_only_write_refusal`
+  uses longest-prefix precedence so a writable worktree/repo nested under a
+  read-only parent stays writable while sibling/parent paths refuse all writes).
+- **Owner-scoped read-only visibility:** `resolve_role_workspace_roots`
+  (`packages/tofu-core-rs/src/engine/tools/coordination_runtime.rs`) is the
+  single server-side authority shared by `tofu-engine serve`, `tofu-server`'s
+  `NativeExecutionHost`, and the Antigravity bridge. For `GlobalRouterL0`,
+  `AttendedCoordinator`, and `ProjectCoordinatorL1`, it attaches every other
+  owner-registered project root (union of `data/config/folders.json` and
+  `project.coordination.binding.v1`, strictly scoped to `owner_user_id` and
+  excluding router/watchdog homes) as `read_only_roots`; `Watchdog` remains a
+  control-plane monitor with zero added filesystem roots. Delegated Workers
+  (`delegate_project_work`) and Swarm subagents (`spawn_agents`) inherit sibling
+  owner-registered project roots as `readOnlyPaths` while keeping writes locked
+  to their assigned workspace/worktree.
+- **Multi-root read search:** `list_files`, `glob`, and `grep_search` accept
+  `all_roots: true` (and automatically fan out across all minimal covering roots
+  when `path` is omitted on the virtual Global Router home), deduplicating nested
+  projects unless an ancestor's `.gitignore` excludes a registered child root.
 
 ## Report delivery boundary
 
@@ -728,6 +746,16 @@ classification).
 - **Decision:** In `packages/tofu-core-rs/src/engine/tools/coordination_runtime/delegate_work.rs`, a concrete native model resolved under R5 (`workerModel`/`fastWorkerModel`/`reviewerModel` → `modelOverride` → `model` → router settings) suppresses charter auto external-CLI selection whenever the CLI pool is admitted; only authoritative OpenCode free models are eligible for auto-selection (Antigravity and other CLIs remain explicit), and unadmitted hosts keep their existing admission-skip audit entry. `explicit_native_model_overriding_auto_cli` (`coordination_runtime/board_revival.rs`) is applied by `tool_dispatch_project_assignment` (follow-up dispatch), `dispatch_review_loop_rework`, and `launch_claimed_dependent_assignment`: a persisted `opencode_free_charter_auto` (or legacy `antigravity_cli_charter_auto`) route with a concrete `native_fallback_model` runs on that native model, clears `external_runtime`, updates the assignment `model`/`runtime`, and records `dispatch_route_admission.reason = "explicit_native_model_overrides_auto_cli"`. Explicit runtime choices (`opencode_free_pool`, `opencode_authorized_cli_model`, `antigravity_cli_pool`, explicit CLI drivers) keep their external runtime untouched.
 - **Alternatives considered:** Turning off the Resource Charter free-first pool globally (rejected: it still applies to Workers with no explicit native model); leaving continuation pinned to the persisted auto-CLI route (rejected: keeps the explicit backend model fallback-only forever); letting `dispatch_project_assignment(model=…)` choose arbitrary CLI model slugs (rejected: violates R5).
 - **Verification:** `cargo test --locked --offline -p tofu-core-rs --lib delegate_route_tests::` covers new dispatch, follow-up continuation, explicit-runtime preservation, and the auto-route helper predicate.
+
+### Read-direct, write-isolated cross-project intelligence for Leads & Global Router (2026-12-26)
+
+- **Problem:** Even though `is_direct_execution_tool` (`packages/tofu-core-rs/src/engine/tools/surface.rs`) only prohibited mutating/shell tools, Leads and the Global Router behaved like blind switchboards on open-ended or cross-project requests (for example, asking for all ACL papers across the owner's portfolio): (1) `read_file`/`glob`/`grep_search`/`list_files` were buried in `deferred_role_tool_specs` while Layer-1 prompts ordered Leads never to inspect directly; (2) `knowledge_search`/`knowledge_get`/`knowledge_list` were exposed only to `SessionRole::Unspecified`; (3) `get_router_projects` returned only opaque paths/titles with no semantic summary or umbrella `folders.json` roots, forcing the Global Router to guess a single sub-project by folder name; (4) Project Coordinators, delegated Workers, and Swarm subagents had zero sibling `read_only_roots`, trapping each Lead in a single-repo fishbowl; and (5) calling `glob`/`grep_search`/`list_files` without `path` on `GlobalRouterL0` searched only the empty `data/router/<owner>` home instead of owner-registered project roots.
+- **Decision:**
+  1. Introduced one canonical server-side root resolver `resolve_role_workspace_roots` in `packages/tofu-core-rs/src/engine/tools/coordination_runtime.rs` (shared across `execute_job.rs`, `tofu-server/src/execution_host/storage.rs`, and `serve/antigravity.rs`) that preserves strict single-project write confinement while attaching owner-registered sibling project roots as `read_only_roots` for `GlobalRouterL0`, `AttendedCoordinator`, and `ProjectCoordinatorL1` (`Watchdog` stays monitor-only). Propagated sibling `readOnlyPaths`/`read_only_roots` to delegated Workers (`delegate_work.rs`) and Swarm subagents (`swarm_native.rs` -> `subagent_runner.rs`), relying on `ProductionToolPort::read_only_write_refusal` longest-prefix precedence so writes stay locked to the assigned worktree/workspace.
+  2. Added parallel multi-root search (`tool_list_dir_multi_root_with_cancel`, `tool_glob_multi_root_with_cancel`, `tool_grep_search_multi_root_with_cancel`, `minimal_covering_search_roots`) in `tools/search.rs` + `tools/mod.rs` with `all_roots: true` support, automatic multi-root fan-out when `path` is omitted on the virtual router home, `.gitignore`-aware ancestor deduplication, and multi-root batch `read_file` anchoring verified per-path against approved read roots.
+  3. Promoted `read_file`, `glob`, `grep_search`, and `list_files` to eager Round-0 tools on `GlobalRouterL0`, `AttendedCoordinator`, and `ProjectCoordinatorL1`; exposed `knowledge_search`/`knowledge_get`/`knowledge_list` in deferred catalogs for Leads and Workers (and read-only `dag_worker_tool`); added read-tool anchors to `reconcile_turn_tool_surface_with_deferred` so existing long-lived Lead conversations self-heal their persisted `tool_wire_baseline_v1`; and updated Lead/Router prompts (`surface.rs`, `role_policy.rs`, `project_domain.rs`) to distinguish read-direct synthesis from write-delegated execution.
+  4. Enriched `get_router_projects` and `list_project_leads` with deterministic single-line project summaries (`.tofu/memory/STATE.md` -> `README.md` -> `AGENTS.md`) and owner `workspace_roots` (including top-level entries for unbound umbrella folders).
+- **Alternatives considered:** Trusting client-submitted `readOnlyPaths` on Project Coordinator requests (rejected: server-side derivation from owner-scoped `folders.json` + bindings keeps default-deny admission and enterprise tenant isolation intact); granting cross-project write roots to Leads/Workers (rejected: breaks worktree isolation and single-owner landing guarantees); adding a separate cross-project search tool or LLM-generated project index cache (rejected: violates Standing Principles 4 and 5 — reusing `glob`/`grep_search`/`list_files` and deterministic file-header summaries adds zero new tools or tuning knobs).
 
 ## Invariants
 

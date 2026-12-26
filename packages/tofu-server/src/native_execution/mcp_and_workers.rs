@@ -20,18 +20,60 @@ impl NativeExecution {
             return None;
         }
         let tenant = storage.tenant_id();
-        if !Self::control_tenant_matches(principal, tenant) {
+        let is_multi_tenant = tofu_front_host::auth_mode::AuthMode::current()
+            == tofu_front_host::auth_mode::AuthMode::MultiUser;
+        if !Self::control_tenant_matches(
+            principal,
+            Some(storage.owner_id()),
+            tenant,
+            is_multi_tenant,
+        ) {
             return None;
         }
         Some((owner, tenant))
     }
 
+    /// Unified owner/tenant scope check shared by resident Swarm and MCP
+    /// control paths.
+    ///
+    /// - Rejects whenever `principal.tenant_id` is explicitly present and does
+    ///   not equal `storage_tenant`.
+    /// - Keeps multi-tenant mode fail-closed (an explicit `principal.tenant_id`
+    ///   is required whenever storage is tenant-scoped).
+    /// - In personal single-owner mode where `principal.tenant_id` is `None`,
+    ///   admits authenticated principals (Bearer, session cookie, API key, or
+    ///   open-mode admin) whose `owner_user_id` matches `storage_owner` —
+    ///   never requiring `via_open_mode == true`.
     pub(super) fn control_tenant_matches(
         principal: &AuthContext,
+        storage_owner: Option<u64>,
         storage_tenant: Option<u64>,
+        is_multi_tenant: bool,
     ) -> bool {
-        (principal.via_open_mode && principal.tenant_id.is_none())
-            || principal.tenant_id == storage_tenant.map(|tenant| tenant.to_string())
+        let storage_tenant_str = storage_tenant.map(|tenant| tenant.to_string());
+        let principal_tenant = principal
+            .tenant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(tenant) = principal_tenant {
+            return storage_tenant_str.as_deref() == Some(tenant);
+        }
+        if is_multi_tenant {
+            return storage_tenant.is_none();
+        }
+        // TODO(enterprise): require explicit principal.tenant_id once personal
+        // owner credentials always carry an explicit tenant scope.
+        match storage_owner {
+            Some(owner) => {
+                principal.is_authenticated()
+                    && principal
+                        .owner_user_id
+                        .and_then(|id| u64::try_from(id).ok())
+                        == Some(owner)
+            }
+            None => storage_tenant.is_none(),
+        }
     }
 
     pub(super) fn mcp_control(

@@ -61,6 +61,10 @@ pub enum ConfigError {
     UnknownArgument(String),
     /// `--listen`/`--log-level` had no value.
     MissingValue(String),
+    /// `TOFU_LOCAL_KERNEL=1` stdin secret was missing or failed format validation.
+    InvalidLocalKernelSecret,
+    /// `TOFU_LOCAL_KERNEL=1` requires binding strictly on `127.0.0.1`.
+    LocalKernelNonLoopback(SocketAddr),
 }
 
 impl std::fmt::Display for ConfigError {
@@ -103,6 +107,14 @@ impl std::fmt::Display for ConfigError {
             ),
             Self::UnknownArgument(value) => write!(formatter, "unknown argument: {value}"),
             Self::MissingValue(flag) => write!(formatter, "{flag} requires a value"),
+            Self::InvalidLocalKernelSecret => write!(
+                formatter,
+                "TOFU_LOCAL_KERNEL requires a single stdin line matching tofu_admin_<64 lowercase hex>"
+            ),
+            Self::LocalKernelNonLoopback(addr) => write!(
+                formatter,
+                "TOFU_LOCAL_KERNEL must bind strictly on 127.0.0.1, refused {addr}"
+            ),
         }
     }
 }
@@ -137,11 +149,22 @@ impl ServerConfig {
     /// `TOFU_FRONT_INDEX`, `TOFU_STORAGE_CONNECTION_FILE`, `TOFUDB_OWNER_ID`,
     /// `TOFU_PUSH_SECRET`, `TOFU_TLS`, `TLS_CERTFILE`, `TLS_KEYFILE`.
     pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_env_with_listen(None)
+    }
+
+    /// Read the composition contract from the environment with an optional
+    /// explicit CLI `--listen` address. When `--listen` is supplied (for
+    /// example `tofu-local-kernel` passing `--listen 127.0.0.1:0` alongside
+    /// `PORT=0`), the explicit CLI address wins without failing on `PORT=0`.
+    pub fn from_env_with_listen(listen_override: Option<SocketAddr>) -> Result<Self, ConfigError> {
         if let Ok(raw) = std::env::var("TOFU_FRONT_UPSTREAM") {
             validate_upstream(&raw)?;
         }
         validate_no_tls()?;
-        let listen = resolve_listen()?;
+        let listen = match listen_override {
+            Some(addr) => addr,
+            None => resolve_listen()?,
+        };
         let project_root = project_root();
         let static_root = env_path("TOFU_FRONT_STATIC").unwrap_or_else(|| {
             let direct = project_root.join("static");
@@ -220,6 +243,12 @@ fn resolve_listen() -> Result<SocketAddr, ConfigError> {
     let front = std::env::var("TOFU_FRONT_LISTEN").ok();
     let host = std::env::var("BIND_HOST").ok();
     let port = std::env::var("PORT").ok();
+    if crate::local_kernel::is_local_kernel_env()
+        && trimmed(front.as_deref()).is_none()
+        && trimmed(port.as_deref()) == Some("0")
+    {
+        return Ok(SocketAddr::from(([127, 0, 0, 1], 0)));
+    }
     parse_listen(front.as_deref(), host.as_deref(), port.as_deref())
 }
 

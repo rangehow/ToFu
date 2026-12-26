@@ -294,13 +294,27 @@ impl PushHubEventSink {
 
 impl EventSink for PushHubEventSink {
     fn publish(&self, event: &Value) {
-        if self.hub.client_count() == 0 && !self.hub.has_observers() {
-            return;
-        }
         let Some(event_type) = event.get("type").and_then(Value::as_str) else {
             return;
         };
         let is_terminal = matches!(event_type, "done" | "error" | "aborted");
+        if self.hub.client_count() == 0 && !self.hub.has_observers() {
+            if is_terminal {
+                if let Some(tid) = event
+                    .get("taskId")
+                    .or_else(|| event.get("task_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.scope_cache
+                        .write()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .remove(tid);
+                }
+            }
+            return;
+        }
         let (Some(scope), task_id) = self.resolve_scope(event, is_terminal) else {
             return;
         };
@@ -576,5 +590,32 @@ mod tests {
         assert_eq!(frames[0]["content"], "hello");
         assert_eq!(frames[1]["content"], " world");
         assert_eq!(frames[2]["type"], "done");
+    }
+
+    #[test]
+    fn scope_cache_evicts_terminal_task_even_when_zero_clients_connected() {
+        let hub = Arc::new(PushHub::new());
+        let client = Arc::new(PushClient::new("7".into(), String::new(), 64));
+        let socket_id = hub
+            .register(Arc::clone(&client), hub.generation())
+            .expect("register socket");
+        hub.subscribe(socket_id, CHAT_PUSH_CHANNEL, "task-evict");
+
+        let sink = PushHubEventSink::new(Arc::clone(&hub));
+        sink.bind_scope_lookup(Arc::new(|_| Some((7, "conv-evict".to_owned()))));
+
+        sink.publish(&json!({"type": "delta", "taskId": "task-evict", "content": "a"}));
+        assert!(sink.scope_cache.read().unwrap().get("task-evict").is_some());
+
+        // Disconnect all clients before terminal event arrives.
+        hub.unregister(socket_id);
+        assert_eq!(hub.client_count(), 0);
+        assert!(!hub.has_observers());
+
+        sink.publish(&json!({"type": "done", "taskId": "task-evict"}));
+        assert!(
+            sink.scope_cache.read().unwrap().get("task-evict").is_none(),
+            "terminal event must evict scope_cache entry even when zero clients are connected"
+        );
     }
 }

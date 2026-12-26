@@ -31,19 +31,21 @@ pub fn deliver_summary_start(
     if owner_user_id == 0 || conv.is_empty() {
         return 0;
     }
-    let mut frame = Map::new();
-    frame.insert("channel".to_owned(), json!(COMPACTION_PUSH_CHANNEL));
-    frame.insert("task".to_owned(), json!(conv));
-    frame.insert("type".to_owned(), json!("summary_start"));
-    if let Some(archive_id) = archive_id {
-        frame.insert("archiveId".to_owned(), archive_id);
-    }
-    push.deliver(
+    push.deliver_lazy(
         COMPACTION_PUSH_CHANNEL,
         conv,
         &owner_user_id.to_string(),
         None,
-        Arc::from(Value::Object(frame).to_string()),
+        move || {
+            let mut frame = Map::new();
+            frame.insert("channel".to_owned(), json!(COMPACTION_PUSH_CHANNEL));
+            frame.insert("task".to_owned(), json!(conv));
+            frame.insert("type".to_owned(), json!("summary_start"));
+            if let Some(archive_id) = archive_id {
+                frame.insert("archiveId".to_owned(), archive_id);
+            }
+            Arc::from(Value::Object(frame).to_string())
+        },
     )
 }
 
@@ -59,20 +61,22 @@ pub fn deliver_summary_delta(
     if owner_user_id == 0 || conv.is_empty() || text.is_empty() {
         return 0;
     }
-    let mut frame = Map::new();
-    frame.insert("channel".to_owned(), json!(COMPACTION_PUSH_CHANNEL));
-    frame.insert("task".to_owned(), json!(conv));
-    frame.insert("type".to_owned(), json!("summary_delta"));
-    frame.insert("text".to_owned(), json!(text));
-    if let Some(archive_id) = archive_id {
-        frame.insert("archiveId".to_owned(), archive_id);
-    }
-    push.deliver(
+    push.deliver_lazy(
         COMPACTION_PUSH_CHANNEL,
         conv,
         &owner_user_id.to_string(),
         None,
-        Arc::from(Value::Object(frame).to_string()),
+        move || {
+            let mut frame = Map::new();
+            frame.insert("channel".to_owned(), json!(COMPACTION_PUSH_CHANNEL));
+            frame.insert("task".to_owned(), json!(conv));
+            frame.insert("type".to_owned(), json!("summary_delta"));
+            frame.insert("text".to_owned(), json!(text));
+            if let Some(archive_id) = archive_id {
+                frame.insert("archiveId".to_owned(), archive_id);
+            }
+            Arc::from(Value::Object(frame).to_string())
+        },
     )
 }
 
@@ -87,33 +91,35 @@ pub fn deliver_summary_done(
     if owner_user_id == 0 || conv.is_empty() {
         return 0;
     }
-    let mut frame = Map::new();
-    frame.insert("channel".to_owned(), json!(COMPACTION_PUSH_CHANNEL));
-    frame.insert("task".to_owned(), json!(conv));
-    frame.insert("type".to_owned(), json!("summary_done"));
-    if let Some(archive_id) = payload.get("archiveId") {
-        frame.insert("archiveId".to_owned(), archive_id.clone());
-    }
-    for key in ["tokensBefore", "tokensAfter", "msgsBefore", "msgsAfter"] {
-        if let Some(val) = payload.get(key).and_then(Value::as_i64) {
-            frame.insert(key.to_owned(), json!(val));
-        }
-    }
-    if let Some(kind) = payload.get("tokenCountKind").and_then(Value::as_str) {
-        frame.insert("tokenCountKind".to_owned(), json!(kind));
-    }
-    if let Some(pct) = payload.get("reductionPct").and_then(Value::as_number) {
-        frame.insert("reductionPct".to_owned(), Value::Number(pct.clone()));
-    }
-    if let Some(receipt) = payload.get("receipt").and_then(Value::as_object) {
-        frame.insert("receipt".to_owned(), Value::Object(receipt.clone()));
-    }
-    push.deliver(
+    push.deliver_lazy(
         COMPACTION_PUSH_CHANNEL,
         conv,
         &owner_user_id.to_string(),
         None,
-        Arc::from(Value::Object(frame).to_string()),
+        move || {
+            let mut frame = Map::new();
+            frame.insert("channel".to_owned(), json!(COMPACTION_PUSH_CHANNEL));
+            frame.insert("task".to_owned(), json!(conv));
+            frame.insert("type".to_owned(), json!("summary_done"));
+            if let Some(archive_id) = payload.get("archiveId") {
+                frame.insert("archiveId".to_owned(), archive_id.clone());
+            }
+            for key in ["tokensBefore", "tokensAfter", "msgsBefore", "msgsAfter"] {
+                if let Some(val) = payload.get(key).and_then(Value::as_i64) {
+                    frame.insert(key.to_owned(), json!(val));
+                }
+            }
+            if let Some(kind) = payload.get("tokenCountKind").and_then(Value::as_str) {
+                frame.insert("tokenCountKind".to_owned(), json!(kind));
+            }
+            if let Some(pct) = payload.get("reductionPct").and_then(Value::as_number) {
+                frame.insert("reductionPct".to_owned(), Value::Number(pct.clone()));
+            }
+            if let Some(receipt) = payload.get("receipt").and_then(Value::as_object) {
+                frame.insert("receipt".to_owned(), Value::Object(receipt.clone()));
+            }
+            Arc::from(Value::Object(frame).to_string())
+        },
     )
 }
 
@@ -130,25 +136,27 @@ pub fn deliver_summary_failed(
     if owner_user_id == 0 || conv.is_empty() {
         return 0;
     }
-    let mut frame = Map::new();
-    frame.insert("channel".to_owned(), json!(COMPACTION_PUSH_CHANNEL));
-    frame.insert("task".to_owned(), json!(conv));
-    frame.insert("type".to_owned(), json!("summary_failed"));
-    if let Some(archive_id) = archive_id {
-        frame.insert("archiveId".to_owned(), archive_id);
-    }
-    if !reason.trim().is_empty() {
-        frame.insert("reason".to_owned(), json!(reason.trim()));
-    }
-    if let Some(receipt) = receipt {
-        frame.insert("receipt".to_owned(), Value::Object(receipt));
-    }
-    push.deliver(
+    push.deliver_lazy(
         COMPACTION_PUSH_CHANNEL,
         conv,
         &owner_user_id.to_string(),
         None,
-        Arc::from(Value::Object(frame).to_string()),
+        move || {
+            let mut frame = Map::new();
+            frame.insert("channel".to_owned(), json!(COMPACTION_PUSH_CHANNEL));
+            frame.insert("task".to_owned(), json!(conv));
+            frame.insert("type".to_owned(), json!("summary_failed"));
+            if let Some(archive_id) = archive_id {
+                frame.insert("archiveId".to_owned(), archive_id);
+            }
+            if !reason.trim().is_empty() {
+                frame.insert("reason".to_owned(), json!(reason.trim()));
+            }
+            if let Some(receipt) = receipt {
+                frame.insert("receipt".to_owned(), Value::Object(receipt));
+            }
+            Arc::from(Value::Object(frame).to_string())
+        },
     )
 }
 

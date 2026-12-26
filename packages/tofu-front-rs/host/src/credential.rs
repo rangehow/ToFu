@@ -48,6 +48,21 @@ impl Candidate {
     }
 }
 
+/// Return `true` when `token` is safe to emit as a `Set-Cookie` cookie-value
+/// (RFC 6265 §4.1.1 cookie-octet: visible ASCII excluding `;`, whitespace,
+/// `,`, `"`, `\`, and CTLs).
+pub fn is_valid_session_cookie_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.bytes().all(|byte| {
+            byte > 0x20
+                && byte < 0x7f
+                && byte != b';'
+                && byte != b','
+                && byte != b'"'
+                && byte != b'\\'
+        })
+}
+
 fn prefixed(token: &str) -> bool {
     TOKEN_PREFIXES
         .iter()
@@ -196,5 +211,29 @@ mod tests {
             select_credential(&HeaderMap::new(), None),
             Candidate::none()
         );
+    }
+
+    #[test]
+    fn session_cookie_token_validator_rejects_semicolons_whitespace_and_ctls() {
+        assert!(is_valid_session_cookie_token("tofu_admin_0123456789abcdef"));
+        assert!(is_valid_session_cookie_token("tofu_live_abc-123_XYZ.456"));
+        for bad in [
+            "",
+            "tofu_admin_abc; Path=/evil",
+            "tofu_admin_abc; Domain=evil.test",
+            "tofu_admin_abc def",
+            "tofu_admin_abc\r\nX-Injected: 1",
+            "tofu_admin_abc\n",
+            "tofu_admin_abc\0",
+            "tofu_admin_\"quoted\"",
+            "tofu_admin_back\\slash",
+            "tofu_admin_comma,val",
+            "tofu_admin_\x7f",
+        ] {
+            assert!(
+                !is_valid_session_cookie_token(bad),
+                "expected invalid cookie token: {bad:?}"
+            );
+        }
     }
 }

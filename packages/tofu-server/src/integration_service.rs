@@ -4,8 +4,9 @@
 use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Condvar, Mutex,
 };
+use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 use tofu_project::error::{ProjectError, ProjectResult};
@@ -18,8 +19,64 @@ use tofu_storage_client::StorageV2Client;
 use crate::Logger;
 use crate::{composition::Composition, ServerError};
 
+struct StopSignal {
+    stopped: AtomicBool,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+impl StopSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stopped: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn signal(&self) {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.stopped.store(true, Ordering::Release);
+        self.cv.notify_all();
+    }
+
+    fn wait_timeout(&self, duration: std::time::Duration) {
+        let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = self
+            .cv
+            .wait_timeout(guard, duration)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+struct ExitSignal {
+    lock: Mutex<usize>,
+    cv: Condvar,
+}
+
+impl ExitSignal {
+    fn new(remaining: usize) -> Arc<Self> {
+        Arc::new(Self {
+            lock: Mutex::new(remaining),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn notify_exit(&self) {
+        let mut count = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        self.cv.notify_all();
+    }
+}
+
 pub(crate) struct IntegrationService {
     stops: Vec<Arc<AtomicBool>>,
+    signals: Vec<Arc<StopSignal>>,
+    exit_signals: Vec<Arc<ExitSignal>>,
+    handles: Vec<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
 }
 
 impl IntegrationService {
@@ -91,47 +148,118 @@ impl IntegrationService {
         }
         let mut seen = std::collections::HashSet::new();
         let mut stops = Vec::new();
+        let mut signals = Vec::new();
+        let mut exit_signals = Vec::new();
+        let mut handles = Vec::new();
         for checkout in checkouts {
             let canon = tofu_front_host::canonical_normalized_path(&checkout);
             if !seen.insert(canon.clone()) {
                 continue;
             }
-            let stop = Self::start_one(&canon, Arc::clone(&storage), Arc::clone(&logger))
-                .map_err(ServerError::Serve)?;
+            let (stop, signal, exit_signal, spawned_handles) =
+                Self::start_one(&canon, Arc::clone(&storage), Arc::clone(&logger))
+                    .map_err(ServerError::Serve)?;
             stops.push(stop);
+            signals.push(signal);
+            exit_signals.push(exit_signal);
+            handles.extend(spawned_handles);
         }
-        Ok(Some(Self { stops }))
+        Ok(Some(Self {
+            stops,
+            signals,
+            exit_signals,
+            handles,
+        }))
     }
 
+    pub(crate) fn begin_stop(&self) {
+        for stop in &self.stops {
+            stop.store(true, Ordering::Release);
+        }
+        for signal in &self.signals {
+            signal.signal();
+        }
+    }
+
+    pub(crate) fn stop_until(&mut self, deadline: Instant) -> bool {
+        self.begin_stop();
+        let mut remaining = std::mem::take(&mut self.handles);
+        for exit_signal in &self.exit_signals {
+            let mut count = exit_signal.lock.lock().unwrap_or_else(|e| e.into_inner());
+            while *count > 0 {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let wait = deadline.saturating_duration_since(now);
+                let (next, _) = exit_signal
+                    .cv
+                    .wait_timeout(count, wait)
+                    .unwrap_or_else(|e| e.into_inner());
+                count = next;
+            }
+        }
+        let mut all_joined = true;
+        for (done, handle) in remaining.drain(..) {
+            if done.load(Ordering::Acquire) || handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                all_joined = false;
+            }
+        }
+        all_joined
+    }
+
+    #[allow(clippy::type_complexity)]
     fn start_one(
         checkout: &Path,
         client: Arc<StorageV2Client>,
         logger: Arc<Logger>,
-    ) -> Result<Arc<AtomicBool>, String> {
+    ) -> Result<
+        (
+            Arc<AtomicBool>,
+            Arc<StopSignal>,
+            Arc<ExitSignal>,
+            Vec<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
+        ),
+        String,
+    > {
         let queue = LandingQueue::open_service(checkout, std::env::vars().collect())
             .map_err(|error| error.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
+        let signal = StopSignal::new();
+        let exit_signal = ExitSignal::new(2);
         let stopping = Arc::clone(&stop);
         let gs_checkout = checkout.to_path_buf();
         let gs_logger = Arc::clone(&logger);
         let gs_stopping = Arc::clone(&stop);
+        let gs_signal = Arc::clone(&signal);
+        let gs_done = Arc::new(AtomicBool::new(false));
+        let gs_done_thread = Arc::clone(&gs_done);
+        let gs_exit = Arc::clone(&exit_signal);
         // Offload automatic post-land / post-ship Green Spine sweeps onto its
         // own per-checkout thread so slow test bisects never stall repair
         // dispatch or the landing queue loop. Sweeps are durable in the shared
         // per-repository ledger, so accepted landings and `ship` requests made
         // by another process are observed without an in-process channel.
-        std::thread::Builder::new()
+        let gs_handle = std::thread::Builder::new()
             .name("tofu-green-spine".into())
             .spawn(move || {
                 while !gs_stopping.load(Ordering::Acquire) {
                     let completed = drain_and_log_green_spine_sweeps(&gs_checkout, &gs_logger);
                     if completed == 0 {
-                        std::thread::sleep(tofu_project::git_landing_engine::queue::IDLE_RECONCILE);
+                        gs_signal
+                            .wait_timeout(tofu_project::git_landing_engine::queue::IDLE_RECONCILE);
                     }
                 }
+                gs_done_thread.store(true, Ordering::Release);
+                gs_exit.notify_exit();
             })
             .map_err(|error| error.to_string())?;
-        std::thread::Builder::new()
+        let int_done = Arc::new(AtomicBool::new(false));
+        let int_done_thread = Arc::clone(&int_done);
+        let int_exit = Arc::clone(&exit_signal);
+        let int_handle = std::thread::Builder::new()
             .name("tofu-integration".into())
             .spawn(move || {
                 if let Err(error) = queue.serve_with_dispatch(&stopping, &|request| {
@@ -142,9 +270,16 @@ impl IntegrationService {
                         &[("detail", error.to_string())],
                     );
                 }
+                int_done_thread.store(true, Ordering::Release);
+                int_exit.notify_exit();
             })
             .map_err(|error| error.to_string())?;
-        Ok(stop)
+        Ok((
+            stop,
+            signal,
+            exit_signal,
+            vec![(gs_done, gs_handle), (int_done, int_handle)],
+        ))
     }
 }
 
@@ -195,9 +330,7 @@ fn log_green_spine_sweep_receipt(logger: &Logger, receipt: &GreenSpineSweepRecei
 
 impl Drop for IntegrationService {
     fn drop(&mut self) {
-        for stop in &self.stops {
-            stop.store(true, Ordering::Release);
-        }
+        self.begin_stop();
     }
 }
 

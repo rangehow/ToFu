@@ -963,16 +963,8 @@ pub fn run(args: &[String]) -> i32 {
                 if sub_args.len() < 2 {
                     return Err("Usage: tofu browser upload <ref|selector> <file_path>...".into());
                 }
-                let mut p = base_params(&opts);
-                insert_target(&mut p, &sub_args[0]);
-                let mut resolved = Vec::new();
-                for raw in &sub_args[1..] {
-                    let path = Path::new(raw);
-                    let abs = fs::canonicalize(path)
-                        .unwrap_or_else(|_| env::current_dir().unwrap_or_default().join(path));
-                    resolved.push(json!(abs.to_string_lossy()));
-                }
-                p.insert("filePaths".into(), Value::Array(resolved));
+                let cwd = env::current_dir().unwrap_or_default();
+                let p = build_upload_params(&opts, &sub_args[0], &sub_args[1..], &cwd);
                 send_daemon_request(&opts, "page_upload", Value::Object(p))
             }
             "batch" => {
@@ -1289,9 +1281,58 @@ fn parse_wait_timeout_ms(raw: &str) -> Result<u64, String> {
     Ok(ms as u64)
 }
 
+fn build_upload_params(
+    opts: &GlobalOpts,
+    target: &str,
+    raw_paths: &[String],
+    cwd: &Path,
+) -> Map<String, Value> {
+    let mut p = base_params(opts);
+    insert_target(&mut p, target);
+    let workspace_root = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    p.insert(
+        "workspaceRoot".into(),
+        json!(workspace_root.to_string_lossy()),
+    );
+    let mut resolved = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        let path = Path::new(raw);
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            workspace_root.join(path)
+        };
+        let abs = fs::canonicalize(&candidate).unwrap_or(candidate);
+        resolved.push(json!(abs.to_string_lossy()));
+    }
+    p.insert("filePaths".into(), Value::Array(resolved));
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_params_attach_canonical_workspace_root_and_resolved_file_paths() {
+        let dir = env::temp_dir().join(format!("tofu-browser-upload-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let sample = dir.join("doc.txt");
+        fs::write(&sample, b"hello").unwrap();
+        let (opts, _) = parse_global_opts(&[]).unwrap();
+        let params = build_upload_params(&opts, "input[type=file]", &["doc.txt".into()], &dir);
+        let expected_root = fs::canonicalize(&dir).unwrap();
+        let expected_file = fs::canonicalize(&sample).unwrap();
+        assert_eq!(
+            params.get("workspaceRoot").and_then(Value::as_str),
+            Some(expected_root.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            params["filePaths"],
+            json!([expected_file.to_string_lossy()])
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn default_profile_is_persistent_and_ephemeral_flag_switches_session() {

@@ -252,6 +252,18 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                 false,
             )?);
         }
+        TransactionIrStep::CredentialAdminMint {
+            request,
+            authority_now_ms,
+            slot,
+        } => {
+            ctx.slots[*slot] = Some(crate::credential::admin_mint(
+                ctx.database,
+                ctx.transaction,
+                request,
+                *authority_now_ms,
+            )?);
+        }
         TransactionIrStep::CredentialCreateIfOwnerEmpty { request, slot } => {
             ctx.slots[*slot] = Some(crate::credential::create(
                 ctx.database,

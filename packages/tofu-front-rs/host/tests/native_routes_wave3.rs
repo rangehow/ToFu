@@ -823,16 +823,25 @@ impl ApiStoragePort for Wave3MockStore {
                 Ok(json!({"cleared": count}))
             }
             "credential.create" => {
+                let cred = payload
+                    .get("credential")
+                    .and_then(Value::as_object)
+                    .unwrap_or(payload);
+                let owner_id = payload
+                    .get("target_owner_user_id")
+                    .or_else(|| cred.get("owner_user_id"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 let row = json!({
-                    "id": payload["credential_id"],
-                    "name": payload["name"],
-                    "prefix": payload["prefix"],
-                    "scopes": payload["scopes"],
-                    "rate_limit_rpm": payload["rate_limit_rpm"],
-                    "rate_limit_tpd": payload["rate_limit_tpd"],
-                    "owner_user_id": payload["owner_user_id"],
-                    "account_user_id": payload["account_user_id"],
-                    "metadata": payload["metadata"],
+                    "id": cred["credential_id"],
+                    "name": cred["name"],
+                    "prefix": cred["prefix"],
+                    "scopes": cred["scopes"],
+                    "rate_limit_rpm": cred["rate_limit_rpm"],
+                    "rate_limit_tpd": cred["rate_limit_tpd"],
+                    "owner_user_id": owner_id,
+                    "account_user_id": cred["account_user_id"],
+                    "metadata": cred.get("metadata").cloned().unwrap_or(Value::Null),
                 });
                 self.credentials.lock().unwrap().push(row.clone());
                 Ok(row)

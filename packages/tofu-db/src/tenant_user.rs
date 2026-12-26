@@ -210,6 +210,19 @@ pub(crate) fn account_is_active_owner(
         .is_some_and(|state| state.owner_user_id == owner_user_id && state.status == "active"))
 }
 
+pub(crate) fn admin_mint_target_account(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    user_id: &str,
+) -> io::Result<Option<(u64, String)>> {
+    let Some(state) = read_state(database, transaction, user_id)? else {
+        return Ok(None);
+    };
+    let profile = read_profile(database, transaction, user_id)?
+        .ok_or_else(|| invalid_data("tenant user profile is missing"))?;
+    Ok(Some((state.owner_user_id, profile.email)))
+}
+
 fn write_state(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,

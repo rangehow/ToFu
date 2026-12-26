@@ -1020,8 +1020,14 @@ impl ToFuStdioMcpServer {
             "browser_type" => "page_fill",
             "browser_select_option" => "page_select",
             "browser_check" => "page_check",
-            "browser_upload" => "page_upload",
-            "browser_batch" => "page_batch",
+            "browser_upload" => {
+                apply_local_browser_workspace_root(&mut p, &self.config.project);
+                "page_upload"
+            }
+            "browser_batch" => {
+                apply_local_browser_workspace_root(&mut p, &self.config.project);
+                "page_batch"
+            }
             "browser_hover" => "hover_element",
             "browser_press_key" => "page_press",
             "browser_scroll" => "scroll_page",
@@ -1610,6 +1616,13 @@ fn normalize_browser_wait_timeout_ms(t: f64) -> Option<u64> {
     Some(ms.round().clamp(0.0, 60_000.0) as u64)
 }
 
+fn apply_local_browser_workspace_root(params: &mut JsonObject, project_root: &std::path::Path) {
+    params.remove("workspace_root");
+    let canonical =
+        std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    params.insert("workspaceRoot".into(), json!(canonical.to_string_lossy()));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1743,5 +1756,22 @@ mod tests {
         assert_eq!(normalize_browser_wait_timeout_ms(-5.0), Some(0));
         assert_eq!(normalize_browser_wait_timeout_ms(f64::NAN), None);
         assert_eq!(normalize_browser_wait_timeout_ms(f64::INFINITY), None);
+    }
+
+    #[test]
+    fn apply_local_browser_workspace_root_pins_project_and_strips_caller_override() {
+        let dir = std::env::temp_dir().join(format!("tofu-mcp-ws-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut params = JsonObject::new();
+        params.insert("workspace_root".into(), json!("/"));
+        params.insert("workspaceRoot".into(), json!("/etc"));
+        apply_local_browser_workspace_root(&mut params, &dir);
+        let canonical = std::fs::canonicalize(&dir).unwrap();
+        assert!(!params.contains_key("workspace_root"));
+        assert_eq!(
+            params.get("workspaceRoot").and_then(Value::as_str),
+            Some(canonical.to_string_lossy().as_ref())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

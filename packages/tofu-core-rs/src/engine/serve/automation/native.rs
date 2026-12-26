@@ -4,6 +4,25 @@ use tofu_business_domains::automations::contract_and_conditions::{
     actions_catalog_doc, evaluate_condition,
 };
 
+pub(super) const CONDITION: &str = "condition.evaluate";
+
+pub(super) fn bound(run: &Value, name: &str) -> bool {
+    actions_catalog_doc()["actions"]
+        .as_array()
+        .is_some_and(|actions| {
+            actions
+                .iter()
+                .any(|action| action["id"] == name && action == &run["actions"][name])
+        })
+}
+
+pub(super) fn condition(arguments: &Value) -> Result<Value, String> {
+    let input = arguments.get("input").ok_or("Missing condition input")?;
+    let passed = evaluate_condition(&arguments["condition"], &json!({"event":input}))
+        .map_err(|error| error.message)?;
+    Ok(json!({"passed":passed}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,23 +85,4 @@ mod tests {
         assert_eq!(final_step["run"]["steps"]["follow"]["status"], "skipped");
         assert!(condition(&json!({"input":{},"condition":{"script":"x"}})).is_err());
     }
-}
-
-pub(super) const CONDITION: &str = "condition.evaluate";
-
-pub(super) fn bound(run: &Value, name: &str) -> bool {
-    actions_catalog_doc()["actions"]
-        .as_array()
-        .is_some_and(|actions| {
-            actions
-                .iter()
-                .any(|action| action["id"] == name && action == &run["actions"][name])
-        })
-}
-
-pub(super) fn condition(arguments: &Value) -> Result<Value, String> {
-    let input = arguments.get("input").ok_or("Missing condition input")?;
-    let passed = evaluate_condition(&arguments["condition"], &json!({"event":input}))
-        .map_err(|error| error.message)?;
-    Ok(json!({"passed":passed}))
 }

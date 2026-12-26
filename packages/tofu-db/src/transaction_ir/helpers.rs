@@ -52,6 +52,7 @@ pub(super) fn step_domain(step: &TransactionIrStep) -> StepDomain {
         | TransactionIrStep::TenantUserAuthentication { .. }
         | TransactionIrStep::TenantUserRecordLogin { .. }
         | TransactionIrStep::CredentialCreate { .. }
+        | TransactionIrStep::CredentialAdminMint { .. }
         | TransactionIrStep::CredentialCreateIfOwnerEmpty { .. }
         | TransactionIrStep::CredentialGet { .. }
         | TransactionIrStep::CredentialList { .. }

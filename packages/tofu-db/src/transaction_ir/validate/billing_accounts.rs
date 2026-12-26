@@ -258,6 +258,29 @@ pub(super) fn validate_step(
         {
             return Err(invalid_input("invalid tenant user login step"));
         }
+        TransactionIrStep::CredentialAdminMint { request, .. }
+            if request.sqlite_actor_owner().is_none()
+                || !valid_credential_id(&request.credential.credential_id)
+                || request.credential.account_user_id.is_empty()
+                || request.credential.account_user_id.chars().count() > 256
+                || request.credential.name.chars().count() > 80
+                || request.credential.prefix.is_empty()
+                || request.credential.prefix.chars().count() > 32
+                || !valid_credential_secret(&request.credential.secret_hash)
+                || request.credential.scopes.is_empty()
+                || request.credential.scopes.len()
+                    > crate::generated_tofudb_ir::MAX_CREDENTIAL_SCOPES
+                || request
+                    .credential
+                    .scopes
+                    .iter()
+                    .any(|scope| scope.is_empty() || scope.chars().count() > 128)
+                || request.credential.rate_limit_rpm < 0
+                || request.credential.rate_limit_tpd < 0
+                || !valid_credential_timestamp(request.credential.created_at) =>
+        {
+            return Err(invalid_input("invalid administrator user key mint step"));
+        }
         TransactionIrStep::CredentialCreate { request, .. }
         | TransactionIrStep::CredentialCreateIfOwnerEmpty { request, .. }
             if !valid_credential_boundary(&request.boundary)
@@ -398,6 +421,7 @@ pub(super) fn validate_step(
         | TransactionIrStep::TenantUserAuthentication { slot, .. }
         | TransactionIrStep::TenantUserRecordLogin { slot, .. }
         | TransactionIrStep::CredentialCreate { slot, .. }
+        | TransactionIrStep::CredentialAdminMint { slot, .. }
         | TransactionIrStep::CredentialCreateIfOwnerEmpty { slot, .. }
         | TransactionIrStep::CredentialGet { slot, .. }
         | TransactionIrStep::CredentialList { slot, .. }

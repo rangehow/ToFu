@@ -316,6 +316,24 @@ pub(in super::super) fn compile_credential(
         missing: b"null".to_vec(),
     };
     let (steps, result) = match admitted.operation.name {
+        "credential.create"
+            if payload.contains_key("actor") && payload.contains_key("credential") =>
+        {
+            let request: tofu_contracts::account_patch::AdminUserKeyMint =
+                serde_json::from_value(Value::Object(payload.clone()))
+                    .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            if request.sqlite_actor_owner() != Some(admitted.request.owner_id) {
+                return Err(SemanticExecutionError::AuthorityScopeMismatch);
+            }
+            (
+                vec![TransactionIrStep::CredentialAdminMint {
+                    request,
+                    authority_now_ms,
+                    slot: 0,
+                }],
+                result(),
+            )
+        }
         "credential.create" => (
             vec![TransactionIrStep::CredentialCreate {
                 request: create_request()?,

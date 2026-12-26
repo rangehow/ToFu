@@ -122,6 +122,10 @@ fn base_command() -> Command {
 }
 
 fn start_server(name: &str) -> RunningServer {
+    start_server_with_provider(name, "http://127.0.0.1:9/v1")
+}
+
+fn start_server_with_provider(name: &str, provider_base_url: &str) -> RunningServer {
     let root = scratch(name);
     let mut child = base_command()
         .arg("serve")
@@ -131,7 +135,8 @@ fn start_server(name: &str) -> RunningServer {
         .env("TOFU_FRONT_STATIC", root.join("static"))
         .env("TOFU_FRONT_INDEX", root.join("index.html"))
         .env("TOFU_DATA_DIR", root.join("data"))
-        .env("TOFU_NATIVE_PROVIDER_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("TOFU_NATIVE_PROVIDER_BASE_URL", provider_base_url)
+        .env("TOFU_NATIVE_PROVIDER_PROTOCOL", "openai")
         .env("HOME", &root)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -570,7 +575,8 @@ fn interrupt_stops_the_current_command_and_the_turn_requests_another_round() {
         sender.send(followup).unwrap();
     });
 
-    let server = start_server("interrupt-server");
+    let server =
+        start_server_with_provider("interrupt-server", &format!("http://{provider_addr}/v1"));
     let missing = request(
         server.address,
         "POST /api/v4/chat/interrupt-command/missing HTTP/1.1\r\nHost: tofu-server-test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -585,7 +591,7 @@ fn interrupt_stops_the_current_command_and_the_turn_requests_another_round() {
         "model": "native-model",
         "prompt": "Run the command",
         "workspace": workspace,
-        "provider": {"baseUrl": format!("http://{provider_addr}/v1"), "protocol": "openai"}
+        "provider": {"protocol": "openai"}
     })
     .to_string();
     let started = request(
@@ -667,7 +673,8 @@ fn background_moves_only_the_matching_live_round_and_reports_activity() {
         sender.send(followup).unwrap();
     });
 
-    let server = start_server("handoff-server");
+    let server =
+        start_server_with_provider("handoff-server", &format!("http://{provider_addr}/v1"));
     let start = serde_json::json!({
         "kind": "native-turn",
         "taskId": "handoff-task",
@@ -677,7 +684,7 @@ fn background_moves_only_the_matching_live_round_and_reports_activity() {
         "model": "native-model",
         "prompt": "Run the command",
         "workspace": workspace,
-        "provider": {"baseUrl": format!("http://{provider_addr}/v1"), "protocol": "openai"}
+        "provider": {"protocol": "openai"}
     })
     .to_string();
     let post = |path: &str, data: &str| {
@@ -852,4 +859,222 @@ fn sigterm_exits_within_the_runtime_join_deadline() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn local_kernel_enforces_stdin_secret_loopback_host_fence_and_listening_json() {
+    let valid_secret = format!("tofu_admin_{}", "0123456789abcdef".repeat(4));
+
+    // 1. Missing or malformed stdin secret fails closed with exit code 2 and never echoes secret.
+    for (label, stdin_payload, leaked_fragment) in [
+        ("empty_stdin", "", ""),
+        (
+            "wrong_prefix",
+            "tofu_live_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+            "tofu_live_0123456789abcdef",
+        ),
+        ("short_secret", "tofu_admin_deadbeef\n", "deadbeef"),
+    ] {
+        let root = scratch(&format!("lk-bad-{label}"));
+        let mut child = base_command()
+            .args(["serve", "--listen", "127.0.0.1:0"])
+            .current_dir(&root)
+            .env("TOFU_LOCAL_KERNEL", "1")
+            .env("TOFU_AUTH_MODE", "private")
+            .env("PORT", "0")
+            .env("TOFU_PROJECT_PATH", &root)
+            .env("TOFU_FRONT_STATIC", root.join("static"))
+            .env("TOFU_FRONT_INDEX", root.join("index.html"))
+            .env("TOFU_DATA_DIR", root.join("data"))
+            .env("HOME", &root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn local kernel bad secret");
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(stdin_payload.as_bytes());
+        }
+        let output = child.wait_with_output().expect("wait bad secret");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{label}: expected exit code 2, got {:?}, stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "{label}: stdout must remain empty on failed boot"
+        );
+        if !leaked_fragment.is_empty() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !stderr.contains(leaked_fragment),
+                "{label}: stderr must never echo secret: {stderr}"
+            );
+        }
+    }
+
+    // 2. Valid stdin secret + PORT=0 + --listen 127.0.0.1:0 boots cleanly,
+    // emits ONLY the LaunchProtocol.parseListening JSON line on stdout,
+    // enforces the 127.0.0.1:<port> Host fence, admits Bearer & cookie auth,
+    // and never creates .first_run_token.
+    let root = scratch("lk-valid");
+    let mut child = base_command()
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .current_dir(&root)
+        .env("TOFU_LOCAL_KERNEL", "1")
+        .env("TOFU_AUTH_MODE", "private")
+        .env("BIND_HOST", "127.0.0.1")
+        .env("PORT", "0")
+        .env("TOFU_PROJECT_PATH", &root)
+        .env("TOFU_FRONT_STATIC", root.join("static"))
+        .env("TOFU_FRONT_INDEX", root.join("index.html"))
+        .env("TOFU_DATA_DIR", root.join("data"))
+        .env("HOME", &root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn local kernel valid");
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        writeln!(stdin, "{valid_secret}").expect("write stdin secret");
+        stdin.flush().expect("flush stdin");
+    }
+
+    let stdout = child.stdout.take().expect("stdout");
+    let stderr = child.stderr.take().expect("stderr");
+    let stderr_text = Arc::new(Mutex::new(String::new()));
+    {
+        let stderr_text = Arc::clone(&stderr_text);
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Ok(mut sink) = stderr_text.lock() {
+                    sink.push_str(&line);
+                }
+                line.clear();
+            }
+        });
+    }
+
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let first_line = rx
+        .recv_timeout(Duration::from_secs(20))
+        .unwrap_or_else(|e| {
+            let _ = child.kill();
+            panic!(
+                "local kernel did not emit listening JSON line ({e:?}); stderr:\n{}",
+                stderr_text.lock().unwrap()
+            );
+        });
+    let parsed: serde_json::Value = serde_json::from_str(&first_line)
+        .unwrap_or_else(|e| panic!("first stdout line must be JSON ({e}): {first_line:?}"));
+    assert_eq!(parsed["event"], "listening", "line={first_line}");
+    assert_eq!(parsed["host"], "127.0.0.1", "line={first_line}");
+    let port = parsed["port"].as_u64().expect("port u64") as u16;
+    assert!(port > 0, "port must be positive");
+    assert_eq!(parsed["pid"].as_u64(), Some(u64::from(child.id())));
+    let address: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let expected_host = format!("127.0.0.1:{port}");
+    let server = RunningServer {
+        child,
+        address,
+        stderr: stderr_text,
+    };
+
+    // Foreign Host header is refused with 403 even on /api/health.
+    let foreign_host = request(
+        server.address,
+        "GET /api/health HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+    );
+    assert!(
+        foreign_host.starts_with("HTTP/1.1 403"),
+        "foreign Host must return 403:\n{foreign_host}"
+    );
+
+    // Matching Host on /api/health succeeds.
+    let health = request(
+        server.address,
+        &format!("GET /api/health HTTP/1.1\r\nHost: {expected_host}\r\nConnection: close\r\n\r\n"),
+    );
+    assert!(
+        health.starts_with("HTTP/1.1 200"),
+        "loopback Host /api/health must return 200:\n{health}"
+    );
+
+    // Protected route without credential or with wrong credential returns 401.
+    let unauth = request(
+        server.address,
+        &format!(
+            "GET /api/v4/server-config HTTP/1.1\r\nHost: {expected_host}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(
+        unauth.starts_with("HTTP/1.1 401"),
+        "missing credential must be 401 in private local kernel:\n{unauth}"
+    );
+    let wrong_bearer = request(
+        server.address,
+        &format!(
+            "GET /api/v4/server-config HTTP/1.1\r\nHost: {expected_host}\r\nAuthorization: Bearer tofu_admin_{}\r\nConnection: close\r\n\r\n",
+            "f".repeat(64)
+        ),
+    );
+    assert!(
+        wrong_bearer.starts_with("HTTP/1.1 401"),
+        "wrong credential must be 401 in private local kernel:\n{wrong_bearer}"
+    );
+
+    // Bearer credential matching stdin secret is admitted immediately.
+    let bearer_ok = request(
+        server.address,
+        &format!(
+            "GET /api/v4/server-config HTTP/1.1\r\nHost: {expected_host}\r\nAuthorization: Bearer {valid_secret}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(
+        bearer_ok.starts_with("HTTP/1.1 200"),
+        "stdin Bearer secret must be admitted immediately:\n{bearer_ok}"
+    );
+
+    // Cookie: tofu_session=<secret> is also admitted immediately.
+    let cookie_ok = request(
+        server.address,
+        &format!(
+            "GET /api/v4/server-config HTTP/1.1\r\nHost: {expected_host}\r\nCookie: tofu_session={valid_secret}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(
+        cookie_ok.starts_with("HTTP/1.1 200"),
+        "stdin cookie secret must be admitted immediately:\n{cookie_ok}"
+    );
+
+    // No random .first_run_token file is ever created under TOFU_LOCAL_KERNEL=1.
+    assert!(
+        !root.join("data/config/.first_run_token").exists(),
+        ".first_run_token must not be minted under TOFU_LOCAL_KERNEL=1"
+    );
+    // No extra stdout lines were printed after the single JSON listening record.
+    assert!(
+        rx.try_recv().is_err(),
+        "stdout must contain ONLY the single listening JSON line"
+    );
+    let stderr_dump = server.stderr.lock().unwrap().clone();
+    assert!(
+        !stderr_dump.contains(&valid_secret),
+        "stderr must never log the stdin secret"
+    );
 }

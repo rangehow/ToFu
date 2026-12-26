@@ -357,6 +357,137 @@ impl PushHub {
         self.client_count.load(Ordering::Acquire)
     }
 
+    /// Register a local subscription without allocating Python-bridge mirror
+    /// change records.
+    pub fn subscribe_local(&self, id: SocketId, channel: &str, task_id: &str) -> bool {
+        let Some(owner) = self.meta().socket_owners.get(&id).cloned() else {
+            return false;
+        };
+        let Some(shard) = self.owner_shard(&owner) else {
+            return false;
+        };
+        let mut state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
+        if !state.sockets.contains_key(&id) {
+            return false;
+        }
+        let bucket = state
+            .subscriptions
+            .entry(channel.to_owned())
+            .or_default()
+            .entry(task_id.to_owned())
+            .or_default();
+        if !bucket.insert(id) {
+            return false;
+        }
+        state
+            .socket_subs
+            .entry(id)
+            .or_default()
+            .entry(channel.to_owned())
+            .or_default()
+            .insert(task_id.to_owned());
+        true
+    }
+
+    /// Remove a local subscription without allocating Python-bridge mirror
+    /// change records.
+    pub fn unsubscribe_local(&self, id: SocketId, channel: &str, task_id: &str) -> bool {
+        let Some(owner) = self.meta().socket_owners.get(&id).cloned() else {
+            return false;
+        };
+        let Some(shard) = self.owner_shard(&owner) else {
+            return false;
+        };
+        let mut state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
+        if !state.sockets.contains_key(&id) {
+            return false;
+        }
+        let Some(channel_subs) = state.subscriptions.get_mut(channel) else {
+            return false;
+        };
+        let Some(task_clients) = channel_subs.get_mut(task_id) else {
+            return false;
+        };
+        if !task_clients.remove(&id) {
+            return false;
+        }
+        if task_clients.is_empty() {
+            channel_subs.remove(task_id);
+            if channel_subs.is_empty() {
+                state.subscriptions.remove(channel);
+            }
+        }
+        if let Some(channels) = state.socket_subs.get_mut(&id) {
+            if let Some(tasks) = channels.get_mut(channel) {
+                tasks.remove(task_id);
+                if tasks.is_empty() {
+                    channels.remove(channel);
+                }
+            }
+            if channels.is_empty() {
+                state.socket_subs.remove(&id);
+            }
+        }
+        true
+    }
+
+    /// Remove a socket and every subscription it held without allocating a
+    /// `Vec<MirrorChange>`.
+    pub fn unregister_local(&self, id: SocketId) {
+        let mut meta = self.meta();
+        let Some(owner) = meta.socket_owners.remove(&id) else {
+            return;
+        };
+        self.client_count.fetch_sub(1, Ordering::Release);
+        let Some(shard) = self.owner_shard(&owner) else {
+            return;
+        };
+        let owner_empty = {
+            let mut state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
+            if state.sockets.remove(&id).is_none() {
+                return;
+            }
+            let held = state.socket_subs.remove(&id).unwrap_or_default();
+            for (channel, tasks) in held {
+                for task_id in tasks {
+                    let prune_channel = {
+                        let Some(channel_subs) = state.subscriptions.get_mut(&channel) else {
+                            continue;
+                        };
+                        let Some(task_clients) = channel_subs.get_mut(&task_id) else {
+                            continue;
+                        };
+                        task_clients.remove(&id);
+                        if task_clients.is_empty() {
+                            channel_subs.remove(&task_id);
+                        }
+                        channel_subs.is_empty()
+                    };
+                    if prune_channel {
+                        state.subscriptions.remove(&channel);
+                    }
+                }
+            }
+            state.sockets.is_empty()
+        };
+        if owner_empty {
+            let mut owners = self
+                .owners
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if owners.get(&owner).is_some_and(|current| {
+                Arc::ptr_eq(current, &shard)
+                    && current
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .sockets
+                        .is_empty()
+            }) {
+                owners.remove(&owner);
+            }
+        }
+    }
+
     pub fn subscribe(&self, id: SocketId, channel: &str, task_id: &str) -> Option<MirrorChange> {
         let owner = self.meta().socket_owners.get(&id).cloned()?;
         let shard = self.owner_shard(&owner)?;

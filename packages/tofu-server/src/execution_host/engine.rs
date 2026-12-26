@@ -8,8 +8,8 @@
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tofu_core_rs::engine::cancel::CancelToken;
@@ -75,6 +75,16 @@ pub trait EnginePortsFactory: Send + Sync {
         self.validate(task)?;
         self.ports(task)
     }
+
+    /// Invoked strictly AFTER task admission succeeds on the worker thread to
+    /// commit any deferred post-admission side effects (such as tool-wire
+    /// baseline persistence).
+    fn on_task_admitted(&self, _task: &StartRequest) {}
+
+    /// Invoked when a prepared task is rejected before launch OR after a
+    /// launched task exits, so per-attempt factory staging state (such as
+    /// `pending_lifecycle_tails`) can never leak.
+    fn cleanup_attempt_staging(&self, _attempt_id: &str) {}
 
     /// Registry shared by command tools and the host's owner-scoped control port.
     fn command_registry(&self) -> Option<&Arc<ActiveTurnRegistry>> {
@@ -201,13 +211,35 @@ impl CoreSessionLauncher {
         ));
         let pause_cancel = cancel.clone();
         let pause = move |seconds: f64| {
-            if seconds <= 0.0 || pause_cancel.is_cancelled() {
+            if !seconds.is_finite() || seconds <= 0.0 || pause_cancel.is_cancelled() {
                 return;
             }
-            let deadline = std::time::Instant::now() + Duration::from_secs_f64(seconds);
-            while std::time::Instant::now() < deadline && !pause_cancel.is_cancelled() {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                std::thread::sleep(remaining.min(Duration::from_millis(50)));
+            let Ok(duration) = Duration::try_from_secs_f64(seconds) else {
+                return;
+            };
+            let Some(deadline) = Instant::now().checked_add(duration) else {
+                return;
+            };
+            let signal = Arc::new((Mutex::new(false), Condvar::new()));
+            let wake_signal = Arc::clone(&signal);
+            let _cancel_guard = pause_cancel.on_cancel(move || {
+                let (lock, cv) = &*wake_signal;
+                let mut cancelled = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *cancelled = true;
+                cv.notify_all();
+            });
+            let (lock, cv) = &*signal;
+            let mut cancelled = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*cancelled && !pause_cancel.is_cancelled() {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let (guard, _) = cv
+                    .wait_timeout(cancelled, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                cancelled = guard;
             }
         };
         let config = SessionConfig {
@@ -321,6 +353,32 @@ impl CoreSessionLauncher {
     }
 }
 
+struct PreparedCoreLaunch {
+    ports: Option<EnginePorts>,
+    factory: Arc<dyn EnginePortsFactory>,
+    attempt_id: String,
+    committed: bool,
+}
+
+impl Drop for PreparedCoreLaunch {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.factory.cleanup_attempt_staging(&self.attempt_id);
+        }
+    }
+}
+
+struct AttemptStagingCleanupGuard {
+    factory: Arc<dyn EnginePortsFactory>,
+    attempt_id: String,
+}
+
+impl Drop for AttemptStagingCleanupGuard {
+    fn drop(&mut self) {
+        self.factory.cleanup_attempt_staging(&self.attempt_id);
+    }
+}
+
 impl SessionLauncher for CoreSessionLauncher {
     fn validate(&self, task: &StartRequest) -> Result<(), HostError> {
         self.factory.validate(task)
@@ -328,7 +386,12 @@ impl SessionLauncher for CoreSessionLauncher {
 
     fn prepare(&self, task: &StartRequest) -> Result<PreparedLaunch, HostError> {
         let ports = self.factory.prepare(task)?;
-        Ok(Box::new(ports))
+        Ok(Box::new(PreparedCoreLaunch {
+            ports: Some(ports),
+            factory: Arc::clone(&self.factory),
+            attempt_id: task.identity.attempt_id.clone(),
+            committed: false,
+        }))
     }
 
     fn launch(
@@ -338,7 +401,12 @@ impl SessionLauncher for CoreSessionLauncher {
         cancel: CancelToken,
         sink: Arc<dyn EventSink>,
     ) -> Result<SessionReport, HostError> {
+        let _staging_guard = AttemptStagingCleanupGuard {
+            factory: Arc::clone(&self.factory),
+            attempt_id: task.identity.attempt_id.clone(),
+        };
         let ports = self.factory.ports(task)?;
+        self.factory.on_task_admitted(task);
         self.run_with_ports(task, ports, control, cancel, sink)
     }
 
@@ -350,10 +418,24 @@ impl SessionLauncher for CoreSessionLauncher {
         cancel: CancelToken,
         sink: Arc<dyn EventSink>,
     ) -> Result<SessionReport, HostError> {
-        let ports = match prepared.downcast::<EnginePorts>() {
-            Ok(ports) => *ports,
-            Err(_) => self.factory.ports(task)?,
+        let _staging_guard = AttemptStagingCleanupGuard {
+            factory: Arc::clone(&self.factory),
+            attempt_id: task.identity.attempt_id.clone(),
         };
+        let ports = match prepared.downcast::<PreparedCoreLaunch>() {
+            Ok(mut staged) => {
+                staged.committed = true;
+                match staged.ports.take() {
+                    Some(ports) => ports,
+                    None => self.factory.ports(task)?,
+                }
+            }
+            Err(other) => match other.downcast::<EnginePorts>() {
+                Ok(ports) => *ports,
+                Err(_) => self.factory.ports(task)?,
+            },
+        };
+        self.factory.on_task_admitted(task);
         self.run_with_ports(task, ports, control, cancel, sink)
     }
 }

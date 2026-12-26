@@ -43,6 +43,7 @@ mod integration_service;
 mod knowledge_enrichment;
 pub mod lifecycle;
 pub mod live_attempts;
+pub mod local_kernel;
 pub mod logging;
 pub mod manager;
 mod manual_compaction;

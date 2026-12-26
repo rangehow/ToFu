@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
+use tofu_core_rs::engine::cancel::CancelToken;
 use tofu_core_rs::engine::provider_routing::{RouteLookup, StorageProviderResolver};
 use tofu_core_rs::engine::provider_wire::{
     ProviderNetworks, ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
@@ -27,6 +28,7 @@ use super::{
 /// compaction can lazily construct its `ProviderCompactionSummarizer` ONLY when
 /// an actual L2/L3 compaction ticket fires — never paying OAuth/routing RPCs or
 /// cloning `StartRequest.messages` / `provider.tools` on normal turns.
+#[derive(Clone)]
 pub(super) struct LazyCompactionSpec {
     config: NativeEngineConfig,
     provider_networks: Arc<ProviderNetworks>,
@@ -34,6 +36,7 @@ pub(super) struct LazyCompactionSpec {
     oauth_managers: Arc<Mutex<HashMap<u64, Arc<tofu_core_rs::engine::oauth::OAuthTokenManager>>>>,
     model_routing_config_dir: PathBuf,
     client: Arc<StorageV2Client>,
+    cancel: CancelToken,
     identity: TaskIdentity,
     model: String,
     fallback_model: Option<String>,
@@ -108,6 +111,7 @@ impl LazyCompactionSpec {
             oauth_managers: Arc::clone(&factory.oauth_managers),
             model_routing_config_dir: factory.model_routing_config_dir(),
             client: Arc::clone(client),
+            cancel: factory.compaction_cancel(),
             identity: task.identity.clone(),
             model: task.model.clone(),
             fallback_model: task.fallback_model.clone(),
@@ -385,9 +389,11 @@ impl LazyCompactionSpec {
         let conv = self.identity.conversation_id;
         let task_id = self.identity.task_id;
         let usage_client = self.client;
+        let cancel = self.cancel;
         Some(Arc::new(
             ProviderCompactionSummarizer::new(summary_provider, summary_model)
                 .with_fallback_models(fallback_models)
+                .with_cancel(cancel)
                 .with_usage_hook(Arc::new(move |used_model, usage| {
                     let prompt = usage
                         .get("prompt_tokens")
@@ -426,32 +432,33 @@ impl LazyCompactionSpec {
     }
 }
 
-/// Defers compaction provider/OAuth/route resolution behind a `OnceLock` so it
-/// executes ONLY if and when an archival compaction ticket actually fires.
+/// Defers compaction provider/OAuth/route resolution until an archival
+/// compaction ticket actually fires. Caches the first successful summarizer
+/// in `resolved` without latching transient resolution failures (`None`)
+/// permanently.
 pub(super) struct LazyCompactionSummarizer {
-    spec: Mutex<Option<LazyCompactionSpec>>,
-    pub(super) resolved: OnceLock<Option<Arc<ProviderCompactionSummarizer>>>,
+    spec: LazyCompactionSpec,
+    pub(super) resolved: OnceLock<Arc<ProviderCompactionSummarizer>>,
 }
 
 impl LazyCompactionSummarizer {
     pub(super) fn new(spec: LazyCompactionSpec) -> Self {
         Self {
-            spec: Mutex::new(Some(spec)),
+            spec,
             resolved: OnceLock::new(),
         }
     }
 
-    fn resolve(&self) -> Option<&Arc<ProviderCompactionSummarizer>> {
-        self.resolved
-            .get_or_init(|| {
-                let spec = self
-                    .spec
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .take()?;
-                spec.resolve()
-            })
-            .as_ref()
+    fn resolve(&self) -> Option<Arc<ProviderCompactionSummarizer>> {
+        if let Some(cached) = self.resolved.get() {
+            return Some(Arc::clone(cached));
+        }
+        if self.spec.cancel.is_cancelled() {
+            return None;
+        }
+        let resolved = self.spec.clone().resolve()?;
+        let _ = self.resolved.set(Arc::clone(&resolved));
+        Some(resolved)
     }
 }
 

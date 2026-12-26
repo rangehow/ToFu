@@ -88,7 +88,14 @@ impl NativeExecution {
                 "The resident swarm owner has no selected storage scope.",
             )
         })?;
-        if !Self::control_tenant_matches(principal, storage.tenant_id()) {
+        let is_multi_tenant = tofu_front_host::auth_mode::AuthMode::current()
+            == tofu_front_host::auth_mode::AuthMode::MultiUser;
+        if !Self::control_tenant_matches(
+            principal,
+            Some(storage.owner_id()),
+            storage.tenant_id(),
+            is_multi_tenant,
+        ) {
             return Err(TaskExecutionFailure::new(
                 StatusCode::NOT_FOUND,
                 "not_found",
@@ -116,11 +123,14 @@ impl NativeExecution {
             .and_then(|owner| u64::try_from(owner).ok())
             .filter(|owner| *owner > 0)
             .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
-        let tenant = self
+        let (storage_owner, tenant) = self
             .compaction_storage
             .as_ref()
-            .and_then(|(storage, _)| storage.tenant_id());
-        if !Self::control_tenant_matches(principal, tenant) {
+            .map(|(storage, _)| (Some(storage.owner_id()), storage.tenant_id()))
+            .unwrap_or((None, None));
+        let is_multi_tenant = tofu_front_host::auth_mode::AuthMode::current()
+            == tofu_front_host::auth_mode::AuthMode::MultiUser;
+        if !Self::control_tenant_matches(principal, storage_owner, tenant, is_multi_tenant) {
             let (code, title, detail) = if agent.is_some() {
                 (
                     "swarm_agent_not_found",
@@ -149,26 +159,7 @@ impl NativeExecution {
             .ok()
             .filter(|owner| *owner > 0)
             .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
-        let mut route = request.clone();
-        let paid_scope = tofu_core_rs::engine::storage_v2::PAID_CONTEXT;
-        let paid = route
-            .as_object_mut()
-            .and_then(|fields| fields.remove(paid_scope));
-        let mut task = to_start_request(owner, &route)?;
-        if let Some(paid) = paid {
-            task.context[paid_scope] = paid;
-            task.auto_turn_retry_max = 0;
-        }
-        let checkpoint = request
-            .get("checkpoint")
-            .filter(|value| value.is_object())
-            .ok_or_else(|| {
-                invalid(
-                    "checkpoint",
-                    "Expected the accepted headless task checkpoint.",
-                )
-            })?;
-        task.context["headlessCheckpoint"] = checkpoint.clone();
+        let task = parse_headless_start_request(owner, request)?;
         self.host.start(task).map_err(Self::failure)?;
         Ok(())
     }

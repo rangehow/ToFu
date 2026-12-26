@@ -15,6 +15,7 @@ use tofu_storage_client::{StorageError, StorageResult, StorageV2Client};
 
 const ADMISSION_KIND: &str = "request_admission";
 const INVOICE_KIND: &str = "request_invoice";
+const RECOVERED_ABANDONED_HOLD_NOTE: &str = r#"{"format":"tofu.direct_request_abandoned/v1"}"#;
 
 /// Identity of one direct provider request and its exact wallet hold.
 pub struct DirectRequestBilling<'a> {
@@ -115,12 +116,53 @@ impl<'a> DirectRequestBilling<'a> {
         }
     }
 
-    /// Recover only a complete frozen invoice. A missing invoice keeps the hold
-    /// and requires provider evidence before any release or debit.
+    /// Recover either a complete frozen invoice or a stranded wallet hold left
+    /// behind by a crash between `reserve` and `request_admission`.
+    ///
+    /// When a `reserve` exists with no `request_admission`, no physical
+    /// provider call was ever admitted: atomically record an abandoned-hold
+    /// tombstone on the `request_admission` ledger slot (blocking any late
+    /// `admit()` from reusing the hold) and refund the full hold at zero cost.
+    /// If a concurrent `admit()` won the admission slot first, recovery falls
+    /// through to the admitted path (`PendingUsage` or `Settled`).
     pub fn recover(&self) -> StorageResult<DirectRequestRecovery> {
-        let Some(admission) = self.read_admission()? else {
-            return Ok(DirectRequestRecovery::NoAdmission);
+        let admission = match self.read_admission()? {
+            Some(admission) => admission,
+            None => {
+                let reserve = self.find("reserve", "reserve")?;
+                if reserve.is_null() {
+                    return Ok(DirectRequestRecovery::NoAdmission);
+                }
+                let prepared = self.validate_hold(&reserve)?;
+                let ledger_id = prepared["ledger_id"]
+                    .as_str()
+                    .ok_or_else(|| integrity("Direct request hold ledger ID is missing"))?;
+                let payload = json!({
+                    "user_id": self.wallet,
+                    "kind": ADMISSION_KIND,
+                    "ref_type": "reserve",
+                    "ref_id": self.request_id,
+                    "amount_micro": 0,
+                    "note": RECOVERED_ABANDONED_HOLD_NOTE,
+                    "allow_negative": true,
+                    "ledger_id": ledger_id,
+                });
+                let result = self.client.command(
+                    "billing.wallet.apply",
+                    payload.as_object(),
+                    Some(&format!("direct-recover-abandon:{ledger_id}")),
+                    None,
+                )?;
+                self.validate_zero_entry(ADMISSION_KIND, &result["entry"])?;
+                result["entry"].clone()
+            }
         };
+        if admission["note"].as_str() == Some(RECOVERED_ABANDONED_HOLD_NOTE) {
+            return self.settle_amount(
+                0,
+                "Recovered abandoned direct request wallet hold before admission",
+            );
+        }
         let entry = self.find(INVOICE_KIND, "reserve")?;
         if entry.is_null() {
             return Ok(DirectRequestRecovery::PendingUsage);
@@ -137,6 +179,11 @@ impl<'a> DirectRequestBilling<'a> {
         let Some(admission) = self.read_admission()? else {
             return Err(integrity("Direct request admission is missing"));
         };
+        if admission["note"].as_str() == Some(RECOVERED_ABANDONED_HOLD_NOTE) {
+            return Err(integrity(
+                "Direct request hold was already abandoned before admission",
+            ));
+        }
         let note = request_invoice_encode_op(&json!({"value": candidate}))
             .map_err(|_| integrity("Direct request invoice exceeds its evidence contract"))?;
         let invoice = self.decode_invoice(note.as_str().unwrap_or_default(), &admission)?;
@@ -267,6 +314,13 @@ impl<'a> DirectRequestBilling<'a> {
         let cost_micro = decoded["invoice"]["cost_micro"]
             .as_i64()
             .ok_or_else(|| integrity("Direct request invoice cost is missing"))?;
+        self.settle_amount(
+            cost_micro,
+            "Frozen request invoice; see request_invoice ledger entry",
+        )
+    }
+
+    fn settle_amount(&self, cost_micro: i64, note: &str) -> StorageResult<DirectRequestRecovery> {
         let prior_release = self.find("reserve_release", "reserve")?;
         if !prior_release.is_null()
             && prior_release["amount_micro"].as_i64() != Some(self.held_micro)
@@ -278,7 +332,7 @@ impl<'a> DirectRequestBilling<'a> {
         let settlement = wallet_prepare_settle_op(&json!({
             "user_id":self.wallet,"ref_id":self.request_id,"actual_micro":cost_micro,
             "reserved_micro":self.held_micro,
-            "note":"Frozen request invoice; see request_invoice ledger entry",
+            "note":note,
         }))
         .map_err(|_| integrity("Direct request settlement parameters differ"))?;
         self.client.command(
@@ -556,6 +610,59 @@ mod tests {
             billing.persist_and_settle(&refund_invoice).expect("refund"),
             DirectRequestRecovery::Settled { cost_micro: 0 }
         );
+        assert_eq!(wallet_balance(&client, WALLET), 5_000);
+    }
+
+    #[test]
+    fn recover_releases_stranded_reserve_before_admission_and_blocks_late_admit() {
+        let authority = TestAuthority::start(OWNER);
+        let client = authority.client();
+        seed_wallet(&client, WALLET, 5_000);
+
+        // Simulate a crash immediately after `reserve` succeeded and before
+        // `request_admission` was recorded.
+        let reserve = wallet_prepare_apply_op(&json!({
+            "mode": "signed",
+            "user_id": WALLET,
+            "kind": "reserve",
+            "ref_type": "reserve",
+            "ref_id": "req-stranded-hold",
+            "amount_micro": -750,
+            "note": "Direct request wallet hold",
+            "allow_negative": false,
+        }))
+        .expect("prepare reserve");
+        let applied = client
+            .command(
+                "billing.wallet.apply",
+                reserve["payload"].as_object(),
+                Some("seed-stranded-hold"),
+                None,
+            )
+            .expect("apply stranded reserve");
+        assert_eq!(applied["applied"], true);
+        assert_eq!(wallet_balance(&client, WALLET), 4_250);
+
+        let billing = DirectRequestBilling::new(&client, OWNER, WALLET, "req-stranded-hold", 750);
+        // Recovery detects the unadmitted hold, tombstones admission, and refunds 100%.
+        assert_eq!(
+            billing.recover().expect("recover stranded hold"),
+            DirectRequestRecovery::Settled { cost_micro: 0 }
+        );
+        assert_eq!(wallet_balance(&client, WALLET), 5_000);
+
+        // Recovery is idempotent and late admit/settle cannot reuse the refunded hold.
+        assert_eq!(
+            billing.recover().expect("replay recover"),
+            DirectRequestRecovery::Settled { cost_micro: 0 }
+        );
+        assert_eq!(
+            billing
+                .admit("gpt-4.1", "openai")
+                .expect("late admit must not grant free call"),
+            DirectRequestAdmission::AlreadyAdmitted
+        );
+        assert!(billing.persist_and_settle(&json!({})).is_err());
         assert_eq!(wallet_balance(&client, WALLET), 5_000);
     }
 }

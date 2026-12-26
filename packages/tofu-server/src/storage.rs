@@ -132,6 +132,18 @@ impl CredentialValidator for UnconfiguredCredentials {
     }
 }
 
+/// Fallback credential validator used under `TOFU_LOCAL_KERNEL=1` when no
+/// storage authority is configured: only the stdin install secret (verified
+/// directly by `AuthGate::local_kernel_admin`) is valid, so any non-matching
+/// token fails closed with `401 Unauthorized` instead of `503`.
+pub struct LocalKernelOnlyCredentials;
+
+impl CredentialValidator for LocalKernelOnlyCredentials {
+    fn validate(&self, _token: &str) -> Result<Option<AuthContext>, AuthError> {
+        Ok(None)
+    }
+}
+
 /// Build the auth owner for this composition: the real storage validator when
 /// the authority is configured, otherwise the fail-closed validator above.
 pub fn auth_owner(opened: &OpenedStorage, owner_id: u64) -> Arc<dyn CredentialValidator> {

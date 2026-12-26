@@ -47,14 +47,33 @@ fn parse_exclusions(query: Option<&str>) -> Result<BootstrapExclusions, String> 
     Ok(exclusions)
 }
 
-async fn unwrap_v4_data_with_headers(
-    resp: Option<Response<BoxBody>>,
-) -> (Option<Value>, Option<Value>) {
+struct SectionOutcome {
+    data: Option<Value>,
+    headers: Option<Value>,
+    failed: bool,
+}
+
+async fn unwrap_v4_section(resp: Option<Response<BoxBody>>, requested: bool) -> SectionOutcome {
+    if !requested {
+        return SectionOutcome {
+            data: None,
+            headers: None,
+            failed: false,
+        };
+    }
     let Some(response) = resp else {
-        return (None, None);
+        return SectionOutcome {
+            data: None,
+            headers: None,
+            failed: true,
+        };
     };
     if !response.status().is_success() {
-        return (None, None);
+        return SectionOutcome {
+            data: None,
+            headers: None,
+            failed: true,
+        };
     }
     let etag = response
         .headers()
@@ -75,17 +94,25 @@ async fn unwrap_v4_data_with_headers(
         None
     };
     let Ok(collected) = response.into_body().collect().await else {
-        return (None, None);
+        return SectionOutcome {
+            data: None,
+            headers: None,
+            failed: true,
+        };
     };
     let bytes = collected.to_bytes();
     let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) else {
-        return (None, None);
+        return SectionOutcome {
+            data: None,
+            headers: None,
+            failed: true,
+        };
     };
-    (parsed.get("data").cloned().or(Some(parsed)), hdr_meta)
-}
-
-async fn unwrap_v4_data(resp: Option<Response<BoxBody>>) -> Option<Value> {
-    unwrap_v4_data_with_headers(resp).await.0
+    SectionOutcome {
+        data: parsed.get("data").cloned().or(Some(parsed)),
+        headers: hdr_meta,
+        failed: false,
+    }
 }
 
 fn proxy_url_has_credentials(raw: &str) -> bool {
@@ -241,12 +268,14 @@ async fn handle_inner(
     let inner_headers = HeaderMap::new();
     let empty_body: &[u8] = &[];
     let can_read_conversations = ctx.has_scope("conversations");
+    let can_read_server_config = ctx.has_scope("chat");
+    let can_read_model_routing = !exclusions.model_routing && ctx.has_scope("providers");
 
     let (
         identity_resp,
         ui_lang_resp,
         auth_mode_resp,
-        (server_cfg, routing_doc),
+        (server_cfg_section, routing_section),
         folders_resp,
         conversations_resp,
         pending_resume_resp,
@@ -281,7 +310,20 @@ async fn handle_inner(
             request_id,
         ),
         async {
-            if exclusions.model_routing {
+            if !can_read_model_routing && !can_read_server_config {
+                (
+                    SectionOutcome {
+                        data: None,
+                        headers: None,
+                        failed: false,
+                    },
+                    SectionOutcome {
+                        data: None,
+                        headers: None,
+                        failed: false,
+                    },
+                )
+            } else if !can_read_model_routing {
                 let cfg_resp = server_config::handle_get_with_model_routing(
                     routes,
                     &Method::GET,
@@ -291,7 +333,14 @@ async fn handle_inner(
                     None,
                 )
                 .await;
-                (unwrap_v4_data(cfg_resp).await, None)
+                (
+                    unwrap_v4_section(cfg_resp, true).await,
+                    SectionOutcome {
+                        data: None,
+                        headers: None,
+                        failed: false,
+                    },
+                )
             } else {
                 let epoch_before = model_routing::model_routing_epoch(owner_id);
                 let (mr_resp, captured_raw) = model_routing::handle_get_model_routing_with_raw(
@@ -302,34 +351,51 @@ async fn handle_inner(
                     request_id,
                 )
                 .await;
-                let routing_doc = unwrap_v4_data(mr_resp).await;
-                let epoch_changed = model_routing::model_routing_epoch(owner_id) != epoch_before;
-                let preloaded = preloaded_model_routing_for_server_config(
-                    captured_raw,
-                    routing_doc.as_ref(),
-                    epoch_changed,
-                );
-                let cfg_resp = server_config::handle_get_with_model_routing(
-                    routes,
-                    &Method::GET,
-                    "/api/v4/server-config",
-                    Some(ctx),
-                    request_id,
-                    Some(&preloaded),
-                )
-                .await;
-                (unwrap_v4_data(cfg_resp).await, routing_doc)
+                let routing_section = unwrap_v4_section(mr_resp, true).await;
+                let cfg_section = if can_read_server_config {
+                    let epoch_changed =
+                        model_routing::model_routing_epoch(owner_id) != epoch_before;
+                    let preloaded = preloaded_model_routing_for_server_config(
+                        captured_raw,
+                        routing_section.data.as_ref(),
+                        epoch_changed,
+                    );
+                    let cfg_resp = server_config::handle_get_with_model_routing(
+                        routes,
+                        &Method::GET,
+                        "/api/v4/server-config",
+                        Some(ctx),
+                        request_id,
+                        Some(&preloaded),
+                    )
+                    .await;
+                    unwrap_v4_section(cfg_resp, true).await
+                } else {
+                    SectionOutcome {
+                        data: None,
+                        headers: None,
+                        failed: false,
+                    }
+                };
+                (cfg_section, routing_section)
             }
         },
-        folders::handle(
-            routes,
-            &Method::GET,
-            "/api/v4/folders",
-            &inner_headers,
-            empty_body,
-            Some(ctx),
-            request_id,
-        ),
+        async {
+            if can_read_conversations {
+                folders::handle(
+                    routes,
+                    &Method::GET,
+                    "/api/v4/folders",
+                    &inner_headers,
+                    empty_body,
+                    Some(ctx),
+                    request_id,
+                )
+                .await
+            } else {
+                None
+            }
+        },
         async {
             if can_read_conversations {
                 conversations::handle(
@@ -374,22 +440,43 @@ async fn handle_inner(
     );
 
     let (
-        identity,
-        ui_language,
-        auth_mode,
-        folder_list,
-        (conv_catalog, conv_headers),
-        pending_resume,
+        identity_section,
+        ui_lang_section,
+        auth_mode_section,
+        folders_section,
+        conversations_section,
+        pending_resume_section,
     ) = tokio::join!(
-        unwrap_v4_data(identity_resp),
-        unwrap_v4_data(ui_lang_resp),
-        unwrap_v4_data(auth_mode_resp),
-        unwrap_v4_data(folders_resp),
-        unwrap_v4_data_with_headers(conversations_resp),
-        unwrap_v4_data(pending_resume_resp),
+        unwrap_v4_section(identity_resp, true),
+        unwrap_v4_section(ui_lang_resp, true),
+        unwrap_v4_section(auth_mode_resp, true),
+        unwrap_v4_section(folders_resp, can_read_conversations),
+        unwrap_v4_section(conversations_resp, can_read_conversations),
+        unwrap_v4_section(pending_resume_resp, can_read_conversations),
     );
 
-    let storage_ready = identity.is_some() && (exclusions.model_routing || routing_doc.is_some());
+    let any_section_failed = identity_section.failed
+        || ui_lang_section.failed
+        || auth_mode_section.failed
+        || server_cfg_section.failed
+        || routing_section.failed
+        || folders_section.failed
+        || conversations_section.failed
+        || pending_resume_section.failed;
+
+    let server_cfg = server_cfg_section.data;
+    let routing_doc = routing_section.data;
+    let identity = identity_section.data;
+    let ui_language = ui_lang_section.data;
+    let auth_mode = auth_mode_section.data;
+    let folder_list = folders_section.data;
+    let conv_catalog = conversations_section.data;
+    let conv_headers = conversations_section.headers;
+    let pending_resume = pending_resume_section.data;
+
+    let storage_ready = !any_section_failed
+        && identity.is_some()
+        && (!can_read_model_routing || routing_doc.is_some());
     let payload = json!({
         "ready": {
             "ok": storage_ready,
@@ -407,9 +494,10 @@ async fn handle_inner(
         "pendingResume": pending_resume,
     });
 
-    if server_cfg
-        .as_ref()
-        .is_some_and(server_config_contains_secret)
+    if any_section_failed
+        || server_cfg
+            .as_ref()
+            .is_some_and(server_config_contains_secret)
     {
         Some(v4_json_response_with_headers(
             method,
@@ -922,7 +1010,9 @@ mod tests {
         .unwrap();
         assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
 
-        // 2. Admin non-empty mt_provider.api_key -> private, no-store, no ETag, no gzip.
+        // 2. Legacy plaintext mt_provider.api_key in server_config.json is now
+        //    redacted out of serverConfig (`api_key: ""`, `has_api_key: true`),
+        //    so bootstrap never leaks it and preserves ETag caching.
         std::fs::write(
             routes.config_dir().join("server_config.json"),
             serde_json::to_vec(&json!({
@@ -936,40 +1026,47 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let secret_resp = handle(
+        let redacted_resp = handle(
             &routes,
             &Method::GET,
             BOOTSTRAP_PATH,
             None,
-            &gzip_headers,
+            &HeaderMap::new(),
             Some(&admin),
-            "req-mt-secret",
+            "req-mt-redacted",
             0,
         )
         .await
         .unwrap();
-        assert_eq!(secret_resp.status(), StatusCode::OK);
+        assert_eq!(redacted_resp.status(), StatusCode::OK);
         assert_eq!(
-            secret_resp
+            redacted_resp
                 .headers()
                 .get(http::header::CACHE_CONTROL)
                 .and_then(|v| v.to_str().ok()),
-            Some("private, no-store")
+            Some("private, no-cache")
         );
-        assert!(secret_resp.headers().get(http::header::ETAG).is_none());
-        assert!(secret_resp
-            .headers()
-            .get(http::header::CONTENT_ENCODING)
-            .is_none());
-        let secret_body: Value =
-            serde_json::from_slice(&secret_resp.into_body().collect().await.unwrap().to_bytes())
-                .unwrap();
+        assert!(redacted_resp.headers().get(http::header::ETAG).is_some());
+        let redacted_body: Value = serde_json::from_slice(
+            &redacted_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
         assert_eq!(
-            secret_body["data"]["serverConfig"]["mt_provider"]["api_key"],
-            "mt-bootstrap-secret"
+            redacted_body["data"]["serverConfig"]["mt_provider"]["api_key"],
+            ""
+        );
+        assert_eq!(
+            redacted_body["data"]["serverConfig"]["mt_provider"]["has_api_key"],
+            true
         );
 
-        // Non-admin does not receive mt_provider.api_key, so ETag caching remains intact.
+        // Non-admin does not receive server_config when lacking chat scope,
+        // and ETag caching remains intact.
         let member_resp = handle(
             &routes,
             &Method::GET,
@@ -1201,5 +1298,107 @@ mod tests {
                 "{candidate}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_gates_server_config_and_model_routing_by_scope_and_suppresses_cache_on_partial_failure(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(StubStore)).with_data_dir(tmp.path());
+
+        // `conversations`-only principal must NOT read `serverConfig` (`chat`) or `modelRouting` (`providers`).
+        let conv_only = AuthContext {
+            key_id: "sess-conv".into(),
+            name: "conv-only".into(),
+            scopes: BTreeSet::from(["conversations".into()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        let resp =
+            dispatch_bootstrap(&routes, None, &HeaderMap::new(), Some(&conv_only), "req-s1").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["data"]["ready"]["ok"], true);
+        assert!(body["data"]["serverConfig"].is_null());
+        assert!(body["data"]["modelRouting"].is_null());
+        assert!(body["data"]["conversations"]["items"].is_array());
+
+        // Adding `chat` unlocks `serverConfig` while keeping `modelRouting` gated.
+        let chat_only = AuthContext {
+            scopes: BTreeSet::from(["conversations".into(), "chat".into()]),
+            ..conv_only.clone()
+        };
+        let resp =
+            dispatch_bootstrap(&routes, None, &HeaderMap::new(), Some(&chat_only), "req-s2").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(body["data"]["serverConfig"].is_object());
+        assert!(body["data"]["modelRouting"].is_null());
+
+        // Transient failure in any requested section sets ready.ok=false and suppresses ETag caching.
+        struct FailingConversationsStore;
+        impl ApiStoragePort for FailingConversationsStore {
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                if operation == "conversation.list" {
+                    return Err(RouteStorageError::new(
+                        "database_timeout",
+                        "timed out",
+                        true,
+                        Some(500),
+                        None,
+                    ));
+                }
+                StubStore.query(operation, payload)
+            }
+            fn command(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+                command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                StubStore.command(operation, payload, command_id)
+            }
+        }
+        let degraded_routes =
+            NativeRoutes::with_store(Arc::new(FailingConversationsStore)).with_data_dir(tmp.path());
+        let admin = AuthContext {
+            scopes: BTreeSet::from(["admin".into()]),
+            ..conv_only
+        };
+        let degraded = dispatch_bootstrap(
+            &degraded_routes,
+            None,
+            &HeaderMap::new(),
+            Some(&admin),
+            "req-degraded",
+        )
+        .await;
+        assert_eq!(degraded.status(), StatusCode::OK);
+        assert!(
+            degraded.headers().get(http::header::ETAG).is_none(),
+            "partial transient failure must suppress ETag caching"
+        );
+        assert_eq!(
+            degraded
+                .headers()
+                .get(http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        let degraded_body: Value =
+            serde_json::from_slice(&degraded.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(degraded_body["data"]["ready"]["ok"], false);
+        assert_eq!(degraded_body["data"]["ready"]["status"], 503);
     }
 }

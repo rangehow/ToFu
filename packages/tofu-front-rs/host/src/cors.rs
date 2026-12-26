@@ -73,6 +73,44 @@ impl CorsPolicy {
         }
         None
     }
+
+    /// True when the policy selects per-origin CORS headers from an explicit
+    /// allowlist, requiring `Vary: Origin` on eligible responses even when a
+    /// particular request's `Origin` header is absent or not allowlisted.
+    pub fn has_explicit_origins(&self) -> bool {
+        !self.origins.is_empty()
+    }
+}
+
+fn sanitize_requested_headers(raw: &str) -> Vec<String> {
+    const MAX_REQUESTED_HEADERS: usize = 32;
+    const MAX_HEADER_NAME_BYTES: usize = 128;
+
+    let mut validated = Vec::new();
+    for entry in raw.split(',') {
+        let name = entry.trim();
+        if name.is_empty() || name.len() > MAX_HEADER_NAME_BYTES {
+            continue;
+        }
+        let Ok(parsed) = HeaderName::from_bytes(name.as_bytes()) else {
+            continue;
+        };
+        let canonical = parsed.as_str();
+        if DEFAULT_ALLOW_HEADERS
+            .split(',')
+            .any(|existing| existing.trim().eq_ignore_ascii_case(canonical))
+            || validated
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(canonical))
+        {
+            continue;
+        }
+        validated.push(canonical.to_owned());
+        if validated.len() >= MAX_REQUESTED_HEADERS {
+            break;
+        }
+    }
+    validated
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,35 +155,53 @@ pub fn preflight_response(
     let requested_headers = headers
         .get(ACCESS_CONTROL_REQUEST_HEADERS)
         .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .map(sanitize_requested_headers)
+        .unwrap_or_default();
 
-    let allow_headers = match requested_headers {
-        Some(req_hdrs) => format!("{DEFAULT_ALLOW_HEADERS}, {req_hdrs}"),
-        None => DEFAULT_ALLOW_HEADERS.to_owned(),
+    let allow_headers = if requested_headers.is_empty() {
+        DEFAULT_ALLOW_HEADERS.to_owned()
+    } else {
+        format!("{DEFAULT_ALLOW_HEADERS}, {}", requested_headers.join(", "))
     };
 
-    let mut builder = Response::builder()
-        .status(StatusCode::NO_CONTENT)
-        .header(ACCESS_CONTROL_ALLOW_ORIGIN, matched.allow_origin)
-        .header(ACCESS_CONTROL_ALLOW_METHODS, DEFAULT_ALLOW_METHODS)
-        .header(ACCESS_CONTROL_ALLOW_HEADERS, allow_headers)
-        .header(ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSE_HEADERS)
-        .header(ACCESS_CONTROL_MAX_AGE, "600")
-        .header(
-            VARY,
-            "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
-        );
-    if matched.allow_credentials {
-        builder = builder.header(ACCESS_CONTROL_ALLOW_CREDENTIALS, "true");
+    let mut response = Response::new(BoxBody::new(
+        Full::new(Bytes::new()).map_err(|never| match never {}),
+    ));
+    *response.status_mut() = StatusCode::NO_CONTENT;
+    let resp_headers = response.headers_mut();
+    if let Ok(origin_val) = HeaderValue::from_str(&matched.allow_origin) {
+        resp_headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin_val);
     }
-    Some(
-        builder
-            .body(BoxBody::new(
-                Full::new(Bytes::new()).map_err(|never| match never {}),
-            ))
-            .expect("valid CORS preflight response"),
-    )
+    resp_headers.insert(
+        ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static(DEFAULT_ALLOW_METHODS),
+    );
+    if let Ok(allow_hdr_val) = HeaderValue::from_str(&allow_headers) {
+        resp_headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, allow_hdr_val);
+    } else {
+        resp_headers.insert(
+            ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static(DEFAULT_ALLOW_HEADERS),
+        );
+    }
+    resp_headers.insert(
+        ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static(EXPOSE_HEADERS),
+    );
+    resp_headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+    resp_headers.insert(
+        VARY,
+        HeaderValue::from_static(
+            "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+        ),
+    );
+    if matched.allow_credentials {
+        resp_headers.insert(
+            ACCESS_CONTROL_ALLOW_CREDENTIALS,
+            HeaderValue::from_static("true"),
+        );
+    }
+    Some(response)
 }
 
 pub fn apply_cors_headers<B>(
@@ -173,23 +229,51 @@ pub fn apply_cors_headers<B>(
     response
 }
 
+/// Apply CORS response headers and guarantee `Vary: Origin` on eligible paths
+/// whenever an explicit origin allowlist is configured (even on allowlist
+/// misses or requests without an `Origin` header).
+pub fn apply_cors_headers_with_policy<B>(
+    mut response: Response<B>,
+    policy: Option<&CorsPolicy>,
+    path: &str,
+    matched: Option<&CorsMatch>,
+) -> Response<B> {
+    if matched.is_some() {
+        return apply_cors_headers(response, matched);
+    }
+    if policy.is_some_and(CorsPolicy::has_explicit_origins) && cors_eligible_path(path) {
+        append_vary(response.headers_mut(), ORIGIN);
+    }
+    response
+}
+
 fn append_vary(headers: &mut HeaderMap, header_name: HeaderName) {
     let target = header_name.as_str();
-    match headers.get(VARY).and_then(|v| v.to_str().ok()) {
-        Some(existing)
-            if existing
-                .split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case(target)) => {}
-        Some(existing) => {
-            if let Ok(val) = HeaderValue::from_str(&format!("{existing}, {target}")) {
-                headers.insert(VARY, val);
+    let mut merged: Vec<String> = Vec::new();
+    let mut has_target = false;
+    for value in headers.get_all(VARY) {
+        let Ok(raw) = value.to_str() else { continue };
+        for part in raw.split(',') {
+            let token = part.trim();
+            if token.is_empty() {
+                continue;
+            }
+            if token == "*" {
+                return;
+            }
+            if token.eq_ignore_ascii_case(target) {
+                has_target = true;
+            }
+            if !merged.iter().any(|item| item.eq_ignore_ascii_case(token)) {
+                merged.push(token.to_owned());
             }
         }
-        None => {
-            if let Ok(val) = HeaderValue::from_str(target) {
-                headers.insert(VARY, val);
-            }
-        }
+    }
+    if !has_target {
+        merged.push(target.to_owned());
+    }
+    if let Ok(val) = HeaderValue::from_str(&merged.join(", ")) {
+        headers.insert(VARY, val);
     }
 }
 
@@ -223,5 +307,54 @@ mod tests {
                 allow_credentials: false,
             })
         );
+    }
+
+    #[test]
+    fn explicit_allowlist_emits_merged_vary_origin_even_on_origin_miss() {
+        let policy = CorsPolicy::parse("https://app.example.com").unwrap();
+        let mut resp = Response::new(());
+        resp.headers_mut()
+            .append(VARY, HeaderValue::from_static("Accept-Encoding"));
+        resp.headers_mut()
+            .append(VARY, HeaderValue::from_static("Accept-Language"));
+        let resp = apply_cors_headers_with_policy(resp, Some(&policy), "/api/v4/meta", None);
+        let vary = resp.headers().get(VARY).unwrap().to_str().unwrap();
+        assert_eq!(vary, "Accept-Encoding, Accept-Language, origin");
+        assert!(resp.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+        // Wildcard-only policy does not add Vary: Origin on misses.
+        let wild = CorsPolicy::parse("*").unwrap();
+        let resp =
+            apply_cors_headers_with_policy(Response::new(()), Some(&wild), "/api/v4/meta", None);
+        assert!(resp.headers().get(VARY).is_none());
+    }
+
+    #[test]
+    fn preflight_validates_and_sanitizes_requested_headers() {
+        let policy = CorsPolicy::parse("https://app.example.com").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(ORIGIN, HeaderValue::from_static("https://app.example.com"));
+        headers.insert(
+            ACCESS_CONTROL_REQUEST_METHOD,
+            HeaderValue::from_static("POST"),
+        );
+        headers.insert(
+            ACCESS_CONTROL_REQUEST_HEADERS,
+            HeaderValue::from_static(
+                "X-Custom-Header, bad header!, Authorization, X-Custom-Header",
+            ),
+        );
+        let resp = preflight_response(Some(&policy), &Method::OPTIONS, "/api/v4/tasks", &headers)
+            .expect("preflight response");
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        let allowed = resp
+            .headers()
+            .get(ACCESS_CONTROL_ALLOW_HEADERS)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(allowed.contains("x-custom-header"));
+        assert!(!allowed.contains("bad header!"));
+        assert_eq!(allowed.matches("x-custom-header").count(), 1);
     }
 }

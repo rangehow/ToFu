@@ -20,12 +20,25 @@ const INTERNAL_ERROR: i32 = -32603;
 const INVALID_PARAMS: i32 = -32602;
 const TIMED_OUT: i32 = -32002;
 const RESPONSE_TOO_LARGE: i32 = -32003;
+const FORBIDDEN: i32 = -32004;
 const DOMAIN_ERROR: i32 = -32010;
 const CANCELLED: i32 = -32800;
 
 #[derive(Default)]
 pub(crate) struct ControlRpc {
     state: Arc<Mutex<Pending>>,
+    can_browse: bool,
+}
+
+impl ControlRpc {
+    /// Construct a per-socket control-RPC dispatcher bound to the authenticated
+    /// principal's backing HTTP route scopes (`project.browse` requires `chat`).
+    pub(crate) fn for_principal(principal: &crate::auth::AuthContext) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(Pending::default())),
+            can_browse: principal.has_scope("chat"),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -128,21 +141,16 @@ impl RpcLane for ControlRpc {
             return true;
         }
 
-        let key = id.to_string();
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closed {
+        if method != "project.browse" {
+            send(socket, id, error(id, METHOD_NOT_FOUND, "Method not found"));
             return true;
         }
-        if state.requests.contains_key(&key) {
+        if !self.can_browse {
             send(
                 socket,
                 id,
-                error(id, INVALID_REQUEST, "Duplicate request id"),
+                error(id, FORBIDDEN, "Forbidden: missing required 'chat' scope"),
             );
-            return true;
-        }
-        if method != "project.browse" {
-            send(socket, id, error(id, METHOD_NOT_FOUND, "Method not found"));
             return true;
         }
         let empty = Map::new();
@@ -165,9 +173,25 @@ impl RpcLane for ControlRpc {
                 return true;
             }
         };
+
+        let key = id.to_string();
         let (cancel, cancelled) = oneshot::channel();
-        state.requests.insert(key.clone(), Some(cancel));
-        drop(state);
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                return true;
+            }
+            if state.requests.contains_key(&key) {
+                drop(state);
+                send(
+                    socket,
+                    id,
+                    error(id, INVALID_REQUEST, "Duplicate request id"),
+                );
+                return true;
+            }
+            state.requests.insert(key.clone(), Some(cancel));
+        }
 
         let state = Arc::clone(&self.state);
         let socket = socket.clone();
@@ -177,15 +201,19 @@ impl RpcLane for ControlRpc {
         crate::spawn_task(async move {
             let (response, wait_for_worker) =
                 wait_for_browse(&id, &mut browse, cancelled, deadline).await;
-            {
+            let should_send = {
                 let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
                 state.requests.remove(&key);
-                if !state.closed {
-                    send(&socket, &id, response);
-                }
+                !state.closed
+            };
+            if should_send {
+                // Serialize and enqueue outside the state mutex so a large
+                // browse payload never blocks concurrent cancel/close frames.
+                send(&socket, &id, response);
             }
             if wait_for_worker {
-                // The client receipt is independent of physical filesystem cleanup.
+                // Reap any already-running blocking read_dir task in the
+                // background after releasing the client waiter.
                 let _ = browse.await;
             }
         });
@@ -273,5 +301,61 @@ mod tests {
 
         release.send(()).unwrap();
         assert_eq!(running.await.unwrap().unwrap(), json!({"entered": true}));
+    }
+
+    #[tokio::test]
+    async fn project_browse_requires_chat_scope_and_fails_closed_by_default() {
+        use crate::auth::AuthContext;
+        use crate::push::client::{Outgoing, PushClient};
+        use std::collections::BTreeSet;
+
+        let make_principal = |scopes: &[&str]| AuthContext {
+            key_id: "k".into(),
+            name: "u".into(),
+            scopes: scopes
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<BTreeSet<_>>(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": "b1",
+            "method": "project.browse",
+            "params": {"path": tmp.path().to_string_lossy(), "showHidden": false}
+        });
+
+        for rpc in [
+            ControlRpc::default(),
+            ControlRpc::for_principal(&make_principal(&["conversations"])),
+        ] {
+            let client = Arc::new(PushClient::new("1".into(), "r".into(), 64));
+            let handle = SocketHandle::new(1, Arc::clone(&client));
+            assert!(rpc.receive(&handle, &req));
+            let Outgoing::Text(raw) = client.try_next().expect("forbidden reply") else {
+                panic!("expected text frame");
+            };
+            let reply: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(reply["id"], "b1");
+            assert_eq!(reply["error"]["code"], FORBIDDEN);
+        }
+
+        // Principal with `chat` scope is admitted and receives browse results.
+        let chat_rpc = ControlRpc::for_principal(&make_principal(&["conversations", "chat"]));
+        let client = Arc::new(PushClient::new("1".into(), "r".into(), 64));
+        let handle = SocketHandle::new(2, Arc::clone(&client));
+        assert!(chat_rpc.receive(&handle, &req));
+        let Outgoing::Text(raw) = client.next().await else {
+            panic!("expected browse result frame");
+        };
+        let reply: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(reply["id"], "b1");
+        assert_eq!(reply["result"]["ok"], true);
     }
 }

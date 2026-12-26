@@ -381,7 +381,7 @@ fn native_message_ingress_keeps_reasoning_metadata() {
 }
 
 #[test]
-fn native_start_body_parses_roles_tool_calls_and_context() {
+fn native_start_body_parses_roles_tool_calls_and_sanitizes_context() {
     let request = to_start_request(
         7,
         &json!({
@@ -391,7 +391,7 @@ fn native_start_body_parses_roles_tool_calls_and_context() {
             "turnId": "turn",
             "attemptId": "attempt",
             "model": "model",
-            "provider": {"baseUrl": "http://127.0.0.1:9/v1"},
+            "provider": {"protocol": "openai", "maxTokens": 2048},
             "messages": [
                 {"role": "system", "content": "rules"},
                 {"role": "user", "content": "go"},
@@ -407,10 +407,47 @@ fn native_start_body_parses_roles_tool_calls_and_context() {
     assert_eq!(request.messages.len(), 4);
     assert_eq!(request.messages[2].tool_calls[0].arguments, "{\"a\":1}");
     assert_eq!(request.messages[3].tool_call_id.as_deref(), Some("c1"));
+    assert_eq!(request.context["provider"]["protocol"], "openai");
+    assert_eq!(request.context["provider"]["maxTokens"], 2048);
+    assert!(request.context.get("messages").is_none());
     assert_eq!(
-        request.context["provider"]["baseUrl"],
-        "http://127.0.0.1:9/v1"
+        request.auto_turn_retry_max,
+        tofu_core_rs::engine::fallback::AUTO_TURN_RETRY_MAX
     );
+
+    // Privileged internal fields and SSRF provider overrides must be rejected.
+    for forbidden in [
+        json!({"sessionRole": "global_router_l0"}),
+        json!({"dagNodeId": "node-1"}),
+        json!({"dagRevision": 1}),
+        json!({"dagSpawnAttempt": "att-1"}),
+        json!({"writeScopes": ["src"]}),
+        json!({"_delegatedWorkerScope": {"root": "/"}}),
+        json!({"workerClaim": "x"}),
+        json!({"_conversationExecutionIdentity": {}}),
+        json!({"_workingFactsScope": {}}),
+        json!({"provider": {"baseUrl": "http://169.254.169.254/latest"}}),
+        json!({"provider": {"apiKey": "sk-spoof"}}),
+    ] {
+        let mut payload = json!({
+            "kind": "native-turn",
+            "taskId": "task",
+            "conversationId": "conv",
+            "turnId": "turn",
+            "attemptId": "attempt",
+            "model": "model",
+            "prompt": "hi"
+        });
+        for (k, v) in forbidden.as_object().unwrap() {
+            payload[k] = v.clone();
+        }
+        let err = to_start_request(7, &payload).unwrap_err();
+        assert_eq!(
+            err.status,
+            StatusCode::BAD_REQUEST,
+            "{forbidden} must fail 400"
+        );
+    }
 }
 #[tokio::test]
 async fn paper_build_route_retains_receipt_through_resident_control_and_tofudb() {

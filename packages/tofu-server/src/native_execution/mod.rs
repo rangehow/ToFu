@@ -51,7 +51,7 @@ mod mcp_and_workers;
 mod paper_build;
 mod personal_timer;
 mod resident_control;
-mod start_request;
+pub(crate) mod start_request;
 mod task_abort_snapshot;
 mod task_control;
 mod task_port;

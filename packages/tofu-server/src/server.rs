@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-use crate::composition::{compose, BootReport};
+use crate::composition::{compose, compose_with_local_kernel, BootReport};
 use crate::config::ServerConfig;
 use crate::instance_lock::InstanceLock;
 use crate::lifecycle::LifecycleState;
@@ -63,18 +63,35 @@ pub(crate) fn shutdown_budget() -> Duration {
 
 /// Compose and serve until SIGINT/SIGTERM.
 pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), ServerError> {
+    run_serve_with_local_kernel(config, logger, None).await
+}
+
+/// Compose and serve until SIGINT/SIGTERM, optionally honoring the Android /
+/// embedded `TOFU_LOCAL_KERNEL=1` launch contract when `local_kernel_secret`
+/// is supplied (loopback-only Host fence, direct private admin credential with
+/// no random token minting, startup logs on stderr only, and a single JSON
+/// listening record on stdout once bound).
+pub async fn run_serve_with_local_kernel(
+    config: ServerConfig,
+    logger: Arc<Logger>,
+    local_kernel_secret: Option<String>,
+) -> Result<(), ServerError> {
+    let is_local_kernel = local_kernel_secret.is_some();
+    if is_local_kernel {
+        crate::local_kernel::validate_loopback_listen(config.listen)?;
+    }
     // The launcher contract: one serving process per data root, named in the
     // same `.server.lock` the manager, stop script and legacy entrypoint read.
     let instance_lock = InstanceLock::acquire(&config.data_dir)?;
-    let mut composition =
-        compose(config)?.with_log_file(logger.file_path().map(|path| path.to_path_buf()));
+    let mut composition = compose_with_local_kernel(config, local_kernel_secret.as_deref())?
+        .with_log_file(logger.file_path().map(|path| path.to_path_buf()));
     let (error_log, error_rx) = crate::logging::request_error_log(Arc::clone(&logger));
     composition.attach_request_error_log(error_log)?;
-    tokio::spawn(error_rx);
+    let error_log_task = tokio::spawn(error_rx);
     let listener = TcpListener::bind(composition.listen)
         .await
         .map_err(ServerError::Bind)?;
-    let _integration = crate::integration_service::IntegrationService::from_environment(
+    let integration_service = crate::integration_service::IntegrationService::from_environment(
         &composition,
         Arc::clone(&logger),
     )?;
@@ -92,6 +109,9 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     let local = listener.local_addr().map_err(ServerError::Bind)?;
     let mut composition = composition;
     composition.listen = local;
+    if let Some(authority) = &composition.local_kernel_authority {
+        let _ = authority.set(format!("127.0.0.1:{}", local.port()));
+    }
     if let Some(supervisor) = composition.native_routes.remote_access_supervisor() {
         supervisor.set_local_port(local.port());
     }
@@ -109,9 +129,17 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
         tokio::spawn(
             async move { tofu_front_host::serve(listener, host_for_serve, shutdown_rx).await },
         );
-    println!("tofu-server listening on http://{local}");
-    use std::io::Write as _;
-    let _ = std::io::stdout().flush();
+    {
+        use std::io::Write as _;
+        if is_local_kernel {
+            let record =
+                crate::local_kernel::format_listening_record(local.port(), std::process::id());
+            println!("{record}");
+        } else {
+            println!("tofu-server listening on http://{local}");
+        }
+        let _ = std::io::stdout().flush();
+    }
     logger.info(
         "server.listening",
         &[("address", format!("http://{local}"))],
@@ -140,37 +168,79 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
         } else {
             None
         };
-    let channel_supervisor = Arc::new(tofu_front_host::routes::channels::supervisor::start(
-        Arc::clone(&composition.native_routes),
-    ));
-    if boot_signal.is_none() {
-        let (admin_key_result, _) = tokio::join!(
-            composition.host.bootstrap_personal_admin_key(),
-            recover_orphaned_turns_on_boot(
+    let channel_supervisor = if boot_signal.is_none() {
+        Some(Arc::new(
+            tofu_front_host::routes::channels::supervisor::start(Arc::clone(
                 &composition.native_routes,
-                composition.storage_owner_id,
-                &logger,
-            ),
-        );
-        match admin_key_result {
-            Ok(Some(token)) => {
-                let url = local_login_url(local, &token);
-                println!("\u{1f511} Personal admin key minted (first boot)");
-                println!("   Token: {token}");
-                println!("   Open : {url}");
-                logger.info(
-                    "server.bootstrap.personal_admin_key",
-                    &[
-                        ("minted", "true".to_owned()),
-                        ("tokenFile", "data/config/.first_run_token".to_owned()),
-                    ],
-                );
+            )),
+        ))
+    } else {
+        None
+    };
+    if boot_signal.is_none() {
+        if let Some(secret) = local_kernel_secret.as_deref() {
+            let (install_result, _) = tokio::join!(
+                async {
+                    if composition.storage_mode == crate::storage::StorageMode::NativeClient {
+                        if let Some(client) = composition.storage_client() {
+                            let secret = secret.to_owned();
+                            let owner = composition.storage_owner_id;
+                            return tokio::task::spawn_blocking(move || {
+                                crate::local_kernel::persist_install_secret_if_owner_empty(
+                                    &client, &secret, owner,
+                                )
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("join error: {e}")));
+                        }
+                    }
+                    Ok(false)
+                },
+                recover_orphaned_turns_on_boot(
+                    &composition.native_routes,
+                    composition.storage_owner_id,
+                    &logger,
+                ),
+            );
+            match install_result {
+                Ok(installed) => logger.info(
+                    "server.local_kernel.admin_key",
+                    &[("persisted", installed.to_string())],
+                ),
+                Err(error) => logger.warn(
+                    "server.local_kernel.admin_key",
+                    &[("persisted", "false".to_owned()), ("error", error)],
+                ),
             }
-            Ok(None) => {}
-            Err(error) => logger.warn(
-                "server.bootstrap.personal_admin_key",
-                &[("minted", "false".to_owned()), ("error", error)],
-            ),
+        } else {
+            let (admin_key_result, _) = tokio::join!(
+                composition.host.bootstrap_personal_admin_key(),
+                recover_orphaned_turns_on_boot(
+                    &composition.native_routes,
+                    composition.storage_owner_id,
+                    &logger,
+                ),
+            );
+            match admin_key_result {
+                Ok(Some(token)) => {
+                    let url = local_login_url(local, &token);
+                    println!("\u{1f511} Personal admin key minted (first boot)");
+                    println!("   Token: {token}");
+                    println!("   Open : {url}");
+                    logger.info(
+                        "server.bootstrap.personal_admin_key",
+                        &[
+                            ("minted", "true".to_owned()),
+                            ("tokenFile", "data/config/.first_run_token".to_owned()),
+                        ],
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => logger.warn(
+                    "server.bootstrap.personal_admin_key",
+                    &[("minted", "false".to_owned()), ("error", error)],
+                ),
+            }
         }
         composition.lifecycle.transition(LifecycleState::Ready);
     }
@@ -220,9 +290,10 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     let stopping_billing_reaper = Arc::clone(&stop_billing_reaper);
     #[cfg(unix)]
     let stopping_knowledge = Arc::clone(&stop_knowledge);
-    let signal_channels = Arc::clone(&channel_supervisor);
+    let signal_channels = channel_supervisor.clone();
     let signal_remote_access = composition.native_routes.remote_access_supervisor();
     let signal_execution = Arc::clone(&composition.execution);
+    let signal_storage_fence = Arc::clone(&composition.storage_fence);
     let signal_started = Arc::clone(&shutdown_started);
     let signal_logger = Arc::clone(&logger);
     let signal_task = tokio::spawn(async move {
@@ -242,10 +313,13 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
         stopping_billing_reaper.cancel();
         #[cfg(unix)]
         stopping_knowledge.cancel();
-        signal_channels.begin_stop();
+        if let Some(channels) = &signal_channels {
+            channels.begin_stop();
+        }
         if let Some(supervisor) = &signal_remote_access {
             supervisor.begin_stop();
         }
+        signal_storage_fence.begin_drain("server_shutdown");
         signal_execution.begin_shutdown();
         // Record the outer start instant immediately after `begin_shutdown` so
         // `hard_deadline` is never earlier than the execution host's recorded
@@ -255,14 +329,26 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
         let _ = shutdown_tx.send(());
     });
 
+    // If a shutdown signal already arrived during `await_storage_ready`, do not
+    // spawn background workers at all; drain `http_serve` and exit cleanly.
+    let storage_recovery_monitor = if boot_signal.is_none() {
+        composition.integration_storage().map(|client| {
+            composition.storage_fence.spawn_recovery_monitor(move || {
+                client.health(Some(Duration::from_millis(1500)))["ready"] == true
+            })
+        })
+    } else {
+        None
+    };
+
     // Run foreground orphan sweep off the critical listener accept path so
     // filesystem traversal / process-quiescence checks never stall boot accept.
     // `sweep_orphaned_foreground_commands` skips records owned by `my_pid` or
     // any live parent process, so running concurrently with `serve` is safe.
-    let foreground_orphan_sweep = {
+    let foreground_orphan_sweep = if boot_signal.is_none() {
         let data_dir = composition.data_dir.clone();
         let logger = Arc::clone(&logger);
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             match tokio::task::spawn_blocking(move || {
                 tofu_core_rs::engine::tools::command::sweep_orphaned_foreground_commands(&data_dir)
             })
@@ -282,74 +368,96 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
                     );
                 }
             }
-        })
+        }))
+    } else {
+        None
     };
 
     let composition = Arc::new(composition);
-    let timer_recovery = {
+    let timer_recovery = if boot_signal.is_none() {
         let composition = Arc::clone(&composition);
         let logger = Arc::clone(&logger);
         let stopping = Arc::clone(&stop_timer_recovery);
-        tokio::spawn(async move { composition.run_timer_schedule(&logger, stopping).await })
+        Some(tokio::spawn(async move {
+            composition.run_timer_schedule(&logger, stopping).await
+        }))
+    } else {
+        None
     };
-    let billing_reaper = {
+    let billing_reaper = if boot_signal.is_none() {
         let composition = Arc::clone(&composition);
         let logger = Arc::clone(&logger);
         let stopping = Arc::clone(&stop_billing_reaper);
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             composition
                 .run_billing_reserve_reaper(&logger, stopping)
                 .await
-        })
+        }))
+    } else {
+        None
     };
-    let dispatch_sweeper = composition.storage_owner_id.map(|primary_owner| {
-        let routes = Arc::clone(&composition.native_routes);
-        let owner_routes = Arc::clone(&composition.native_routes);
-        let uses_sql_sidecar = composition.uses_sql_sidecar();
-        tofu_front_host::project_dispatch_service::spawn_multi_owner_sweeper(routes, move || {
-            let owner_routes = Arc::clone(&owner_routes);
-            async move {
-                crate::composition::enumerate_active_owners(
-                    &owner_routes,
-                    Some(primary_owner),
-                    uses_sql_sidecar,
-                )
-                .await
-                .into_iter()
-                .filter_map(|id| i64::try_from(id).ok())
-                .collect()
-            }
+    let dispatch_sweeper = if boot_signal.is_none() {
+        composition.storage_owner_id.map(|primary_owner| {
+            let routes = Arc::clone(&composition.native_routes);
+            let owner_routes = Arc::clone(&composition.native_routes);
+            let uses_sql_sidecar = composition.uses_sql_sidecar();
+            tofu_front_host::project_dispatch_service::spawn_multi_owner_sweeper(
+                routes,
+                move || {
+                    let owner_routes = Arc::clone(&owner_routes);
+                    async move {
+                        crate::composition::enumerate_active_owners(
+                            &owner_routes,
+                            Some(primary_owner),
+                            uses_sql_sidecar,
+                        )
+                        .await
+                        .into_iter()
+                        .filter_map(|id| i64::try_from(id).ok())
+                        .collect()
+                    }
+                },
+            )
         })
-    });
-    let colab_grabber = composition.storage_owner_id.map(|primary_owner| {
-        let routes = Arc::clone(&composition.native_routes);
-        let owner_routes = Arc::clone(&composition.native_routes);
-        let uses_sql_sidecar = composition.uses_sql_sidecar();
-        tofu_front_host::routes::colab::spawn_colab_grabber(routes, move || {
-            let owner_routes = Arc::clone(&owner_routes);
-            async move {
-                crate::composition::enumerate_active_owners(
-                    &owner_routes,
-                    Some(primary_owner),
-                    uses_sql_sidecar,
-                )
-                .await
-                .into_iter()
-                .filter_map(|id| i64::try_from(id).ok())
-                .collect()
-            }
+    } else {
+        None
+    };
+    let colab_grabber = if boot_signal.is_none() {
+        composition.storage_owner_id.map(|primary_owner| {
+            let routes = Arc::clone(&composition.native_routes);
+            let owner_routes = Arc::clone(&composition.native_routes);
+            let uses_sql_sidecar = composition.uses_sql_sidecar();
+            tofu_front_host::routes::colab::spawn_colab_grabber(routes, move || {
+                let owner_routes = Arc::clone(&owner_routes);
+                async move {
+                    crate::composition::enumerate_active_owners(
+                        &owner_routes,
+                        Some(primary_owner),
+                        uses_sql_sidecar,
+                    )
+                    .await
+                    .into_iter()
+                    .filter_map(|id| i64::try_from(id).ok())
+                    .collect()
+                }
+            })
         })
-    });
-    let _colab_grabber = colab_grabber;
+    } else {
+        None
+    };
     #[cfg(unix)]
-    let knowledge_worker = composition.knowledge_enrichment.as_ref().map(|_| {
-        let composition = Arc::clone(&composition);
-        let stopping = Arc::clone(&stop_knowledge);
-        let logger = Arc::clone(&logger);
-        tokio::spawn(async move {
-            composition.run_knowledge_enrichment(stopping, logger).await;
+    let knowledge_worker = if boot_signal.is_none() {
+        composition.knowledge_enrichment.as_ref().map(|_| {
+            let composition = Arc::clone(&composition);
+            let stopping = Arc::clone(&stop_knowledge);
+            let logger = Arc::clone(&logger);
+            tokio::spawn(async move {
+                composition.run_knowledge_enrichment(stopping, logger).await;
+            })
         })
-    });
+    } else {
+        None
+    };
     let served = match http_serve.await {
         Ok(result) => result,
         Err(error) => Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>),
@@ -359,10 +467,13 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     stop_billing_reaper.cancel();
     #[cfg(unix)]
     stop_knowledge.cancel();
-    channel_supervisor.begin_stop();
+    if let Some(channels) = &channel_supervisor {
+        channels.begin_stop();
+    }
     if let Some(supervisor) = composition.native_routes.remote_access_supervisor() {
         supervisor.begin_stop();
     }
+    composition.storage_fence.begin_drain("server_shutdown");
     let (started_at, budget) = match shutdown_started.get().copied() {
         Some(pair) => pair,
         None => {
@@ -393,15 +504,17 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     if let Some(sweeper) = &dispatch_sweeper {
         sweeper.abort();
     }
+    if let Some(grabber) = &colab_grabber {
+        grabber.abort();
+    }
     #[cfg(not(unix))]
     let knowledge_worker: Option<tokio::task::JoinHandle<()>> = None;
-    let channel_stop = {
-        let supervisor = Arc::clone(&channel_supervisor);
+    let channel_stop = channel_supervisor.map(|supervisor| {
         tokio::spawn(async move {
             supervisor.stop().await;
             true
         })
-    };
+    });
     let remote_access_stop =
         composition
             .native_routes
@@ -409,6 +522,10 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
             .map(|supervisor| {
                 tokio::spawn(async move { supervisor.stop_until(hard_deadline).await.is_some() })
             });
+    let integration_stop = integration_service.map(|mut service| {
+        service.begin_stop();
+        tokio::task::spawn_blocking(move || service.stop_until(hard_deadline_std))
+    });
     let execution_stop = {
         let execution = Arc::clone(&composition.execution);
         tokio::task::spawn_blocking(move || {
@@ -420,22 +537,27 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     // None of the remaining post-serve subsystems require `execution` to stay
     // un-drained once `serve` has returned and `begin_shutdown()` has refused
     // new starts, and `composition` (owning `native_routes` and storage) stays
-    // alive until after all 8 concurrent stages finish or hit `hard_deadline`.
+    // alive until after all concurrent stages finish or hit `hard_deadline`.
     let timed_out_stages = drain_post_serve_stages(
         &logger,
         hard_deadline,
         PostServeShutdownStages {
-            foreground_orphan_sweep: Some(foreground_orphan_sweep),
-            timer_recovery: Some(timer_recovery),
-            billing_reaper: Some(billing_reaper),
+            foreground_orphan_sweep,
+            timer_recovery,
+            billing_reaper,
             knowledge_worker,
             dispatch_sweeper,
-            channel_supervisor: Some(channel_stop),
+            colab_grabber,
+            storage_recovery_monitor,
+            channel_supervisor: channel_stop,
             remote_access_supervisor: remote_access_stop,
+            integration_service: integration_stop,
             execution: Some(execution_stop),
         },
     )
     .await;
+    error_log_task.abort();
+    let _ = error_log_task.await;
     composition.lifecycle.transition(LifecycleState::Stopped);
     emit_server_stopped(&logger, composition.lifecycle.state(), &timed_out_stages);
     served.map_err(|error| ServerError::Serve(error.to_string()))
@@ -615,7 +737,19 @@ async fn await_unit_stage(
     let mut handle = handle?;
     let started = tokio::time::Instant::now();
     let timed_out = match tokio::time::timeout_at(deadline, &mut handle).await {
-        Ok(_) => false,
+        Ok(Ok(())) => false,
+        Ok(Err(join_err)) => {
+            if join_err.is_panic() {
+                logger.warn(
+                    "server.shutdown.stage.panic",
+                    &[
+                        ("stage", stage.to_owned()),
+                        ("detail", join_err.to_string()),
+                    ],
+                );
+            }
+            false
+        }
         Err(_) => {
             handle.abort();
             true
@@ -642,7 +776,20 @@ async fn await_bool_stage(
     let started = tokio::time::Instant::now();
     let timed_out = match tokio::time::timeout_at(deadline, &mut handle).await {
         Ok(Ok(completed)) => !completed,
-        Ok(Err(_)) => false,
+        Ok(Err(join_err)) => {
+            if join_err.is_panic() {
+                logger.warn(
+                    "server.shutdown.stage.panic",
+                    &[
+                        ("stage", stage.to_owned()),
+                        ("detail", join_err.to_string()),
+                    ],
+                );
+                true
+            } else {
+                false
+            }
+        }
         Err(_) => {
             handle.abort();
             true
@@ -666,8 +813,11 @@ struct PostServeShutdownStages {
     billing_reaper: Option<tokio::task::JoinHandle<()>>,
     knowledge_worker: Option<tokio::task::JoinHandle<()>>,
     dispatch_sweeper: Option<tokio::task::JoinHandle<()>>,
+    colab_grabber: Option<tokio::task::JoinHandle<()>>,
+    storage_recovery_monitor: Option<tokio::task::JoinHandle<()>>,
     channel_supervisor: Option<tokio::task::JoinHandle<bool>>,
     remote_access_supervisor: Option<tokio::task::JoinHandle<bool>>,
+    integration_service: Option<tokio::task::JoinHandle<bool>>,
     execution: Option<tokio::task::JoinHandle<bool>>,
 }
 
@@ -676,7 +826,19 @@ async fn drain_post_serve_stages(
     deadline: tokio::time::Instant,
     stages: PostServeShutdownStages,
 ) -> Vec<&'static str> {
-    let (fg, timer, billing, knowledge, dispatch, channels, remote_access, execution) = tokio::join!(
+    let (
+        fg,
+        timer,
+        billing,
+        knowledge,
+        dispatch,
+        colab,
+        storage_monitor,
+        channels,
+        remote_access,
+        integration,
+        execution,
+    ) = tokio::join!(
         await_unit_stage(
             logger,
             "foreground_orphan_sweep",
@@ -697,6 +859,13 @@ async fn drain_post_serve_stages(
             stages.dispatch_sweeper,
             deadline,
         ),
+        await_unit_stage(logger, "colab_grabber", stages.colab_grabber, deadline),
+        await_unit_stage(
+            logger,
+            "storage_recovery_monitor",
+            stages.storage_recovery_monitor,
+            deadline,
+        ),
         await_bool_stage(
             logger,
             "channel_supervisor",
@@ -709,6 +878,12 @@ async fn drain_post_serve_stages(
             stages.remote_access_supervisor,
             deadline,
         ),
+        await_bool_stage(
+            logger,
+            "integration_service",
+            stages.integration_service,
+            deadline,
+        ),
         await_bool_stage(logger, "execution", stages.execution, deadline),
     );
     [
@@ -717,8 +892,11 @@ async fn drain_post_serve_stages(
         billing,
         knowledge,
         dispatch,
+        colab,
+        storage_monitor,
         channels,
         remote_access,
+        integration,
         execution,
     ]
     .into_iter()

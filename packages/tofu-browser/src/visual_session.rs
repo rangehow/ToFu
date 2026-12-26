@@ -21,8 +21,8 @@ use std::{
 };
 
 use crate::pdf_print::{
-    isolated_command, pdf_print, protocol_error, PdfPrint, PRINT_TIMEOUT, SLIDE_MAX_DEVICE_PIXELS,
-    SLIDE_MAX_EDGE, SLIDE_MAX_PNG_BYTES,
+    isolated_command, pdf_print, protocol_error, validate_viewport_bounds, PdfPrint, PRINT_TIMEOUT,
+    SLIDE_MAX_PNG_BYTES,
 };
 
 /// Exact PDF print geometry passed to CDP `Page.printToPDF`.
@@ -94,25 +94,8 @@ const SETTLE_EXPRESSION: &str = r#"(async () => {
 })()"#;
 
 fn validate_request(req: &VisualPageRequest) -> io::Result<f64> {
-    let scale = if req.capture_scale.is_finite() && req.capture_scale > 0.0 {
-        req.capture_scale
-    } else {
-        1.0
-    };
-    let dw = (f64::from(req.viewport_width) * scale).ceil() as u64;
-    let dh = (f64::from(req.viewport_height) * scale).ceil() as u64;
-    if !(1..=SLIDE_MAX_EDGE).contains(&req.viewport_width)
-        || !(1..=SLIDE_MAX_EDGE).contains(&req.viewport_height)
-        || dw * dh > SLIDE_MAX_DEVICE_PIXELS
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "visual viewport {}x{} (scale {scale}) exceeds safe bounds",
-                req.viewport_width, req.viewport_height
-            ),
-        ));
-    }
+    let scale =
+        validate_viewport_bounds(req.viewport_width, req.viewport_height, req.capture_scale)?;
     if let Some(pdf) = &req.print_pdf {
         if !pdf.paper_width_in.is_finite()
             || !pdf.paper_height_in.is_finite()
@@ -326,6 +309,35 @@ mod tests {
             capture_png: false,
         };
         assert!(validate_request(&bad_pdf).is_err());
+
+        for bad_scale in [
+            f64::MAX,
+            1e30,
+            1e15,
+            3001.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            0.0,
+            -1.0,
+        ] {
+            let huge = VisualPageRequest {
+                html: "<p>hi</p>".into(),
+                viewport_width: 200,
+                viewport_height: 100,
+                capture_scale: bad_scale,
+                omit_background: false,
+                eval_probes: Vec::new(),
+                print_pdf: None,
+                capture_png: false,
+            };
+            let err = validate_request(&huge).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "bad_scale={bad_scale:?}"
+            );
+        }
     }
 
     #[test]

@@ -1696,24 +1696,23 @@ fn try_resume_failed_turn_in_place(
     client: &StorageV2Client,
     owner: u64,
     conv_id: &str,
-    target_doc: &Value,
     cfg: &Map<String, Value>,
     cmd_id: &str,
 ) -> Option<Value> {
-    let last_msg = target_doc
-        .get("messages")
-        .and_then(Value::as_array)
-        .and_then(|msgs| msgs.last())?;
-    let actor = last_msg
-        .get("_turnActor")
-        .or_else(|| last_msg.get("role"))
+    let (turns, _) = read_conversation_tail_turns(client, owner, conv_id, 1);
+    let last_turn = turns.last()?;
+    let actor = last_turn
+        .get("actor")
+        .or_else(|| last_turn.pointer("/projection/role"))
+        .or_else(|| last_turn.get("role"))
         .and_then(Value::as_str)?;
-    let status = last_msg.get("_turnStatus").and_then(Value::as_str)?;
+    let status = last_turn.get("status").and_then(Value::as_str)?;
     if actor != "assistant" || !matches!(status, "failed" | "interrupted") {
         return None;
     }
-    let turn_id = last_msg
-        .get("_turnId")
+    let turn_id = last_turn
+        .get("turnId")
+        .or_else(|| last_turn.get("id"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
@@ -2053,7 +2052,6 @@ pub(super) fn tool_conversation_intervene(cc: &CoordinationContext<'_>, args: &V
                         cc.storage.client,
                         owner,
                         target_conv_id,
-                        &target_doc,
                         &cfg,
                         &cmd_id,
                     )
@@ -3490,14 +3488,11 @@ mod resume_selection_tests {
         });
         assert_eq!(select_in_place_resume_operation(&guidance_turn), None);
 
-        let completed_turn = json!({
-            "status": "completed",
-            "settlement": {
-                "resumeOptions": [
-                    {"operation": "checkpoint_resume", "anchor": {"type": "tool_checkpoint", "keptToolRounds": 5}}
-                ]
-            }
-        });
+        let completed_turn = json!({"status": "completed", "settlement": {"resumeOptions": [{"operation": "checkpoint_resume", "anchor": {"type": "tool_checkpoint", "keptToolRounds": 5}}]}});
         assert_eq!(select_in_place_resume_operation(&completed_turn), None);
     }
 }
+
+#[cfg(test)]
+#[path = "conversation_supervision_w3a_tests.rs"]
+mod w3a_tests;

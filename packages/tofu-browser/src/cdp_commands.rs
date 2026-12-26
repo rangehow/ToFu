@@ -21,6 +21,15 @@ use crate::cdp_backend::{
 use crate::cdp_pipe::{CancelSignal, CdpError, CdpPipeClient};
 use crate::url_util::normalize_domain;
 
+#[path = "cdp_commands_helpers.rs"]
+mod helpers;
+
+use self::helpers::{
+    apply_frame_offset, checked_history_target_index, compile_check_script,
+    confine_local_upload_paths, dispatch_key_chord, merge_batch_step_params, redact_cdp_cookie,
+    resolve_eval_context_id, resolve_frame_viewport_offset,
+};
+
 const DEFAULT_VIEWPORT_WIDTH: u32 = 1280;
 const DEFAULT_VIEWPORT_HEIGHT: u32 = 800;
 
@@ -90,6 +99,7 @@ struct TabHandle {
     url: String,
     document_id: String,
     frame_id: i64,
+    ancestor_cdp_frame_ids: Vec<String>,
     execution_context_id: Option<i64>,
     page_summary: Value,
 }
@@ -181,6 +191,27 @@ fn resolve_tab(
             ));
         }
     }
+    let mut ancestor_cdp_frame_ids = Vec::new();
+    if frame_id != 0 {
+        let mut seen = BTreeSet::new();
+        let mut cursor = tab
+            .frames
+            .get(&frame_id)
+            .map(|fr| fr.cdp_frame_id.clone())
+            .unwrap_or_default();
+        while !cursor.is_empty() && cursor != tab.main_frame_id && seen.insert(cursor.clone()) {
+            ancestor_cdp_frame_ids.push(cursor.clone());
+            let parent = tab
+                .cdp_to_numeric_frame
+                .get(&cursor)
+                .and_then(|nid| tab.frames.get(nid))
+                .and_then(|fr| fr.parent_cdp_frame_id.clone());
+            match parent {
+                Some(p) if !p.is_empty() => cursor = p,
+                _ => break,
+            }
+        }
+    }
     Ok(TabHandle {
         client,
         tab_id,
@@ -189,6 +220,7 @@ fn resolve_tab(
         url: tab.url.clone(),
         document_id: doc_id,
         frame_id,
+        ancestor_cdp_frame_ids,
         execution_context_id: exec_ctx,
         page_summary: tab.page_summary(),
     })
@@ -201,15 +233,14 @@ fn eval_in_handle(
     deadline: Instant,
     cancel: &CancelSignal,
 ) -> Result<Value, CdpError> {
+    let ctx_id = resolve_eval_context_id(handle.frame_id, handle.execution_context_id)?;
     let mut args = json!({
         "expression": expression,
         "returnByValue": true,
         "awaitPromise": await_promise,
     });
-    if handle.frame_id != 0 {
-        if let Some(ctx_id) = handle.execution_context_id {
-            args["contextId"] = json!(ctx_id);
-        }
+    if let Some(cid) = ctx_id {
+        args["contextId"] = json!(cid);
     }
     handle.client.call(
         Some(&handle.session_id),
@@ -261,7 +292,7 @@ fn refresh_tab_metadata(
     };
 
     if let Some(root) = tree.get("frameTree") {
-        sync_frame_tree(tab, root, true);
+        sync_frame_tree(tab, root, true, None);
     }
     if let Some(val) = eval_val {
         if let Some(u) = val["url"].as_str().filter(|s| !s.is_empty()) {
@@ -280,18 +311,28 @@ fn refresh_tab_metadata(
     Ok(tab.page_summary())
 }
 
-fn sync_frame_tree(tab: &mut TabRecord, node: &Value, is_root: bool) {
+fn sync_frame_tree(
+    tab: &mut TabRecord,
+    node: &Value,
+    is_root: bool,
+    parent_cdp_frame_id: Option<&str>,
+) {
     let frame = &node["frame"];
     let fid = frame["id"].as_str().unwrap_or("");
+    let parent_id = frame["parentId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or(parent_cdp_frame_id);
     let url = frame["url"].as_str().unwrap_or("");
     let loader_id = frame["loaderId"].as_str();
-    tab.ensure_frame_mapping(fid, is_root, url, loader_id);
+    tab.ensure_frame_mapping(fid, parent_id, is_root, url, loader_id);
     if is_root && !url.is_empty() {
         tab.url = url.to_owned();
     }
     if let Some(children) = node["childFrames"].as_array() {
+        let next_parent = (!fid.is_empty()).then_some(fid);
         for child in children {
-            sync_frame_tree(tab, child, false);
+            sync_frame_tree(tab, child, false, next_parent);
         }
     }
 }
@@ -1662,6 +1703,18 @@ fn cmd_page_click(
         )
     };
 
+    let frame_offset = resolve_frame_viewport_offset(
+        &handle.client,
+        &handle.session_id,
+        handle.frame_id,
+        &handle.ancestor_cdp_frame_ids,
+        handle.execution_context_id,
+        deadline,
+        cancel,
+    )
+    .map_err(|e| cdp_err_to_command_err(e, false))?;
+    let (cx, cy) = apply_frame_offset(cx, cy, frame_offset);
+
     dispatch_mouse_click(
         &handle.client,
         &handle.session_id,
@@ -1891,148 +1944,6 @@ fn cmd_page_fill(
     }))
 }
 
-fn key_definition(key: &str) -> (&str, &str, i64, Option<&str>) {
-    match key {
-        "Enter" | "Return" => ("Enter", "Enter", 13, Some("\r")),
-        "Tab" => ("Tab", "Tab", 9, None),
-        "Escape" | "Esc" => ("Escape", "Escape", 27, None),
-        "Backspace" => ("Backspace", "Backspace", 8, None),
-        "Delete" => ("Delete", "Delete", 46, None),
-        "Space" | " " => (" ", "Space", 32, Some(" ")),
-        "ArrowUp" => ("ArrowUp", "ArrowUp", 38, None),
-        "ArrowDown" => ("ArrowDown", "ArrowDown", 40, None),
-        "ArrowLeft" => ("ArrowLeft", "ArrowLeft", 37, None),
-        "ArrowRight" => ("ArrowRight", "ArrowRight", 39, None),
-        "Home" => ("Home", "Home", 36, None),
-        "End" => ("End", "End", 35, None),
-        "PageUp" => ("PageUp", "PageUp", 33, None),
-        "PageDown" => ("PageDown", "PageDown", 34, None),
-        "+" => ("+", "Equal", 187, None),
-        other => (other, other, 0, None),
-    }
-}
-
-fn parse_key_chord(keys: &str) -> Option<(i64, &str)> {
-    if keys == " " {
-        return Some((0, " "));
-    }
-    let trimmed = keys.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (mod_slice, main_key) = if trimmed == "+" {
-        ("", "+")
-    } else if let Some(before_plus) = trimmed.strip_suffix('+') {
-        let before_trimmed = before_plus.trim_end();
-        if let Some(mods_part) = before_trimmed.strip_suffix('+') {
-            (mods_part, "+")
-        } else {
-            let parts: Vec<&str> = trimmed
-                .split('+')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            let (&last, mods) = parts.split_last()?;
-            let mut modifiers = 0i64;
-            for &mod_key in mods {
-                modifiers |= modifier_flag(mod_key);
-            }
-            return Some((modifiers, last));
-        }
-    } else {
-        let parts: Vec<&str> = trimmed
-            .split('+')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        let (&last, mods) = parts.split_last()?;
-        let mut modifiers = 0i64;
-        for &mod_key in mods {
-            modifiers |= modifier_flag(mod_key);
-        }
-        return Some((modifiers, last));
-    };
-    let mut modifiers = 0i64;
-    for mod_key in mod_slice
-        .split('+')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        modifiers |= modifier_flag(mod_key);
-    }
-    Some((modifiers, main_key))
-}
-
-fn modifier_flag(mod_key: &str) -> i64 {
-    match mod_key.to_ascii_lowercase().as_str() {
-        "alt" => 1,
-        "control" | "ctrl" => 2,
-        "meta" | "cmd" | "command" => 4,
-        "shift" => 8,
-        _ => 0,
-    }
-}
-
-fn dispatch_key_chord(
-    client: &Arc<CdpPipeClient>,
-    session_id: &str,
-    keys: &str,
-    deadline: Instant,
-    cancel: &CancelSignal,
-) -> Result<(), CdpError> {
-    let Some((modifiers, main_key)) = parse_key_chord(keys) else {
-        return Ok(());
-    };
-    let (key_name, code, vk, default_text) = key_definition(main_key);
-    let single_char_text =
-        if default_text.is_none() && modifiers == 0 && main_key.chars().count() == 1 {
-            Some(main_key)
-        } else {
-            default_text
-        };
-    let effective_vk = if vk != 0 {
-        vk
-    } else if main_key.len() == 1 {
-        main_key.as_bytes()[0].to_ascii_uppercase() as i64
-    } else {
-        0
-    };
-    let mut down = json!({
-        "type": if single_char_text.is_some() { "keyDown" } else { "rawKeyDown" },
-        "modifiers": modifiers,
-        "key": key_name,
-        "code": code,
-        "windowsVirtualKeyCode": effective_vk,
-        "nativeVirtualKeyCode": effective_vk,
-    });
-    if let Some(txt) = single_char_text {
-        down["text"] = json!(txt);
-        down["unmodifiedText"] = json!(txt);
-    }
-    client.call(
-        Some(session_id),
-        "Input.dispatchKeyEvent",
-        down,
-        deadline,
-        cancel,
-    )?;
-    client.call(
-        Some(session_id),
-        "Input.dispatchKeyEvent",
-        json!({
-            "type": "keyUp",
-            "modifiers": modifiers,
-            "key": key_name,
-            "code": code,
-            "windowsVirtualKeyCode": effective_vk,
-            "nativeVirtualKeyCode": effective_vk,
-        }),
-        deadline,
-        cancel,
-    )?;
-    Ok(())
-}
-
 fn cmd_page_press(
     owner: &Arc<OwnerHeadlessState>,
     params: &Value,
@@ -2072,8 +1983,21 @@ fn cmd_page_press(
                 "page": handle.page_summary,
             }));
         }
-        let cx = loc["x"].as_f64().unwrap_or(0.0);
-        let cy = loc["y"].as_f64().unwrap_or(0.0);
+        let frame_offset = resolve_frame_viewport_offset(
+            &handle.client,
+            &handle.session_id,
+            handle.frame_id,
+            &handle.ancestor_cdp_frame_ids,
+            handle.execution_context_id,
+            deadline,
+            cancel,
+        )
+        .map_err(|e| cdp_err_to_command_err(e, false))?;
+        let (cx, cy) = apply_frame_offset(
+            loc["x"].as_f64().unwrap_or(0.0),
+            loc["y"].as_f64().unwrap_or(0.0),
+            frame_offset,
+        );
         let _ = dispatch_mouse_click(
             &handle.client,
             &handle.session_id,
@@ -2147,6 +2071,17 @@ fn cmd_hover_element(
             loc["y"].as_f64().unwrap_or(0.0),
         )
     };
+    let frame_offset = resolve_frame_viewport_offset(
+        &handle.client,
+        &handle.session_id,
+        handle.frame_id,
+        &handle.ancestor_cdp_frame_ids,
+        handle.execution_context_id,
+        deadline,
+        cancel,
+    )
+    .map_err(|e| cdp_err_to_command_err(e, false))?;
+    let (cx, cy) = apply_frame_offset(cx, cy, frame_offset);
     handle
         .client
         .call(
@@ -2382,10 +2317,9 @@ fn cmd_page_select(
                     const Ev = tp.startsWith('pointer') ? PointerEvent : MouseEvent;
                     el.dispatchEvent(new Ev(tp, {{ bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0 }}));
                 }}
-                try {{ el.click(); }} catch (_) {{}}
                 const inner = (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') ? el : (el.querySelector && el.querySelector('input'));
                 if (inner) {{
-                    try {{ inner.focus(); inner.click(); }} catch (_) {{}}
+                    try {{ inner.focus(); }} catch (_) {{}}
                     if (searchText) {{
                         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
                         if (setter) setter.call(inner, searchText);
@@ -2436,7 +2370,6 @@ fn cmd_page_select(
                 const Ev = tp.startsWith('pointer') ? PointerEvent : MouseEvent;
                 chosen.dispatchEvent(new Ev(tp, {{ bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0 }}));
             }}
-            try {{ chosen.click(); }} catch (_) {{}}
             const chosenText = norm(chosen.innerText || chosen.textContent);
             return {{ selected: [chosenText], native: false, text: chosenText, matched: scored[0].t, optionsShown: options.length }};
         }})()"#
@@ -2546,10 +2479,26 @@ fn cmd_page_drag(
     cancel: &CancelSignal,
 ) -> Result<Value, CommandError> {
     let handle = resolve_tab(owner, params, true)?;
-    let from_x = params["fromX"].as_f64().unwrap_or(0.0);
-    let from_y = params["fromY"].as_f64().unwrap_or(0.0);
-    let to_x = params["toX"].as_f64().unwrap_or(0.0);
-    let to_y = params["toY"].as_f64().unwrap_or(0.0);
+    let frame_offset = resolve_frame_viewport_offset(
+        &handle.client,
+        &handle.session_id,
+        handle.frame_id,
+        &handle.ancestor_cdp_frame_ids,
+        handle.execution_context_id,
+        deadline,
+        cancel,
+    )
+    .map_err(|e| cdp_err_to_command_err(e, false))?;
+    let (from_x, from_y) = apply_frame_offset(
+        params["fromX"].as_f64().unwrap_or(0.0),
+        params["fromY"].as_f64().unwrap_or(0.0),
+        frame_offset,
+    );
+    let (to_x, to_y) = apply_frame_offset(
+        params["toX"].as_f64().unwrap_or(0.0),
+        params["toY"].as_f64().unwrap_or(0.0),
+        frame_offset,
+    );
     let steps = params["steps"].as_u64().unwrap_or(10).clamp(1, 30);
 
     handle
@@ -3024,42 +2973,59 @@ fn cmd_page_execute(
         "((async (args) => {{ \"use strict\"; const __r = await (async () => {{\n{raw_script}\n}})(); return {serializer}(__r); }})(JSON.parse({args_json})))"
     );
 
-    let mut resp = eval_in_handle(&handle, &expr_source, true, deadline, cancel)
+    let ctx_id = resolve_eval_context_id(handle.frame_id, handle.execution_context_id)
+        .map_err(|e| cdp_err_to_command_err(e, false))?;
+    let selected_source = if compile_check_script(
+        &handle.client,
+        &handle.session_id,
+        &expr_source,
+        ctx_id,
+        deadline,
+        cancel,
+    )
+    .map_err(|e| cdp_err_to_command_err(e, false))?
+    .is_none()
+    {
+        &expr_source
+    } else if let Some(ex2) = compile_check_script(
+        &handle.client,
+        &handle.session_id,
+        &body_source,
+        ctx_id,
+        deadline,
+        cancel,
+    )
+    .map_err(|e| cdp_err_to_command_err(e, false))?
+    {
+        let (_is_syntax2, code2, msg2, stack2) = describe_cdp_exception(&ex2);
+        let page = refresh_tab_metadata(
+            owner,
+            &handle.client,
+            handle.tab_id,
+            &handle.session_id,
+            deadline,
+            cancel,
+        )
+        .ok();
+        return Err(compile_error(msg2, &code2, Some(stack2), page));
+    } else {
+        &body_source
+    };
+
+    let resp = eval_in_handle(&handle, selected_source, true, deadline, cancel)
         .map_err(|e| cdp_err_to_command_err(e, true))?;
     if let Some(ex) = resp.get("exceptionDetails").filter(|v| !v.is_null()) {
-        let (is_syntax, code, msg, stack) = describe_cdp_exception(ex);
-        if is_syntax {
-            resp = eval_in_handle(&handle, &body_source, true, deadline, cancel)
-                .map_err(|e| cdp_err_to_command_err(e, true))?;
-            if let Some(ex2) = resp.get("exceptionDetails").filter(|v| !v.is_null()) {
-                let (is_syntax2, code2, msg2, stack2) = describe_cdp_exception(ex2);
-                let page = refresh_tab_metadata(
-                    owner,
-                    &handle.client,
-                    handle.tab_id,
-                    &handle.session_id,
-                    deadline,
-                    cancel,
-                )
-                .ok();
-                return Err(if is_syntax2 {
-                    compile_error(msg2, &code2, Some(stack2), page)
-                } else {
-                    runtime_error(msg2, &code2, Some(stack2), page)
-                });
-            }
-        } else {
-            let page = refresh_tab_metadata(
-                owner,
-                &handle.client,
-                handle.tab_id,
-                &handle.session_id,
-                deadline,
-                cancel,
-            )
-            .ok();
-            return Err(runtime_error(msg, &code, Some(stack), page));
-        }
+        let (_is_syntax, code, msg, stack) = describe_cdp_exception(ex);
+        let page = refresh_tab_metadata(
+            owner,
+            &handle.client,
+            handle.tab_id,
+            &handle.session_id,
+            deadline,
+            cancel,
+        )
+        .ok();
+        return Err(runtime_error(msg, &code, Some(stack), page));
     }
 
     let r = &resp["result"];
@@ -3203,6 +3169,11 @@ fn cmd_devtools(
             });
             if let Some(ctx_id) = params.get("contextId").and_then(Value::as_i64) {
                 eval_params["contextId"] = json!(ctx_id);
+            } else if let Some(ctx_id) =
+                resolve_eval_context_id(handle.frame_id, handle.execution_context_id)
+                    .map_err(|e| cdp_err_to_command_err(e, false))?
+            {
+                eval_params["contextId"] = json!(ctx_id);
             }
             let reply = handle
                 .client
@@ -3314,19 +3285,7 @@ fn cmd_get_cookies(
             }
             true
         })
-        .map(|c| {
-            json!({
-                "name": c["name"],
-                "value": c["value"],
-                "domain": c["domain"],
-                "path": c["path"],
-                "secure": c["secure"],
-                "httpOnly": c["httpOnly"],
-                "sameSite": c["sameSite"],
-                "session": c["session"],
-                "expirationDate": c["expires"],
-            })
-        })
+        .map(|c| redact_cdp_cookie(&c))
         .collect();
     Ok(Value::Array(out))
 }
@@ -3652,33 +3611,8 @@ fn cmd_page_upload(
         }
     }
     if !local_paths.is_empty() {
-        let mut canonical_paths = Vec::with_capacity(local_paths.len());
-        let mut file_meta = Vec::with_capacity(local_paths.len());
-        for raw in &local_paths {
-            let path = Path::new(raw);
-            let meta = std::fs::metadata(path).map_err(|e| {
-                precheck_error(
-                    format!("Upload file '{}' cannot be read: {e}", path.display()),
-                    "invalid_upload",
-                    Some(handle.page_summary.clone()),
-                )
-            })?;
-            if !meta.is_file() {
-                return Err(precheck_error(
-                    format!("Upload path '{}' is not a regular file", path.display()),
-                    "invalid_upload",
-                    Some(handle.page_summary),
-                ));
-            }
-            let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            let name = canon
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("upload.bin")
-                .to_owned();
-            file_meta.push(json!({ "filename": name, "size": meta.len() }));
-            canonical_paths.push(canon.to_string_lossy().into_owned());
-        }
+        let (canonical_paths, file_meta) =
+            confine_local_upload_paths(params, &local_paths, &handle.page_summary)?;
 
         let ref_json = serde_json::to_string(&ref_val).unwrap_or_else(|_| "null".to_owned());
         let sel_json = serde_json::to_string(&selector).unwrap_or_else(|_| "null".to_owned());
@@ -3730,13 +3664,15 @@ fn cmd_page_upload(
                 return null;
             }})()"#
         );
+        let ctx_id = resolve_eval_context_id(handle.frame_id, handle.execution_context_id)
+            .map_err(|e| cdp_err_to_command_err(e, false))?;
         let mut eval_params = json!({
             "expression": resolve_expr,
             "returnByValue": false,
             "awaitPromise": false,
         });
-        if let Some(ctx_id) = handle.execution_context_id {
-            eval_params["contextId"] = json!(ctx_id);
+        if let Some(cid) = ctx_id {
+            eval_params["contextId"] = json!(cid);
         }
         let eval_res = handle
             .client
@@ -4074,6 +4010,23 @@ fn cmd_page_batch(
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
+    for step in steps {
+        let op = step
+            .get("action")
+            .or_else(|| step.get("op"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if op == "upload" {
+            return Err(precheck_error(
+                "Action 'upload' is not allowed inside page_batch; use browser_upload instead.",
+                "upload_not_allowed_in_batch",
+                Some(handle.page_summary),
+            ));
+        }
+    }
+
     let mut base = serde_json::Map::new();
     base.insert("tabId".into(), json!(handle.tab_id));
     if let Some(fid) = params.get("frameId") {
@@ -4111,7 +4064,6 @@ fn cmd_page_batch(
             "press" => cmd_page_press(owner, &step_params, deadline, cancel),
             "scroll" => cmd_scroll_page(owner, &step_params, deadline, cancel),
             "wait" => cmd_wait_for_element(owner, &step_params, deadline, cancel),
-            "upload" => cmd_page_upload(owner, &step_params, deadline, cancel),
             other => Err(precheck_error(
                 format!("Unsupported batch step action: {other}"),
                 "invalid_batch_action",
@@ -4145,6 +4097,14 @@ fn cmd_page_batch(
                 } else {
                     completed += 1;
                 }
+            }
+            Err(CommandError::Cancelled { entered }) => {
+                return Err(CommandError::Cancelled {
+                    entered: entered || idx > 0,
+                });
+            }
+            Err(CommandError::Lost(detail)) => {
+                return Err(CommandError::Lost(detail));
             }
             Err(err) => {
                 let msg = format!("{err:?}");
@@ -4633,81 +4593,6 @@ fn cmd_site_capability(
     outcome
 }
 
-fn checked_history_target_index(current_index: i64, delta: isize, len: usize) -> Option<usize> {
-    let target = current_index.checked_add(delta as i64)?;
-    let idx = usize::try_from(target).ok()?;
-    (idx < len).then_some(idx)
-}
-
-const BATCH_AUTHORITY_FIELDS: &[&str] =
-    &["tabId", "frameId", "expectedDomain", "expectedDocumentId"];
-
-fn merge_batch_step_params(base: &serde_json::Map<String, Value>, step: &Value) -> Value {
-    let mut merged = serde_json::Map::new();
-    if let Some(obj) = step.as_object() {
-        for (k, v) in obj {
-            if !BATCH_AUTHORITY_FIELDS.contains(&k.as_str()) {
-                merged.insert(k.clone(), v.clone());
-            }
-        }
-    }
-    for (k, v) in base {
-        merged.insert(k.clone(), v.clone());
-    }
-    Value::Object(merged)
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn page_batch_step_cannot_override_outer_authority_fields() {
-        let mut base = serde_json::Map::new();
-        base.insert("tabId".into(), json!(42));
-        base.insert("expectedDomain".into(), json!("allowed.example"));
-        base.insert("expectedDocumentId".into(), json!("doc-1"));
-
-        let step = json!({
-            "action": "click",
-            "selector": "#submit",
-            "tabId": 999,
-            "frameId": 7,
-            "expectedDomain": "evil.example",
-            "expectedDocumentId": "doc-evil"
-        });
-        let merged = merge_batch_step_params(&base, &step);
-        assert_eq!(merged["tabId"], json!(42));
-        assert_eq!(merged["expectedDomain"], json!("allowed.example"));
-        assert_eq!(merged["expectedDocumentId"], json!("doc-1"));
-        assert!(merged.get("frameId").is_none());
-        assert_eq!(merged["selector"], json!("#submit"));
-
-        // When outer sets frameId, inner cannot overwrite it either.
-        base.insert("frameId".into(), json!(3));
-        let merged_frame = merge_batch_step_params(&base, &step);
-        assert_eq!(merged_frame["frameId"], json!(3));
-    }
-
-    #[test]
-    fn parse_key_chord_handles_literal_plus_and_modifiers() {
-        assert_eq!(parse_key_chord("+"), Some((0, "+")));
-        assert_eq!(parse_key_chord("Ctrl++"), Some((2, "+")));
-        assert_eq!(parse_key_chord("Ctrl+Shift++"), Some((10, "+")));
-        assert_eq!(parse_key_chord("Ctrl + +"), Some((2, "+")));
-        assert_eq!(parse_key_chord("Ctrl+a"), Some((2, "a")));
-        assert_eq!(parse_key_chord("Alt+Meta+Enter"), Some((5, "Enter")));
-        assert_eq!(parse_key_chord(" "), Some((0, " ")));
-        assert_eq!(parse_key_chord(""), None);
-        assert_eq!(parse_key_chord("   "), None);
-    }
-
-    #[test]
-    fn checked_history_target_index_avoids_overflow() {
-        assert_eq!(checked_history_target_index(1, -1, 3), Some(0));
-        assert_eq!(checked_history_target_index(0, -1, 3), None);
-        assert_eq!(checked_history_target_index(2, 1, 3), None);
-        assert_eq!(checked_history_target_index(i64::MAX, 1, 10), None);
-        assert_eq!(checked_history_target_index(i64::MIN, -1, 10), None);
-    }
-}
+#[path = "cdp_commands_tests.rs"]
+mod tests;

@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -157,15 +157,28 @@ fn apply_custom_headers(
     builder
 }
 
+struct CloseSignalGuard {
+    closed: Arc<AtomicBool>,
+    closed_notify: Arc<Notify>,
+}
+
+impl Drop for CloseSignalGuard {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.closed_notify.notify_waiters();
+    }
+}
+
 /// Client-side MCP Legacy HTTP+SSE transport implementing [`Transport<RoleClient>`].
 pub struct LegacySseTransport {
     network: Arc<NetworkClient>,
     post_url: Arc<str>,
     custom_headers: Arc<HashMap<HeaderName, HeaderValue>>,
-    tx: mpsc::UnboundedSender<ServerJsonRpcMessage>,
+    tx: Option<mpsc::UnboundedSender<ServerJsonRpcMessage>>,
     rx: mpsc::UnboundedReceiver<ServerJsonRpcMessage>,
     cancel: CancellationToken,
     closed: Arc<AtomicBool>,
+    closed_notify: Arc<Notify>,
     reader_task: Option<JoinHandle<()>>,
 }
 
@@ -248,11 +261,17 @@ impl LegacySseTransport {
 
         let cancel = CancellationToken::new();
         let closed = Arc::new(AtomicBool::new(false));
+        let closed_notify = Arc::new(Notify::new());
         let task_tx = tx.clone();
         let task_cancel = cancel.clone();
         let task_closed = closed.clone();
+        let task_closed_notify = closed_notify.clone();
 
         let reader_task = tokio::spawn(async move {
+            let _close_signal = CloseSignalGuard {
+                closed: task_closed,
+                closed_notify: task_closed_notify,
+            };
             loop {
                 let next = tokio::select! {
                     biased;
@@ -266,7 +285,6 @@ impl LegacySseTransport {
                             if let Some(data) = sse.data.as_deref() {
                                 for msg in parse_sse_jsonrpc_messages(data) {
                                     if task_tx.send(msg).is_err() {
-                                        task_closed.store(true, Ordering::SeqCst);
                                         return;
                                     }
                                 }
@@ -276,17 +294,17 @@ impl LegacySseTransport {
                     Some(Err(_)) | None => break,
                 }
             }
-            task_closed.store(true, Ordering::SeqCst);
         });
 
         Ok(Self {
             network,
             post_url: Arc::from(post_url),
             custom_headers: headers,
-            tx,
+            tx: Some(tx),
             rx,
             cancel,
             closed,
+            closed_notify,
             reader_task: Some(reader_task),
         })
     }
@@ -300,7 +318,9 @@ impl LegacySseTransport {
 impl Drop for LegacySseTransport {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.tx.take();
         self.cancel.cancel();
+        self.closed_notify.notify_waiters();
         if let Some(handle) = self.reader_task.take() {
             handle.abort();
         }
@@ -324,6 +344,9 @@ impl Transport<RoleClient> for LegacySseTransport {
             if closed.load(Ordering::SeqCst) {
                 return Err(LegacySseError::Closed);
             }
+            let Some(tx) = tx else {
+                return Err(LegacySseError::Closed);
+            };
             let body = serde_json::to_vec(&item)
                 .map_err(|err| LegacySseError::Serialize(err.to_string()))?;
             let target_url = post_url.clone();
@@ -368,12 +391,28 @@ impl Transport<RoleClient> for LegacySseTransport {
     }
 
     async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
-        self.rx.recv().await
+        // Always drain buffered messages before observing close/EOF.
+        if let Ok(msg) = self.rx.try_recv() {
+            return Some(msg);
+        }
+        let notified = self.closed_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.closed.load(Ordering::SeqCst) {
+            return self.rx.try_recv().ok();
+        }
+        tokio::select! {
+            biased;
+            msg = self.rx.recv() => msg,
+            () = notified => self.rx.try_recv().ok(),
+        }
     }
 
     async fn close(&mut self) -> Result<(), Self::Error> {
         self.closed.store(true, Ordering::SeqCst);
+        self.tx.take();
         self.cancel.cancel();
+        self.closed_notify.notify_waiters();
         if let Some(handle) = self.reader_task.take() {
             handle.abort();
             let _ = handle.await;
@@ -385,6 +424,10 @@ impl Transport<RoleClient> for LegacySseTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::callback::NoBinding;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn resolve_endpoint_handles_relative_root_relative_and_same_origin_and_blocks_cross_origin() {
@@ -412,5 +455,82 @@ mod tests {
         let err_scheme =
             resolve_endpoint_url("http://127.0.0.1:8080/sse", "file:///etc/passwd").unwrap_err();
         assert!(matches!(err_scheme, LegacySseError::InvalidUrl(_)));
+    }
+
+    #[tokio::test]
+    async fn sse_eof_and_close_unblock_receive_immediately() {
+        // 1. Server sends `endpoint`, one JSON-RPC notification, and closes stream (EOF).
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let body = concat!(
+                "event: endpoint\n",
+                "data: /messages\n\n",
+                "event: message\n",
+                "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\",\"params\":{}}\n\n",
+            );
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let network = Arc::new(NetworkClient::new(Arc::new(NoBinding), None));
+        let mut transport = LegacySseTransport::connect(
+            network.clone(),
+            format!("http://127.0.0.1:{port}/sse"),
+            HashMap::new(),
+        )
+        .await
+        .expect("connect sse");
+
+        let first = tokio::time::timeout(Duration::from_secs(2), transport.receive())
+            .await
+            .expect("buffered message must not hang");
+        assert!(first.is_some(), "expected buffered notification before EOF");
+
+        let second = tokio::time::timeout(Duration::from_secs(2), transport.receive())
+            .await
+            .expect("receive must return None on SSE EOF instead of hanging forever");
+        assert!(second.is_none(), "expected None after SSE EOF");
+
+        // 2. Open SSE stream that stays idle: calling `close()` must cause `receive()` to return None.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+        let port2 = listener2.local_addr().expect("addr2").port();
+        let hold_open = Arc::new(Notify::new());
+        let hold_bg = hold_open.clone();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener2.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let header = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                "event: endpoint\ndata: /messages\n\n",
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            hold_bg.notified().await;
+        });
+
+        let mut transport2 = LegacySseTransport::connect(
+            network,
+            format!("http://127.0.0.1:{port2}/sse"),
+            HashMap::new(),
+        )
+        .await
+        .expect("connect sse2");
+        transport2.close().await.expect("close sse2");
+        let after_close = tokio::time::timeout(Duration::from_secs(2), transport2.receive())
+            .await
+            .expect("receive after close must not hang");
+        assert!(after_close.is_none());
+        hold_open.notify_waiters();
     }
 }

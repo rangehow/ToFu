@@ -15,8 +15,10 @@ pub mod error;
 pub mod overleaf_mcp;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,17 +29,24 @@ use rmcp::model::{
     Implementation, InitializeResult, JsonObject, ListToolsResult, MetaObject,
     PaginatedRequestParams, ServerCapabilities, Tool, ToolAnnotations, ToolsCapability,
 };
-use rmcp::service::{RequestContext, RoleServer, RunningService};
+use rmcp::service::{
+    RequestContext, RoleServer, RunningService, RxJsonRpcMessage, TxJsonRpcMessage,
+};
+use rmcp::transport::async_rw::AsyncRwTransport;
+use rmcp::transport::Transport;
 use rmcp::{RoleClient, ServerHandler, ServiceExt};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::process::Command;
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 const TRANSFER_CHUNK_BYTES: u64 = 65_536;
 const BUILD_LEASE_SECONDS: u64 = 120;
 const BUILD_TOOL: &str = "paper_build_bundle";
 const READ_TOOL: &str = "paper_read_artifact";
 const RELEASE_TOOL: &str = "paper_release_build";
+/// Mirrors `rmcp::transport::child_process::MAX_WAIT_ON_DROP_SECS`.
+const UPSTREAM_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+const UPSTREAM_WAIT_POLL: Duration = Duration::from_millis(10);
 
 /// Upstream MCP transport used by the lease server. Tests inject a mock.
 #[async_trait]
@@ -46,20 +55,241 @@ pub trait Upstream: Send + Sync {
     async fn call_tool(&self, name: &str, args: JsonObject) -> Result<CallToolResult, String>;
 }
 
+#[cfg(unix)]
+fn signal_process_group(pid: u32, signal: rustix::process::Signal) {
+    if let Ok(raw) = i32::try_from(pid) {
+        if raw > 1 {
+            if let Some(group) = rustix::process::Pid::from_raw(raw) {
+                let _ = rustix::process::kill_process_group(group, signal);
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn child_exited_without_reaping(pid: u32) -> Result<bool, rustix::io::Errno> {
+    use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+
+    let Ok(raw) = i32::try_from(pid) else {
+        return Ok(true);
+    };
+    let Some(target) = Pid::from_raw(raw) else {
+        return Ok(true);
+    };
+    match waitid(
+        WaitId::Pid(target),
+        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+    ) {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn wait_exited_unreaped(pid: u32, grace: Duration) -> bool {
+    let deadline = Instant::now() + grace;
+    loop {
+        match child_exited_without_reaping(pid) {
+            Ok(true) => return true,
+            Err(rustix::io::Errno::CHILD) => return true,
+            _ => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                tokio::time::sleep(remaining.min(UPSTREAM_WAIT_POLL)).await;
+            }
+        }
+    }
+}
+
+/// Child transport owning a process-group leader (`process_group(0)` on Unix)
+/// so shutdown and drop terminate the entire upstream process tree (including
+/// grandchildren such as `overleaf-mcp-plus`) without PID-reuse races.
+struct ProcessGroupChildTransport {
+    child: Option<Child>,
+    shared_pgid: Arc<Mutex<Option<u32>>>,
+    transport: AsyncRwTransport<RoleClient, ChildStdout, ChildStdin>,
+}
+
+impl ProcessGroupChildTransport {
+    fn spawn(mut command: Command) -> std::io::Result<(Self, Arc<Mutex<Option<u32>>>)> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+
+        let mut child = command.spawn()?;
+        let pid = child.id();
+        let Some(stdin) = child.stdin.take() else {
+            #[cfg(unix)]
+            if let Some(pgid) = pid {
+                signal_process_group(pgid, rustix::process::Signal::KILL);
+            }
+            let _ = child.start_kill();
+            return Err(std::io::Error::other("upstream stdin was not piped"));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            #[cfg(unix)]
+            if let Some(pgid) = pid {
+                signal_process_group(pgid, rustix::process::Signal::KILL);
+            }
+            let _ = child.start_kill();
+            return Err(std::io::Error::other("upstream stdout was not piped"));
+        };
+        let shared_pgid = Arc::new(Mutex::new(pid));
+        let transport = AsyncRwTransport::new(stdout, stdin);
+        Ok((
+            Self {
+                child: Some(child),
+                shared_pgid: Arc::clone(&shared_pgid),
+                transport,
+            },
+            shared_pgid,
+        ))
+    }
+
+    async fn graceful_shutdown(&mut self) -> std::io::Result<()> {
+        let _ = self.transport.close().await;
+        let Some(child) = self.child.as_mut() else {
+            return Ok(());
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(pid) = child.id() {
+            if !wait_exited_unreaped(pid, UPSTREAM_SHUTDOWN_GRACE).await {
+                signal_process_group(pid, rustix::process::Signal::TERM);
+                let _ = wait_exited_unreaped(pid, UPSTREAM_SHUTDOWN_GRACE).await;
+            }
+            // Sweep any surviving grandchildren BEFORE reaping the leader while
+            // the leader PID still pins the process group in the kernel table.
+            {
+                let mut guard = self
+                    .shared_pgid
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(active_pgid) = guard.take() {
+                    signal_process_group(active_pgid, rustix::process::Signal::KILL);
+                }
+            }
+            let _ = child.wait().await;
+            self.child = None;
+            return Ok(());
+        }
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+        {
+            let active_pgid = {
+                let mut guard = self
+                    .shared_pgid
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.take()
+            };
+            if let Some(active_pgid) = active_pgid {
+                signal_process_group(active_pgid, rustix::process::Signal::TERM);
+                if tokio::time::timeout(UPSTREAM_SHUTDOWN_GRACE, child.wait())
+                    .await
+                    .is_err()
+                {
+                    signal_process_group(active_pgid, rustix::process::Signal::KILL);
+                    let _ = child.wait().await;
+                }
+                self.child = None;
+                return Ok(());
+            }
+        }
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        self.child = None;
+        Ok(())
+    }
+}
+
+impl Transport<RoleClient> for ProcessGroupChildTransport {
+    type Error = std::io::Error;
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleClient>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.transport.send(item)
+    }
+
+    fn receive(&mut self) -> impl Future<Output = Option<RxJsonRpcMessage<RoleClient>>> + Send {
+        self.transport.receive()
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.graceful_shutdown()
+    }
+}
+
+impl Drop for ProcessGroupChildTransport {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let mut guard = self
+            .shared_pgid
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let active_pgid = guard.take();
+        #[cfg(unix)]
+        if let Some(pgid) = active_pgid {
+            signal_process_group(pgid, rustix::process::Signal::KILL);
+        }
+        #[cfg(not(unix))]
+        let _ = active_pgid;
+        drop(guard);
+        let _ = child.start_kill();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = child.wait().await;
+            });
+        } else {
+            let _ = child.try_wait();
+        }
+    }
+}
+
 /// Live upstream child process (`overleaf-mcp-plus` over stdio).
 pub struct RmcpUpstream {
     client: RunningService<RoleClient, ()>,
+    shared_pgid: Arc<Mutex<Option<u32>>>,
 }
 
 impl RmcpUpstream {
     pub async fn spawn(command: Command) -> Result<Self, String> {
-        let transport = rmcp::transport::TokioChildProcess::new(command)
+        let (transport, shared_pgid) = ProcessGroupChildTransport::spawn(command)
             .map_err(|error| format!("failed spawning overleaf-mcp-plus: {error}"))?;
         let client = ()
             .serve(transport)
             .await
             .map_err(|error| format!("failed connecting overleaf-mcp-plus: {error}"))?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            shared_pgid,
+        })
+    }
+}
+
+impl Drop for RmcpUpstream {
+    fn drop(&mut self) {
+        // Synchronously terminate the process group under lock before the
+        // leader is reaped so grandchildren cannot outlive drop even if the
+        // Tokio runtime exits before polling background drop tasks.
+        let guard = self
+            .shared_pgid
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        #[cfg(unix)]
+        if let Some(pgid) = *guard {
+            signal_process_group(pgid, rustix::process::Signal::KILL);
+        }
+        #[cfg(not(unix))]
+        let _ = *guard;
     }
 }
 
@@ -80,6 +310,36 @@ impl Upstream for RmcpUpstream {
     }
 }
 
+/// Disarmable RAII guard for a per-build temporary directory so private PDFs
+/// and logs are always removed on early return, async future cancellation, or panic.
+struct TempDirGuard {
+    dir: PathBuf,
+    armed: bool,
+}
+
+impl TempDirGuard {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir, armed: true }
+    }
+
+    fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    fn disarm(mut self) -> PathBuf {
+        self.armed = false;
+        std::mem::take(&mut self.dir)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if self.armed && !self.dir.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
 struct Lease {
     dir: PathBuf,
     manifest: Value,
@@ -92,14 +352,22 @@ impl Drop for Lease {
     }
 }
 
-fn sweep_expired_leases(leases: &mut HashMap<String, Lease>, now: Instant) {
-    leases.retain(|_, lease| lease.expires_at > now);
+fn take_expired_leases(leases: &mut HashMap<String, Arc<Lease>>, now: Instant) -> Vec<Arc<Lease>> {
+    let expired_keys: Vec<String> = leases
+        .iter()
+        .filter(|(_, lease)| lease.expires_at <= now)
+        .map(|(key, _)| key.clone())
+        .collect();
+    expired_keys
+        .into_iter()
+        .filter_map(|key| leases.remove(&key))
+        .collect()
 }
 
 /// One native lease server.
 pub struct OverleafServer {
     upstream: Arc<dyn Upstream>,
-    leases: Mutex<HashMap<String, Lease>>,
+    leases: Mutex<HashMap<String, Arc<Lease>>>,
 }
 
 impl OverleafServer {
@@ -120,6 +388,11 @@ impl OverleafServer {
 
     /// Compile one project and lease its immutable artifacts.
     pub async fn build_bundle(&self, args: &JsonObject) -> Result<Value, ErrorData> {
+        if let Some(version) = args.get("schema_version") {
+            if crate::overleaf_mcp::json_schema::as_strict_i64(version) != Some(1) {
+                return Err(invalid("schema_version must be integer 1"));
+            }
+        }
         let owner = args
             .get("owner_user_id")
             .and_then(Value::as_u64)
@@ -127,40 +400,31 @@ impl OverleafServer {
             .ok_or_else(|| invalid("owner_user_id must be a positive integer"))?;
         let project = required_hex(args, "project_id", 24)?;
         let request = required_hex(args, "request_id", 32)?;
-        let main_file = args
-            .get("main_file")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        if main_file.is_empty() || main_file.chars().count() > 512 {
-            return Err(ErrorData::invalid_params(
-                "main_file is required for an Overleaf build",
-                None,
-            ));
-        }
+        let requested_main_file = match args.get("main_file") {
+            None => None,
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.chars().count() > 512 {
+                    return Err(invalid(
+                        "main_file must be a non-empty string up to 512 chars",
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            Some(_) => return Err(invalid("main_file must be a string")),
+        };
         let lease = format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
-        let dir = create_build_dir().map_err(|error| {
+        let dir_guard = TempDirGuard::new(create_build_dir().map_err(|error| {
             ErrorData::internal_error(format!("lease directory: {error}"), None)
-        })?;
-        let cleanup = || {
-            let _ = std::fs::remove_dir_all(&dir);
-        };
+        })?);
 
-        let compiled = match self
+        let compiled = self
             .upstream_call("compile_project", json!({"project_id": project}))
-            .await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                cleanup();
-                return Err(error);
-            }
-        };
+            .await?;
         let compile = result_json(&compiled);
         let mut status = if compiled.is_error != Some(true)
             && compile.get("status").and_then(Value::as_str) == Some("success")
@@ -172,8 +436,9 @@ impl OverleafServer {
 
         let mut files: Vec<String> = Vec::new();
         let mut artifacts: Vec<Value> = Vec::new();
+        let mut resolved_main_file = requested_main_file;
         if status == "success" {
-            let pdf_path = dir.join("document.pdf");
+            let pdf_path = dir_guard.path().join("document.pdf");
             let downloaded = self
                 .upstream_call(
                     "download_pdf",
@@ -189,14 +454,23 @@ impl OverleafServer {
                 .unwrap_or(false)
                 && valid_pdf(&pdf_path);
             if valid {
-                match artifact(&pdf_path, "document.pdf") {
-                    Ok(row) => artifacts.push(row),
-                    Err(error) => {
-                        cleanup();
-                        return Err(error);
+                artifacts.push(artifact(&pdf_path, "document.pdf")?);
+                files.push("document.pdf".into());
+                if resolved_main_file.is_none() {
+                    if let Ok(log) = self
+                        .upstream_call("download_log", json!({"project_id": project}))
+                        .await
+                    {
+                        let log_text = result_text(&log);
+                        if let Ok(Value::String(recovered)) =
+                            crate::overleaf_mcp::contract::compiled_main_file(
+                                &json!({"log": log_text}),
+                            )
+                        {
+                            resolved_main_file = Some(recovered);
+                        }
                     }
                 }
-                files.push("document.pdf".into());
             } else {
                 status = "failed";
             }
@@ -206,7 +480,7 @@ impl OverleafServer {
             status = "failed";
             files.clear();
             artifacts.clear();
-            let log_path = dir.join("build.log");
+            let log_path = dir_guard.path().join("build.log");
             let log = self
                 .upstream_call("download_log", json!({"project_id": project}))
                 .await;
@@ -224,6 +498,13 @@ impl OverleafServer {
                             .unwrap_or("unknown")
                     )
                 });
+            if resolved_main_file.is_none() {
+                if let Ok(Value::String(recovered)) =
+                    crate::overleaf_mcp::contract::compiled_main_file(&json!({"log": text}))
+                {
+                    resolved_main_file = Some(recovered);
+                }
+            }
             let mut log_opts = std::fs::OpenOptions::new();
             log_opts.write(true).create_new(true);
             #[cfg(unix)]
@@ -231,17 +512,8 @@ impl OverleafServer {
             log_opts
                 .open(&log_path)
                 .and_then(|mut file| file.write_all(text.as_bytes()))
-                .map_err(|error| {
-                    cleanup();
-                    ErrorData::internal_error(format!("build log: {error}"), None)
-                })?;
-            match artifact(&log_path, "build.log") {
-                Ok(row) => artifacts.push(row),
-                Err(error) => {
-                    cleanup();
-                    return Err(error);
-                }
-            }
+                .map_err(|error| ErrorData::internal_error(format!("build log: {error}"), None))?;
+            artifacts.push(artifact(&log_path, "build.log")?);
             files.push("build.log".into());
         }
 
@@ -259,29 +531,30 @@ impl OverleafServer {
                 "build_id": request,
                 "status": status,
                 "files": files,
-                "main_file": main_file,
+                "main_file": resolved_main_file,
                 "artifacts": artifacts,
                 "lease_seconds": BUILD_LEASE_SECONDS,
             }),
         )
-        .map_err(|error| {
-            cleanup();
-            ErrorData::internal_error(format!("manifest: {error:?}"), None)
-        })?;
+        .map_err(|error| ErrorData::internal_error(format!("manifest: {error:?}"), None))?;
         let now = Instant::now();
-        let mut leases = self
-            .leases
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        sweep_expired_leases(&mut leases, now);
-        leases.insert(
-            lease.clone(),
-            Lease {
-                dir,
-                manifest: manifest.clone(),
-                expires_at: now + Duration::from_secs(BUILD_LEASE_SECONDS),
-            },
-        );
+        let expired = {
+            let mut leases = self
+                .leases
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let expired = take_expired_leases(&mut leases, now);
+            leases.insert(
+                lease.clone(),
+                Arc::new(Lease {
+                    dir: dir_guard.disarm(),
+                    manifest: manifest.clone(),
+                    expires_at: now + Duration::from_secs(BUILD_LEASE_SECONDS),
+                }),
+            );
+            expired
+        };
+        drop(expired);
         Ok(manifest)
     }
 
@@ -297,16 +570,21 @@ impl OverleafServer {
             .get("offset")
             .and_then(Value::as_u64)
             .ok_or_else(|| invalid("offset must be a non-negative integer"))?;
-        let mut leases = self
-            .leases
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let now = Instant::now();
-        sweep_expired_leases(&mut leases, now);
-        let lease = leases
-            .get(&lease_token)
-            .filter(|lease| lease.expires_at > now)
-            .ok_or_else(|| invalid("paper build lease is unavailable"))?;
+        let (lease, expired) = {
+            let mut leases = self
+                .leases
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let now = Instant::now();
+            let expired = take_expired_leases(&mut leases, now);
+            let lease = leases
+                .get(&lease_token)
+                .filter(|lease| lease.expires_at > now)
+                .cloned();
+            (lease, expired)
+        };
+        drop(expired);
+        let lease = lease.ok_or_else(|| invalid("paper build lease is unavailable"))?;
         let manifest = &lease.manifest;
         for key in ["owner_user_id", "project_id", "request_id"] {
             if args.get(key) != manifest.get(key) {
@@ -357,24 +635,31 @@ impl OverleafServer {
     /// Release a lease and delete its temporary artifacts.
     pub fn release_build(&self, args: &JsonObject) -> Result<Value, ErrorData> {
         let lease_token = required_hex(args, "lease_token", 64)?;
-        let mut leases = self
-            .leases
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        sweep_expired_leases(&mut leases, Instant::now());
-        let released = match leases.remove(&lease_token) {
-            Some(lease) => {
-                for key in ["owner_user_id", "project_id", "request_id"] {
-                    if args.get(key) != lease.manifest.get(key) {
-                        leases.insert(lease_token.clone(), lease);
-                        return Err(invalid("paper build lease identity does not match"));
+        let (released_lease, expired) = {
+            let mut leases = self
+                .leases
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let expired = take_expired_leases(&mut leases, Instant::now());
+            let removed = match leases.remove(&lease_token) {
+                Some(lease) => {
+                    for key in ["owner_user_id", "project_id", "request_id"] {
+                        if args.get(key) != lease.manifest.get(key) {
+                            leases.insert(lease_token.clone(), lease);
+                            drop(leases);
+                            drop(expired);
+                            return Err(invalid("paper build lease identity does not match"));
+                        }
                     }
+                    Some(lease)
                 }
-                drop(lease);
-                true
-            }
-            None => false,
+                None => None,
+            };
+            (removed, expired)
         };
+        drop(expired);
+        let released = released_lease.is_some();
+        drop(released_lease);
         let identity = json!({
             "schema_version": 1,
             "owner_user_id": args.get("owner_user_id").cloned().unwrap_or(Value::Null),
@@ -1061,8 +1346,16 @@ mod tests {
         let dir_path = {
             let mut leases = server.leases.lock().unwrap();
             let lease = leases.get_mut(&token).unwrap();
-            lease.expires_at = Instant::now() - Duration::from_secs(1);
-            lease.dir.clone()
+            let expired_lease = Arc::new(Lease {
+                dir: lease.dir.clone(),
+                manifest: lease.manifest.clone(),
+                expires_at: Instant::now() - Duration::from_secs(1),
+            });
+            let dir_path = lease.dir.clone();
+            // Swap without removing dir prematurely: keep dir path owned solely by expired_lease.
+            let old = std::mem::replace(lease, expired_lease);
+            std::mem::forget(old);
+            dir_path
         };
         assert!(dir_path.exists());
         let read_err = server.read_artifact(
@@ -1081,6 +1374,153 @@ mod tests {
         assert!(
             !dir_path.exists(),
             "expired lease dir must be removed on sweep/drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_bundle_recovers_optional_main_file_from_compile_log() {
+        let server = OverleafServer::new(Arc::new(MockUpstream));
+        let args = json!({
+            "schema_version": 1,
+            "owner_user_id": 7,
+            "project_id": "a".repeat(24),
+            "request_id": "b".repeat(32),
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let manifest = server.build_bundle(&args).await.unwrap();
+        assert_eq!(manifest["compile_status"], "success");
+        assert_eq!(manifest["main_file"], "main.tex");
+        let _ = server.release_build(
+            json!({
+                "schema_version": 1,
+                "owner_user_id": 7,
+                "project_id": "a".repeat(24),
+                "request_id": "b".repeat(32),
+                "lease_token": manifest["lease_token"],
+            })
+            .as_object()
+            .unwrap(),
+        );
+    }
+
+    #[tokio::test]
+    async fn build_bundle_cleans_up_temp_dir_when_future_is_cancelled() {
+        struct StallingDownloadUpstream {
+            observed_dir: Arc<Mutex<Option<PathBuf>>>,
+            started_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        }
+
+        #[async_trait]
+        impl Upstream for StallingDownloadUpstream {
+            async fn list_tools(&self) -> Result<Vec<Tool>, String> {
+                Ok(Vec::new())
+            }
+            async fn call_tool(
+                &self,
+                name: &str,
+                args: JsonObject,
+            ) -> Result<CallToolResult, String> {
+                match name {
+                    "compile_project" => Ok(CallToolResult::success(vec![ContentBlock::text(
+                        json!({"status": "success"}).to_string(),
+                    )])),
+                    "download_pdf" => {
+                        let out_path =
+                            PathBuf::from(args.get("output_path").and_then(Value::as_str).unwrap());
+                        std::fs::write(&out_path, b"%PDF-1.4\nsecret").unwrap();
+                        *self.observed_dir.lock().unwrap() =
+                            out_path.parent().map(Path::to_path_buf);
+                        if let Some(tx) = self.started_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        std::future::pending::<()>().await;
+                        unreachable!()
+                    }
+                    other => Err(format!("unexpected call {other}")),
+                }
+            }
+        }
+
+        let observed_dir = Arc::new(Mutex::new(None));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let server = Arc::new(OverleafServer::new(Arc::new(StallingDownloadUpstream {
+            observed_dir: Arc::clone(&observed_dir),
+            started_tx: Mutex::new(Some(started_tx)),
+        })));
+        let args = json!({
+            "schema_version": 1,
+            "owner_user_id": 7,
+            "project_id": "a".repeat(24),
+            "request_id": "b".repeat(32),
+            "main_file": "main.tex",
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let srv_task = Arc::clone(&server);
+        let handle = tokio::spawn(async move {
+            let _ = srv_task.build_bundle(&args).await;
+        });
+        started_rx.await.unwrap();
+        let build_dir = observed_dir.lock().unwrap().clone().unwrap();
+        assert!(build_dir.exists(), "temp build dir should exist mid-flight");
+
+        handle.abort();
+        let _ = handle.await;
+        assert!(
+            !build_dir.exists(),
+            "TempDirGuard must delete private temp dir when build_bundle future is cancelled"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_group_transport_kills_grandchildren_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-overleaf-pgid-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let _dir_guard = TempDirGuard::new(dir.clone());
+        let grandchild_file = dir.join("grandchild.pid");
+        let script = format!(
+            "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > '{}' && exec sleep 60",
+            grandchild_file.display()
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]).stderr(Stdio::null());
+        let (transport, _shared_pgid) = ProcessGroupChildTransport::spawn(cmd).unwrap();
+
+        let wait_for_file = Instant::now() + Duration::from_secs(2);
+        let grandchild_pid = loop {
+            if let Ok(raw) = std::fs::read_to_string(&grandchild_file) {
+                if let Ok(pid) = raw.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                Instant::now() < wait_for_file,
+                "grandchild pid file timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let gc_pid = rustix::process::Pid::from_raw(grandchild_pid).unwrap();
+        assert!(rustix::process::test_kill_process(gc_pid).is_ok());
+
+        drop(transport);
+
+        let wait_dead = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_dead {
+            if rustix::process::test_kill_process(gc_pid).is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            rustix::process::test_kill_process(gc_pid).is_err(),
+            "grandchild {grandchild_pid} must be killed when ProcessGroupChildTransport drops"
         );
     }
 }

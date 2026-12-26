@@ -10,12 +10,12 @@ use crate::contracts::{
     RuntimeModel, RuntimeProbe, RuntimeSession, RuntimeTurnResult, RuntimeUsage, TurnRequest,
     TurnStatus,
 };
-#[cfg(unix)]
-use crate::process::safe_process_group_id;
 use crate::process::{
-    ensure_executable_dir_in_path, read_bounded_line, resolve_cli_executable, ChildGroupGuard,
-    DEFAULT_MAX_LINE_BYTES, TOOLCHAIN_ENV_VARS,
+    ensure_executable_dir_in_path, read_bounded_line, resolve_cli_executable_with_extra_dirs,
+    ChildGroupGuard, DEFAULT_MAX_LINE_BYTES, TOOLCHAIN_ENV_VARS,
 };
+#[cfg(unix)]
+use crate::process::{safe_process_group_id, TERMINATE_GRACE, TERMINATE_POLL};
 use crate::scope::{stop_unit, unit_was_oom_killed, wrap_scoped_command, ScopeEnvironment};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 
 pub const DRIVER: &str = "claude_code";
 const PROTOCOL: &str = "claude-stream-json-v1";
+const CLAUDE_EXTRA_HOME_BINS: &[&str] = &[".claude/local"];
 
 const CHILD_ENV: &[&str] = &[
     "HOME",
@@ -130,24 +131,87 @@ fn write_stream_json_user_frame(stdin: &mut ChildStdin, text: &str) -> Result<()
         .map_err(|_| RuntimeError::unavailable("claude_stdin_closed"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActiveChildPid {
+    generation: u64,
+    pid: u32,
+    escalation_started: bool,
+}
+
 #[derive(Clone)]
 pub struct ClaudeCancelHandle {
     cancelled: Arc<AtomicBool>,
-    child_pid: Arc<Mutex<Option<u32>>>,
+    child_pid: Arc<Mutex<Option<ActiveChildPid>>>,
+}
+
+#[cfg(unix)]
+fn signal_and_schedule_escalation(child_pid: &Arc<Mutex<Option<ActiveChildPid>>>) {
+    let escalate_gen = {
+        let mut guard = child_pid.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.as_mut() else {
+            return;
+        };
+        let Some(pgid) = safe_process_group_id(entry.pid) else {
+            return;
+        };
+        // SAFETY: holding `child_pid` prevents `ActiveClaudeChild` from reaping
+        // the leader and releasing its PGID (> 1) while we signal the group.
+        unsafe {
+            libc::kill(-pgid, libc::SIGTERM);
+        }
+        if entry.escalation_started {
+            None
+        } else {
+            entry.escalation_started = true;
+            Some(entry.generation)
+        }
+    };
+    let Some(target_gen) = escalate_gen else {
+        return;
+    };
+    let child_pid_bg = Arc::clone(child_pid);
+    let spawned = std::thread::Builder::new()
+        .name("tofu-claude-cancel-escalate".to_string())
+        .spawn(move || {
+            let steps = (TERMINATE_GRACE.as_millis() / TERMINATE_POLL.as_millis()).max(1);
+            for _ in 0..steps {
+                {
+                    let guard = child_pid_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_none_or(|entry| entry.generation != target_gen) {
+                        return;
+                    }
+                }
+                std::thread::sleep(TERMINATE_POLL);
+            }
+            let guard = child_pid_bg.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = (*guard).filter(|entry| entry.generation == target_gen) {
+                if let Some(pgid) = safe_process_group_id(entry.pid) {
+                    // SAFETY: holding `child_pid` guarantees this exact generation's
+                    // leader is still unreaped, so its PGID (> 1) cannot be recycled.
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+            }
+        });
+    if spawned.is_err() {
+        let guard = child_pid.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = (*guard).filter(|entry| entry.generation == target_gen) {
+            if let Some(pgid) = safe_process_group_id(entry.pid) {
+                // SAFETY: fallback immediate escalation under lock while leader is unreaped.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
 }
 
 impl ClaudeCancelHandle {
     pub fn request_cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         #[cfg(unix)]
-        if let Some(pgid) = (*self.child_pid.lock().unwrap_or_else(|e| e.into_inner()))
-            .and_then(safe_process_group_id)
-        {
-            // SAFETY: caller stops its own spawned child's process group (> 1).
-            unsafe {
-                libc::kill(-pgid, libc::SIGTERM);
-            }
-        }
+        signal_and_schedule_escalation(&self.child_pid);
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -158,8 +222,9 @@ impl ClaudeCancelHandle {
 pub struct ClaudeRuntime {
     binding: RuntimeBinding,
     sequence: u64,
+    next_pid_generation: u64,
     cancelled: Arc<AtomicBool>,
-    active_pid: Arc<Mutex<Option<u32>>>,
+    active_pid: Arc<Mutex<Option<ActiveChildPid>>>,
     active_stdin: Arc<Mutex<Option<ChildStdin>>>,
     steering_active: Arc<AtomicBool>,
 }
@@ -173,6 +238,7 @@ impl ClaudeRuntime {
         Ok(Self {
             binding,
             sequence: 0,
+            next_pid_generation: 0,
             cancelled: Arc::new(AtomicBool::new(false)),
             active_pid: Arc::new(Mutex::new(None)),
             active_stdin: Arc::new(Mutex::new(None)),
@@ -226,8 +292,12 @@ impl ClaudeRuntime {
 
     fn probe_with_timeout(&self, timeout: std::time::Duration) -> RuntimeProbe {
         let mut env = self.child_environment();
-        let Some(executable) = resolve_cli_executable(&self.binding.executable, "claude", &env)
-        else {
+        let Some(executable) = resolve_cli_executable_with_extra_dirs(
+            &self.binding.executable,
+            "claude",
+            &env,
+            CLAUDE_EXTRA_HOME_BINS,
+        ) else {
             return RuntimeProbe {
                 state: "missing_cli".to_string(),
                 driver: DRIVER.to_string(),
@@ -335,8 +405,13 @@ impl ClaudeRuntime {
         self.cancelled.store(false, Ordering::SeqCst);
 
         let mut env = self.child_environment();
-        let executable = resolve_cli_executable(&self.binding.executable, "claude", &env)
-            .ok_or_else(|| RuntimeError::unavailable("claude_command_missing"))?;
+        let executable = resolve_cli_executable_with_extra_dirs(
+            &self.binding.executable,
+            "claude",
+            &env,
+            CLAUDE_EXTRA_HOME_BINS,
+        )
+        .ok_or_else(|| RuntimeError::unavailable("claude_command_missing"))?;
         ensure_executable_dir_in_path(&executable, &mut env);
         let cwd = resolve_cwd(&self.binding, request)?;
 
@@ -425,13 +500,16 @@ impl ClaudeRuntime {
         let child = command
             .spawn()
             .map_err(|_| RuntimeError::unavailable("claude_spawn_failed"))?;
+        self.next_pid_generation = self.next_pid_generation.saturating_add(1);
         let mut active_child = ActiveClaudeChild::new(
             child,
+            self.next_pid_generation,
             scoped.unit.as_deref(),
             &scope_env,
             Arc::clone(&self.active_pid),
             Arc::clone(&self.active_stdin),
             Arc::clone(&self.steering_active),
+            &self.cancelled,
         );
 
         if steerable {
@@ -619,15 +697,13 @@ impl ClaudeRuntime {
             }
         }
 
-        drop(active_child);
+        let oom_killed = active_child.finish_and_check_oom();
 
         if self.cancelled.load(Ordering::SeqCst) {
             return Err(RuntimeError::Cancelled);
         }
-        if let Some(unit) = scoped.unit.as_deref() {
-            if unit_was_oom_killed(unit, &scope_env) {
-                return Err(RuntimeError::unavailable("oom_killed"));
-            }
+        if oom_killed {
+            return Err(RuntimeError::unavailable("oom_killed"));
         }
         if let Some(error) = terminal_error {
             return Err(error);
@@ -895,7 +971,7 @@ struct ActiveClaudeChild<'a> {
     child: Option<ChildGroupGuard>,
     unit: Option<&'a str>,
     scope_env: &'a ScopeEnvironment,
-    active_pid: Arc<Mutex<Option<u32>>>,
+    active_pid: Arc<Mutex<Option<ActiveChildPid>>>,
     active_stdin: Arc<Mutex<Option<ChildStdin>>>,
     steering_active: Arc<AtomicBool>,
 }
@@ -903,14 +979,25 @@ struct ActiveClaudeChild<'a> {
 impl<'a> ActiveClaudeChild<'a> {
     fn new(
         child: Child,
+        generation: u64,
         unit: Option<&'a str>,
         scope_env: &'a ScopeEnvironment,
-        active_pid: Arc<Mutex<Option<u32>>>,
+        active_pid: Arc<Mutex<Option<ActiveChildPid>>>,
         active_stdin: Arc<Mutex<Option<ChildStdin>>>,
         steering_active: Arc<AtomicBool>,
+        cancelled: &AtomicBool,
     ) -> Self {
         let guard = ChildGroupGuard::new(child);
-        *active_pid.lock().unwrap_or_else(|e| e.into_inner()) = guard.id();
+        *active_pid.lock().unwrap_or_else(|e| e.into_inner()) =
+            guard.id().map(|pid| ActiveChildPid {
+                generation,
+                pid,
+                escalation_started: false,
+            });
+        if cancelled.load(Ordering::SeqCst) {
+            #[cfg(unix)]
+            signal_and_schedule_escalation(&active_pid);
+        }
         Self {
             child: Some(guard),
             unit,
@@ -924,21 +1011,38 @@ impl<'a> ActiveClaudeChild<'a> {
     fn child_mut(&mut self) -> Option<&mut Child> {
         self.child.as_mut().and_then(ChildGroupGuard::child_mut)
     }
-}
 
-impl Drop for ActiveClaudeChild<'_> {
-    fn drop(&mut self) {
+    fn clear_handles_and_reap(&mut self) {
         self.steering_active.store(false, Ordering::SeqCst);
         let _ = self
             .active_stdin
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        // Clear `active_pid` before reaping so a concurrent cancel handle
-        // cannot signal a recycled PID after `wait()` completes.
+        // Clear `active_pid` before reaping so a concurrent cancel handle or
+        // escalation thread cannot signal a recycled PID after `wait()` completes.
         *self.active_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
         drop(self.child.take());
-        if let Some(unit) = self.unit {
+    }
+
+    /// Reap the child, query transient systemd scope OOM status BEFORE stopping
+    /// the unit (since `stop_unit` tears down/collects the unit), then stop the unit.
+    fn finish_and_check_oom(mut self) -> bool {
+        self.clear_handles_and_reap();
+        let oom_killed = self
+            .unit
+            .is_some_and(|unit| unit_was_oom_killed(unit, self.scope_env));
+        if let Some(unit) = self.unit.take() {
+            stop_unit(unit, self.scope_env);
+        }
+        oom_killed
+    }
+}
+
+impl Drop for ActiveClaudeChild<'_> {
+    fn drop(&mut self) {
+        self.clear_handles_and_reap();
+        if let Some(unit) = self.unit.take() {
             stop_unit(unit, self.scope_env);
         }
     }
@@ -1210,19 +1314,25 @@ echo '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-st
         let active_pid = Arc::new(Mutex::new(None));
         let active_stdin = Arc::new(Mutex::new(None));
         let steering_active = Arc::new(AtomicBool::new(false));
+        let cancelled = AtomicBool::new(false);
 
         let child = command.spawn().expect("spawn test child");
         let leader_pid = child.id() as libc::pid_t;
         let grandchild_pid: libc::pid_t = {
             let mut active = ActiveClaudeChild::new(
                 child,
+                1,
                 None,
                 &scope_env,
                 Arc::clone(&active_pid),
                 Arc::clone(&active_stdin),
                 Arc::clone(&steering_active),
+                &cancelled,
             );
-            assert_eq!(*active_pid.lock().unwrap(), Some(leader_pid as u32));
+            assert_eq!(
+                active_pid.lock().unwrap().map(|p| p.pid),
+                Some(leader_pid as u32)
+            );
             let stdin = active.child_mut().and_then(|c| c.stdin.take()).unwrap();
             *active_stdin.lock().unwrap() = Some(stdin);
             steering_active.store(true, Ordering::SeqCst);
@@ -1321,5 +1431,151 @@ echo '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-st
         let probe = outcome.unwrap();
         assert_eq!(probe.state, "unavailable");
         assert_eq!(probe.issue, "claude_version_timeout");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oom_check_runs_before_stop_unit_and_reports_oom_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let runtime_dir = dir.path().join("xdg-runtime");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        // Passive ScopeEnvironment::detect requires $XDG_RUNTIME_DIR/bus to exist.
+        std::fs::write(runtime_dir.join("bus"), b"").unwrap();
+
+        let order_log = dir.path().join("systemctl-order.log");
+        let stopped_marker = dir.path().join("unit-stopped");
+
+        // Fake systemd-run: skips systemd-run flags up to `--`, then execs the target binary.
+        let fake_systemd_run = bin_dir.join("systemd-run");
+        {
+            let body = r#"while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--" ]; then shift; break; fi
+    shift
+done
+exec "$@""#;
+            let script = write_fixture_script(&bin_dir, body);
+            std::fs::rename(script, &fake_systemd_run).unwrap();
+        }
+
+        // Fake systemctl: returns `oom-kill` ONLY if `stop` has NOT been invoked yet,
+        // proving `unit_was_oom_killed` executes strictly before `stop_unit`.
+        let fake_systemctl = bin_dir.join("systemctl");
+        {
+            let body = format!(
+                r#"printf '%s\n' "$2" >> "{log}"
+if [ "$2" = "stop" ]; then
+    : > "{stopped}"
+    exit 0
+fi
+if [ "$2" = "show" ]; then
+    if [ -f "{stopped}" ]; then
+        printf 'success\n'
+    else
+        printf 'oom-kill\n'
+    fi
+    exit 0
+fi"#,
+                log = order_log.display(),
+                stopped = stopped_marker.display(),
+            );
+            let script = write_fixture_script(&bin_dir, &body);
+            std::fs::rename(script, &fake_systemctl).unwrap();
+        }
+
+        // Fake claude exits abruptly without emitting a result frame (as on kernel OOM kill).
+        let fake_claude = write_fixture_script(dir.path(), "exit 137");
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let binding = RuntimeBinding {
+            runtime_instance_id: "claude-oom-test".to_string(),
+            driver: DRIVER.to_string(),
+            environment_id: "local".to_string(),
+            executable: fake_claude.to_string_lossy().into_owned(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            model_provider: "anthropic".to_string(),
+            options: BTreeMap::from([
+                ("use_systemd_scope".to_string(), json!(true)),
+                (
+                    "env".to_string(),
+                    json!({
+                        "PATH": path_env,
+                        "XDG_RUNTIME_DIR": runtime_dir.to_string_lossy(),
+                    }),
+                ),
+            ]),
+        };
+        let mut runtime = ClaudeRuntime::new(binding).unwrap();
+        let req = TurnRequest {
+            text: "trigger oom".to_string(),
+            model: String::new(),
+            workspace: dir.path().to_string_lossy().into_owned(),
+            approval_policy: "never".to_string(),
+            local_images: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        let err = runtime
+            .run_turn("conv-oom", None, false, "", &req, &mut |_| {})
+            .unwrap_err();
+        assert_eq!(err, RuntimeError::unavailable("oom_killed"));
+
+        let calls: Vec<String> = std::fs::read_to_string(&order_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            calls,
+            vec!["show".to_string(), "stop".to_string()],
+            "unit_was_oom_killed (show) must execute strictly before stop_unit (stop)"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_escalates_to_sigkill_for_sigterm_ignoring_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_fixture_script(
+            dir.path(),
+            r#"trap '' TERM
+echo '{"type":"stream_event","session_id":"cl-term","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"ready"}}}'
+sleep 30"#,
+        );
+        let binding = RuntimeBinding {
+            runtime_instance_id: "claude-escalate".to_string(),
+            driver: DRIVER.to_string(),
+            environment_id: "local".to_string(),
+            executable: script.to_string_lossy().into_owned(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            model_provider: "anthropic".to_string(),
+            options: BTreeMap::new(),
+        };
+        let mut runtime = ClaudeRuntime::new(binding).unwrap();
+        let cancel_handle = runtime.cancel_handle();
+        let req = TurnRequest {
+            text: "hang on sigterm".to_string(),
+            model: String::new(),
+            workspace: dir.path().to_string_lossy().into_owned(),
+            approval_policy: "never".to_string(),
+            local_images: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        let started = std::time::Instant::now();
+        let err = runtime
+            .run_turn("conv-esc", None, false, "", &req, &mut |ev| {
+                if ev.kind == EventKind::AgentMessageDelta {
+                    cancel_handle.request_cancel();
+                }
+            })
+            .unwrap_err();
+        assert_eq!(err, RuntimeError::Cancelled);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(6),
+            "SIGKILL escalation must unblock a SIGTERM-ignoring child promptly"
+        );
     }
 }

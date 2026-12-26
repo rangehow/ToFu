@@ -230,6 +230,25 @@ struct PendingComponent {
 /// the workspace (including chained dangling symlinks). Always returns the
 /// rebuilt canonicalized path (never a raw symlink path).
 pub fn resolve_confined_path(workspace_root: &Path, raw_path: &str) -> Result<PathBuf, String> {
+    resolve_confined_path_inner(workspace_root, raw_path, true)
+}
+
+/// Resolve `raw_path` strictly inside `workspace_root`, canonically confining
+/// every parent directory component while leaving the final leaf component
+/// unfollowed so delete/move/rewind operate on a leaf symlink itself rather
+/// than its target.
+pub(crate) fn resolve_confined_parent_and_leaf(
+    workspace_root: &Path,
+    raw_path: &str,
+) -> Result<PathBuf, String> {
+    resolve_confined_path_inner(workspace_root, raw_path, false)
+}
+
+fn resolve_confined_path_inner(
+    workspace_root: &Path,
+    raw_path: &str,
+    follow_leaf: bool,
+) -> Result<PathBuf, String> {
     if raw_path.is_empty() {
         return Err("path must not be empty".to_owned());
     }
@@ -331,6 +350,14 @@ pub fn resolve_confined_path(workspace_root: &Path, raw_path: &str) -> Result<Pa
             }
             PathToken::Normal(name) => {
                 if in_missing_tail {
+                    resolved.push(name);
+                    continue;
+                }
+                if !follow_leaf && queue.is_empty() && !item.from_symlink {
+                    if let Ok(canon_parent) = fs::canonicalize(&resolved) {
+                        resolved = canon_parent;
+                        deepest_existing = resolved.clone();
+                    }
                     resolved.push(name);
                     continue;
                 }
@@ -2312,7 +2339,7 @@ fn replace_symbol_span(
         .all(|b| b == b' ' || b == b'\t');
     let suffix_ws_only = tail_on_line.bytes().all(|b| b == b' ' || b == b'\t');
 
-    let uses_crlf = source.contains("\r\n");
+    let uses_crlf = detect_majority_crlf(source);
     let rep_lf = replacement.replace("\r\n", "\n");
 
     let (splice_lo, splice_hi, body) = if prefix_ws_only && suffix_ws_only {
@@ -2371,14 +2398,78 @@ pub(super) struct AppliedEdit {
     pub(super) replacements: usize,
 }
 
+fn detect_majority_crlf(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut crlf = 0usize;
+    let mut lf = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            if i > 0 && bytes[i - 1] == b'\r' {
+                crlf += 1;
+            } else {
+                lf += 1;
+            }
+        }
+    }
+    crlf > lf
+}
+
+fn strip_utf8_bom(text: &str) -> (bool, &str) {
+    match text.strip_prefix('\u{FEFF}') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    }
+}
+
+fn reattach_utf8_bom(has_bom: bool, text: String) -> String {
+    if has_bom && !text.starts_with('\u{FEFF}') {
+        let mut out = String::with_capacity(3 + text.len());
+        out.push('\u{FEFF}');
+        out.push_str(&text);
+        out
+    } else {
+        text
+    }
+}
+
 /// Apply one parsed edit (exact/drift-tolerant, optional `start_line`/`end_line`
 /// scope, or fail-closed AST `symbol` target) to an in-memory file buffer.
 /// Shared by `fs_ops::edit_local_files` and `managed_file_write::Binding::run`.
 pub(super) fn apply_parsed_edit(source: &str, edit: &ParsedEdit) -> Result<AppliedEdit, String> {
+    let (has_bom, body) = strip_utf8_bom(source);
+    let uses_crlf = detect_majority_crlf(body);
+    let target_clean = if has_bom {
+        edit.edit
+            .target
+            .strip_prefix('\u{FEFF}')
+            .unwrap_or(&edit.edit.target)
+    } else {
+        edit.edit.target.as_str()
+    };
+    let replacement_clean = if has_bom {
+        edit.edit
+            .replacement
+            .strip_prefix('\u{FEFF}')
+            .unwrap_or(&edit.edit.replacement)
+    } else {
+        edit.edit.replacement.as_str()
+    };
+    let replacement_aligned: std::borrow::Cow<'_, str> = if !uses_crlf
+        && !body.contains("\r\n")
+        && replacement_clean.contains("\r\n")
+        && !target_clean.contains("\r\n")
+    {
+        std::borrow::Cow::Owned(replacement_clean.replace("\r\n", "\n"))
+    } else if uses_crlf && !replacement_clean.contains("\r\n") && replacement_clean.contains('\n') {
+        std::borrow::Cow::Owned(replacement_clean.replace('\n', "\r\n"))
+    } else {
+        std::borrow::Cow::Borrowed(replacement_clean)
+    };
+
     let explicit_scope = match (edit.start_line, edit.end_line) {
         (None, None) => None,
         (s, e) => {
-            let total_lines = source.lines().count();
+            let total_lines = body.lines().count();
             let lo = s.unwrap_or(1);
             if total_lines == 0 || lo > total_lines {
                 return Err(format!(
@@ -2391,9 +2482,19 @@ pub(super) fn apply_parsed_edit(source: &str, edit: &ParsedEdit) -> Result<Appli
         }
     };
 
+    let restore_eol_and_bom = |mut applied: AppliedEdit| -> AppliedEdit {
+        if uses_crlf && !applied.new_content.contains("\r\n") && applied.new_content.contains('\n')
+        {
+            applied.new_content = applied.new_content.replace('\n', "\r\n");
+        } else if !uses_crlf && detect_majority_crlf(&applied.new_content) {
+            applied.new_content = applied.new_content.replace("\r\n", "\n");
+        }
+        applied.new_content = reattach_utf8_bom(has_bom, applied.new_content);
+        applied
+    };
+
     if let Some(symbol_query) = &edit.symbol {
-        let Some(parsed) =
-            super::ast_parser::parse_file_for_path(Path::new(&edit.rel_path), source)
+        let Some(parsed) = super::ast_parser::parse_file_for_path(Path::new(&edit.rel_path), body)
         else {
             return Err(format!(
                 "Error editing {} [symbol_unsupported]: AST symbol targeting is not supported for '{}' (unsupported language extension). Use `target` with optional `start_line`/`end_line` instead.",
@@ -2402,36 +2503,37 @@ pub(super) fn apply_parsed_edit(source: &str, edit: &ParsedEdit) -> Result<Appli
         };
         let sym = resolve_ast_symbol(&parsed, &edit.rel_path, symbol_query, explicit_scope)?;
         if !edit.has_target {
-            let new_content = replace_symbol_span(source, sym, &edit.edit.replacement)
+            let new_content = replace_symbol_span(body, sym, replacement_clean)
                 .map_err(|err| format!("Error editing {}: {err}", edit.rel_path))?;
             return Ok(AppliedEdit {
-                new_content,
+                new_content: reattach_utf8_bom(has_bom, new_content),
                 replacements: 1,
             });
         }
         // Both `symbol` AND `target` supplied: scope `target` diff strictly to the symbol's lines.
         let outcome = tofu_project::edit_text::edit_buffer_in_line_range(
-            source,
+            body,
             &edit.rel_path,
-            &edit.edit.target,
-            &edit.edit.replacement,
+            target_clean,
+            replacement_aligned.as_ref(),
             edit.edit.replace_all,
             Some(sym.start_line),
             Some(sym.end_line),
         );
-        return finalize_diff_outcome(source, edit, outcome, Some((sym.start_line, sym.end_line)));
+        return finalize_diff_outcome(body, edit, outcome, Some((sym.start_line, sym.end_line)))
+            .map(restore_eol_and_bom);
     }
 
     let outcome = tofu_project::edit_text::edit_buffer_in_line_range(
-        source,
+        body,
         &edit.rel_path,
-        &edit.edit.target,
-        &edit.edit.replacement,
+        target_clean,
+        replacement_aligned.as_ref(),
         edit.edit.replace_all,
         edit.start_line,
         edit.end_line,
     );
-    finalize_diff_outcome(source, edit, outcome, explicit_scope)
+    finalize_diff_outcome(body, edit, outcome, explicit_scope).map(restore_eol_and_bom)
 }
 
 fn finalize_diff_outcome(
@@ -2700,7 +2802,7 @@ pub fn tool_delete_file(workspace: &Path, mutex: &FileEditMutex, args: &Value) -
     else {
         return ("Error: delete_file requires path".into(), true);
     };
-    let target = match resolve_confined_path(workspace, rel) {
+    let target = match resolve_confined_parent_and_leaf(workspace, rel) {
         Ok(p) => p,
         Err(err) => return (format!("Error deleting {rel}: {err}"), true),
     };
@@ -2743,22 +2845,22 @@ pub fn tool_move_file(workspace: &Path, mutex: &FileEditMutex, args: &Value) -> 
         .get("overwrite")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let src = match resolve_confined_path(workspace, src_rel) {
+    let src = match resolve_confined_parent_and_leaf(workspace, src_rel) {
         Ok(p) => p,
         Err(err) => return (format!("Error moving {src_rel}: {err}"), true),
     };
-    let dst = match resolve_confined_path(workspace, dst_rel) {
+    let dst = match resolve_confined_parent_and_leaf(workspace, dst_rel) {
         Ok(p) => p,
         Err(err) => return (format!("Error moving to {dst_rel}: {err}"), true),
     };
     let _guard = mutex.lock_paths(&[src.clone(), dst.clone()]);
-    if !src.exists() {
+    if src.symlink_metadata().is_err() {
         return (
             format!("Error moving {src_rel}: source does not exist"),
             true,
         );
     }
-    if dst.exists() && !overwrite {
+    if dst.symlink_metadata().is_ok() && !overwrite {
         return (
             format!("Error moving to {dst_rel}: destination already exists and overwrite is false"),
             true,
@@ -3231,6 +3333,8 @@ pub(super) fn tool_apply_patch_with_paths(
                     );
                 }
                 let mut file_lines: Vec<String> = Vec::new();
+                let mut add_has_bom = false;
+                let mut add_uses_crlf = false;
                 if let Some(bytes) = existing {
                     if looks_binary(bytes) {
                         return (
@@ -3252,7 +3356,10 @@ pub(super) fn tool_apply_patch_with_paths(
                             Vec::new(),
                         );
                     };
-                    let norm = raw.replace("\r\n", "\n");
+                    let (bom, body_no_bom) = strip_utf8_bom(&raw);
+                    add_has_bom = bom;
+                    add_uses_crlf = detect_majority_crlf(body_no_bom);
+                    let norm = body_no_bom.replace("\r\n", "\n");
                     let body = norm.strip_suffix('\n').unwrap_or(&norm);
                     if !(body.is_empty() && norm.is_empty()) {
                         file_lines = body.split('\n').map(str::to_owned).collect();
@@ -3262,9 +3369,13 @@ pub(super) fn tool_apply_patch_with_paths(
                     file_lines.extend(hunk.new_lines.iter().cloned());
                 }
                 let mut rebuilt = file_lines.join("\n");
-                if !rebuilt.is_empty() && !rebuilt.ends_with('\n') {
+                if !file_lines.is_empty() {
                     rebuilt.push('\n');
                 }
+                if add_uses_crlf {
+                    rebuilt = rebuilt.replace('\n', "\r\n");
+                }
+                let rebuilt = reattach_utf8_bom(add_has_bom, rebuilt);
                 let bytes = rebuilt.into_bytes();
                 working.insert(target.clone(), Some(bytes.clone()));
                 file_ops_to_publish.push((fp.rel_path.clone(), target.clone(), Some(bytes)));
@@ -3308,11 +3419,12 @@ pub(super) fn tool_apply_patch_with_paths(
                     }
                 };
                 let before_snapshot_str = raw_current.clone();
-                let uses_crlf = raw_current.contains("\r\n");
-                let norm_current = if uses_crlf {
-                    raw_current.replace("\r\n", "\n")
+                let (has_bom, current_no_bom) = strip_utf8_bom(&raw_current);
+                let uses_crlf = detect_majority_crlf(current_no_bom);
+                let norm_current = if current_no_bom.contains("\r\n") {
+                    current_no_bom.replace("\r\n", "\n")
                 } else {
-                    raw_current
+                    current_no_bom.to_owned()
                 };
                 let trailing_newline = norm_current.ends_with('\n');
                 let body_without_trail = norm_current.strip_suffix('\n').unwrap_or(&norm_current);
@@ -3541,12 +3653,13 @@ pub(super) fn tool_apply_patch_with_paths(
                 }
 
                 let mut rebuilt = file_lines.join("\n");
-                if trailing_newline && !rebuilt.is_empty() && !rebuilt.ends_with('\n') {
+                if trailing_newline && !file_lines.is_empty() {
                     rebuilt.push('\n');
                 }
                 if uses_crlf {
                     rebuilt = rebuilt.replace('\n', "\r\n");
                 }
+                let rebuilt = reattach_utf8_bom(has_bom, rebuilt);
                 let rebuilt_bytes = rebuilt.into_bytes();
 
                 if let Some((dest_rel, dest_target)) = &op.move_dest {
@@ -5498,217 +5611,8 @@ impl Other {
         };
         assert!(unsup_out.contains("[symbol_unsupported]"), "{unsup_out}");
     }
-
-    #[test]
-    fn apply_patch_codex_v4a_full_matrix_add_update_delete_move_crlf_rollback_and_hints() {
-        let ws = TempWorkspace::new("patch-v4a");
-        let mutex = FileEditMutex::new();
-
-        // Prepare files:
-        // - `dup.rs`: two functions with identical body (`fn alpha` and `fn beta`) + CRLF endings
-        // - `legacy.rs`: will be updated AND moved via `*** Move to: modern/service.rs`
-        // - `trash.txt`: will be deleted via `*** Delete File:`
-        fs::write(
-            ws.path().join("dup.rs"),
-            "fn alpha() {\r\n    let v = 1;\r\n    println!(\"{v}\");\r\n}\r\n\r\nfn beta() {\r\n    let v = 1;\r\n    println!(\"{v}\");\r\n}\r\n",
-        )
-        .unwrap();
-        fs::write(
-            ws.path().join("legacy.rs"),
-            "pub fn version() -> &'static str {\n    \"v1\"\n}\n",
-        )
-        .unwrap();
-        fs::write(ws.path().join("trash.txt"), "obsolete\n").unwrap();
-
-        // 1. Multi-file Codex V4A patch exercising Add, Update (with semantic `@@ fn beta()`
-        //    and CRLF preservation), Move to + Update, and Delete in one atomic transaction!
-        let v4a_patch = "\
-*** Begin Patch
-*** Add File: created/hello.rs
-+pub fn hello() -> i32 {
-+    42
-+}
-*** Update File: dup.rs
-@@ fn beta()
-     let v = 1;
--    println!(\"{v}\");
-+    let doubled = v * 2;
-+    println!(\"{doubled}\");
-*** Update File: legacy.rs
-*** Move to: modern/service.rs
-@@ fn version
--    \"v1\"
-+    \"v2\"
-*** Delete File: trash.txt
-*** End Patch
-";
-        let (msg, is_err) = tool_apply_patch(ws.path(), &mutex, &json!({"patch": v4a_patch}));
-        assert!(!is_err, "Codex V4A patch failed: {msg}");
-        assert!(msg.contains("applied patch to 4 file(s)"), "{msg}");
-        assert!(
-            msg.contains("@@ created/hello.rs:L1-3 (created; 3 lines) @@"),
-            "receipt must include created file snippet: {msg}"
-        );
-        assert!(
-            msg.contains("@@ dup.rs:L8-9 (was L8, delta +1; 10 lines) @@"),
-            "receipt must include exact shifted post-edit hunk for dup.rs: {msg}"
-        );
-        assert!(
-            msg.contains("@@ legacy.rs -> modern/service.rs (moved + updated; 3 lines) @@"),
-            "receipt must include move receipt: {msg}"
-        );
-        assert!(msg.contains("@@ trash.txt (deleted) @@"), "{msg}");
-
-        // Verify disk contents + CRLF preservation + move deletion + file deletion!
-        assert_eq!(
-            fs::read_to_string(ws.path().join("created/hello.rs")).unwrap(),
-            "pub fn hello() -> i32 {\n    42\n}\n"
-        );
-        let dup_after = fs::read_to_string(ws.path().join("dup.rs")).unwrap();
-        assert!(
-            dup_after.contains("fn alpha() {\r\n    let v = 1;\r\n    println!(\"{v}\");\r\n}"),
-            "fn alpha must remain untouched with CRLF: {dup_after:?}"
-        );
-        assert!(
-            dup_after.contains("fn beta() {\r\n    let v = 1;\r\n    let doubled = v * 2;\r\n    println!(\"{doubled}\");\r\n}"),
-            "fn beta must be updated with CRLF preserved: {dup_after:?}"
-        );
-        assert!(
-            !ws.path().join("legacy.rs").exists(),
-            "moved source must be removed"
-        );
-        assert_eq!(
-            fs::read_to_string(ws.path().join("modern/service.rs")).unwrap(),
-            "pub fn version() -> &'static str {\n    \"v2\"\n}\n"
-        );
-        assert!(
-            !ws.path().join("trash.txt").exists(),
-            "deleted file must be removed"
-        );
-
-        // 2. Hunk mismatch in V4A (AND unified diff) attaches `find_closest_anchor_window`
-        //    numbered recovery hints for 1-turn self-correction!
-        let bad_v4a = "\
-*** Begin Patch
-*** Update File: dup.rs
-@@ fn beta()
-     let v = 1;
--    let double_typo = v * 2;
-+    let doubled = v * 3;
-*** End Patch
-";
-        let (hint_msg, hint_err) = tool_apply_patch(ws.path(), &mutex, &json!({"patch": bad_v4a}));
-        assert!(hint_err, "mismatched V4A hunk must fail");
-        assert!(
-            hint_msg.contains("[hunk_not_found]")
-                && hint_msg.contains("Closest match near lines")
-                && hint_msg.contains("let doubled = v * 2;")
-                && hint_msg.contains("`read_file`"),
-            "apply_patch mismatch must attach closest-anchor numbered recovery hint: {hint_msg}"
-        );
-
-        // 3. Atomic multi-file rollback for Codex V4A including Move-to!
-        //    File 1 updates `created/hello.rs`, File 2 moves `modern/service.rs -> moved2.rs`,
-        //    File 3 fails to create under regular file `blocker`.
-        //    On failure, `created/hello.rs` AND `modern/service.rs` MUST be restored verbatim
-        //    and `moved2.rs` MUST NOT exist!
-        fs::write(ws.path().join("blocker"), "not-a-dir").unwrap();
-        let rb_v4a = "\
-*** Begin Patch
-*** Update File: created/hello.rs
-@@ pub fn hello
--    42
-+    999
-*** Update File: modern/service.rs
-*** Move to: moved2.rs
-@@ fn version
--    \"v2\"
-+    \"v3\"
-*** Add File: blocker/impossible.rs
-+fn boom() {}
-*** End Patch
-";
-        let (rb_msg, rb_err) = tool_apply_patch(ws.path(), &mutex, &json!({"patch": rb_v4a}));
-        assert!(rb_err && rb_msg.contains("rolled back"), "{rb_msg}");
-        assert_eq!(
-            fs::read_to_string(ws.path().join("created/hello.rs")).unwrap(),
-            "pub fn hello() -> i32 {\n    42\n}\n",
-            "file 1 must roll back to exact preimage"
-        );
-        assert_eq!(
-            fs::read_to_string(ws.path().join("modern/service.rs")).unwrap(),
-            "pub fn version() -> &'static str {\n    \"v2\"\n}\n",
-            "moved source file must be restored on rollback"
-        );
-        assert!(
-            !ws.path().join("moved2.rs").exists(),
-            "moved destination file must be removed on rollback"
-        );
-
-        // 4. Path escape via V4A `*** Move to:` is refused before locking/mutating!
-        let escape_v4a = "\
-*** Begin Patch
-*** Update File: modern/service.rs
-*** Move to: ../outside.rs
-*** End Patch
-";
-        let (esc_msg, esc_err) = tool_apply_patch(ws.path(), &mutex, &json!({"patch": escape_v4a}));
-        assert!(
-            esc_err && esc_msg.contains("escapes workspace root"),
-            "{esc_msg}"
-        );
-        assert!(ws.path().join("modern/service.rs").exists());
-
-        // 5. Unified diff hunk mismatch also attaches `find_closest_anchor_window` numbered recovery hint!
-        let bad_unified = "\
---- a/dup.rs
-+++ b/dup.rs
-@@ -6,3 +6,3 @@
- fn beta() {
--    let v = 999;
-+    let v = 2;
-";
-        let (u_hint, u_err) = tool_apply_patch(ws.path(), &mutex, &json!({"patch": bad_unified}));
-        assert!(u_err, "mismatched unified diff hunk must fail");
-        assert!(
-            u_hint.contains("[hunk_not_found]")
-                && u_hint.contains("Closest match near lines")
-                && u_hint.contains("let v = 1;")
-                && u_hint.contains("`read_file`"),
-            "unified diff mismatch must attach closest-anchor recovery hint: {u_hint}"
-        );
-
-        // 6. Codex V4A `*** End of File` anchor and uniform indent drift work cleanly!
-        let indent_v4a = "\
-*** Begin Patch
-*** Update File: created/hello.rs
-@@ pub fn hello
--42
-+84
-*** End Patch
-";
-        let (ind_msg, ind_err) = tool_apply_patch(ws.path(), &mutex, &json!({"patch": indent_v4a}));
-        assert!(!ind_err, "uniform indent drift V4A must apply: {ind_msg}");
-        assert_eq!(
-            fs::read_to_string(ws.path().join("created/hello.rs")).unwrap(),
-            "pub fn hello() -> i32 {\n    84\n}\n"
-        );
-
-        let eof_v4a = "\
-*** Begin Patch
-*** Update File: created/hello.rs
-@@
--    84
-+    128
- }
-*** End of File
-*** End Patch
-";
-        let (eof_msg, eof_err) = tool_apply_patch(ws.path(), &mutex, &json!({"patch": eof_v4a}));
-        assert!(!eof_err, "EOF-anchored V4A hunk must apply: {eof_msg}");
-        assert_eq!(
-            fs::read_to_string(ws.path().join("created/hello.rs")).unwrap(),
-            "pub fn hello() -> i32 {\n    128\n}\n"
-        );
-    }
 }
+
+#[cfg(test)]
+#[path = "fs_ops_w3a_tests.rs"]
+mod w3a_tests;

@@ -920,6 +920,75 @@ pub(in crate::engine::tools) fn managed_worktree_base_dir(
         .map_err(|err| format!("Cannot create private fallback worktree directory: {err}"))
 }
 
+fn resolve_git_common_dir(dir: &Path) -> Result<PathBuf, String> {
+    let raw = git_output(dir, &["rev-parse", "--git-common-dir"])?;
+    let path = PathBuf::from(&raw);
+    let resolved = if path.is_absolute() {
+        path
+    } else {
+        dir.join(path)
+    };
+    std::fs::canonicalize(&resolved).map_err(|err| {
+        format!(
+            "cannot canonicalize git common dir {}: {err}",
+            resolved.display()
+        )
+    })
+}
+
+fn validate_existing_worker_worktree(
+    project_path: &Path,
+    worktree_dir: &Path,
+    expected_branch: &str,
+    base_sha: &str,
+    require_base_ancestor: bool,
+) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(worktree_dir)
+        .map_err(|err| format!("cannot stat existing worktree path: {err}"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("existing worktree path is not a regular directory".to_owned());
+    }
+    let canon_wt = std::fs::canonicalize(worktree_dir)
+        .map_err(|err| format!("cannot canonicalize existing worktree path: {err}"))?;
+    let toplevel = git_output(worktree_dir, &["rev-parse", "--show-toplevel"])
+        .map_err(|err| format!("existing path is not a valid git worktree: {err}"))?;
+    let canon_top = std::fs::canonicalize(&toplevel).unwrap_or_else(|_| PathBuf::from(&toplevel));
+    if canon_top != canon_wt {
+        return Err(format!(
+            "existing directory is not a worktree root (toplevel `{}` != `{}`)",
+            canon_top.display(),
+            canon_wt.display()
+        ));
+    }
+    let wt_common = resolve_git_common_dir(worktree_dir)?;
+    let repo_common = resolve_git_common_dir(project_path)?;
+    if wt_common != repo_common {
+        return Err(format!(
+            "existing worktree belongs to a different repository (`{}` != `{}`)",
+            wt_common.display(),
+            repo_common.display()
+        ));
+    }
+    let current_branch = git_output(
+        worktree_dir,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+    )
+    .map_err(|_| format!("existing worktree is detached or missing branch `{expected_branch}`"))?;
+    if current_branch != expected_branch {
+        return Err(format!(
+            "existing worktree is on branch `{current_branch}`, expected `{expected_branch}`"
+        ));
+    }
+    let wt_head = git_output(worktree_dir, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .map_err(|err| format!("existing worktree HEAD is unreadable: {err}"))?;
+    if require_base_ancestor && !git_is_ancestor(worktree_dir, base_sha, &wt_head)? {
+        return Err(format!(
+            "existing worktree HEAD `{wt_head}` does not contain required base commit `{base_sha}`"
+        ));
+    }
+    Ok(())
+}
+
 pub(in crate::engine::tools) fn prepare_worker_workspace_from_ref(
     project_path: &Path,
     data_root: Option<&Path>,
@@ -955,10 +1024,11 @@ pub(in crate::engine::tools) fn prepare_worker_workspace_from_ref(
     };
     let worktree_dir = worktree_parent.join(assignment_id);
     let branch = format!("worker/{assignment_id}");
+    let explicit_base_ref = base_ref.map(str::trim).filter(|s| !s.is_empty());
     // When no explicit prerequisite base_ref is given, check whether the Layer 1
     // integration ref is strictly ahead of canonical HEAD so multi-wave workers
     // stack onto verified landed work even while the canonical checkout is dirty.
-    let integration_ahead_tip = if base_ref.is_none_or(|s| s.trim().is_empty()) {
+    let integration_ahead_tip = if explicit_base_ref.is_none() {
         tofu_project::git_landing_engine::default_integration_ref_name(project_path)
             .ok()
             .and_then(|int_ref| {
@@ -984,37 +1054,60 @@ pub(in crate::engine::tools) fn prepare_worker_workspace_from_ref(
     } else {
         None
     };
-    let target_ref = base_ref
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let target_ref = explicit_base_ref
         .or(integration_ahead_tip.as_deref())
         .unwrap_or("HEAD");
 
     // Pin the immutable starting commit before contending for registration.
-    let base_sha =
-        match git_output(project_path, &["rev-parse", "--verify", target_ref]).or_else(|err| {
-            if target_ref == "HEAD" {
-                Err(err)
-            } else {
-                git_output(project_path, &["rev-parse", "HEAD"])
+    // An explicit caller `base_ref` MUST resolve as a commit (fail closed; never
+    // silently fall back to HEAD).
+    let base_sha = match git_output(
+        project_path,
+        &["rev-parse", "--verify", &format!("{target_ref}^{{commit}}")],
+    )
+    .or_else(|err| {
+        if explicit_base_ref.is_some() || target_ref == "HEAD" {
+            Err(err)
+        } else {
+            git_output(project_path, &["rev-parse", "HEAD"])
+        }
+    }) {
+        Ok(sha) => sha,
+        Err(err) => {
+            if explicit_base_ref.is_some() {
+                return Err(format!(
+                    "Cannot create isolated git worktree for worker {assignment_id} \
+                     (explicit base_ref `{target_ref}` failed to resolve in {}): {err}",
+                    project_path.display()
+                ));
             }
-        }) {
-            Ok(sha) => sha,
-            Err(err) => {
-                if !read_only {
-                    return Err(format!(
-                        "Cannot create isolated git worktree for writable worker {assignment_id} \
-                         (failed to resolve HEAD in {}): {err}",
-                        project_path.display()
-                    ));
-                }
-                return Ok((project_path.to_path_buf(), None, None));
+            if !read_only {
+                return Err(format!(
+                    "Cannot create isolated git worktree for writable worker {assignment_id} \
+                     (failed to resolve HEAD in {}): {err}",
+                    project_path.display()
+                ));
             }
-        };
+            return Ok((project_path.to_path_buf(), None, None));
+        }
+    };
     {
         let repo_lock = worktree_repo_lock(project_path);
         let _guard = repo_lock.lock().unwrap_or_else(|p| p.into_inner());
-        if worktree_dir.exists() {
+        if std::fs::symlink_metadata(&worktree_dir).is_ok() {
+            validate_existing_worker_worktree(
+                project_path,
+                &worktree_dir,
+                &branch,
+                &base_sha,
+                explicit_base_ref.is_some(),
+            )
+            .map_err(|reason| {
+                format!(
+                    "Refusing to reuse invalid existing worktree `{}` for worker {assignment_id}: {reason}",
+                    worktree_dir.display()
+                )
+            })?;
             return Ok((worktree_dir, Some(branch), Some(base_sha)));
         }
         let wt_str = worktree_dir.to_string_lossy().into_owned();

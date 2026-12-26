@@ -153,14 +153,16 @@ fn receipt_capacity() -> usize {
         .and_then(|value| value.parse().ok())
         .unwrap_or_else(|| {
             *DEFAULT.get_or_init(|| {
-                let contract: Value = serde_json::from_str(include_str!(concat!(
+                serde_json::from_str::<Value>(include_str!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
                     "/../../contracts/resource_policy_v1.json"
                 )))
-                .expect("resource policy contract");
-                contract["launch_settings"][ENV]["defaults"]["personal"]
-                    .as_u64()
-                    .expect("tool receipt retention default") as usize
+                .ok()
+                .and_then(|contract| {
+                    contract["launch_settings"][ENV]["defaults"]["personal"].as_u64()
+                })
+                .map(|v| v as usize)
+                .unwrap_or(64)
             })
         })
 }
@@ -2255,58 +2257,223 @@ impl ProductionToolPort {
         });
     }
 
-    fn check_tool_admission(&self, call: &ToolCall, cancel: &CancelToken) -> Option<ToolRun> {
+    fn check_tool_name_admission(&self, name: &str, cancel: &CancelToken) -> Option<ToolRun> {
         if cancel.is_cancelled() {
             return Some(ToolRun::Cancelled { entered: false });
         }
-        if self.plan_mode_soft_revoked.contains(&call.name) {
+        if self.plan_mode_soft_revoked.contains(name) {
             return Some(ToolRun::RefusedBeforeEntry {
                 reason: format!(
                     "Error (plan_mode_soft_revoked): Tool {:?} is revoked while Plan Mode is active; inspect read-only files and present a plan instead.",
-                    call.name
+                    name
                 ),
             });
         }
-        let tool_ns = if let Some(rest) = call.name.strip_prefix("mcp__") {
+        let tool_ns = if let Some(rest) = name.strip_prefix("mcp__") {
             rest.split_once("__").map(|(s, _)| s).unwrap_or("mcp")
         } else {
             ""
         };
         if let Some(rule) = crate::tools_catalog::tool_lifecycle::matching_disabled_rule(
-            &call.name,
+            name,
             tool_ns,
             &self.disabled_rules,
         ) {
             return Some(ToolRun::RefusedBeforeEntry {
                 reason: format!(
                     "Error (disabled_by_user): Tool {:?} is disabled for this conversation (matched rule {:?}).",
-                    call.name, rule
+                    name, rule
                 ),
             });
         }
-        if self.disabled_tools.contains(&call.name) {
+        if self.disabled_tools.contains(name) {
             return Some(ToolRun::RefusedBeforeEntry {
                 reason: format!(
                     "Error (disabled_by_user): Tool {:?} is disabled for this Turn.",
-                    call.name
+                    name
                 ),
             });
         }
-        if self.session_role.is_coordination_role() && surface::is_direct_execution_tool(&call.name)
-        {
+        if self.session_role.is_coordination_role() && surface::is_direct_execution_tool(name) {
             return Some(ToolRun::RefusedBeforeEntry {
                 reason: format!(
                     "Dispatch-only {:?} cannot run {:?} directly; delegate execution to a Worker via delegate_project_work.",
-                    self.session_role, call.name
+                    self.session_role, name
                 ),
             });
         }
-        if self.dag_read_only && !self::tool_role_policy::dag_worker_tool(&call.name, false) {
+        if self.dag_read_only && !self::tool_role_policy::dag_worker_tool(name, false) {
             return Some(ToolRun::RefusedBeforeEntry {
                 reason: "Read-only project worker tool scope".into(),
             });
         }
         None
+    }
+
+    fn mcp_call_inner_target(args: &Value) -> Option<String> {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|a| !a.is_empty());
+        if let Some(act) = action {
+            if act != "call_tool" {
+                return args
+                    .get("server")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|server| format!("mcp__{server}__{act}"));
+            }
+        }
+        args.get("name")
+            .or_else(|| args.get("tool"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    fn check_mcp_call_inner_admission(
+        &self,
+        args: &Value,
+        cancel: &CancelToken,
+    ) -> Option<ToolRun> {
+        let target = Self::mcp_call_inner_target(args)?;
+        self.check_tool_name_admission(&target, cancel)
+    }
+
+    fn check_tool_admission(&self, call: &ToolCall, cancel: &CancelToken) -> Option<ToolRun> {
+        if let Some(refused) = self.check_tool_name_admission(&call.name, cancel) {
+            return Some(refused);
+        }
+        if call.name == "mcp_call" {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&call.arguments) {
+                if let Some(refused) = self.check_mcp_call_inner_admission(&parsed, cancel) {
+                    return Some(refused);
+                }
+            }
+        }
+        None
+    }
+
+    fn move_file_target_paths(args: &Value) -> impl Iterator<Item = &str> {
+        ["source", "from", "src", "destination", "to", "dst"]
+            .into_iter()
+            .filter_map(move |key| args.get(key).and_then(Value::as_str))
+    }
+
+    fn extract_patch_target_paths(patch_text: &str) -> Vec<String> {
+        use tofu_project::edit_text::FilePatchAction;
+
+        if let Ok(parsed) = tofu_project::edit_text::parse_patch(patch_text) {
+            let mut paths = Vec::with_capacity(parsed.files.len());
+            for fp in parsed.files {
+                paths.push(fp.rel_path);
+                if let FilePatchAction::Update {
+                    move_to: Some(dest),
+                } = fp.action
+                {
+                    paths.push(dest);
+                }
+            }
+            return paths;
+        }
+        let mut paths = Vec::new();
+        for line in patch_text.lines() {
+            if let Some(rest) = line.strip_prefix("+++ ") {
+                let p = rest.split('\t').next().unwrap_or(rest).trim();
+                let p = p
+                    .strip_prefix("b/")
+                    .or_else(|| p.strip_prefix("a/"))
+                    .unwrap_or(p);
+                if !p.is_empty() && p != "/dev/null" {
+                    paths.push(p.to_owned());
+                }
+            } else if let Some(rest) = line
+                .strip_prefix("*** Update File:")
+                .or_else(|| line.strip_prefix("*** Add File:"))
+                .or_else(|| line.strip_prefix("*** Delete File:"))
+                .or_else(|| line.strip_prefix("*** Move to:"))
+            {
+                let p = rest.trim();
+                if !p.is_empty() {
+                    paths.push(p.to_owned());
+                }
+            }
+        }
+        paths
+    }
+
+    fn prepare_domain_cli_payload(
+        &self,
+        domain: DomainKind,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<Map<String, Value>, String> {
+        let mut payload = args.as_object().cloned().unwrap_or_default();
+        let effective_ws = match domain {
+            DomainKind::MediaStudio | DomainKind::Research => self.deliverable_workspace(),
+            _ => self.workspace.clone(),
+        };
+        if matches!(
+            domain,
+            DomainKind::MediaStudio
+                | DomainKind::Research
+                | DomainKind::Paper
+                | DomainKind::KnowledgeStudio
+        ) {
+            for path_key in [
+                "out_path",
+                "path",
+                "pptx_path",
+                "source_path",
+                "output_path",
+                "cutlist_path",
+                "out_mp4",
+                "narration_path",
+                "bgm_path",
+                "subtitle_path",
+                "job_dir",
+                "cite_file",
+                "tex_file",
+                "archive_path",
+                "skill_root",
+                "dest_dir",
+                "target_dir",
+                "skills_dir",
+            ] {
+                if let Some(raw) = payload
+                    .get(path_key)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    match fs_ops::resolve_confined_path(&effective_ws, &raw) {
+                        Ok(resolved) => {
+                            if path_key == "out_path" || path_key == "output_path" {
+                                if let Some(parent) = resolved.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                            }
+                            payload.insert(path_key.to_owned(), json!(resolved.to_string_lossy()));
+                        }
+                        Err(err) => {
+                            return Err(format!("path confinement error for {path_key}: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+        payload.insert(
+            "workspace".to_owned(),
+            json!(effective_ws.to_string_lossy()),
+        );
+        payload.insert("owner_user_id".to_owned(), json!(self.owner_user_id));
+        payload.insert("conversation_id".to_owned(), json!(self.conversation_id));
+        payload.insert("task_id".to_owned(), json!(self.task_id));
+        payload.insert("tool_name".to_owned(), json!(tool_name));
+        Ok(payload)
     }
 
     fn run_in_round_parsed_with_dedup(
@@ -2966,21 +3133,20 @@ impl ProductionToolPort {
                     ToolRun::Finished { output, is_error }
                 }
                 "move_file" => {
-                    if let Some(reason) = self
-                        .read_only_write_refusal(args.get("source").and_then(Value::as_str))
-                        .or_else(|| self.read_only_write_refusal(args.get("destination").and_then(Value::as_str)))
-                    {
-                        return ToolRun::RefusedBeforeEntry { reason };
+                    for raw in Self::move_file_target_paths(args) {
+                        if let Some(reason) = self.read_only_write_refusal(Some(raw)) {
+                            return ToolRun::RefusedBeforeEntry { reason };
+                        }
                     }
                     let (output, is_error) =
                         fs_ops::tool_move_file(&self.workspace, &self.file_mutex, args);
                     if !is_error {
                         if let Ok(mut seen) = self.read_files_seen.lock() {
-                            for key in ["source", "destination"] {
-                                if let Some(rel) = args.get(key).and_then(Value::as_str) {
-                                    if let Ok(resolved) = fs_ops::resolve_confined_path(&self.workspace, rel) {
-                                        seen.invalidate_path(&resolved);
-                                    }
+                            for rel in Self::move_file_target_paths(args) {
+                                if let Ok(resolved) =
+                                    fs_ops::resolve_confined_path(&self.workspace, rel)
+                                {
+                                    seen.invalidate_path(&resolved);
                                 }
                             }
                         }
@@ -2989,13 +3155,14 @@ impl ProductionToolPort {
                 }
                 "apply_patch" => {
                     if !self.read_only_roots.is_empty() {
-                        if let Some(patch) = args.get("patch").and_then(Value::as_str) {
-                            for line in patch.lines() {
-                                if let Some(rest) = line.strip_prefix("+++ ") {
-                                    let p = rest.trim().strip_prefix("b/").unwrap_or(rest.trim());
-                                    if let Some(reason) = self.read_only_write_refusal(Some(p)) {
-                                        return ToolRun::RefusedBeforeEntry { reason };
-                                    }
+                        if let Some(patch) = args
+                            .get("patch")
+                            .or_else(|| args.get("diff"))
+                            .and_then(Value::as_str)
+                        {
+                            for path in Self::extract_patch_target_paths(patch) {
+                                if let Some(reason) = self.read_only_write_refusal(Some(&path)) {
+                                    return ToolRun::RefusedBeforeEntry { reason };
                                 }
                             }
                         }
@@ -3912,6 +4079,11 @@ impl ProductionToolPort {
                 },
             },
             ToolRoute::Mcp => {
+                if call.name == "mcp_call" {
+                    if let Some(refused) = self.check_mcp_call_inner_admission(args, cancel) {
+                        return refused;
+                    }
+                }
                 let (run, staged_images) = mcp::tool_mcp_call_with_images(
                     self.mcp_client.as_ref(),
                     self.owner_user_id,
@@ -4001,85 +4173,15 @@ impl ProductionToolPort {
                 } else {
                     op
                 };
-                let mut payload = args.as_object().cloned().unwrap_or_default();
-                let effective_ws = match domain {
-                    DomainKind::MediaStudio | DomainKind::Research => self.deliverable_workspace(),
-                    _ => self.workspace.clone(),
-                };
-                if matches!(
-                    domain,
-                    DomainKind::MediaStudio
-                        | DomainKind::Research
-                        | DomainKind::Paper
-                        | DomainKind::KnowledgeStudio
-                ) {
-                    let skip_path_confinement = resolved_op == "paper_scaffold";
-                    for path_key in [
-                        "out_path",
-                        "path",
-                        "pptx_path",
-                        "source_path",
-                        "output_path",
-                        "cutlist_path",
-                        "out_mp4",
-                        "narration_path",
-                        "bgm_path",
-                        "subtitle_path",
-                        "job_dir",
-                        "cite_file",
-                        "tex_file",
-                        "archive_path",
-                        "skill_root",
-                        "dest_dir",
-                        "target_dir",
-                        "skills_dir",
-                    ] {
-                        if skip_path_confinement && path_key == "path" {
-                            continue;
-                        }
-                        if let Some(raw) = payload
-                            .get(path_key)
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                            .filter(|s| !s.trim().is_empty())
-                        {
-                            match fs_ops::resolve_confined_path(&effective_ws, &raw) {
-                                Ok(resolved) => {
-                                    if path_key == "out_path" || path_key == "output_path" {
-                                        if let Some(parent) = resolved.parent() {
-                                            let _ = std::fs::create_dir_all(parent);
-                                        }
-                                    }
-                                    payload.insert(
-                                        path_key.to_owned(),
-                                        json!(resolved.to_string_lossy()),
-                                    );
-                                }
-                                Err(err) => {
-                                    return ToolRun::Finished {
-                                        output: format!("path confinement error for {path_key}: {err}"),
-                                        is_error: true,
-                                    };
-                                }
-                            }
-                        }
+                let payload = match self.prepare_domain_cli_payload(domain, &call.name, args) {
+                    Ok(payload) => payload,
+                    Err(output) => {
+                        return ToolRun::Finished {
+                            output,
+                            is_error: true,
+                        };
                     }
-                }
-                payload
-                    .entry("workspace".to_owned())
-                    .or_insert_with(|| json!(effective_ws.to_string_lossy()));
-                payload
-                    .entry("owner_user_id".to_owned())
-                    .or_insert_with(|| json!(self.owner_user_id));
-                payload
-                    .entry("conversation_id".to_owned())
-                    .or_insert_with(|| json!(self.conversation_id));
-                payload
-                    .entry("task_id".to_owned())
-                    .or_insert_with(|| json!(self.task_id));
-                payload
-                    .entry("tool_name".to_owned())
-                    .or_insert_with(|| json!(call.name));
+                };
                 if domain == DomainKind::MediaStudio
                     && resolved_op == "slides_qa"
                     && args.get("visual_audit").and_then(Value::as_bool) == Some(true)
@@ -5094,6 +5196,10 @@ impl ProductionToolPort {
                 children: Mutex<(Vec<String>, Vec<String>)>,
             }
             impl ptc_runtime::PtcHostBridge for PortPtcBridge<'_> {
+                fn is_cancelled(&self) -> bool {
+                    self.cancel.is_cancelled()
+                }
+
                 fn preflight_child(&self, name: &str) -> Result<(), String> {
                     let call = ToolCall {
                         id: String::new(),
@@ -5269,7 +5375,22 @@ impl ProductionToolPort {
                     .collect();
                 handles
                     .into_iter()
-                    .map(|h| h.join().expect("gateway parallel call panicked"))
+                    .enumerate()
+                    .map(|(idx, h)| {
+                        h.join().unwrap_or_else(|_| {
+                            let (name, _, supplied_id) = &parsed_calls[idx];
+                            let call_id = supplied_id
+                                .clone()
+                                .unwrap_or_else(|| format!("{}:call_{idx}", call.id));
+                            ptc_runtime::PtcChildOutcome {
+                                call_id,
+                                name: name.clone(),
+                                output: format!("Error: gateway parallel call {name:?} panicked"),
+                                is_error: true,
+                                read_only: true,
+                            }
+                        })
+                    })
                     .collect()
             })
         } else {
@@ -5347,441 +5468,5 @@ fn is_human_gate_tool(name: &str) -> bool {
 mod tests;
 
 #[cfg(test)]
-mod tenant_id_tests {
-    use super::resource_tools::storage::tests::{seed_mount, EnvGuard, TestDb, MOUNT_ENV_LOCK};
-    use super::*;
-    use crate::engine::ports::ToolPort;
-    use crate::engine::types::ToolCall;
-    use tofu_resource_fabric::mount_confinement::{
-        MOUNT_FORBIDDEN_MULTITENANT_MSG, MOUNT_MULTITENANT_DISABLED_MSG, TENANT_MOUNTS_ROOT_ENV,
-    };
-
-    #[test]
-    fn production_tool_port_enforces_tenant_id_without_working_files() {
-        let _lock = MOUNT_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let _g_data = EnvGuard::remove("TOFU_DATA_DIR");
-        let _g_cfg = EnvGuard::remove("TOFU_CONFIG_DIR");
-        let _g_logs = EnvGuard::remove("TOFU_LOGS_DIR");
-        let _g_uploads = EnvGuard::remove("TOFU_UPLOADS_DIR");
-
-        let db = TestDb::start("port-tenant", 7);
-        let client = db.client();
-        let data_dir = db.root.join("srv").join("data");
-        let tenants = db.root.join("tenants");
-        let my_drive = tenants.join("acme").join("u7").join("drive");
-        let outside = db.root.join("outside");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        std::fs::create_dir_all(&my_drive).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        seed_mount(&client, 7, "mine", &my_drive);
-        seed_mount(&client, 7, "outside", &outside);
-
-        let build_port = |tenant: Option<String>| {
-            let mut port = ProductionToolPort::new(db.root.clone(), 7, "task-tenant", None, None)
-                .with_storage(Arc::clone(&client), "conv-tenant")
-                .with_data_root(data_dir.clone())
-                .with_tenant_id(tenant);
-            port.tool_schemas.insert(
-                resource_tools::storage::NAME.into(),
-                resource_tools::storage::schema(),
-            );
-            assert!(
-                !port.has_working_facts(),
-                "working_files must remain None in this test"
-            );
-            port
-        };
-        let call = |resource_id: &str| ToolCall {
-            id: format!("call-{resource_id}"),
-            name: resource_tools::storage::NAME.into(),
-            arguments: json!({"resource_id": resource_id, "action": "list"}).to_string(),
-        };
-        let cancel = CancelToken::new();
-
-        {
-            let _unset = EnvGuard::remove(TENANT_MOUNTS_ROOT_ENV);
-            let port = build_port(Some("  acme  ".into()));
-            assert_eq!(port.tenant_id(), Some("acme"));
-            let res = port.run(&call("mine"), &cancel);
-            assert_eq!(
-                res,
-                ToolRun::RefusedBeforeEntry {
-                    reason: MOUNT_MULTITENANT_DISABLED_MSG.into(),
-                },
-                "expected tenant confinement even when working_files is None, got {res:?}"
-            );
-        }
-
-        let _set = EnvGuard::set(TENANT_MOUNTS_ROOT_ENV, &tenants);
-        let scoped = build_port(Some("acme".into()));
-        assert_eq!(
-            scoped.run(&call("outside"), &cancel),
-            ToolRun::RefusedBeforeEntry {
-                reason: MOUNT_FORBIDDEN_MULTITENANT_MSG.into(),
-            }
-        );
-        assert!(matches!(
-            scoped.run(&call("mine"), &cancel),
-            ToolRun::Finished {
-                is_error: false,
-                ..
-            }
-        ));
-
-        let personal = build_port(Some("   ".into()));
-        assert_eq!(personal.tenant_id(), None);
-        assert!(matches!(
-            personal.run(&call("outside"), &cancel),
-            ToolRun::Finished {
-                is_error: false,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn nested_writable_worktree_inside_read_only_parent_allows_writes_and_longest_prefix_reads() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("repo");
-        let worktree = repo.join("data").join("worktrees").join("asgn-123");
-        let ro_sub = worktree.join("vendor_locked");
-        std::fs::create_dir_all(worktree.join("src")).unwrap();
-        std::fs::create_dir_all(&ro_sub).unwrap();
-        std::fs::create_dir_all(repo.join("docs")).unwrap();
-        std::fs::write(worktree.join("src/existing.rs"), "fn old() {}\n").unwrap();
-        std::fs::write(repo.join("docs/guide.md"), "# Guide\n").unwrap();
-
-        let port = ProductionToolPort::new(worktree.clone(), 1, "task-wt", None, None)
-            .with_workspace_roots(vec![], vec![repo.clone(), ro_sub.clone()]);
-        let cancel = CancelToken::new();
-
-        // Relative and absolute writes to existing and NEW files inside the nested
-        // writable worktree MUST NOT be refused by ancestor read-only root `repo`.
-        assert_eq!(port.read_only_write_refusal(Some("src/existing.rs")), None);
-        assert_eq!(port.read_only_write_refusal(Some("src/brand_new.rs")), None);
-        assert_eq!(
-            port.read_only_write_refusal(Some(&worktree.join("src/new_abs.rs").to_string_lossy())),
-            None
-        );
-
-        // Writes outside the worktree (under parent read-only `repo`) MUST be refused.
-        assert!(port
-            .read_only_write_refusal(Some(&repo.join("docs/guide.md").to_string_lossy()))
-            .is_some());
-        assert!(port
-            .read_only_write_refusal(Some(&repo.join("docs/new_doc.md").to_string_lossy()))
-            .is_some());
-
-        // A read-only sub-root MORE SPECIFIC than the writable worktree MUST still be refused.
-        assert!(port
-            .read_only_write_refusal(Some("vendor_locked/secret.txt"))
-            .is_some());
-        assert!(port
-            .read_only_write_refusal(Some(&ro_sub.join("secret.txt").to_string_lossy()))
-            .is_some());
-
-        // End-to-end `write_file` and `edit_file` inside the nested writable worktree succeed.
-        let write_call = ToolCall {
-            id: "w-1".into(),
-            name: "write_file".into(),
-            arguments: json!({
-                "path": "src/created.rs",
-                "content": "pub fn created() -> u32 { 1 }\n",
-            })
-            .to_string(),
-        };
-        assert!(matches!(
-            port.run(&write_call, &cancel),
-            ToolRun::Finished {
-                is_error: false,
-                ..
-            }
-        ));
-        let edit_call = ToolCall {
-            id: "e-1".into(),
-            name: "edit_file".into(),
-            arguments: json!({
-                "path": "src/created.rs",
-                "target": "{ 1 }",
-                "replacement": "{ 2 }",
-            })
-            .to_string(),
-        };
-        assert!(matches!(
-            port.run(&edit_call, &cancel),
-            ToolRun::Finished {
-                is_error: false,
-                ..
-            }
-        ));
-        assert!(std::fs::read_to_string(worktree.join("src/created.rs"))
-            .unwrap()
-            .contains("{ 2 }"));
-
-        // End-to-end `write_file` targeting parent read-only repo is refused before entry.
-        let ro_write = ToolCall {
-            id: "w-ro".into(),
-            name: "write_file".into(),
-            arguments: json!({
-                "path": repo.join("docs/mutated.md").to_string_lossy(),
-                "content": "nope",
-            })
-            .to_string(),
-        };
-        assert!(matches!(
-            port.run(&ro_write, &cancel),
-            ToolRun::RefusedBeforeEntry { .. }
-        ));
-
-        // Longest-prefix read root resolution:
-        // - Worker reading its own nested worktree resolves to `worktree`, not ancestor `repo`.
-        assert_eq!(
-            port.read_root_for_path(Some(&worktree.join("src/created.rs").to_string_lossy())),
-            worktree
-        );
-        // - Worker reading ancestor `repo` resolves to `repo`.
-        assert_eq!(
-            port.read_root_for_path(Some(&repo.join("docs/guide.md").to_string_lossy())),
-            repo
-        );
-        // - Coordinator anchored at `repo` with managed worker worktree in `read_only_roots`
-        //   resolves reads inside the worker worktree to `worktree`.
-        let coord_port = ProductionToolPort::new(repo.clone(), 1, "task-coord", None, None)
-            .with_session_role(SessionRole::ProjectCoordinatorL1)
-            .with_workspace_roots(vec![], vec![worktree.clone()]);
-        assert_eq!(
-            coord_port.read_root_for_path(Some(&worktree.join("src/created.rs").to_string_lossy())),
-            worktree
-        );
-    }
-
-    #[test]
-    fn paper_verification_preflights_lead_before_figure_effects() {
-        let dir = tempfile::tempdir().unwrap();
-        let port = ProductionToolPort::new(dir.path().into(), 1, "paper", None, None)
-            .with_session_role(SessionRole::ProjectCoordinatorL1);
-        let call = ToolCall {
-            id: "exec-paper".into(),
-            name: "execute".into(),
-            arguments: json!({"input": "return await tools.verifyPaper({project_dir: \"paper\", figures: [\"a.pdf\"], vision_models: [\"v\"], panel_models: [\"p\"], ac_model: \"a\"});"}).to_string(),
-        };
-        let ToolRun::Finished { output, .. } = port.run(&call, &CancelToken::new()) else {
-            panic!("expected program result");
-        };
-        assert!(
-            output.contains("Dispatch-only") && output.contains("paper_compile"),
-            "{output}"
-        );
-        assert!(!output.contains("figure asset not found"));
-    }
-
-    #[test]
-    fn nested_ask_human_inside_execute_is_refused_without_blocking() {
-        let dir = tempfile::tempdir().unwrap();
-        let gates = PendingHumanGateRegistry::new();
-        let port =
-            ProductionToolPort::new(dir.path().to_path_buf(), 1, "task-exec-gate", None, None)
-                .with_session_role(SessionRole::AttendedCoordinator)
-                .with_human_gates(gates);
-        let cancel = CancelToken::new();
-
-        let call = ToolCall {
-            id: "exec-1".into(),
-            name: "execute".into(),
-            arguments: json!({
-                "calls": [
-                    {
-                        "name": "ask_human",
-                        "arguments": {
-                            "question": "Should we proceed?",
-                            "blocking": true
-                        }
-                    }
-                ]
-            })
-            .to_string(),
-        };
-        let run = port.run(&call, &cancel);
-        match run {
-            ToolRun::Finished { output, .. } => {
-                assert!(
-                    output.contains("top-level `ask_human`")
-                        || output.contains("blocking=false"),
-                    "expected actionable refusal for nested ask_human inside execute, got: {output}"
-                );
-            }
-            other => panic!("expected immediate refusal from nested ask_human, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn read_only_worker_wire_surface_and_admission_have_100_percent_parity() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = Map::new();
-        cfg.insert("sessionRole".into(), json!("task_worker_l2"));
-        cfg.insert("workerReadOnly".into(), json!(true));
-        cfg.insert(
-            "_delegatedWorkerScope".into(),
-            json!({
-                "assignmentId": "asgn-ro-1",
-                "parentConversationId": "conv-lead",
-                "owner": 1,
-                "readOnly": true,
-            }),
-        );
-        // Simulate injected capability tools (both safe read-only web tools and
-        // forbidden mutating/browser/resource/MCP tools).
-        let catalog = surface::all_tool_specifications_ref();
-        let mut initial_specs = vec![
-            catalog["write_file"].clone(),
-            catalog["edit_file"].clone(),
-            catalog["run_command"].clone(),
-            json!({"type": "function", "function": {"name": "web_search", "description": "Search", "parameters": {"type": "object"}}}),
-            json!({"type": "function", "function": {"name": "web_fetch", "description": "Fetch", "parameters": {"type": "object"}}}),
-            json!({"type": "function", "function": {"name": "browser_navigate", "description": "Nav", "parameters": {"type": "object"}}}),
-            json!({"type": "function", "function": {"name": "resource_execute", "description": "Exec", "parameters": {"type": "object"}}}),
-            json!({"type": "function", "function": {"name": "mcp__demo__write", "description": "MCP", "parameters": {"type": "object"}}}),
-        ];
-        let proj = crate::engine::agent_runner::resolve_turn_tool_surface_filtered(
-            std::mem::take(&mut initial_specs),
-            &surface::ToolSurfaceOptions {
-                role: SessionRole::TaskWorkerL2,
-                config: &cfg,
-                ledger_active: true,
-                can_write_worker: false,
-                has_git_workspace: true,
-                conversation_input_allowed: false,
-                has_project_workspace: true,
-                mcp_tools: &[],
-            },
-            surface::ToolProfile::Full,
-            surface::SurfaceProfile::Headless,
-            false,
-            1,
-            "worker-ro-1",
-            0,
-            None,
-            &[],
-            &[],
-        );
-
-        let port = ProductionToolPort::new(dir.path().to_path_buf(), 1, "task-ro-1", None, None)
-            .with_session_role(SessionRole::TaskWorkerL2)
-            .with_dag_read_only();
-        let cancel = CancelToken::new();
-
-        assert!(
-            !proj.wire_tools.is_empty(),
-            "read-only worker must advertise read-only wire tools"
-        );
-        for spec in proj.wire_tools.iter().chain(proj.executable_catalog.iter()) {
-            let name = spec["function"]["name"].as_str().expect("tool name");
-            let call = ToolCall {
-                id: format!("chk-{name}"),
-                name: name.to_owned(),
-                arguments: "{}".into(),
-            };
-            assert!(
-                port.check_tool_admission(&call, &cancel).is_none(),
-                "advertised/executable read-only worker tool {name:?} MUST pass check_tool_admission"
-            );
-        }
-
-        let all_names: std::collections::HashSet<&str> = proj
-            .wire_tools
-            .iter()
-            .chain(proj.executable_catalog.iter())
-            .filter_map(|s| s["function"]["name"].as_str())
-            .collect();
-        for expected in [
-            "read_file",
-            "search_tools",
-            "execute",
-            "resource_brief",
-            "repo_map",
-            "code_symbols",
-            "workspace_diff",
-            "project_memory",
-            "web_search",
-            "web_fetch",
-        ] {
-            assert!(
-                all_names.contains(expected),
-                "read-only worker missing safe discovery/inspection tool {expected:?}"
-            );
-        }
-        for forbidden in [
-            "write_file",
-            "edit_file",
-            "run_command",
-            "browser_navigate",
-            "resource_execute",
-            "mcp__demo__write",
-        ] {
-            assert!(
-                !all_names.contains(forbidden),
-                "read-only worker must NOT advertise {forbidden:?}"
-            );
-            let call = ToolCall {
-                id: format!("deny-{forbidden}"),
-                name: forbidden.to_owned(),
-                arguments: "{}".into(),
-            };
-            assert!(
-                port.check_tool_admission(&call, &cancel).is_some(),
-                "read-only worker admission must refuse {forbidden:?}"
-            );
-        }
-
-        // Nested mutating tool via `execute` MUST still be refused for read-only workers.
-        let nested_write = ToolCall {
-            id: "exec-write".into(),
-            name: "execute".into(),
-            arguments: json!({
-                "calls": [{
-                    "name": "write_file",
-                    "arguments": {"path": "nope.txt", "content": "x"}
-                }]
-            })
-            .to_string(),
-        };
-        let nested_out = port.run(&nested_write, &cancel);
-        assert!(
-            matches!(nested_out, ToolRun::Finished { ref output, .. } if output.contains("Read-only project worker tool scope")),
-            "nested write_file inside execute must be refused for dag_read_only worker, got {nested_out:?}"
-        );
-        assert!(!dir.path().join("nope.txt").exists());
-    }
-
-    #[test]
-    fn effective_search_catalog_fallback_excludes_coordinator_and_worker_tools_for_unspecified_role(
-    ) {
-        let dir = tempfile::tempdir().unwrap();
-        let port =
-            ProductionToolPort::new(dir.path().to_path_buf(), 1, "task-fallback-1", None, None)
-                .with_session_role(SessionRole::Unspecified);
-        assert!(port.executable_catalog.is_empty());
-        let catalog = port.effective_search_catalog();
-        let names: std::collections::HashSet<&str> = catalog
-            .iter()
-            .filter_map(|spec| spec["function"]["name"].as_str())
-            .collect();
-        for forbidden in [
-            "report_to_user",
-            "update_task_progress",
-            "delegate_project_work",
-            "admit_dag",
-            "topology_board",
-            "watchdog_snapshot",
-            "integration_checkpoint",
-            "integration_submit",
-        ] {
-            assert!(
-                !names.contains(forbidden),
-                "Unspecified fallback search catalog must never leak {forbidden}"
-            );
-        }
-        assert!(names.contains("read_file"));
-        assert!(names.contains("inspect_image"));
-    }
-}
+#[path = "mod_w3a_tests.rs"]
+mod w3a_tests;

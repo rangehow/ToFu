@@ -114,8 +114,9 @@ pub fn coerce_one(value: &Value, schema: &Value) -> (Value, bool) {
         }
         (Some("integer"), Value::Number(n)) if n.is_f64() => {
             if let Some(f) = n.as_f64() {
-                if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64
-                {
+                // `i64::MAX as f64` rounds up to 2^63, which overflows `as i64`.
+                const TWO_POW_63: f64 = (1u64 << 63) as f64;
+                if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f < TWO_POW_63 {
                     return (Value::Number((f as i64).into()), true);
                 }
             }

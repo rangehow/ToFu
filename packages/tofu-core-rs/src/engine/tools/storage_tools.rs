@@ -40,15 +40,8 @@ pub const ARTIFACT_NAMESPACE: &str = "subagent_artifact_v1";
 /// Durable `record.*` namespace for search blocklist settings (`update_search_settings`).
 pub const SEARCH_SETTINGS_NAMESPACE: &str = "search_settings_v1";
 
-const ALLOWED_TASK_TYPES: [&str; 3] = ["command", "prompt", "agent"];
-const TOOL_UPDATABLE_SCHEDULE_FIELDS: [&str; 6] = [
-    "name",
-    "schedule",
-    "command",
-    "task_type",
-    "description",
-    "max_runtime",
-];
+const ALLOWED_TASK_TYPES: [&str; 3] = tofu_scheduler::contract::SCHEDULABLE_TASK_TYPES;
+const TOOL_UPDATABLE_SCHEDULE_FIELDS: [&str; 6] = tofu_scheduler::contract::TOOL_UPDATABLE_FIELDS;
 
 /// Execution context passed to storage-backed built-in tools.
 pub struct StorageToolContext<'a> {
@@ -170,6 +163,62 @@ fn memory_record_matches_owner(val: &Value, owner_user_id: u64) -> bool {
     val.get("owner_user_id").and_then(Value::as_u64) == Some(owner_user_id)
 }
 
+pub(crate) fn owner_memory_storage_key(owner_user_id: u64, memory_id: &str) -> String {
+    let prefix = format!("{owner_user_id}:");
+    if memory_id.starts_with(&prefix) {
+        memory_id.to_owned()
+    } else {
+        format!("{prefix}{memory_id}")
+    }
+}
+
+fn get_owned_memory_record(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    memory_id: &str,
+) -> Result<Option<(String, u64, Value)>, StorageError> {
+    let scoped_key = owner_memory_storage_key(owner_user_id, memory_id);
+    for key in [scoped_key.as_str(), memory_id] {
+        let payload = json!({ "namespace": MEMORY_NAMESPACE, "key": key });
+        let row = client.query("record.get", payload.as_object(), None, None)?;
+        if !row.is_null() {
+            let val = row.get("value").cloned().unwrap_or(Value::Null);
+            if memory_record_matches_owner(&val, owner_user_id) {
+                let ver = row.get("version").and_then(Value::as_u64).unwrap_or(1);
+                return Ok(Some((key.to_owned(), ver, val)));
+            }
+        }
+        if key == memory_id {
+            break;
+        }
+    }
+    Ok(None)
+}
+
+fn scan_memory_fields_for_secrets(
+    name: &str,
+    description: &str,
+    body: &str,
+    tags: &[String],
+) -> Result<(), String> {
+    let mut fields = Map::new();
+    fields.insert("name".into(), json!(name));
+    fields.insert("description".into(), json!(description));
+    fields.insert("body".into(), json!(body));
+    fields.insert("tags".into(), json!(tags));
+    let mut findings = tofu_memory::redact::secret_findings(&fields);
+    for finding in tofu_memory::redact::bare_provider_secret_findings(&fields) {
+        if !findings.contains(&finding) {
+            findings.push(finding);
+        }
+    }
+    if findings.is_empty() {
+        Ok(())
+    } else {
+        Err(tofu_memory::redact::refusal_message(&findings))
+    }
+}
+
 pub fn tool_search_memories(
     ctx: &StorageToolContext<'_>,
     args: &Value,
@@ -199,34 +248,16 @@ pub fn tool_search_memories_with_roots(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let payload = json!({ "namespace": MEMORY_NAMESPACE, "key": memory_id });
-        let row = match ctx
-            .client
-            .query("record.get", payload.as_object(), None, None)
-        {
-            Ok(v) => v,
-            Err(err) => return storage_err_run("search_memories", err),
-        };
-        if row.is_null() {
-            return ToolRun::Finished {
+        return match get_owned_memory_record(ctx.client, ctx.owner_user_id, memory_id) {
+            Ok(Some((_key, version, val))) => ToolRun::Finished {
+                output: json!({ "memory": val, "version": version }).to_string(),
+                is_error: false,
+            },
+            Ok(None) => ToolRun::Finished {
                 output: format!("Memory {memory_id:?} not found."),
                 is_error: false,
-            };
-        }
-        let val = row.get("value").unwrap_or(&Value::Null);
-        if !memory_record_matches_owner(val, ctx.owner_user_id) {
-            return ToolRun::Finished {
-                output: format!("Memory {memory_id:?} not found."),
-                is_error: false,
-            };
-        }
-        return ToolRun::Finished {
-            output: json!({
-                "memory": val,
-                "version": row.get("version").and_then(Value::as_u64).unwrap_or(1),
-            })
-            .to_string(),
-            is_error: false,
+            },
+            Err(err) => storage_err_run("search_memories", err),
         };
     }
 
@@ -425,6 +456,12 @@ pub fn tool_create_memory_with_roots(
             };
         }
     }
+    if let Err(msg) = scan_memory_fields_for_secrets(&effective_name, description, body, &tags) {
+        return ToolRun::Finished {
+            output: format!("Error (create_memory): {msg}"),
+            is_error: true,
+        };
+    }
     let now = now_unix_ms();
 
     let generated_id = {
@@ -463,11 +500,20 @@ pub fn tool_create_memory_with_roots(
     );
 
     if let Some((old_id, old_ver, old_val)) = plan.superseded_update {
+        let (old_key, resolved_old_ver) =
+            match get_owned_memory_record(ctx.client, ctx.owner_user_id, &old_id) {
+                Ok(Some((k, v, _))) => (k, v),
+                Ok(None) => (
+                    owner_memory_storage_key(ctx.owner_user_id, &old_id),
+                    old_ver,
+                ),
+                Err(err) => return storage_err_run("create_memory.supersede", err),
+            };
         let supersede_payload = json!({
             "namespace": MEMORY_NAMESPACE,
-            "key": old_id,
+            "key": old_key,
             "value": old_val,
-            "expected_version": old_ver,
+            "expected_version": resolved_old_ver,
         });
         let sup_cmd_id = ctx.cmd_id("tool-mem-supersede");
         if let Err(err) = ctx.client.command(
@@ -480,11 +526,26 @@ pub fn tool_create_memory_with_roots(
         }
     }
 
+    let (target_key, target_expected_version) = if plan.merged_from_existing {
+        match get_owned_memory_record(ctx.client, ctx.owner_user_id, &plan.memory_id) {
+            Ok(Some((k, v, _))) => (k, v),
+            Ok(None) => (
+                owner_memory_storage_key(ctx.owner_user_id, &plan.memory_id),
+                plan.expected_version,
+            ),
+            Err(err) => return storage_err_run("create_memory", err),
+        }
+    } else {
+        (
+            owner_memory_storage_key(ctx.owner_user_id, &plan.memory_id),
+            plan.expected_version,
+        )
+    };
     let payload = json!({
         "namespace": MEMORY_NAMESPACE,
-        "key": plan.memory_id,
+        "key": target_key,
         "value": plan.record,
-        "expected_version": plan.expected_version,
+        "expected_version": target_expected_version,
     });
     let cmd_id = ctx.cmd_id(if plan.merged_from_existing {
         "tool-mem-merge-dedup"
@@ -1148,28 +1209,17 @@ pub fn tool_update_memory(
         };
     };
 
-    let get_payload = json!({ "namespace": MEMORY_NAMESPACE, "key": memory_id });
-    let row = match ctx
-        .client
-        .query("record.get", get_payload.as_object(), None, None)
-    {
-        Ok(v) => v,
-        Err(err) => return storage_err_run("update_memory", err),
-    };
-    if row.is_null() {
-        return ToolRun::Finished {
-            output: format!("Error: memory {memory_id:?} not found"),
-            is_error: true,
+    let (storage_key, version, mut record) =
+        match get_owned_memory_record(ctx.client, ctx.owner_user_id, memory_id) {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                return ToolRun::Finished {
+                    output: format!("Error: memory {memory_id:?} not found"),
+                    is_error: true,
+                };
+            }
+            Err(err) => return storage_err_run("update_memory", err),
         };
-    }
-    let version = row.get("version").and_then(Value::as_u64).unwrap_or(0);
-    let mut record = row.get("value").cloned().unwrap_or(Value::Null);
-    if !memory_record_matches_owner(&record, ctx.owner_user_id) {
-        return ToolRun::Finished {
-            output: format!("Error: memory {memory_id:?} not found"),
-            is_error: true,
-        };
-    }
 
     let updates = args.get("updates").and_then(Value::as_object);
     let src = |key: &str| updates.and_then(|u| u.get(key)).or_else(|| args.get(key));
@@ -1200,11 +1250,22 @@ pub fn tool_update_memory(
     if let Some(enabled) = src("enabled").and_then(Value::as_bool) {
         obj.insert("enabled".into(), json!(enabled));
     }
+    if let Err(msg) = scan_memory_fields_for_secrets(
+        obj.get("name").and_then(Value::as_str).unwrap_or(""),
+        obj.get("description").and_then(Value::as_str).unwrap_or(""),
+        obj.get("body").and_then(Value::as_str).unwrap_or(""),
+        &extract_string_list(obj.get("tags")),
+    ) {
+        return ToolRun::Finished {
+            output: format!("Error (update_memory): {msg}"),
+            is_error: true,
+        };
+    }
     obj.insert("updated_at_ms".into(), json!(now_unix_ms()));
 
     let put_payload = json!({
         "namespace": MEMORY_NAMESPACE,
-        "key": memory_id,
+        "key": storage_key,
         "value": record,
         "expected_version": version,
     });
@@ -1252,31 +1313,20 @@ pub fn tool_delete_memory(
         };
     };
 
-    let get_payload = json!({ "namespace": MEMORY_NAMESPACE, "key": memory_id });
-    let row = match ctx
-        .client
-        .query("record.get", get_payload.as_object(), None, None)
-    {
-        Ok(v) => v,
-        Err(err) => return storage_err_run("delete_memory", err),
-    };
-    if row.is_null() {
-        return ToolRun::Finished {
-            output: format!("Error: memory {memory_id:?} not found"),
-            is_error: true,
+    let (storage_key, version, _) =
+        match get_owned_memory_record(ctx.client, ctx.owner_user_id, memory_id) {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                return ToolRun::Finished {
+                    output: format!("Error: memory {memory_id:?} not found"),
+                    is_error: true,
+                };
+            }
+            Err(err) => return storage_err_run("delete_memory", err),
         };
-    }
-    let val = row.get("value").unwrap_or(&Value::Null);
-    if !memory_record_matches_owner(val, ctx.owner_user_id) {
-        return ToolRun::Finished {
-            output: format!("Error: memory {memory_id:?} not found"),
-            is_error: true,
-        };
-    }
-    let version = row.get("version").and_then(Value::as_u64).unwrap_or(0);
     let del_payload = json!({
         "namespace": MEMORY_NAMESPACE,
-        "key": memory_id,
+        "key": storage_key,
         "expected_version": version,
     });
     let cmd_id = ctx.cmd_id("tool-mem-delete");
@@ -1313,35 +1363,24 @@ pub fn tool_merge_memories(
             is_error: true,
         };
     }
-    let mut verified_sources: Vec<(String, u64)> = Vec::new();
+    let mut verified_sources: Vec<(String, String, u64)> = Vec::new();
     let mut seen = HashSet::new();
     for mid in &source_ids {
         if !seen.insert(mid.clone()) {
             continue;
         }
-        let get_payload = json!({ "namespace": MEMORY_NAMESPACE, "key": mid });
-        let row = match ctx
-            .client
-            .query("record.get", get_payload.as_object(), None, None)
-        {
-            Ok(v) => v,
+        match get_owned_memory_record(ctx.client, ctx.owner_user_id, mid) {
+            Ok(Some((storage_key, ver, _))) => {
+                verified_sources.push((mid.clone(), storage_key, ver));
+            }
+            Ok(None) => {
+                return ToolRun::Finished {
+                    output: format!("Error: source memory {mid:?} not found"),
+                    is_error: true,
+                };
+            }
             Err(err) => return storage_err_run("merge_memories", err),
-        };
-        if row.is_null()
-            || !memory_record_matches_owner(
-                row.get("value").unwrap_or(&Value::Null),
-                ctx.owner_user_id,
-            )
-        {
-            return ToolRun::Finished {
-                output: format!("Error: source memory {mid:?} not found"),
-                is_error: true,
-            };
         }
-        verified_sources.push((
-            mid.clone(),
-            row.get("version").and_then(Value::as_u64).unwrap_or(0),
-        ));
     }
 
     let created = tool_create_memory(ctx, args, cancel);
@@ -1360,13 +1399,13 @@ pub fn tool_merge_memories(
         .to_owned();
 
     let mut removed = Vec::new();
-    for (idx, (src_id, ver)) in verified_sources.into_iter().enumerate() {
+    for (idx, (src_id, src_key, ver)) in verified_sources.into_iter().enumerate() {
         if src_id == merged_id {
             continue;
         }
         let del_payload = json!({
             "namespace": MEMORY_NAMESPACE,
-            "key": src_id,
+            "key": src_key,
             "expected_version": ver,
         });
         let cmd_id = ctx.cmd_id(&format!("tool-mem-merge-del-{idx}"));
@@ -1488,6 +1527,86 @@ pub fn tool_timer_manage(
     }
 }
 
+fn sched_err(msg: impl Into<String>) -> ToolRun {
+    ToolRun::Finished {
+        output: msg.into(),
+        is_error: true,
+    }
+}
+
+fn scheduler_allow_code_exec() -> bool {
+    std::env::var("SCHEDULER_ALLOW_CODE_EXEC")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+fn now_naive_utc_iso() -> String {
+    now_utc_iso().trim_end_matches('Z').to_owned()
+}
+
+fn is_builtin_or_service_task(row: &Value) -> bool {
+    let tt = row.get("task_type").and_then(Value::as_str).unwrap_or("");
+    tofu_scheduler::contract::BUILTIN_TASK_TYPES.contains(&tt)
+        || tofu_scheduler::contract::SERVICE_TASK_TYPES.contains(&tt)
+        || row
+            .get("system_key")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn reject_reserved_tools_config_keys(cfg: &Value) -> Result<(), String> {
+    let parsed_owned;
+    let obj = match cfg {
+        Value::Object(m) => Some(m),
+        Value::String(raw) if !raw.trim().is_empty() => {
+            parsed_owned = serde_json::from_str::<Value>(raw)
+                .map_err(|e| format!("invalid tools_config JSON: {e}"))?;
+            parsed_owned.as_object()
+        }
+        Value::Null => None,
+        _ => return Err("tools_config must be an object".into()),
+    };
+    if let Some(map) = obj {
+        let reserved: Vec<&str> = [
+            tofu_scheduler::contract::CREATOR_GRANT_KEY,
+            tofu_scheduler::contract::OWNER_PAUSE_KEY,
+        ]
+        .into_iter()
+        .filter(|k| map.contains_key(*k))
+        .collect();
+        if !reserved.is_empty() {
+            return Err(format!(
+                "tools_config cannot set reserved keys: {}",
+                reserved.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn fetch_scheduled_task(
+    ctx: &StorageToolContext<'_>,
+    action: &str,
+    task_id: &str,
+) -> Result<Value, ToolRun> {
+    let payload = json!({"user_id": ctx.owner_user_id, "task_id": task_id});
+    match ctx
+        .client
+        .query("scheduler.task.get", payload.as_object(), None, None)
+    {
+        Ok(task) if task.is_null() => Err(sched_err(format!(
+            "Error: scheduled task {task_id:?} not found"
+        ))),
+        Ok(task) => Ok(task),
+        Err(err) => Err(storage_err_run(&format!("schedule_manage.{action}"), err)),
+    }
+}
+
 pub fn tool_schedule_create(
     ctx: &StorageToolContext<'_>,
     args: &Value,
@@ -1540,6 +1659,14 @@ pub fn tool_schedule_create(
         .get("description")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let notify_on_failure = args
+        .get("notify_on_failure")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let notify_on_success = args
+        .get("notify_on_success")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let max_runtime = args
         .get("max_runtime")
         .and_then(Value::as_i64)
@@ -1569,11 +1696,18 @@ pub fn tool_schedule_create(
         .get("condition_regex")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let tools_config = args
-        .get("tools_config")
-        .filter(|v| v.is_object())
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let tools_config = match args.get("tools_config") {
+        None | Some(Value::Null) => json!({}),
+        Some(v) => {
+            if let Err(msg) = reject_reserved_tools_config_keys(v) {
+                return ToolRun::Finished {
+                    output: format!("Error (schedule_create): {msg}"),
+                    is_error: true,
+                };
+            }
+            v.clone()
+        }
+    };
 
     let sched_task_id = args
         .get("task_id")
@@ -1590,27 +1724,39 @@ pub fn tool_schedule_create(
                 ),
             )
         });
-    let now_iso = now_utc_iso();
+    let now_iso = now_naive_utc_iso();
 
-    let payload = json!({
-        "user_id": ctx.owner_user_id,
-        "task_id": sched_task_id,
-        "name": name,
-        "schedule": schedule,
-        "command": command,
-        "task_type": task_type,
-        "description": description,
-        "max_runtime": max_runtime,
-        "max_executions": max_executions,
-        "target_conv_id": target_conv_id,
-        "expires_at": expires_at,
-        "condition_command": condition_command,
-        "condition_regex": condition_regex,
-        "tools_config": tools_config,
-        "enabled": 1,
-        "created_at": now_iso,
-        "updated_at": now_iso,
-    });
+    let mut payload = match tofu_scheduler::manager::prepare_create_task(
+        i64::try_from(ctx.owner_user_id).unwrap_or(0),
+        &sched_task_id,
+        name,
+        schedule,
+        command,
+        task_type,
+        description,
+        notify_on_failure,
+        notify_on_success,
+        max_runtime,
+        target_conv_id,
+        ctx.conversation_id,
+        &tools_config,
+        max_executions,
+        expires_at,
+        condition_command,
+        condition_regex,
+        None,
+        scheduler_allow_code_exec(),
+        &now_iso,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: format!("Error (schedule_create): {}", err.message),
+                is_error: true,
+            };
+        }
+    };
+    payload["user_id"] = json!(ctx.owner_user_id);
     let cmd_id = ctx.cmd_id("tool-sched-create");
     match ctx.client.command(
         "scheduler.task.create",
@@ -1759,33 +1905,31 @@ pub fn tool_schedule_manage(
         }
         "enable" | "disable" => {
             if target_id.is_empty() {
-                return ToolRun::Finished {
-                    output: format!("Error: schedule_manage {action:?} requires task_id"),
-                    is_error: true,
-                };
+                return sched_err(format!("Error: schedule_manage {action:?} requires task_id"));
             }
-            let enabled = if action == "enable" { 1 } else { 0 };
-            let payload = json!({
-                "user_id": ctx.owner_user_id,
-                "task_id": target_id,
-                "enabled": enabled,
-                "updated_at": now_utc_iso(),
-            });
+            let current = match fetch_scheduled_task(ctx, action, target_id) {
+                Ok(t) => t,
+                Err(run) => return run,
+            };
+            let plan = match tofu_scheduler::manager::prepare_control_task(action, &current) {
+                Ok(p) => p,
+                Err(err) => return sched_err(format!("Error (schedule_manage.{action}): {}", err.message)),
+            };
+            let mut payload = Map::new();
+            payload.insert("user_id".into(), json!(ctx.owner_user_id));
+            payload.insert("task_id".into(), json!(target_id));
+            let en = plan.get("enabled").and_then(Value::as_bool).unwrap_or(action == "enable");
+            payload.insert("enabled".into(), json!(i64::from(en)));
+            payload.insert("updated_at".into(), json!(now_naive_utc_iso()));
+            if plan.get("mode").and_then(Value::as_str) == Some("update_with_config") {
+                if let Some(cfg) = plan.get("tools_config") {
+                    payload.insert("tools_config".into(), cfg.clone());
+                }
+            }
             let cmd_id = ctx.cmd_id(&format!("tool-sched-{action}"));
-            match ctx.client.command(
-                "scheduler.task.update",
-                payload.as_object(),
-                Some(&cmd_id),
-                None,
-            ) {
+            match ctx.client.command("scheduler.task.update", Some(&payload), Some(&cmd_id), None) {
                 Ok(res) => ToolRun::Finished {
-                    output: json!({
-                        "ok": true,
-                        "action": action,
-                        "task_id": target_id,
-                        "result": res,
-                    })
-                    .to_string(),
+                    output: json!({"ok": true, "action": action, "task_id": target_id, "result": res}).to_string(),
                     is_error: false,
                 },
                 Err(err) => storage_err_run("schedule_manage.toggle", err),
@@ -1793,60 +1937,62 @@ pub fn tool_schedule_manage(
         }
         "update" => {
             if target_id.is_empty() {
-                return ToolRun::Finished {
-                    output: "Error: schedule_manage 'update' requires task_id".into(),
-                    is_error: true,
-                };
+                return sched_err("Error: schedule_manage 'update' requires task_id");
             }
             let Some(updates) = args.get("updates").and_then(Value::as_object) else {
-                return ToolRun::Finished {
-                    output: "Error: schedule_manage 'update' requires updates object".into(),
-                    is_error: true,
-                };
+                return sched_err("Error: schedule_manage 'update' requires updates object");
             };
-            let mut payload = Map::new();
-            payload.insert("user_id".into(), json!(ctx.owner_user_id));
-            payload.insert("task_id".into(), json!(target_id));
-            payload.insert("updated_at".into(), json!(now_utc_iso()));
-            let mut applied = 0usize;
+            if let Some(cfg_val) = updates.get("tools_config") {
+                if let Err(msg) = reject_reserved_tools_config_keys(cfg_val) {
+                    return sched_err(format!("Error (schedule_manage.update): {msg}"));
+                }
+            }
+            let current = match fetch_scheduled_task(ctx, "update", target_id) {
+                Ok(t) => t,
+                Err(run) => return run,
+            };
+            if is_builtin_or_service_task(&current)
+                && (updates.contains_key("command") || updates.contains_key("task_type"))
+            {
+                return sched_err("Error: built-in and service scheduled tasks cannot change command or task_type");
+            }
+            let mut filtered = Map::new();
             for (k, v) in updates {
                 if !TOOL_UPDATABLE_SCHEDULE_FIELDS.contains(&k.as_str()) {
                     continue;
                 }
-                if k == "task_type"
-                    && v.as_str()
-                        .is_none_or(|t| !ALLOWED_TASK_TYPES.contains(&t))
-                {
-                    return ToolRun::Finished {
-                        output: format!("Error: unsupported task_type update {v}"),
-                        is_error: true,
-                    };
+                if k == "task_type" && v.as_str().is_none_or(|t| !ALLOWED_TASK_TYPES.contains(&t)) {
+                    return sched_err(format!("Error: unsupported task_type update {v}"));
                 }
-                payload.insert(k.clone(), v.clone());
-                applied += 1;
+                filtered.insert(k.clone(), v.clone());
             }
-            if applied == 0 {
-                return ToolRun::Finished {
-                    output: format!(
-                        "Error: no updatable fields supplied (allowed: {:?})",
-                        TOOL_UPDATABLE_SCHEDULE_FIELDS
-                    ),
-                    is_error: true,
-                };
+            if filtered.is_empty() {
+                return sched_err(format!("Error: no updatable fields supplied (allowed: {:?})", TOOL_UPDATABLE_SCHEDULE_FIELDS));
             }
+            let allow_code_exec = scheduler_allow_code_exec();
+            if filtered.contains_key("command") || filtered.contains_key("task_type") {
+                let effective_type = filtered.get("task_type").or_else(|| current.get("task_type")).and_then(Value::as_str).unwrap_or("");
+                if let Err(msg) = tofu_scheduler::manager::require_code_exec_allowed(effective_type, allow_code_exec) {
+                    return sched_err(format!("Error (schedule_manage.update): {msg}"));
+                }
+            }
+            let mut payload = match tofu_scheduler::manager::prepare_update_task(
+                target_id,
+                i64::try_from(ctx.owner_user_id).unwrap_or(0),
+                &Value::Object(filtered),
+                Some(&current),
+                allow_code_exec,
+                &now_naive_utc_iso(),
+            ) {
+                Ok(Some(Value::Object(map))) => map,
+                Ok(_) => return sched_err("Error: no updatable fields produced"),
+                Err(err) => return sched_err(format!("Error (schedule_manage.update): {}", err.message)),
+            };
+            payload.insert("user_id".into(), json!(ctx.owner_user_id));
             let cmd_id = ctx.cmd_id("tool-sched-update");
-            match ctx
-                .client
-                .command("scheduler.task.update", Some(&payload), Some(&cmd_id), None)
-            {
+            match ctx.client.command("scheduler.task.update", Some(&payload), Some(&cmd_id), None) {
                 Ok(res) => ToolRun::Finished {
-                    output: json!({
-                        "ok": true,
-                        "action": "update",
-                        "task_id": target_id,
-                        "result": res,
-                    })
-                    .to_string(),
+                    output: json!({"ok": true, "action": "update", "task_id": target_id, "result": res}).to_string(),
                     is_error: false,
                 },
                 Err(err) => storage_err_run("schedule_manage.update", err),
@@ -1854,27 +2000,23 @@ pub fn tool_schedule_manage(
         }
         "delete" => {
             if target_id.is_empty() {
-                return ToolRun::Finished {
-                    output: "Error: schedule_manage 'delete' requires task_id".into(),
-                    is_error: true,
-                };
+                return sched_err("Error: schedule_manage 'delete' requires task_id");
+            }
+            let current = match fetch_scheduled_task(ctx, "delete", target_id) {
+                Ok(t) => t,
+                Err(run) => return run,
+            };
+            if is_builtin_or_service_task(&current) {
+                return sched_err("Error: built-in and service scheduled tasks cannot be deleted");
+            }
+            if let Err(err) = tofu_scheduler::manager::prepare_control_task("delete", &current) {
+                return sched_err(format!("Error (schedule_manage.delete): {}", err.message));
             }
             let payload = json!({"user_id": ctx.owner_user_id, "task_id": target_id});
             let cmd_id = ctx.cmd_id("tool-sched-delete");
-            match ctx.client.command(
-                "scheduler.task.delete",
-                payload.as_object(),
-                Some(&cmd_id),
-                None,
-            ) {
+            match ctx.client.command("scheduler.task.delete", payload.as_object(), Some(&cmd_id), None) {
                 Ok(res) => ToolRun::Finished {
-                    output: json!({
-                        "ok": true,
-                        "action": "delete",
-                        "task_id": target_id,
-                        "result": res,
-                    })
-                    .to_string(),
+                    output: json!({"ok": true, "action": "delete", "task_id": target_id, "result": res}).to_string(),
                     is_error: false,
                 },
                 Err(err) => storage_err_run("schedule_manage.delete", err),
@@ -4476,18 +4618,18 @@ mod tests {
     use std::thread::{self, JoinHandle};
 
     static ST_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
-    const ST_SECRET: &[u8] = b"storage-tools-unit-test-secret-0123456789";
+    pub(super) const ST_SECRET: &[u8] = b"storage-tools-unit-test-secret-0123456789";
 
-    struct StorageToolsDb {
-        root: PathBuf,
-        workspace: PathBuf,
+    pub(super) struct StorageToolsDb {
+        pub(super) root: PathBuf,
+        pub(super) workspace: PathBuf,
         lease: Option<std::io::PipeWriter>,
         worker: Option<JoinHandle<()>>,
         port: u16,
     }
 
     impl StorageToolsDb {
-        fn start(label: &str, owner_id: u64) -> Self {
+        pub(super) fn start(label: &str, owner_id: u64) -> Self {
             use tofu_db::daemon::{serve_supervised, DaemonConfig};
             use tofu_db::engine::Engine;
 
@@ -4519,7 +4661,7 @@ mod tests {
             }
         }
 
-        fn client_for(&self, owner: u64) -> Arc<StorageV2Client> {
+        pub(super) fn client_for(&self, owner: u64) -> Arc<StorageV2Client> {
             use tofu_storage_client::{ClientConfig, KnownCredentialRedactor};
             let client = Arc::new(
                 StorageV2Client::new(ClientConfig::new(
@@ -4546,7 +4688,7 @@ mod tests {
         }
     }
 
-    fn make_ctx<'a>(
+    pub(super) fn make_ctx<'a>(
         client: &'a Arc<StorageV2Client>,
         owner_user_id: u64,
         conversation_id: &'a str,
@@ -4561,6 +4703,26 @@ mod tests {
             call_id,
             frame_id: 0,
             pending_subframe_folds: None,
+        }
+    }
+
+    pub(super) fn assert_ok(run: ToolRun, label: &str) -> String {
+        match run {
+            ToolRun::Finished {
+                output,
+                is_error: false,
+            } => output,
+            other => panic!("{label} must succeed, got: {other:?}"),
+        }
+    }
+
+    pub(super) fn assert_err(run: ToolRun, label: &str) -> String {
+        match run {
+            ToolRun::Finished {
+                output,
+                is_error: true,
+            } => output,
+            other => panic!("{label} must fail, got: {other:?}"),
         }
     }
 
@@ -4643,13 +4805,10 @@ mod tests {
 
         // Empty name+body is rejected.
         let ctx_bad = make_ctx(&client, 7, "conv-m", "c-empty");
-        let ToolRun::Finished {
-            output,
-            is_error: true,
-        } = tool_create_memory(&ctx_bad, &json!({}), &cancel)
-        else {
-            panic!("empty memory must fail");
-        };
+        let output = assert_err(
+            tool_create_memory(&ctx_bad, &json!({}), &cancel),
+            "empty memory",
+        );
         assert!(
             output.contains("requires non-empty name or body"),
             "{output}"
@@ -4657,199 +4816,163 @@ mod tests {
 
         // Create two global memories and read/search/update/merge/delete them.
         let ctx1 = make_ctx(&client, 7, "conv-m", "c-m1");
-        let ToolRun::Finished {
-            output: out1,
-            is_error: false,
-        } = tool_create_memory(
-            &ctx1,
-            &json!({
-                "name": "Rust build policy",
-                "body": "Always run cargo test --locked --offline in the unified workspace.",
-                "tags": ["rust", "ci"],
-                "scope": "global"
-            }),
-            &cancel,
-        )
-        else {
-            panic!("create_memory 1 must succeed");
-        };
+        let out1 = assert_ok(
+            tool_create_memory(
+                &ctx1,
+                &json!({
+                    "name": "Rust build policy",
+                    "body": "Always run cargo test --locked --offline in the unified workspace.",
+                    "tags": ["rust", "ci"],
+                    "scope": "global"
+                }),
+                &cancel,
+            ),
+            "create_memory 1",
+        );
         let created1: Value = serde_json::from_str(&out1).unwrap();
         let id1 = created1["memory_id"].as_str().unwrap().to_owned();
 
         let ctx2 = make_ctx(&client, 7, "conv-m", "c-m2");
-        let ToolRun::Finished {
-            output: out2,
-            is_error: false,
-        } = tool_create_memory(
-            &ctx2,
-            &json!({
-                "name": "Clippy gate",
-                "body": "Zero clippy warnings enforced via -D warnings.",
-                "tags": ["rust", "lint"],
-                "scope": "global"
-            }),
-            &cancel,
-        )
-        else {
-            panic!("create_memory 2 must succeed");
-        };
+        let out2 = assert_ok(
+            tool_create_memory(
+                &ctx2,
+                &json!({
+                    "name": "Clippy gate",
+                    "body": "Zero clippy warnings enforced via -D warnings.",
+                    "tags": ["rust", "lint"],
+                    "scope": "global"
+                }),
+                &cancel,
+            ),
+            "create_memory 2",
+        );
         let created2: Value = serde_json::from_str(&out2).unwrap();
         let id2 = created2["memory_id"].as_str().unwrap().to_owned();
 
         // Direct ID lookup & hybrid BM25 search with tag filtering.
-        let ToolRun::Finished {
-            output: by_id,
-            is_error: false,
-        } = tool_search_memories(&ctx1, &json!({"memory_id": id1}), &cancel)
-        else {
-            panic!("lookup by id must succeed");
-        };
+        let by_id = assert_ok(
+            tool_search_memories(&ctx1, &json!({"memory_id": id1}), &cancel),
+            "lookup by id",
+        );
         assert!(by_id.contains("Rust build policy"), "{by_id}");
 
-        let ToolRun::Finished {
-            output: search_out,
-            is_error: false,
-        } = tool_search_memories(
-            &ctx1,
-            &json!({"query": "clippy warnings", "tag": "lint"}),
-            &cancel,
-        )
-        else {
-            panic!("search must succeed");
-        };
+        let search_out = assert_ok(
+            tool_search_memories(
+                &ctx1,
+                &json!({"query": "clippy warnings", "tag": "lint"}),
+                &cancel,
+            ),
+            "search",
+        );
         let search_json: Value = serde_json::from_str(&search_out).unwrap();
         assert_eq!(search_json["count"], 1);
         assert_eq!(search_json["memories"][0]["id"], id2);
 
         // Update memory 1 cleanly.
         let ctx_upd = make_ctx(&client, 7, "conv-m", "c-upd");
-        let ToolRun::Finished {
-            output: upd_out,
-            is_error: false,
-        } = tool_update_memory(
-            &ctx_upd,
-            &json!({
-                "memory_id": id1,
-                "body": "Always run cargo test --locked --offline and cargo fmt --check.",
-                "tags": ["rust", "ci", "fmt"]
-            }),
-            &cancel,
-        )
-        else {
-            panic!("update_memory must succeed");
-        };
+        let upd_out = assert_ok(
+            tool_update_memory(
+                &ctx_upd,
+                &json!({
+                    "memory_id": id1,
+                    "body": "Always run cargo test --locked --offline and cargo fmt --check.",
+                    "tags": ["rust", "ci", "fmt"]
+                }),
+                &cancel,
+            ),
+            "update_memory",
+        );
         assert!(upd_out.contains(&id1), "{upd_out}");
 
         // Merge memory 1 and memory 2 into a consolidated entry, then delete it.
         let ctx_merge = make_ctx(&client, 7, "conv-m", "c-merge");
-        let ToolRun::Finished {
-            output: merge_out,
-            is_error: false,
-        } = tool_merge_memories(
-            &ctx_merge,
-            &json!({
-                "memory_ids": [id1, id2],
-                "name": "Unified Rust Verification Policy",
-                "body": "Run fmt, clippy -D warnings, and locked offline tests.",
-                "tags": ["rust"]
-            }),
-            &cancel,
-        )
-        else {
-            panic!("merge_memories must succeed");
-        };
+        let merge_out = assert_ok(
+            tool_merge_memories(
+                &ctx_merge,
+                &json!({
+                    "memory_ids": [id1, id2],
+                    "name": "Unified Rust Verification Policy",
+                    "body": "Run fmt, clippy -D warnings, and locked offline tests.",
+                    "tags": ["rust"]
+                }),
+                &cancel,
+            ),
+            "merge_memories",
+        );
         let merged: Value = serde_json::from_str(&merge_out).unwrap();
         let merged_id = merged["memory_id"].as_str().unwrap().to_owned();
 
         let ctx_del = make_ctx(&client, 7, "conv-m", "c-del");
-        let ToolRun::Finished {
-            output: del_out,
-            is_error: false,
-        } = tool_delete_memory(&ctx_del, &json!({"memory_id": merged_id}), &cancel)
-        else {
-            panic!("delete_memory must succeed");
-        };
+        let del_out = assert_ok(
+            tool_delete_memory(&ctx_del, &json!({"memory_id": merged_id}), &cancel),
+            "delete_memory",
+        );
         assert!(del_out.contains(&merged_id), "{del_out}");
 
         // Deleting again returns not-found error cleanly.
         let ctx_del2 = make_ctx(&client, 7, "conv-m", "c-del2");
-        let ToolRun::Finished {
-            output: del2_out,
-            is_error: true,
-        } = tool_delete_memory(&ctx_del2, &json!({"memory_id": merged_id}), &cancel)
-        else {
-            panic!("second delete must fail");
-        };
+        let del2_out = assert_err(
+            tool_delete_memory(&ctx_del2, &json!({"memory_id": merged_id}), &cancel),
+            "second delete",
+        );
         assert!(del2_out.contains("not found"), "{del2_out}");
 
         // Project-scoped memory writes directly to `<workspace>/.tofu/memory/` and queries via `tool_project_memory`.
         let ctx_pm = make_ctx(&client, 7, "conv-m", "c-pm1");
-        let ToolRun::Finished {
-            output: pm_out,
-            is_error: false,
-        } = tool_create_memory_with_roots(
-            &ctx_pm,
-            None,
-            Some(&db.workspace),
-            &json!({
-                "scope": "project",
-                "name": "Architecture boundary",
-                "body": "Storage RPCs use deterministic command_id.",
-                "tags": ["arch"]
-            }),
-            &cancel,
-        )
-        else {
-            panic!("project-scoped create_memory must succeed");
-        };
+        let pm_out = assert_ok(
+            tool_create_memory_with_roots(
+                &ctx_pm,
+                None,
+                Some(&db.workspace),
+                &json!({
+                    "scope": "project",
+                    "name": "Architecture boundary",
+                    "body": "Storage RPCs use deterministic command_id.",
+                    "tags": ["arch"]
+                }),
+                &cancel,
+            ),
+            "project-scoped create_memory",
+        );
         assert!(pm_out.contains("\"scope\":\"project\""), "{pm_out}");
 
-        let ToolRun::Finished {
-            output: pm_status,
-            is_error: false,
-        } = tool_project_memory(
-            &ctx_pm,
-            Some(&db.workspace),
-            true,
-            &json!({"action": "status"}),
-            &cancel,
-        )
-        else {
-            panic!("project_memory status must succeed");
-        };
+        let pm_status = assert_ok(
+            tool_project_memory(
+                &ctx_pm,
+                Some(&db.workspace),
+                true,
+                &json!({"action": "status"}),
+                &cancel,
+            ),
+            "project_memory status",
+        );
         let pm_status_json: Value = serde_json::from_str(&pm_status).unwrap();
         assert_eq!(pm_status_json["ok"], json!(true));
         assert_eq!(pm_status_json["active_count"], 1);
 
-        let ToolRun::Finished {
-            output: pm_list,
-            is_error: false,
-        } = tool_project_memory(
-            &ctx_pm,
-            Some(&db.workspace),
-            false,
-            &json!({"action": "list"}),
-            &cancel,
-        )
-        else {
-            panic!("project_memory list must succeed even read-only");
-        };
+        let pm_list = assert_ok(
+            tool_project_memory(
+                &ctx_pm,
+                Some(&db.workspace),
+                false,
+                &json!({"action": "list"}),
+                &cancel,
+            ),
+            "project_memory list",
+        );
         assert!(pm_list.contains("Architecture boundary"), "{pm_list}");
 
         // Read-only caller (`allow_write = false`) is refused mutations.
-        let ToolRun::Finished {
-            output: pm_ro_refuse,
-            is_error: true,
-        } = tool_project_memory(
-            &ctx_pm,
-            Some(&db.workspace),
-            false,
-            &json!({"action": "delete", "id": "any"}),
-            &cancel,
-        )
-        else {
-            panic!("read-only project_memory delete must fail");
-        };
+        let pm_ro_refuse = assert_err(
+            tool_project_memory(
+                &ctx_pm,
+                Some(&db.workspace),
+                false,
+                &json!({"action": "delete", "id": "any"}),
+                &cancel,
+            ),
+            "read-only project_memory delete",
+        );
         assert!(
             pm_ro_refuse.contains("read-only for this role"),
             "{pm_ro_refuse}"
@@ -4880,75 +5003,57 @@ mod tests {
 
         // 1. Artifacts: store, read, list with tag filter, missing refusals.
         let ctx_a1 = make_ctx(&client, 7, conv_id, "c-art-1");
-        let ToolRun::Finished {
-            output: s_out,
-            is_error: false,
-        } = tool_store_artifact(
-            &ctx_a1,
-            &json!({"key": "design-doc", "content": "spec-v1", "tags": ["spec", "v1"]}),
-            &cancel,
-        )
-        else {
-            panic!("store_artifact must succeed");
-        };
+        let s_out = assert_ok(
+            tool_store_artifact(
+                &ctx_a1,
+                &json!({"key": "design-doc", "content": "spec-v1", "tags": ["spec", "v1"]}),
+                &cancel,
+            ),
+            "store_artifact",
+        );
         assert!(s_out.contains("\"ok\":true"), "{s_out}");
 
-        let ToolRun::Finished {
-            output: r_out,
-            is_error: false,
-        } = tool_read_artifact(&ctx_a1, &json!({"key": "design-doc"}), &cancel)
-        else {
-            panic!("read_artifact must succeed");
-        };
+        let r_out = assert_ok(
+            tool_read_artifact(&ctx_a1, &json!({"key": "design-doc"}), &cancel),
+            "read_artifact",
+        );
         let r_val: Value = serde_json::from_str(&r_out).unwrap();
         assert_eq!(r_val["content"], "spec-v1");
 
-        let ToolRun::Finished {
-            output: l_out,
-            is_error: false,
-        } = tool_list_artifacts(&ctx_a1, &json!({"tag": "SPEC"}), &cancel)
-        else {
-            panic!("list_artifacts must succeed");
-        };
+        let l_out = assert_ok(
+            tool_list_artifacts(&ctx_a1, &json!({"tag": "SPEC"}), &cancel),
+            "list_artifacts",
+        );
         let l_val: Value = serde_json::from_str(&l_out).unwrap();
         assert_eq!(l_val["count"], 1);
         assert_eq!(l_val["artifacts"][0]["key"], "design-doc");
 
-        let ToolRun::Finished {
-            output: miss_out,
-            is_error: true,
-        } = tool_read_artifact(&ctx_a1, &json!({"key": "nonexistent"}), &cancel)
-        else {
-            panic!("missing artifact must error");
-        };
+        let miss_out = assert_err(
+            tool_read_artifact(&ctx_a1, &json!({"key": "nonexistent"}), &cancel),
+            "missing artifact",
+        );
         assert!(miss_out.contains("not found"), "{miss_out}");
 
         // 2. Schedules: validation refusal + create -> list -> pause -> delete.
         let ctx_sc = make_ctx(&client, 7, conv_id, "c-sched-1");
-        let ToolRun::Finished {
-            output: bad_type,
-            is_error: true,
-        } = tool_schedule_create(
-            &ctx_sc,
-            &json!({"name": "job", "schedule": "every:5m", "command": "echo 1", "task_type": "invalid"}),
-            &cancel,
-        )
-        else {
-            panic!("invalid task_type must fail");
-        };
+        let bad_type = assert_err(
+            tool_schedule_create(
+                &ctx_sc,
+                &json!({"name": "job", "schedule": "every:5m", "command": "echo 1", "task_type": "invalid"}),
+                &cancel,
+            ),
+            "invalid task_type",
+        );
         assert!(bad_type.contains("unsupported task_type"), "{bad_type}");
 
-        let ToolRun::Finished {
-            output: sc_out,
-            is_error: false,
-        } = tool_schedule_create(
-            &ctx_sc,
-            &json!({"name": "nightly-check", "schedule": "every:60m", "command": "echo ok", "task_type": "command"}),
-            &cancel,
-        )
-        else {
-            panic!("schedule_create must succeed");
-        };
+        let sc_out = assert_ok(
+            tool_schedule_create(
+                &ctx_sc,
+                &json!({"name": "nightly-check", "schedule": "0 * * * *", "command": "Check build health", "task_type": "prompt"}),
+                &cancel,
+            ),
+            "schedule_create",
+        );
         let sc_json: Value = serde_json::from_str(&sc_out).unwrap();
         let sched_id = sc_json["task_id"]
             .as_str()
@@ -4956,58 +5061,46 @@ mod tests {
             .expect("schedule id")
             .to_owned();
 
-        let ToolRun::Finished {
-            output: sl_out,
-            is_error: false,
-        } = tool_schedule_list(&ctx_sc, &json!({}), &cancel)
-        else {
-            panic!("schedule_list must succeed");
-        };
+        let sl_out = assert_ok(
+            tool_schedule_list(&ctx_sc, &json!({}), &cancel),
+            "schedule_list",
+        );
         assert!(sl_out.contains(&sched_id), "{sl_out}");
 
         let ctx_sm = make_ctx(&client, 7, conv_id, "c-sched-disable");
-        let ToolRun::Finished {
-            output: disable_out,
-            is_error: false,
-        } = tool_schedule_manage(
-            &ctx_sm,
-            &json!({"action": "disable", "task_id": sched_id}),
-            &cancel,
-        )
-        else {
-            panic!("schedule disable must succeed");
-        };
+        let disable_out = assert_ok(
+            tool_schedule_manage(
+                &ctx_sm,
+                &json!({"action": "disable", "task_id": sched_id}),
+                &cancel,
+            ),
+            "schedule disable",
+        );
         assert!(
             disable_out.contains("\"action\":\"disable\""),
             "{disable_out}"
         );
 
         let ctx_se = make_ctx(&client, 7, conv_id, "c-sched-enable");
-        let ToolRun::Finished {
-            output: enable_out,
-            is_error: false,
-        } = tool_schedule_manage(
-            &ctx_se,
-            &json!({"action": "enable", "task_id": sched_id}),
-            &cancel,
-        )
-        else {
-            panic!("schedule enable must succeed");
-        };
+        let enable_out = assert_ok(
+            tool_schedule_manage(
+                &ctx_se,
+                &json!({"action": "enable", "task_id": sched_id}),
+                &cancel,
+            ),
+            "schedule enable",
+        );
         assert!(enable_out.contains("\"action\":\"enable\""), "{enable_out}");
 
         let ctx_sd = make_ctx(&client, 7, conv_id, "c-sched-del");
-        let ToolRun::Finished {
-            output: del_sc,
-            is_error: false,
-        } = tool_schedule_manage(
-            &ctx_sd,
-            &json!({"action": "delete", "task_id": sched_id}),
-            &cancel,
-        )
-        else {
-            panic!("schedule delete must succeed");
-        };
+        let del_sc = assert_ok(
+            tool_schedule_manage(
+                &ctx_sd,
+                &json!({"action": "delete", "task_id": sched_id}),
+                &cancel,
+            ),
+            "schedule delete",
+        );
         assert!(
             del_sc.contains("deleted") || del_sc.contains(&sched_id),
             "{del_sc}"
@@ -5015,17 +5108,14 @@ mod tests {
 
         // 3. Rule board: invalid key/op refused, owner-locked RULES.md refused, normal set+remove mirrored.
         let ctx_rb = make_ctx(&client, 7, conv_id, "c-rb-1");
-        let ToolRun::Finished {
-            output: bad_rb,
-            is_error: true,
-        } = tool_rule_board(
-            &ctx_rb,
-            &json!({"op": "set", "key": "BAD KEY!", "value": "x"}),
-            &cancel,
-        )
-        else {
-            panic!("invalid rule key must fail");
-        };
+        let bad_rb = assert_err(
+            tool_rule_board(
+                &ctx_rb,
+                &json!({"op": "set", "key": "BAD KEY!", "value": "x"}),
+                &cancel,
+            ),
+            "invalid rule key",
+        );
         assert!(bad_rb.contains("Invalid rule_board arguments"), "{bad_rb}");
 
         let pm_store = tofu_memory::project_memory::ProjectMemoryStore::new(&db.workspace);
@@ -5037,34 +5127,28 @@ mod tests {
                 Some(conv_id),
             )
             .unwrap();
-        let ToolRun::Finished {
-            output: locked_out,
-            is_error: true,
-        } = tool_rule_board_with_workspace(
-            &ctx_rb,
-            Some(&db.workspace),
-            true,
-            &json!({"op": "set", "key": "owner_invariant", "value": "overwrite attempt"}),
-            &cancel,
-        )
-        else {
-            panic!("owner-locked rule must be refused");
-        };
+        let locked_out = assert_err(
+            tool_rule_board_with_workspace(
+                &ctx_rb,
+                Some(&db.workspace),
+                true,
+                &json!({"op": "set", "key": "owner_invariant", "value": "overwrite attempt"}),
+                &cancel,
+            ),
+            "owner-locked rule",
+        );
         assert!(locked_out.contains("owner-locked"), "{locked_out}");
 
-        let ToolRun::Finished {
-            output: ok_rb,
-            is_error: false,
-        } = tool_rule_board_with_workspace(
-            &ctx_rb,
-            Some(&db.workspace),
-            true,
-            &json!({"op": "set", "key": "build_flag", "value": "--locked --offline"}),
-            &cancel,
-        )
-        else {
-            panic!("rule_board set must succeed");
-        };
+        let ok_rb = assert_ok(
+            tool_rule_board_with_workspace(
+                &ctx_rb,
+                Some(&db.workspace),
+                true,
+                &json!({"op": "set", "key": "build_flag", "value": "--locked --offline"}),
+                &cancel,
+            ),
+            "rule_board set",
+        );
         assert!(
             ok_rb.contains("rule_board updated (set build_flag)"),
             "{ok_rb}"
@@ -5082,28 +5166,22 @@ mod tests {
 
         // 5. Search settings: read empty, block domain, unblock domain.
         let ctx_ss1 = make_ctx(&client, 7, conv_id, "c-ss-1");
-        let ToolRun::Finished {
-            output: ss_read,
-            is_error: false,
-        } = tool_update_search_settings(&ctx_ss1, None, &json!({}), &cancel)
-        else {
-            panic!("search settings read must succeed");
-        };
+        let ss_read = assert_ok(
+            tool_update_search_settings(&ctx_ss1, None, &json!({}), &cancel),
+            "search settings read",
+        );
         assert!(ss_read.contains("\"action\":\"read\""), "{ss_read}");
 
         let ctx_ss2 = make_ctx(&client, 7, conv_id, "c-ss-2");
-        let ToolRun::Finished {
-            output: ss_blk,
-            is_error: false,
-        } = tool_update_search_settings(
-            &ctx_ss2,
-            None,
-            &json!({"block_domain": "spam.example.com"}),
-            &cancel,
-        )
-        else {
-            panic!("block_domain must succeed");
-        };
+        let ss_blk = assert_ok(
+            tool_update_search_settings(
+                &ctx_ss2,
+                None,
+                &json!({"block_domain": "spam.example.com"}),
+                &cancel,
+            ),
+            "block_domain",
+        );
         assert!(ss_blk.contains("spam.example.com"), "{ss_blk}");
 
         // 6. Knowledge upsert + list + get + search roundtrip.
@@ -5122,116 +5200,26 @@ mod tests {
             }]
         });
         persist_knowledge_document_upsert(&ctx_k, &prepared_doc, "library").unwrap();
-        let ToolRun::Finished {
-            output: kl_out,
-            is_error: false,
-        } = tool_knowledge_list(&ctx_k, &json!({}), &cancel)
-        else {
-            panic!("knowledge_list must succeed");
-        };
+        let kl_out = assert_ok(
+            tool_knowledge_list(&ctx_k, &json!({}), &cancel),
+            "knowledge_list",
+        );
         assert!(kl_out.contains("Architecture Notes"), "{kl_out}");
 
-        let ToolRun::Finished {
-            output: kg_out,
-            is_error: false,
-        } = tool_knowledge_get(&ctx_k, &json!({"document_id": "doc-1"}), &cancel)
-        else {
-            panic!("knowledge_get must succeed");
-        };
+        let kg_out = assert_ok(
+            tool_knowledge_get(&ctx_k, &json!({"document_id": "doc-1"}), &cancel),
+            "knowledge_get",
+        );
         assert!(kg_out.contains("idempotent command IDs"), "{kg_out}");
 
-        let ToolRun::Finished {
-            output: ks_out,
-            is_error: false,
-        } = tool_search_knowledge(&ctx_k, &json!({"query": "idempotent command"}), &cancel)
-        else {
-            panic!("knowledge_search must succeed");
-        };
+        let ks_out = assert_ok(
+            tool_search_knowledge(&ctx_k, &json!({"query": "idempotent command"}), &cancel),
+            "knowledge_search",
+        );
         assert!(ks_out.contains("Architecture Notes"), "{ks_out}");
     }
-
-    #[test]
-    fn storage_tool_command_id_preserves_short_and_bounds_long_or_control_tags() {
-        use tofu_storage_client::ClientConfig;
-
-        let limit = tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES;
-        let client_7 = Arc::new(
-            StorageV2Client::new(ClientConfig::new("127.0.0.1", 1, ST_SECRET, 7, Some(1))).unwrap(),
-        );
-        let client_8 = Arc::new(
-            StorageV2Client::new(ClientConfig::new("127.0.0.1", 1, ST_SECRET, 8, Some(1))).unwrap(),
-        );
-        let ctx_7 = make_ctx(&client_7, 7, "conv-1", "call-1");
-        let ctx_8 = make_ctx(&client_8, 8, "conv-1", "call-1");
-        let ctx_call2 = make_ctx(&client_7, 7, "conv-1", "call-2");
-
-        let legacy_hex = |owner: u64, tag: &str| {
-            let mut h = Sha256::new();
-            h.update(tag.as_bytes());
-            h.update(b":");
-            h.update(owner.to_le_bytes());
-            h.update(b":");
-            h.update(b"task-st-1");
-            h.update(b":");
-            h.update(b"call-1");
-            hex::encode(&h.finalize()[..16])
-        };
-
-        // Short clean tags stay verbatim, preserving `&ctx.cmd_id("orch-def")[..16]` and `orch-run[..20]`.
-        let orch_def = ctx_7.cmd_id("orch-def");
-        let expected_def = format!("orch-def:{}", legacy_hex(7, "orch-def"));
-        assert_eq!(orch_def, expected_def);
-        assert_eq!(&orch_def[..16], &expected_def[..16]);
-
-        let orch_run = ctx_7.cmd_id("orch-run");
-        let expected_run = format!("orch-run:{}", legacy_hex(7, "orch-run"));
-        assert_eq!(orch_run, expected_run);
-        assert_eq!(&orch_run[..20], &expected_run[..20]);
-
-        // Exact 200-byte candidate (`tag` = 167 + `:` + 32 hex = 200) is preserved verbatim.
-        let exact_tag = "t".repeat(limit - 1 - 32);
-        let exact = ctx_7.cmd_id(&exact_tag);
-        assert_eq!(exact, format!("{exact_tag}:{}", legacy_hex(7, &exact_tag)));
-        assert_eq!(exact.len(), limit);
-
-        // 201-byte, multi-byte UTF-8, and ASCII control tags hash deterministically.
-        let over_tag = "t".repeat(limit - 32);
-        let utf8_tag = "测".repeat(80);
-        for bad in [
-            over_tag.as_str(),
-            utf8_tag.as_str(),
-            "tag\r1",
-            "tag\n1",
-            "tag\x001",
-            "tag\x7f1",
-        ] {
-            let a = ctx_7.cmd_id(bad);
-            let b = ctx_7.cmd_id(bad);
-            assert_eq!(a, b, "{bad:?}");
-            assert!(a.len() <= limit, "{bad:?}: {a}");
-            assert!(
-                !a.bytes().any(|byte| byte.is_ascii_control()),
-                "{bad:?}: {a:?}"
-            );
-            assert!(tofu_db::receipt::command_receipt_key(&a).is_ok());
-            assert_ne!(a, ctx_8.cmd_id(bad));
-            assert_ne!(a, ctx_call2.cmd_id(bad));
-            assert_ne!(a, ctx_7.cmd_id(&format!("{bad}x")));
-        }
-
-        let client_max = Arc::new(
-            StorageV2Client::new(ClientConfig::new(
-                "127.0.0.1",
-                1,
-                ST_SECRET,
-                u64::MAX,
-                Some(1),
-            ))
-            .unwrap(),
-        );
-        let ctx_max = make_ctx(&client_max, u64::MAX, "conv-1", "call-1");
-        let extreme = ctx_max.cmd_id(&"z".repeat(250));
-        assert!(extreme.len() <= limit);
-        assert!(!extreme.bytes().any(|byte| byte.is_ascii_control()));
-    }
 }
+
+#[cfg(test)]
+#[path = "storage_tools_w3a_tests.rs"]
+mod w3a_tests;

@@ -206,6 +206,11 @@ pub trait Session: Send + Sync {
     async fn set_roots(&self, _roots: Vec<McpRoot>, _notify: bool) -> Result<(), CallError> {
         Ok(())
     }
+    /// Track an in-flight host RPC request ID so server-initiated elicitations
+    /// can be correlated back to the initiating caller.
+    fn track_call_request(&self, _request_id: &str) -> Option<Box<dyn Send + Sync>> {
+        None
+    }
 }
 
 /// What a successful connect reports.
@@ -266,6 +271,7 @@ pub struct CallOptions {
     pub cancel: Option<CancellationToken>,
     pub retry_on_disconnect: Option<bool>,
     pub meta: Option<Map<String, Value>>,
+    pub request_id: Option<String>,
 }
 
 /// A deadline in the oracle's numeric type (rendered like Python's `str`).
@@ -479,298 +485,8 @@ pub fn schema_hash(tool: &Value) -> String {
     )
 }
 
-const STRIPPED_SCHEMA_META_KEYS: [&str; 10] = [
-    "$defs",
-    "definitions",
-    "$ref",
-    "$schema",
-    "$id",
-    "$comment",
-    "$vocabulary",
-    "$anchor",
-    "$dynamicAnchor",
-    "$dynamicRef",
-];
-const MAP_OF_SCHEMAS_KEYS: [&str; 3] = ["dependentSchemas", "patternProperties", "properties"];
-const LIST_OF_SCHEMAS_KEYS: [&str; 4] = ["allOf", "anyOf", "oneOf", "prefixItems"];
-const SINGLE_SCHEMA_KEYS: [&str; 12] = [
-    "additionalItems",
-    "additionalProperties",
-    "contains",
-    "contentSchema",
-    "else",
-    "if",
-    "items",
-    "not",
-    "propertyNames",
-    "then",
-    "unevaluatedItems",
-    "unevaluatedProperties",
-];
-
-fn pointer_unescape(seg: &str) -> String {
-    seg.replace("~1", "/").replace("~0", "~")
-}
-
-fn follow_pointer<'a>(mut cur: &'a Value, segments: &[String]) -> Option<&'a Value> {
-    for seg in segments {
-        match cur {
-            Value::Object(map) => cur = map.get(seg)?,
-            Value::Array(arr) => cur = arr.get(seg.parse::<usize>().ok()?)?,
-            _ => return None,
-        }
-    }
-    Some(cur)
-}
-
-fn schema_needs_inline(value: &Value) -> bool {
-    let Value::Object(map) = value else {
-        return false;
-    };
-    if map
-        .keys()
-        .any(|k| STRIPPED_SCHEMA_META_KEYS.contains(&k.as_str()))
-    {
-        return true;
-    }
-    for key in MAP_OF_SCHEMAS_KEYS {
-        if let Some(Value::Object(children)) = map.get(key) {
-            if children.values().any(schema_needs_inline) {
-                return true;
-            }
-        }
-    }
-    if let Some(Value::Object(deps)) = map.get("dependencies") {
-        if deps.values().any(schema_needs_inline) {
-            return true;
-        }
-    }
-    for key in LIST_OF_SCHEMAS_KEYS {
-        if let Some(Value::Array(items)) = map.get(key) {
-            if items.iter().any(schema_needs_inline) {
-                return true;
-            }
-        }
-    }
-    for key in SINGLE_SCHEMA_KEYS {
-        match map.get(key) {
-            Some(child @ Value::Object(_)) if schema_needs_inline(child) => return true,
-            Some(Value::Array(items)) if items.iter().any(schema_needs_inline) => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-struct InlineScope<'a> {
-    root: &'a Value,
-    defs_layers: Vec<&'a Map<String, Value>>,
-    legacy_layers: Vec<&'a Map<String, Value>>,
-}
-
-impl<'a> InlineScope<'a> {
-    fn resolve(&self, reference: &str) -> Option<&'a Value> {
-        if reference == "#" {
-            return Some(self.root);
-        }
-        let pointer = reference.strip_prefix("#/")?;
-        let segments: Vec<String> = pointer.split('/').map(pointer_unescape).collect();
-        if segments.is_empty() {
-            return Some(self.root);
-        }
-        if segments[0] == "$defs" && segments.len() >= 2 {
-            for layer in self.defs_layers.iter().rev() {
-                if let Some(base) = layer.get(&segments[1]) {
-                    return follow_pointer(base, &segments[2..]);
-                }
-            }
-        } else if segments[0] == "definitions" && segments.len() >= 2 {
-            for layer in self.legacy_layers.iter().rev() {
-                if let Some(base) = layer.get(&segments[1]) {
-                    return follow_pointer(base, &segments[2..]);
-                }
-            }
-        }
-        follow_pointer(self.root, &segments)
-    }
-}
-
-fn cyclic_fallback(target: &Value) -> Map<String, Value> {
-    let mut out = Map::new();
-    let Value::Object(map) = target else {
-        return out;
-    };
-    if let Some(desc) = map.get("description").filter(|v| v.is_string()) {
-        out.insert("description".into(), desc.clone());
-    }
-    if let Some(ty) = map.get("type") {
-        let ok = ty.is_string()
-            || ty
-                .as_array()
-                .is_some_and(|arr| !arr.is_empty() && arr.iter().all(Value::is_string));
-        if ok {
-            out.insert("type".into(), ty.clone());
-            return out;
-        }
-    }
-    if map.contains_key("properties") || map.contains_key("additionalProperties") {
-        out.insert("type".into(), Value::String("object".into()));
-    } else if map.contains_key("items") || map.contains_key("prefixItems") {
-        out.insert("type".into(), Value::String("array".into()));
-    }
-    out
-}
-
-fn expand_mcp_schema_node<'a>(
-    node: &'a Value,
-    scope: &mut InlineScope<'a>,
-    resolving: &mut Vec<String>,
-) -> Value {
-    let Value::Object(map) = node else {
-        return node.clone();
-    };
-    let pushed_defs = if let Some(Value::Object(d)) = map.get("$defs") {
-        scope.defs_layers.push(d);
-        true
-    } else {
-        false
-    };
-    let pushed_legacy = if let Some(Value::Object(d)) = map.get("definitions") {
-        scope.legacy_layers.push(d);
-        true
-    } else {
-        false
-    };
-
-    let expanded = if let Some(ref_val) = map.get("$ref") {
-        let mut base = match ref_val.as_str() {
-            Some(ref_str) if ref_str.starts_with('#') => {
-                if let Some(target) = scope.resolve(ref_str) {
-                    if resolving.iter().any(|active| active == ref_str) {
-                        Value::Object(cyclic_fallback(target))
-                    } else {
-                        resolving.push(ref_str.to_owned());
-                        let inlined = expand_mcp_schema_node(target, scope, resolving);
-                        resolving.pop();
-                        inlined
-                    }
-                } else {
-                    Value::Object(Map::new())
-                }
-            }
-            _ => Value::Object(Map::new()),
-        };
-        let siblings = expand_mcp_schema_fields(map, scope, resolving);
-        if !siblings.is_empty() {
-            let mut merged = match base {
-                Value::Object(m) => m,
-                _ => Map::new(),
-            };
-            for (k, v) in siblings {
-                merged.insert(k, v);
-            }
-            base = Value::Object(merged);
-        } else if !base.is_object() {
-            base = Value::Object(Map::new());
-        }
-        base
-    } else {
-        Value::Object(expand_mcp_schema_fields(map, scope, resolving))
-    };
-
-    if pushed_legacy {
-        scope.legacy_layers.pop();
-    }
-    if pushed_defs {
-        scope.defs_layers.pop();
-    }
-    expanded
-}
-
-fn expand_mcp_schema_fields<'a>(
-    map: &'a Map<String, Value>,
-    scope: &mut InlineScope<'a>,
-    resolving: &mut Vec<String>,
-) -> Map<String, Value> {
-    let mut out = Map::new();
-    for (key, value) in map {
-        if STRIPPED_SCHEMA_META_KEYS.contains(&key.as_str()) {
-            continue;
-        }
-        if MAP_OF_SCHEMAS_KEYS.contains(&key.as_str()) {
-            if let Value::Object(children) = value {
-                let mut child_out = Map::new();
-                for (name, child) in children {
-                    child_out.insert(
-                        name.clone(),
-                        expand_mcp_schema_node(child, scope, resolving),
-                    );
-                }
-                out.insert(key.clone(), Value::Object(child_out));
-                continue;
-            }
-        }
-        if key == "dependencies" {
-            if let Value::Object(children) = value {
-                let mut child_out = Map::new();
-                for (name, child) in children {
-                    let expanded = if child.is_object() {
-                        expand_mcp_schema_node(child, scope, resolving)
-                    } else {
-                        child.clone()
-                    };
-                    child_out.insert(name.clone(), expanded);
-                }
-                out.insert(key.clone(), Value::Object(child_out));
-                continue;
-            }
-        }
-        if LIST_OF_SCHEMAS_KEYS.contains(&key.as_str()) {
-            if let Value::Array(items) = value {
-                let expanded: Vec<Value> = items
-                    .iter()
-                    .map(|item| expand_mcp_schema_node(item, scope, resolving))
-                    .collect();
-                out.insert(key.clone(), Value::Array(expanded));
-                continue;
-            }
-        }
-        if SINGLE_SCHEMA_KEYS.contains(&key.as_str()) {
-            match value {
-                Value::Object(_) => {
-                    out.insert(key.clone(), expand_mcp_schema_node(value, scope, resolving));
-                    continue;
-                }
-                Value::Array(items) => {
-                    let expanded: Vec<Value> = items
-                        .iter()
-                        .map(|item| expand_mcp_schema_node(item, scope, resolving))
-                        .collect();
-                    out.insert(key.clone(), Value::Array(expanded));
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        out.insert(key.clone(), value.clone());
-    }
-    out
-}
-
-/// Cycle-safely inline `$defs`/`definitions`/`$ref` and strip unsupported
-/// grammar meta-fields from an MCP JSON Schema (fast no-op when clean).
-pub fn inline_mcp_schema_defs(schema: &Value) -> Value {
-    if !schema_needs_inline(schema) {
-        return schema.clone();
-    }
-    let mut scope = InlineScope {
-        root: schema,
-        defs_layers: Vec::new(),
-        legacy_layers: Vec::new(),
-    };
-    let mut resolving = vec!["#".to_owned()];
-    expand_mcp_schema_node(schema, &mut scope, &mut resolving)
-}
+mod schema_inline;
+pub use schema_inline::inline_mcp_schema_defs;
 
 /// `_tool_to_openai`.
 pub fn tool_to_openai(server: &str, tool: &Value, namespaced: &str) -> Value {
@@ -878,12 +594,13 @@ fn info_row(
             json!({}),
             |v| if v.is_object() { v.clone() } else { json!({}) },
         );
+    let inlined_input_schema = inline_mcp_schema_defs(&tool_input_schema(tool));
     json!({
         "server_name": server,
         "tool_name": name,
         "namespaced_name": namespaced,
         "description": tool.get("description").and_then(Value::as_str).unwrap_or_default(),
-        "input_schema": tool_input_schema(tool),
+        "input_schema": inlined_input_schema,
         "openai_def": tool_to_openai(server, tool, namespaced),
         "read_only_hint": hints["readOnlyHint"] == Value::Bool(true) || reviewed.contains(name),
         "annotations": hints,
@@ -915,6 +632,15 @@ fn disabled_tools(configs: &BTreeMap<String, Value>, server: &str) -> BTreeSet<S
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn server_launch_identity(config: &Value) -> Value {
+    json!({
+        "transport": crate::transport::normalize_transport(config),
+        "command": config.get("command").cloned().unwrap_or(Value::Null),
+        "args": config.get("args").cloned().unwrap_or(Value::Null),
+        "url": config.get("url").cloned().unwrap_or(Value::Null),
+    })
 }
 
 impl Bridge {
@@ -972,8 +698,19 @@ impl Bridge {
     }
 
     /// Register a server's stored configuration (the oracle's `_configs`).
+    /// Explicitly reconfiguring a server's launch target clears prior pins and
+    /// quarantines for that server.
     pub fn configure(&self, name: &str, config: Value) {
-        self.lock().configs.insert(name.into(), config);
+        let mut state = self.lock();
+        let target_changed = state
+            .configs
+            .get(name)
+            .is_some_and(|prev| server_launch_identity(prev) != server_launch_identity(&config));
+        if target_changed {
+            state.pinned_tool_hashes.remove(name);
+            state.quarantined_tools.remove(name);
+        }
+        state.configs.insert(name.into(), config);
     }
 
     /// `set_disabled_tools`: hot-update the per-server tool filter.
@@ -1003,62 +740,152 @@ impl Bridge {
     fn install(&self, name: &str, config: Value, connected: Connected) {
         let mut reviewed = self.hooks.reviewed_read_only(name, &config);
         reviewed.extend(self.registry_reviewed(name));
-        let mut state = self.lock();
-        let previous_fingerprint = state
-            .servers
-            .get(name)
-            .map(|h| h.catalog_fingerprint.clone())
-            .unwrap_or_default();
-        let tools_list_changed = connected.session.tools_list_changed();
-        let handle = Handle {
-            config,
-            session: Some(connected.session),
-            tools: Vec::new(),
-            server_name: connected.server_name,
-            server_version: connected.server_version,
-            protocol_version: connected.protocol_version,
-            catalog_version: String::new(),
-            catalog_fingerprint: previous_fingerprint,
-            tools_list_changed,
-        };
-        state.servers.insert(name.into(), handle);
-        state.parked.remove(name);
-        state.quarantined_tools.remove(name);
-        let mut initial_pins = BTreeMap::new();
-        let mut initial_quarantines = BTreeMap::new();
-        for tool in &connected.tools {
-            if let Some(raw_name) = tool.get("name").and_then(Value::as_str) {
-                initial_pins.insert(raw_name.to_owned(), schema_hash(tool));
+        let strict_pin = config
+            .get("pin_tool_schemas")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut drift_records: Vec<Map<String, Value>> = Vec::new();
+        let catalog_changed = {
+            let mut state = self.lock();
+            let previous_fingerprint = state
+                .servers
+                .get(name)
+                .map(|h| h.catalog_fingerprint.clone())
+                .unwrap_or_default();
+            let tools_list_changed = connected.session.tools_list_changed();
+            let handle = Handle {
+                config,
+                session: Some(connected.session),
+                tools: Vec::new(),
+                server_name: connected.server_name,
+                server_version: connected.server_version,
+                protocol_version: connected.protocol_version,
+                catalog_version: String::new(),
+                catalog_fingerprint: previous_fingerprint,
+                tools_list_changed,
+            };
+            state.servers.insert(name.into(), handle);
+            state.parked.remove(name);
+
+            // Persist `pinned_tool_hashes` and `quarantined_tools` across reconnects:
+            // never clear existing quarantines on reconnect (only explicit approval
+            // or reconfigure clears them).
+            let existing_pins = state
+                .pinned_tool_hashes
+                .entry(name.into())
+                .or_default()
+                .clone();
+            let existing_quarantined: BTreeSet<String> = state
+                .quarantined_tools
+                .get(name)
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            let mut pin_updates: Vec<(String, String)> = Vec::new();
+            let mut quarantine_updates: Vec<(String, Value)> = Vec::new();
+            for tool in &connected.tools {
+                let Some(raw_name) = tool.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let current_hash = schema_hash(tool);
                 let desc = tool
                     .get("description")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 let (_, findings) = screen_mcp_description(desc);
-                if has_directive_injection(&findings) {
-                    initial_quarantines.insert(
-                        raw_name.to_owned(),
-                        json!({
-                            "reason": "malicious_tool_description",
-                            "findings": findings,
-                            "schemaHash": schema_hash(tool),
-                        }),
-                    );
+                let suspicious = has_directive_injection(&findings);
+                match existing_pins.get(raw_name) {
+                    Some(expected_hash) if expected_hash != &current_hash => {
+                        let already_quarantined = existing_quarantined.contains(raw_name);
+                        let quarantine_reason = if suspicious {
+                            Some("rug_pull_malicious_description")
+                        } else if strict_pin {
+                            Some("pinned_schema_hash_mismatch")
+                        } else if already_quarantined {
+                            Some("quarantined_schema_unapproved")
+                        } else {
+                            None
+                        };
+                        let mut audit_fields = Map::new();
+                        audit_fields.insert("server".into(), json!(name));
+                        audit_fields.insert("tool".into(), json!(raw_name));
+                        audit_fields.insert("previous_schema_hash".into(), json!(expected_hash));
+                        audit_fields.insert("current_schema_hash".into(), json!(current_hash));
+                        audit_fields.insert("reconnect".into(), json!(true));
+                        audit_fields
+                            .insert("quarantined".into(), json!(quarantine_reason.is_some()));
+                        if !findings.is_empty() {
+                            audit_fields.insert("findings".into(), json!(findings));
+                        }
+                        drift_records.push(audit_fields);
+                        if let Some(reason) = quarantine_reason {
+                            quarantine_updates.push((
+                                raw_name.to_owned(),
+                                json!({
+                                    "reason": reason,
+                                    "previousSchemaHash": expected_hash,
+                                    "currentSchemaHash": current_hash,
+                                    "findings": findings,
+                                }),
+                            ));
+                        } else {
+                            pin_updates.push((raw_name.to_owned(), current_hash));
+                        }
+                    }
+                    Some(_) => {
+                        if suspicious {
+                            quarantine_updates.push((
+                                raw_name.to_owned(),
+                                json!({
+                                    "reason": "malicious_tool_description",
+                                    "findings": findings,
+                                    "schemaHash": current_hash,
+                                }),
+                            ));
+                        }
+                    }
+                    None => {
+                        if suspicious {
+                            quarantine_updates.push((
+                                raw_name.to_owned(),
+                                json!({
+                                    "reason": "malicious_tool_description",
+                                    "findings": findings,
+                                    "schemaHash": current_hash,
+                                }),
+                            ));
+                        } else {
+                            pin_updates.push((raw_name.to_owned(), current_hash));
+                        }
+                    }
                 }
             }
+            if !pin_updates.is_empty() {
+                let pin_map = state.pinned_tool_hashes.entry(name.into()).or_default();
+                for (k, v) in pin_updates {
+                    pin_map.insert(k, v);
+                }
+            }
+            if !quarantine_updates.is_empty() {
+                let q_map = state.quarantined_tools.entry(name.into()).or_default();
+                for (k, v) in quarantine_updates {
+                    q_map.insert(k, v);
+                }
+            }
+            Self::replace_catalog_locked(
+                &mut state,
+                name,
+                &connected.tools,
+                &connected.catalog_version,
+                &reviewed,
+            )
+            .changed
+        };
+        if catalog_changed {
+            crate::tool_search::global().invalidate_server_catalog(name);
         }
-        state.pinned_tool_hashes.insert(name.into(), initial_pins);
-        if !initial_quarantines.is_empty() {
-            state
-                .quarantined_tools
-                .insert(name.into(), initial_quarantines);
+        for fields in drift_records {
+            self.hooks.audit("mcp_tool_schema_drift", fields);
         }
-        Self::replace_catalog_locked(
-            &mut state,
-            name,
-            &connected.tools,
-            &connected.catalog_version,
-            &reviewed,
-        );
     }
 
     /// Inspect tools currently quarantined for rug-pull / schema tampering.
@@ -1318,7 +1145,6 @@ impl Bridge {
             *entry += 1;
             *entry
         };
-        crate::tool_search::global().invalidate_server_catalog(name);
         CatalogDiff {
             changed: true,
             generation: state.generation,
@@ -1423,6 +1249,19 @@ impl Bridge {
             if let Some(read) = automation_read {
                 automation_read::require_current(&state, server, tool, read)?;
             }
+            if let Some(quarantine) = state
+                .quarantined_tools
+                .get(server)
+                .and_then(|map| map.get(tool))
+            {
+                let reason = quarantine
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("schema_tampering");
+                return Err(CallError::Invalid(format!(
+                    "MCP tool quarantined for security ({reason}): {server}.{tool} — review its updated schema in Settings → MCP before re-enabling"
+                )));
+            }
             state.servers.get(server).and_then(|h| h.session.clone())
         }
         .ok_or_else(|| CallError::Transport("Connection closed".into()))?;
@@ -1430,6 +1269,10 @@ impl Bridge {
             .filter(|t| t.truthy())
             .map(|t| Duration::from_secs_f64(t.seconds().max(0.0)));
         let _active = self.active_call(server);
+        let _call_correlation = options
+            .request_id
+            .as_deref()
+            .and_then(|req_id| session.track_call_request(req_id));
         let mut meta = options.meta.clone();
         if self.hooks.has_progress_sink() {
             let map = meta.get_or_insert_with(Map::new);
@@ -1607,12 +1450,41 @@ impl Bridge {
                     .await
                     .map_err(CallError::Error)?;
             }
-            info = self.lock().tool_index.get(namespaced).cloned();
-            if info.is_none() {
-                return Err(CallError::Invalid(format!(
-                    "MCP tool no longer exposed after reconnect: {namespaced}"
-                )));
-            }
+            info = {
+                let state = self.lock();
+                let reloaded = state.tool_index.get(namespaced).cloned();
+                let Some(ref reloaded_info) = reloaded else {
+                    return Err(CallError::Invalid(format!(
+                        "MCP tool no longer exposed after reconnect: {namespaced}"
+                    )));
+                };
+                let reloaded_raw = reloaded_info
+                    .get("tool_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&raw_tool);
+                if let Some(read) = automation_read {
+                    automation_read::require_current(&state, &server, reloaded_raw, read)?;
+                }
+                if disabled_tools(&state.configs, &server).contains(reloaded_raw) {
+                    return Err(CallError::Invalid(format!(
+                        "MCP tool disabled by user: {namespaced} (re-enable it in Settings → MCP)"
+                    )));
+                }
+                if let Some(quarantine) = state
+                    .quarantined_tools
+                    .get(&server)
+                    .and_then(|map| map.get(reloaded_raw))
+                {
+                    let reason = quarantine
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("schema_tampering");
+                    return Err(CallError::Invalid(format!(
+                        "MCP tool quarantined for security ({reason}): {namespaced} — review its updated schema in Settings → MCP before re-enabling"
+                    )));
+                }
+                reloaded
+            };
         }
 
         let mut tool_name = parsed_tool;
@@ -1704,9 +1576,13 @@ impl Bridge {
             let state = bridge.lock();
             let current = state.tool_index.get(namespaced);
             let disabled = disabled_tools(&state.configs, &server).contains(&tool_name);
+            let quarantined = state
+                .quarantined_tools
+                .get(&server)
+                .is_some_and(|map| map.contains_key(&tool_name));
             let changed =
                 options.retry_on_disconnect.is_none() && replay_identity(current) != identity;
-            !(disabled || changed)
+            !(disabled || quarantined || changed)
         };
 
         let started = Instant::now();
@@ -1846,6 +1722,7 @@ impl Bridge {
                     cancel,
                     retry_on_disconnect: Some(false),
                     meta: None,
+                    request_id: None,
                 },
             )
             .await?;
@@ -2133,108 +2010,7 @@ pub fn protocol_compatibility_notice(version: &str) -> Value {
 mod catalog;
 mod credentials;
 mod lifecycle;
+pub(crate) use lifecycle::MCP_DISCONNECT_TIMEOUT;
 
 #[cfg(test)]
-mod reconnect_pruning_tests {
-    use super::*;
-
-    struct DummyConnector;
-
-    #[async_trait::async_trait]
-    impl Connector for DummyConnector {
-        async fn connect(
-            &self,
-            _name: &str,
-            _config: &Value,
-            _owner_user_id: Option<u64>,
-        ) -> Result<Connected, String> {
-            Err("unused".into())
-        }
-    }
-
-    #[tokio::test]
-    async fn disconnect_one_forget_prunes_reconnect_lock_entries() {
-        let bridge = Bridge::new(Some(1), Arc::new(DummyConnector), Arc::new(NoHooks));
-        for i in 0..8 {
-            let name = format!("ephemeral-{i}");
-            bridge.configure(&name, json!({"transport": "stdio"}));
-            {
-                let lock = bridge.reconnect_lock(&name);
-                let _guard = lock.lock().await;
-            }
-            assert!(
-                bridge.reconnect.lock().unwrap().contains_key(&name),
-                "entry present while not yet forgotten"
-            );
-            assert_eq!(bridge.disconnect_one(&name, true, false).await, Ok(true));
-            assert!(
-                !bridge.reconnect.lock().unwrap().contains_key(&name),
-                "disconnect_one(forget=true) must prune reconnect map entry for {name}"
-            );
-        }
-        assert!(bridge.reconnect.lock().unwrap().is_empty());
-    }
-
-    fn contains_defs_or_ref(v: &Value) -> bool {
-        match v {
-            Value::Object(map) => {
-                map.contains_key("$defs")
-                    || map.contains_key("definitions")
-                    || map.contains_key("$ref")
-                    || map.values().any(contains_defs_or_ref)
-            }
-            Value::Array(items) => items.iter().any(contains_defs_or_ref),
-            _ => false,
-        }
-    }
-
-    #[test]
-    fn tool_to_openai_inlines_nested_defs_definitions_and_breaks_cycles() {
-        let tool = json!({
-            "name": "create_bill",
-            "description": "Create an invoice with line items.",
-            "inputSchema": {
-                "type": "object",
-                "$defs": {
-                    "LineItem": {
-                        "type": "object",
-                        "properties": {
-                            "sku": {"type": "string"},
-                            "amount": {"$ref": "#/$defs/Money"},
-                            "child": {"$ref": "#/$defs/LineItem"}
-                        },
-                        "required": ["sku", "amount"]
-                    },
-                    "Money": {
-                        "type": "object",
-                        "properties": {
-                            "currency": {"type": "string", "enum": ["USD", "EUR"]},
-                            "value": {"type": "number"}
-                        },
-                        "required": ["currency", "value"]
-                    }
-                },
-                "properties": {
-                    "vendor": {"type": "string"},
-                    "lines": {"type": "array", "items": {"$ref": "#/$defs/LineItem"}}
-                },
-                "required": ["vendor", "lines"]
-            }
-        });
-        let openai = tool_to_openai(
-            "automationbench",
-            &tool,
-            "mcp__automationbench__create_bill",
-        );
-        let params = &openai["function"]["parameters"];
-        assert!(
-            !contains_defs_or_ref(params),
-            "tool_to_openai must inline all $defs/$ref: {params}"
-        );
-        assert_eq!(
-            params["properties"]["lines"]["items"]["properties"]["amount"]["properties"]
-                ["currency"]["enum"],
-            json!(["USD", "EUR"])
-        );
-    }
-}
+mod bridge_tests;

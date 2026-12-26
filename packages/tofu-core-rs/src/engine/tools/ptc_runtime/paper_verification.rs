@@ -118,7 +118,7 @@ impl Vm<'_> {
         } else {
             Value::Null
         };
-        Ok(JsValue::from_serde(&json!({"figResults":results,
+        self.from_serde(&json!({"figResults":results,
                 "compile":{"ok":compile["ok"],
                 "clean_qa":compile["clean_qa"],
                 "body_pages":compile["body_pages"],
@@ -127,7 +127,7 @@ impl Vm<'_> {
                 "graphic":compile["graphic_geometry_audit"]["total_graphic_overlaps"]}},
                 "audit":{"ready_for_submission":audit["ready_for_submission"],
                 "blocking_errors":audit["errors"]},
-                "panel":panel})))
+                "panel":panel}))
     }
 }
 #[cfg(test)]

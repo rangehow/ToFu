@@ -76,10 +76,7 @@ impl Language {
     }
 
     pub fn same_family(self, other: Self) -> bool {
-        match (self, other) {
-            (Self::CLike(_), Self::CLike(_)) => true,
-            (a, b) => a == b,
-        }
+        self == other
     }
 }
 
@@ -223,6 +220,7 @@ impl ParsedFile {
 
 /// Extract adjacent documentation for a single 1-based symbol location.
 pub fn extract_doc_comment(source: &str, start_line: usize, lang: Language) -> Option<String> {
+    let source = source.strip_prefix('\u{FEFF}').unwrap_or(source);
     doc_comment_from_lines(&source.lines().collect::<Vec<_>>(), start_line, lang)
 }
 
@@ -621,11 +619,26 @@ struct LineIndex {
     total_len: usize,
 }
 
+/// Recursion-depth safety guard preventing thread stack overflow on
+/// pathologically nested blocks (`{ { { ... } } }`), matching rustc's
+/// default `#![recursion_limit = "128"]` structural nesting safety bound.
+const MAX_AST_BLOCK_DEPTH: usize = 128;
+
+#[inline]
+fn bom_byte_offset(source: &str) -> usize {
+    if source.starts_with('\u{FEFF}') {
+        '\u{FEFF}'.len_utf8()
+    } else {
+        0
+    }
+}
+
 impl LineIndex {
     fn new(source: &str) -> Self {
+        let bom = bom_byte_offset(source);
         let bytes = source.as_bytes();
         let mut starts = Vec::with_capacity(bytes.len() / 32 + 16);
-        starts.push(0);
+        starts.push(bom);
         for pos in memchr_iter(b'\n', bytes) {
             starts.push(pos + 1);
         }
@@ -647,6 +660,9 @@ impl LineIndex {
         let clamped = byte_offset.min(source.len());
         let line_one = self.line_of(clamped);
         let line_start = self.starts[line_one - 1];
+        if clamped <= line_start {
+            return 1;
+        }
         let slice = &source[line_start..clamped];
         if slice.is_ascii() {
             (clamped - line_start) + 1
@@ -702,18 +718,62 @@ impl Token {
     }
 }
 
-fn is_ident_start(b: u8, lang: Language) -> bool {
-    b.is_ascii_alphabetic()
-        || b == b'_'
-        || (matches!(lang, Language::TypeScript) && b == b'$')
-        || b >= 0x80
+#[inline]
+fn is_ident_start_char(ch: char, lang: Language) -> bool {
+    ch.is_ascii_alphabetic()
+        || ch == '_'
+        || (matches!(lang, Language::TypeScript) && ch == '$')
+        || (!ch.is_ascii() && ch.is_alphabetic())
 }
 
-fn is_ident_continue(b: u8, lang: Language) -> bool {
-    b.is_ascii_alphanumeric()
-        || b == b'_'
-        || (matches!(lang, Language::TypeScript) && b == b'$')
-        || b >= 0x80
+#[inline]
+fn is_ident_continue_char(ch: char, lang: Language) -> bool {
+    ch.is_ascii_alphanumeric()
+        || ch == '_'
+        || (matches!(lang, Language::TypeScript) && ch == '$')
+        || (!ch.is_ascii() && ch.is_alphanumeric())
+}
+
+#[inline]
+fn ident_start_len_at(source: &str, i: usize, lang: Language) -> Option<usize> {
+    let b = *source.as_bytes().get(i)?;
+    if b < 0x80 {
+        let ok = b.is_ascii_alphabetic()
+            || b == b'_'
+            || (matches!(lang, Language::TypeScript) && b == b'$');
+        ok.then_some(1)
+    } else {
+        let ch = source[i..].chars().next()?;
+        is_ident_start_char(ch, lang).then_some(ch.len_utf8())
+    }
+}
+
+#[inline]
+fn scan_ident_end(source: &str, mut pos: usize, lang: Language) -> usize {
+    let bytes = source.as_bytes();
+    let n = bytes.len();
+    while pos < n {
+        let b = bytes[pos];
+        if b < 0x80 {
+            if b.is_ascii_alphanumeric()
+                || b == b'_'
+                || (matches!(lang, Language::TypeScript) && b == b'$')
+            {
+                pos += 1;
+            } else {
+                break;
+            }
+        } else if let Some(ch) = source[pos..].chars().next() {
+            if is_ident_continue_char(ch, lang) {
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    pos
 }
 
 fn lex(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Token> {
@@ -767,7 +827,7 @@ fn lex_brace_lang_with_diags(
 ) -> Vec<Token> {
     let bytes = source.as_bytes();
     let n = bytes.len();
-    let mut i = 0usize;
+    let mut i = bom_byte_offset(source);
     let mut tokens = Vec::with_capacity(n / 6 + 16);
 
     // For JS/TS template literal interpolation `${ ... }`:
@@ -776,7 +836,8 @@ fn lex_brace_lang_with_diags(
     let mut at_line_start = true;
 
     // Optional hashbang on line 1 (`#!/usr/bin/env ...`)
-    if n >= 2 && bytes[0] == b'#' && bytes[1] == b'!' && matches!(lang, Language::TypeScript) {
+    if i + 1 < n && bytes[i] == b'#' && bytes[i + 1] == b'!' && matches!(lang, Language::TypeScript)
+    {
         while i < n && bytes[i] != b'\n' {
             i += 1;
         }
@@ -1253,18 +1314,9 @@ fn lex_brace_lang_with_diags(
         }
 
         // Identifiers
-        if is_ident_start(b, lang) {
+        if let Some(first_len) = ident_start_len_at(source, i, lang) {
             let start = i;
-            let Some(ch) = source[i..].chars().next() else {
-                break;
-            };
-            i += ch.len_utf8();
-            while i < n && is_ident_continue(bytes[i], lang) {
-                let Some(ch) = source[i..].chars().next() else {
-                    break;
-                };
-                i += ch.len_utf8();
-            }
+            i = scan_ident_end(source, i + first_len, lang);
             push_tok(&mut tokens, source, line_idx, TokenKind::Ident, start, i);
             continue;
         }
@@ -1446,15 +1498,11 @@ fn try_lex_rust_prefixed(source: &str, i: usize) -> Option<(TokenKind, usize, bo
             return Some((TokenKind::StringLit, n, false));
         }
         // Check raw identifier `r#ident` (plen == 1, hashes == 1, followed by ident start)
-        if plen == 1 && hashes == 1 && j < n && is_ident_start(bytes[j], Language::Rust) {
-            let mut k = j;
-            while k < n && is_ident_continue(bytes[k], Language::Rust) {
-                let Some(ch) = source[k..].chars().next() else {
-                    break;
-                };
-                k += ch.len_utf8();
+        if plen == 1 && hashes == 1 {
+            if let Some(first_len) = ident_start_len_at(source, j, Language::Rust) {
+                let k = scan_ident_end(source, j + first_len, Language::Rust);
+                return Some((TokenKind::Ident, k, true));
             }
-            return Some((TokenKind::Ident, k, true));
         }
     }
 
@@ -1528,14 +1576,8 @@ fn lex_rust_apostrophe(source: &str, i: usize) -> Option<(TokenKind, usize, bool
         }
     }
     // Rust lifetime `'a`, `'static`, `'_`
-    if is_ident_start(bytes[i + 1], Language::Rust) {
-        let mut j = i + 1;
-        while j < n && is_ident_continue(bytes[j], Language::Rust) {
-            let Some(ch) = source[j..].chars().next() else {
-                break;
-            };
-            j += ch.len_utf8();
-        }
+    if let Some(first_len) = ident_start_len_at(source, i + 1, Language::Rust) {
+        let j = scan_ident_end(source, i + 1 + first_len, Language::Rust);
         return Some((TokenKind::Lifetime, j, true));
     }
     Some((TokenKind::Punct('\''), i + 1, true))
@@ -1674,7 +1716,7 @@ fn lex_python_with_diags(
 ) -> Vec<Token> {
     let bytes = source.as_bytes();
     let n = bytes.len();
-    let mut i = 0usize;
+    let mut i = bom_byte_offset(source);
     let mut tokens = Vec::with_capacity(n / 6 + 16);
     let mut grouping_depth: usize = 0;
     let mut at_line_start = true;
@@ -1798,18 +1840,9 @@ fn lex_python_with_diags(
         }
 
         // Identifiers
-        if is_ident_start(b, Language::Python) {
+        if let Some(first_len) = ident_start_len_at(source, i, Language::Python) {
             let start = i;
-            let Some(ch) = source[i..].chars().next() else {
-                break;
-            };
-            i += ch.len_utf8();
-            while i < n && is_ident_continue(bytes[i], Language::Python) {
-                let Some(ch) = source[i..].chars().next() else {
-                    break;
-                };
-                i += ch.len_utf8();
-            }
+            i = scan_ident_end(source, i + first_len, Language::Python);
             push_tok(&mut tokens, source, line_idx, TokenKind::Ident, start, i);
             continue;
         }
@@ -2440,6 +2473,7 @@ fn parse_rust(
         None,
         &mut symbols,
         &mut imports,
+        0,
     );
     (symbols, imports)
 }
@@ -2453,7 +2487,11 @@ fn parse_rust_block(
     scope: Option<&RustScope>,
     symbols: &mut Vec<SymbolNode>,
     imports: &mut Vec<ImportEdge>,
+    depth: usize,
 ) {
+    if depth >= MAX_AST_BLOCK_DEPTH {
+        return;
+    }
     while i < end {
         // Skip outer/inner attributes `#[...]` and `#![...]`
         if tokens[i].is_punct('#') {
@@ -2560,6 +2598,7 @@ fn parse_rust_block(
                     use_line,
                     "",
                     imports,
+                    0,
                 );
             }
             "extern" if i + 1 < end && tokens[i + 1].is_ident(source, "crate") => {
@@ -2667,6 +2706,7 @@ fn parse_rust_block(
                                 Some(&inner_scope),
                                 symbols,
                                 imports,
+                                depth + 1,
                             );
                         }
                     }
@@ -2726,6 +2766,7 @@ fn parse_rust_block(
                         Some(&inner_scope),
                         symbols,
                         imports,
+                        depth + 1,
                     );
                 }
                 i = body_end_idx;
@@ -2784,6 +2825,7 @@ fn parse_rust_block(
                             Some(&inner_scope),
                             symbols,
                             imports,
+                            depth + 1,
                         );
                     }
                     i = body_end_idx;
@@ -2936,6 +2978,7 @@ fn parse_rust_block(
                         scope,
                         symbols,
                         imports,
+                        depth + 1,
                     );
                     i = close_after;
                 } else {
@@ -3117,7 +3160,11 @@ fn collect_rust_use_edges(
     line: usize,
     prefix: &str,
     imports: &mut Vec<ImportEdge>,
+    depth: usize,
 ) {
+    if depth >= MAX_AST_BLOCK_DEPTH {
+        return;
+    }
     let mut i = 0usize;
     let n = tokens.len();
     let mut segs: Vec<&str> = Vec::new();
@@ -3128,19 +3175,33 @@ fn collect_rust_use_edges(
             let inner = &tokens[i + 1..after.saturating_sub(1)];
             // Split top-level comma items inside `{ ... }`
             let mut item_start = 0usize;
-            let mut depth = 0usize;
+            let mut brace_depth = 0usize;
             for (k, tok) in inner.iter().enumerate() {
                 if tok.is_punct('{') {
-                    depth += 1;
+                    brace_depth += 1;
                 } else if tok.is_punct('}') {
-                    depth = depth.saturating_sub(1);
-                } else if tok.is_punct(',') && depth == 0 {
-                    collect_rust_use_edges(source, &inner[item_start..k], line, &base, imports);
+                    brace_depth = brace_depth.saturating_sub(1);
+                } else if tok.is_punct(',') && brace_depth == 0 {
+                    collect_rust_use_edges(
+                        source,
+                        &inner[item_start..k],
+                        line,
+                        &base,
+                        imports,
+                        depth + 1,
+                    );
                     item_start = k + 1;
                 }
             }
             if item_start < inner.len() {
-                collect_rust_use_edges(source, &inner[item_start..], line, &base, imports);
+                collect_rust_use_edges(
+                    source,
+                    &inner[item_start..],
+                    line,
+                    &base,
+                    imports,
+                    depth + 1,
+                );
             }
             return;
         }
@@ -3221,6 +3282,7 @@ fn parse_typescript(
         None,
         &mut symbols,
         &mut imports,
+        0,
     );
     (symbols, imports)
 }
@@ -3234,7 +3296,11 @@ fn parse_ts_block(
     parent: Option<&str>,
     symbols: &mut Vec<SymbolNode>,
     imports: &mut Vec<ImportEdge>,
+    depth: usize,
 ) {
+    if depth >= MAX_AST_BLOCK_DEPTH {
+        return;
+    }
     while i < end {
         if tokens[i].is_punct(';') {
             i += 1;
@@ -3470,6 +3536,7 @@ fn parse_ts_block(
                             Some(&qname),
                             symbols,
                             imports,
+                            depth + 1,
                         );
                     }
                     i = body_end;
@@ -4750,6 +4817,7 @@ fn parse_clike(
         false,
         &mut symbols,
         &mut imports,
+        0,
     );
     (symbols, imports)
 }
@@ -4765,7 +4833,11 @@ fn parse_clike_block(
     in_type_body: bool,
     symbols: &mut Vec<SymbolNode>,
     imports: &mut Vec<ImportEdge>,
+    depth: usize,
 ) {
+    if depth >= MAX_AST_BLOCK_DEPTH {
+        return;
+    }
     let lang = Language::CLike(flavor);
     let sep = match flavor {
         CLikeFlavor::CCpp => "::",
@@ -5010,6 +5082,7 @@ fn parse_clike_block(
                             kind != SymbolKind::Namespace,
                             symbols,
                             imports,
+                            depth + 1,
                         );
                     }
                     i = body_end;
@@ -5423,110 +5496,8 @@ export const ScoreCard = ({ title }: PanelProps) => {
             parsed.imports
         );
     }
-
-    #[test]
-    fn python_ast_tracks_indentation_nesting_decorators_and_triple_quotes() {
-        let src = r#"
-from pkg.core import (
-    Engine,
-    run_kernel as rk,
-)
-import os.path
-
-class Pipeline:
-    """
-    def fake_in_docstring():
-        pass
-    """
-
-    @staticmethod
-    def build(
-        name: str,
-        retries: int = 3,
-    ) -> "Pipeline":
-        return Pipeline()
-
-    async def execute(self, payload):
-        return rk(payload)
-
-def top_helper():
-    return Pipeline.build("demo")
-"#;
-        let parsed = parse_file(src, Language::Python);
-        let names: Vec<&str> = parsed.symbols.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, vec!["Pipeline", "build", "execute", "top_helper"]);
-
-        let pipe = &parsed.symbols[0];
-        let build = &parsed.symbols[1];
-        let exec = &parsed.symbols[2];
-        let helper = &parsed.symbols[3];
-        assert_eq!(pipe.kind, SymbolKind::Class);
-        assert_eq!(build.kind, SymbolKind::Method);
-        assert_eq!(build.qualified_name, "Pipeline.build");
-        assert_eq!(exec.kind, SymbolKind::Method);
-        assert_eq!(exec.qualified_name, "Pipeline.execute");
-        assert_eq!(helper.kind, SymbolKind::Function);
-        assert!(helper.parent.is_none());
-        assert!(pipe.end_line >= exec.end_line && pipe.end_line < helper.start_line);
-        assert!(
-            !parsed
-                .references
-                .iter()
-                .any(|r| r.name == "fake_in_docstring"),
-            "docstring leaked into references"
-        );
-        assert!(parsed
-            .imports
-            .iter()
-            .any(|e| e.raw_path == "pkg.core" && e.imported_names.contains(&"Engine".to_owned())));
-    }
-
-    #[test]
-    fn go_and_clike_ast_extract_receivers_namespaces_and_methods() {
-        let go_src = r#"
-package engine
-
-import (
-    "context"
-    "pkg/store"
-)
-
-type Server struct {
-    addr string
 }
 
-func (s *Server) Start(ctx context.Context) error {
-    return store.Boot(ctx)
-}
-
-func NewServer(addr string) *Server {
-    return &Server{addr: addr}
-}
-"#;
-        let go = parse_file(go_src, Language::Go);
-        let start = go.symbols.iter().find(|s| s.name == "Start").unwrap();
-        assert_eq!(start.kind, SymbolKind::Method);
-        assert_eq!(start.qualified_name, "Server.Start");
-        assert_eq!(start.parent.as_deref(), Some("Server"));
-        assert!(go.imports.iter().any(|e| e.raw_path == "pkg/store"));
-
-        let cpp_src = r#"
-#include <vector>
-#include "core/ledger.hpp"
-
-namespace tofu {
-class Engine {
-public:
-    void run(int step) {
-        step_internal(step);
-    }
-};
-}
-"#;
-        let cpp = parse_file(cpp_src, Language::CLike(CLikeFlavor::CCpp));
-        let run_m = cpp.symbols.iter().find(|s| s.name == "run").unwrap();
-        assert_eq!(run_m.kind, SymbolKind::Method);
-        assert_eq!(run_m.qualified_name, "tofu::Engine::run");
-        assert!(cpp.imports.iter().any(|e| e.raw_path == "core/ledger.hpp"));
-    }
-}
+#[cfg(test)]
+#[path = "ast_parser_w3a_tests.rs"]
+mod w3a_tests;

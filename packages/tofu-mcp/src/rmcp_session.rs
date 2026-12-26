@@ -45,6 +45,30 @@ pub struct RmcpSession {
     events: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<ServerEvent>>>,
     roots: Arc<RwLock<Vec<McpRoot>>>,
     tools_list_changed: bool,
+    child_kill: Option<Arc<ChildKillHandle>>,
+    active_call_requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Drop for RmcpSession {
+    fn drop(&mut self) {
+        if let Some(handle) = self.child_kill.as_ref() {
+            handle.force_kill();
+        }
+    }
+}
+
+struct ActiveCallRequestGuard {
+    active: Arc<Mutex<Vec<String>>>,
+    request_id: String,
+}
+
+impl Drop for ActiveCallRequestGuard {
+    fn drop(&mut self) {
+        let mut guard = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(pos) = guard.iter().rposition(|id| id == &self.request_id) {
+            guard.remove(pos);
+        }
+    }
 }
 
 /// The client handler: advertises 2025/2026 client capabilities (`roots` with
@@ -57,6 +81,7 @@ pub struct ServerMessages {
     sender: tokio::sync::mpsc::UnboundedSender<ServerEvent>,
     roots: Arc<RwLock<Vec<McpRoot>>>,
     binding: Arc<dyn BindingCalls>,
+    active_call_requests: Arc<Mutex<Vec<String>>>,
 }
 
 /// Validate a form-mode MCP elicitation JSON response against the requested
@@ -310,7 +335,7 @@ impl rmcp::ClientHandler for ServerMessages {
         if !self.binding.supports_elicitation() {
             return Ok(ElicitResult::new(ElicitationAction::Decline));
         }
-        let (payload, requested_schema) = match &request {
+        let (mut payload, requested_schema) = match &request {
             ElicitRequestParams::FormElicitationParams {
                 message,
                 requested_schema,
@@ -345,6 +370,24 @@ impl rmcp::ClientHandler for ServerMessages {
             ),
             _ => return Ok(ElicitResult::new(ElicitationAction::Decline)),
         };
+        let unique_req_id = {
+            let active = self
+                .active_call_requests
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut distinct = active.iter();
+            match distinct.next() {
+                Some(first) if distinct.all(|other| other == first) => Some(first.clone()),
+                _ => None,
+            }
+        };
+        if let (Some(req_id), Some(obj)) = (unique_req_id, payload.as_object_mut()) {
+            if let Ok(num) = req_id.parse::<u64>() {
+                obj.insert("requestId".into(), json!(num));
+            } else {
+                obj.insert("requestId".into(), json!(req_id));
+            }
+        }
 
         let reply = match self.binding.ask("elicitation.create", payload).await {
             Ok(reply) => reply,
@@ -389,26 +432,32 @@ fn server_messages(
     ServerMessages,
     tokio::sync::mpsc::UnboundedReceiver<ServerEvent>,
     Arc<RwLock<Vec<McpRoot>>>,
+    Arc<Mutex<Vec<String>>>,
 ) {
     let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
     let roots = Arc::new(RwLock::new(Vec::new()));
+    let active_call_requests = Arc::new(Mutex::new(Vec::new()));
     (
         ServerMessages {
             server_name: server_name.to_owned(),
             sender,
             roots: roots.clone(),
             binding,
+            active_call_requests: active_call_requests.clone(),
         },
         receiver,
         roots,
+        active_call_requests,
     )
 }
 
-/// Every `tools/list` page: wire tools and the first page's catalog version.
+/// Every `tools/list` page: wire tools and the first page's catalog version,
+/// failing closed on repeated pagination cursors (cycle detection).
 async fn list_tool_pages(peer: &rmcp::Peer<RoleClient>) -> Result<(Vec<Value>, String), CallError> {
     let mut tools = Vec::new();
     let mut catalog_version = String::new();
     let mut cursor: Option<String> = None;
+    let mut seen_cursors = std::collections::HashSet::new();
     loop {
         let params = PaginatedRequestParams::default().with_cursor(cursor.clone());
         let page = peer
@@ -437,8 +486,30 @@ async fn list_tool_pages(peer: &rmcp::Peer<RoleClient>) -> Result<(Vec<Value>, S
             .and_then(Value::as_str)
             .filter(|c| !c.is_empty())
             .map(str::to_string);
-        if cursor.is_none() {
-            return Ok((tools, catalog_version));
+        match &cursor {
+            None => return Ok((tools, catalog_version)),
+            Some(next) if !seen_cursors.insert(next.clone()) => {
+                return Err(CallError::Error(format!(
+                    "MCP server returned repeated pagination cursor {next:?} during tools/list"
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+}
+
+struct ForceKillOnDrop(Option<Arc<ChildKillHandle>>);
+
+impl ForceKillOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ForceKillOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.force_kill();
         }
     }
 }
@@ -488,9 +559,30 @@ impl Session for RmcpSession {
     }
 
     async fn close(&self) {
+        let mut cancel_guard = ForceKillOnDrop(self.child_kill.clone());
         if let Some(service) = self.service.lock().await.take() {
             let _ = service.cancel().await;
         }
+        if let Some(handle) = self.child_kill.as_ref() {
+            if !handle.is_reaped() {
+                handle.force_kill();
+            }
+        }
+        cancel_guard.disarm();
+    }
+
+    fn track_call_request(&self, request_id: &str) -> Option<Box<dyn Send + Sync>> {
+        if request_id.is_empty() {
+            return None;
+        }
+        self.active_call_requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(request_id.to_owned());
+        Some(Box::new(ActiveCallRequestGuard {
+            active: Arc::clone(&self.active_call_requests),
+            request_id: request_id.to_owned(),
+        }))
     }
 
     fn is_transport_closed(&self) -> bool {
@@ -536,6 +628,7 @@ impl Session for RmcpSession {
     async fn list_resources(&self) -> Result<Vec<Value>, CallError> {
         let mut resources = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
         loop {
             let params = PaginatedRequestParams::default().with_cursor(cursor.clone());
             let page = self
@@ -555,8 +648,14 @@ impl Session for RmcpSession {
                 .and_then(Value::as_str)
                 .filter(|c| !c.is_empty())
                 .map(str::to_string);
-            if cursor.is_none() {
-                return Ok(resources);
+            match &cursor {
+                None => return Ok(resources),
+                Some(next) if !seen_cursors.insert(next.clone()) => {
+                    return Err(CallError::Error(format!(
+                        "MCP server returned repeated pagination cursor {next:?} during resources/list"
+                    )));
+                }
+                Some(_) => {}
             }
         }
     }
@@ -573,6 +672,7 @@ impl Session for RmcpSession {
     async fn list_resource_templates(&self) -> Result<Vec<Value>, CallError> {
         let mut templates = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
         loop {
             let params = PaginatedRequestParams::default().with_cursor(cursor.clone());
             let page = self
@@ -592,8 +692,14 @@ impl Session for RmcpSession {
                 .and_then(Value::as_str)
                 .filter(|c| !c.is_empty())
                 .map(str::to_string);
-            if cursor.is_none() {
-                return Ok(templates);
+            match &cursor {
+                None => return Ok(templates),
+                Some(next) if !seen_cursors.insert(next.clone()) => {
+                    return Err(CallError::Error(format!(
+                        "MCP server returned repeated pagination cursor {next:?} during resources/templates/list"
+                    )));
+                }
+                Some(_) => {}
             }
         }
     }
@@ -617,6 +723,7 @@ impl Session for RmcpSession {
     async fn list_prompts(&self) -> Result<Vec<Value>, CallError> {
         let mut prompts = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
         loop {
             let params = PaginatedRequestParams::default().with_cursor(cursor.clone());
             let page = self
@@ -636,8 +743,14 @@ impl Session for RmcpSession {
                 .and_then(Value::as_str)
                 .filter(|c| !c.is_empty())
                 .map(str::to_string);
-            if cursor.is_none() {
-                return Ok(prompts);
+            match &cursor {
+                None => return Ok(prompts),
+                Some(next) if !seen_cursors.insert(next.clone()) => {
+                    return Err(CallError::Error(format!(
+                        "MCP server returned repeated pagination cursor {next:?} during prompts/list"
+                    )));
+                }
+                Some(_) => {}
             }
         }
     }
@@ -865,6 +978,8 @@ async fn finish(
     service: RunningService<RoleClient, ServerMessages>,
     events: tokio::sync::mpsc::UnboundedReceiver<ServerEvent>,
     roots: Arc<RwLock<Vec<McpRoot>>>,
+    child_kill: Option<Arc<ChildKillHandle>>,
+    active_call_requests: Arc<Mutex<Vec<String>>>,
 ) -> Result<Connected, String> {
     let peer = service.peer().clone();
     let info = peer.peer_info();
@@ -882,7 +997,13 @@ async fn finish(
         {
             (Vec::new(), String::new())
         }
-        Err(error) => return Err(connect_error_message(name, &error.to_string(), "")),
+        Err(error) => {
+            if let Some(handle) = child_kill.as_ref() {
+                handle.force_kill();
+            }
+            drop(service);
+            return Err(connect_error_message(name, &error.to_string(), ""));
+        }
     };
     let tools_list_changed = info_value
         .pointer("/capabilities/tools/listChanged")
@@ -895,6 +1016,8 @@ async fn finish(
             events: Mutex::new(Some(events)),
             roots,
             tools_list_changed,
+            child_kill,
+            active_call_requests,
         }),
         tools,
         catalog_version,
@@ -937,11 +1060,155 @@ fn launch_environment(
     build_stdio_environment(config, owner_user_id, &ctx)
 }
 
-/// Wraps [`TokioChildProcess`] so dropping an unfinished or cancelled transport
-/// synchronously signals its wrapped session/process group (Unix `ProcessSession`
-/// issues `killpg(SIGKILL)`) or Windows `JobObject` instead of relying solely on
-/// an unpolled `tokio::spawn` cleanup task, then reaps the leader asynchronously.
-struct KillOnDropChildTransport(Option<TokioChildProcess>);
+enum ChildKillState {
+    /// Child is owned inside `TokioChildProcess` (guaranteed unreaped; PID/PGID pinned).
+    Running(u32),
+    /// Child was extracted via `into_inner()` and is being closed/reaped under lock.
+    Detached(Box<dyn process_wrap::tokio::ChildWrapper>),
+    /// Child was reaped; PID must never be signaled again.
+    Reaped,
+}
+
+struct ChildKillInner {
+    state: ChildKillState,
+    force_killed: bool,
+}
+
+/// Shared, PID-reuse-safe termination handle kept outside `Option<RunningService>`
+/// so cancelling `RmcpSession::close()` can never orphan a stdio MCP child process.
+struct ChildKillHandle {
+    inner: Mutex<ChildKillInner>,
+}
+
+impl ChildKillHandle {
+    fn new(pid: Option<u32>) -> Self {
+        let state = match pid {
+            Some(pid) if pid > 0 => ChildKillState::Running(pid),
+            _ => ChildKillState::Reaped,
+        };
+        Self {
+            inner: Mutex::new(ChildKillInner {
+                state,
+                force_killed: false,
+            }),
+        }
+    }
+
+    fn take_ownership(&self, mut child: Box<dyn process_wrap::tokio::ChildWrapper>) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let already_killed = guard.force_killed;
+        if already_killed {
+            let _ = child.start_kill();
+            if child.try_wait().ok().flatten().is_some() {
+                guard.state = ChildKillState::Reaped;
+                return true;
+            }
+        }
+        guard.state = ChildKillState::Detached(child);
+        already_killed
+    }
+
+    fn mark_reaped(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.state = ChildKillState::Reaped;
+    }
+
+    fn is_reaped(&self) -> bool {
+        matches!(
+            self.inner.lock().unwrap_or_else(|p| p.into_inner()).state,
+            ChildKillState::Reaped
+        )
+    }
+
+    fn signal_term(&self) {
+        #[cfg(unix)]
+        {
+            let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let ChildKillState::Detached(ref child) = guard.state {
+                let _ = child.signal(libc::SIGTERM);
+            }
+        }
+    }
+
+    fn try_reap(&self) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        match &mut guard.state {
+            ChildKillState::Detached(child) => match child.try_wait() {
+                Ok(Some(_)) => {
+                    guard.state = ChildKillState::Reaped;
+                    true
+                }
+                Ok(None) => false,
+                Err(_) => {
+                    guard.state = ChildKillState::Reaped;
+                    true
+                }
+            },
+            ChildKillState::Reaped => true,
+            ChildKillState::Running(_) => false,
+        }
+    }
+
+    fn force_kill(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.force_killed = true;
+        match &mut guard.state {
+            ChildKillState::Running(pid) => {
+                #[cfg(unix)]
+                if *pid > 0 && *pid <= libc::pid_t::MAX as u32 {
+                    let pgid = *pid as libc::pid_t;
+                    // SAFETY: child is still owned by `TokioChildProcess` (unreaped),
+                    // so its PID/PGID is pinned in the kernel process table.
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                        libc::kill(pgid, libc::SIGKILL);
+                    }
+                }
+            }
+            ChildKillState::Detached(child) => {
+                let _ = child.start_kill();
+                if child.try_wait().ok().flatten().is_some() {
+                    guard.state = ChildKillState::Reaped;
+                }
+            }
+            ChildKillState::Reaped => {}
+        }
+    }
+}
+
+async fn wait_reap_until(handle: &ChildKillHandle, deadline: tokio::time::Instant) -> bool {
+    loop {
+        if handle.try_reap() {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return handle.try_reap();
+        }
+        tokio::time::sleep(remaining.min(Duration::from_millis(10))).await;
+    }
+}
+
+/// Wraps [`TokioChildProcess`] so:
+/// 1. `close()` runs with a bounded sub-budget strictly less than
+///    `MCP_DISCONNECT_TIMEOUT` (closing stdin EOF -> SIGTERM -> SIGKILL + reap),
+///    instead of rmcp's 6-second `graceful_shutdown()` that races past the 5s
+///    bridge disconnect timeout;
+/// 2. Dropping an unfinished or cancelled transport synchronously signals the
+///    wrapped session/process group via [`ChildKillHandle`].
+struct KillOnDropChildTransport {
+    inner: Option<TokioChildProcess>,
+    kill_handle: Arc<ChildKillHandle>,
+}
+
+impl KillOnDropChildTransport {
+    fn new(proc: TokioChildProcess, kill_handle: Arc<ChildKillHandle>) -> Self {
+        Self {
+            inner: Some(proc),
+            kill_handle,
+        }
+    }
+}
 
 impl Transport<RoleClient> for KillOnDropChildTransport {
     type Error = std::io::Error;
@@ -950,7 +1217,7 @@ impl Transport<RoleClient> for KillOnDropChildTransport {
         &mut self,
         item: TxJsonRpcMessage<RoleClient>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        let fut = self.0.as_mut().map(|inner| inner.send(item));
+        let fut = self.inner.as_mut().map(|inner| inner.send(item));
         async move {
             match fut {
                 Some(fut) => fut.await,
@@ -963,33 +1230,63 @@ impl Transport<RoleClient> for KillOnDropChildTransport {
     }
 
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
-        match self.0.as_mut() {
+        match self.inner.as_mut() {
             Some(inner) => inner.receive().await,
             None => None,
         }
     }
 
     async fn close(&mut self) -> Result<(), Self::Error> {
-        match self.0.as_mut() {
-            Some(inner) => inner.close().await,
-            None => Ok(()),
+        let Some(proc) = self.inner.take() else {
+            return Ok(());
+        };
+        // Dropping `proc` via `into_inner()` closes the child's stdin (EOF)
+        // immediately while transferring ownership of `ChildWrapper` directly.
+        let Some(child) = proc.into_inner() else {
+            self.kill_handle.mark_reaped();
+            return Ok(());
+        };
+        let already_killed = self.kill_handle.take_ownership(child);
+        // Sub-budget strictly less than `MCP_DISCONNECT_TIMEOUT` (5s) so
+        // EOF -> SIGTERM -> SIGKILL + reap completes before the bridge timeout.
+        let sub_budget =
+            crate::bridge::MCP_DISCONNECT_TIMEOUT.saturating_sub(Duration::from_secs(1));
+        let phase = sub_budget / 3;
+        if !already_killed {
+            if wait_reap_until(&self.kill_handle, tokio::time::Instant::now() + phase).await {
+                return Ok(());
+            }
+            self.kill_handle.signal_term();
+            if wait_reap_until(&self.kill_handle, tokio::time::Instant::now() + phase).await {
+                return Ok(());
+            }
         }
+        self.kill_handle.force_kill();
+        let _ = wait_reap_until(&self.kill_handle, tokio::time::Instant::now() + phase).await;
+        Ok(())
     }
 }
 
 impl Drop for KillOnDropChildTransport {
     fn drop(&mut self) {
-        let Some(proc) = self.0.take() else {
-            return;
-        };
-        let Some(mut child) = proc.into_inner() else {
-            return;
-        };
-        let _ = child.start_kill();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _ = child.wait().await;
-            });
+        if let Some(proc) = self.inner.take() {
+            if let Some(child) = proc.into_inner() {
+                self.kill_handle.take_ownership(child);
+            } else {
+                self.kill_handle.mark_reaped();
+            }
+        }
+        self.kill_handle.force_kill();
+        if !self.kill_handle.is_reaped() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let kill_handle = Arc::clone(&self.kill_handle);
+                handle.spawn(async move {
+                    let deadline = tokio::time::Instant::now()
+                        + crate::bridge::MCP_DISCONNECT_TIMEOUT
+                            .saturating_sub(Duration::from_secs(1));
+                    let _ = wait_reap_until(&kill_handle, deadline).await;
+                });
+            }
         }
     }
 }
@@ -1013,8 +1310,11 @@ impl Connector for RmcpConnector {
                     "MCP server {name}: {transport} transport requires \"url\""
                 ));
             }
-            let url = resolve_url(config, name, &owned.process_env, owned.vault.as_ref())?;
-            let headers = resolve_headers(config, name, &owned.process_env, owned.vault.as_ref())?;
+            // NEVER expand `${VAR}` from host `process_env` on HTTP/SSE transports:
+            // resolve placeholders solely from explicit server `config.env` + `vault:`.
+            let empty_env = Env::new();
+            let url = resolve_url(config, name, &empty_env, owned.vault.as_ref())?;
+            let headers = resolve_headers(config, name, &empty_env, owned.vault.as_ref())?;
             let mut custom = std::collections::HashMap::new();
             for (key, value) in headers {
                 let key = http::HeaderName::try_from(key.as_str())
@@ -1028,10 +1328,12 @@ impl Connector for RmcpConnector {
                 self.binding.clone(),
                 None,
             ));
-            let (handler, events, roots) = server_messages(name, self.binding.clone());
+            let deadline = tokio::time::Instant::now() + self.connect_timeout;
+            let (handler, events, roots, active_call_requests) =
+                server_messages(name, self.binding.clone());
             if transport == SSE {
-                let sse_transport = match tokio::time::timeout(
-                    self.connect_timeout,
+                let sse_transport = match tokio::time::timeout_at(
+                    deadline,
                     crate::legacy_sse::LegacySseTransport::connect(network, url, custom),
                 )
                 .await
@@ -1048,8 +1350,8 @@ impl Connector for RmcpConnector {
                         ));
                     }
                 };
-                let service = match tokio::time::timeout(
-                    self.connect_timeout,
+                let service = match tokio::time::timeout_at(
+                    deadline,
                     handler.serve_with_lifecycle(sse_transport, ClientLifecycleMode::Initialize),
                 )
                 .await
@@ -1070,7 +1372,19 @@ impl Connector for RmcpConnector {
                         ));
                     }
                 };
-                return finish(name, service, events, roots).await;
+                return match tokio::time::timeout_at(
+                    deadline,
+                    finish(name, service, events, roots, None, active_call_requests),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(connect_error_message(
+                        name,
+                        "Request 'tools/list' timed out",
+                        "",
+                    )),
+                };
             }
             // No admission cap: requests are never queued behind a fixed concurrency limit.
             let transport_config = rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(url)
@@ -1081,8 +1395,8 @@ impl Connector for RmcpConnector {
                 client,
                 transport_config,
             );
-            let service = match tokio::time::timeout(
-                self.connect_timeout,
+            let service = match tokio::time::timeout_at(
+                deadline,
                 handler.serve_with_lifecycle(transport, auto_lifecycle()),
             )
             .await
@@ -1103,7 +1417,19 @@ impl Connector for RmcpConnector {
                     ))
                 }
             };
-            return finish(name, service, events, roots).await;
+            return match tokio::time::timeout_at(
+                deadline,
+                finish(name, service, events, roots, None, active_call_requests),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => Err(connect_error_message(
+                    name,
+                    "Request 'tools/list' timed out",
+                    "",
+                )),
+            };
         }
 
         let command = config
@@ -1186,14 +1512,16 @@ impl Connector for RmcpConnector {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| connect_error_message(name, &e.to_string(), ""))?;
-        let transport = KillOnDropChildTransport(Some(transport));
+        let child_kill = Arc::new(ChildKillHandle::new(transport.id()));
+        let transport = KillOnDropChildTransport::new(transport, Arc::clone(&child_kill));
         let ring = Arc::new(Mutex::new(StderrRing {
             bytes: Vec::new(),
             truncated: false,
         }));
         let drain = stderr.map(|stderr| tokio::spawn(drain_stderr(stderr, ring.clone())));
         let deadline = tokio::time::Instant::now() + handshake_budget;
-        let (handler, events, roots) = server_messages(name, self.binding.clone());
+        let (handler, events, roots, active_call_requests) =
+            server_messages(name, self.binding.clone());
         // Bind `outcome` so the handshake future and `transport` are dropped
         // (synchronously signaling the child's session/process group) before
         // draining stderr on any failure path.
@@ -1216,258 +1544,43 @@ impl Connector for RmcpConnector {
             connect_error_message(name, &cause, &stderr_tail_text(&ring.bytes, ring.truncated))
         };
         match outcome {
-            Ok(Ok(service)) => finish(name, service, events, roots).await,
-            Ok(Err(error)) => Err(failure(describe_initialize_error(&error.to_string())).await),
-            Err(_) => Err(failure("Request 'initialize' timed out".into()).await),
+            Ok(Ok(service)) => {
+                match tokio::time::timeout_at(
+                    deadline,
+                    finish(
+                        name,
+                        service,
+                        events,
+                        roots,
+                        Some(Arc::clone(&child_kill)),
+                        active_call_requests,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(connected)) => Ok(connected),
+                    Ok(Err(error)) => {
+                        child_kill.force_kill();
+                        Err(failure(error).await)
+                    }
+                    Err(_) => {
+                        child_kill.force_kill();
+                        Err(failure("Request 'tools/list' timed out".into()).await)
+                    }
+                }
+            }
+            Ok(Err(error)) => {
+                child_kill.force_kill();
+                Err(failure(describe_initialize_error(&error.to_string())).await)
+            }
+            Err(_) => {
+                child_kill.force_kill();
+                Err(failure("Request 'initialize' timed out".into()).await)
+            }
         }
     }
 }
 
 #[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::collections::BTreeMap;
-    use std::path::Path;
-    use std::time::Instant;
-
-    struct NoVault;
-    impl VaultResolver for NoVault {
-        fn resolve(&self, _entry: &str) -> Option<String> {
-            None
-        }
-    }
-
-    struct PidCleanupGuard {
-        pid_file: std::path::PathBuf,
-    }
-
-    impl Drop for PidCleanupGuard {
-        fn drop(&mut self) {
-            if let Ok(raw) = std::fs::read_to_string(&self.pid_file) {
-                if let Ok(pid) = raw.trim().parse::<i32>() {
-                    if pid > 1 {
-                        // SAFETY: test cleanup kills only the helper `sleep` PID/group it spawned.
-                        unsafe {
-                            libc::killpg(pid, libc::SIGKILL);
-                            libc::kill(pid, libc::SIGKILL);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn test_connector(dir: &Path, timeout: Duration) -> RmcpConnector {
-        let base = dir.join("runtime");
-        let repo = dir.join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        RmcpConnector {
-            context: Arc::new(move || OwnedEnvContext {
-                process_env: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
-                runtime_base: base.to_string_lossy().into_owned(),
-                repo_root: repo.to_string_lossy().into_owned(),
-                python_minor: "3.12".into(),
-                policy_path: Arc::new(|_| String::new()),
-                vault: Arc::new(NoVault),
-                pool_proxy: None,
-            }),
-            connect_timeout: timeout,
-            binding: Arc::new(crate::callback::NoBinding),
-        }
-    }
-
-    fn process_is_alive(pid: i32) -> bool {
-        // SAFETY: signal 0 only probes existence without delivering a signal.
-        unsafe { libc::kill(pid, 0) == 0 }
-    }
-
-    #[tokio::test]
-    async fn stdio_connect_timeout_kills_grandchild_and_does_not_wait_extra_connect_timeout() {
-        let dir = tempfile::tempdir().unwrap();
-        let pid_file = dir.path().join("grandchild.pid");
-        let _cleanup = PidCleanupGuard {
-            pid_file: pid_file.clone(),
-        };
-        let budget = Duration::from_millis(300);
-        let connector = test_connector(dir.path(), budget);
-        let script = format!(
-            "sleep 60 </dev/null >/dev/null & echo $! > '{}' && echo 'stalled-stderr' >&2 && exec sleep 60",
-            pid_file.display()
-        );
-        let config = json!({
-            "command": "/bin/sh",
-            "args": ["-c", script],
-        });
-
-        let started = Instant::now();
-        let err = tokio::time::timeout(
-            Duration::from_secs(5),
-            connector.connect("slow-group", &config, None),
-        )
-        .await
-        .expect("connect must return near handshake_budget instead of waiting another 30s")
-        .err()
-        .expect("stalled stdio server must fail connect");
-        let elapsed = started.elapsed();
-
-        assert!(
-            err.contains("timed out"),
-            "expected timeout error, got: {err}"
-        );
-        assert!(
-            elapsed < Duration::from_secs(4),
-            "connect took {elapsed:?}, expected near {budget:?}"
-        );
-
-        let pid: i32 = std::fs::read_to_string(&pid_file)
-            .expect("grandchild pid recorded")
-            .trim()
-            .parse()
-            .expect("numeric grandchild pid");
-        let wait_deadline = Instant::now() + Duration::from_secs(2);
-        while process_is_alive(pid) && Instant::now() < wait_deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(
-            !process_is_alive(pid),
-            "grandchild pid {pid} holding stderr open survived connect timeout"
-        );
-    }
-
-    #[tokio::test]
-    async fn stdio_connect_timeout_aborts_stderr_drain_when_detached_holder_keeps_pipe_open() {
-        let dir = tempfile::tempdir().unwrap();
-        let pid_file = dir.path().join("detached.pid");
-        let _cleanup = PidCleanupGuard {
-            pid_file: pid_file.clone(),
-        };
-        let budget = Duration::from_millis(300);
-        let connector = test_connector(dir.path(), budget);
-        // `setsid` puts the sleeper in a new session so stderr stays open even after
-        // the MCP child's session receives SIGKILL; connect must still abort `drain`
-        // at `handshake_budget` instead of stalling for another `MCP_CONNECT_TIMEOUT`.
-        let script = format!(
-            "setsid sleep 60 </dev/null >/dev/null & echo $! > '{}' && echo 'detached-stderr' >&2 && exec sleep 60",
-            pid_file.display()
-        );
-        let config = json!({
-            "command": "/bin/sh",
-            "args": ["-c", script],
-        });
-
-        let started = Instant::now();
-        let err = tokio::time::timeout(
-            Duration::from_secs(5),
-            connector.connect("slow-detached", &config, None),
-        )
-        .await
-        .expect("connect must not wait another MCP_CONNECT_TIMEOUT when stderr stays open")
-        .err()
-        .expect("stalled stdio server must fail connect");
-        let elapsed = started.elapsed();
-
-        assert!(
-            err.contains("timed out"),
-            "expected timeout error, got: {err}"
-        );
-        assert!(
-            elapsed < Duration::from_secs(4),
-            "connect took {elapsed:?}, expected near {budget:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn stdio_connect_early_error_kills_grandchild_and_preserves_stderr() {
-        let dir = tempfile::tempdir().unwrap();
-        let pid_file = dir.path().join("early-gc.pid");
-        let _cleanup = PidCleanupGuard {
-            pid_file: pid_file.clone(),
-        };
-        let connector = test_connector(dir.path(), MCP_CONNECT_TIMEOUT);
-        let script = format!(
-            "sleep 60 </dev/null >/dev/null & echo $! > '{}' && echo 'boom-from-server' >&2 && exit 1",
-            pid_file.display()
-        );
-        let config = json!({
-            "command": "/bin/sh",
-            "args": ["-c", script],
-        });
-
-        let started = Instant::now();
-        let err = tokio::time::timeout(
-            Duration::from_secs(5),
-            connector.connect("early-exit", &config, None),
-        )
-        .await
-        .expect("early-exit connect must not stall waiting on grandchild stderr")
-        .err()
-        .expect("exiting stdio server must fail connect");
-        assert!(started.elapsed() < Duration::from_secs(4));
-        assert!(
-            err.contains("boom-from-server"),
-            "expected stderr tail in error, got: {err}"
-        );
-
-        let pid: i32 = std::fs::read_to_string(&pid_file)
-            .expect("grandchild pid recorded")
-            .trim()
-            .parse()
-            .expect("numeric grandchild pid");
-        let wait_deadline = Instant::now() + Duration::from_secs(2);
-        while process_is_alive(pid) && Instant::now() < wait_deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(
-            !process_is_alive(pid),
-            "grandchild pid {pid} survived early connect error"
-        );
-    }
-
-    #[tokio::test]
-    async fn kill_on_drop_child_transport_signals_session_synchronously_without_polling() {
-        let dir = tempfile::tempdir().unwrap();
-        let pid_file = dir.path().join("sync-gc.pid");
-        let _cleanup = PidCleanupGuard {
-            pid_file: pid_file.clone(),
-        };
-        let script = format!(
-            "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > '{}' && exec sleep 60",
-            pid_file.display()
-        );
-        let mut cmd = tokio::process::Command::new("/bin/sh");
-        cmd.args(["-c", &script]);
-        let mut wrapped = process_wrap::tokio::CommandWrap::from(cmd);
-        wrapped.wrap(process_wrap::tokio::ProcessSession);
-        wrapped.wrap(process_wrap::tokio::KillOnDrop);
-        let (raw, _stderr) = TokioChildProcess::builder(wrapped)
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn child");
-        let transport = KillOnDropChildTransport(Some(raw));
-
-        let wait_file = Instant::now() + Duration::from_secs(2);
-        let pid: i32 = loop {
-            if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
-                if let Ok(pid) = raw_pid.trim().parse::<i32>() {
-                    break pid;
-                }
-            }
-            assert!(Instant::now() < wait_file);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-
-        drop(transport);
-
-        // Block with `std::thread::sleep` on the single-threaded runtime so no
-        // spawned tokio task can run; the grandchild must die from the
-        // synchronous `start_kill()` issued in `Drop`.
-        let wait_dead = Instant::now() + Duration::from_secs(2);
-        while process_is_alive(pid) && Instant::now() < wait_dead {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            !process_is_alive(pid),
-            "grandchild pid {pid} was not signaled synchronously on drop"
-        );
-    }
-}
+#[path = "rmcp_session_tests.rs"]
+mod tests;

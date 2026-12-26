@@ -155,6 +155,7 @@ export function createConversationTurnRuntime(
       void coordinator.resume().catch(options.onProtocolError);
     } else {
       coordinator.pause();
+      evictIdleConversations();
     }
   };
 
@@ -421,7 +422,11 @@ export function createConversationTurnRuntime(
           const hasVerifiableEffect = incomingTurns.length + incomingPatches.length
             + incomingAttempts.length + incomingDeleted.length
             + incomingQueueUpserts.length + incomingRemovedQueue.length > 0;
-          return hasVerifiableEffect && effectsReflected(currentState);
+          // An older-revision delta carrying zero entity mutations is an
+          // idempotent metadata-only frame; consume its cursor cleanly instead
+          // of tearing down SSE and forcing a full `/sync` snapshot refetch.
+          if (!hasVerifiableEffect) return true;
+          return effectsReflected(currentState);
         }
         store.dispatch({ type: 'snapshot', snapshot: delta });
         return effectsReflected(store.getState());
@@ -551,7 +556,15 @@ export function createConversationTurnRuntime(
     bindConversation,
     connectAttempt,
   });
-  const { hydrateConversation } = hydration;
+  const evictionHookedHydrations = new WeakSet<Promise<TurnStore>>();
+  const hydrateConversation = (conversation: RuntimeConversation): Promise<TurnStore> => {
+    const flight = hydration.hydrateConversation(conversation);
+    if (!evictionHookedHydrations.has(flight)) {
+      evictionHookedHydrations.add(flight);
+      void flight.then(evictIdleConversations, evictIdleConversations);
+    }
+    return flight;
+  };
 
   /**
    * Revalidate a previously loaded conversation from its durable SSE cursor.
@@ -574,7 +587,11 @@ export function createConversationTurnRuntime(
     const coordinator = coordinators.get(conversation.id);
     if (!coordinator) throw new Error('Conversation coordinator is not initialized.');
     bindConversation(conversation, store);
-    await coordinator.wake();
+    try {
+      await coordinator.wake();
+    } finally {
+      evictIdleConversations();
+    }
     return store;
   };
 

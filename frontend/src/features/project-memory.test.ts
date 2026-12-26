@@ -308,4 +308,44 @@ describe('createProjectMemoryPanel', () => {
 
     panel.destroy();
   });
+
+  it('preserves unsaved STATE.md draft on 409 error and blocks stale load() from overwriting newer mutation snapshot', async () => {
+    let resolveStaleLoad!: (snap: ProjectMemorySnapshotResponse) => void;
+    const ports = makePorts();
+    const initialSnap = makeSnapshot();
+    const updatedSnap = makeSnapshot({
+      state: { ...initialSnap.state, revision: 2, objective: 'Updated objective' },
+    });
+    ports.read = vi.fn()
+      .mockResolvedValueOnce(initialSnap)
+      .mockImplementationOnce(() => new Promise((r) => { resolveStaleLoad = r; }));
+    ports.mutate = vi.fn()
+      .mockRejectedValueOnce(new Error('409 revision conflict'))
+      .mockResolvedValueOnce({ action: 'state', result: { ok: true }, snapshot: updatedSnap });
+
+    const panel = createProjectMemoryPanel(ports, '/workspace/demo', () => true);
+    document.body.append(panel.el);
+    await panel.load();
+
+    const stateTab = [...panel.el.querySelectorAll('button')].find((b) =>
+      b.textContent?.startsWith('projectMemory.viewStateRules'),
+    )!;
+    stateTab.click();
+    const objArea = panel.el.querySelector<HTMLTextAreaElement>('.pm-state-card textarea')!;
+    objArea.value = 'Unsaved owner draft';
+
+    // Trigger failing save: draft MUST survive in place!
+    panel.el.querySelector<HTMLFormElement>('.pm-state-card form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+    await vi.waitFor(() => expect(panel.el.querySelector('.pm-feedback')?.textContent).toContain('409 revision conflict'));
+    expect(panel.el.querySelector<HTMLTextAreaElement>('.pm-state-card textarea')?.value).toBe('Unsaved owner draft');
+
+    // Start a slow load(), then perform a successful save; stale load settling afterwards must not clobber updatedSnap
+    const stalePromise = panel.load();
+    panel.el.querySelector<HTMLFormElement>('.pm-state-card form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+    await vi.waitFor(() => expect(panel.el.querySelector<HTMLTextAreaElement>('.pm-state-card textarea')?.value).toBe('Updated objective'));
+    resolveStaleLoad(initialSnap);
+    await stalePromise;
+    expect(panel.el.querySelector<HTMLTextAreaElement>('.pm-state-card textarea')?.value).toBe('Updated objective');
+    panel.destroy();
+  });
 });

@@ -931,4 +931,60 @@ describe('diff-review-drawer surface', () => {
     expect(sentComments[0]).toContain('src/alpha.ts:L');
     expect(sentComments[0]).toContain('Ensure strict null check here');
   });
+
+  it('parses hunks deleting --* or adding ++* lines without infinite-looping and strips trailing newline', () => {
+    const trickyPatch = [
+      'diff --git a/README.md b/README.md',
+      '--- a/README.md',
+      '+++ b/README.md',
+      '@@ -1,3 +1,3 @@',
+      ' title',
+      '--- deleted separator',
+      '+++ added separator',
+      ' footer',
+      '',
+    ].join('\n');
+    const items = parseUnifiedPatchToHunkItems(trickyPatch);
+    const lines = items.filter((it): it is Extract<typeof it, { kind: 'line' }> => it.kind === 'line');
+    expect(lines.map((l) => [l.row.type, l.row.spans.map((s) => s.text).join('')])).toEqual([
+      ['ctx', 'title'],
+      ['del', '-- deleted separator'],
+      ['add', '++ added separator'],
+      ['ctx', 'footer'],
+    ]);
+  });
+
+  it('does not switch files or drop comment drafts on ArrowDown/ArrowUp inside inputs, and renders old-side comments in split mode', () => {
+    document.body.innerHTML = `
+      <div data-turn-id="turn-99">
+        <div class="ptool-batch-done-edit">
+          <span class="ptool-batch-path">src/alpha.ts</span>
+          <div class="bdiff-block">
+            <div class="bdiff-line bdiff-del"><span class="bdiff-sign">-</span><code>oldLine();</code></div>
+            <div class="bdiff-line bdiff-add"><span class="bdiff-sign">+</span><code>newLine();</code></div>
+          </div>
+        </div>
+        <div class="ptool-batch-done-edit">
+          <span class="ptool-batch-path">src/beta.ts</span>
+          <div class="bdiff-block">
+            <div class="bdiff-line bdiff-add"><span class="bdiff-sign">+</span><code>beta();</code></div>
+          </div>
+        </div>
+      </div>
+    `;
+    openDiffReviewDrawer({ document, lang: () => 'en' });
+    const dialog = document.querySelector<HTMLDialogElement>('dialog.drd-dialog')!;
+    dialog.querySelector<HTMLButtonElement>('[data-drd-layout-btn="split"]')!.click();
+    const oldCommentBtn = dialog.querySelector<HTMLButtonElement>('[data-drd-action="comment-line"][data-side="old"]');
+    expect(oldCommentBtn).not.toBeNull();
+    oldCommentBtn!.click();
+    const textarea = dialog.querySelector<HTMLTextAreaElement>('.drd-comment-textarea')!;
+    textarea.value = 'Keep legacy fallback';
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    expect(dialog.querySelector('.drd-stage-path')?.textContent).toBe('src/alpha.ts');
+    expect(dialog.querySelector<HTMLTextAreaElement>('.drd-comment-textarea')?.value).toBe('Keep legacy fallback');
+    dialog.querySelector<HTMLButtonElement>('[data-drd-action="submit-comment"]')!.click();
+    expect(dialog.querySelector('.drd-inline-comment-card')?.textContent).toContain('Keep legacy fallback');
+  });
 });

@@ -1345,15 +1345,29 @@ function _swScheduleUnconfirmedProbe(round) {
   _swDemandReconciliation(_SW_RECONCILE_FAST_MS);
 }
 
-const _swReconcileStateByRound = new Map();
+const _swReconcileStateByConv = new WeakMap();
+const _swReconcileStateFallback = new Map();
 
 function _swReconcileStateKey(convId, turnId, round, index) {
   return JSON.stringify([convId, turnId, _swarmPresentationRoundKey(round, index)]);
 }
 
-function _swReconcileStateFor(key) {
+function _swReconcileStateMap(conv) {
+  if (conv && typeof conv === 'object') {
+    let map = _swReconcileStateByConv.get(conv);
+    if (!map) {
+      map = new Map();
+      _swReconcileStateByConv.set(conv, map);
+    }
+    return map;
+  }
+  return _swReconcileStateFallback;
+}
+
+function _swReconcileStateFor(key, conv) {
   const now = Date.now();
-  let state = _swReconcileStateByRound.get(key);
+  const bucket = _swReconcileStateMap(conv);
+  let state = bucket.get(key);
   if (!state) {
     state = {
       checked: false,
@@ -1361,20 +1375,12 @@ function _swReconcileStateFor(key) {
       unchangedActivePolls: 0,
       activeFingerprint: '',
       nextProbeAt: 0,
+      transientErrors: 0,
       at: now,
     };
-    _swReconcileStateByRound.set(key, state);
+    bucket.set(key, state);
   } else {
     state.at = now;
-  }
-  /* Mirror _swFastProbeAtByRoundKey's self-pruning so per-round reconcile
-     state cannot grow unbounded once a round settles and stops being swept. */
-  if (_swReconcileStateByRound.size > 256) {
-    for (const [candidate, candidateState] of _swReconcileStateByRound) {
-      if (now - candidateState.at > 60000) {
-        _swReconcileStateByRound.delete(candidate);
-      }
-    }
   }
   return state;
 }
@@ -1447,7 +1453,7 @@ async function _reconcileStuckSwarmPanelsOnce() {
         const stateKey = _swReconcileStateKey(
           conv.id, turn.turnId, round, roundIndex,
         );
-        const reconcileState = _swReconcileStateFor(stateKey);
+        const reconcileState = _swReconcileStateFor(stateKey, conv);
         if (reconcileState.checked) return;
         const now = Date.now();
         if (now < Number(reconcileState.nextProbeAt || 0)) {
@@ -1492,19 +1498,70 @@ async function _reconcileStuckSwarmPanelsOnce() {
       });
     }
   }
+  const pushCheck = typeof runtimeScope !== 'undefined' ? runtimeScope.pushIsConnected : undefined;
+  const pushLive = typeof pushCheck === 'function' && pushCheck() === true;
   for (const { taskId, runId, agentIds, entries } of probes.values()) {
     let status;
     try {
       status = await Api.swarm.status(taskId,
         runId ? { run: runId, agents: [...agentIds] } : undefined);
     } catch (error) {
+      const httpStatus = Number(error?.status || error?.problem?.status || 0);
+      const errCode = String(error?.problem?.code || error?.code || '');
+      if (httpStatus === 404 || httpStatus === 410 || errCode === 'not_found') {
+        if (!_swLiveActivityHoldsRun(taskId, runId, agentIds)) {
+          for (const entry of entries) {
+            _swUpdateReconciledRound(entry, (round) => {
+              _settleStuckSwarmRound(round, []);
+            });
+            _swReconcileStateFor(entry.stateKey, entry.conv).checked = true;
+          }
+        }
+        continue;
+      }
+      if (httpStatus === 401 || httpStatus === 403) {
+        // Terminal auth rejection: never keep polling an unauthorized route.
+        continue;
+      }
       console.warn('[Swarm] reconcile probe failed task=' +
         String(taskId).slice(0, 8) + ': ' + (error?.message || error));
-      requestFollowup();
+      if (!pushLive) {
+        const now = Date.now();
+        for (const entry of entries) {
+          const rs = _swReconcileStateFor(entry.stateKey, entry.conv);
+          rs.transientErrors = (rs.transientErrors || 0) + 1;
+          const backoffMs = Math.min(
+            120000,
+            _SW_RECONCILE_INTERVAL_MS * (2 ** Math.min(rs.transientErrors - 1, 3)),
+          );
+          rs.nextProbeAt = now + backoffMs;
+          requestFollowup(backoffMs);
+        }
+      }
       continue;
     }
     if (!status) {
-      requestFollowup();
+      if (!pushLive) {
+        const now = Date.now();
+        for (const entry of entries) {
+          const rs = _swReconcileStateFor(entry.stateKey, entry.conv);
+          rs.unknowns += 1;
+          const age = entry.startedAt ? now - entry.startedAt : Infinity;
+          if (rs.unknowns >= 3 && age > 60000 && !_swLiveActivityHoldsRun(taskId, runId, agentIds)) {
+            _swUpdateReconciledRound(entry, (round) => {
+              _settleStuckSwarmRound(round, []);
+            });
+            rs.checked = true;
+          } else {
+            const backoffMs = Math.min(
+              120000,
+              _SW_RECONCILE_INTERVAL_MS * (2 ** Math.min(rs.unknowns - 1, 3)),
+            );
+            rs.nextProbeAt = now + backoffMs;
+            requestFollowup(backoffMs);
+          }
+        }
+      }
       continue;
     }
     if (status.awaitingContinue === true && status.known === true) {
@@ -1525,25 +1582,26 @@ async function _reconcileStuckSwarmPanelsOnce() {
         _swUpdateReconciledRound(entry, (round) => {
           _settleStuckSwarmRound(round, status.agents);
         });
-        _swReconcileStateFor(entry.stateKey).checked = true;
+        _swReconcileStateFor(entry.stateKey, entry.conv).checked = true;
       }
       continue;
     }
     if (status.active !== true && _swLiveActivityHoldsRun(taskId, runId, agentIds)) {
-      requestFollowup();
+      if (!pushLive) requestFollowup();
       continue;
     }
     if (status.active !== true) {
       const now = Date.now();
       for (const entry of entries) {
-        const reconcileState = _swReconcileStateFor(entry.stateKey);
+        const reconcileState = _swReconcileStateFor(entry.stateKey, entry.conv);
         reconcileState.unchangedActivePolls = 0;
         reconcileState.activeFingerprint = '';
         reconcileState.nextProbeAt = 0;
+        reconcileState.transientErrors = 0;
         reconcileState.unknowns += 1;
         const age = entry.startedAt ? now - entry.startedAt : Infinity;
         if (reconcileState.unknowns < 3 || age <= 60000) {
-          requestFollowup();
+          if (!pushLive) requestFollowup();
           continue;
         }
         const terminalAgents = (status.agents || []).filter((agent) => agent
@@ -1558,8 +1616,9 @@ async function _reconcileStuckSwarmPanelsOnce() {
     }
     const now = Date.now();
     for (const entry of entries) {
-      const reconcileState = _swReconcileStateFor(entry.stateKey);
+      const reconcileState = _swReconcileStateFor(entry.stateKey, entry.conv);
       reconcileState.unknowns = 0;
+      reconcileState.transientErrors = 0;
       const fingerprint = swarmStatusFingerprint(status.agents || []);
       if (fingerprint === reconcileState.activeFingerprint) {
         reconcileState.unchangedActivePolls += 1;
@@ -1571,8 +1630,6 @@ async function _reconcileStuckSwarmPanelsOnce() {
          active swarms and Rust hydrates `_swarmSnapshot` on every sync/history
          read. When PushHub is connected, never arm the 20→40→80→120s periodic
          self-rescue poll timer; only schedule a follow-up when push is offline. */
-      const pushCheck = typeof runtimeScope !== 'undefined' ? runtimeScope.pushIsConnected : undefined;
-      const pushLive = typeof pushCheck === 'function' && pushCheck() === true;
       if (!pushLive) {
         const backoffMs = Math.min(
           120000,
@@ -1702,28 +1759,85 @@ function _swEnsureTicker() {
   }
 }
 
+/* Incremental DOM subtree patcher: mutates only changed attributes and text
+   leaves when structure matches, avoiding full innerHTML replacement and Blink
+   style/layout invalidation across thousands of nodes. */
+const _swLastHtmlByPanel = new WeakMap();
+
+function _syncElementAttributes(cur, nxt) {
+  for (let i = cur.attributes.length - 1; i >= 0; i -= 1) {
+    const name = cur.attributes[i].name;
+    if (name === 'open' && cur.tagName === 'DETAILS') continue;
+    if (!nxt.hasAttribute(name)) cur.removeAttribute(name);
+  }
+  for (let i = 0; i < nxt.attributes.length; i += 1) {
+    const attr = nxt.attributes[i];
+    if (attr.name === 'open' && cur.tagName === 'DETAILS') continue;
+    if (cur.getAttribute(attr.name) !== attr.value) {
+      cur.setAttribute(attr.name, attr.value);
+    }
+  }
+}
+
+function _patchSwarmSubtree(cur, nxt) {
+  if (!cur || !nxt) return;
+  const curNodes = Array.from(cur.childNodes);
+  const nxtNodes = Array.from(nxt.childNodes);
+  const minLen = Math.min(curNodes.length, nxtNodes.length);
+  for (let i = 0; i < minLen; i += 1) {
+    const c = curNodes[i];
+    const n = nxtNodes[i];
+    if (c.nodeType !== n.nodeType) {
+      cur.replaceChild(n, c);
+    } else if (c.nodeType === 3) {
+      if (c.nodeValue !== n.nodeValue) c.nodeValue = n.nodeValue;
+    } else if (c.nodeType === 1) {
+      if (c.tagName !== n.tagName) {
+        cur.replaceChild(n, c);
+      } else {
+        _syncElementAttributes(c, n);
+        if (c.childElementCount === 0 && n.childElementCount === 0) {
+          if (c.textContent !== n.textContent) c.textContent = n.textContent;
+        } else {
+          _patchSwarmSubtree(c, n);
+        }
+      }
+    }
+  }
+  for (let i = curNodes.length - 1; i >= nxtNodes.length; i -= 1) {
+    curNodes[i].remove();
+  }
+  for (let i = minLen; i < nxtNodes.length; i += 1) {
+    cur.appendChild(nxtNodes[i]);
+  }
+}
+
 /* Keyed in-place DOM reconciler for live Swarm panels: preserves existing
    `.sw-agent[data-node-id]` card nodes, user-toggled `sw-a-open` classes, and
    open `<details>` disclosures across status/timer ticks instead of rebuilding
    the panel subtree. */
 function _patchSwarmPanelDOM(existingPanel, nextHtml) {
   if (!existingPanel || !nextHtml || typeof document === 'undefined') return false;
+  if (_swLastHtmlByPanel.get(existingPanel) === nextHtml) return true;
   const tpl = document.createElement('template');
   tpl.innerHTML = nextHtml;
   const nextPanel = tpl.content.firstElementChild;
   if (!nextPanel || !nextPanel.classList.contains('sw-panel')) return false;
 
   const wasCollapsed = existingPanel.classList.contains('sw-collapsed');
-  existingPanel.className = nextPanel.className;
-  if (wasCollapsed) existingPanel.classList.add('sw-collapsed');
+  const nextClassName = wasCollapsed ? `${nextPanel.className} sw-collapsed` : nextPanel.className;
+  if (existingPanel.className !== nextClassName) existingPanel.className = nextClassName;
   const nextTone = nextPanel.getAttribute('data-sw-tone');
-  if (nextTone != null) existingPanel.setAttribute('data-sw-tone', nextTone);
+  if (nextTone != null && existingPanel.getAttribute('data-sw-tone') !== nextTone) {
+    existingPanel.setAttribute('data-sw-tone', nextTone);
+  }
 
   const patchSlot = (selector) => {
     const cur = existingPanel.querySelector(selector);
     const nxt = nextPanel.querySelector(selector);
-    if (cur && nxt && cur.innerHTML !== nxt.innerHTML) {
-      cur.innerHTML = nxt.innerHTML;
+    if (cur && nxt) {
+      _syncElementAttributes(cur, nxt);
+      _patchSwarmSubtree(cur, nxt);
     }
   };
   patchSlot('.sw-header-info');
@@ -1732,7 +1846,8 @@ function _patchSwarmPanelDOM(existingPanel, nextHtml) {
   const curProg = existingPanel.querySelector(':scope > .sw-progress');
   const nxtProg = nextPanel.querySelector(':scope > .sw-progress');
   if (curProg && nxtProg) {
-    if (curProg.innerHTML !== nxtProg.innerHTML) curProg.innerHTML = nxtProg.innerHTML;
+    _syncElementAttributes(curProg, nxtProg);
+    _patchSwarmSubtree(curProg, nxtProg);
   } else if (!curProg && nxtProg) {
     existingPanel.querySelector(':scope > .sw-header')?.after(nxtProg);
   } else if (curProg && !nxtProg) {
@@ -1761,32 +1876,32 @@ function _patchSwarmPanelDOM(existingPanel, nextHtml) {
         const wasOpen = curCard.classList.contains('sw-a-open');
         const prevStatus = curCard.getAttribute('data-sw-agent-status');
         const nextStatus = nxtCard.getAttribute('data-sw-agent-status');
-        curCard.className = nxtCard.className;
-        if (wasOpen && prevStatus === nextStatus) curCard.classList.add('sw-a-open');
-        if (nextStatus != null) curCard.setAttribute('data-sw-agent-status', nextStatus);
+        const cardClass = (wasOpen && prevStatus === nextStatus)
+          ? `${nxtCard.className} sw-a-open` : nxtCard.className;
+        if (curCard.className !== cardClass) curCard.className = cardClass;
+        if (nextStatus != null && prevStatus !== nextStatus) {
+          curCard.setAttribute('data-sw-agent-status', nextStatus);
+        }
         const nextDeps = nxtCard.getAttribute('data-depends-on');
-        if (nextDeps != null) curCard.setAttribute('data-depends-on', nextDeps);
-        else curCard.removeAttribute('data-depends-on');
+        if (nextDeps != null) {
+          if (curCard.getAttribute('data-depends-on') !== nextDeps) {
+            curCard.setAttribute('data-depends-on', nextDeps);
+          }
+        } else if (curCard.hasAttribute('data-depends-on')) {
+          curCard.removeAttribute('data-depends-on');
+        }
 
         const curHdr = curCard.querySelector(':scope > .sw-a-header');
         const nxtHdr = nxtCard.querySelector(':scope > .sw-a-header');
-        if (curHdr && nxtHdr && curHdr.innerHTML !== nxtHdr.innerHTML) {
-          curHdr.innerHTML = nxtHdr.innerHTML;
+        if (curHdr && nxtHdr) {
+          _syncElementAttributes(curHdr, nxtHdr);
+          _patchSwarmSubtree(curHdr, nxtHdr);
         }
         const curBody = curCard.querySelector(':scope > .sw-a-body');
         const nxtBody = nxtCard.querySelector(':scope > .sw-a-body');
         if (curBody && nxtBody) {
-          if (curBody.innerHTML !== nxtBody.innerHTML) {
-            const openDetails = new Set(
-              Array.from(curBody.querySelectorAll('details[open]'))
-                .map((d) => d.className + ':' + (d.querySelector('summary')?.textContent || '')),
-            );
-            curBody.innerHTML = nxtBody.innerHTML;
-            for (const d of curBody.querySelectorAll('details')) {
-              const sig = d.className + ':' + (d.querySelector('summary')?.textContent || '');
-              if (openDetails.has(sig)) d.open = true;
-            }
-          }
+          _syncElementAttributes(curBody, nxtBody);
+          _patchSwarmSubtree(curBody, nxtBody);
         } else if (!curBody && nxtBody) {
           curCard.appendChild(nxtBody);
         } else if (curBody && !nxtBody) {
@@ -1798,8 +1913,8 @@ function _patchSwarmPanelDOM(existingPanel, nextHtml) {
       for (const [key, card] of existingById.entries()) {
         if (!seen.has(key)) card.remove();
       }
-    } else if (curGrid.innerHTML !== nxtGrid.innerHTML) {
-      curGrid.innerHTML = nxtGrid.innerHTML;
+    } else {
+      _patchSwarmSubtree(curGrid, nxtGrid);
     }
   } else if (!curGrid && nxtGrid) {
     existingPanel.appendChild(nxtGrid);
@@ -1810,12 +1925,14 @@ function _patchSwarmPanelDOM(existingPanel, nextHtml) {
   const curFooter = existingPanel.querySelector(':scope > .sw-footer');
   const nxtFooter = nextPanel.querySelector(':scope > .sw-footer');
   if (curFooter && nxtFooter) {
-    if (curFooter.innerHTML !== nxtFooter.innerHTML) curFooter.innerHTML = nxtFooter.innerHTML;
+    _syncElementAttributes(curFooter, nxtFooter);
+    _patchSwarmSubtree(curFooter, nxtFooter);
   } else if (!curFooter && nxtFooter) {
     existingPanel.appendChild(nxtFooter);
   } else if (curFooter && !nxtFooter) {
     curFooter.remove();
   }
+  _swLastHtmlByPanel.set(existingPanel, nextHtml);
   return true;
 }
 if (typeof runtimeScope !== 'undefined' && runtimeScope) {

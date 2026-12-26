@@ -39,6 +39,7 @@ export interface ProjectedConversation extends JsonRecord {
   id?: string;
   _turnProjectionFingerprint?: string;
   _turnLifecycleFingerprint?: string;
+  _turnPhaseFingerprint?: string;
   _turnTransport?: string;
   _serverRev?: number;
   _serverTurnCount?: number;
@@ -114,15 +115,18 @@ export function applyTurnStateProjection(input: ApplyTurnProjectionInput): boole
   const changed = input.conversation._turnProjectionFingerprint !== fingerprint;
   const lifecycle = lifecycleFingerprint(input.state);
   const lifecycleChanged = input.conversation._turnLifecycleFingerprint !== lifecycle;
+  const phase = livePhaseFingerprint(input.state.livePhase);
+  const phaseChanged = input.conversation._turnPhaseFingerprint !== phase;
   input.conversation._turnLifecycleFingerprint = lifecycle;
-  return reconcileProjection(input, fingerprint, changed, lifecycleChanged);
+  input.conversation._turnPhaseFingerprint = phase;
+  return reconcileProjection(input, fingerprint, changed, lifecycleChanged, phaseChanged);
 }
 
 /** Runtime-lifetime memo. Retains one immutable state and lane membership per
  * bound conversation, never a second transcript or probabilistic hash. */
 export function createTurnProjectionReconciler() {
   const known = new WeakMap<ProjectedConversation, {
-    state: TurnProjectionState; key: string; lifecycleKey: string; members: ReadonlySet<string>;
+    state: TurnProjectionState; key: string; lifecycleKey: string; phaseKey: string; members: ReadonlySet<string>;
   }>();
   let generation = 0;
   return {
@@ -136,8 +140,11 @@ export function createTurnProjectionReconciler() {
       let key: string;
       let lifecycleChanged: boolean;
       let lifecycleKey: string;
+      const phaseKey = livePhaseFingerprint(state.livePhase);
+      let phaseChanged: boolean;
       if (local) {
-        changed = livePhaseFingerprint(state.livePhase) !== livePhaseFingerprint(cached.state.livePhase)
+        phaseChanged = phaseKey !== cached.phaseKey;
+        changed = phaseChanged
           || update.changes!.turnIds.some(id => cached.members.has(id)
             && turnFingerprint(state, id) !== turnFingerprint(cached.state, id));
         // Every Turn counts here, lane member or not, as the composer's busy test does.
@@ -155,32 +162,44 @@ export function createTurnProjectionReconciler() {
         lifecycleKey = lifecycleFingerprint(state);
         lifecycleChanged = owned ? lifecycleKey !== lifecycleFingerprint(cached.state)
           : lifecycleKey !== conversation._turnLifecycleFingerprint;
+        phaseChanged = owned ? phaseKey !== cached.phaseKey
+          : phaseKey !== conversation._turnPhaseFingerprint;
       }
       conversation._turnLifecycleFingerprint = lifecycleKey;
+      conversation._turnPhaseFingerprint = phaseKey;
       const members = owned && state.laneOrder === cached.state.laneOrder
         ? cached.members : new Set(Object.values(state.laneOrder).flatMap(ids => ids ?? []));
       // Publish cache before callbacks: a render/persist port may re-enter.
-      known.set(conversation, {state, key, lifecycleKey, members});
-      return reconcileProjection(input, key, changed, lifecycleChanged);
+      known.set(conversation, {state, key, lifecycleKey, phaseKey, members});
+      return reconcileProjection(input, key, changed, lifecycleChanged, phaseChanged);
     },
     forget(conversation: ProjectedConversation): void { known.delete(conversation); },
   };
 }
 
 function reconcileProjection(
-  input: ApplyTurnProjectionInput, fingerprint: string, changed: boolean, lifecycleChanged: boolean,
+  input: ApplyTurnProjectionInput,
+  fingerprint: string,
+  changed: boolean,
+  lifecycleChanged: boolean,
+  phaseChanged: boolean,
 ): boolean {
   const {conversation, state} = input;
+  const wasCold = conversation._turnProjectionFingerprint === undefined
+    || conversation._turnSnapshotRequired === true;
+  const previousTurnCount = conversation._serverTurnCount;
+  const transportChanged = conversation._turnTransport !== state.transport;
   conversation._turnProjectionFingerprint = fingerprint;
   const incomingRevision = Number(state.conversationRevision || 0);
   if (incomingRevision > Number(conversation._serverRev || 0)) {
     conversation._serverRev = incomingRevision;
   }
-  conversation._serverTurnCount = state.historyByLane?.main?.totalTurns
+  const nextTurnCount = state.historyByLane?.main?.totalTurns
     ?? state.laneOrder.main?.length ?? 0;
+  conversation._serverTurnCount = nextTurnCount;
+  const turnCountChanged = previousTurnCount !== nextTurnCount;
 
   if (!changed) {
-    const transportChanged = conversation._turnTransport !== state.transport;
     conversation._turnTransport = state.transport;
     if (transportChanged) {
       input.renderConversationList?.();
@@ -198,7 +217,12 @@ function reconcileProjection(
     input.replaceAll?.(conversation);
     input.buildNavigation?.(conversation);
   }
-  input.renderConversationList?.();
+  // Only repaint the 450+ row sidebar catalog when sidebar-visible metadata
+  // actually changed (lifecycle, live phase, turn count, transport, or cold
+  // hydration), never on streamed token/tool content deltas.
+  if (wasCold || lifecycleChanged || phaseChanged || turnCountChanged || transportChanged) {
+    input.renderConversationList?.();
+  }
   // The composer projects only the active conversation's lifecycle; another
   // conversation's stream, or this one's content deltas, cannot change it.
   if (input.active && lifecycleChanged) input.updateSendButton?.();

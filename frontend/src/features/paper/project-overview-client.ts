@@ -598,8 +598,14 @@ export async function fetchProjectPaperSourceText(
 
 export function resolvePaperAssetUrl(url: string | null | undefined): string {
   if (!url) return '';
-  if (/^(?:blob:|data:|https?:)/i.test(url)) return url;
-  return resolvePaperPdfUrl(url);
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.startsWith('//')) return '';
+  if (/^(?:blob:|https?:)/i.test(trimmed)) return trimmed;
+  if (/^data:(?:image\/(?:png|jpe?g|webp|gif|avif|bmp)|application\/pdf);base64,/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return '';
+  return resolvePaperPdfUrl(trimmed);
 }
 
 /**

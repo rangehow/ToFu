@@ -392,13 +392,16 @@ impl LedgerStore for SqlLedgerStore<'_, '_> {
         let payload_size = dump(&messages_val).map_err(sql_err_to_io)?.len() as i64;
         let ts = i64::try_from(mirror.at_ms.max(1)).unwrap_or(i64::MAX);
         let round_num = i64::try_from(mirror.round_num).unwrap_or(0);
+        let tokens_before = i64::try_from(mirror.tokens_before).unwrap_or(0);
         let tokens_after = i64::try_from(mirror.tokens_after).unwrap_or(0);
+        let msgs_before = i64::try_from(mirror.msgs_before).unwrap_or(0);
+        let msgs_after = i64::try_from(mirror.msgs_after).unwrap_or(0);
         let _ = self.session.execute(
             "INSERT INTO storage_compaction_archives(\
              archive_id,archive_scope,conversation_id,user_id,messages_json,summary,receipt_json,trigger,\
              task_id,round_num,model,tokens_before,tokens_after,msgs_before,\
              msgs_after,reason,payload_size,created_at_ms) \
-             VALUES (?,'',?,?,?,?,?,'episode_seal','',?,'',0,?,0,0,'unified_ledger',?,?) \
+             VALUES (?,'',?,?,?,?,?,'episode_seal','',?,'',?,?,?,?,'unified_ledger',?,?) \
              ON CONFLICT(archive_id) DO NOTHING",
             &[
                 SqlValue::Text(mirror.archive_id),
@@ -408,7 +411,10 @@ impl LedgerStore for SqlLedgerStore<'_, '_> {
                 SqlValue::Text(mirror.summary),
                 stored_receipt,
                 SqlValue::Integer(round_num),
+                SqlValue::Integer(tokens_before),
                 SqlValue::Integer(tokens_after),
+                SqlValue::Integer(msgs_before),
+                SqlValue::Integer(msgs_after),
                 SqlValue::Integer(payload_size),
                 SqlValue::Integer(ts),
             ],

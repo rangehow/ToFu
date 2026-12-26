@@ -82,6 +82,7 @@ export function createProjectMemoryPanel(
   let editingId: string | null = null;
   let supersedingId: string | null = null;
   let flight: AbortController | null = null;
+  let mutationEpoch = 0;
 
   const setFeedback = (message: string, variant: 'info' | 'warning' | 'success' = 'info') => {
     feedback.replaceChildren();
@@ -94,21 +95,51 @@ export function createProjectMemoryPanel(
     }
   };
 
+  function setControlsDisabled(disabled: boolean): void {
+    const controls = root.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+      'button, input, select, textarea',
+    );
+    for (const control of controls) {
+      if (disabled) {
+        if (!control.disabled) {
+          control.dataset.pmBusyDisabled = '1';
+          control.disabled = true;
+        }
+      } else if (control.dataset.pmBusyDisabled === '1') {
+        delete control.dataset.pmBusyDisabled;
+        control.disabled = false;
+      }
+    }
+  }
+
   async function runAction<T>(fn: () => Promise<T>, onSuccess: (res: T) => void): Promise<void> {
     if (busy || !valid()) return;
     busy = true;
-    render();
+    mutationEpoch += 1;
+    flight?.abort();
+    flight = null;
+    // Disable live controls in place so unsaved inline drafts survive while
+    // the mutation is in flight or fails (e.g. 409 CAS mismatch / network error).
+    setControlsDisabled(true);
+    let succeeded = false;
     try {
       const res = await fn();
       if (!valid()) return;
       onSuccess(res);
+      succeeded = true;
     } catch (error) {
       if (valid()) {
         setFeedback(error instanceof Error ? error.message : String(error), 'warning');
       }
     } finally {
       busy = false;
-      if (valid()) render();
+      if (valid()) {
+        if (succeeded) {
+          render();
+        } else {
+          setControlsDisabled(false);
+        }
+      }
     }
   }
 
@@ -117,17 +148,18 @@ export function createProjectMemoryPanel(
     flight?.abort();
     flight = new AbortController();
     const signal = flight.signal;
+    const epoch = mutationEpoch;
     if (!loaded) {
       content.replaceChildren(el('p', 'pm-muted', t('projectMemory.loading')));
     }
     try {
       const next = await ports.read(projectPath, signal);
-      if (!valid() || signal.aborted) return;
+      if (!valid() || signal.aborted || epoch !== mutationEpoch) return;
       snapshot = next;
       loaded = true;
       render();
     } catch (error) {
-      if (!valid() || signal.aborted) return;
+      if (!valid() || signal.aborted || epoch !== mutationEpoch) return;
       setFeedback(error instanceof Error ? error.message : String(error), 'warning');
     }
   }

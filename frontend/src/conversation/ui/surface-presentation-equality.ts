@@ -285,10 +285,13 @@ export function createBlockTurnContext(
     swarmSiblingSignature = parts.join(',');
   }
   const evidenceSignature = evidenceLedgerSignature(turn.source?.projection);
+  const turnLive = status === 'pending' || status === 'running';
+  const liveTextContext = `1|${evidenceSignature}`;
+  const settledTextContext = `0|${evidenceSignature}`;
   const fileChangesContext = `${status}|${summarizeTurnVerification(turn)?.needsVerification ? '1' : '0'}`;
   return (block) => {
     if (block.kind === 'program') return status;
-    if (block.kind === 'text') return evidenceSignature;
+    if (block.kind === 'text') return turnLive && block.terminal ? liveTextContext : settledTextContext;
     if (block.kind === 'file-changes') return fileChangesContext;
     if (block.kind !== 'tool') return '';
     const roundRecord = block.round as Readonly<Record<string, unknown>> | undefined;

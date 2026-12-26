@@ -22,14 +22,13 @@ function imageOnly(node: Node): boolean {
     && Array.from(element.childNodes).every(imageOnly);
 }
 
-/** Called only after sanitization and proxy rewriting. Admission reads parsed
- * attributes: serialized attribute values may contain raw `<`/`>`, so tag
- * text cannot be split safely. */
-export function projectMarkdownImages(html: string, environment: MarkdownRenderEnvironment): string {
-  if (!environment.document || !/<img\b/i.test(html)) return html;
-  const template = environment.document.createElement('template');
-  template.innerHTML = html;
-  for (const image of template.content.querySelectorAll<HTMLImageElement>('img')) {
+/** Project images strictly inside an already-parsed DOM fragment. */
+export function projectMarkdownImagesInRoot(
+  root: DocumentFragment | Element,
+  environment: MarkdownRenderEnvironment,
+): void {
+  if (!environment.document) return;
+  for (const image of root.querySelectorAll<HTMLImageElement>('img')) {
     // Local agent workspace paths are not browser attachments. Preserve supported
     // remote/upload images; explain inaccessible files rather than requesting 404s.
     const source = image.getAttribute('src') ?? '';
@@ -58,7 +57,7 @@ export function projectMarkdownImages(html: string, environment: MarkdownRenderE
       image.setAttribute('aria-label', image.alt ? `${label}: ${image.alt}` : label);
     }
   }
-  for (const paragraph of template.content.querySelectorAll('p')) {
+  for (const paragraph of root.querySelectorAll('p')) {
     paragraph.classList.remove('md-image-only');
     delete paragraph.dataset.imageCount;
     const images = paragraph.querySelectorAll('img');
@@ -69,5 +68,15 @@ export function projectMarkdownImages(html: string, environment: MarkdownRenderE
       }
     }
   }
+}
+
+/** Called only after sanitization and proxy rewriting. Admission reads parsed
+ * attributes: serialized attribute values may contain raw `<`/`>`, so tag
+ * text cannot be split safely. */
+export function projectMarkdownImages(html: string, environment: MarkdownRenderEnvironment): string {
+  if (!environment.document || !/<img\b/i.test(html)) return html;
+  const template = environment.document.createElement('template');
+  template.innerHTML = html;
+  projectMarkdownImagesInRoot(template.content, environment);
   return template.innerHTML;
 }

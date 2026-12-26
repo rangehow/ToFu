@@ -521,11 +521,18 @@ export function openResourceConnectModal(ports: ResourceModalPorts): () => void 
       const head = el('div', 'rh-setup-guide__head');
       head.append(el('strong', 'rh-setup-guide__title', t('devicesPage.hub.store.setupGuideTitle')));
       if (bp.console_url) {
-        const link = el('a', 'rh-setup-guide__link', t('devicesPage.hub.store.openConsole'));
-        link.href = bp.console_url;
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
-        head.append(link);
+        let safeConsoleHref = '';
+        try {
+          const parsed = new URL(bp.console_url);
+          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') safeConsoleHref = parsed.href;
+        } catch { /* reject invalid or non-HTTP(S) console URL */ }
+        if (safeConsoleHref) {
+          const link = el('a', 'rh-setup-guide__link', t('devicesPage.hub.store.openConsole'));
+          link.href = safeConsoleHref;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          head.append(link);
+        }
       }
       guide.append(head);
       if (bp.setup_guide) {

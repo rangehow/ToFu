@@ -98,6 +98,7 @@ export function createLogCleanController(ports: LogCleanPorts) {
   }
 
   function hideLogCleanBanner(): void {
+    reqGen += 1;
     const banner = doc.getElementById('logCleanBanner');
     if (banner) banner.style.display = 'none';
     if (previewHandle) {
@@ -111,7 +112,9 @@ export function createLogCleanController(ports: LogCleanPorts) {
     if (!pending) return;
     const input = getActiveTextarea();
     if (!input) return;
-    input.value = input.value.replace(pending.originalText, pending.cleanedText);
+    const replacement = pending.cleanedText;
+    input.value = input.value.replace(pending.originalText, () => replacement);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
     input.style.height = 'auto';
     input.style.height = `${Math.min(input.scrollHeight, 200)}px`;
     ports.debugLog?.(
@@ -126,17 +129,21 @@ export function createLogCleanController(ports: LogCleanPorts) {
     const btn = doc.getElementById('aiCompressBtn') as HTMLButtonElement | null;
     if (!btn) return;
     const originalText = pending.originalText;
+    const expectedPending = pending;
+    const myGen = ++reqGen;
 
     syncAiButton('compressing', true);
 
     try {
       const data = await ports.compressLog(originalText);
+      if (myGen !== reqGen || pending !== expectedPending) return;
       const compressed = data?.compressed || '';
       if (!compressed.trim()) throw new Error('LLM returned empty result');
 
       const input = getActiveTextarea();
       if (!input) throw new Error('No active textarea');
-      input.value = input.value.replace(originalText, compressed);
+      input.value = input.value.replace(originalText, () => compressed);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
       input.style.height = 'auto';
       input.style.height = `${Math.min(input.scrollHeight, 200)}px`;
 
@@ -148,6 +155,7 @@ export function createLogCleanController(ports: LogCleanPorts) {
       );
       hideLogCleanBanner();
     } catch (error) {
+      if (myGen !== reqGen) return;
       const msg = error instanceof Error ? error.message : String(error);
       ports.debugLog?.(`[AI Compress] failed: ${msg}`, 'error');
       syncAiButton('retry', false);

@@ -107,6 +107,18 @@
         { responsivenessContext, startBrowserResponsivenessMonitor },
       ]) => {
         if (bridge.isDisposed()) return;
+        const effectiveVisibility = {
+          get hidden() {
+            return (typeof window.__tofuEffectiveHidden === 'function' && window.__tofuEffectiveHidden() === true)
+              || document.hidden === true
+              || document.visibilityState === 'hidden';
+          },
+          get visibilityState() {
+            return this.hidden ? 'hidden' : 'visible';
+          },
+          addEventListener: document.addEventListener.bind(document),
+          removeEventListener: document.removeEventListener.bind(document),
+        };
         _pageCrashJournal = startPageCrashJournal({
           storage: window.sessionStorage,
           lifecycle: window,
@@ -123,7 +135,7 @@
           locks: navigator.locks ?? null,
           browserSession: () => browserSessionId(document, () => newPageInstanceId(crypto),
             location.protocol === 'https:'),
-          visibility: document,
+          visibility: effectiveVisibility,
         });
         _disposePageCrashInputs = installPageCrashInputs(_pageCrashJournal, window, console);
         if (bridge.bootReadySeen()) _sendPendingPageCrashes();
@@ -136,7 +148,7 @@
           lifecycle: window,
           interactionContext: (startMs, endMs) => _responsivenessInteractions.context(startMs, endMs),
           timeOriginMs: performance.timeOrigin,
-          visibility: document,
+          visibility: effectiveVisibility,
           observe: (type, receive) => {
             if (typeof PerformanceObserver === 'undefined'
                 || !PerformanceObserver.supportedEntryTypes.includes(type)) return null;

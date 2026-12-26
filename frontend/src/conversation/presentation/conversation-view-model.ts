@@ -670,40 +670,16 @@ function composeSelection(
   return { joins, lanes, locations, viewModel, cyclic };
 }
 
-/* The sync channel can flap for a few hundred ms during routine reconnects.
- * A notice that appears and vanishes inside that window only distracts; we
- * require the unhealthy state to persist for ~1 s before we surface it, and
- * clear it immediately once the channel is healthy again. */
-const TRANSPORT_NOTICE_DEBOUNCE_MS = 1000;
-let transportNoticeDebounce: {
-  state: 'recovering' | 'degraded' | 'offline';
-  shownAt: number;
-} | null = null;
-
 function selectTransportNotice(
   syncHealth: ConversationPresentationState['syncHealth'],
 ): ConversationViewModel['transportNotice'] {
   const healthState = syncHealth?.state;
-  if (healthState !== 'recovering'
-      && healthState !== 'degraded'
-      && healthState !== 'offline') {
-    transportNoticeDebounce = null;
-    return null;
+  if (healthState === 'recovering'
+      || healthState === 'degraded'
+      || healthState === 'offline') {
+    return healthState;
   }
-  // Retry evidence is stronger than a timed guess: the owner has already
-  // failed a read and scheduled another. Show it on this commit instead of
-  // waiting for a repaint that may never come on a blank cold conversation.
-  if (healthState === 'recovering' && Number(syncHealth?.retryCount) > 0) {
-    transportNoticeDebounce = null;
-    return 'recovering';
-  }
-  const now = Date.now();
-  if (transportNoticeDebounce?.state !== healthState) {
-    transportNoticeDebounce = { state: healthState, shownAt: now + TRANSPORT_NOTICE_DEBOUNCE_MS };
-    return null;
-  }
-  if (now < transportNoticeDebounce.shownAt) return null;
-  return healthState;
+  return null;
 }
 
 

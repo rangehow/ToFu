@@ -1,7 +1,12 @@
 /** Protect fenced code before text/math normalization.
  * Entry points: extractFencedBlocks, upgradeFenceIfNeeded. Dependencies: none. No ambient application state.
  */
-export function extractFencedBlocks(text: string, codeStore: string[]): string {
+export function extractFencedBlocks(
+  text: string,
+  codeStore: string[],
+  tokenStart = '\x02',
+  tokenEnd = '\x03',
+): string {
   const lines = text.split("\n");
   const result = [];
   let i = 0;
@@ -40,11 +45,11 @@ export function extractFencedBlocks(text: string, codeStore: string[]): string {
     }
     if (closeIdx === -1) {
       codeStore.push(lines.slice(i).join("\n"));
-      result.push("\x02CODE" + (codeStore.length - 1) + "\x03");
+      result.push(tokenStart + "CODE" + (codeStore.length - 1) + tokenEnd);
       i = lines.length;
     } else {
       codeStore.push(lines.slice(i, closeIdx + 1).join("\n"));
-      result.push("\x02CODE" + (codeStore.length - 1) + "\x03");
+      result.push(tokenStart + "CODE" + (codeStore.length - 1) + tokenEnd);
       i = closeIdx + 1;
     }
   }
@@ -59,15 +64,20 @@ export function upgradeFenceIfNeeded(block: string): string {
     fLen = open[1].length,
     lang = open[2],
     esc = fChar === "`" ? "`" : "~";
+  const closeRe = new RegExp("^" + esc + "{" + fLen + ",}\\s*$");
+  const hasClosingFence = closeRe.test(lines[lines.length - 1]);
+  const innerEnd = hasClosingFence ? lines.length - 1 : lines.length;
   let maxInner = 0;
-  for (let k = 1; k < lines.length - 1; k++) {
+  for (let k = 1; k < innerEnd; k++) {
     const m = lines[k].match(new RegExp("^(" + esc + "{3,})"));
     if (m) maxInner = Math.max(maxInner, m[1].length);
   }
   if (maxInner >= fLen) {
     const nf = fChar.repeat(maxInner + 1);
     lines[0] = nf + lang;
-    lines[lines.length - 1] = nf;
+    if (hasClosingFence) {
+      lines[lines.length - 1] = nf;
+    }
     return lines.join("\n");
   }
   return block;

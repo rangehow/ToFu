@@ -559,7 +559,22 @@ const buildWatchController = createBuildWatchController({
     };
   },
   fetchManifest: async (signal) => {
-    const response = await fetch(_resolveViteManifestUrl(), {
+    const manifestUrl = _resolveViteManifestUrl();
+    try {
+      const head = await fetch(manifestUrl, {
+        method: 'HEAD',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        signal,
+      });
+      if (head.ok) {
+        const etag = head.headers?.get?.('etag') ?? null;
+        if (etag && etag.trim()) return { etag };
+      }
+    } catch (error) {
+      if (signal?.aborted) throw error;
+    }
+    const response = await fetch(manifestUrl, {
       cache: 'no-store',
       credentials: 'same-origin',
       signal,

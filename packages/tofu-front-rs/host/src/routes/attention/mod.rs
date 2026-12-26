@@ -42,7 +42,6 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
-use std::process::Command;
 use tofu_contracts::conversation_supervision::{extract_turn_pending_questions, PendingQuestion};
 use tofu_contracts::router_report_notice::OWNER_ATTENTION_NAMESPACE;
 use tofu_turn_lifecycle::progress::{classify_pending_wait_kind, PendingWaitKind};
@@ -52,8 +51,6 @@ const ATTENTION_PATH: &str = "/api/v4/attention";
 const ATTENTION_ACT_PATH: &str = "/api/v4/attention/act";
 const CHANNELS_NAMESPACE: &str = "channels.v1";
 const LEAD_INBOX_NAMESPACE: &str = "lead.inbox.v1";
-const WATCHDOG_SIGNALS_NAMESPACE: &str = "watchdog.signals.v1";
-const WATCHDOG_OPEN_SIGNALS_NAMESPACE: &str = "router.watchdog.open.v1";
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     *method == Method::POST && path == ATTENTION_ACT_PATH
@@ -660,31 +657,9 @@ fn compute_queue_head_status(
 }
 
 fn inspect_git_integration_status_sync(project_path: &str) -> (usize, bool) {
-    let root = Path::new(project_path);
-    if !root.is_dir() || !root.join(".git").exists() {
-        return (0, false);
-    }
-    let ahead_refs =
-        tofu_project::git_landing_engine::list_ahead_integration_refs(root).unwrap_or_default();
-    let ahead: usize = ahead_refs
-        .iter()
-        .filter_map(|row| row.get("aheadCount").and_then(Value::as_u64))
-        .map(|n| n as usize)
-        .sum();
-    let dirty = ahead_refs.iter().any(|row| {
-        row.get("canonicalOverlapPaths")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| !arr.is_empty())
-    }) || match Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["status", "--porcelain"])
-        .output()
-    {
-        Ok(out) if out.status.success() => !String::from_utf8_lossy(&out.stdout).trim().is_empty(),
-        _ => false,
-    };
-    (ahead, dirty)
+    tofu_project::git_landing_engine::inspect_repo_integration_ahead_and_dirty(Path::new(
+        project_path,
+    ))
 }
 
 fn parse_queued_conv_ids_for_owner(raw: &Value, owner: i64) -> BTreeSet<String> {

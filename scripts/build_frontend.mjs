@@ -354,6 +354,60 @@ async function main() {
       throw new Error('frontend authoring inputs changed during the frontend build; retry the build');
     }
     const nextManifest = portableViteManifest(rawNextManifest);
+    // Vite's ES module workers (`new Worker(new URL('./...ts', import.meta.url))`)
+    // are emitted into `assets/` by a child Rollup build without adding their
+    // hashed files to the parent `manifest.json`. Record any emitted sibling
+    // worker assets on their owning manifest entry so validation, atomic
+    // publication, retention, and bundle digests cover the complete graph.
+    const emittedAssets = new Set(await listFiles(join(temporaryDir, 'assets')));
+    const manifestKnownFiles = new Set();
+    for (const row of Object.values(nextManifest)) {
+      if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+      if (typeof row.file === 'string') manifestKnownFiles.add(row.file);
+      for (const field of ['css', 'assets']) {
+        if (Array.isArray(row[field])) {
+          for (const rel of row[field]) {
+            if (typeof rel === 'string') manifestKnownFiles.add(rel);
+          }
+        }
+      }
+    }
+    const candidateJsEntries = Object.values(nextManifest).filter(
+      (row) => row && typeof row === 'object' && !Array.isArray(row)
+        && typeof row.file === 'string' && /\.m?js$/i.test(row.file),
+    );
+    await Promise.all(candidateJsEntries.map(async (row) => {
+      const source = await readFile(join(temporaryDir, row.file), 'utf8');
+      const queue = [];
+      const visited = new Set();
+      const extraWorkers = [];
+      for (const refName of referencedAssets(source)) {
+        const rel = `assets/${refName}`;
+        if (!emittedAssets.has(refName) || manifestKnownFiles.has(rel) || visited.has(refName)) continue;
+        visited.add(refName);
+        queue.push(refName);
+        extraWorkers.push(rel);
+      }
+      // Follow transitive sibling imports inside emitted worker chunks so any
+      // helper chunks spawned by the worker build are published and retained too.
+      while (queue.length > 0) {
+        const name = queue.shift();
+        if (!/\.(?:m?js|css)$/i.test(name)) continue;
+        const workerSource = await readFile(join(temporaryDir, 'assets', ...name.split('/')), 'utf8');
+        for (const refName of referencedAssets(workerSource)) {
+          const rel = `assets/${refName}`;
+          if (!emittedAssets.has(refName) || manifestKnownFiles.has(rel) || visited.has(refName)) continue;
+          visited.add(refName);
+          queue.push(refName);
+          extraWorkers.push(rel);
+        }
+      }
+      if (extraWorkers.length === 0) return;
+      extraWorkers.sort();
+      const existing = Array.isArray(row.assets) ? row.assets : [];
+      const merged = [...new Set([...existing, ...extraWorkers])];
+      row.assets = merged;
+    }));
     // Keep source and deployable locale chunks in one atomic generation. The
     // server validates this digest before serving any Vite entry, so editing a
     // locale without rebuilding fails closed instead of silently serving the

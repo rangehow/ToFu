@@ -4,11 +4,11 @@ import indexShell from '../../../index.html?raw';
 import paperWorkspace from './fragments/paper_workspace.html?raw';
 import agentModeMobile from './fragments/agent_mode_mobile.html?raw';
 import { ensureTemplateMounted } from './template-mount';
+import { ensurePaperWorkspaceMounted } from '../features/paper/workspace-mount';
 import { createComposerOptionsSheet } from '../composer-options-sheet';
 import * as i18n from '../i18n';
 
 const LAZY_CONTAINERS: Array<{ id: string; sampleChildId: string }> = [
-  { id: 'paperModeContainer', sampleChildId: 'paperPdfViewer' },
   { id: 'mobileSheet', sampleChildId: 'mobileThinkingDepthRange' },
   { id: 'projectBrainOverlay', sampleChildId: 'projectBrainTabs' },
   { id: 'riDrawer', sampleChildId: 'debugContent' },
@@ -29,7 +29,7 @@ afterEach(() => {
 });
 
 describe('ensureTemplateMounted', () => {
-  it('keeps all 7 lazy shell containers inert until mount, localizes once, and is idempotent', () => {
+  it('keeps all 6 lazy shell containers inert until mount, localizes once, and is idempotent', () => {
     document.body.innerHTML = assembledShell();
     const i18nSpy = vi.spyOn(i18n, '_applyI18n');
     const liveBefore = document.querySelectorAll('*').length;
@@ -60,7 +60,25 @@ describe('ensureTemplateMounted', () => {
 
     expect(i18nSpy).toHaveBeenCalledTimes(LAZY_CONTAINERS.length);
     const liveAfter = document.querySelectorAll('*').length;
-    expect(liveAfter - liveBefore).toBeGreaterThan(690);
+    expect(liveAfter - liveBefore).toBeGreaterThan(350);
+  });
+
+  it('hydrates #paperModeContainer lazily from the Paper chunk once and idempotently', () => {
+    document.body.innerHTML = assembledShell();
+    const i18nSpy = vi.spyOn(i18n, '_applyI18n');
+    const container = document.getElementById('paperModeContainer');
+    expect(container).not.toBeNull();
+    expect(container!.childElementCount).toBe(0);
+    expect(document.getElementById('paperPdfViewer')).toBeNull();
+
+    expect(ensurePaperWorkspaceMounted(document)).toBe(true);
+    expect(document.getElementById('paperPdfViewer')).not.toBeNull();
+    expect(container!.querySelectorAll('*').length).toBeGreaterThan(100);
+    expect(i18nSpy).toHaveBeenCalledWith(container);
+
+    const countAfterFirst = container!.querySelectorAll('*').length;
+    expect(ensurePaperWorkspaceMounted(document)).toBe(false);
+    expect(container!.querySelectorAll('*').length).toBe(countAfterFirst);
   });
 
   it('returns false without error for missing or pre-mounted containers', () => {

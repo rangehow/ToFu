@@ -443,6 +443,26 @@ pub(super) fn load_or_analyze_paper_overview_sync(
     tenant_id: String,
     input: PaperOverviewInput,
 ) -> Arc<PaperProjectOverview> {
+    load_or_analyze_paper_overview_with_git_status_sync(owner_id, tenant_id, input, true)
+}
+
+/// Variant for endpoints (such as `GET /api/v4/paper/campaigns`) that only
+/// project manuscript readiness/artifacts and never read `git_status`, avoiding
+/// redundant per-project `git status` subprocesses during cache validation.
+pub(super) fn load_or_analyze_paper_overview_without_git_status_sync(
+    owner_id: i64,
+    tenant_id: String,
+    input: PaperOverviewInput,
+) -> Arc<PaperProjectOverview> {
+    load_or_analyze_paper_overview_with_git_status_sync(owner_id, tenant_id, input, false)
+}
+
+fn load_or_analyze_paper_overview_with_git_status_sync(
+    owner_id: i64,
+    tenant_id: String,
+    input: PaperOverviewInput,
+    include_git_status: bool,
+) -> Arc<PaperProjectOverview> {
     let retained_digest = digest_retained_builds(&input.retained_builds);
     let slot_key = (owner_id, tenant_id.clone(), input.project_path.clone());
     let candidate = {
@@ -465,7 +485,7 @@ pub(super) fn load_or_analyze_paper_overview_sync(
             &input.project_name,
             &input.asset_url_prefix,
             retained_digest,
-            true,
+            include_git_status,
         ) {
             return Arc::clone(&snapshot.value);
         }
@@ -680,6 +700,8 @@ fn is_internal_ephemeral_project_path(norm_path: &str) -> bool {
         || lower.contains("/data/router/")
         || lower.ends_with("/data/router-home")
         || lower.contains("/data/router-home/")
+        || lower.ends_with("/.tofu-worktrees")
+        || lower.contains("/.tofu-worktrees/")
         || lower.ends_with("/data/worktrees")
         || lower.contains("/data/worktrees/")
         || lower.contains("/data/shadow-checkpoints/")
@@ -756,6 +778,7 @@ pub(super) async fn collect_owned_project_sources(
         Value::String("updated_at_desc".to_owned()),
     );
     first_conv_q.insert("limit".to_owned(), Value::from(1000i64));
+    first_conv_q.insert("exclude_workers".to_owned(), Value::Bool(true));
     first_conv_q.insert(
         "settings_keys".to_owned(),
         json!(["projectPath", "projectPaths"]),
@@ -875,6 +898,7 @@ pub(super) async fn collect_owned_project_sources(
                     Value::String("updated_at_desc".to_owned()),
                 );
                 conv_q.insert("limit".to_owned(), Value::from(1000i64));
+                conv_q.insert("exclude_workers".to_owned(), Value::Bool(true));
                 conv_q.insert(
                     "settings_keys".to_owned(),
                     json!(["projectPath", "projectPaths"]),

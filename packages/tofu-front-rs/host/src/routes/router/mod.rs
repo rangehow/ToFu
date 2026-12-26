@@ -64,6 +64,9 @@ pub(in crate::routes) use office_facts_support::{
     list_namespace_records, read_project_dispatch_assignments_for_office_batch,
 };
 pub(crate) use proactive_questions::{is_proactive_question_open, QUESTIONS_NAMESPACE};
+pub(in crate::routes) use watchdog_review::{
+    WATCHDOG_OPEN_SIGNALS_NAMESPACE, WATCHDOG_SIGNALS_NAMESPACE,
+};
 
 use bindings::handle_router_projects;
 use delegation_grants::{handle_owner_delegation, handle_owner_delegation_post};

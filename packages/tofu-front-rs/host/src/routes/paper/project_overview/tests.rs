@@ -790,3 +790,20 @@ fn cached_pdf_paper_text_hash_skips_oversized_sparse_pdf() {
         None
     );
 }
+
+#[test]
+fn ephemeral_project_path_filter_excludes_hidden_tofu_worktrees() {
+    assert!(is_internal_ephemeral_project_path(
+        "/mnt/work/ToFu/.tofu-worktrees/w-123"
+    ));
+    assert!(is_internal_ephemeral_project_path(
+        "/mnt/work/ToFu/.tofu-worktrees"
+    ));
+    assert!(is_internal_ephemeral_project_path(
+        "/mnt/work/ToFu/.tofu/worktrees/w-456"
+    ));
+    assert!(!is_internal_ephemeral_project_path("/mnt/work/ToFu"));
+    assert!(!is_internal_ephemeral_project_path(
+        "/mnt/work/papers/iclr-2026"
+    ));
+}

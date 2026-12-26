@@ -2,6 +2,18 @@
 
 use super::*;
 
+struct AttentionStorageExtra {
+    outbox_rows: Vec<Value>,
+    owner_attn_rows: Vec<Value>,
+    lead_inbox_rows: Vec<Value>,
+    redline_snapshots: Vec<(String, project_dispatch_service::DispatchSnapshot)>,
+    live_gates_questions: Vec<(String, String, i64, PendingQuestion)>,
+    live_gates_write_approvals: Vec<Value>,
+    live_gates_stdin_requests: Vec<Value>,
+    queues_by_conv: HashMap<String, Vec<Value>>,
+    conv_titles: HashMap<String, String>,
+}
+
 pub(super) async fn handle_attention_read(
     routes: &NativeRoutes,
     method: &Method,
@@ -19,82 +31,10 @@ pub(super) async fn handle_attention_read(
 
     let home = router::router_home_location(routes, owner);
     let watchdog = router::watchdog_location(routes, owner);
-    let q_prefix = format!("{owner}:");
-    let outbox_prefix = format!("u{owner}/outbox/");
-    let owner_attn_prefix = format!("{owner}:");
-    let mut busy_q = Map::new();
-    busy_q.insert("user_id".to_owned(), Value::from(owner));
-    busy_q.insert(
-        "task_kinds".to_owned(),
-        json!([
-            "conversation-attempt",
-            tofu_contracts::conversation_dispatch::PLANNER_JOB_KIND
-        ]),
-    );
 
-    let bindings_fut = async {
-        let mut all_rows: Vec<Value> = Vec::new();
-        let mut after_key = String::new();
-        loop {
-            let rows = router::coordination_binding_page_with_limit(
-                routes,
-                owner,
-                &after_key,
-                router::RECORD_LIST_PROTOCOL_MAX_PAGE,
-            )
-            .await?;
-            let count = rows.len();
-            let last_key = rows
-                .last()
-                .and_then(|row| row.get("key"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            all_rows.extend(rows);
-            if count < router::RECORD_LIST_PROTOCOL_MAX_PAGE
-                || last_key.is_empty()
-                || last_key == after_key
-            {
-                break;
-            }
-            after_key = last_key;
-        }
-        let mut row_items: Vec<(String, &Value)> = Vec::with_capacity(all_rows.len());
-        for row in &all_rows {
-            if let Some(raw_proj) = row
-                .get("value")
-                .and_then(|v| v.get("projectPath"))
-                .and_then(Value::as_str)
-            {
-                let norm = normalize_project_path(raw_proj);
-                if !norm.is_empty() {
-                    row_items.push((norm, row));
-                }
-            }
-        }
-        let resolved =
-            router::resolve_coordination_binding_rows_batch(routes, owner, row_items).await;
-        let available: Vec<router::CoordinationBinding> = resolved
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter(|b| b.availability == "available" && !b.conversation_id.is_empty())
-            .collect();
-        let project_paths: Vec<String> = available
-            .iter()
-            .filter(|b| b.project_path != home && b.project_path != watchdog)
-            .map(|b| b.project_path.clone())
-            .collect();
-        let (heads, reports, redline_snapshots) = tokio::join!(
-            projects::read_progress_heads_batch(routes, owner, &available),
-            projects::coordinator_report_metadata_batch(routes, owner, &available),
-            join_all(project_paths.iter().map(|pp| async move {
-                let snap = project_dispatch_service::load_snapshot(routes, owner, pp).await;
-                (pp.clone(), snap)
-            })),
-        );
-        Ok::<_, RouteStorageError>((available, heads, reports, redline_snapshots))
-    };
-
+    // 1. Reuse the shared owner-scoped coordination snapshot (single-flight
+    //    across `/attention`, `/router/office`, and `/project/coordination/summary`)
+    //    concurrently with the admin lifecycle file check.
     let lifecycle_fut = async {
         if !is_admin {
             return Vec::new();
@@ -108,63 +48,27 @@ pub(super) async fn handle_attention_read(
         .unwrap_or_default()
     };
 
-    let inbox_prefix = format!("{owner}:");
-    let watchdog_open_prefix = format!("{owner}:");
-    let mut queued_convs_q = Map::new();
-    queued_convs_q.insert("user_id".to_owned(), Value::from(owner));
-    queued_convs_q.insert(
-        "reap_probe_contract".to_owned(),
-        Value::String("tofu.queue.reap-probe/v1".to_owned()),
-    );
-    queued_convs_q.insert("now_ms".to_owned(), Value::from(now_ms));
-
-    let (
-        bindings_res,
-        busy_jobs_res,
-        questions_res,
-        outbox_res,
-        owner_attn_res,
-        lifecycle_records,
-        worker_assignments_res,
-        lead_inbox_res,
-        watchdog_live_sigs_res,
-        watchdog_open_sigs_res,
-        queued_convs_all_res,
-    ) = tokio::join!(
-        bindings_fut,
-        routes.query("worker_job.active.list", busy_q),
-        router::list_namespace_records(routes, owner, router::QUESTIONS_NAMESPACE, &q_prefix),
-        router::list_namespace_records(routes, owner, CHANNELS_NAMESPACE, &outbox_prefix),
-        router::list_namespace_records(
-            routes,
-            owner,
-            OWNER_ATTENTION_NAMESPACE,
-            &owner_attn_prefix
-        ),
+    let (shared_res, lifecycle_records) = tokio::join!(
+        routes
+            .owner_coordination_cache
+            .shared_snapshot(routes, owner),
         lifecycle_fut,
-        router::list_namespace_records(routes, owner, router::WORKER_ASSIGNMENT_NAMESPACE, ""),
-        router::list_namespace_records(routes, owner, LEAD_INBOX_NAMESPACE, &inbox_prefix),
-        router::list_namespace_records(routes, owner, WATCHDOG_SIGNALS_NAMESPACE, "sig:"),
-        router::list_namespace_records(
-            routes,
-            owner,
-            WATCHDOG_OPEN_SIGNALS_NAMESPACE,
-            &watchdog_open_prefix,
-        ),
-        routes.query("queue.conversations.list_all", queued_convs_q),
     );
-
-    let (available_bindings, progress_heads, report_views, redline_snapshots) = match bindings_res {
-        Ok(tuple) => tuple,
+    let shared = match shared_res {
+        Ok(s) => s,
         Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
     };
+
+    let available_bindings = &shared.available_bindings;
+    let progress_heads = &shared.progress_heads;
+    let report_views = &shared.report_views;
 
     // Scan live running/queued conversations for active ask_human / write_approval / stdin gates.
     let mut active_conv_ids: BTreeSet<String> = BTreeSet::new();
     let mut live_assignment_ids: HashSet<String> = HashSet::new();
-    let busy_jobs_available = busy_jobs_res.is_ok();
-    if let Ok(Value::Array(jobs)) = busy_jobs_res {
-        for job in &jobs {
+    let busy_jobs_available = shared.busy_jobs.is_ok();
+    if let Ok(Value::Array(jobs)) = &shared.busy_jobs {
+        for job in jobs {
             if let Some(cid) = is_active_job_for_owner(job, owner) {
                 active_conv_ids.insert(cid);
             }
@@ -180,110 +84,264 @@ pub(super) async fn handle_attention_read(
         }
     }
 
-    let inbox_unread_by_conv = count_lead_inbox_unread(&lead_inbox_res.unwrap_or_default(), owner);
     let watchdog_faults = collect_open_watchdog_faults(
-        &watchdog_live_sigs_res.unwrap_or_default(),
-        &watchdog_open_sigs_res.unwrap_or_default(),
+        shared.watchdog_live_sigs.as_deref().unwrap_or(&[]),
+        shared.watchdog_open_sigs.as_deref().unwrap_or(&[]),
         owner,
     );
-
-    // Collect every conversation whose queue we want to inspect (all bound leads + any
-    // owner conversation reported by `queue.conversations.list_all` + any with unread inbox).
-    let mut queue_inspect_convs: BTreeSet<String> = BTreeSet::new();
-    for binding in &available_bindings {
-        queue_inspect_convs.insert(binding.conversation_id.clone());
-    }
-    if let Ok(ref raw_queued) = queued_convs_all_res {
-        for cid in parse_queued_conv_ids_for_owner(raw_queued, owner) {
-            queue_inspect_convs.insert(cid);
-        }
-    }
-    for cid in inbox_unread_by_conv.keys() {
-        queue_inspect_convs.insert(cid.clone());
-    }
-
-    let snap_ids: Vec<String> = active_conv_ids.iter().cloned().collect();
-    let snap_payloads: Vec<Map<String, Value>> = snap_ids
+    let parsed_questions: Vec<(String, String, Value)> = shared
+        .questions
+        .as_deref()
+        .unwrap_or(&[])
         .iter()
-        .map(|cid| {
-            Map::from_iter([
-                ("conversation_id".to_owned(), Value::String(cid.clone())),
-                ("user_id".to_owned(), Value::from(owner)),
-                ("window_limit".to_owned(), Value::from(2i64)),
-            ])
-        })
+        .filter_map(|row| projects::parse_open_question_record(owner, row))
         .collect();
-    let queue_ids: Vec<String> = queue_inspect_convs.iter().cloned().collect();
-    let queue_payloads: Vec<Map<String, Value>> = queue_ids
-        .iter()
-        .map(|cid| {
-            Map::from_iter([
-                ("conv_id".to_owned(), Value::String(cid.clone())),
-                ("user_id".to_owned(), Value::from(owner)),
-                ("mode".to_owned(), Value::String("preview".to_owned())),
-            ])
-        })
-        .collect();
-    let git_project_paths: Vec<String> = available_bindings
+
+    let project_paths: Vec<String> = available_bindings
         .iter()
         .filter(|b| b.project_path != home && b.project_path != watchdog)
         .map(|b| b.project_path.clone())
         .collect();
 
-    let (snapshots_res, queues_res, git_statuses) = tokio::join!(
-        async {
-            if snap_payloads.is_empty() {
-                Ok(Vec::new())
-            } else {
-                routes.query_many("turn.sync.snapshot", snap_payloads).await
-            }
-        },
-        async {
-            if queue_payloads.is_empty() {
-                Ok(Vec::new())
-            } else {
-                routes.query_many("queue.list", queue_payloads).await
-            }
-        },
-        join_all(git_project_paths.iter().map(|pp| {
-            let pp_owned = pp.clone();
-            async move {
-                let pp_check = pp_owned.clone();
-                let res =
-                    crate::spawn_blocking(move || inspect_git_integration_status_sync(&pp_check))
-                        .await
-                        .unwrap_or((0, false));
-                (pp_owned, res)
-            }
-        })),
-    );
+    // 2. Run Attention-specific storage reads (exact-epoch cached + single-flight)
+    //    concurrently with the fused single-pass git integration & dirty check.
+    let extra_fut =
+        routes
+            .owner_coordination_cache
+            .get_or_compute_attention_extra(owner, || {
+                let project_paths = &project_paths;
+                let active_conv_ids = &active_conv_ids;
+                let parsed_questions = &parsed_questions;
+                async move {
+                    let outbox_prefix = format!("u{owner}/outbox/");
+                    let owner_attn_prefix = format!("{owner}:");
+                    let inbox_prefix = format!("{owner}:");
+                    let mut queued_convs_q = Map::new();
+                    queued_convs_q.insert("user_id".to_owned(), Value::from(owner));
+                    queued_convs_q.insert(
+                        "reap_probe_contract".to_owned(),
+                        Value::String("tofu.queue.reap-probe/v1".to_owned()),
+                    );
+                    queued_convs_q.insert("now_ms".to_owned(), Value::from(now_ms));
 
-    let mut live_gates = LiveTurnGates {
-        questions: Vec::new(),
-        write_approvals: Vec::new(),
-        stdin_requests: Vec::new(),
+                    let (
+                        outbox_res,
+                        owner_attn_res,
+                        lead_inbox_res,
+                        queued_convs_all_res,
+                        redline_res,
+                    ) = tokio::join!(
+                        router::list_namespace_records(
+                            routes,
+                            owner,
+                            CHANNELS_NAMESPACE,
+                            &outbox_prefix
+                        ),
+                        router::list_namespace_records(
+                            routes,
+                            owner,
+                            OWNER_ATTENTION_NAMESPACE,
+                            &owner_attn_prefix
+                        ),
+                        router::list_namespace_records(
+                            routes,
+                            owner,
+                            LEAD_INBOX_NAMESPACE,
+                            &inbox_prefix
+                        ),
+                        routes.query("queue.conversations.list_all", queued_convs_q),
+                        project_dispatch_service::load_live_redline_snapshots_batch(
+                            routes,
+                            owner,
+                            project_paths,
+                            now_ms,
+                        ),
+                    );
+
+                    let outbox_rows = outbox_res.unwrap_or_default();
+                    let owner_attn_rows = owner_attn_res.unwrap_or_default();
+                    let lead_inbox_rows = lead_inbox_res.unwrap_or_default();
+                    let redline_snapshots: Vec<(
+                        String,
+                        project_dispatch_service::DispatchSnapshot,
+                    )> = redline_res
+                        .into_iter()
+                        .filter_map(|(pp, res)| res.ok().flatten().map(|snap| (pp, snap)))
+                        .collect();
+
+                    let inbox_unread = count_lead_inbox_unread(&lead_inbox_rows, owner);
+                    let mut queue_inspect_convs: BTreeSet<String> = BTreeSet::new();
+                    for binding in available_bindings {
+                        queue_inspect_convs.insert(binding.conversation_id.clone());
+                    }
+                    if let Ok(ref raw_queued) = queued_convs_all_res {
+                        for cid in parse_queued_conv_ids_for_owner(raw_queued, owner) {
+                            queue_inspect_convs.insert(cid);
+                        }
+                    }
+                    for cid in inbox_unread.keys() {
+                        queue_inspect_convs.insert(cid.clone());
+                    }
+
+                    let snap_ids: Vec<String> = active_conv_ids.iter().cloned().collect();
+                    let snap_payloads: Vec<Map<String, Value>> = snap_ids
+                        .iter()
+                        .map(|cid| {
+                            Map::from_iter([
+                                ("conversation_id".to_owned(), Value::String(cid.clone())),
+                                ("user_id".to_owned(), Value::from(owner)),
+                                ("window_limit".to_owned(), Value::from(2i64)),
+                            ])
+                        })
+                        .collect();
+                    let queue_ids: Vec<String> = queue_inspect_convs.iter().cloned().collect();
+                    let queue_payloads: Vec<Map<String, Value>> = queue_ids
+                        .iter()
+                        .map(|cid| {
+                            Map::from_iter([
+                                ("conv_id".to_owned(), Value::String(cid.clone())),
+                                ("user_id".to_owned(), Value::from(owner)),
+                                ("mode".to_owned(), Value::String("preview".to_owned())),
+                            ])
+                        })
+                        .collect();
+
+                    let (snapshots_res, queues_res) = tokio::join!(
+                        async {
+                            if snap_payloads.is_empty() {
+                                Ok(Vec::new())
+                            } else {
+                                routes.query_many("turn.sync.snapshot", snap_payloads).await
+                            }
+                        },
+                        async {
+                            if queue_payloads.is_empty() {
+                                Ok(Vec::new())
+                            } else {
+                                routes.query_many("queue.list", queue_payloads).await
+                            }
+                        },
+                    );
+
+                    let mut live_gates = LiveTurnGates {
+                        questions: Vec::new(),
+                        write_approvals: Vec::new(),
+                        stdin_requests: Vec::new(),
+                    };
+                    if let Ok(snapshots) = snapshots_res {
+                        for (cid, snap) in snap_ids.iter().zip(snapshots.iter()) {
+                            extract_live_gates_from_snapshot(cid, snap, &mut live_gates);
+                        }
+                    }
+
+                    let mut queues_by_conv: HashMap<String, Vec<Value>> = HashMap::new();
+                    if let Ok(queue_lists) = queues_res {
+                        for (cid, raw_list) in queue_ids.into_iter().zip(queue_lists) {
+                            if let Value::Array(rows) = raw_list {
+                                queues_by_conv.insert(cid, rows);
+                            }
+                        }
+                    }
+
+                    let mut title_conv_ids: BTreeSet<String> = BTreeSet::new();
+                    for binding in available_bindings {
+                        title_conv_ids.insert(binding.conversation_id.clone());
+                    }
+                    for (cid, _, _, _) in &live_gates.questions {
+                        title_conv_ids.insert(cid.clone());
+                    }
+                    for row in &live_gates.write_approvals {
+                        if let Some(cid) = row.get("conversationId").and_then(Value::as_str) {
+                            title_conv_ids.insert(cid.to_owned());
+                        }
+                    }
+                    for row in &live_gates.stdin_requests {
+                        if let Some(cid) = row.get("conversationId").and_then(Value::as_str) {
+                            title_conv_ids.insert(cid.to_owned());
+                        }
+                    }
+                    for (cid, _, _) in parsed_questions {
+                        title_conv_ids.insert(cid.clone());
+                    }
+                    for row in &owner_attn_rows {
+                        if let Some(cid) = row
+                            .pointer("/value/coordinatorId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            title_conv_ids.insert(cid.to_owned());
+                        }
+                    }
+                    for cid in queues_by_conv.keys() {
+                        title_conv_ids.insert(cid.clone());
+                    }
+                    for cid in inbox_unread.keys() {
+                        title_conv_ids.insert(cid.clone());
+                    }
+
+                    let mut conv_titles: HashMap<String, String> = HashMap::new();
+                    if !title_conv_ids.is_empty() {
+                        let ids: Vec<String> = title_conv_ids.into_iter().collect();
+                        let payloads: Vec<Map<String, Value>> = ids
+                            .iter()
+                            .map(|cid| {
+                                Map::from_iter([
+                                    ("conv_id".to_owned(), Value::String(cid.clone())),
+                                    ("user_id".to_owned(), Value::from(owner)),
+                                    ("derive_messages".to_owned(), Value::Bool(false)),
+                                ])
+                            })
+                            .collect();
+                        if let Ok(docs) = routes.query_many("conversation.get", payloads).await {
+                            for (cid, doc) in ids.into_iter().zip(docs) {
+                                if let Some(title) = conversation_title_from_doc(&doc) {
+                                    conv_titles.insert(cid, title);
+                                }
+                            }
+                        }
+                    }
+
+                    Ok(AttentionStorageExtra {
+                        outbox_rows,
+                        owner_attn_rows,
+                        lead_inbox_rows,
+                        redline_snapshots,
+                        live_gates_questions: live_gates.questions,
+                        live_gates_write_approvals: live_gates.write_approvals,
+                        live_gates_stdin_requests: live_gates.stdin_requests,
+                        queues_by_conv,
+                        conv_titles,
+                    })
+                }
+            });
+
+    let git_fut = join_all(project_paths.iter().map(|pp| {
+        let pp_owned = pp.clone();
+        async move {
+            let pp_check = pp_owned.clone();
+            let res = crate::spawn_blocking(move || inspect_git_integration_status_sync(&pp_check))
+                .await
+                .unwrap_or((0, false));
+            (pp_owned, res)
+        }
+    }));
+
+    let (extra_res, git_statuses) = tokio::join!(extra_fut, git_fut);
+    let extra = match extra_res {
+        Ok(e) => e,
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
     };
-    if let Ok(snapshots) = snapshots_res {
-        for (cid, snap) in snap_ids.iter().zip(snapshots.iter()) {
-            extract_live_gates_from_snapshot(cid, snap, &mut live_gates);
-        }
-    }
 
-    let mut queues_by_conv: HashMap<String, Vec<Value>> = HashMap::new();
-    if let Ok(queue_lists) = queues_res {
-        for (cid, raw_list) in queue_ids.into_iter().zip(queue_lists) {
-            if let Value::Array(rows) = raw_list {
-                queues_by_conv.insert(cid, rows);
-            }
-        }
-    }
+    let inbox_unread_by_conv = count_lead_inbox_unread(&extra.lead_inbox_rows, owner);
+    let queues_by_conv = &extra.queues_by_conv;
+    let conv_titles = &extra.conv_titles;
+    let owner_attn_rows = &extra.owner_attn_rows;
+    let outbox_rows = &extra.outbox_rows;
     let git_status_by_project: HashMap<String, (usize, bool)> = git_statuses.into_iter().collect();
 
-    // Collect every conversation ID whose title we want for clean display labels.
     let mut binding_by_conv: HashMap<String, (&'static str, String, i64)> = HashMap::new();
     let mut conv_by_project: HashMap<String, String> = HashMap::new();
-    let mut title_conv_ids: BTreeSet<String> = BTreeSet::new();
-    for binding in &available_bindings {
+    for binding in available_bindings {
         let kind = if binding.project_path == home {
             "router"
         } else if binding.project_path == watchdog {
@@ -299,67 +357,6 @@ pub(super) async fn handle_attention_read(
             binding.project_path.clone(),
             binding.conversation_id.clone(),
         );
-        title_conv_ids.insert(binding.conversation_id.clone());
-    }
-    for (cid, _, _, _) in &live_gates.questions {
-        title_conv_ids.insert(cid.clone());
-    }
-    for row in &live_gates.write_approvals {
-        if let Some(cid) = row.get("conversationId").and_then(Value::as_str) {
-            title_conv_ids.insert(cid.to_owned());
-        }
-    }
-    for row in &live_gates.stdin_requests {
-        if let Some(cid) = row.get("conversationId").and_then(Value::as_str) {
-            title_conv_ids.insert(cid.to_owned());
-        }
-    }
-    let parsed_questions: Vec<(String, String, Value)> = questions_res
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|row| projects::parse_open_question_record(owner, row))
-        .collect();
-    for (cid, _, _) in &parsed_questions {
-        title_conv_ids.insert(cid.clone());
-    }
-    let owner_attn_rows = owner_attn_res.unwrap_or_default();
-    for row in &owner_attn_rows {
-        if let Some(cid) = row
-            .pointer("/value/coordinatorId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            title_conv_ids.insert(cid.to_owned());
-        }
-    }
-
-    for cid in queues_by_conv.keys() {
-        title_conv_ids.insert(cid.clone());
-    }
-    for cid in inbox_unread_by_conv.keys() {
-        title_conv_ids.insert(cid.clone());
-    }
-
-    let mut conv_titles: HashMap<String, String> = HashMap::new();
-    if !title_conv_ids.is_empty() {
-        let ids: Vec<String> = title_conv_ids.into_iter().collect();
-        let payloads: Vec<Map<String, Value>> = ids
-            .iter()
-            .map(|cid| {
-                Map::from_iter([
-                    ("conv_id".to_owned(), Value::String(cid.clone())),
-                    ("user_id".to_owned(), Value::from(owner)),
-                    ("derive_messages".to_owned(), Value::Bool(false)),
-                ])
-            })
-            .collect();
-        if let Ok(docs) = routes.query_many("conversation.get", payloads).await {
-            for (cid, doc) in ids.into_iter().zip(docs) {
-                if let Some(title) = conversation_title_from_doc(&doc) {
-                    conv_titles.insert(cid, title);
-                }
-            }
-        }
     }
 
     let resolve_scope = |conv_id: &str, project_path_override: Option<&str>| -> Value {
@@ -405,7 +402,8 @@ pub(super) async fn handle_attention_read(
     let mut board_metrics_by_conv: HashMap<String, LeadBoardMetrics> = HashMap::new();
 
     // 1. Live `ask_human` / `request_approval` gates from running Turns across ALL conversations.
-    for (cid, turn_id, ordinal, pq) in live_gates.questions {
+    for (cid, turn_id, ordinal, pq) in &extra.live_gates_questions {
+        let ordinal = *ordinal;
         let gid = pq.guidance_id.trim().to_owned();
         if gid.is_empty() {
             continue;
@@ -432,7 +430,7 @@ pub(super) async fn handle_attention_read(
         } else {
             "decision"
         };
-        let mut src = resolve_scope(&cid, None);
+        let mut src = resolve_scope(cid, None);
         if let Some(obj) = src.as_object_mut() {
             obj.insert("turnId".to_owned(), Value::String(turn_id.clone()));
             obj.insert("ordinal".to_owned(), Value::from(ordinal));
@@ -455,7 +453,7 @@ pub(super) async fn handle_attention_read(
             "responseType": pq.response_type,
             "options": pq.options,
             "defaultText": "",
-            "recommendation": pq.recommendation.unwrap_or_default(),
+            "recommendation": pq.recommendation.clone().unwrap_or_default(),
             "createdAt": 0,
             "source": src,
             "actions": actions,
@@ -464,7 +462,7 @@ pub(super) async fn handle_attention_read(
     }
 
     // 2. Live `write_approval` gates from running Turns.
-    for row in live_gates.write_approvals {
+    for row in &extra.live_gates_write_approvals {
         let cid = row["conversationId"].as_str().unwrap_or("");
         let approval_id = row["approvalId"].as_str().unwrap_or("");
         if cid.is_empty() || approval_id.is_empty() {
@@ -499,7 +497,7 @@ pub(super) async fn handle_attention_read(
     }
 
     // 3. Live `stdin_request` gates from running Turns.
-    for row in live_gates.stdin_requests {
+    for row in &extra.live_gates_stdin_requests {
         let cid = row["conversationId"].as_str().unwrap_or("");
         let stdin_id = row["stdinId"].as_str().unwrap_or("");
         if cid.is_empty() || stdin_id.is_empty() {
@@ -985,24 +983,21 @@ pub(super) async fn handle_attention_read(
     }
 
     // 6. Live DAG redline decisions across bound projects.
-    for (project_path, snap_res) in redline_snapshots {
-        let Ok(snapshot) = snap_res else {
-            continue;
-        };
+    for (project_path, snapshot) in &extra.redline_snapshots {
         let coord_id = conv_by_project
-            .get(&project_path)
+            .get(project_path)
             .cloned()
             .unwrap_or_default();
         let base_src = if !coord_id.is_empty() {
-            resolve_scope(&coord_id, Some(&project_path))
+            resolve_scope(&coord_id, Some(project_path))
         } else {
             json!({
                 "scope": "project",
-                "scopeLabel": path_basename(&project_path),
+                "scopeLabel": path_basename(project_path),
                 "projectPath": project_path,
             })
         };
-        for card in live_redline_decisions(&snapshot, now_ms) {
+        for card in live_redline_decisions(snapshot, now_ms) {
             if !coord_id.is_empty() {
                 blocking_gate_convs.insert(coord_id.clone());
             }
@@ -1083,7 +1078,7 @@ pub(super) async fn handle_attention_read(
     }
 
     // 8. Pending channel outbox drafts (`channels.v1`, `state == "draft"`).
-    for row in outbox_res.unwrap_or_default() {
+    for row in outbox_rows {
         let Some(val) = row.get("value").and_then(Value::as_object) else {
             continue;
         };
@@ -1256,7 +1251,7 @@ pub(super) async fn handle_attention_read(
     let mut merge_failed_by_coord: HashSet<String> = HashSet::new();
     let mut seen_assignment_ids: HashSet<String> = HashSet::new();
 
-    for row in worker_assignments_res.unwrap_or_default() {
+    for row in shared.worker_rows.as_deref().unwrap_or(&[]) {
         let Some(val) = row.get("value").and_then(Value::as_object) else {
             continue;
         };
@@ -1377,7 +1372,7 @@ pub(super) async fn handle_attention_read(
     });
 
     let mut ops_leads: Vec<Value> = Vec::with_capacity(available_bindings.len());
-    for binding in &available_bindings {
+    for binding in available_bindings {
         let cid = &binding.conversation_id;
         let project_path = &binding.project_path;
         let (bkind, role) = if *project_path == home {
@@ -1524,7 +1519,7 @@ pub(super) async fn handle_attention_read(
     });
 
     let mut backlog_conv_ids: BTreeSet<String> = BTreeSet::new();
-    for (cid, rows) in &queues_by_conv {
+    for (cid, rows) in queues_by_conv {
         if rows
             .iter()
             .any(|r| r.get("kind").and_then(Value::as_str) != Some("autopilot"))

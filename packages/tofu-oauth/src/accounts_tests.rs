@@ -432,7 +432,7 @@ fn revoked_zero_expire_or_invalidated_tokens_not_projected_connected_and_remove_
         );
     }
 
-    // Removing the default OAuth account emits cleanup_references and promotes sibling.
+    // Removing the default OAuth account emits cleanup_references and leaves no silent default.
     let rows = vec![
         json!({
             "provider": "codex",
@@ -471,7 +471,7 @@ fn revoked_zero_expire_or_invalidated_tokens_not_projected_connected_and_remove_
     let rem_rows = removed["rows"].as_array().unwrap();
     assert_eq!(rem_rows.len(), 1);
     assert_eq!(rem_rows[0]["account_id"], "oa_2");
-    assert_eq!(rem_rows[0]["is_default"], true);
+    assert_eq!(rem_rows[0]["is_default"], false);
 }
 
 #[test]

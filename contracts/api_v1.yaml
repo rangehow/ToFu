@@ -98971,6 +98971,31 @@ components:
       - actor
       - roundNumber
       type: object
+    ConversationSyncV3_ConversationSessionBoundaryMeta:
+      additionalProperties: false
+      properties:
+        archivedTurnCount:
+          minimum: 0
+          type: integer
+        boundaryTurnId:
+          type: string
+        epoch:
+          minimum: 1
+          type: integer
+        floorOrdinal:
+          minimum: 0
+          type: integer
+        mode:
+          enum:
+          - handoff
+          - blank
+          type: string
+      required:
+      - epoch
+      - floorOrdinal
+      - archivedTurnCount
+      - mode
+      type: object
     ConversationSyncV3_ConversationStreamClosed:
       additionalProperties: false
       description: One multiplexed stream stopped. status is the HTTP status its own connection would have answered (204 superseded or ended, 400 invalid cursor, 404, storage 503, 500); code is the stop reason.
@@ -99042,6 +99067,8 @@ components:
           $ref: '#/components/schemas/ConversationSyncV3_ThreadScope'
         serverBootId:
           type: string
+        sessionBoundary:
+          $ref: '#/components/schemas/ConversationSyncV3_ConversationSessionBoundaryMeta'
         settings:
           $ref: '#/components/schemas/ConversationSyncV3_JsonObject'
         sharedToolDocuments:
@@ -101971,6 +101998,8 @@ components:
           items:
             $ref: '#/components/schemas/ConversationSyncV3_TurnContentSegment'
           type: array
+        sessionBoundary:
+          $ref: '#/components/schemas/ConversationSyncV3_TurnSessionBoundary'
         thinking:
           type: string
         thinkingDepth:
@@ -102273,6 +102302,79 @@ components:
       - currentAttemptId
       - settlement
       - updatedAt
+      type: object
+    ConversationSyncV3_TurnSessionBoundary:
+      additionalProperties: false
+      properties:
+        archivedTurnCount:
+          minimum: 0
+          type: integer
+        blockId:
+          type: string
+        clearedAt:
+          minimum: 0
+          type: integer
+        epoch:
+          minimum: 1
+          type: integer
+        floorOrdinal:
+          minimum: 0
+          type: integer
+        handoff:
+          $ref: '#/components/schemas/ConversationSyncV3_TurnSessionBoundaryHandoff'
+        mode:
+          enum:
+          - handoff
+          - blank
+          type: string
+        summary:
+          type: string
+      required:
+      - blockId
+      - epoch
+      - mode
+      - clearedAt
+      - floorOrdinal
+      - archivedTurnCount
+      type: object
+    ConversationSyncV3_TurnSessionBoundaryHandoff:
+      additionalProperties: false
+      properties:
+        activeWorkers:
+          items:
+            $ref: '#/components/schemas/ConversationSyncV3_TurnSessionBoundaryItem'
+          type: array
+        deliverablesCount:
+          minimum: 0
+          type: integer
+        openQuestions:
+          items:
+            $ref: '#/components/schemas/ConversationSyncV3_TurnSessionBoundaryItem'
+          type: array
+        openTasks:
+          items:
+            $ref: '#/components/schemas/ConversationSyncV3_TurnSessionBoundaryItem'
+          type: array
+        recentIntent:
+          items:
+            type: string
+          type: array
+        stateBrief:
+          type: string
+      type: object
+    ConversationSyncV3_TurnSessionBoundaryItem:
+      additionalProperties: false
+      properties:
+        detail:
+          type: string
+        id:
+          type: string
+        status:
+          type: string
+        title:
+          type: string
+      required:
+      - title
       type: object
     ConversationSyncV3_TurnSettlement:
       additionalProperties: false

@@ -1785,7 +1785,7 @@ fn memory_tools_full_crud_merge_and_persistence_against_real_tofudb() {
         .unwrap();
     let items = listed.as_array().unwrap();
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0]["key"], merged_id);
+    assert_eq!(items[0]["key"], format!("{OWNER_ID}:{merged_id}"));
     assert!(items[0]["value"]["body"]
         .as_str()
         .unwrap()
@@ -1968,7 +1968,27 @@ fn schedule_tools_full_lifecycle_against_real_tofudb() {
         .with_storage(Arc::clone(&client), "conv-sched");
     let cancel = CancelToken::new();
 
-    // 1. Create scheduled task.
+    // 1. Default-safe fail-closed refusal for `command` when SCHEDULER_ALLOW_CODE_EXEC is off,
+    // followed by creating a `prompt` scheduled task.
+    let refused_cmd = port.run(
+        &ToolCall {
+            id: "s0".into(),
+            name: "schedule_create".into(),
+            arguments: json!({
+                "name": "Blocked Shell",
+                "schedule": "0 3 * * *",
+                "command": "echo blocked",
+                "task_type": "command"
+            })
+            .to_string(),
+        },
+        &cancel,
+    );
+    assert!(matches!(
+        refused_cmd,
+        ToolRun::Finished { is_error: true, ref output } if output.contains("SCHEDULER_ALLOW_CODE_EXEC")
+    ));
+
     let created: Value = match port.run(
         &ToolCall {
             id: "s1".into(),
@@ -1976,8 +1996,8 @@ fn schedule_tools_full_lifecycle_against_real_tofudb() {
             arguments: json!({
                 "name": "Nightly Health Check",
                 "schedule": "0 3 * * *",
-                "command": "echo healthy",
-                "task_type": "command",
+                "command": "Check nightly health",
+                "task_type": "prompt",
                 "description": "Checks nightly health"
             })
             .to_string(),
@@ -2346,9 +2366,7 @@ done
             let mem_args =
                 json!({"content": "Rust engine handles tools natively", "category": "fact"})
                     .to_string();
-            let sched_args =
-                json!({"name": "Sync", "schedule": "0 * * * *", "command": "echo sync"})
-                    .to_string();
+            let sched_args = json!({"name": "Sync", "schedule": "0 * * * *", "task_type": "prompt", "command": "Run sync check"}).to_string();
             let fetch_args = json!({"url": doc_url}).to_string();
             let chunks = [
                 format!(

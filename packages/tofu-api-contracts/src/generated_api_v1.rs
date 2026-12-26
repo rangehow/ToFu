@@ -18686,6 +18686,33 @@ pub enum ConversationSyncV3ConversationRoundEntryActor {
     VirtualUser,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationSyncV3ConversationSessionBoundaryMeta {
+    #[serde(rename = "archivedTurnCount")]
+    pub archived_turn_count: i64,
+    #[serde(
+        rename = "boundaryTurnId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub boundary_turn_id: Option<String>,
+    #[serde(rename = "epoch")]
+    pub epoch: i64,
+    #[serde(rename = "floorOrdinal")]
+    pub floor_ordinal: i64,
+    #[serde(rename = "mode")]
+    pub mode: ConversationSyncV3ConversationSessionBoundaryMetaMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ConversationSyncV3ConversationSessionBoundaryMetaMode {
+    #[serde(rename = "handoff")]
+    Handoff,
+    #[serde(rename = "blank")]
+    Blank,
+}
+
 /// One multiplexed stream stopped. status is the HTTP status its own connection would have answered (204 superseded or ended, 400 invalid cursor, 404, storage 503, 500); code is the stop reason.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18749,6 +18776,12 @@ pub struct ConversationSyncV3ConversationSyncSnapshot {
     pub scope: ConversationSyncV3ThreadScope,
     #[serde(rename = "serverBootId")]
     pub server_boot_id: String,
+    #[serde(
+        rename = "sessionBoundary",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session_boundary: Option<ConversationSyncV3ConversationSessionBoundaryMeta>,
     #[serde(rename = "settings")]
     pub settings: ConversationSyncV3JsonObject,
     /// Request-local content-addressed values removed from repeated tool round fields, including active Turns whose exact fields are restored before replay. Omitted unless segmentPayload=refs finds a repeated document large enough to amortize its reference.
@@ -22052,6 +22085,12 @@ pub struct ConversationSyncV3TurnProjection {
     pub route_snapshot: Option<ConversationSyncV3RouteSnapshot>,
     #[serde(rename = "segments", default, skip_serializing_if = "Option::is_none")]
     pub segments: Option<Vec<ConversationSyncV3TurnContentSegment>>,
+    #[serde(
+        rename = "sessionBoundary",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session_boundary: Option<ConversationSyncV3TurnSessionBoundary>,
     #[serde(rename = "thinking", default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
     #[serde(
@@ -22382,6 +22421,85 @@ pub struct ConversationSyncV3TurnRuntimeStateChange {
     pub turn_id: String,
     #[serde(rename = "updatedAt")]
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationSyncV3TurnSessionBoundary {
+    #[serde(rename = "archivedTurnCount")]
+    pub archived_turn_count: i64,
+    #[serde(rename = "blockId")]
+    pub block_id: String,
+    #[serde(rename = "clearedAt")]
+    pub cleared_at: i64,
+    #[serde(rename = "epoch")]
+    pub epoch: i64,
+    #[serde(rename = "floorOrdinal")]
+    pub floor_ordinal: i64,
+    #[serde(rename = "handoff", default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<ConversationSyncV3TurnSessionBoundaryHandoff>,
+    #[serde(rename = "mode")]
+    pub mode: ConversationSyncV3TurnSessionBoundaryMode,
+    #[serde(rename = "summary", default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ConversationSyncV3TurnSessionBoundaryMode {
+    #[serde(rename = "handoff")]
+    Handoff,
+    #[serde(rename = "blank")]
+    Blank,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationSyncV3TurnSessionBoundaryHandoff {
+    #[serde(
+        rename = "activeWorkers",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub active_workers: Option<Vec<ConversationSyncV3TurnSessionBoundaryItem>>,
+    #[serde(
+        rename = "deliverablesCount",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub deliverables_count: Option<i64>,
+    #[serde(
+        rename = "openQuestions",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub open_questions: Option<Vec<ConversationSyncV3TurnSessionBoundaryItem>>,
+    #[serde(rename = "openTasks", default, skip_serializing_if = "Option::is_none")]
+    pub open_tasks: Option<Vec<ConversationSyncV3TurnSessionBoundaryItem>>,
+    #[serde(
+        rename = "recentIntent",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub recent_intent: Option<Vec<String>>,
+    #[serde(
+        rename = "stateBrief",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub state_brief: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationSyncV3TurnSessionBoundaryItem {
+    #[serde(rename = "detail", default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(rename = "id", default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "status", default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(rename = "title")]
+    pub title: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -2103,10 +2103,11 @@ async fn resource_manifest_poll_checks_binding_and_preserves_directed_evidence()
     let response: Value =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(response["protocol_version"], 3);
-    assert_eq!(response.as_object().unwrap().len(), 4);
+    assert_eq!(response.as_object().unwrap().len(), 5);
     assert!(response["server_time"].as_f64().unwrap() >= now);
     assert_eq!(response["commands"], json!([]));
     assert_eq!(response["manifest_resync_required"], false);
+    assert_eq!(response["ws_path"], "/api/desktop/ws");
     frame.as_object_mut().unwrap().remove("manifest");
     frame["manifest_delta"] = json!({
         "schema": "tofu.node-manifest-delta/v1", "node_id": "gpu-01", "boot_id": "boot-1",

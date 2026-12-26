@@ -364,6 +364,7 @@
                             "blockId": "text:attempt-att-execute-json-batch-1:llm-0",
                             "deliverable": false,
                             "llmRound": 0,
+                            "modelText": "Running a batched workspace check and update.",
                             "attemptId": "att-execute-json-batch-1",
                             "taskId": "golden-task:att-execute-json-batch-1"
                           },
@@ -712,7 +713,7 @@
                     "phase": "tool_exec",
                     "tools": [
                       "execute",
-                      "read_file"
+                      "grep_search"
                     ]
                   },
                   "projectionPatch": {
@@ -727,12 +728,12 @@
                         ],
                         "value": [
                           {
-                            "roundNum": 8700000,
+                            "roundNum": 8700001,
                             "llmRound": 0,
-                            "toolCallId": "batch-read-1",
-                            "toolName": "read_file",
-                            "query": "Read alpha.txt",
-                            "toolArgs": "{\"path\":\"alpha.txt\"}",
+                            "toolCallId": "batch-grep-1",
+                            "toolName": "grep_search",
+                            "query": "Search /GOLDEN_MARKER/",
+                            "toolArgs": "{\"query\":\"GOLDEN_MARKER\"}",
                             "tStart": 1700000000000,
                             "attentionKind": "routine",
                             "source": "execute_calls",
@@ -751,16 +752,16 @@
                         ],
                         "value": {
                           "type": "tool_use",
-                          "blockId": "tool:batch-read-1",
-                          "id": "batch-read-1",
-                          "name": "read_file",
-                          "input": "{\"path\":\"alpha.txt\"}",
+                          "blockId": "tool:batch-grep-1",
+                          "id": "batch-grep-1",
+                          "name": "grep_search",
+                          "input": "{\"query\":\"GOLDEN_MARKER\"}",
                           "llmRound": 0,
                           "result": {
                             "content": null,
                             "status": "searching"
                           },
-                          "roundNum": 8700000,
+                          "roundNum": 8700001,
                           "attemptId": "att-execute-json-batch-1",
                           "taskId": "golden-task:att-execute-json-batch-1"
                         }
@@ -814,8 +815,8 @@
                     "phase": "tool_exec",
                     "tools": [
                       "execute",
-                      "read_file",
-                      "grep_search"
+                      "grep_search",
+                      "read_file"
                     ]
                   },
                   "projectionPatch": {
@@ -830,12 +831,12 @@
                         ],
                         "value": [
                           {
-                            "roundNum": 8700001,
+                            "roundNum": 8700000,
                             "llmRound": 0,
-                            "toolCallId": "batch-grep-1",
-                            "toolName": "grep_search",
-                            "query": "Search /GOLDEN_MARKER/",
-                            "toolArgs": "{\"query\":\"GOLDEN_MARKER\"}",
+                            "toolCallId": "batch-read-1",
+                            "toolName": "read_file",
+                            "query": "Read alpha.txt",
+                            "toolArgs": "{\"path\":\"alpha.txt\"}",
                             "tStart": 1700000000000,
                             "attentionKind": "routine",
                             "source": "execute_calls",
@@ -854,16 +855,16 @@
                         ],
                         "value": {
                           "type": "tool_use",
-                          "blockId": "tool:batch-grep-1",
-                          "id": "batch-grep-1",
-                          "name": "grep_search",
-                          "input": "{\"query\":\"GOLDEN_MARKER\"}",
+                          "blockId": "tool:batch-read-1",
+                          "id": "batch-read-1",
+                          "name": "read_file",
+                          "input": "{\"path\":\"alpha.txt\"}",
                           "llmRound": 0,
                           "result": {
                             "content": null,
                             "status": "searching"
                           },
-                          "roundNum": 8700001,
+                          "roundNum": 8700000,
                           "attemptId": "att-execute-json-batch-1",
                           "taskId": "golden-task:att-execute-json-batch-1"
                         }
@@ -917,7 +918,7 @@
                     "phase": "tool_exec",
                     "tools": [
                       "execute",
-                      "read_file"
+                      "grep_search"
                     ]
                   },
                   "projectionPatch": {
@@ -932,7 +933,7 @@
                           3,
                           "toolContent"
                         ],
-                        "value": "alpha.txt:2:line 2: GOLDEN_MARKER value=42"
+                        "value": "   1\tline 1: setup\n   2\tline 2: GOLDEN_MARKER value=42\n[Showing lines 1-2 of 2]"
                       },
                       {
                         "op": "set",
@@ -969,16 +970,16 @@
                         ],
                         "value": {
                           "type": "tool_use",
-                          "blockId": "tool:batch-grep-1",
-                          "id": "batch-grep-1",
-                          "name": "grep_search",
-                          "input": "{\"query\":\"GOLDEN_MARKER\"}",
+                          "blockId": "tool:batch-read-1",
+                          "id": "batch-read-1",
+                          "name": "read_file",
+                          "input": "{\"path\":\"alpha.txt\"}",
                           "llmRound": 0,
                           "result": {
-                            "content": "alpha.txt:2:line 2: GOLDEN_MARKER value=42",
+                            "content": "   1\tline 1: setup\n   2\tline 2: GOLDEN_MARKER value=42\n[Showing lines 1-2 of 2]",
                             "status": "done"
                           },
-                          "roundNum": 8700001,
+                          "roundNum": 8700000,
                           "attemptId": "att-execute-json-batch-1",
                           "taskId": "golden-task:att-execute-json-batch-1"
                         }
@@ -1031,7 +1032,7 @@
                           2,
                           "toolContent"
                         ],
-                        "value": "   1\tline 1: setup\n   2\tline 2: GOLDEN_MARKER value=42\n[Showing lines 1-2 of 2]"
+                        "value": "alpha.txt:2:line 2: GOLDEN_MARKER value=42"
                       },
                       {
                         "op": "set",
@@ -1068,16 +1069,16 @@
                         ],
                         "value": {
                           "type": "tool_use",
-                          "blockId": "tool:batch-read-1",
-                          "id": "batch-read-1",
-                          "name": "read_file",
-                          "input": "{\"path\":\"alpha.txt\"}",
+                          "blockId": "tool:batch-grep-1",
+                          "id": "batch-grep-1",
+                          "name": "grep_search",
+                          "input": "{\"query\":\"GOLDEN_MARKER\"}",
                           "llmRound": 0,
                           "result": {
-                            "content": "   1\tline 1: setup\n   2\tline 2: GOLDEN_MARKER value=42\n[Showing lines 1-2 of 2]",
+                            "content": "alpha.txt:2:line 2: GOLDEN_MARKER value=42",
                             "status": "done"
                           },
-                          "roundNum": 8700000,
+                          "roundNum": 8700001,
                           "attemptId": "att-execute-json-batch-1",
                           "taskId": "golden-task:att-execute-json-batch-1"
                         }
@@ -2249,12 +2250,12 @@
                               "parent": "round-1",
                               "depth": 2,
                               "kind": "tool",
-                              "name": "read_file",
+                              "name": "grep_search",
                               "tStart": 1700000000000,
                               "tEnd": 1700000000000,
                               "status": "done",
                               "attrs": {
-                                "query": "Read alpha.txt"
+                                "query": "Search /GOLDEN_MARKER/"
                               }
                             },
                             {
@@ -2262,12 +2263,12 @@
                               "parent": "round-1",
                               "depth": 2,
                               "kind": "tool",
-                              "name": "grep_search",
+                              "name": "read_file",
                               "tStart": 1700000000000,
                               "tEnd": 1700000000000,
                               "status": "done",
                               "attrs": {
-                                "query": "Search /GOLDEN_MARKER/"
+                                "query": "Read alpha.txt"
                               }
                             },
                             {
@@ -2672,24 +2673,6 @@
                   "isError": false
                 },
                 {
-                  "roundNum": 8700000,
-                  "llmRound": 0,
-                  "toolCallId": "batch-read-1",
-                  "toolName": "read_file",
-                  "query": "Read alpha.txt",
-                  "toolArgs": "{\"path\":\"alpha.txt\"}",
-                  "tStart": 1700000000000,
-                  "attentionKind": "routine",
-                  "source": "execute_calls",
-                  "parentToolCallId": "call-exec-readonly",
-                  "taskId": "golden-task:att-execute-json-batch-1",
-                  "attemptId": "att-execute-json-batch-1",
-                  "status": "done",
-                  "toolContent": "   1\tline 1: setup\n   2\tline 2: GOLDEN_MARKER value=42\n[Showing lines 1-2 of 2]",
-                  "tEnd": 1700000000000,
-                  "isError": false
-                },
-                {
                   "roundNum": 8700001,
                   "llmRound": 0,
                   "toolCallId": "batch-grep-1",
@@ -2704,6 +2687,24 @@
                   "attemptId": "att-execute-json-batch-1",
                   "status": "done",
                   "toolContent": "alpha.txt:2:line 2: GOLDEN_MARKER value=42",
+                  "tEnd": 1700000000000,
+                  "isError": false
+                },
+                {
+                  "roundNum": 8700000,
+                  "llmRound": 0,
+                  "toolCallId": "batch-read-1",
+                  "toolName": "read_file",
+                  "query": "Read alpha.txt",
+                  "toolArgs": "{\"path\":\"alpha.txt\"}",
+                  "tStart": 1700000000000,
+                  "attentionKind": "routine",
+                  "source": "execute_calls",
+                  "parentToolCallId": "call-exec-readonly",
+                  "taskId": "golden-task:att-execute-json-batch-1",
+                  "attemptId": "att-execute-json-batch-1",
+                  "status": "done",
+                  "toolContent": "   1\tline 1: setup\n   2\tline 2: GOLDEN_MARKER value=42\n[Showing lines 1-2 of 2]",
                   "tEnd": 1700000000000,
                   "isError": false
                 },
@@ -2780,6 +2781,7 @@
                   "blockId": "text:attempt-att-execute-json-batch-1:llm-0",
                   "deliverable": false,
                   "llmRound": 0,
+                  "modelText": "Running a batched workspace check and update.",
                   "attemptId": "att-execute-json-batch-1",
                   "taskId": "golden-task:att-execute-json-batch-1"
                 },
@@ -2811,19 +2813,6 @@
                 },
                 {
                   "type": "tool_use",
-                  "blockId": "tool:batch-read-1",
-                  "id": "batch-read-1",
-                  "name": "read_file",
-                  "taskId": "golden-task:att-execute-json-batch-1",
-                  "llmRound": 0,
-                  "result": {
-                    "status": "done"
-                  },
-                  "roundNum": 8700000,
-                  "attemptId": "att-execute-json-batch-1"
-                },
-                {
-                  "type": "tool_use",
                   "blockId": "tool:batch-grep-1",
                   "id": "batch-grep-1",
                   "name": "grep_search",
@@ -2833,6 +2822,19 @@
                     "status": "done"
                   },
                   "roundNum": 8700001,
+                  "attemptId": "att-execute-json-batch-1"
+                },
+                {
+                  "type": "tool_use",
+                  "blockId": "tool:batch-read-1",
+                  "id": "batch-read-1",
+                  "name": "read_file",
+                  "taskId": "golden-task:att-execute-json-batch-1",
+                  "llmRound": 0,
+                  "result": {
+                    "status": "done"
+                  },
+                  "roundNum": 8700000,
                   "attemptId": "att-execute-json-batch-1"
                 },
                 {
@@ -3007,24 +3009,6 @@
                 "isError": false
               },
               {
-                "roundNum": 8700000,
-                "llmRound": 0,
-                "toolCallId": "batch-read-1",
-                "toolName": "read_file",
-                "query": "Read alpha.txt",
-                "toolArgs": "{\"path\":\"alpha.txt\"}",
-                "tStart": 1700000000000,
-                "attentionKind": "routine",
-                "source": "execute_calls",
-                "parentToolCallId": "call-exec-readonly",
-                "taskId": "golden-task:att-execute-json-batch-1",
-                "attemptId": "att-execute-json-batch-1",
-                "status": "done",
-                "toolContent": "   1\tline 1: setup\n   2\tline 2: GOLDEN_MARKER value=42\n[Showing lines 1-2 of 2]",
-                "tEnd": 1700000000000,
-                "isError": false
-              },
-              {
                 "roundNum": 8700001,
                 "llmRound": 0,
                 "toolCallId": "batch-grep-1",
@@ -3039,6 +3023,24 @@
                 "attemptId": "att-execute-json-batch-1",
                 "status": "done",
                 "toolContent": "alpha.txt:2:line 2: GOLDEN_MARKER value=42",
+                "tEnd": 1700000000000,
+                "isError": false
+              },
+              {
+                "roundNum": 8700000,
+                "llmRound": 0,
+                "toolCallId": "batch-read-1",
+                "toolName": "read_file",
+                "query": "Read alpha.txt",
+                "toolArgs": "{\"path\":\"alpha.txt\"}",
+                "tStart": 1700000000000,
+                "attentionKind": "routine",
+                "source": "execute_calls",
+                "parentToolCallId": "call-exec-readonly",
+                "taskId": "golden-task:att-execute-json-batch-1",
+                "attemptId": "att-execute-json-batch-1",
+                "status": "done",
+                "toolContent": "   1\tline 1: setup\n   2\tline 2: GOLDEN_MARKER value=42\n[Showing lines 1-2 of 2]",
                 "tEnd": 1700000000000,
                 "isError": false
               },
@@ -3236,12 +3238,12 @@
                   "parent": "round-1",
                   "depth": 2,
                   "kind": "tool",
-                  "name": "read_file",
+                  "name": "grep_search",
                   "tStart": 1700000000000,
                   "tEnd": 1700000000000,
                   "status": "done",
                   "attrs": {
-                    "query": "Read alpha.txt"
+                    "query": "Search /GOLDEN_MARKER/"
                   }
                 },
                 {
@@ -3249,12 +3251,12 @@
                   "parent": "round-1",
                   "depth": 2,
                   "kind": "tool",
-                  "name": "grep_search",
+                  "name": "read_file",
                   "tStart": 1700000000000,
                   "tEnd": 1700000000000,
                   "status": "done",
                   "attrs": {
-                    "query": "Search /GOLDEN_MARKER/"
+                    "query": "Read alpha.txt"
                   }
                 },
                 {
@@ -3376,6 +3378,7 @@
                 "blockId": "text:attempt-att-execute-json-batch-1:llm-0",
                 "deliverable": false,
                 "llmRound": 0,
+                "modelText": "Running a batched workspace check and update.",
                 "attemptId": "att-execute-json-batch-1",
                 "taskId": "golden-task:att-execute-json-batch-1"
               },
@@ -3407,19 +3410,6 @@
               },
               {
                 "type": "tool_use",
-                "blockId": "tool:batch-read-1",
-                "id": "batch-read-1",
-                "name": "read_file",
-                "taskId": "golden-task:att-execute-json-batch-1",
-                "llmRound": 0,
-                "result": {
-                  "status": "done"
-                },
-                "roundNum": 8700000,
-                "attemptId": "att-execute-json-batch-1"
-              },
-              {
-                "type": "tool_use",
                 "blockId": "tool:batch-grep-1",
                 "id": "batch-grep-1",
                 "name": "grep_search",
@@ -3429,6 +3419,19 @@
                   "status": "done"
                 },
                 "roundNum": 8700001,
+                "attemptId": "att-execute-json-batch-1"
+              },
+              {
+                "type": "tool_use",
+                "blockId": "tool:batch-read-1",
+                "id": "batch-read-1",
+                "name": "read_file",
+                "taskId": "golden-task:att-execute-json-batch-1",
+                "llmRound": 0,
+                "result": {
+                  "status": "done"
+                },
+                "roundNum": 8700000,
                 "attemptId": "att-execute-json-batch-1"
               },
               {
@@ -8257,6 +8260,7 @@
                             "blockId": "text:attempt-att-direct-readonly-1:llm-0",
                             "deliverable": false,
                             "llmRound": 0,
+                            "modelText": "Checking local files, tool catalog, and spec page.",
                             "attemptId": "att-direct-readonly-1",
                             "taskId": "golden-task:att-direct-readonly-1"
                           },
@@ -10348,6 +10352,7 @@
                   "blockId": "text:attempt-att-direct-readonly-1:llm-0",
                   "deliverable": false,
                   "llmRound": 0,
+                  "modelText": "Checking local files, tool catalog, and spec page.",
                   "attemptId": "att-direct-readonly-1",
                   "taskId": "golden-task:att-direct-readonly-1"
                 },
@@ -10988,6 +10993,7 @@
                 "blockId": "text:attempt-att-direct-readonly-1:llm-0",
                 "deliverable": false,
                 "llmRound": 0,
+                "modelText": "Checking local files, tool catalog, and spec page.",
                 "attemptId": "att-direct-readonly-1",
                 "taskId": "golden-task:att-direct-readonly-1"
               },
@@ -11410,6 +11416,7 @@
                             "blockId": "text:attempt-att-direct-mutating-1:llm-0",
                             "deliverable": false,
                             "llmRound": 0,
+                            "modelText": "Running shell check and updating config.txt.",
                             "attemptId": "att-direct-mutating-1",
                             "taskId": "golden-task:att-direct-mutating-1"
                           },
@@ -13995,6 +14002,7 @@
                   "blockId": "text:attempt-att-direct-mutating-1:llm-0",
                   "deliverable": false,
                   "llmRound": 0,
+                  "modelText": "Running shell check and updating config.txt.",
                   "attemptId": "att-direct-mutating-1",
                   "taskId": "golden-task:att-direct-mutating-1"
                 },
@@ -14649,6 +14657,7 @@
                 "blockId": "text:attempt-att-direct-mutating-1:llm-0",
                 "deliverable": false,
                 "llmRound": 0,
+                "modelText": "Running shell check and updating config.txt.",
                 "attemptId": "att-direct-mutating-1",
                 "taskId": "golden-task:att-direct-mutating-1"
               },
@@ -15067,6 +15076,7 @@
                             "blockId": "text:attempt-att-multi-round-parity-1:llm-0",
                             "deliverable": false,
                             "llmRound": 0,
+                            "modelText": "Checking workspace...",
                             "attemptId": "att-multi-round-parity-1",
                             "taskId": "golden-task:att-multi-round-parity-1"
                           },
@@ -15984,6 +15994,7 @@
                   "blockId": "text:attempt-att-multi-round-parity-1:llm-0",
                   "deliverable": false,
                   "llmRound": 0,
+                  "modelText": "Checking workspace...",
                   "attemptId": "att-multi-round-parity-1",
                   "taskId": "golden-task:att-multi-round-parity-1"
                 },
@@ -16362,6 +16373,7 @@
                 "blockId": "text:attempt-att-multi-round-parity-1:llm-0",
                 "deliverable": false,
                 "llmRound": 0,
+                "modelText": "Checking workspace...",
                 "attemptId": "att-multi-round-parity-1",
                 "taskId": "golden-task:att-multi-round-parity-1"
               },
@@ -16578,6 +16590,7 @@
                   "blockId": "text:attempt-att-multi-round-parity-1:llm-0",
                   "deliverable": false,
                   "llmRound": 0,
+                  "modelText": "Checking workspace...",
                   "taskId": "golden-task:att-multi-round-parity-1",
                   "text": "Checking workspace...",
                   "type": "text"
@@ -16977,6 +16990,7 @@
                 "blockId": "text:attempt-att-multi-round-parity-1:llm-0",
                 "deliverable": false,
                 "llmRound": 0,
+                "modelText": "Checking workspace...",
                 "taskId": "golden-task:att-multi-round-parity-1",
                 "text": "Checking workspace...",
                 "type": "text"
@@ -20063,6 +20077,7 @@
                             "blockId": "text:attempt-att-telemetry-usage-1:llm-0",
                             "deliverable": false,
                             "llmRound": 0,
+                            "modelText": "Reading `metrics.txt` (`x^2 + y^2`).",
                             "attemptId": "att-telemetry-usage-1",
                             "taskId": "golden-task:att-telemetry-usage-1"
                           },
@@ -21822,6 +21837,7 @@
                   "blockId": "text:attempt-att-telemetry-usage-1:llm-0",
                   "deliverable": false,
                   "llmRound": 0,
+                  "modelText": "Reading `metrics.txt` (`x^2 + y^2`).",
                   "attemptId": "att-telemetry-usage-1",
                   "taskId": "golden-task:att-telemetry-usage-1"
                 },
@@ -22344,6 +22360,7 @@
                 "blockId": "text:attempt-att-telemetry-usage-1:llm-0",
                 "deliverable": false,
                 "llmRound": 0,
+                "modelText": "Reading `metrics.txt` (`x^2 + y^2`).",
                 "attemptId": "att-telemetry-usage-1",
                 "taskId": "golden-task:att-telemetry-usage-1"
               },

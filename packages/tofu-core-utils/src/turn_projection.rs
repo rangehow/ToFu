@@ -46,7 +46,6 @@ const PROJECTION_IDENTITY_KEYS: &[&str] = &[
     "_commandPending",
     "branches",
 ];
-
 pub const PUBLIC_PROJECTION_FIELDS: &[&str] = &[
     "content",
     "thinking",
@@ -94,6 +93,7 @@ pub const PUBLIC_PROJECTION_FIELDS: &[&str] = &[
     "origin",
     "contextSnapshot",
     "compaction",
+    "sessionBoundary",
     "imageGeneration",
     "proposedPlan",
     "planExecution",
@@ -1183,13 +1183,13 @@ fn normalize_injection_lane(records: &Value, channel: &str) -> Value {
     }
     Value::Array(out)
 }
-
 fn normalize_sidecar_blocks(projection: &mut Map<String, Value>) -> HashSet<String> {
     let mut reserved = HashSet::new();
     for (field, fallback) in [
         ("origin", "origin"),
         ("contextSnapshot", "turn-context"),
         ("compaction", "compaction"),
+        ("sessionBoundary", "session-boundary"),
         ("imageGeneration", "image-generation"),
         ("proposedPlan", "proposed-plan"),
         ("planExecution", "plan-execution"),

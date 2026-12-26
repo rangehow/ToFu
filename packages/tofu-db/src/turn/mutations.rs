@@ -48,13 +48,12 @@ use super::keys_and_indexes::{
     read_lane_state, recovery_index_key, remove_directory_entry_indexes,
     scan_conversation_identity_namespace, serialize_document_with_raw_projection,
     set_lane_live_attempt, store_changed_lane_turn, store_delete_sync_event,
-    store_projection_sync_event, store_sync_event, store_sync_retention_indexes,
-    store_turn_upsert_sync_event, terminal_attempt_settled_at, tombstone_age_index_key,
-    tombstone_index_key, turn_key, turn_logical_key, updated_index_key, AttemptEventAppend,
-    AttemptLocator, CloneTurnSummary, CreatePairResponse, DeleteTurnRow, LaneState,
-    QueueResumeResponse, DOCUMENT_IDENTITY, INDEX_PAGE_ROWS, MAX_CLONE_ROWS,
-    MAX_DELETE_BRANCH_LANES, MAX_DELETE_ROWS, MAX_TOMBSTONE_PRUNE_ROWS, SYNC_DOCUMENT_IDENTITY,
-    TOMBSTONE_RETENTION_MS,
+    store_projection_sync_event, store_sync_retention_indexes, store_turn_upsert_sync_event,
+    terminal_attempt_settled_at, tombstone_age_index_key, tombstone_index_key, turn_key,
+    turn_logical_key, updated_index_key, AttemptEventAppend, AttemptLocator, CloneTurnSummary,
+    CreatePairResponse, DeleteTurnRow, LaneState, QueueResumeResponse, DOCUMENT_IDENTITY,
+    INDEX_PAGE_ROWS, MAX_CLONE_ROWS, MAX_DELETE_BRANCH_LANES, MAX_DELETE_ROWS,
+    MAX_TOMBSTONE_PRUNE_ROWS, SYNC_DOCUMENT_IDENTITY, TOMBSTONE_RETENTION_MS,
 };
 use super::projection::{
     encode_response, fold_projection_initiator, materialize_projection_head, materialize_turn,
@@ -1036,7 +1035,7 @@ pub(crate) fn append_settled_with_config(
         _ => return Err(invalid_data("public turn is not an object")),
     };
     let turn_bytes = serialize_document_with_raw_projection(&turn_map, projection_bytes)?;
-    store_sync_event(
+    super::compaction::record_settled_turn_sync(
         database,
         transaction,
         request,

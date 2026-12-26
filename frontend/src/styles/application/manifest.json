@@ -856,6 +856,11 @@
       "path": "14-selection-popup.css",
       "responsibility": "Selection actions and composer quote previews",
       "featureEntry": "frontend/src/selection-popup.ts"
+    },
+    {
+      "path": "43-session-clear.css",
+      "responsibility": "Session boundary divider block and non-destructive Clear Chat modal",
+      "featureEntry": "frontend/src/features/session-clear-modal.ts"
     }
   ]
 }

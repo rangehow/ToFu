@@ -1702,4 +1702,81 @@ fn turn_compact_and_turn_delete_reset_context_ledger_frame_zero_atomically() {
         !after_delete.to_string().contains("stale-pre-delete-span"),
         "turn.delete must atomically reset context ledger frame 0: {after_delete}"
     );
+
+    // 3. Seed context ledger frame 0 again, then append a `session_boundary` Turn on `main`.
+    seed_ledger(&mut database, "stale-pre-session-clear-span");
+    let before_boundary = compile_ledger(&mut database);
+    assert!(before_boundary
+        .to_string()
+        .contains("stale-pre-session-clear-span"));
+
+    let boundary = execute(
+        &mut database,
+        &request(
+            "turn.append_settled",
+            11,
+            json!({
+                "conversation_id": "fault-compact-conversation",
+                "user_id": 11,
+                "command_id": "sb-reset-ledger-1",
+                "turn_id": "sb-reset-turn-1",
+                "actor": "assistant",
+                "kind": "session_boundary",
+                "status": "completed",
+                "lane_id": "main",
+                "run_id": "",
+                "projection": {
+                    "content": "",
+                    "segments": [],
+                    "sessionBoundary": {
+                        "blockId": "session-boundary",
+                        "epoch": 1,
+                        "mode": "handoff",
+                        "clearedAt": 2_200,
+                        "floorOrdinal": 1,
+                        "archivedTurnCount": 1
+                    }
+                },
+                "settlement": {
+                    "outcome": "completed",
+                    "cause": "session_clear",
+                    "resumeOptions": []
+                },
+                "created_at": 2_200
+            }),
+            Some("sb-reset-ledger-1"),
+        ),
+        2_200,
+    )
+    .unwrap();
+    assert_eq!(boundary["turn"]["kind"], json!("session_boundary"));
+    let after_boundary = compile_ledger(&mut database);
+    assert!(
+        !after_boundary
+            .to_string()
+            .contains("stale-pre-session-clear-span"),
+        "session_boundary turn.append_settled must atomically reset context ledger frame 0: {after_boundary}"
+    );
+
+    // Verify the emitted sync change asks connected SSE clients to re-anchor on a snapshot.
+    let changes = execute(
+        &mut database,
+        &request(
+            "turn.sync.changes",
+            11,
+            json!({
+                "conversation_id": "fault-compact-conversation",
+                "user_id": 11,
+                "after_sequence": 0,
+                "limit": 100
+            }),
+            None,
+        ),
+        2_250,
+    )
+    .unwrap();
+    let events = changes["events"].as_array().expect("sync events array");
+    let latest = events.last().expect("latest sync event");
+    assert_eq!(latest["type"], json!("conversation.activity"));
+    assert_eq!(latest["payload"]["requiresSnapshot"], json!(true));
 }

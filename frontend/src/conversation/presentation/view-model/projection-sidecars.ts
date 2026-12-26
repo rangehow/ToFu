@@ -260,6 +260,23 @@ export function addProjectionSidecarBlocks(
       summaryMarkdown: projection.content ?? '',
     });
   }
+  if (projection.sessionBoundary) {
+    blocks.push({
+      blockId: claimedBlockId(
+        turn.turnId,
+        projection.sessionBoundary.blockId || 'session-boundary',
+        'contract',
+        claims,
+        diagnostics,
+      ),
+      kind: 'session-boundary',
+      identitySource: 'contract',
+      source: projection.sessionBoundary,
+      value: projection.sessionBoundary,
+      turnId: turn.turnId,
+      ordinal: turn.ordinal,
+    });
+  }
   if (projection.imageGeneration) {
     blocks.unshift({
       blockId: claimedBlockId(

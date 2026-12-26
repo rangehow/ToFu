@@ -1042,6 +1042,9 @@ fn hydrate_turn_row(
     >,
     documents: &mut HashMap<(String, String), Option<String>>,
 ) -> Result<(Option<Message>, bool), String> {
+    if let Some(res) = super::session_boundary::try_hydrate(parent) {
+        return Ok(res);
+    }
     let actor = parent.get("actor").and_then(Value::as_str).unwrap_or("");
     let projection = parent["projection"].as_object();
     let content = projection
@@ -1187,13 +1190,8 @@ fn hydrate_turn_row(
     Ok((message, stop_at_fresh_boundary))
 }
 
-/// O(1) trailing-user hydration for ledger-backed turns: avoids O(N)
-/// `turn.context.read` pagination across hundreds/thousands of historical turns
-/// when the durable context ledger already holds the active history window
-/// (or on brand-new Turn 1 where `prefetched_parent` is ordinal 0).
-///
-/// Returns `Ok(None)` whenever a non-standard boundary (`plan_execution`,
-/// legacy `parentTurnId: null` at `ordinal > 0`, missing parent, or explicit
+/// O(1) trailing-user hydration for ledger-backed turns; returns `Ok(None)` when
+/// a boundary (`plan_execution`, `session_boundary`, legacy null parent, or
 /// `config.messages`) requires falling back to full [`load_initial_messages`].
 pub(super) fn load_trailing_user_messages_from_parent(
     client: &StorageV2Client,
@@ -1249,7 +1247,9 @@ pub(super) fn load_trailing_user_messages_from_parent(
             }
         };
         let actor = parent.get("actor").and_then(Value::as_str).unwrap_or("");
-        if actor == "human" && parent["kind"] == "plan_execution" {
+        if super::session_boundary::is_session_boundary_turn(&parent)
+            || (actor == "human" && parent["kind"] == "plan_execution")
+        {
             return Ok(None);
         }
         let (hydrated, stop_at_fresh_boundary) = hydrate_turn_row(

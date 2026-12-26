@@ -38,6 +38,7 @@ type PlanBlocksModule = typeof import('./renderers/plan-blocks');
 type CoordinatorReportModule = typeof import('./renderers/coordinator-report-block');
 type MachineBriefModule = typeof import('./renderers/machine-brief-block');
 type CompactionBlockModule = typeof import('./renderers/compaction-block');
+type SessionBoundaryBlockModule = typeof import('./renderers/session-boundary-block');
 type ChangeReceiptBlocksModule = typeof import('./renderers/change-receipt-blocks');
 
 function createLazyLoader<T>(load: () => Promise<T>) {
@@ -75,6 +76,7 @@ const planBlocksLoader = createLazyLoader<PlanBlocksModule>(() => import('./rend
 const coordinatorReportLoader = createLazyLoader<CoordinatorReportModule>(() => import('./renderers/coordinator-report-block'));
 const machineBriefLoader = createLazyLoader<MachineBriefModule>(() => import('./renderers/machine-brief-block'));
 const compactionBlockLoader = createLazyLoader<CompactionBlockModule>(() => import('./renderers/compaction-block'));
+const sessionBoundaryBlockLoader = createLazyLoader<SessionBoundaryBlockModule>(() => import('./renderers/session-boundary-block'));
 const changeReceiptBlocksLoader = createLazyLoader<ChangeReceiptBlocksModule>(() => import('./renderers/change-receipt-blocks'));
 
 export function createLazyClassicConversationRenderers(
@@ -197,6 +199,8 @@ export function createLazyClassicConversationRenderers(
         runLazy(node, contextBlocksLoader, (mod) => mod.renderContextBlock(node, block, ports));
       } else if (block.kind === 'compaction') {
         runLazy(node, compactionBlockLoader, (mod) => mod.renderCompactionBlock(node, block, ports));
+      } else if (block.kind === 'session-boundary') {
+        runLazy(node, sessionBoundaryBlockLoader, (mod) => mod.renderSessionBoundaryBlock(node, block, ports, context.lane));
       } else if (block.kind === 'rolled-back') {
         runLazy(node, changeReceiptBlocksLoader, (mod) => mod.renderRolledBackBlock(node, block, ports));
       } else if (block.kind === 'image-generation') {

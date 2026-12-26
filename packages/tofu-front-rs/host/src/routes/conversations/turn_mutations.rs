@@ -341,12 +341,22 @@ pub(super) async fn handle_update_turn_v3(
         super::helpers::canonical_reserved_execution_fields(),
         false,
     );
-    // Preserve server-authored `proposedPlan` and `planExecution` across client PATCHes.
+    // Preserve server-authored `proposedPlan`, `planExecution`, and `sessionBoundary` across client PATCHes.
     let preserved_plan = tofu_conversation_sync::command_policy::extract_preserved_plan_fields(
         cur_obj.get("projection"),
     );
     for (k, v) in preserved_plan {
         safe_proj.insert(k, v);
+    }
+    safe_proj.remove("sessionBoundary");
+    if let Some(sb) = cur_obj
+        .get("projection")
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("sessionBoundary"))
+    {
+        if sb.is_object() {
+            safe_proj.insert("sessionBoundary".to_owned(), sb.clone());
+        }
     }
     // Preserve server-committed `_userSteerInjects[].author` so client PATCHes
     // cannot forge or overwrite steer authorship.
@@ -531,6 +541,15 @@ pub(super) async fn handle_append_settled_turn_v3(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("ingested");
+    if kind == session_clear::SESSION_BOUNDARY_KIND {
+        return Some(native_error_response(
+            method,
+            StatusCode::BAD_REQUEST,
+            "session_boundary turns are server-authored via /clear-session",
+            Some("kind"),
+            request_id,
+        ));
+    }
     let lane_id = parsed
         .get("laneId")
         .and_then(Value::as_str)
@@ -573,11 +592,12 @@ pub(super) async fn handle_append_settled_turn_v3(
             ));
         }
     };
-    let safe_proj = tofu_conversation_sync::command_policy::without_client_plan_authority(
+    let mut safe_proj = tofu_conversation_sync::command_policy::without_client_plan_authority(
         raw_proj,
         super::helpers::canonical_reserved_execution_fields(),
         matches!(actor, "assistant" | "planner"),
     );
+    safe_proj.remove("sessionBoundary");
     let mut probe_turn = json!({
         "actor": actor,
         "status": status,

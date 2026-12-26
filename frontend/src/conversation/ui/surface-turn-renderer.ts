@@ -326,6 +326,7 @@ export function createSurfaceTurnRenderer(
     setStableData(turnNode, 'turnId', turn.turnId);
     setStableData(turnNode, 'turnStatus', turn.status);
     setStableData(turnNode, 'turnRole', turn.role);
+    setStableData(turnNode, 'turnKind', turn.kind);
     setStableData(turnNode, 'laneId', turn.laneId);
     design.turnShell(turnNode, turn);
 

@@ -158,6 +158,12 @@ export function renderDefaultBlock(
     node.appendChild(title);
     return;
   }
+  if (block.kind === 'session-boundary') {
+    const title = document.createElement('strong');
+    title.textContent = block.value.summary || `Fresh session · Epoch ${block.value.epoch}`;
+    node.appendChild(title);
+    return;
+  }
   if (block.kind === 'autopilot-run-notice') {
     node.textContent = `Autonomous mode ended: ${block.value.reason}`;
     return;

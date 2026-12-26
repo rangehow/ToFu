@@ -530,7 +530,57 @@
 .stg-mc-pareto-close:hover { background: var(--bg-hover, var(--bg-tertiary)); }
 .stg-mc-pareto-close svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
 .stg-mc-pareto-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.stg-mc-pareto-body { overflow: auto; padding: var(--space-4); }
+.stg-mc-pareto-body { min-width: 0; overflow: auto; padding: var(--space-4); }
+.stg-mc-pareto-scroll { overflow-x: auto; overscroll-behavior-x: contain; }
+.stg-mc-pareto-guide {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: var(--bg-tertiary);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.stg-mc-pareto-values { color: var(--accent); }
+.stg-mc-pareto-values[open] { flex-basis: 100%; min-width: 0; }
+.stg-mc-pareto-values table {
+  width: 100%;
+  border-collapse: collapse;
+  color: var(--text-primary);
+  text-align: start;
+}
+.stg-mc-pareto-values :is(th, td) {
+  padding-block: var(--space-1);
+  text-align: start;
+  border-bottom: 1px solid var(--border);
+}
+.stg-mc-pareto-values :is(th, td):not(:first-child) {
+  text-align: end;
+  padding-inline-start: var(--space-2);
+  white-space: nowrap;
+}
+.stg-mc-pareto-values th { color: var(--text-secondary); }
+.stg-mc-pareto-readout { color: var(--text-secondary); }
+.stg-mc-pareto-missing, .stg-mc-pareto-arena {
+  margin-top: var(--space-2);
+  font-size: var(--font-size-xs);
+  overflow-wrap: anywhere;
+}
+.stg-mc-pareto-missing p { color: var(--text-secondary); line-height: 1.6; }
+.stg-mc-pareto-arena { display: inline-block; color: var(--accent); }
+.stg-mc-pareto-depth {
+  stroke: var(--text-secondary);
+  stroke-dasharray: 4 4;
+  opacity: .45;
+  pointer-events: none;
+}
+.stg-mc-pareto-depth.is-active { stroke: var(--accent); stroke-width: 2; opacity: 1; }
+.stg-mc-score-ladder { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: baseline; }
+.stg-mc-score-ladder span { font-variant-numeric: tabular-nums; }
 .stg-mc-pareto-chart { display: block; width: 100%; min-width: 760px; height: auto; }
 .stg-mc-pareto-chart text { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .stg-mc-pareto-plot { fill: var(--bg-primary); stroke: var(--border); stroke-width: 1; }
@@ -539,7 +589,8 @@
 .stg-mc-pareto-tick { fill: var(--text-secondary); font-size: 10px; }
 .stg-mc-pareto-axis-label { fill: var(--text-primary); font-size: 11px; font-weight: 700; }
 .stg-mc-pareto-frontier { stroke: var(--error-text); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
-.stg-mc-pareto-point { cursor: default; outline: none; transition: opacity .12s ease; }
+.stg-mc-pareto-point { cursor: pointer; outline: none; transition: opacity .12s ease; }
+.stg-mc-pareto-point:focus-visible .stg-mc-pareto-hit { stroke: var(--accent); }
 .stg-mc-pareto-lane { fill: color-mix(in srgb, var(--text-primary) 4%, transparent); }
 .stg-mc-pareto-lane-divider { stroke: var(--border); stroke-width: 1; stroke-dasharray: 3 4; }
 .stg-mc-pareto-chart:has(.stg-mc-pareto-point:hover) .stg-mc-pareto-point:not(:hover):not(:focus),

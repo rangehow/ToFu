@@ -458,19 +458,21 @@ fn episode_seals_read_active_metadata_once_and_mirror_only_covered_spans() {
             .unwrap();
         let messages: Value = serde_json::from_slice(&mirror.messages_json).unwrap();
         let receipt: Value = serde_json::from_slice(&mirror.receipt_json).unwrap();
-        assert_eq!(messages.as_array().unwrap().len(), 2);
-        assert_eq!(messages[0]["content"], format!("Round {round}"));
+        assert_eq!(messages, json!([]));
+        assert!(mirror.tokens_before > 0);
+        assert_eq!(mirror.msgs_before, 2);
+        assert_eq!(mirror.msgs_after, 1);
         assert_eq!(receipt["covered_seq_range"], json!([start, end]));
         assert_eq!(receipt["itemCounts"]["foldedToolRounds"], 1);
+        assert_eq!(
+            store.span_bytes_read, 0,
+            "seal mirror never reads raw spans when L1 previews suffice"
+        );
         if round == 2 {
             let thread = receipt["ledgerEpisode"]["unresolvedThreads"][0]
                 .as_str()
                 .unwrap();
             assert!(thread.contains("error: round 2") && thread.contains("exit 101"));
-            assert_eq!(
-                store.span_bytes_read, 0,
-                "seal already has both L1 previews"
-            );
         }
     }
     assert_eq!(

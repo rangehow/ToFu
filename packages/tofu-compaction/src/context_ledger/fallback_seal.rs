@@ -64,16 +64,154 @@ fn scan_code_tokens(text: &str, touched: &mut BTreeSet<String>, anchors: &mut BT
     }
 }
 
+/// Runtime wrapper envelopes injected as non-meta user messages that should
+/// never crowd out real human intent in deterministic episode narratives.
+fn is_runtime_boilerplate_user_text(trimmed: &str) -> bool {
+    trimmed.starts_with("<disclosed_tools>")
+        || trimmed.starts_with("[Mid-reply context injection (nonhuman")
+        || trimmed.starts_with("<system_turn_context>")
+        || trimmed.starts_with("<archived_conversation_ledger>")
+        || trimmed.starts_with("<compaction_handoff>")
+        || trimmed.starts_with("<long_term_rules>")
+}
+
+/// Extract distinct tool names invoked via `tools.invoke("name", ...)`,
+/// `tools.call("name", ...)`, `tools.plan("name", ...)`, or
+/// `tools.result("name", ...)` inside a PTC JavaScript snippet.
+fn extract_ptc_code_tool_names(code: &str) -> Vec<String> {
+    const PREFIXES: &[&str] = &[
+        "tools.invoke(",
+        "tools.call(",
+        "tools.plan(",
+        "tools.result(",
+    ];
+    let mut found = Vec::new();
+    let bytes = code.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() && found.len() < 4 {
+        let rest = &code[idx..];
+        let matched_len = PREFIXES
+            .iter()
+            .find_map(|prefix| rest.starts_with(prefix).then_some(prefix.len()));
+        if let Some(prefix_len) = matched_len {
+            let after = rest[prefix_len..].trim_start();
+            let mut chars = after.chars();
+            if let Some(quote @ ('"' | '\'')) = chars.next() {
+                let tail = chars.as_str();
+                if let Some(end) = tail.find(quote) {
+                    let name = tail[..end].trim();
+                    if !name.is_empty()
+                        && name.len() <= 64
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                        && !found.iter().any(|existing| existing == name)
+                    {
+                        found.push(name.to_owned());
+                    }
+                    idx += prefix_len + 1 + end + 1;
+                    continue;
+                }
+            }
+            idx += prefix_len;
+        } else {
+            let step = rest.chars().next().map_or(1, char::len_utf8);
+            idx += step;
+        }
+    }
+    found
+}
+
 fn extract_tool_call_brief(
     tool_name: &str,
     args_l1_json: &str,
     touched: &mut BTreeSet<String>,
     anchors: &mut BTreeSet<String>,
 ) -> String {
+    extract_tool_call_brief_depth(tool_name, args_l1_json, touched, anchors, 0)
+}
+
+fn extract_tool_call_brief_depth(
+    tool_name: &str,
+    args_l1_json: &str,
+    touched: &mut BTreeSet<String>,
+    anchors: &mut BTreeSet<String>,
+    depth: u8,
+) -> String {
     if anchors.len() < 40 {
         anchors.insert(tool_name.to_ascii_lowercase());
     }
     if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(args_l1_json) {
+        if depth == 0 && matches!(tool_name, "execute" | "execute_tools" | "execute_program") {
+            if let Some(calls) = map.get("calls").and_then(Value::as_array) {
+                let mut inner_briefs = Vec::new();
+                let mut total_calls = 0usize;
+                for call in calls {
+                    let Some(obj) = call.as_object() else {
+                        continue;
+                    };
+                    let Some(inner_name) = obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    total_calls += 1;
+                    let inner_args = match obj.get("arguments") {
+                        Some(Value::String(raw)) => raw.clone(),
+                        Some(other) if !other.is_null() => other.to_string(),
+                        _ => "{}".to_owned(),
+                    };
+                    scan_code_tokens(&inner_args, touched, anchors);
+                    let brief = extract_tool_call_brief_depth(
+                        inner_name,
+                        &inner_args,
+                        touched,
+                        anchors,
+                        depth + 1,
+                    );
+                    if !inner_briefs.contains(&brief) && inner_briefs.len() < 3 {
+                        inner_briefs.push(brief);
+                    }
+                }
+                if !inner_briefs.is_empty() {
+                    let suffix = if total_calls > inner_briefs.len() {
+                        format!(", +{}", total_calls - inner_briefs.len())
+                    } else {
+                        String::new()
+                    };
+                    return format!("{tool_name}({}{suffix})", inner_briefs.join(", "));
+                }
+            }
+            if let Some(code) = map
+                .get("code")
+                .or_else(|| map.get("program"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                scan_code_tokens(code, touched, anchors);
+                let invoked = extract_ptc_code_tool_names(code);
+                if !invoked.is_empty() {
+                    for name in &invoked {
+                        if anchors.len() < 40 {
+                            anchors.insert(name.to_ascii_lowercase());
+                        }
+                    }
+                    return format!("{tool_name}({})", invoked.join(", "));
+                }
+                if let Some(first_line) = code
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty() && !line.starts_with("//"))
+                {
+                    let preview = utf8_prefix_by_bytes(first_line, 72);
+                    return format!("{tool_name}({preview})");
+                }
+            }
+        }
         for key in [
             "path",
             "file_path",
@@ -180,13 +318,14 @@ pub fn synthesize_deterministic_episode(
             SpanRole::User => {
                 // Skip injected runtime boilerplate envelopes (`is_meta` user
                 // wrappers like `<system_turn_context>`, `<archived_conversation_ledger>`,
-                // `<compaction_handoff>`) so deterministic fallback preserves genuine
-                // user intent instead of polluting the narrative with meta noise.
-                if span.is_meta {
+                // `<compaction_handoff>`, and non-meta `<disclosed_tools>` /
+                // mid-reply nonhuman injections) so deterministic fallback
+                // preserves genuine user intent instead of meta noise.
+                let trimmed = span.l1_stub_text.trim();
+                if span.is_meta || is_runtime_boilerplate_user_text(trimmed) {
                     continue;
                 }
-                let excerpt =
-                    utf8_prefix_by_bytes(span.l1_stub_text.trim(), 180).replace('\n', " ");
+                let excerpt = utf8_prefix_by_bytes(trimmed, 180).replace('\n', " ");
                 if !excerpt.is_empty() && narrative.len() < 2600 {
                     let _ = write!(narrative, "[seq={} user] {}; ", span.seq_no, excerpt);
                 }
@@ -414,6 +553,89 @@ mod tests {
             .unresolved_threads
             .iter()
             .any(|thread| thread.contains("run_command")));
+    }
+
+    #[test]
+    fn ptc_execute_calls_and_code_surface_in_fallback_and_skip_boilerplate_user_wrappers() {
+        let mut disclosed = assistant_with_calls(Vec::new());
+        disclosed.seq_no = 1;
+        disclosed.role = SpanRole::User;
+        disclosed.is_meta = false;
+        disclosed.content_text = "<disclosed_tools>read_file, edit_file</disclosed_tools>".into();
+        disclosed.l1_stub_text = disclosed.content_text.clone();
+
+        let mut mid_reply = assistant_with_calls(Vec::new());
+        mid_reply.seq_no = 2;
+        mid_reply.role = SpanRole::User;
+        mid_reply.is_meta = false;
+        mid_reply.content_text =
+            "[Mid-reply context injection (nonhuman system notification)] worker done".into();
+        mid_reply.l1_stub_text = mid_reply.content_text.clone();
+
+        let mut real_user = assistant_with_calls(Vec::new());
+        real_user.seq_no = 3;
+        real_user.role = SpanRole::User;
+        real_user.is_meta = false;
+        real_user.content_text = "Fix the context ledger sweep bug".into();
+        real_user.l1_stub_text = real_user.content_text.clone();
+
+        let mut ptc_batch = assistant_with_calls(vec![(
+            "c_batch",
+            "execute",
+            r#"{"calls":[{"name":"read_file","arguments":{"path":"src/reconcile_watermarks.rs"}},{"name":"git_diff","arguments":{"path":"src/ops.rs"}}]}"#,
+        )]);
+        ptc_batch.seq_no = 4;
+
+        let mut ptc_code = assistant_with_calls(vec![(
+            "c_code",
+            "execute",
+            r#"{"code":"const s = tools.invoke('get_project_workers', {}); const r = tools.call(\"read_file\", {path: 'docs/CONTEXT_COMPACTION.md'});"}"#,
+        )]);
+        ptc_code.seq_no = 5;
+
+        let episode = synthesize_deterministic_episode(
+            7,
+            FrameId(0),
+            (1, 5),
+            &[disclosed, mid_reply, real_user, ptc_batch, ptc_code],
+        );
+        assert!(
+            !episode.objective_narrative.contains("<disclosed_tools>"),
+            "disclosed_tools wrapper must not pollute narrative: {}",
+            episode.objective_narrative
+        );
+        assert!(
+            !episode
+                .objective_narrative
+                .contains("Mid-reply context injection"),
+            "nonhuman mid-reply wrapper must not pollute narrative: {}",
+            episode.objective_narrative
+        );
+        assert!(episode
+            .objective_narrative
+            .contains("Fix the context ledger sweep bug"));
+        assert!(
+            episode
+                .objective_narrative
+                .contains("execute(read_file(src/reconcile_watermarks.rs), git_diff(src/ops.rs))"),
+            "PTC calls[] must surface concrete inner tools: {}",
+            episode.objective_narrative
+        );
+        assert!(
+            episode
+                .objective_narrative
+                .contains("execute(get_project_workers, read_file)"),
+            "PTC code snippet must surface invoked tools: {}",
+            episode.objective_narrative
+        );
+        assert!(episode
+            .touched_files_and_symbols
+            .iter()
+            .any(|p| p == "src/reconcile_watermarks.rs"));
+        assert!(episode
+            .touched_files_and_symbols
+            .iter()
+            .any(|p| p == "docs/CONTEXT_COMPACTION.md"));
     }
 
     #[test]

@@ -260,6 +260,23 @@ pub(super) fn compile_template_bundle(
             if let Some(request_faces) = recipe.get("request_faces") {
                 offering.insert("request_faces".to_owned(), request_faces.clone());
             }
+            if let Some(max_out) = recipe
+                .get("max_output_tokens")
+                .and_then(Value::as_i64)
+                .filter(|value| *value > 0)
+            {
+                offering.insert("max_output_tokens".to_owned(), Value::from(max_out));
+            }
+            if let Some(ip) = recipe.get("inference_profile") {
+                if tofu_model_routing::inference::validate_inference_profile(
+                    ip,
+                    "inference_profile",
+                )
+                .is_ok()
+                {
+                    offering.insert("inference_profile".to_owned(), ip.clone());
+                }
+            }
             offerings.push(Value::Object(offering));
             deployments.push(json!({
                 "deployment_id": format!("dep_{}", random_hex(8).unwrap_or_else(|_| "template".to_owned())),

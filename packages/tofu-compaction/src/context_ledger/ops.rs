@@ -50,8 +50,8 @@ use super::context_compiler::{compile_view_readonly, select_query_bounds, Compil
 use super::fallback_seal::{synthesize_deterministic_episode, synthesize_deterministic_era};
 use super::l1_skeleton::{
     build_l1_content_stub, build_passive_recall_attachment, calibrated_token_count,
-    compact_tool_arguments_json, compute_dual_span_token_costs, derive_lineage_key,
-    utf8_prefix_by_bytes,
+    compact_tool_arguments_json, compute_dual_span_token_costs, contains_ledger_stub_artifact,
+    derive_lineage_key, utf8_prefix_by_bytes, utf8_prefix_by_chars, RULE_BOARD_MAX_VALUE_CHARS,
 };
 use super::reconcile_watermarks::{
     compute_history_budget, evict_excess_eras, reconcile_watermarks_on_commit,
@@ -1101,7 +1101,12 @@ pub fn parse(
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
                     .ok_or_else(|| invalid_input("value"))?;
-                Some(utf8_prefix_by_bytes(value, 256).to_owned())
+                if contains_ledger_stub_artifact(value) {
+                    return Err(invalid_input(
+                        "value contains compacted ledger stub markers",
+                    ));
+                }
+                Some(utf8_prefix_by_chars(value, RULE_BOARD_MAX_VALUE_CHARS).to_owned())
             } else {
                 None
             };
@@ -1967,7 +1972,11 @@ fn migrate_working_facts_into_rules(
                 .take(60)
                 .collect::<String>()
         );
-        let value = utf8_prefix_by_bytes(text.trim(), 256).trim_end();
+        let trimmed = text.trim();
+        if trimmed.is_empty() || contains_ledger_stub_artifact(trimmed) {
+            continue;
+        }
+        let value = utf8_prefix_by_chars(trimmed, RULE_BOARD_MAX_VALUE_CHARS).trim_end();
         if value.is_empty() {
             continue;
         }
@@ -2067,8 +2076,11 @@ fn read_episode_range(
 }
 
 /// Mirrors the episode into the existing immutable compaction archive so the
-/// frontend compaction viewer and `compaction_search_source` keep working
-/// without a second archive owner. The ledger remains authoritative: an
+/// frontend compaction viewer observes ledger episodes without a second
+/// archive owner. Like automatic compaction, the mirror stores `messages: []`
+/// (never duplicating raw spans already durable in `SPAN_NAMESPACE` and
+/// canonical Turns) together with the episode summary, truthful pre/post
+/// counts, and full structured receipt. The ledger remains authoritative: an
 /// absent conversation header (an offline or sub-frame ledger) is not a
 /// reason to fail a seal.
 fn mirror_episode_archive(
@@ -2085,7 +2097,6 @@ fn mirror_episode_archive(
             owner.conversation_id, owner.frame_id.0, episode.episode_id
         ))
     );
-    let mut messages = Vec::new();
     let mut raw_tokens_before: u64 = 0;
     let mut l1_tokens_before: u64 = 0;
     let mut span_count: u64 = 0;
@@ -2096,44 +2107,19 @@ fn mirror_episode_archive(
         span_count = span_count.saturating_add(1);
         raw_tokens_before = raw_tokens_before.saturating_add(u64::from(span_meta.raw_token_cost));
         l1_tokens_before = l1_tokens_before.saturating_add(u64::from(span_meta.l1_token_cost));
-        let role = match span_meta.role {
-            SpanRole::User => {
+        match span_meta.role {
+            SpanRole::User | SpanRole::SubFrameReceipt { .. } => {
                 user_span_count = user_span_count.saturating_add(1);
-                "user"
             }
             SpanRole::Assistant => {
                 assistant_span_count = assistant_span_count.saturating_add(1);
-                "assistant"
-            }
-            SpanRole::SubFrameReceipt { .. } => {
-                user_span_count = user_span_count.saturating_add(1);
-                "user"
             }
             SpanRole::ToolResult { .. } => {
                 tool_span_count = tool_span_count.saturating_add(1);
-                "tool"
             }
-        };
-        if messages.len() >= 256 {
-            continue;
         }
-        let stub = if let Some(preview) = &span_meta.l1_preview {
-            preview.l1_stub_text.clone()
-        } else if let Some(span) = read_span(store, owner, span_meta.seq_no)? {
-            span.l1_stub_text
-        } else {
-            continue;
-        };
-        messages.push(json!({
-            "role": role,
-            "content": utf8_prefix_by_bytes(&stub, 4096),
-        }));
     }
-    let messages_json = serde_json::to_vec(&Value::Array(messages))
-        .map_err(|_| invalid_data("archive mirror messages cannot be encoded"))?;
-    if messages_json.len() > MAX_COMPACTION_ARCHIVE_DOCUMENT_BYTES {
-        return Ok(());
-    }
+    let messages_json = b"[]".to_vec();
     let (origin_str, strategy_str, impl_str, reason_code_str, summary_generated) =
         match episode.origin {
             ArchiveOrigin::AsyncModelSummary => (
@@ -2238,7 +2224,10 @@ fn mirror_episode_archive(
         summary: episode.objective_narrative.clone(),
         receipt_json,
         round_num: episode.episode_id,
+        tokens_before: raw_tokens_before,
         tokens_after: u64::from(episode.token_cost),
+        msgs_before: span_count,
+        msgs_after: 1,
         at_ms: at_ms.max(1),
     })
 }
@@ -2474,9 +2463,11 @@ fn append_spans(
             .as_deref()
             .is_some_and(|text| !text.is_empty())
     });
+    let passive_recall_enabled =
+        policy.enable_passive_recall && policy.passive_recall_max_bytes > 0;
     for span in built {
         store_span(store, request_owner, &span, at_ms)?;
-        if !span.is_meta {
+        if !span.is_meta && passive_recall_enabled {
             index_span_terms(store, request_owner, &span)?;
         }
         if let SpanRole::SubFrameReceipt { child_frame } = span.role {

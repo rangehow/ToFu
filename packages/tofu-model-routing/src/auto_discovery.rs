@@ -490,15 +490,7 @@ pub fn enrich_upstream_metadata(
     out
 }
 
-fn has_configured_reasoning(profile: Option<&Value>) -> bool {
-    profile
-        .and_then(as_plain_object)
-        .and_then(|ip| ip.get("reasoning"))
-        .and_then(as_plain_object)
-        .and_then(|r| r.get("support"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| matches!(s, "supported" | "unsupported"))
-}
+use crate::curated_offering_profiles::{has_configured_reasoning, CuratedOfferingProfileIndex};
 
 fn today_utc_iso_date() -> String {
     let secs = std::time::SystemTime::now()
@@ -2427,9 +2419,8 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
     let mut new_deployments: Vec<Value> = Vec::new();
     // (credential_id, creator_id, model_id)
     let mut new_grants: Vec<(String, String, String)> = Vec::new();
-    // Existing `oauth_codex` offerings previously marked `stale: true` that are
-    // now confirmed present in the live Codex accessible catalog.
     let mut unstale_codex_pairs: BTreeSet<(String, (String, String))> = BTreeSet::new();
+    let mut curated_profiles = CuratedOfferingProfileIndex::default();
 
     for (access_id, provider_id) in accesses {
         let Some(conn_id) = primary_conn_by_access.get(&access_id).cloned() else {
@@ -2491,6 +2482,8 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
             }) {
                 continue;
             }
+            let wire_lower = spec.wire_model_id.to_ascii_lowercase();
+            curated_profiles.record_wire(&access_id, &wire_lower, spec.inference_profile.as_ref());
             // Resolve canonical (creator_id, model_id) from doc["models"].
             let canonical_pair =
                 if models_by_key.contains_key(&(spec.creator_id.clone(), spec.model_id.clone())) {
@@ -2510,7 +2503,11 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
                 continue;
             }
             let pair_lower = (cid.to_ascii_lowercase(), mid.to_ascii_lowercase());
-            let wire_lower = spec.wire_model_id.to_ascii_lowercase();
+            curated_profiles.record_model(
+                &access_id,
+                pair_lower.clone(),
+                spec.inference_profile.as_ref(),
+            );
 
             // Respect revocation tombstones: if every reachable enabled credential
             // explicitly revoked this model or wire, never resurrect or grant it.
@@ -2643,7 +2640,7 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
                 off["max_output_tokens"] = json!(mot);
             }
             if let Some(ref ip) = spec.inference_profile {
-                if !is_ready {
+                if crate::inference::validate_inference_profile(ip, "inference_profile").is_ok() {
                     off["inference_profile"] = ip.clone();
                 }
             }
@@ -2749,6 +2746,9 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
                 }
             }
         }
+    }
+    if curated_profiles.apply_to_document(document, &models_by_key, &models_by_lower) {
+        report.changed = true;
     }
 
     // Phase 3: enforce verified provider capability boundaries on existing

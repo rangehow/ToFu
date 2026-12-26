@@ -25,6 +25,8 @@ process. Nested directories such as `host` cannot identify the owning crate.
 
 The parallel runner removes inherited live data, supervisor, and worker routing
 from test children without clearing explicit test authorities or Cargo tools.
+Git discovery stops at the test scratch boundary, so a temporary non-repository
+inside the source checkout cannot silently use the caller's Git state.
 It reports each failed binary's output when that binary finishes, rather than
 waiting for the last sibling or discarding evidence on a later build failure.
 Direct Cargo invocations do not use this runner.

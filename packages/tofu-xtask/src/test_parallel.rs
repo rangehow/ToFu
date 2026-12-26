@@ -709,6 +709,17 @@ fn isolate_test_process(cmd: &mut Command) {
     }
 }
 
+// Scratch may live inside the calling checkout. Preserve pre-existing ceilings
+// while letting fixture repos below the scratch root discover their own .git.
+fn bound_git_discovery(cmd: &mut Command, scratch: &Path) {
+    let inherited = std::env::var_os("GIT_CEILING_DIRECTORIES");
+    let paths = std::iter::once(scratch.to_path_buf())
+        .chain(inherited.iter().flat_map(std::env::split_paths));
+    if let Ok(ceilings) = std::env::join_paths(paths) {
+        cmd.env("GIT_CEILING_DIRECTORIES", ceilings);
+    }
+}
+
 fn execute_invocation(
     invocation: &TestInvocation,
     test_args: &[String],
@@ -721,6 +732,7 @@ fn execute_invocation(
     let begin = Instant::now();
     let mut cmd = Command::new(&invocation.executable);
     isolate_test_process(&mut cmd);
+    bound_git_discovery(&mut cmd, ram_tmpdir.unwrap_or(&std::env::temp_dir()));
     cmd.current_dir(&invocation.manifest_dir)
         .env("CARGO_MANIFEST_DIR", &invocation.manifest_dir)
         .env("CARGO_PKG_NAME", &invocation.pkg_name)
@@ -1117,6 +1129,34 @@ mod tests {
         );
         assert!(result.ok);
         assert_eq!(result.stdout, binary.pkg_name.as_bytes());
+    }
+
+    #[test]
+    fn nested_scratch_does_not_adopt_outer_checkout_but_keeps_fixture_repos() {
+        let outer = tempfile::tempdir().unwrap();
+        let scratch = outer.path().join("scratch");
+        let project = scratch.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let init = |dir: &Path| {
+            assert!(Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success())
+        };
+        init(outer.path());
+        let probe = || {
+            let mut git = Command::new("git");
+            bound_git_discovery(&mut git, &scratch);
+            git.current_dir(&project)
+                .args(["rev-parse", "--show-toplevel"])
+                .output()
+                .unwrap()
+        };
+        assert!(!probe().status.success());
+        init(&project);
+        assert!(probe().status.success());
     }
 
     #[test]

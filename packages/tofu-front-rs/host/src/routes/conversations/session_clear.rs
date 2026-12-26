@@ -1500,8 +1500,10 @@ mod tests {
 
     #[tokio::test]
     async fn clear_session_refuses_when_conversation_busy_but_allows_active_child_workers() {
-        let mut busy_store = ClearMockStore::default();
-        busy_store.active_jobs = json!([{ "userId": 7, "conversationId": "conv-lead-1" }]);
+        let busy_store = ClearMockStore {
+            active_jobs: json!([{ "userId": 7, "conversationId": "conv-lead-1" }]),
+            ..ClearMockStore::default()
+        };
         let routes = NativeRoutes::with_store(Arc::new(busy_store));
         let principal = owner_principal(7);
         let headers = HeaderMap::new();
@@ -1560,13 +1562,15 @@ mod tests {
 
     #[tokio::test]
     async fn clear_session_refuses_watchdog_conversation() {
-        let mut store = ClearMockStore::default();
         let routes_probe = NativeRoutes::with_store(Arc::new(ClearMockStore::default()));
         let wd_path = watchdog_home_location(&routes_probe, 7);
-        store.conv = json!({
-            "id": "conv-wd",
-            "metadata": { "settings": { "projectPath": wd_path } }
-        });
+        let store = ClearMockStore {
+            conv: json!({
+                "id": "conv-wd",
+                "metadata": { "settings": { "projectPath": wd_path } }
+            }),
+            ..ClearMockStore::default()
+        };
         let routes = NativeRoutes::with_store(Arc::new(store));
         let principal = owner_principal(7);
 

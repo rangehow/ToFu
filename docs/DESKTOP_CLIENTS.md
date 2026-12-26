@@ -83,8 +83,8 @@ must report `resource-center`. A browser shortcut or connection QR opens an
 existing server and cannot supply this native runtime.
 
 - **Unified cross-platform desktop launch, port auto-fallback & branded UI**
-  (`packages/tofu-cli/src/desktop_launcher.rs`,
-  `packages/tofu-cli/src/desktop_shell.rs`, `packages/tofu-node/src/tray/`):
+  (`packages/tofu-desktop/src/launcher/`, `packages/tofu-desktop/src/shell/`,
+  `packages/tofu-desktop-shell/`, `packages/tofu-node/src/tray/`):
   - **Automatic loopback port resolution**: on Windows, macOS, and Linux,
     default launches probe IPv4 and IPv6 listeners (`GetExtendedTcpTable` for
     `AF_INET` + `AF_INET6` on Windows, `/proc/net/tcp{,6}` on Linux, `lsof` on
@@ -119,8 +119,8 @@ existing server and cannot supply this native runtime.
     error dialogs (`MessageBoxW`, `osascript`, `zenity`/`kdialog`) report the
     localized failure and log paths.
     - **One-click Resource Fabric enrollment (`tofu://pair`) & live tray hot-reload**
-      (`packages/tofu-cli/src/desktop_join.rs`, `packages/tofu-node/src/links.rs`,
-      `packages/tofu-node/src/tray/mod.rs`, `frontend/src/features/devices/wizard.ts`):
+      (`packages/tofu-desktop/src/join/`, `packages/tofu-node/src/links.rs`,
+      `packages/tofu-node/src/tray/`, `frontend/src/features/devices/wizard.ts`):
       - Windows Inno Setup (`HKCU\Software\Classes\tofu`, plus idempotent per-user
         HKCU self-registration in `Tofu.exe` for portable installs), macOS
         (`CFBundleURLTypes`), and Linux (`MimeType=x-scheme-handler/tofu;` +
@@ -257,12 +257,13 @@ stapled ticket and Gatekeeper checks for Developer ID builds. Renaming a
 host-labelled image after packaging could leave an incorrect label on a
 mixed-architecture build.
 
-Run `node --test tests/windows_desktop_packaging.test.cjs` (executed
+Run `node --test tests/windows_desktop_packaging.test.cjs tests/unix_desktop_packaging.test.cjs` (executed
 automatically on every push/PR by `.github/workflows/ci.yml` alongside
 `tests/android_apk_verification.test.cjs` and the Linux `ios-core` Swift suite)
-for the isolated EXE, ZIP, updater, Linux archive and macOS verification
-fixtures. The fixtures simulate the installer compiler, PowerShell and Apple
-tools. Only native jobs exercise the OS tools.
+for the isolated Windows EXE/ZIP/updater and Linux/macOS archive verification
+fixtures. Local Windows development can run `desktop/windows/dev_build.ps1` and
+`node desktop/windows/smoke_test.mjs` directly to execute the exact same live
+launch and installer smoke checks as CI.
 
 ## Linux bundle integration and login startup
 

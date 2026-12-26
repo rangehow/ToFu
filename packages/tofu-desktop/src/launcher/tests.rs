@@ -1,4 +1,15 @@
+use super::instance::*;
+use super::log::*;
+use super::manager_rpc::*;
+use super::port_probe::*;
 use super::*;
+use crate::shell::{self, DesktopLang};
+use serde_json::json;
+use std::net::{SocketAddr, TcpListener};
+
+fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
+    parse_args_with_fallback(args, || PathBuf::from("/tmp/default-root"))
+}
 
 #[test]
 fn desktop_names_are_detected_without_capturing_the_cli() {
@@ -161,8 +172,6 @@ fn app_root_and_binary_discovery_follow_precedence_and_fail_closed() {
     }
     fs::create_dir_all(root.join("nested/sub")).expect("create nested");
     assert!(!looks_like_app_root(&root));
-    // Scratch can itself live inside a checkout. Exercise both a finite miss
-    // and the real walk through the fixture to its enclosing ancestors.
     let nested = root.join("nested/sub");
     assert_eq!(
         checkout_in(nested.ancestors().take_while(|p| p.starts_with(&root))),
@@ -173,7 +182,6 @@ fn app_root_and_binary_discovery_follow_precedence_and_fail_closed() {
         find_checkout_upward(root.parent().unwrap())
     );
 
-    // Source checkout requires both Cargo.toml and packages/tofu-server/Cargo.toml.
     fs::write(root.join("Cargo.toml"), "[workspace]\n").expect("write root Cargo.toml");
     assert!(!looks_like_app_root(&root));
     fs::create_dir_all(root.join("packages/tofu-server")).expect("create server crate dir");
@@ -188,7 +196,6 @@ fn app_root_and_binary_discovery_follow_precedence_and_fail_closed() {
         Some(fs::canonicalize(&root).expect("canonical root"))
     );
 
-    // Packaged release marker recognition.
     let packaged = root.join("packaged");
     fs::create_dir_all(packaged.join("static/vite")).expect("create vite dir");
     fs::write(packaged.join("VERSION"), "1.0.0\n").expect("write VERSION");
@@ -196,7 +203,6 @@ fn app_root_and_binary_discovery_follow_precedence_and_fail_closed() {
     fs::write(packaged.join("static/vite/manifest.json"), "{}").expect("write manifest");
     assert!(looks_like_app_root(&packaged));
 
-    // Explicit missing binary fails closed instead of falling back to project paths.
     let debug_bin = root.join("target/debug/tofu-manager");
     fs::create_dir_all(debug_bin.parent().unwrap()).expect("create debug dir");
     fs::write(&debug_bin, b"debug").expect("write debug bin");
@@ -205,7 +211,6 @@ fn app_root_and_binary_discovery_follow_precedence_and_fail_closed() {
         None
     );
 
-    // Discovery prefers current/bin > bin > target/release > target/debug.
     let release_bin = root.join("target/release/tofu-manager");
     fs::create_dir_all(release_bin.parent().unwrap()).expect("create release dir");
     fs::write(&release_bin, b"release").expect("write release bin");
@@ -229,7 +234,6 @@ fn free_loopback_port_skips_occupied_and_excluded_ports_and_auto_switches_app_po
     let chosen = free_loopback_port(busy_port);
     assert_ne!(chosen, busy_port, "must skip already-occupied port");
 
-    // Default (non-explicit) resolution auto-switches cleanly instead of failing.
     let auto = resolve_app_port(None, busy_port, &[]).expect("auto-switch succeeds");
     match auto {
         PortResolution::AutoSwitched {
@@ -243,7 +247,6 @@ fn free_loopback_port_skips_occupied_and_excluded_ports_and_auto_switches_app_po
         other => panic!("expected AutoSwitched, got {other:?}"),
     }
 
-    // Manager port selection must exclude the chosen app port.
     let app_port = auto.port();
     let manager_port = free_loopback_port_excluding(app_port, &[app_port]);
     assert_ne!(
@@ -251,10 +254,9 @@ fn free_loopback_port_skips_occupied_and_excluded_ports_and_auto_switches_app_po
         "manager_port must not collide with app_port"
     );
 
-    // Explicit `--port` still fails closed with actionable conflict detail.
     let explicit_err = resolve_app_port(Some(busy_port), busy_port, &[]).unwrap_err();
     assert!(
-        desktop_shell::is_port_conflict_message(&explicit_err),
+        shell::is_port_conflict_message(&explicit_err),
         "unexpected explicit error: {explicit_err}"
     );
     drop(occupied);
@@ -275,7 +277,6 @@ fn manager_and_application_probes_resolve_url_and_surface_errors() {
     fs::create_dir_all(&project).expect("create project dir");
     let project_str = project.to_string_lossy().into_owned();
 
-    // Loopback fake manager serving /health, /start, and /status.
     let worker_log = project.join("server-console.log");
     fs::write(
         &worker_log,
@@ -388,24 +389,20 @@ fn manager_and_application_probes_resolve_url_and_surface_errors() {
     let err = start_worker("127.0.0.1", port, &project, 18000).unwrap_err();
     assert_eq!(err, "worker port busy");
 
-    // Explicit applicationUrl wins over app_port fallback.
     let explicit_url =
         wait_for_application(&mut live_child, "127.0.0.1", port, 18000, &project, None)
             .expect("explicit applicationUrl resolves");
     assert_eq!(explicit_url, "http://127.0.0.1:19444");
 
-    // Empty applicationUrl falls back to http://{host}:{app_port}.
     let fallback_url =
         wait_for_application(&mut live_child, "127.0.0.1", port, 18000, &project, None)
             .expect("fallback applicationUrl resolves");
     assert_eq!(fallback_url, "http://127.0.0.1:18000");
 
-    // Terminal crashloop state fails fast with exact lastError instead of waiting 120s.
     let crash_err = wait_for_application(&mut live_child, "127.0.0.1", port, 18000, &project, None)
         .unwrap_err();
     assert_eq!(crash_err, "worker crashed on startup");
 
-    // Non-zero worker exit attaches the exact stderr tail from workerLog and fails fast.
     let exit_err = wait_for_application(&mut live_child, "127.0.0.1", port, 18000, &project, None)
         .unwrap_err();
     assert!(
@@ -414,7 +411,6 @@ fn manager_and_application_probes_resolve_url_and_surface_errors() {
         "expected exit code and log tail, got: {exit_err}"
     );
 
-    // HTTP 403 / ok=false from /status fails fast instead of hanging 120s.
     let status_err =
         wait_for_application(&mut live_child, "127.0.0.1", port, 18000, &project, None)
             .unwrap_err();
@@ -423,7 +419,6 @@ fn manager_and_application_probes_resolve_url_and_surface_errors() {
     terminate(&mut live_child);
     handle.join().expect("server thread exits cleanly");
 
-    // An already-exited manager child causes immediate failure instead of waiting.
     let mut dead_child = Command::new("true").spawn().expect("spawn exiting child");
     let _status = dead_child.wait().expect("reap exiting child");
     assert_eq!(
@@ -499,7 +494,6 @@ fn tray_command_propagates_supervisor_port_and_logs_dir() {
     );
     assert!(envs.contains_key("TOFU_DESKTOP_LAUNCHER_BIN"));
 
-    // Adopted worker without inherited token must omit --local-server and clear token env.
     let adopted_cmd = build_tray_command(
         &project,
         &binary,
@@ -585,7 +579,6 @@ fn desktop_stop_calls_recorded_manager_port_and_cleans_meta_on_drop() {
     });
 
     let rc = stop_desktop_at(&project, &project, [], Duration::from_secs(2));
-    // If no request arrived, unblock accept so a regression fails instead of hanging.
     if !seen_stop.load(Ordering::SeqCst) {
         let _ = std::net::TcpStream::connect(("127.0.0.1", mgr_port));
     }
@@ -603,7 +596,6 @@ fn desktop_stop_signals_sentinel_to_release_lock_and_fails_nonzero_if_stuck() {
     let dir = tempfile::tempdir().expect("tempdir");
     let project = dir.path().to_path_buf();
 
-    // Case 1: active launcher polls stop_requested(), tears down, and releases lock.
     let lock = match try_acquire_desktop_instance(&project).expect("acquire") {
         DesktopInstanceState::Acquired(l) => l,
         DesktopInstanceState::AlreadyRunning { .. } => panic!("expected fresh lock"),
@@ -620,30 +612,17 @@ fn desktop_stop_signals_sentinel_to_release_lock_and_fails_nonzero_if_stuck() {
         false
     });
     let rc = stop_desktop_at(&project, &project, [], Duration::from_secs(2));
-    assert_eq!(
-        rc, 0,
-        "stop should succeed once launcher observes sentinel and releases lock"
-    );
-    assert!(
-        watcher.join().expect("watcher"),
-        "launcher must observe stop sentinel"
-    );
-    assert!(
-        !project.join("data/.desktop-launcher.stop").exists(),
-        "stop sentinel must be cleaned up once lock is released"
-    );
+    assert_eq!(rc, 0);
+    assert!(watcher.join().expect("watcher"));
+    assert!(!project.join("data/.desktop-launcher.stop").exists());
 
-    // Case 2: wedged launcher keeps holding the lock -> stop must return non-zero (1).
     let held_lock = match try_acquire_desktop_instance(&project).expect("re-acquire") {
         DesktopInstanceState::Acquired(l) => l,
         DesktopInstanceState::AlreadyRunning { .. } => panic!("expected re-acquire"),
     };
     let stuck_rc = stop_desktop_at(&project, &project, [], Duration::from_millis(250));
-    assert_eq!(
-        stuck_rc, 1,
-        "must return non-zero when launcher lock stays held"
-    );
-    assert!(held_lock.stop_requested(), "stop sentinel must be written");
+    assert_eq!(stuck_rc, 1);
+    assert!(held_lock.stop_requested());
     drop(held_lock);
 }
 
@@ -657,13 +636,11 @@ fn resolve_desktop_entry_executable_prefers_tofu_entry_and_never_returns_bare_cl
     let cli_path = root.join("bin").join(&cli_name);
     fs::write(&cli_path, b"cli").expect("write bin/tofu");
 
-    // Without a Tofu/tofu-desktop binary, never return bare bin/tofu.
     assert_eq!(
         resolve_desktop_entry_executable_with_current(root, Some(&cli_path)),
         None
     );
 
-    // With <root>/Tofu present, resolve it even when invoked via <root>/bin/tofu.
     let desktop_path = root.join(&desktop_name);
     fs::write(&desktop_path, b"desktop").expect("write Tofu");
     assert_eq!(
@@ -671,7 +648,6 @@ fn resolve_desktop_entry_executable_prefers_tofu_entry_and_never_returns_bare_cl
         Some(desktop_path.clone())
     );
 
-    // macOS bundle layout: Contents/Resources project resolves Contents/MacOS/Tofu.
     let app_contents = root.join("Tofu.app").join("Contents");
     let resources = app_contents.join("Resources");
     let macos_bin = app_contents.join("MacOS").join(&desktop_name);
@@ -691,7 +667,6 @@ fn materialize_bundle_hardlinks_is_idempotent_updates_stale_and_rejects_unsafe_p
     fs::create_dir_all(root.join("bin")).expect("create bin");
     fs::write(root.join(".tofu-prebuilt"), b"").expect("write marker");
 
-    // Absent manifest is a no-op.
     assert_eq!(materialize_bundle_hardlinks(root).expect("no manifest"), 0);
 
     fs::write(root.join("Tofu.exe"), b"tofu-v1").expect("write Tofu.exe");
@@ -732,10 +707,8 @@ fn materialize_bundle_hardlinks_is_idempotent_updates_stale_and_rejects_unsafe_p
         );
     }
 
-    // Second pass is an exact no-op.
     assert_eq!(materialize_bundle_hardlinks(root).expect("second pass"), 0);
 
-    // Replacing target with a new same-length file (in-place upgrade) refreshes only its aliases.
     let updated = root.join("bin/tofu-server.exe.new");
     fs::write(&updated, b"server-v2").expect("write updated server");
     fs::rename(&updated, root.join("bin/tofu-server.exe")).expect("replace server");
@@ -745,7 +718,6 @@ fn materialize_bundle_hardlinks_is_idempotent_updates_stale_and_rejects_unsafe_p
         b"server-v2"
     );
 
-    // Unsafe traversal, absolute, backslash, drive-letter, self-link, and malformed rows fail.
     for bad in [
         "../escape.exe\tTofu.exe\n",
         "/abs.exe\tTofu.exe\n",

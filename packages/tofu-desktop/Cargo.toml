@@ -1,0 +1,28 @@
+[package]
+name = "tofu-desktop"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native Tofu desktop application launcher, single-instance coordination, branded loopback splash/recovery UI, and one-click tofu://pair enrollment flow."
+
+[lib]
+name = "tofu_desktop"
+path = "src/lib.rs"
+
+[dependencies]
+getrandom = "0.2"
+hex.workspace = true
+libc = "0.2"
+serde_json.workspace = true
+tempfile.workspace = true
+tofu-bytes-util = { path = "../tofu-bytes-util" }
+tofu-desktop-shell = { path = "../tofu-desktop-shell" }
+tofu-manager = { path = "../tofu-manager" }
+
+# Uses unix signal/flock FFI in `src/launcher/`; intentionally does not inherit
+# the workspace `unsafe_code = "forbid"` lint.
+[lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+result_large_err = "allow"

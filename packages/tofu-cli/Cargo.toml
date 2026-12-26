@@ -20,6 +20,8 @@ tofu-bytes-util = { path = "../tofu-bytes-util" }
 tofu-contracts = { path = "../tofu-contracts", default-features = false }
 tofu-core-rs = { path = "../tofu-core-rs" }
 tofu-core-utils = { path = "../tofu-core-utils" }
+tofu-desktop = { path = "../tofu-desktop" }
+tofu-desktop-shell = { path = "../tofu-desktop-shell" }
 tofu-manager = { path = "../tofu-manager" }
 tofu-memory = { path = "../tofu-memory" }
 tofu-model-routing = { path = "../tofu-model-routing" }

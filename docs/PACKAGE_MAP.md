@@ -26,6 +26,8 @@ See [CRATE_STRUCTURE.md](CRATE_STRUCTURE.md) for the crate census and the mixed-
 | `tofu-core-rs` | [`packages/tofu-core-rs`](../packages/tofu-core-rs) | Resident agent execution core: model rounds, tool effects, settlement, fallback, checkpoints, compaction admission, provider wire and durable replay. Hosted by tofu-server's execution_host module and run by the resident tofu-engine. | — | root | [AGENTS.md](../packages/tofu-core-rs/AGENTS.md) | `cargo test --locked --offline -p tofu-core-rs` |
 | `tofu-core-utils` | [`packages/tofu-core-utils`](../packages/tofu-core-utils) | First-party shared utilities: artifacts, design-system data, cost experiments, durable workers, error envelopes, file history, key stats, model catalog, pricing and related helpers. | — | root | [AGENTS.md](../packages/tofu-core-utils/AGENTS.md) | `cargo test --locked --offline -p tofu-core-utils` |
 | `tofu-db` | [`packages/tofu-db`](../packages/tofu-db) | Native TofuDB storage authority: semantic operations, WAL, B+Tree entities, turn/search projections, online GC and backup, and crash recovery. | — | root | [AGENTS.md](../packages/tofu-db/AGENTS.md) | `cargo test --locked --offline -p tofu-db` |
+| `tofu-desktop` | [`packages/tofu-desktop`](../packages/tofu-desktop) | Native Tofu desktop application launcher, single-instance coordination, branded loopback splash/recovery UI, and one-click tofu://pair enrollment flow. | — | root | [AGENTS.md](../packages/tofu-desktop/AGENTS.md) | `cargo test --locked --offline -p tofu-desktop` |
+| `tofu-desktop-shell` | [`packages/tofu-desktop-shell`](../packages/tofu-desktop-shell) | Cross-platform native desktop window shell: DPI-aware geometry, isolated Chromium app-window launching, Win32 DWM framing/icons/AppUserModelID/URL protocol, native dialogs, and OS locale detection. | — | root | [AGENTS.md](../packages/tofu-desktop-shell/AGENTS.md) | `cargo test --locked --offline -p tofu-desktop-shell` |
 | `tofu-engine-e2e` | [`packages/tofu-engine-e2e`](../packages/tofu-engine-e2e) | Cross-stack resident tofu-engine end-to-end integration tests (tofu-core-rs + tofu-server + tofu-front-host + tofu-db + tofu-sql-authority), separated from tofu-core-rs to eliminate its circular dev-dependency graph. | `tofu-engine-e2e-host` | root | [AGENTS.md](../packages/tofu-engine-e2e/AGENTS.md) | `cargo test --locked --offline -p tofu-engine-e2e` |
 | `tofu-front-host` | [`packages/tofu-front-rs/host`](../packages/tofu-front-rs/host) | Native HTTP/SSE/WS front door: auth gate, v4 routes, conversation SSE, static assets and push integration. Composed by tofu-server. | — | root | [AGENTS.md](../packages/tofu-front-rs/host/AGENTS.md) | `cargo test --locked --offline -p tofu-front-host` |
 | `tofu-harness-index` | [`packages/tofu-harness-index`](../packages/tofu-harness-index) | Transactional COW-KV-backed hybrid search index (Okapi BM25 + pure-Rust HNSW vector ANN + RRF) | — | root | [AGENTS.md](../packages/tofu-harness-index/AGENTS.md) | `cargo test --locked --offline -p tofu-harness-index` |
@@ -57,9 +59,9 @@ See [CRATE_STRUCTURE.md](CRATE_STRUCTURE.md) for the crate census and the mixed-
 | `tofu-visual` | [`packages/tofu-visual`](../packages/tofu-visual) | Unified visual production substrate shared by slide decks and academic paper figures: LaTeX Computer Modern SVG math, 314 flat duotone icons, editable VisualScene IR, single-pass DOM/contrast/arrow QA, ExactDecimal numeric grounding, region-scoped patching, and domain-parametric Visual Jury convergence. | — | root | [AGENTS.md](../packages/tofu-visual/AGENTS.md) | `cargo test --locked --offline -p tofu-visual` |
 | `tofu-xtask` | [`packages/tofu-xtask`](../packages/tofu-xtask) | Rust/TypeScript contract and package-map generators for Tofu machine-readable contracts and repository navigation. | `tofu-xtask` | root | [AGENTS.md](../packages/tofu-xtask/AGENTS.md) | `cargo test --locked --offline -p tofu-xtask` |
 
-43 crates. `Role` is the manifest description; `Owner guide` prefers
+45 crates. `Role` is the manifest description; `Owner guide` prefers
 `AGENTS.md` over `README.md`.
-43 crates name an owner guide; 0 do not yet.
+45 crates name an owner guide; 0 do not yet.
 
 ## Key modules
 
@@ -80,6 +82,8 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-core-rs` | `call_ids`, `canonical`, `engine`, `engine_cli`, `family`, `reasoning`, `round`, `route`, … |
 | `tofu-core-utils` | `artifacts`, `catalog_bundle`, `cost_engine`, `cost_experiments`, `design_sys`, `error`, `experiments`, `fernet`, … |
 | `tofu-db` | `at_rest`, `authority`, `authority_gc`, `authority_gc_online`, `authority_watch`, `verify`, `background_pack`, `backup`, … |
+| `tofu-desktop` | `join`, `launcher`, `loopback_http`, `shell` |
+| `tofu-desktop-shell` | `browser`, `dialog`, `geometry`, `locale`, `window`, `windows` |
 | `tofu-engine-e2e` | — |
 | `tofu-front-host` | `auth`, `auth_mode`, `authz`, `conversation_sse`, `cors`, `credential`, `desktop_domain`, `frontend_bundle`, … |
 | `tofu-harness-index` | `bm25`, `cache`, `hybrid`, `kv`, `tokenizer`, `vector` |

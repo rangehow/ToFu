@@ -4816,10 +4816,18 @@ fn ops_mirror_subframe_receipt_large_preview_and_edge_payload_guards() {
     let mirror = store.archive_mirrors.values().next().expect("mirror");
     let mirror_msgs: Vec<Value> =
         serde_json::from_slice(&mirror.messages_json).expect("mirror messages JSON");
-    assert_eq!(mirror_msgs.len(), 4);
-    assert_eq!(mirror_msgs[2]["content"], "oversized l1 preview assistant");
-    assert_eq!(mirror_msgs[3]["role"], "user");
-    assert_eq!(mirror_msgs[3]["content"], "subframe 9 completed");
+    assert!(
+        mirror_msgs.is_empty(),
+        "episode archive mirror must store empty messages_json [] instead of duplicating spans"
+    );
+    assert!(mirror.tokens_before > 0);
+    assert_eq!(mirror.msgs_before, 4);
+    assert_eq!(mirror.msgs_after, 1);
+    let mirror_receipt: Value =
+        serde_json::from_slice(&mirror.receipt_json).expect("mirror receipt JSON");
+    assert_eq!(mirror_receipt["itemCounts"]["archivedSpans"], 4);
+    assert_eq!(mirror_receipt["itemCounts"]["userSpans"], 2);
+    assert_eq!(mirror_receipt["itemCounts"]["assistantSpans"], 2);
 
     // 3. SealEpisode with covered_seq_range.1 past existing spans -> InvalidInput.
     let g2 = exec_op(
@@ -5434,4 +5442,363 @@ fn legacy_turn_context_tombstones_stay_omitted_after_upgrade_and_new_contexts_st
         "new LineageKey::None contexts must never be auto-tombstoned: {:?}",
         meta_after.pinned_tombstones
     );
+}
+
+#[test]
+fn reconcile_watermarks_decouples_l0_cooling_from_archive_adoption_for_kv_cache_stability() {
+    let mut rules = RuleBoard::default();
+    assert!(rules.mutate(
+        "live_rule",
+        Some("must stay unanchored during L0-only cooling".to_owned()),
+        10
+    ));
+
+    let old_l1_file = LineageKey::FileFullRead {
+        normalized_path: "src/already_in_l1.rs".to_owned(),
+    };
+    let newly_cooled_file = LineageKey::FileFullRead {
+        normalized_path: "src/cooled_band.rs".to_owned(),
+    };
+
+    // Frame setup with b_hist = 10_000 under POLICY_CODING_REACT:
+    //   b_l0_high = 6_000, b_l0_low = 2_500, b_l1_cap = 2_500, b_hard = 8_500.
+    // - Group 1 (seq 1) is already in L1 and already staged-sealed (`latest_sealed_seq = 1`, `projected_sealed_seq = 0`).
+    // - Group 2 (seq 2) is already in L1 (`< old_l0_start = 3`) and shares `old_l1_file` with Group 5 (L0).
+    // - Groups 3 & 4 (seqs 3 & 4) are in L0 and will cool into L1 when Group 5 pushes L0 > 6_000.
+    //   Group 3 shares `newly_cooled_file` with Group 5, so cooling `[3, 5)` freezes tombstone for seq 3 ONLY.
+    // - After cooling to L1, post_cool_l1 = 100 + 200 + 24 (tombstone) + 200 = 524 <= b_l1_cap (2_500).
+    //   Therefore Layer 2 (`projected_sealed_seq`), Layer 3 (`anchored_rule_revision`), and `< old_l0_start`
+    //   L1 span (seq 2) MUST remain 100% untouched for KV-cache prefix stability!
+    let mut meta = FrameMeta::new(FrameId(0), None);
+    meta.saved_l0_start_group = TurnGroupId(3);
+    meta.latest_sealed_seq = 1;
+    meta.projected_sealed_seq = 0;
+
+    let groups = vec![
+        make_group(
+            1,
+            vec![make_header(
+                1,
+                SpanRoleKind::User,
+                LineageKey::None,
+                100,
+                100,
+            )],
+        ),
+        make_group(
+            2,
+            vec![make_header(
+                2,
+                SpanRoleKind::ToolResult,
+                old_l1_file.clone(),
+                200,
+                200,
+            )],
+        ),
+        make_group(
+            3,
+            vec![make_header(
+                3,
+                SpanRoleKind::ToolResult,
+                newly_cooled_file.clone(),
+                2_500,
+                200,
+            )],
+        ),
+        make_group(
+            4,
+            vec![make_header(
+                4,
+                SpanRoleKind::User,
+                LineageKey::None,
+                2_500,
+                200,
+            )],
+        ),
+        make_group(
+            5,
+            vec![
+                make_header(5, SpanRoleKind::ToolResult, old_l1_file.clone(), 1_000, 100),
+                make_header(6, SpanRoleKind::ToolResult, newly_cooled_file, 1_000, 100),
+            ],
+        ),
+    ];
+
+    let _out1 = reconcile_watermarks_on_commit(
+        &mut meta,
+        &rules,
+        &groups,
+        |_| ArchiveTokenBreakdown::default(),
+        |_| None,
+        10_000,
+        &POLICY_CODING_REACT,
+    );
+
+    assert_eq!(
+        meta.saved_l0_start_group,
+        TurnGroupId(5),
+        "L0 tail must cool down to group 5 (2000 <= b_l0_low 2500)"
+    );
+    assert_eq!(
+        meta.projected_sealed_seq, 0,
+        "L0-only cooling must NOT advance projected_sealed_seq while L1 <= b_l1_cap"
+    );
+    assert_eq!(
+        meta.anchored_rule_revision, 0,
+        "L0-only cooling must NOT bust Layer-3 anchored rules while L1 <= b_l1_cap"
+    );
+    assert_eq!(
+        meta.pinned_tombstones.get(&3),
+        Some(&6),
+        "newly-cooled band [3, 5) must freeze its superseded file tombstone immediately"
+    );
+    assert!(
+        !meta.pinned_tombstones.contains_key(&2),
+        "already-cached L1 span < old_l0_start (seq=2) must NOT be retroactively tombstoned during L0-only cooling"
+    );
+
+    // Now add an L1-sized group that pushes post_cool_l1 > b_l1_cap (2_500) while staged archive exists:
+    // Archive adoption must run atomically — advancing projected_sealed_seq, anchoring rules, AND
+    // freezing full-L1 tombstones (including seq=2)!
+    let mut groups_over_l1 = groups;
+    groups_over_l1.push(make_group(
+        6,
+        vec![make_header(
+            7,
+            SpanRoleKind::User,
+            LineageKey::None,
+            5_000, // pushes L0 (group 5 + 6 = 7_000) > b_l0_high -> cools group 5
+            2_500, // group 5's L1 (200) + existing L1 (524) -> make group 4 heavier below
+        )],
+    ));
+    // Bump group 4's L1 cost so post_cool_l1 > 2_500.
+    groups_over_l1[3].spans[0].l1_token_cost = 2_400;
+
+    let _out2 = reconcile_watermarks_on_commit(
+        &mut meta,
+        &rules,
+        &groups_over_l1,
+        |_| ArchiveTokenBreakdown::default(),
+        |_| None,
+        10_000,
+        &POLICY_CODING_REACT,
+    );
+    assert_eq!(
+        meta.projected_sealed_seq, 1,
+        "once L1 exceeds b_l1_cap with staged archives, projected_sealed_seq must adopt atomically"
+    );
+    assert_eq!(
+        meta.anchored_rule_revision, 1,
+        "archive adoption must anchor live rule_board in the same batch"
+    );
+    assert_eq!(
+        meta.pinned_tombstones.get(&2),
+        Some(&5),
+        "full-L1 tombstoning must run during batched archive adoption"
+    );
+}
+
+#[test]
+fn ops_skips_span_term_writes_when_passive_recall_disabled() {
+    let mut store = MemoryLedgerStore::new("tenant-terms");
+    let res = exec_op(
+        &mut store,
+        "turn.ledger.append_group",
+        json!({
+            "user_id": AUTH_OWNER,
+            "conversation_id": "conv-no-terms-subagent_swarm",
+            "created_at_ms": 1_000,
+            "b_hist_tokens": 50_000,
+            "policy": "subagent_swarm",
+            "spans": [
+                {"role": "user", "content_text": "Investigate quantum_flux_capacitor 数据库索引"},
+                {"role": "assistant", "content_text": "Checking quantum_flux_capacitor implementation"}
+            ]
+        }),
+    );
+    assert_eq!(res["seq_end"], 2);
+    assert_eq!(
+        store.raw_count_in(SPAN_TERM_NAMESPACE),
+        0,
+        "subagent_swarm disables passive recall and must write zero SPAN_TERM_NAMESPACE rows"
+    );
+
+    // Custom policy structs with `enable_passive_recall: false` or `passive_recall_max_bytes: 0`
+    // must also skip term-index writes.
+    for (label, custom_policy) in [
+        (
+            "flag_false",
+            LoopProjectionPolicy {
+                enable_passive_recall: false,
+                ..POLICY_CODING_REACT
+            },
+        ),
+        (
+            "zero_bytes",
+            LoopProjectionPolicy {
+                passive_recall_max_bytes: 0,
+                ..POLICY_CODING_REACT
+            },
+        ),
+    ] {
+        let mut custom_store = MemoryLedgerStore::new("tenant-terms");
+        let mut op = parse_op(
+            "turn.ledger.append_group",
+            json!({
+                "user_id": AUTH_OWNER,
+                "conversation_id": format!("conv-no-terms-{label}"),
+                "created_at_ms": 1_000,
+                "b_hist_tokens": 50_000,
+                "spans": [
+                    {"role": "user", "content_text": "Investigate quantum_flux_capacitor 数据库索引"}
+                ]
+            }),
+        );
+        if let LedgerOp::AppendGroup(ref mut req) = op {
+            req.policy = custom_policy;
+        }
+        op.execute_on(&mut custom_store).expect("append group");
+        assert_eq!(
+            custom_store.raw_count_in(SPAN_TERM_NAMESPACE),
+            0,
+            "custom policy {label} must write zero SPAN_TERM_NAMESPACE rows"
+        );
+    }
+
+    // Sanity check: coding_react (passive recall enabled) still indexes terms.
+    let mut active_store = MemoryLedgerStore::new("tenant-terms");
+    exec_op(
+        &mut active_store,
+        "turn.ledger.append_group",
+        json!({
+            "user_id": AUTH_OWNER,
+            "conversation_id": "conv-with-terms",
+            "created_at_ms": 1_001,
+            "b_hist_tokens": 50_000,
+            "policy": "coding_react",
+            "spans": [
+                {"role": "user", "content_text": "Investigate quantum_flux_capacitor 数据库索引"}
+            ]
+        }),
+    );
+    assert!(
+        active_store.raw_count_in(SPAN_TERM_NAMESPACE) > 0,
+        "coding_react must still populate SPAN_TERM_NAMESPACE"
+    );
+}
+
+#[test]
+fn l1_lineage_unwraps_single_call_ptc_execute_and_rule_board_blocks_stub_poisoning_with_512_char_cjk_budget(
+) {
+    // 1. Single-call PTC `execute` unwraps inner tool lineage; multi-call & partial reads stay None.
+    assert_eq!(
+        derive_lineage_key(
+            "execute",
+            r#"{"calls":[{"name":"read_file","arguments":{"path":"./src/lib.rs"}}]}"#,
+            false
+        ),
+        LineageKey::FileFullRead {
+            normalized_path: "src/lib.rs".to_owned()
+        }
+    );
+    assert_eq!(
+        derive_lineage_key(
+            "execute_tools",
+            r#"{"calls":[{"name":"git_status","arguments":{"cwd":"./packages/tofu-db"}}]}"#,
+            false
+        ),
+        LineageKey::StatusPoll {
+            target_id: "git_status:packages/tofu-db".to_owned()
+        }
+    );
+    assert_eq!(
+        derive_lineage_key(
+            "execute",
+            r#"{"calls":[{"name":"read_file","arguments":{"path":"src/lib.rs","start_line":1,"end_line":20}}]}"#,
+            false
+        ),
+        LineageKey::None
+    );
+    assert_eq!(
+        derive_lineage_key(
+            "execute",
+            r#"{"calls":[{"name":"read_file","arguments":{"path":"src/a.rs"}},{"name":"read_file","arguments":{"path":"src/b.rs"}}]}"#,
+            false
+        ),
+        LineageKey::None
+    );
+
+    // 2. `turn.rule_board.mutate` preserves 300-char Chinese rules (900 bytes > old 256-byte cap),
+    //    clips cleanly at 512 chars, and rejects compacted ledger stub artifacts.
+    let mut store = MemoryLedgerStore::new("tenant-rules");
+    let cjk_300 = "规".repeat(300);
+    assert!(cjk_300.len() == 900);
+    let ok = exec_op(
+        &mut store,
+        "turn.rule_board.mutate",
+        json!({
+            "user_id": AUTH_OWNER,
+            "conversation_id": "conv-rules-cjk",
+            "op": "set",
+            "key": "cjk_rule",
+            "value": cjk_300,
+            "updated_by_seq": 1
+        }),
+    );
+    assert_eq!(ok["changed"], true);
+    let rules = load_rules(&mut store, "conv-rules-cjk", FrameId(0)).expect("load rules");
+    assert_eq!(
+        rules.active_snapshot().get("cjk_rule").map(String::as_str),
+        Some(cjk_300.as_str()),
+        "300-char CJK rule must not be truncated mid-sentence at 256 bytes"
+    );
+
+    let cjk_600 = "则".repeat(600);
+    exec_op(
+        &mut store,
+        "turn.rule_board.mutate",
+        json!({
+            "user_id": AUTH_OWNER,
+            "conversation_id": "conv-rules-cjk",
+            "op": "set",
+            "key": "cjk_clipped",
+            "value": cjk_600,
+            "updated_by_seq": 2
+        }),
+    );
+    let rules_after = load_rules(&mut store, "conv-rules-cjk", FrameId(0)).expect("load rules");
+    assert_eq!(
+        rules_after
+            .active_snapshot()
+            .get("cjk_clipped")
+            .expect("clipped")
+            .chars()
+            .count(),
+        512
+    );
+
+    for poisoned in [
+        "Keep flag ...[L1 ArgStub: seq=10]",
+        "Details omitted; recall_span(seq_start=12, seq_end=12)",
+        r#"{"_l1_omitted_bytes": 1024}"#,
+    ] {
+        let err = parse(
+            "turn.rule_board.mutate",
+            &payload_map(json!({
+                "user_id": AUTH_OWNER,
+                "conversation_id": "conv-rules-cjk",
+                "op": "set",
+                "key": "bad_stub_rule",
+                "value": poisoned,
+                "updated_by_seq": 3
+            })),
+            AUTH_OWNER,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidInput,
+            "stub-poisoned rule must be rejected: {poisoned}"
+        );
+    }
 }

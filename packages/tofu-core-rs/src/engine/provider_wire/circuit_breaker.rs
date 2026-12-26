@@ -169,6 +169,23 @@ impl WireEndpointTarget {
         }
     }
 
+    /// Convert a storage-resolved route into a compaction wire target with an
+    /// explicit output-token cap (`compaction_target_max_tokens`).
+    ///
+    /// Unlike [`Self::from_resolved`], this enforces `compaction_max_tokens`
+    /// even when the resolved route declares a larger `max_output_tokens`, so
+    /// non-reasoning and thinking-disableable endpoints honor the compact
+    /// 2,048-token JSON seal bound while always-on reasoning endpoints preserve
+    /// their declared output headroom.
+    pub fn from_resolved_for_compaction(
+        resolved: ResolvedProviderRoute,
+        compaction_max_tokens: u64,
+    ) -> Self {
+        let mut target = Self::from_resolved(resolved, compaction_max_tokens);
+        target.max_tokens = compaction_max_tokens;
+        target
+    }
+
     /// Account-isolated endpoint identity so a 429/401 on Account A never poisons Account B.
     pub fn endpoint_key(&self) -> String {
         let base = format!(

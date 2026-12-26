@@ -99,6 +99,8 @@ describe('Artificial Analysis blended price', () => {
     expect(blendedModelCost({ input: 8, output: 40, cache_read: 0.4 })).toBeCloseTo(5.88, 6);
     expect(blendedModelCost({ input: 2, output: 10 })).toBeCloseTo(2.8, 6);
     expect(blendedModelCost({ input: 0, output: 0, cache_read: 0 })).toBeNull();
+    expect(blendedModelCost({ input: 2, output: 10, cache_read: null })).toBeCloseTo(2.8, 6);
+    expect(blendedModelCost({ input: null, output: 10 })).toBeNull();
     expect(blendedModelCost(null)).toBeNull();
   });
 });

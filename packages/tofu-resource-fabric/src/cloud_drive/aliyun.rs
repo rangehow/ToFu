@@ -6,6 +6,13 @@ use serde_json::{json, Value};
 // 3. Aliyun Drive (阿里云盘) — Official Open API (`openapi.alipan.com`)
 // ═══════════════════════════════════════════════════════════════════════════
 
+const ALIYUN_TRANSFER_HOSTS: &[&str] = &[
+    "alipan.com",
+    "aliyundrive.net",
+    "aliyundrive.com",
+    "aliyuncs.com",
+];
+
 fn parse_aliyun_secret(secret: Option<&str>) -> Result<(String, Option<String>), CloudDriveError> {
     let raw = clean_secret_str(secret).ok_or_else(|| {
         CloudDriveError::Auth("Aliyun Drive Open API access_token is required.".into())
@@ -330,14 +337,15 @@ pub(super) async fn aliyun_read(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| CloudDriveError::NotFound("Aliyun Drive returned no download URL.".into()))?
         .to_owned();
-    let raw =
-        transport
-            .send(HttpRequest::get(url))
-            .await
-            .map_err(|e| CloudDriveError::Upstream {
-                status: None,
-                message: format!("Aliyun Drive download failed: {e}"),
-            })?;
+    let validated_dl =
+        validate_upstream_transfer_url(&url, ALIYUN_TRANSFER_HOSTS, "Aliyun Drive download")?;
+    let raw = transport
+        .send(HttpRequest::get(validated_dl.as_str()))
+        .await
+        .map_err(|e| CloudDriveError::Upstream {
+            status: None,
+            message: format!("Aliyun Drive download failed: {e}"),
+        })?;
     if !raw.is_success() {
         return Err(CloudDriveError::Upstream {
             status: Some(raw.status),
@@ -467,46 +475,62 @@ pub(super) async fn aliyun_write(
     let cjson = create_rep.json();
     let file_id = cjson["file_id"].as_str().unwrap_or("").to_owned();
     let upload_id = cjson["upload_id"].as_str().unwrap_or("").to_owned();
-    if let Some(up_url) = cjson["part_info_list"][0]["upload_url"].as_str() {
-        let put_rep = transport
-            .send(HttpRequest {
-                method: "PUT".into(),
-                url: up_url.to_owned(),
-                headers: Vec::new(),
-                body: content.to_vec(),
-            })
-            .await
-            .map_err(|e| CloudDriveError::Upstream {
-                status: None,
-                message: format!("Aliyun Drive PUT failed: {e}"),
-            })?;
-        if !put_rep.is_success() {
-            return Err(CloudDriveError::Upstream {
-                status: Some(put_rep.status),
-                message: format!("Aliyun Drive PUT returned HTTP {}.", put_rep.status),
-            });
-        }
-        let comp_rep = transport
-            .send(
-                HttpRequest::post("https://openapi.alipan.com/adrive/v1.0/openFile/complete")
-                    .with_header("authorization", format!("Bearer {token}"))
-                    .with_json(&json!({
-                        "drive_id": drive_id,
-                        "file_id": file_id,
-                        "upload_id": upload_id,
-                    })),
-            )
-            .await
-            .map_err(|e| CloudDriveError::Upstream {
-                status: None,
-                message: format!("Aliyun Drive complete failed: {e}"),
-            })?;
-        if !comp_rep.is_success() {
-            return Err(CloudDriveError::Upstream {
-                status: Some(comp_rep.status),
-                message: format!("Aliyun Drive complete returned HTTP {}.", comp_rep.status),
-            });
-        }
+    if cjson["rapid_upload"].as_bool() == Some(true) {
+        return Ok(CloudDriveWriteResult {
+            path: norm,
+            id: (!file_id.is_empty()).then_some(file_id),
+            bytes_written: content.len(),
+            is_folder: false,
+            ok: true,
+        });
+    }
+    let up_url = cjson["part_info_list"][0]["upload_url"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CloudDriveError::Upstream {
+            status: None,
+            message: "Aliyun Drive create upload returned no part upload_url.".into(),
+        })?;
+    let validated_up =
+        validate_upstream_transfer_url(up_url, ALIYUN_TRANSFER_HOSTS, "Aliyun Drive upload")?;
+    let put_rep = transport
+        .send(HttpRequest {
+            method: "PUT".into(),
+            url: validated_up.as_str().to_owned(),
+            headers: Vec::new(),
+            body: content.to_vec(),
+        })
+        .await
+        .map_err(|e| CloudDriveError::Upstream {
+            status: None,
+            message: format!("Aliyun Drive PUT failed: {e}"),
+        })?;
+    if !put_rep.is_success() {
+        return Err(CloudDriveError::Upstream {
+            status: Some(put_rep.status),
+            message: format!("Aliyun Drive PUT returned HTTP {}.", put_rep.status),
+        });
+    }
+    let comp_rep = transport
+        .send(
+            HttpRequest::post("https://openapi.alipan.com/adrive/v1.0/openFile/complete")
+                .with_header("authorization", format!("Bearer {token}"))
+                .with_json(&json!({
+                    "drive_id": drive_id,
+                    "file_id": file_id,
+                    "upload_id": upload_id,
+                })),
+        )
+        .await
+        .map_err(|e| CloudDriveError::Upstream {
+            status: None,
+            message: format!("Aliyun Drive complete failed: {e}"),
+        })?;
+    if !comp_rep.is_success() {
+        return Err(CloudDriveError::Upstream {
+            status: Some(comp_rep.status),
+            message: format!("Aliyun Drive complete returned HTTP {}.", comp_rep.status),
+        });
     }
     Ok(CloudDriveWriteResult {
         path: norm,

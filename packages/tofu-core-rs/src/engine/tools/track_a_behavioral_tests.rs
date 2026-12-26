@@ -183,6 +183,63 @@ fn bind_project(client: &StorageV2Client, owner: u64, project_path: &str, conv_i
     receipt["version"].as_u64().unwrap_or(1)
 }
 
+fn seed_full_delegation(root: &Path, owner: u64) {
+    fs::write(
+        root.join("lifecycle_approvals.json"),
+        json!({
+            "records": [],
+            "delegations": {
+                owner.to_string(): {
+                    "state": "granted",
+                    "scopes": [
+                        "restart",
+                        "conversation_control",
+                        "owner_settings",
+                        "project_lifecycle",
+                        "project_repair",
+                        "scheduler",
+                        "lead_authority"
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn seed_observed_working_fact(
+    client: &StorageV2Client,
+    owner: u64,
+    conv_id: &str,
+    fact_id: &str,
+    rev: i64,
+) {
+    let tenant = client.tenant_id().map(|id| id.to_string());
+    let scoped = tofu_contracts::working_facts_records::ScopedRecord::new(
+        owner,
+        tenant.as_deref(),
+        conv_id,
+        super::coordination_runtime::sha256_hex,
+    );
+    let mut doc = serde_json::Map::new();
+    doc.insert(
+        "facts".into(),
+        json!({ fact_id: {"revision": rev, "kind": "observation"} }),
+    );
+    let prepared = scoped
+        .prepare_write(doc, 0, super::coordination_runtime::sha256_hex)
+        .unwrap();
+    client
+        .command(
+            "record.put",
+            Some(&prepared.request),
+            Some(&prepared.command_id),
+            None,
+        )
+        .unwrap();
+}
+
 fn make_port(
     client: Arc<StorageV2Client>,
     owner: u64,
@@ -320,8 +377,8 @@ fn deliverable_1_turn_dispatch_mode_input_actor_and_busy_lane_steer_queue_fallba
 
     let (_, settled_asgn, _) = find_assignment(&client, owner, &asgn_id).unwrap().unwrap();
     assert_eq!(settled_asgn["status"], json!("completed"));
-    // Verify the settlement wake actually steered `coord-alpha`'s active attempt
-    // (recorded in `_userSteerInjects` on the active Turn projection)!
+    // Verify the settlement wake was durably recorded for `coord-alpha` (either
+    // injected into `_userSteerInjects` or persisted in `lead.inbox.v1` for coalesced wake)!
     let active_turns = client
         .query(
             "turn.list",
@@ -335,9 +392,18 @@ fn deliverable_1_turn_dispatch_mode_input_actor_and_busy_lane_steer_queue_fallba
             None,
         )
         .unwrap();
+    let inbox_items = crate::engine::tools::lead_inbox::list_unread_lead_inbox(
+        &client,
+        owner as i64,
+        "coord-alpha",
+    )
+    .unwrap();
+    let in_inbox = inbox_items.iter().any(|item| {
+        item.subject_id == asgn_id && item.summary.contains("Worker Settlement Notice")
+    });
     assert!(
-        active_turns.to_string().contains("Worker Settlement Notice"),
-        "expected settlement wake steer in _userSteerInjects on busy parent turn, got {active_turns}"
+        active_turns.to_string().contains("Worker Settlement Notice") || in_inbox,
+        "expected settlement wake in _userSteerInjects or lead.inbox.v1 on busy parent, turns={active_turns}, inbox={inbox_items:?}"
     );
 
     // 3. `control_conversation(steer)` on busy `coord-alpha` steers active attempt!
@@ -481,6 +547,7 @@ fn deliverable_2_worker_job_filtering_and_request_cancel_now_ms() {
     assert!(!e, "{st_b}");
     assert_eq!(st_b["running"], json!(true));
 
+    seed_full_delegation(&root, owner);
     // `resume_stalled_continuation` on idle lead is NOT blocked by Watchdog's own active job!
     let (e, resumed) = call_tool(
         &port,
@@ -500,6 +567,7 @@ fn deliverable_3_conversation_settings_update_uses_updates_field() {
     let root = temp_dir("d3-data");
     let home = router_home_path(&root, owner);
     fs::create_dir_all(&home).unwrap();
+    seed_full_delegation(&root, owner);
     create_conv(&client, owner, "router-0", &home, "global_router_l0");
     bind_project(&client, owner, &home, "router-0");
 
@@ -523,12 +591,7 @@ fn deliverable_3_conversation_settings_update_uses_updates_field() {
     let (e, upd) = call_tool(
         &port,
         "router_project",
-        json!({
-            "action": "update_defaults",
-            "project_path": proj.to_string_lossy(),
-            "worker_model": "claude-sonnet-4-6",
-            "worker_thinking_depth": "high",
-        }),
+        json!({"action": "update_defaults", "project_path": proj.to_string_lossy(), "worker_model": "claude-sonnet-4-6", "worker_thinking_depth": "high"}),
     );
     assert!(!e, "update_defaults failed: {upd}");
 
@@ -723,7 +786,8 @@ fn deliverable_4_channels_v1_canonical_keys_c7_c11_policies_atomic_approval_and_
         .iter()
         .any(|r| r["value"]["itemId"].as_str() == Some(&draft_id)));
 
-    // 5. `channel_outbox` lists canonical item, and `channel_outbox_approve` promotes atomically + wakes!
+    // 5. `channel_outbox` lists canonical item, and `channel_outbox_approve` promotes atomically + wakes
+    //    when called under a genuine human owner Turn naming the draft's approval code!
     let (e, ob_list) = call_tool(
         &router_port,
         "channel_outbox",
@@ -733,8 +797,42 @@ fn deliverable_4_channels_v1_canonical_keys_c7_c11_policies_atomic_approval_and_
     assert_eq!(ob_list["count"], json!(1));
     assert_eq!(ob_list["items"][0]["id"], json!(draft_id));
 
+    let approval_code = draft_send["approval_code"].as_str().unwrap();
+    let approve_pair = client
+        .command(
+            "turn.create_pair",
+            json!({
+                "conversation_id": "router-0",
+                "user_id": owner,
+                "command_id": "router-0-approve-draft-1",
+                "input_projection": {"content": format!("批准 {approval_code}"), "origin": {"initiator": "human"}},
+                "config": {"model": "test-model", "sessionRole": "global_router_l0"},
+                "now": 1_750_000_000_010u64,
+                "conversation_defaults": {"allowCreate": true, "title": "Router 0", "settings": {}}
+            })
+            .as_object(),
+            Some("router-0-approve-draft-1"),
+            None,
+        )
+        .unwrap();
+    let approve_reply_turn_id = approve_pair["turn"]["turnId"].as_str().unwrap().to_owned();
+    let wake_approve = Arc::clone(&wake_count);
+    let approve_port = ProductionToolPort::new(
+        PathBuf::from(&home),
+        owner,
+        approve_reply_turn_id,
+        None,
+        None,
+    )
+    .with_storage(Arc::clone(&client), "router-0".to_owned())
+    .with_data_root(root.clone())
+    .with_session_role(SessionRole::GlobalRouterL0)
+    .with_channel_outbox_wake(Arc::new(move |woken_owner| {
+        assert_eq!(woken_owner, owner);
+        wake_approve.fetch_add(1, Ordering::SeqCst);
+    }));
     let (e, approved) = call_tool(
-        &router_port,
+        &approve_port,
         "channel_outbox_approve",
         json!({"item_id": draft_id, "decision": "approve"}),
     );
@@ -765,7 +863,7 @@ fn deliverable_4_channels_v1_canonical_keys_c7_c11_policies_atomic_approval_and_
     let (e, cfg_out) = call_tool(
         &router_port,
         "channel_configure_thread",
-        json!({"thread": "dx:gid:100", "mode": "auto", "reply_policy": "auto"}),
+        json!({"thread": "dx:gid:100", "mode": "watch", "reply_policy": "auto"}),
     );
     assert!(!e, "{cfg_out}");
     assert_eq!(cfg_out["replyPolicy"], json!("auto"));
@@ -1241,7 +1339,7 @@ fn deliverable_7_watchdog_scheduler_namespaces_and_real_snapshot() {
     assert!(rc["recheck"]["schedule"]
         .as_str()
         .unwrap()
-        .starts_with("once:"));
+        .starts_with("@once:"));
     let first_task_id = rc["recheck"]["task_id"].as_str().unwrap().to_owned();
     assert!(
         first_task_id.starts_with("wd-recheck-")
@@ -1283,7 +1381,7 @@ fn deliverable_7_watchdog_scheduler_namespaces_and_real_snapshot() {
         .iter()
         .filter(|t| {
             t["target_conv_id"] == json!("wd-0")
-                && t["schedule"].as_str().unwrap_or("").starts_with("once:")
+                && t["schedule"].as_str().unwrap_or("").starts_with("@once:")
         })
         .collect();
     assert_eq!(
@@ -1354,6 +1452,7 @@ fn deliverable_8_router_project_route_repair_restart_list_autonomy_dag_and_surfa
 
     create_conv(&client, owner, "router-0", &home, "global_router_l0");
     bind_project(&client, owner, &home, "router-0");
+    seed_full_delegation(&root, owner);
 
     let router_port = make_port(
         Arc::clone(&client),
@@ -1669,8 +1768,8 @@ fn deliverable_8_router_project_route_repair_restart_list_autonomy_dag_and_surfa
     fs::write(
         root.join("lifecycle_approvals.json"),
         json!({
-            "records": [{"id": "appr-d8-1", "action": "restart", "status": "approved"}],
-            "delegations": {owner.to_string(): {"state": "granted"}}
+            "records": [{"id": "appr-d8-1", "action": "restart", "status": "approved", "owner_user_id": owner}],
+            "delegations": {owner.to_string(): {"state": "granted", "scopes": ["restart", "project_lifecycle", "owner_settings"]}}
         })
         .to_string(),
     )
@@ -2470,6 +2569,7 @@ fn hardening_watchdog_dual_namespaces_delegation_gates_route_r2_r4_and_unattende
     assert_eq!(gamma_unconsumed["unreviewed_worker_results"], json!(1));
 
     // 2. Settings allowlist + standing delegation + audit on `owner_settings` & `router_project`.
+    seed_full_delegation(&root, owner);
     let (e, bad_owner_setting) = call_tool(
         &router_port,
         "owner_settings",
@@ -2524,11 +2624,7 @@ fn hardening_watchdog_dual_namespaces_delegation_gates_route_r2_r4_and_unattende
     );
 
     // Restore delegation and verify `resume_stalled_continuation` succeeds and audits.
-    fs::write(
-        root.join("lifecycle_approvals.json"),
-        json!({"delegations": {owner.to_string(): {"state": "granted"}}}).to_string(),
-    )
-    .unwrap();
+    seed_full_delegation(&root, owner);
     let (e, ok_resume) = call_tool(
         &watchdog_port,
         "resume_stalled_continuation",
@@ -3789,19 +3885,14 @@ fn review_loops_end_to_end_init_rework_pass_impasse_and_poll_discovery() {
         &root,
         None,
     );
+    let rev_cust_conv = rev_cust_doc["worker_conversation_id"].as_str().unwrap();
+    seed_observed_working_fact(&client, owner, rev_cust_conv, "wf_units_1", 1);
     settle_delegated_worker_attempt(
         &client,
         owner,
-        rev_cust_doc["worker_conversation_id"].as_str().unwrap(),
+        rev_cust_conv,
         rev_cust_doc["attempt_id"].as_str(),
-        &json!({
-            "owner": owner,
-            "assignmentId": rev_cust_aid,
-            "parentConversationId": "coord-review",
-            "projectPath": proj_str,
-            "workspace": proj_str,
-            "title": "Review custom2",
-        }),
+        &json!({"owner": owner, "assignmentId": rev_cust_aid, "parentConversationId": "coord-review", "projectPath": proj_str, "workspace": proj_str, "title": "Review custom2"}),
         "completed",
         "Units verified.\nREVIEW_FACT: wf_units_1@1\nREVIEW_VERDICT: pass",
         None,
@@ -3871,19 +3962,14 @@ fn review_loops_end_to_end_init_rework_pass_impasse_and_poll_discovery() {
     for (lbl, rev_val) in r2_reviewers {
         let aid = rev_val.as_str().unwrap();
         let (_, rdoc, _) = find_assignment(&client, owner, aid).unwrap().unwrap();
+        let rev_conv = rdoc["worker_conversation_id"].as_str().unwrap();
+        seed_observed_working_fact(&client, owner, rev_conv, "wf_r2", 1);
         settle_delegated_worker_attempt(
             &client,
             owner,
-            rdoc["worker_conversation_id"].as_str().unwrap(),
+            rev_conv,
             rdoc["attempt_id"].as_str(),
-            &json!({
-                "owner": owner,
-                "assignmentId": aid,
-                "parentConversationId": "coord-review",
-                "projectPath": proj_str,
-                "workspace": proj_str,
-                "title": format!("Round 2 {lbl}"),
-            }),
+            &json!({"owner": owner, "assignmentId": aid, "parentConversationId": "coord-review", "projectPath": proj_str, "workspace": proj_str, "title": format!("Round 2 {lbl}")}),
             "completed",
             "Re-verified results.txt total=10.\nREVIEW_FACT: wf_r2@1\nREVIEW_VERDICT: pass",
             None,
@@ -3960,32 +4046,39 @@ fn review_loops_end_to_end_init_rework_pass_impasse_and_poll_discovery() {
         "expected author impasse reason: {imp_poll_out}"
     );
 
-    // 9. delegate_project_work also admits `codex_app_server` and `claude_code` runtimes.
-    let (cx_err, cx_out) = call_tool(
-        &coord_port,
-        "delegate_project_work",
-        json!({
-            "objective": "Run Codex worker task",
-            "project_path": proj_str,
-            "runtime": "codex_app_server",
-            "idempotency_key": "ext-codex-1",
-        }),
-    );
-    assert!(!cx_err, "codex_app_server delegation failed: {cx_out}");
-    assert_eq!(cx_out["runtime"], json!("codex_app_server"));
-
-    let (cl_err, cl_out) = call_tool(
-        &coord_port,
-        "delegate_project_work",
-        json!({
-            "objective": "Run Claude worker task",
-            "project_path": proj_str,
-            "runtime": "claude_code",
-            "idempotency_key": "ext-claude-1",
-        }),
-    );
-    assert!(!cl_err, "claude_code delegation failed: {cl_out}");
-    assert_eq!(cl_out["runtime"], json!("claude_code"));
+    // 9. delegate_project_work accepts `codex_app_server` and `claude_code` runtimes
+    //    (using the external driver when host-admitted + installed, or falling back cleanly to native).
+    for (driver, idem) in [
+        ("codex_app_server", "ext-codex-1"),
+        ("claude_code", "ext-claude-1"),
+    ] {
+        let (ext_err, ext_out) = call_tool(
+            &coord_port,
+            "delegate_project_work",
+            json!({
+                "objective": format!("Run {driver} worker task"),
+                "project_path": proj_str,
+                "runtime": driver,
+                "idempotency_key": idem,
+            }),
+        );
+        assert!(!ext_err, "{driver} delegation failed: {ext_out}");
+        assert!(
+            !ext_out["assignment_id"].as_str().unwrap_or("").is_empty(),
+            "{driver} delegation must create assignment: {ext_out}"
+        );
+        let cli_present = tofu_agent_runtime::registry::resolve_pair(driver, None)
+            .and_then(tofu_agent_runtime::registry::find_cli_executable)
+            .is_some();
+        if owner == 1 && cli_present {
+            assert_eq!(ext_out["runtime"], json!(driver));
+        } else {
+            assert!(
+                ext_out["runtime"] == json!(driver) || ext_out["runtime"].is_null(),
+                "unexpected runtime field for {driver}: {ext_out}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -5268,300 +5361,5 @@ fn deliverable_9_coordination_note_names_human_source_and_route_to_project_accep
 ///   active human steer id(s);
 /// - the committed steer is in the Turn projection immediately (transcript
 ///   consumers see it before any model boundary or settlement).
-#[test]
-fn route_to_project_resolves_live_human_steer_by_id_and_stale_source_turn_excerpt() {
-    use crate::engine::storage_v2::WorkerClaim;
-
-    let owner = 211u64;
-    let db = IsolatedTofuDb::start("route-steer", owner);
-    let client = db.client();
-    let root = temp_dir("route-steer-data");
-    let home = router_home_path(&root, owner);
-    fs::create_dir_all(&home).unwrap();
-    create_conv(&client, owner, "router-0", &home, "global_router_l0");
-
-    let mut target_paths = Vec::new();
-    for n in 1..=2 {
-        let proj = root.join(format!("repo-route-{n}"));
-        init_git_repo(&proj);
-        let proj_str = normalize_project_path(&proj.to_string_lossy());
-        let coord = format!("coord-route-{n}");
-        create_conv(&client, owner, &coord, &proj_str, "project_coordinator_l1");
-        bind_project(&client, owner, &proj_str, &coord);
-        target_paths.push(proj_str);
-    }
-
-    let owner_text = "请检查论文图的质量";
-    let now = 1_750_200_000_000u64;
-    let pair = client
-        .command(
-            "turn.create_pair",
-            json!({
-                "conversation_id": "router-0",
-                "user_id": owner,
-                "command_id": "router-live-steer-pair-1",
-                "input_projection": {
-                    "content": owner_text,
-                    "origin": {"initiator": "human"}
-                },
-                "config": {"model": "test-model", "sessionRole": "global_router_l0"},
-                "now": now,
-                "conversation_defaults": {
-                    "allowCreate": true,
-                    "title": "Router",
-                    "createdAt": now,
-                    "settings": {}
-                }
-            })
-            .as_object(),
-            Some("router-live-steer-pair-1"),
-            None,
-        )
-        .unwrap();
-    let human_turn_id = pair["submittedTurn"]["turnId"].as_str().unwrap().to_owned();
-    let reply_turn_id = pair["turn"]["turnId"].as_str().unwrap().to_owned();
-    let reply_attempt_id = pair["attempt"]["attemptId"].as_str().unwrap().to_owned();
-    client
-        .command(
-            "turn.attempt.bind",
-            json!({
-                "attempt_id": reply_attempt_id,
-                "task_id": "task-router-live-steer",
-                "user_id": owner
-            })
-            .as_object(),
-            Some("bind-router-live-steer"),
-            None,
-        )
-        .unwrap();
-
-    let steer_text = "一定一定要让Tofu想办法再去优化机制。你们要配合，让我们的Tofu负责人和论文负责人打通、配合起来。";
-    let steer = client
-        .command(
-            "turn.steer.commit",
-            json!({
-                "conversation_id": "router-0",
-                "user_id": owner,
-                "attempt_id": reply_attempt_id,
-                "command_id": "router-live-steer-1",
-                "text": steer_text,
-                "author": {
-                    "actor": "human",
-                    "text": steer_text
-                }
-            })
-            .as_object(),
-            Some("router-live-steer-1"),
-            None,
-        )
-        .unwrap();
-    assert_eq!(steer["steered"], json!(true), "{steer}");
-
-    // Transcript projection: the pending steer is visible on the reply Turn immediately.
-    let live_turn = client
-        .query(
-            "turn.get",
-            json!({
-                "conversation_id": "router-0",
-                "user_id": owner,
-                "turn_id": reply_turn_id,
-                "include_projection": true
-            })
-            .as_object(),
-            None,
-            None,
-        )
-        .unwrap();
-    let pending = live_turn
-        .pointer("/projection/_userSteerInjects/0")
-        .expect("pending steer must be in the reply Turn projection immediately");
-    assert_eq!(pending["commandId"], json!("router-live-steer-1"));
-    assert_eq!(pending["deliveryState"], json!("pending"));
-    assert_eq!(pending["author"]["actor"], json!("human"));
-    assert_eq!(pending["author"]["text"], json!(steer_text));
-
-    // A nonhuman steer (e.g. watchdog notice) committed onto the reply must never
-    // grant owner authority, even with a matching verbatim excerpt.
-    let nonhuman_text = "[Watchdog Notice] nonhuman steering context";
-    client
-        .command(
-            "turn.steer.commit",
-            json!({
-                "conversation_id": "router-0",
-                "user_id": owner,
-                "attempt_id": reply_attempt_id,
-                "command_id": "router-nonhuman-steer-1",
-                "text": nonhuman_text,
-                "author": {
-                    "actor": "virtual_user",
-                    "text": nonhuman_text,
-                    "origin": {"initiator": "proactive"}
-                }
-            })
-            .as_object(),
-            Some("router-nonhuman-steer-1"),
-            None,
-        )
-        .unwrap();
-
-    // Scope the tool to the live reply Turn so the active steer record resolves
-    // exactly as in production execution.
-    let router_port = ProductionToolPort::new(
-        PathBuf::from(&home),
-        owner,
-        "task-router-live-steer".to_owned(),
-        None,
-        None,
-    )
-    .with_storage(Arc::clone(&client), "router-0".to_owned())
-    .with_data_root(root.clone())
-    .with_session_role(SessionRole::GlobalRouterL0)
-    .with_working_file_sources(
-        None,
-        &reply_turn_id,
-        &reply_attempt_id,
-        WorkerClaim {
-            worker_id: "worker-router-test".to_owned(),
-            fencing_token: 1,
-        },
-    );
-
-    // 1) source_steer_id alone forwards the live owner steer.
-    let (is_err, accepted) = call_tool(
-        &router_port,
-        "route_to_project",
-        json!({
-            "project_path": target_paths[0],
-            "source_steer_id": "router-live-steer-1",
-            "owner_excerpt": steer_text
-        }),
-    );
-    assert!(
-        !is_err,
-        "live human steer must forward by source_steer_id: {accepted}"
-    );
-    assert_eq!(accepted["ok"], json!(true), "{accepted}");
-    assert_eq!(
-        accepted["forwarded_from"]["steerId"],
-        json!("router-live-steer-1")
-    );
-    assert_eq!(accepted["forwarded_from"]["turnId"], json!(reply_turn_id));
-
-    // 2) A stale source_turn_id (the Turn that started this reply) with an exact
-    //    excerpt from the one active human steer resolves to that steer record.
-    let (is_err, resolved) = call_tool(
-        &router_port,
-        "route_to_project",
-        json!({
-            "project_path": target_paths[1],
-            "source_turn_id": human_turn_id,
-            "owner_excerpt": "一定一定要让Tofu想办法再去优化机制"
-        }),
-    );
-    assert!(
-        !is_err,
-        "stale source_turn_id with an exact active-steer excerpt must resolve: {resolved}"
-    );
-    assert_eq!(resolved["ok"], json!(true), "{resolved}");
-    assert_eq!(
-        resolved["forwarded_from"]["steerId"],
-        json!("router-live-steer-1")
-    );
-    assert_eq!(resolved["forwarded_from"]["turnId"], json!(reply_turn_id));
-
-    // 3) Explicit nonhuman steer is rejected.
-    let (is_err, refused) = call_tool(
-        &router_port,
-        "route_to_project",
-        json!({
-            "project_path": target_paths[0],
-            "source_steer_id": "router-nonhuman-steer-1",
-            "owner_excerpt": nonhuman_text
-        }),
-    );
-    assert!(is_err, "nonhuman steer must be refused: {refused}");
-    assert_eq!(
-        refused["error"],
-        json!("source_steer_not_human"),
-        "{refused}"
-    );
-
-    // 4) A stale source_turn_id whose excerpt matches only a nonhuman steer is
-    //    refused; the error names the active human steer id, never the nonhuman one.
-    let (is_err, mismatch) = call_tool(
-        &router_port,
-        "route_to_project",
-        json!({
-            "project_path": target_paths[0],
-            "source_turn_id": human_turn_id,
-            "owner_excerpt": "[Watchdog Notice]"
-        }),
-    );
-    assert!(
-        is_err,
-        "nonhuman steer excerpt must not resolve: {mismatch}"
-    );
-    assert_eq!(
-        mismatch["error"],
-        json!("owner_excerpt_mismatch"),
-        "{mismatch}"
-    );
-    assert_eq!(
-        mismatch["active_steer_id"],
-        json!("router-live-steer-1"),
-        "{mismatch}"
-    );
-    assert_eq!(
-        mismatch["active_steer_ids"],
-        json!(["router-live-steer-1"]),
-        "{mismatch}"
-    );
-
-    // 5) Two active human steers matching one excerpt are ambiguous and refused
-    //    with the active steer ids so the caller can pass source_steer_id.
-    client
-        .command(
-            "turn.steer.commit",
-            json!({
-                "conversation_id": "router-0",
-                "user_id": owner,
-                "attempt_id": reply_attempt_id,
-                "command_id": "router-live-steer-2",
-                "text": "你们要配合把图修好",
-                "author": {
-                    "actor": "human",
-                    "text": "你们要配合把图修好"
-                }
-            })
-            .as_object(),
-            Some("router-live-steer-2"),
-            None,
-        )
-        .unwrap();
-    let (is_err, ambiguous) = call_tool(
-        &router_port,
-        "route_to_project",
-        json!({
-            "project_path": target_paths[0],
-            "source_turn_id": human_turn_id,
-            "owner_excerpt": "你们要配合"
-        }),
-    );
-    assert!(is_err, "ambiguous active steers must refuse: {ambiguous}");
-    assert_eq!(
-        ambiguous["error"],
-        json!("owner_excerpt_mismatch"),
-        "{ambiguous}"
-    );
-    assert!(ambiguous.get("active_steer_id").is_none(), "{ambiguous}");
-    assert_eq!(
-        ambiguous["active_steer_ids"],
-        json!(["router-live-steer-1", "router-live-steer-2"]),
-        "{ambiguous}"
-    );
-    assert_eq!(
-        ambiguous["matched_steer_ids"],
-        json!(["router-live-steer-1", "router-live-steer-2"]),
-        "{ambiguous}"
-    );
-}
+#[path = "track_a_behavioral_w3a_tests.rs"]
+mod extra_live_steer_tests;

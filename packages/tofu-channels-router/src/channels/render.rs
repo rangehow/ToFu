@@ -280,7 +280,7 @@ fn feishu_header_template(severity: ReportSeverity) -> &'static str {
         ReportSeverity::Success => "green",
         ReportSeverity::Info => "blue",
         ReportSeverity::ActionRequired => "orange",
-        ReportSeverity::Warning => "amber",
+        ReportSeverity::Warning => "yellow",
         ReportSeverity::Critical => "red",
     }
 }
@@ -1673,8 +1673,24 @@ fn inline_markdown_to_telegram_html(line: &str) -> String {
     out
 }
 
+fn escape_slack_mrkdwn(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn inline_markdown_to_slack(line: &str) -> String {
-    let with_links = replace_markdown_links(line, |label, url| {
+    // Escape Slack special tokens (`<!channel>`, `<!here>`, `<@U...>`, `&`, `<`, `>`)
+    // before converting valid Markdown links into `<url|label>` syntax.
+    let escaped = escape_slack_mrkdwn(line);
+    let with_links = replace_markdown_links(&escaped, |label, url| {
         if url.is_empty() {
             label.to_owned()
         } else {

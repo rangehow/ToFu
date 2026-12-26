@@ -1083,31 +1083,41 @@ fn has_cjk(text: &str) -> bool {
     text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
 }
 
-fn jargon_re(term: &str) -> Regex {
-    Regex::new(&format!(r"(?i)\b{}\b", regex::escape(term))).expect("valid jargon regex")
+fn jargon_replacements() -> &'static [(Regex, &'static str, &'static str)] {
+    static RE: OnceLock<Vec<(Regex, &'static str, &'static str)>> = OnceLock::new();
+    RE.get_or_init(|| {
+        const PAIRS: &[(&str, &str, &str)] = &[
+            ("Workers", "后台任务", "background tasks"),
+            ("Worker", "后台任务", "background task"),
+            ("assignments", "任务", "tasks"),
+            ("assignment", "任务", "task"),
+            ("settlements", "处理结果", "results"),
+            ("settlement", "处理结果", "result"),
+            ("worktrees", "工作副本", "working copies"),
+            ("worktree", "工作副本", "working copy"),
+            ("relay", "转交", "handoff"),
+            ("Watchdog", "系统巡检", "system monitor"),
+            ("Coordinator", "负责人", "lead"),
+        ];
+        PAIRS
+            .iter()
+            .filter_map(|&(term, zh, en)| {
+                Regex::new(&format!(r"(?i)\b{}\b", regex::escape(term)))
+                    .ok()
+                    .map(|re| (re, zh, en))
+            })
+            .collect()
+    })
 }
 
 /// Plain-language replacements for internal English jargon. CJK copy gets
 /// Chinese plain words; other copy gets English plain words.
 fn plain_language_copy(text: &str) -> String {
     let zh = has_cjk(text);
-    let pairs: &[(&str, &str, &str)] = &[
-        ("Workers", "后台任务", "background tasks"),
-        ("Worker", "后台任务", "background task"),
-        ("assignments", "任务", "tasks"),
-        ("assignment", "任务", "task"),
-        ("settlements", "处理结果", "results"),
-        ("settlement", "处理结果", "result"),
-        ("worktrees", "工作副本", "working copies"),
-        ("worktree", "工作副本", "working copy"),
-        ("relay", "转交", "handoff"),
-        ("Watchdog", "系统巡检", "system monitor"),
-        ("Coordinator", "负责人", "lead"),
-    ];
     let mut out = text.to_owned();
-    for (term, zh_word, en_word) in pairs {
+    for (re, zh_word, en_word) in jargon_replacements() {
         let replacement = if zh { zh_word } else { en_word };
-        out = jargon_re(term).replace_all(&out, *replacement).into_owned();
+        out = re.replace_all(&out, *replacement).into_owned();
     }
     out
 }

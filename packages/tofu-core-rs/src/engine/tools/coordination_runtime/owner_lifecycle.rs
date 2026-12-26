@@ -592,8 +592,10 @@ pub(in crate::engine::tools) fn tool_repair_project(
 /// Verify that the owner's standing delegation to leads (`docs/ROUTER.md` R9,
 /// R11, R12) authorizes `required_scope` for the current caller in
 /// `lifecycle_approvals.json`. Fails closed when `data_root` is missing, when
-/// the file is malformed, when `state != "granted"`, when `required_scope` is
-/// absent from `scopes`, or when a bound Global Router `grantee` mismatches.
+/// `lifecycle_approvals.json` is absent or malformed, when `delegations`, the
+/// owner's entry, or `scopes` is missing, when `state != "granted"`, when
+/// `required_scope` is absent from `scopes`, or when a bound Global Router
+/// `grantee` mismatches.
 pub(in crate::engine::tools) fn check_owner_standing_delegation(
     cc: &CoordinationContext<'_>,
     required_scope: &str,
@@ -606,27 +608,25 @@ pub(in crate::engine::tools) fn check_owner_standing_delegation(
     };
     let owner = cc.storage.owner_user_id;
     let path = root.join("lifecycle_approvals.json");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(format!(
-                "Could not read owner delegation file {}: {err}",
-                path.display()
-            ));
-        }
-    };
+    let text = std::fs::read_to_string(&path).map_err(|err| {
+        format!(
+            "Owner standing delegation store {} is missing or unreadable: {err}",
+            path.display()
+        )
+    })?;
     let doc: Value = serde_json::from_str(&text)
         .map_err(|err| format!("Malformed lifecycle_approvals.json: {err}"))?;
     let owner_key = owner.to_string();
-    let Some(delegations) = doc.get("delegations") else {
-        return Ok(());
-    };
-    let Some(delegations_obj) = delegations.as_object() else {
-        return Err("Malformed lifecycle_approvals.json: delegations must be an object".to_owned());
+    let Some(delegations_obj) = doc.get("delegations").and_then(Value::as_object) else {
+        return Err(
+            "Owner standing delegation is missing a `delegations` object in lifecycle_approvals.json"
+                .to_owned(),
+        );
     };
     let Some(raw_rec) = delegations_obj.get(&owner_key) else {
-        return Ok(());
+        return Err(format!(
+            "Owner standing lead delegation is not granted for owner {owner} in lifecycle_approvals.json"
+        ));
     };
     let Some(rec) = raw_rec.as_object() else {
         return Err(format!(
@@ -639,12 +639,15 @@ pub(in crate::engine::tools) fn check_owner_standing_delegation(
             "Owner standing lead delegation is not active (state={state:?}) in lifecycle_approvals.json"
         ));
     }
-    if let Some(scopes) = rec.get("scopes").and_then(Value::as_array) {
-        if !scopes.iter().any(|s| s.as_str() == Some(required_scope)) {
-            return Err(format!(
-                "Owner standing delegation does not grant required scope `{required_scope}`"
-            ));
-        }
+    let Some(scopes) = rec.get("scopes").and_then(Value::as_array) else {
+        return Err(format!(
+            "Owner standing delegation for owner {owner} is missing required `scopes` array in lifecycle_approvals.json"
+        ));
+    };
+    if !scopes.iter().any(|s| s.as_str() == Some(required_scope)) {
+        return Err(format!(
+            "Owner standing delegation does not grant required scope `{required_scope}`"
+        ));
     }
     if cc.role == SessionRole::GlobalRouterL0 {
         if let Some(grantee) = rec.get("grantee").and_then(Value::as_object) {
@@ -682,12 +685,44 @@ pub(in crate::engine::tools) fn check_owner_standing_delegation(
     Ok(())
 }
 
-/// Verify that an explicit, unexpired owner lifecycle approval record exists in
-/// `lifecycle_approvals.json` before a live server restart (`docs/ROUTER.md` R9).
+fn approval_record_owner_user_id(obj: &Map<String, Value>) -> Option<u64> {
+    let parse_uid = |v: &Value| -> Option<u64> {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    };
+    for key in ["owner_user_id", "ownerUserId", "owner", "user_id"] {
+        if let Some(uid) = obj.get(key).and_then(parse_uid) {
+            return Some(uid);
+        }
+    }
+    if let Some(via) = obj.get("decided_via").and_then(Value::as_object) {
+        for key in ["owner_user_id", "ownerUserId", "owner", "user_id"] {
+            if let Some(uid) = via.get(key).and_then(parse_uid) {
+                return Some(uid);
+            }
+        }
+        if let Some(subj) = via.get("subject").and_then(Value::as_str) {
+            if let Some(raw) = subj.trim().strip_prefix("user:") {
+                if let Ok(uid) = raw.parse::<u64>() {
+                    return Some(uid);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Verify that an explicit, unexpired, owner-matched lifecycle approval record
+/// exists in `lifecycle_approvals.json` before a live server restart
+/// (`docs/ROUTER.md` R9).
 pub(in crate::engine::tools) fn verify_restart_lifecycle_approval(
     data_root: &Path,
+    owner_user_id: u64,
     approval_id: Option<&str>,
 ) -> Result<String, String> {
+    if owner_user_id == 0 {
+        return Err("Live server restart requires a valid owner_user_id".to_owned());
+    }
     let path = data_root.join("lifecycle_approvals.json");
     let text = std::fs::read_to_string(&path).map_err(|err| {
         format!(
@@ -715,6 +750,9 @@ pub(in crate::engine::tools) fn verify_restart_lifecycle_approval(
         if !matches!(action, "restart" | "server_restart" | "reload") {
             continue;
         }
+        if approval_record_owner_user_id(obj) != Some(owner_user_id) {
+            continue;
+        }
         let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
         if let Some(wanted) = approval_id.filter(|s| !s.trim().is_empty()) {
             if id != wanted.trim() {
@@ -728,10 +766,9 @@ pub(in crate::engine::tools) fn verify_restart_lifecycle_approval(
         }
         return Ok(id.to_owned());
     }
-    Err(
-        "Live server restart requires an unexpired owner-approved lifecycle approval record (docs/ROUTER.md R9)"
-            .to_owned(),
-    )
+    Err(format!(
+        "Live server restart requires an unexpired owner-approved lifecycle approval record for owner {owner_user_id} (docs/ROUTER.md R9)"
+    ))
 }
 
 pub(in crate::engine::tools) fn resolve_restart_project_path(
@@ -894,21 +931,28 @@ pub(in crate::engine::tools) fn tool_restart_server(
             is_error: true,
         };
     };
-    let verified_approval_id = match verify_restart_lifecycle_approval(data_root, approval_id) {
-        Ok(id) => id,
-        Err(detail) => {
-            append_restart_audit_record(cc, reason, interrupt, &[], "refused_approval_required");
-            return ToolRun::Finished {
-                output: json!({
-                    "ok": false,
-                    "error": "restart_approval_required",
-                    "detail": detail,
-                })
-                .to_string(),
-                is_error: true,
-            };
-        }
-    };
+    let verified_approval_id =
+        match verify_restart_lifecycle_approval(data_root, cc.storage.owner_user_id, approval_id) {
+            Ok(id) => id,
+            Err(detail) => {
+                append_restart_audit_record(
+                    cc,
+                    reason,
+                    interrupt,
+                    &[],
+                    "refused_approval_required",
+                );
+                return ToolRun::Finished {
+                    output: json!({
+                        "ok": false,
+                        "error": "restart_approval_required",
+                        "detail": detail,
+                    })
+                    .to_string(),
+                    is_error: true,
+                };
+            }
+        };
 
     // Enforce active-other-conversations check unless `interrupt: true`.
     let active_jobs =
@@ -1053,3 +1097,7 @@ pub(in crate::engine::tools) fn read_supervisor_restart_status_line(
         .unwrap_or("")
         .to_owned()
 }
+
+#[cfg(test)]
+#[path = "w3a_tests.rs"]
+mod w3a_tests;

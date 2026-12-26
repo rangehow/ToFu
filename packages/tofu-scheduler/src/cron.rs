@@ -419,7 +419,11 @@ pub fn describe_cron(expression: &str) -> String {
         parts.push(format!("on day {dom} of month {mon}"));
     } else if dom != "*" {
         parts.push(format!("on day {dom} of each month"));
-    } else if dow != "*" {
+    } else if mon != "*" {
+        parts.push(format!("in month {mon}"));
+    }
+
+    if dow != "*" {
         if dow == "1-5" {
             parts.push("on weekdays".to_owned());
         } else if dow == "0,6" {
@@ -438,7 +442,8 @@ pub fn describe_cron(expression: &str) -> String {
                 .collect();
             parts.push(format!("on {}", days.join(", ")));
         }
-    } else if hour != "*" && minute != "*" && !minute.starts_with("*/") {
+    } else if dom == "*" && mon == "*" && hour != "*" && minute != "*" && !minute.starts_with("*/")
+    {
         parts.push("daily".to_owned());
     }
 
@@ -664,5 +669,17 @@ mod tests {
         assert!(
             cron_matches_fields(&format!("{} * * * *", "0,".repeat(90)), 0, 0, 1, 1, 0).is_err()
         );
+    }
+
+    #[test]
+    fn describe_cron_preserves_month_and_dow_clauses() {
+        let mon_only = describe_cron("0 9 * 1 *");
+        assert!(mon_only.contains("month 1"), "missing month in: {mon_only}");
+        let dom_and_dow = describe_cron("0 9 13 * 5");
+        assert!(
+            dom_and_dow.contains("day 13"),
+            "missing dom in: {dom_and_dow}"
+        );
+        assert!(dom_and_dow.contains("Fri"), "missing dow in: {dom_and_dow}");
     }
 }

@@ -14,17 +14,28 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Write;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(test)]
-use std::sync::Mutex;
 
 mod builtins;
 mod paper_verification;
+#[cfg(test)]
+mod tests;
+mod value_ops;
+#[cfg(test)]
+mod w3a_tests;
 use builtins::{JsDate, JsSet};
-use regex::{Captures, Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder};
 use serde_json::{json, Map, Value};
+use value_ops::{
+    accumulate_bytes_with_active, check_array_assign_bytes, check_object_entry_with_active,
+    cmp_bigint_f64, expand_ecma_replacement_bounded, from_exact_json_tracked, from_serde_tracked,
+    js_value_to_string_iter, object_map_bytes_with_active, to_serde_iter, EnvFrame, JsArray,
+    JsObject, JsPromise, JsPromiseSettler,
+};
 
 use crate::tools_catalog::json_exact::{parse_exact_json, ExactJson};
 
@@ -76,6 +87,11 @@ pub trait PtcHostBridge: Sync {
 
     /// Optional live lifecycle hook fired after a `catalog.search(...)` completes.
     fn on_catalog_search(&self, _args: &Value, _result: &Value) {}
+
+    /// Cooperative cancellation probe checked in `Vm::tick()` and before child dispatch.
+    fn is_cancelled(&self) -> bool {
+        false
+    }
 }
 
 /// Structured execution telemetry for one PTC run, serialized to match
@@ -336,14 +352,15 @@ enum JsValue {
     Number(f64),
     BigInt(i128),
     String(String),
-    Array(Vec<JsValue>),
-    Object(BTreeMap<String, JsValue>),
-    Function(JsFunc),
-    Date(std::rc::Rc<std::cell::Cell<JsDate>>),
+    Regex(String, String),
+    Array(JsArray),
+    Object(JsObject),
+    Function(Rc<JsFunc>),
+    Date(Rc<std::cell::Cell<JsDate>>),
     Set(JsSet),
-    Promise(Box<PromiseState>),
+    Promise(JsPromise),
     PromiseSettler {
-        state: std::rc::Rc<std::cell::RefCell<Option<PromiseState>>>,
+        state: JsPromiseSettler,
         kind: PromiseSettlerKind,
     },
     /// Host namespace object (`tools`, `catalog`, `Math`, `JSON`, `Object`, `Array`, `Promise`).
@@ -365,135 +382,16 @@ enum PendingMode {
     Call,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct JsFunc {
     params: Vec<Parameter>,
     body: Vec<Stmt>,
-    captured: HashMap<String, JsValue>,
+    env: RefCell<Option<Rc<EnvFrame>>>,
 }
 
 impl JsValue {
-    fn from_exact_json_owned(v: ExactJson) -> Self {
-        match v {
-            ExactJson::Null => Self::Null,
-            ExactJson::Bool(b) => Self::Bool(b),
-            ExactJson::Number(s) => {
-                if !s.contains(['.', 'e', 'E']) {
-                    if let Ok(n) = s.parse::<i128>() {
-                        if (-JS_MAX_SAFE_INT..=JS_MAX_SAFE_INT).contains(&n) {
-                            return Self::Number(n as f64);
-                        }
-                        return Self::BigInt(n);
-                    }
-                }
-                Self::Number(s.parse::<f64>().unwrap_or(f64::NAN))
-            }
-            ExactJson::String(s) => Self::String(s),
-            ExactJson::Array(items) => {
-                Self::Array(items.into_iter().map(Self::from_exact_json_owned).collect())
-            }
-            ExactJson::Object(entries) => {
-                let mut map = BTreeMap::new();
-                for (k, val) in entries {
-                    map.insert(k, Self::from_exact_json_owned(val));
-                }
-                Self::Object(map)
-            }
-        }
-    }
-
-    fn from_serde(v: &Value) -> Self {
-        match v {
-            Value::Null => Self::Null,
-            Value::Bool(b) => Self::Bool(*b),
-            Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    let wide = i as i128;
-                    if (-JS_MAX_SAFE_INT..=JS_MAX_SAFE_INT).contains(&wide) {
-                        Self::Number(i as f64)
-                    } else {
-                        Self::BigInt(wide)
-                    }
-                } else if let Some(u) = n.as_u64() {
-                    let wide = u as i128;
-                    if wide <= JS_MAX_SAFE_INT {
-                        Self::Number(u as f64)
-                    } else {
-                        Self::BigInt(wide)
-                    }
-                } else {
-                    Self::Number(n.as_f64().unwrap_or(0.0))
-                }
-            }
-            Value::String(s) => Self::String(s.clone()),
-            Value::Array(arr) => Self::Array(arr.iter().map(Self::from_serde).collect()),
-            Value::Object(map) => {
-                let mut out = BTreeMap::new();
-                for (k, val) in map {
-                    out.insert(k.clone(), Self::from_serde(val));
-                }
-                Self::Object(out)
-            }
-        }
-    }
-
     fn to_serde(&self) -> Result<Value, String> {
-        match self {
-            Self::Undefined | Self::Null => Ok(Value::Null),
-            Self::Bool(b) => Ok(Value::Bool(*b)),
-            Self::Number(n) => {
-                if !n.is_finite() {
-                    Ok(Value::Null)
-                } else if n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
-                    Ok(json!(*n as i64))
-                } else {
-                    Ok(json!(*n))
-                }
-            }
-            Self::BigInt(bi) => {
-                if let Ok(i) = i64::try_from(*bi) {
-                    Ok(Value::Number(i.into()))
-                } else if let Ok(u) = u64::try_from(*bi) {
-                    Ok(Value::Number(u.into()))
-                } else {
-                    Ok(Value::String(bi.to_string()))
-                }
-            }
-            Self::String(s) => Ok(Value::String(s.clone())),
-            Self::Array(items) => {
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    out.push(item.to_serde()?);
-                }
-                Ok(Value::Array(out))
-            }
-            Self::Object(map) => {
-                let mut out = Map::new();
-                for (k, v) in map {
-                    if matches!(v, Self::Undefined | Self::Function(_)) {
-                        continue;
-                    }
-                    out.insert(k.clone(), v.to_serde()?);
-                }
-                Ok(Value::Object(out))
-            }
-            Self::Date(_) => {
-                Err("Convert Date with toISOString() or getTime() before returning JSON".into())
-            }
-            Self::Set(_) => Err("Convert Set to Array.from(set) before returning JSON".into()),
-            Self::Function(_) | Self::PromiseSettler { .. } | Self::HostObject(_) => {
-                Ok(Value::Null)
-            }
-            Self::Promise(state) => match state.as_ref() {
-                PromiseState::Fulfilled(inner) => inner.to_serde(),
-                PromiseState::Rejected(_) => {
-                    Err("Promise was rejected before serialization".into())
-                }
-            },
-            Self::PendingCall { .. } | Self::PendingSearch(_) => {
-                Err("Promise was not awaited before serialization".into())
-            }
-        }
+        to_serde_iter(self)
     }
 
     fn is_truthy(&self) -> bool {
@@ -503,7 +401,8 @@ impl JsValue {
             Self::Number(n) => *n != 0.0 && !n.is_nan(),
             Self::BigInt(b) => *b != 0,
             Self::String(s) => !s.is_empty(),
-            Self::Array(_)
+            Self::Regex(_, _)
+            | Self::Array(_)
             | Self::Object(_)
             | Self::Set(_)
             | Self::Date(_)
@@ -517,37 +416,7 @@ impl JsValue {
     }
 
     fn to_js_string(&self) -> String {
-        match self {
-            Self::Undefined => "undefined".into(),
-            Self::Null => "null".into(),
-            Self::Bool(b) => b.to_string(),
-            Self::Number(n) => {
-                if n.is_nan() {
-                    "NaN".into()
-                } else if n.is_infinite() {
-                    if *n > 0.0 { "Infinity" } else { "-Infinity" }.into()
-                } else if n.fract() == 0.0 && n.abs() < 1e20 {
-                    format!("{}", *n as i128)
-                } else {
-                    n.to_string()
-                }
-            }
-            Self::BigInt(b) => b.to_string(),
-            Self::String(s) => s.clone(),
-            Self::Array(items) => items
-                .iter()
-                .map(Self::to_js_string)
-                .collect::<Vec<_>>()
-                .join(","),
-            Self::Date(date) => date.get().display(),
-            Self::Set(_) => "[object Set]".into(),
-            Self::Object(_) => "[object Object]".into(),
-            Self::Function(_) | Self::PromiseSettler { .. } => "[Function]".into(),
-            Self::HostObject(name) => format!("[object {name}]"),
-            Self::Promise(_) | Self::PendingCall { .. } | Self::PendingSearch(_) => {
-                "[object Promise]".into()
-            }
-        }
+        js_value_to_string_iter(self)
     }
 
     fn to_number(&self) -> f64 {
@@ -580,6 +449,7 @@ impl JsValue {
         match self {
             Self::Undefined => "undefined",
             Self::Null
+            | Self::Regex(_, _)
             | Self::Array(_)
             | Self::Object(_)
             | Self::HostObject(_)
@@ -601,6 +471,11 @@ impl JsValue {
             (Self::Number(a), Self::Number(b)) => a == b,
             (Self::BigInt(a), Self::BigInt(b)) => a == b,
             (Self::String(a), Self::String(b)) => a == b,
+            (Self::Array(a), Self::Array(b)) => a.ptr_eq(b),
+            (Self::Object(a), Self::Object(b)) => a.ptr_eq(b),
+            (Self::Date(a), Self::Date(b)) => Rc::ptr_eq(a, b),
+            (Self::Set(a), Self::Set(b)) => a.ptr_eq(b),
+            (Self::Function(a), Self::Function(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -612,7 +487,7 @@ impl JsValue {
         match (self, other) {
             (Self::Null, Self::Undefined) | (Self::Undefined, Self::Null) => true,
             (Self::BigInt(a), Self::Number(b)) | (Self::Number(b), Self::BigInt(a)) => {
-                b.is_finite() && b.fract() == 0.0 && (*b as i128) == *a
+                cmp_bigint_f64(*a, *b) == Some(std::cmp::Ordering::Equal)
             }
             (Self::Number(a), Self::String(b)) | (Self::String(b), Self::Number(a)) => {
                 b.trim().parse::<f64>().is_ok_and(|n| n == *a)
@@ -628,140 +503,8 @@ impl JsValue {
     }
 
     fn accumulate_bytes(&self, limit: usize, total: &mut usize) -> bool {
-        if *total > limit {
-            return false;
-        }
-        let slot_size = std::mem::size_of::<Self>();
-        let key_size = std::mem::size_of::<String>();
-        let mut stack = vec![self];
-        while let Some(val) = stack.pop() {
-            if !add_within(total, slot_size, limit) {
-                return false;
-            }
-            match val {
-                Self::String(s) => {
-                    if !add_within(total, s.len(), limit) {
-                        return false;
-                    }
-                }
-                Self::Array(items) => {
-                    if items
-                        .len()
-                        .checked_mul(slot_size)
-                        .is_none_or(|n| n > limit - *total)
-                    {
-                        return false;
-                    }
-                    stack.extend(items.iter());
-                }
-                Self::Object(map) => {
-                    if map
-                        .len()
-                        .checked_mul(slot_size)
-                        .is_none_or(|n| n > limit - *total)
-                    {
-                        return false;
-                    }
-                    for (k, v) in map {
-                        if !add_within(total, key_size, limit) || !add_within(total, k.len(), limit)
-                        {
-                            return false;
-                        }
-                        stack.push(v);
-                    }
-                }
-                Self::Promise(state) => match state.as_ref() {
-                    PromiseState::Fulfilled(v) | PromiseState::Rejected(v) => stack.push(v),
-                },
-                Self::Set(set) => {
-                    if !set.accumulate_bytes(limit, total) {
-                        return false;
-                    }
-                }
-                Self::Function(f) => {
-                    if f.captured
-                        .len()
-                        .checked_mul(slot_size)
-                        .is_none_or(|n| n > limit - *total)
-                    {
-                        return false;
-                    }
-                    for (k, v) in &f.captured {
-                        if !add_within(total, key_size, limit) || !add_within(total, k.len(), limit)
-                        {
-                            return false;
-                        }
-                        stack.push(v);
-                    }
-                }
-                _ => {}
-            }
-        }
-        true
+        accumulate_bytes_with_active(self, limit, total, None)
     }
-}
-
-fn add_within(total: &mut usize, add: usize, limit: usize) -> bool {
-    match total.checked_add(add) {
-        Some(next) if next <= limit => {
-            *total = next;
-            true
-        }
-        _ => false,
-    }
-}
-
-fn object_map_bytes(
-    map: &BTreeMap<String, JsValue>,
-    skip_key: Option<&str>,
-    limit: usize,
-) -> Option<usize> {
-    let key_size = std::mem::size_of::<String>();
-    let mut total = 0usize;
-    for (k, v) in map {
-        if skip_key == Some(k.as_str()) {
-            continue;
-        }
-        if !add_within(&mut total, key_size, limit)
-            || !add_within(&mut total, k.len(), limit)
-            || !v.accumulate_bytes(limit, &mut total)
-        {
-            return None;
-        }
-    }
-    Some(total)
-}
-
-fn check_object_entry(
-    map: &BTreeMap<String, JsValue>,
-    key: &str,
-    val: &JsValue,
-    total: &mut usize,
-    limit: usize,
-) -> bool {
-    let key_size = std::mem::size_of::<String>();
-    let mut candidate = *total;
-    if add_within(&mut candidate, key_size, limit)
-        && add_within(&mut candidate, key.len(), limit)
-        && val.accumulate_bytes(limit, &mut candidate)
-    {
-        *total = candidate;
-        return true;
-    }
-    if !map.contains_key(key) {
-        return false;
-    }
-    let Some(mut fresh) = object_map_bytes(map, Some(key), limit) else {
-        return false;
-    };
-    if !add_within(&mut fresh, key_size, limit)
-        || !add_within(&mut fresh, key.len(), limit)
-        || !val.accumulate_bytes(limit, &mut fresh)
-    {
-        return false;
-    }
-    *total = fresh;
-    true
 }
 
 // ── Lexer ────────────────────────────────────────────────────────────────────
@@ -1132,7 +875,7 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     });
                     i += 2;
                     let expr_start = i;
-                    let Some(expr_end) = scan_template_expr_end(bytes, expr_start) else {
+                    let Some(expr_end) = scan_template_expr_end(bytes, expr_start)? else {
                         return Err("SyntaxError: unterminated template expression".into());
                     };
                     parts.push(TemplatePart::Expr(src[expr_start..expr_end].to_owned()));
@@ -1393,74 +1136,92 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
 
 /// Scan from the first byte after `${` inside a template literal to the matching `}`,
 /// respecting nested `{...}`, single/double/backtick strings, escapes, and comments.
-fn scan_template_expr_end(bytes: &[u8], start: usize) -> Option<usize> {
+/// Iterative with an explicit stack bounded by `PTC_MAX_CALL_DEPTH` to avoid stack overflow.
+fn scan_template_expr_end(bytes: &[u8], start: usize) -> Result<Option<usize>, String> {
+    enum Mode {
+        Expr { brace_depth: usize },
+        Template,
+    }
     let n = bytes.len();
     let mut i = start;
-    let mut depth = 1usize;
+    let mut stack = vec![Mode::Expr { brace_depth: 1 }];
+    let mut expr_nesting = 1usize;
     while i < n {
-        match bytes[i] {
-            b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
+        match stack.last_mut() {
+            Some(Mode::Expr { brace_depth }) => match bytes[i] {
+                b'{' => {
+                    *brace_depth += 1;
+                    i += 1;
                 }
-                i += 1;
-            }
-            b'\'' | b'"' => {
-                let quote = bytes[i];
-                i += 1;
-                while i < n {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
+                b'}' => {
+                    *brace_depth -= 1;
+                    if *brace_depth == 0 {
+                        stack.pop();
+                        expr_nesting = expr_nesting.saturating_sub(1);
+                        if stack.is_empty() {
+                            return Ok(Some(i));
+                        }
                     }
-                    if bytes[i] == quote {
+                    i += 1;
+                }
+                b'\'' | b'"' => {
+                    let quote = bytes[i];
+                    i += 1;
+                    while i < n {
+                        if bytes[i] == b'\\' {
+                            i = (i + 2).min(n);
+                            continue;
+                        }
+                        if bytes[i] == quote {
+                            i += 1;
+                            break;
+                        }
                         i += 1;
-                        break;
                     }
+                }
+                b'`' => {
+                    stack.push(Mode::Template);
                     i += 1;
                 }
-            }
-            b'`' => {
-                i += 1;
-                while i < n {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == b'$' && i + 1 < n && bytes[i + 1] == b'{' {
-                        let close = scan_template_expr_end(bytes, i + 2)?;
-                        i = close + 1;
-                        continue;
-                    }
-                    if bytes[i] == b'`' {
+                b'/' if i + 1 < n && bytes[i + 1] == b'/' => {
+                    i += 2;
+                    while i < n && bytes[i] != b'\n' {
                         i += 1;
-                        break;
                     }
+                }
+                b'/' if i + 1 < n && bytes[i + 1] == b'*' => {
+                    i += 2;
+                    while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(n);
+                }
+                _ => i += 1,
+            },
+            Some(Mode::Template) => match bytes[i] {
+                b'\\' => {
+                    i = (i + 2).min(n);
+                }
+                b'$' if i + 1 < n && bytes[i + 1] == b'{' => {
+                    expr_nesting += 1;
+                    if expr_nesting > PTC_MAX_CALL_DEPTH {
+                        return Err(format!(
+                            "SyntaxError: maximum nesting depth exceeded ({PTC_MAX_CALL_DEPTH})"
+                        ));
+                    }
+                    stack.push(Mode::Expr { brace_depth: 1 });
+                    i += 2;
+                }
+                b'`' => {
+                    stack.pop();
                     i += 1;
                 }
-            }
-            b'/' if i + 1 < n && bytes[i + 1] == b'/' => {
-                i += 2;
-                while i < n && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if i + 1 < n && bytes[i + 1] == b'*' => {
-                i += 2;
-                while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(n);
-            }
-            _ => i += 1,
+                _ => i += 1,
+            },
+            None => return Ok(None),
         }
     }
-    None
+    Ok(None)
 }
 
 // ── AST ──────────────────────────────────────────────────────────────────────
@@ -1574,6 +1335,7 @@ enum Expr {
     Array(Vec<ArrayItem>),
     Object(Vec<ObjectItem>),
     Arrow {
+        name: Option<String>,
         params: Vec<Parameter>,
         body: Vec<Stmt>,
     },
@@ -2139,6 +1901,7 @@ impl Parser {
                     vec![Stmt::Return(Some(self.parse_assign()?))]
                 };
                 return Ok(Some(Expr::Arrow {
+                    name: None,
                     params: vec![Parameter {
                         pattern: Pattern::Ident(p),
                         default: None,
@@ -2158,7 +1921,11 @@ impl Parser {
                     } else {
                         vec![Stmt::Return(Some(self.parse_assign()?))]
                     };
-                    return Ok(Some(Expr::Arrow { params, body }));
+                    return Ok(Some(Expr::Arrow {
+                        name: None,
+                        params,
+                        body,
+                    }));
                 }
             }
         }
@@ -2268,29 +2035,36 @@ impl Parser {
         }
     }
 
-    // Precedence climbing keeps per-expression recursion shallow so deeply
-    // nested expressions hit `PTC_MAX_CALL_DEPTH` cleanly without overflowing
-    // the Rust thread stack.
+    // Precedence climbing bounds both recursion and left-associative AST spine
+    // height to `PTC_MAX_CALL_DEPTH` so deeply chained expressions never overflow
+    // the Rust thread stack during parsing, evaluation, or drop.
     fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, String> {
         let mut left = self.parse_unary()?;
-        while let Some((op, prec, right_assoc)) = Self::binary_op_prec(self.peek()) {
-            if prec < min_prec {
-                break;
+        let saved_depth = self.depth;
+        let res = (|| -> Result<Expr, String> {
+            while let Some((op, prec, right_assoc)) = Self::binary_op_prec(self.peek()) {
+                if prec < min_prec {
+                    break;
+                }
+                if self.depth >= PTC_MAX_CALL_DEPTH {
+                    return Err(format!(
+                        "SyntaxError: maximum nesting depth exceeded ({PTC_MAX_CALL_DEPTH})"
+                    ));
+                }
+                self.depth += 1;
+                self.pos += 1;
+                let next_min = if right_assoc { prec } else { prec + 1 };
+                let right = self.parse_binary(next_min)?;
+                left = Expr::Binary {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                };
             }
-            self.pos += 1;
-            let next_min = if right_assoc { prec } else { prec + 1 };
-            let right = if right_assoc {
-                self.guard_depth(|p| p.parse_binary(next_min))?
-            } else {
-                self.parse_binary(next_min)?
-            };
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+            Ok(left)
+        })();
+        self.depth = saved_depth;
+        res
     }
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
@@ -2380,112 +2154,135 @@ impl Parser {
 
     fn parse_postfix(&mut self, mut construct: bool) -> Result<Expr, String> {
         let mut expr = self.parse_primary()?;
-        loop {
-            match self.peek() {
-                Token::Dot => {
-                    self.pos += 1;
-                    let Token::Ident(prop) = self.next() else {
-                        return Err("SyntaxError: expected property name after '.'".into());
-                    };
-                    expr = Expr::Member {
-                        object: Box::new(expr),
-                        prop,
-                        optional: false,
-                    };
+        let saved_depth = self.depth;
+        let res = (|| -> Result<Expr, String> {
+            loop {
+                if !matches!(
+                    self.peek(),
+                    Token::Dot
+                        | Token::QuestionDot
+                        | Token::LBracket
+                        | Token::LParen
+                        | Token::Template(_)
+                        | Token::PlusPlus
+                        | Token::MinusMinus
+                ) {
+                    break;
                 }
-                Token::QuestionDot => {
-                    self.pos += 1;
-                    if matches!(self.peek(), Token::LBracket) {
+                if self.depth >= PTC_MAX_CALL_DEPTH {
+                    return Err(format!(
+                        "SyntaxError: maximum nesting depth exceeded ({PTC_MAX_CALL_DEPTH})"
+                    ));
+                }
+                self.depth += 1;
+                match self.peek() {
+                    Token::Dot => {
+                        self.pos += 1;
+                        let Token::Ident(prop) = self.next() else {
+                            return Err("SyntaxError: expected property name after '.'".into());
+                        };
+                        expr = Expr::Member {
+                            object: Box::new(expr),
+                            prop,
+                            optional: false,
+                        };
+                    }
+                    Token::QuestionDot => {
+                        self.pos += 1;
+                        if matches!(self.peek(), Token::LBracket) {
+                            self.pos += 1;
+                            let index = self.parse_expr()?;
+                            self.expect(&Token::RBracket)?;
+                            expr = Expr::Index {
+                                object: Box::new(expr),
+                                index: Box::new(index),
+                                optional: true,
+                            };
+                        } else if matches!(self.peek(), Token::LParen) {
+                            self.pos += 1;
+                            let args = self.parse_items(Token::RParen)?;
+                            expr = Expr::Call {
+                                construct: false,
+                                optional: true,
+                                callee: Box::new(expr),
+                                args,
+                            };
+                        } else {
+                            let Token::Ident(prop) = self.next() else {
+                                return Err("SyntaxError: expected property name after '?.'".into());
+                            };
+                            expr = Expr::Member {
+                                object: Box::new(expr),
+                                prop,
+                                optional: true,
+                            };
+                        }
+                    }
+                    Token::LBracket => {
                         self.pos += 1;
                         let index = self.parse_expr()?;
                         self.expect(&Token::RBracket)?;
                         expr = Expr::Index {
                             object: Box::new(expr),
                             index: Box::new(index),
-                            optional: true,
+                            optional: false,
                         };
-                    } else if matches!(self.peek(), Token::LParen) {
+                    }
+                    Token::LParen => {
                         self.pos += 1;
                         let args = self.parse_items(Token::RParen)?;
                         expr = Expr::Call {
-                            construct: false,
-                            optional: true,
+                            construct: std::mem::take(&mut construct),
+                            optional: false,
                             callee: Box::new(expr),
                             args,
                         };
-                    } else {
-                        let Token::Ident(prop) = self.next() else {
-                            return Err("SyntaxError: expected property name after '?.'".into());
-                        };
-                        expr = Expr::Member {
-                            object: Box::new(expr),
-                            prop,
-                            optional: true,
-                        };
                     }
-                }
-                Token::LBracket => {
-                    self.pos += 1;
-                    let index = self.parse_expr()?;
-                    self.expect(&Token::RBracket)?;
-                    expr = Expr::Index {
-                        object: Box::new(expr),
-                        index: Box::new(index),
-                        optional: false,
-                    };
-                }
-                Token::LParen => {
-                    self.pos += 1;
-                    let args = self.parse_items(Token::RParen)?;
-                    expr = Expr::Call {
-                        construct: std::mem::take(&mut construct),
-                        optional: false,
-                        callee: Box::new(expr),
-                        args,
-                    };
-                }
-                Token::Template(_) => {
-                    let Token::Template(parts) = self.next() else {
-                        return Err("SyntaxError: expected template literal".into());
-                    };
-                    let parsed = self.parse_template_parts(parts)?;
-                    let mut cooked = Vec::new();
-                    let mut raw = Vec::new();
-                    let mut exprs = Vec::new();
-                    for part in parsed {
-                        match part {
-                            ParsedTemplatePart::Literal { cooked: c, raw: r } => {
-                                cooked.push(c);
-                                raw.push(r);
+                    Token::Template(_) => {
+                        let Token::Template(parts) = self.next() else {
+                            return Err("SyntaxError: expected template literal".into());
+                        };
+                        let parsed = self.parse_template_parts(parts)?;
+                        let mut cooked = Vec::new();
+                        let mut raw = Vec::new();
+                        let mut exprs = Vec::new();
+                        for part in parsed {
+                            match part {
+                                ParsedTemplatePart::Literal { cooked: c, raw: r } => {
+                                    cooked.push(c);
+                                    raw.push(r);
+                                }
+                                ParsedTemplatePart::Expr(e) => exprs.push(e),
                             }
-                            ParsedTemplatePart::Expr(e) => exprs.push(e),
                         }
+                        expr = Expr::TaggedTemplate {
+                            tag: Box::new(expr),
+                            cooked,
+                            raw,
+                            exprs,
+                        };
                     }
-                    expr = Expr::TaggedTemplate {
-                        tag: Box::new(expr),
-                        cooked,
-                        raw,
-                        exprs,
-                    };
+                    Token::PlusPlus => {
+                        self.pos += 1;
+                        expr = Expr::PostfixUpdate {
+                            target: Box::new(expr),
+                            inc: true,
+                        };
+                    }
+                    Token::MinusMinus => {
+                        self.pos += 1;
+                        expr = Expr::PostfixUpdate {
+                            target: Box::new(expr),
+                            inc: false,
+                        };
+                    }
+                    _ => break,
                 }
-                Token::PlusPlus => {
-                    self.pos += 1;
-                    expr = Expr::PostfixUpdate {
-                        target: Box::new(expr),
-                        inc: true,
-                    };
-                }
-                Token::MinusMinus => {
-                    self.pos += 1;
-                    expr = Expr::PostfixUpdate {
-                        target: Box::new(expr),
-                        inc: false,
-                    };
-                }
-                _ => break,
             }
-        }
-        Ok(expr)
+            Ok(expr)
+        })();
+        self.depth = saved_depth;
+        res
     }
 
     fn parse_template_parts(
@@ -2521,12 +2318,20 @@ impl Parser {
                 "null" => Ok(Expr::Null),
                 "undefined" => Ok(Expr::Undefined),
                 "function" => {
-                    if let Token::Ident(_) = self.peek() {
+                    let fn_name = if let Token::Ident(n) = self.peek() {
+                        let name = n.clone();
                         self.pos += 1;
-                    }
+                        Some(name)
+                    } else {
+                        None
+                    };
                     let params = self.parse_param_list()?;
                     let body = self.parse_block()?;
-                    Ok(Expr::Arrow { params, body })
+                    Ok(Expr::Arrow {
+                        name: fn_name,
+                        params,
+                        body,
+                    })
                 }
                 _ => Ok(Expr::Ident(s)),
             },
@@ -2560,7 +2365,11 @@ impl Parser {
                             let val = if matches!(self.peek(), Token::LParen) {
                                 let params = self.parse_param_list()?;
                                 let body = self.parse_block()?;
-                                Expr::Arrow { params, body }
+                                Expr::Arrow {
+                                    name: None,
+                                    params,
+                                    body,
+                                }
                             } else {
                                 self.expect(&Token::Colon)?;
                                 self.parse_expr()?
@@ -2582,7 +2391,11 @@ impl Parser {
                             } else if matches!(self.peek(), Token::LParen) {
                                 let params = self.parse_param_list()?;
                                 let body = self.parse_block()?;
-                                Expr::Arrow { params, body }
+                                Expr::Arrow {
+                                    name: None,
+                                    params,
+                                    body,
+                                }
                             } else {
                                 Expr::Ident(key.clone())
                             };
@@ -2603,6 +2416,7 @@ impl Parser {
 
 // ── Evaluator ────────────────────────────────────────────────────────────────
 
+#[derive(Debug)]
 enum EvalSignal {
     Return(JsValue),
     Break,
@@ -2631,18 +2445,21 @@ fn js_to_int32(n: f64) -> i32 {
     js_to_uint32(n) as i32
 }
 
-// A resolved location in the VM's value-based environment. Replaying an
+// A resolved writable target in the VM's reference-cell environment. Replaying an
 // index expression to write a result back could dispatch a child tool twice.
-struct Location {
-    root: String,
-    keys: Vec<String>,
+#[derive(Debug)]
+enum Location {
+    Var(String),
+    ObjectProp { obj: JsObject, key: String },
+    ArrayElem { arr: JsArray, index: usize },
 }
 
 struct Vm<'a> {
     host: &'a dyn PtcHostBridge,
-    scopes: Vec<HashMap<String, JsValue>>,
+    env: Rc<EnvFrame>,
     steps: usize,
     depth: usize,
+    eval_depth: usize,
     child_calls_count: AtomicUsize,
     successful_tool_calls: usize,
     call_stages: usize,
@@ -2658,15 +2475,57 @@ struct Vm<'a> {
     kept: Vec<Value>,
     kept_bytes: usize,
     regex_cache: HashMap<(String, String), Regex>,
+    regex_cache_order: VecDeque<((String, String), usize)>,
+    regex_cache_bytes: usize,
+    tracked_envs: Vec<Weak<EnvFrame>>,
+    tracked_arrays: Vec<Weak<RefCell<Vec<JsValue>>>>,
+    tracked_objects: Vec<Weak<RefCell<BTreeMap<String, JsValue>>>>,
+}
+
+impl Drop for Vm<'_> {
+    fn drop(&mut self) {
+        // Break any Rc reference cycles (e.g. recursive functions capturing
+        // their defining EnvFrame, or self-referential arrays/objects) before
+        // Vm fields drop. Iterative Drop guarantees O(1) Rust stack usage.
+        let mut garbage: Vec<JsValue> = Vec::new();
+        for weak in self.tracked_envs.drain(..) {
+            if let Some(env) = weak.upgrade() {
+                if let Ok(mut bindings) = env.bindings.try_borrow_mut() {
+                    garbage.extend(bindings.drain().map(|(_, v)| v));
+                }
+                if let Ok(mut parent) = env.parent.try_borrow_mut() {
+                    let _ = parent.take();
+                }
+            }
+        }
+        for weak in self.tracked_arrays.drain(..) {
+            if let Some(arr) = weak.upgrade() {
+                if let Ok(mut items) = arr.try_borrow_mut() {
+                    garbage.extend(items.drain(..));
+                }
+            }
+        }
+        for weak in self.tracked_objects.drain(..) {
+            if let Some(obj) = weak.upgrade() {
+                if let Ok(mut map) = obj.try_borrow_mut() {
+                    garbage.extend(std::mem::take(&mut *map).into_values());
+                }
+            }
+        }
+        drop(garbage);
+    }
 }
 
 impl<'a> Vm<'a> {
     fn new(host: &'a dyn PtcHostBridge) -> Self {
+        let root_env = Rc::new(EnvFrame::new(None));
+        let tracked_envs = vec![Rc::downgrade(&root_env)];
         Self {
             host,
-            scopes: vec![HashMap::new()],
+            env: root_env,
             steps: 0,
             depth: 0,
+            eval_depth: 0,
             child_calls_count: AtomicUsize::new(0),
             successful_tool_calls: 0,
             call_stages: 0,
@@ -2682,14 +2541,87 @@ impl<'a> Vm<'a> {
             kept: Vec::new(),
             kept_bytes: 0,
             regex_cache: HashMap::new(),
+            regex_cache_order: VecDeque::new(),
+            regex_cache_bytes: 0,
+            tracked_envs,
+            tracked_arrays: Vec::new(),
+            tracked_objects: Vec::new(),
         }
     }
 
+    fn new_array(&mut self, items: Vec<JsValue>) -> JsValue {
+        let arr = JsArray::new(items);
+        self.tracked_arrays.push(arr.downgrade());
+        JsValue::Array(arr)
+    }
+
+    fn new_object_raw(&mut self, map: BTreeMap<String, JsValue>) -> JsObject {
+        let obj = JsObject::new(map);
+        self.tracked_objects.push(obj.downgrade());
+        obj
+    }
+
+    fn new_object(&mut self, map: BTreeMap<String, JsValue>) -> JsValue {
+        JsValue::Object(self.new_object_raw(map))
+    }
+
+    #[allow(clippy::wrong_self_convention)]
+    fn from_serde(&mut self, v: &Value) -> EvalResult<JsValue> {
+        from_serde_tracked(v, &mut self.tracked_arrays, &mut self.tracked_objects)
+            .map_err(EvalSignal::Fatal)
+    }
+
+    #[allow(clippy::wrong_self_convention)]
+    fn from_serde_throw(&mut self, v: &Value) -> EvalResult<JsValue> {
+        from_serde_tracked(v, &mut self.tracked_arrays, &mut self.tracked_objects)
+            .map_err(|e| EvalSignal::Throw(JsValue::String(e)))
+    }
+
+    #[allow(clippy::wrong_self_convention)]
+    fn from_exact_json_owned(&mut self, v: ExactJson) -> Result<JsValue, String> {
+        from_exact_json_tracked(v, &mut self.tracked_arrays, &mut self.tracked_objects)
+    }
+
+    fn push_scope(&mut self) -> Rc<EnvFrame> {
+        let prev = Rc::clone(&self.env);
+        let child = Rc::new(EnvFrame::new(Some(Rc::clone(&self.env))));
+        self.tracked_envs.push(Rc::downgrade(&child));
+        self.env = child;
+        prev
+    }
+
+    fn pop_scope(&mut self, prev: Rc<EnvFrame>) {
+        self.env = prev;
+    }
+
+    fn guard_eval_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> EvalResult<T>) -> EvalResult<T> {
+        if self.eval_depth >= PTC_MAX_CALL_DEPTH {
+            return Err(EvalSignal::Fatal(
+                "PTC maximum evaluation depth exceeded".into(),
+            ));
+        }
+        self.eval_depth += 1;
+        let res = f(self);
+        self.eval_depth -= 1;
+        res
+    }
+
+    fn check_cancelled(&self) -> EvalResult<()> {
+        if self.host.is_cancelled() {
+            return Err(EvalSignal::Fatal(
+                "Cancelled: PTC execution cancelled".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn tick(&mut self) -> EvalResult<()> {
+        self.check_cancelled()?;
         self.charge_steps(1)
     }
 
     fn charge_steps(&mut self, count: usize) -> EvalResult<()> {
+        self.check_cancelled()?;
         let next = self.steps.saturating_add(count);
         if next > PTC_MAX_STEPS {
             self.steps = PTC_MAX_STEPS.saturating_add(1);
@@ -2726,15 +2658,16 @@ impl<'a> Vm<'a> {
         Ok(())
     }
 
-    fn check_value_bytes_iter<'b>(
+    fn check_value_bytes_iter_with_active<'b>(
         &self,
         values: impl IntoIterator<Item = &'b JsValue>,
         op: &str,
+        initial_active: Option<usize>,
     ) -> EvalResult<()> {
         let limit = self.max_value_bytes();
         let mut total = 0usize;
         for val in values {
-            if !val.accumulate_bytes(limit, &mut total) {
+            if !accumulate_bytes_with_active(val, limit, &mut total, initial_active) {
                 return Err(self.range_error(op));
             }
         }
@@ -2752,26 +2685,79 @@ impl<'a> Vm<'a> {
     }
 
     fn append_js_string(&mut self, val: &JsValue, out: &mut String, op: &str) -> EvalResult<()> {
-        match val {
-            JsValue::String(s) => self.push_bounded_str(out, s, op),
-            JsValue::Array(items) => {
-                let sep_total = items.len().saturating_sub(1);
-                let next = out
-                    .len()
-                    .checked_add(sep_total)
-                    .ok_or_else(|| self.range_error(op))?;
-                self.check_byte_ceiling(next, op)?;
-                for (i, item) in items.iter().enumerate() {
-                    self.tick()?;
-                    if i > 0 {
-                        self.push_bounded_str(out, ",", op)?;
-                    }
-                    self.append_js_string(item, out, op)?;
-                }
-                Ok(())
-            }
-            other => self.push_bounded_str(out, &other.to_js_string(), op),
+        self.append_js_string_with_root(val, out, op, None)
+    }
+
+    fn append_js_string_with_root(
+        &mut self,
+        val: &JsValue,
+        out: &mut String,
+        op: &str,
+        initial_active: Option<usize>,
+    ) -> EvalResult<()> {
+        enum AppendStep {
+            Value(JsValue),
+            Comma,
+            LeaveArray(usize),
         }
+        match val {
+            JsValue::String(s) => return self.push_bounded_str(out, s, op),
+            JsValue::Array(_) => {}
+            other => return self.push_bounded_str(out, &other.to_js_string(), op),
+        }
+        let mut stack = vec![AppendStep::Value(val.clone())];
+        let mut active_arrays: HashSet<usize> = HashSet::new();
+        if let Some(root_ptr) = initial_active {
+            active_arrays.insert(root_ptr);
+        }
+        let mut array_depth = 0usize;
+        while let Some(step) = stack.pop() {
+            match step {
+                AppendStep::Comma => {
+                    self.push_bounded_str(out, ",", op)?;
+                }
+                AppendStep::LeaveArray(ptr) => {
+                    active_arrays.remove(&ptr);
+                    array_depth = array_depth.saturating_sub(1);
+                }
+                AppendStep::Value(cur) => match cur {
+                    JsValue::String(s) => {
+                        self.push_bounded_str(out, &s, op)?;
+                    }
+                    JsValue::Array(arr) => {
+                        let ptr = arr.ptr_id();
+                        if !active_arrays.insert(ptr) {
+                            continue;
+                        }
+                        if array_depth >= PTC_MAX_CALL_DEPTH {
+                            return Err(EvalSignal::Throw(JsValue::String(format!(
+                                "RangeError: {op} exceeds PTC sandbox nesting depth ({PTC_MAX_CALL_DEPTH})"
+                            ))));
+                        }
+                        array_depth += 1;
+                        let snapshot = arr.borrow().clone();
+                        let sep_total = snapshot.len().saturating_sub(1);
+                        let next = out
+                            .len()
+                            .checked_add(sep_total)
+                            .ok_or_else(|| self.range_error(op))?;
+                        self.check_byte_ceiling(next, op)?;
+                        stack.push(AppendStep::LeaveArray(ptr));
+                        for (i, item) in snapshot.into_iter().enumerate().rev() {
+                            self.tick()?;
+                            stack.push(AppendStep::Value(item));
+                            if i > 0 {
+                                stack.push(AppendStep::Comma);
+                            }
+                        }
+                    }
+                    other => {
+                        self.push_bounded_str(out, &other.to_js_string(), op)?;
+                    }
+                },
+            }
+        }
+        Ok(())
     }
 
     fn value_to_js_string(&mut self, val: &JsValue, op: &str) -> EvalResult<String> {
@@ -2810,95 +2796,41 @@ impl<'a> Vm<'a> {
             .dfa_size_limit(PTC_MAX_RESULT_BYTES)
             .build()
             .map_err(|e| EvalSignal::Throw(JsValue::String(e.to_string())))?;
-        self.regex_cache.insert(key, re.clone());
+        let slot_overhead = PTC_MAX_RESULT_BYTES / PTC_MAX_CALL_DEPTH;
+        let entry_bytes = key
+            .0
+            .len()
+            .saturating_add(key.1.len())
+            .saturating_add(slot_overhead);
+        if entry_bytes <= PTC_MAX_RESULT_BYTES {
+            while self.regex_cache.len() >= PTC_MAX_CALL_DEPTH
+                || self.regex_cache_bytes.saturating_add(entry_bytes) > PTC_MAX_RESULT_BYTES
+            {
+                let Some((oldest_key, oldest_bytes)) = self.regex_cache_order.pop_front() else {
+                    break;
+                };
+                if self.regex_cache.remove(&oldest_key).is_some() {
+                    self.regex_cache_bytes = self.regex_cache_bytes.saturating_sub(oldest_bytes);
+                }
+            }
+            self.regex_cache.insert(key.clone(), re.clone());
+            self.regex_cache_order.push_back((key, entry_bytes));
+            self.regex_cache_bytes = self.regex_cache_bytes.saturating_add(entry_bytes);
+        }
         Ok(re)
     }
 
-    fn expand_regex_replacement_bounded(
-        &self,
-        caps: &Captures<'_>,
-        repl: &str,
-        out: &mut String,
-        op: &str,
-    ) -> EvalResult<()> {
-        let bytes = repl.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let Some(rel_dollar) = bytes[i..].iter().position(|&b| b == b'$') else {
-                self.push_bounded_str(out, &repl[i..], op)?;
-                break;
-            };
-            let dollar = i + rel_dollar;
-            if dollar > i {
-                self.push_bounded_str(out, &repl[i..dollar], op)?;
-            }
-            if dollar + 1 >= bytes.len() {
-                self.push_bounded_str(out, "$", op)?;
-                break;
-            }
-            let next = bytes[dollar + 1];
-            if next == b'$' {
-                self.push_bounded_str(out, "$", op)?;
-                i = dollar + 2;
-                continue;
-            }
-            let (name, end) = if next == b'{' {
-                if let Some(rel_close) = bytes[dollar + 2..].iter().position(|&b| b == b'}') {
-                    let close = dollar + 2 + rel_close;
-                    let inner = &repl[dollar + 2..close];
-                    if !inner.is_empty()
-                        && inner
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    {
-                        (inner, close + 1)
-                    } else {
-                        self.push_bounded_str(out, "$", op)?;
-                        i = dollar + 1;
-                        continue;
-                    }
-                } else {
-                    self.push_bounded_str(out, "$", op)?;
-                    i = dollar + 1;
-                    continue;
-                }
-            } else if next.is_ascii_alphanumeric() || next == b'_' {
-                let mut end = dollar + 2;
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-                {
-                    end += 1;
-                }
-                (&repl[dollar + 1..end], end)
-            } else {
-                self.push_bounded_str(out, "$", op)?;
-                i = dollar + 1;
-                continue;
-            };
-            let matched = if name.bytes().all(|b| b.is_ascii_digit()) {
-                name.parse::<usize>().ok().and_then(|idx| caps.get(idx))
-            } else {
-                caps.name(name)
-            };
-            if let Some(m) = matched {
-                self.push_bounded_str(out, m.as_str(), op)?;
-            }
-            i = end;
-        }
-        Ok(())
-    }
-
     fn define(&mut self, name: String, value: JsValue) {
-        if let Some(top) = self.scopes.last_mut() {
-            top.insert(name, value);
-        }
+        self.env.bindings.borrow_mut().insert(name, value);
     }
 
     fn lookup(&self, name: &str) -> JsValue {
-        for scope in self.scopes.iter().rev() {
-            if let Some(val) = scope.get(name) {
+        let mut cur = Some(Rc::clone(&self.env));
+        while let Some(frame) = cur {
+            if let Some(val) = frame.bindings.borrow().get(name) {
                 return val.clone();
             }
+            cur = frame.parent.borrow().clone();
         }
         match name {
             "tools" => JsValue::HostObject("tools"),
@@ -2922,23 +2854,16 @@ impl<'a> Vm<'a> {
     }
 
     fn assign_var(&mut self, name: &str, value: JsValue) {
-        for scope in self.scopes.iter_mut().rev() {
-            if scope.contains_key(name) {
-                scope.insert(name.to_owned(), value);
+        let mut cur = Some(Rc::clone(&self.env));
+        while let Some(frame) = cur {
+            let exists = frame.bindings.borrow().contains_key(name);
+            if exists {
+                frame.bindings.borrow_mut().insert(name.to_owned(), value);
                 return;
             }
+            cur = frame.parent.borrow().clone();
         }
         self.define(name.to_owned(), value);
-    }
-
-    fn snapshot_env(&self) -> HashMap<String, JsValue> {
-        let mut flat = HashMap::new();
-        for scope in &self.scopes {
-            for (k, v) in scope {
-                flat.insert(k.clone(), v.clone());
-            }
-        }
-        flat
     }
 
     fn bind_pattern(&mut self, pat: &Pattern, value: JsValue) -> EvalResult<()> {
@@ -2947,9 +2872,9 @@ impl<'a> Vm<'a> {
                 self.define(name.clone(), value);
                 Ok(())
             }
-            Pattern::Array(elems) => {
+            Pattern::Array(elems) => self.guard_eval_depth(|vm| {
                 let items: Vec<JsValue> = match value {
-                    JsValue::Array(a) => a,
+                    JsValue::Array(a) => a.borrow().clone(),
                     JsValue::String(s) => s.chars().map(|c| JsValue::String(c.into())).collect(),
                     _ => Vec::new(),
                 };
@@ -2963,27 +2888,28 @@ impl<'a> Vm<'a> {
                             let mut val = items.get(idx).cloned().unwrap_or(JsValue::Undefined);
                             if matches!(val, JsValue::Undefined) {
                                 if let Some(def_expr) = default {
-                                    val = self.eval_expr(def_expr)?;
+                                    val = vm.eval_expr(def_expr)?;
                                 }
                             }
-                            self.bind_pattern(pattern, val)?;
+                            vm.bind_pattern(pattern, val)?;
                             idx += 1;
                         }
                         ArrayPatternElem::Rest(rest_pat) => {
                             let rest = items.get(idx..).unwrap_or(&[]).to_vec();
-                            self.bind_pattern(rest_pat, JsValue::Array(rest))?;
+                            let rest_arr = vm.new_array(rest);
+                            vm.bind_pattern(rest_pat, rest_arr)?;
                             break;
                         }
                     }
                 }
                 Ok(())
-            }
-            Pattern::Object(elems) => {
+            }),
+            Pattern::Object(elems) => self.guard_eval_depth(|vm| {
                 let map = match value {
-                    JsValue::Object(m) => m,
+                    JsValue::Object(m) => m.borrow().clone(),
                     _ => BTreeMap::new(),
                 };
-                let mut excluded = std::collections::HashSet::new();
+                let mut excluded = HashSet::new();
                 for elem in elems {
                     match elem {
                         ObjectPatternElem::Prop {
@@ -2993,38 +2919,41 @@ impl<'a> Vm<'a> {
                         } => {
                             let prop_key = match key {
                                 ObjectPatternKey::Static(k) => k.clone(),
-                                ObjectPatternKey::Computed(e) => self.eval_expr(e)?.to_js_string(),
+                                ObjectPatternKey::Computed(e) => vm.eval_expr(e)?.to_js_string(),
                             };
                             let mut val = map.get(&prop_key).cloned().unwrap_or(JsValue::Undefined);
                             excluded.insert(prop_key);
                             if matches!(val, JsValue::Undefined) {
                                 if let Some(def_expr) = default {
-                                    val = self.eval_expr(def_expr)?;
+                                    val = vm.eval_expr(def_expr)?;
                                 }
                             }
-                            self.bind_pattern(pattern, val)?;
+                            vm.bind_pattern(pattern, val)?;
                         }
                         ObjectPatternElem::Rest(rest_name) => {
                             let mut rest_map = BTreeMap::new();
-                            let limit = self.max_value_bytes();
+                            let limit = vm.max_value_bytes();
                             let mut total = 0usize;
                             for (k, v) in &map {
                                 if excluded.contains(k) {
                                     continue;
                                 }
-                                self.tick()?;
-                                if !check_object_entry(&rest_map, k, v, &mut total, limit) {
-                                    return Err(self.range_error("Object rest destructuring"));
+                                vm.tick()?;
+                                if !check_object_entry_with_active(
+                                    &rest_map, k, v, &mut total, limit, None,
+                                ) {
+                                    return Err(vm.range_error("Object rest destructuring"));
                                 }
                                 rest_map.insert(k.clone(), v.clone());
                             }
-                            self.define(rest_name.clone(), JsValue::Object(rest_map));
+                            let rest_obj = vm.new_object(rest_map);
+                            vm.define(rest_name.clone(), rest_obj);
                             break;
                         }
                     }
                 }
                 Ok(())
-            }
+            }),
         }
     }
 
@@ -3050,131 +2979,31 @@ impl<'a> Vm<'a> {
                 Ok(())
             }
             Stmt::FuncDecl { name, params, body } => {
-                let func = JsValue::Function(JsFunc {
+                // Capture the live lexical EnvFrame reference before inserting `name`
+                // so recursive and mutually recursive functions resolve themselves cleanly.
+                let func = JsValue::Function(Rc::new(JsFunc {
                     params: params.clone(),
                     body: body.clone(),
-                    captured: self.snapshot_env(),
-                });
+                    env: RefCell::new(Some(Rc::clone(&self.env))),
+                }));
                 self.define(name.clone(), func);
                 Ok(())
             }
-            Stmt::Block(stmts) => {
-                self.scopes.push(HashMap::new());
-                let res = self.exec_stmts(stmts);
-                self.scopes.pop();
-                res
-            }
-            Stmt::If {
-                cond,
-                then_br,
-                else_br,
-            } => {
-                if self.eval_expr(cond)?.is_truthy() {
-                    self.exec_stmt(then_br)
-                } else if let Some(eb) = else_br {
-                    self.exec_stmt(eb)
-                } else {
-                    Ok(())
-                }
-            }
-            Stmt::While { cond, body } => {
-                while self.eval_expr(cond)?.is_truthy() {
-                    self.tick()?;
-                    match self.exec_stmt(body) {
-                        Ok(()) | Err(EvalSignal::Continue) => {}
-                        Err(EvalSignal::Break) => break,
-                        Err(sig) => return Err(sig),
-                    }
-                }
-                Ok(())
-            }
+            Stmt::Block(stmts) => self.exec_block_stmt(stmts),
+            Stmt::If { .. } => self.exec_if_chain(stmt),
+            Stmt::While { cond, body } => self.exec_while_stmt(cond, body),
             Stmt::ForClassic {
                 init,
                 cond,
                 update,
                 body,
-            } => {
-                self.scopes.push(HashMap::new());
-                let res = (|| -> EvalResult<()> {
-                    if let Some(i) = init {
-                        self.exec_stmt(i)?;
-                    }
-                    loop {
-                        self.tick()?;
-                        if let Some(c) = cond {
-                            if !self.eval_expr(c)?.is_truthy() {
-                                break;
-                            }
-                        }
-                        match self.exec_stmt(body) {
-                            Ok(()) | Err(EvalSignal::Continue) => {}
-                            Err(EvalSignal::Break) => break,
-                            Err(sig) => return Err(sig),
-                        }
-                        if let Some(u) = update {
-                            self.eval_expr(u)?;
-                        }
-                    }
-                    Ok(())
-                })();
-                self.scopes.pop();
-                res
-            }
+            } => self.exec_for_classic_stmt(init.as_deref(), cond.as_ref(), update.as_ref(), body),
             Stmt::ForOf {
                 pattern,
                 iter,
                 body,
                 is_in,
-            } => {
-                let collection = self.eval_expr(iter)?;
-                if !*is_in {
-                    if let JsValue::String(s) = collection {
-                        for ch in s.chars() {
-                            self.tick()?;
-                            self.scopes.push(HashMap::new());
-                            let res = self
-                                .bind_pattern(pattern, JsValue::String(ch.to_string()))
-                                .and_then(|()| self.exec_stmt(body));
-                            self.scopes.pop();
-                            match res {
-                                Ok(()) | Err(EvalSignal::Continue) => {}
-                                Err(EvalSignal::Break) => break,
-                                Err(sig) => return Err(sig),
-                            }
-                        }
-                        return Ok(());
-                    }
-                }
-                let elements: Vec<JsValue> = if *is_in {
-                    match collection {
-                        JsValue::Object(m) => m.into_keys().map(JsValue::String).collect(),
-                        JsValue::Array(a) => (0..a.len())
-                            .map(|i| JsValue::String(i.to_string()))
-                            .collect(),
-                        _ => Vec::new(),
-                    }
-                } else {
-                    match collection {
-                        JsValue::Array(a) => a,
-                        JsValue::Set(set) => set.values(),
-                        _ => Vec::new(),
-                    }
-                };
-                for item in elements {
-                    self.tick()?;
-                    self.scopes.push(HashMap::new());
-                    let res = self
-                        .bind_pattern(pattern, item)
-                        .and_then(|()| self.exec_stmt(body));
-                    self.scopes.pop();
-                    match res {
-                        Ok(()) | Err(EvalSignal::Continue) => {}
-                        Err(EvalSignal::Break) => break,
-                        Err(sig) => return Err(sig),
-                    }
-                }
-                Ok(())
-            }
+            } => self.exec_for_of_stmt(pattern, iter, body, *is_in),
             Stmt::Return(expr) => {
                 let val = match expr {
                     Some(e) => self.eval_expr(e)?,
@@ -3193,52 +3022,262 @@ impl<'a> Vm<'a> {
                 catch_param,
                 catch_body,
                 finally_body,
-            } => {
-                let mut outcome = {
-                    self.scopes.push(HashMap::new());
-                    let r = self.exec_stmts(try_body);
-                    self.scopes.pop();
-                    r
-                };
-                // CRITICAL: `Observe` and `Fatal` unwind unconditionally through
-                // `try / catch / finally` without executing catch or finally!
-                if matches!(
-                    outcome,
-                    Err(EvalSignal::Observe { .. } | EvalSignal::Fatal(_))
-                ) {
-                    return outcome;
-                }
-                if let Err(EvalSignal::Throw(err_val)) = outcome {
-                    if let Some(cb) = catch_body {
-                        self.scopes.push(HashMap::new());
-                        if let Some(p) = catch_param {
-                            self.define(p.clone(), err_val);
-                        }
-                        outcome = self.exec_stmts(cb);
-                        self.scopes.pop();
-                        if matches!(
-                            outcome,
-                            Err(EvalSignal::Observe { .. } | EvalSignal::Fatal(_))
-                        ) {
-                            return outcome;
-                        }
-                    } else {
-                        outcome = Err(EvalSignal::Throw(err_val));
-                    }
-                }
-                if let Some(fb) = finally_body {
-                    self.scopes.push(HashMap::new());
-                    let f_res = self.exec_stmts(fb);
-                    self.scopes.pop();
-                    f_res?;
-                }
-                outcome
-            }
+            } => self.exec_try_catch_stmt(
+                try_body,
+                catch_param.as_deref(),
+                catch_body.as_deref(),
+                finally_body.as_deref(),
+            ),
             Stmt::Expr(expr) => {
                 self.eval_expr(expr)?;
                 Ok(())
             }
         }
+    }
+
+    #[inline(never)]
+    fn exec_block_stmt(&mut self, stmts: &[Stmt]) -> EvalResult<()> {
+        if self.eval_depth >= PTC_MAX_CALL_DEPTH {
+            return Err(EvalSignal::Fatal(format!(
+                "PTC sandbox maximum evaluation depth exceeded ({PTC_MAX_CALL_DEPTH})"
+            )));
+        }
+        self.eval_depth += 1;
+        let prev = self.push_scope();
+        let res = self.exec_stmts(stmts);
+        self.pop_scope(prev);
+        self.eval_depth -= 1;
+        res
+    }
+
+    #[inline(never)]
+    fn exec_if_chain(&mut self, mut cur: &Stmt) -> EvalResult<()> {
+        let mut local_depth = 0usize;
+        while let Stmt::If {
+            cond,
+            then_br,
+            else_br,
+        } = cur
+        {
+            if self.eval_depth + local_depth >= PTC_MAX_CALL_DEPTH {
+                return Err(EvalSignal::Fatal(format!(
+                    "PTC sandbox maximum evaluation depth exceeded ({PTC_MAX_CALL_DEPTH})"
+                )));
+            }
+            self.eval_depth += local_depth + 1;
+            let cond_res = self.eval_expr(cond);
+            self.eval_depth -= local_depth + 1;
+            if cond_res?.is_truthy() {
+                local_depth += 1;
+                cur = then_br;
+            } else if let Some(eb) = else_br {
+                local_depth += 1;
+                cur = eb;
+            } else {
+                return Ok(());
+            }
+        }
+        if self.eval_depth + local_depth >= PTC_MAX_CALL_DEPTH {
+            return Err(EvalSignal::Fatal(format!(
+                "PTC sandbox maximum evaluation depth exceeded ({PTC_MAX_CALL_DEPTH})"
+            )));
+        }
+        self.eval_depth += local_depth;
+        let res = self.exec_stmt(cur);
+        self.eval_depth -= local_depth;
+        res
+    }
+
+    #[inline(never)]
+    fn exec_while_stmt(&mut self, cond: &Expr, body: &Stmt) -> EvalResult<()> {
+        if self.eval_depth >= PTC_MAX_CALL_DEPTH {
+            return Err(EvalSignal::Fatal(format!(
+                "PTC sandbox maximum evaluation depth exceeded ({PTC_MAX_CALL_DEPTH})"
+            )));
+        }
+        self.eval_depth += 1;
+        let res = (|| -> EvalResult<()> {
+            while self.eval_expr(cond)?.is_truthy() {
+                self.tick()?;
+                match self.exec_stmt(body) {
+                    Ok(()) | Err(EvalSignal::Continue) => {}
+                    Err(EvalSignal::Break) => break,
+                    Err(sig) => return Err(sig),
+                }
+            }
+            Ok(())
+        })();
+        self.eval_depth -= 1;
+        res
+    }
+
+    #[inline(never)]
+    fn exec_for_classic_stmt(
+        &mut self,
+        init: Option<&Stmt>,
+        cond: Option<&Expr>,
+        update: Option<&Expr>,
+        body: &Stmt,
+    ) -> EvalResult<()> {
+        if self.eval_depth >= PTC_MAX_CALL_DEPTH {
+            return Err(EvalSignal::Fatal(format!(
+                "PTC sandbox maximum evaluation depth exceeded ({PTC_MAX_CALL_DEPTH})"
+            )));
+        }
+        self.eval_depth += 1;
+        let prev = self.push_scope();
+        let res = (|| -> EvalResult<()> {
+            if let Some(i) = init {
+                self.exec_stmt(i)?;
+            }
+            loop {
+                self.tick()?;
+                if let Some(c) = cond {
+                    if !self.eval_expr(c)?.is_truthy() {
+                        break;
+                    }
+                }
+                match self.exec_stmt(body) {
+                    Ok(()) | Err(EvalSignal::Continue) => {}
+                    Err(EvalSignal::Break) => break,
+                    Err(sig) => return Err(sig),
+                }
+                if let Some(u) = update {
+                    self.eval_expr(u)?;
+                }
+            }
+            Ok(())
+        })();
+        self.pop_scope(prev);
+        self.eval_depth -= 1;
+        res
+    }
+
+    #[inline(never)]
+    fn exec_for_of_stmt(
+        &mut self,
+        pattern: &Pattern,
+        iter: &Expr,
+        body: &Stmt,
+        is_in: bool,
+    ) -> EvalResult<()> {
+        if self.eval_depth >= PTC_MAX_CALL_DEPTH {
+            return Err(EvalSignal::Fatal(format!(
+                "PTC sandbox maximum evaluation depth exceeded ({PTC_MAX_CALL_DEPTH})"
+            )));
+        }
+        self.eval_depth += 1;
+        let res = (|| -> EvalResult<()> {
+            let collection = self.eval_expr(iter)?;
+            if !is_in {
+                if let JsValue::String(s) = collection {
+                    for ch in s.chars() {
+                        self.tick()?;
+                        let prev = self.push_scope();
+                        let r = self
+                            .bind_pattern(pattern, JsValue::String(ch.to_string()))
+                            .and_then(|()| self.exec_stmt(body));
+                        self.pop_scope(prev);
+                        match r {
+                            Ok(()) | Err(EvalSignal::Continue) => {}
+                            Err(EvalSignal::Break) => break,
+                            Err(sig) => return Err(sig),
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+            let elements: Vec<JsValue> = if is_in {
+                match collection {
+                    JsValue::Object(m) => m.borrow().keys().cloned().map(JsValue::String).collect(),
+                    JsValue::Array(a) => (0..a.borrow().len())
+                        .map(|i| JsValue::String(i.to_string()))
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            } else {
+                match collection {
+                    JsValue::Array(a) => a.borrow().clone(),
+                    JsValue::Set(set) => set.values(),
+                    _ => Vec::new(),
+                }
+            };
+            for item in elements {
+                self.tick()?;
+                let prev = self.push_scope();
+                let r = self
+                    .bind_pattern(pattern, item)
+                    .and_then(|()| self.exec_stmt(body));
+                self.pop_scope(prev);
+                match r {
+                    Ok(()) | Err(EvalSignal::Continue) => {}
+                    Err(EvalSignal::Break) => break,
+                    Err(sig) => return Err(sig),
+                }
+            }
+            Ok(())
+        })();
+        self.eval_depth -= 1;
+        res
+    }
+
+    #[inline(never)]
+    fn exec_try_catch_stmt(
+        &mut self,
+        try_body: &[Stmt],
+        catch_param: Option<&str>,
+        catch_body: Option<&[Stmt]>,
+        finally_body: Option<&[Stmt]>,
+    ) -> EvalResult<()> {
+        if self.eval_depth >= PTC_MAX_CALL_DEPTH {
+            return Err(EvalSignal::Fatal(format!(
+                "PTC sandbox maximum evaluation depth exceeded ({PTC_MAX_CALL_DEPTH})"
+            )));
+        }
+        self.eval_depth += 1;
+        let res = (|| -> EvalResult<()> {
+            let mut outcome = {
+                let prev = self.push_scope();
+                let r = self.exec_stmts(try_body);
+                self.pop_scope(prev);
+                r
+            };
+            // CRITICAL: `Observe` and `Fatal` unwind unconditionally through
+            // `try / catch / finally` without executing catch or finally!
+            if matches!(
+                outcome,
+                Err(EvalSignal::Observe { .. } | EvalSignal::Fatal(_))
+            ) {
+                return outcome;
+            }
+            if let Err(EvalSignal::Throw(err_val)) = outcome {
+                if let Some(cb) = catch_body {
+                    let prev = self.push_scope();
+                    if let Some(p) = catch_param {
+                        self.define(p.to_owned(), err_val);
+                    }
+                    outcome = self.exec_stmts(cb);
+                    self.pop_scope(prev);
+                    if matches!(
+                        outcome,
+                        Err(EvalSignal::Observe { .. } | EvalSignal::Fatal(_))
+                    ) {
+                        return outcome;
+                    }
+                } else {
+                    outcome = Err(EvalSignal::Throw(err_val));
+                }
+            }
+            if let Some(fb) = finally_body {
+                let prev = self.push_scope();
+                let f_res = self.exec_stmts(fb);
+                self.pop_scope(prev);
+                f_res?;
+            }
+            outcome
+        })();
+        self.eval_depth -= 1;
+        res
     }
 
     fn eval_expr(&mut self, expr: &Expr) -> EvalResult<JsValue> {
@@ -3250,12 +3289,59 @@ impl<'a> Vm<'a> {
             Expr::Number(n) => Ok(JsValue::Number(*n)),
             Expr::BigInt(b) => Ok(JsValue::BigInt(*b)),
             Expr::Str(s) => Ok(JsValue::String(s.clone())),
-            Expr::Regex(p, f) => {
-                let mut obj = BTreeMap::new();
-                obj.insert("__regex_pattern".into(), JsValue::String(p.clone()));
-                obj.insert("__regex_flags".into(), JsValue::String(f.clone()));
-                Ok(JsValue::Object(obj))
+            Expr::Regex(p, f) => Ok(JsValue::Regex(p.clone(), f.clone())),
+            Expr::Ident(name) => {
+                Self::check_global(name)?;
+                Ok(self.lookup(name))
             }
+            Expr::Arrow { name, params, body } => {
+                if let Some(fn_name) = name {
+                    let cell = Rc::new(EnvFrame::new(Some(Rc::clone(&self.env))));
+                    self.tracked_envs.push(Rc::downgrade(&cell));
+                    let func = JsValue::Function(Rc::new(JsFunc {
+                        params: params.clone(),
+                        body: body.clone(),
+                        env: RefCell::new(Some(Rc::clone(&cell))),
+                    }));
+                    cell.bindings
+                        .borrow_mut()
+                        .insert(fn_name.clone(), func.clone());
+                    return Ok(func);
+                }
+                Ok(JsValue::Function(Rc::new(JsFunc {
+                    params: params.clone(),
+                    body: body.clone(),
+                    env: RefCell::new(Some(Rc::clone(&self.env))),
+                })))
+            }
+            Expr::Call {
+                callee,
+                args,
+                construct,
+                optional,
+            } => {
+                if let (true, Expr::Ident(name)) = (construct, callee.as_ref()) {
+                    match self.lookup(name) {
+                        JsValue::HostObject(kind @ ("Date" | "Set")) => {
+                            let args = self.guard_eval_depth(|vm| vm.eval_arguments(args))?;
+                            let max_bytes = self.max_value_bytes();
+                            return builtins::construct(kind, args, max_bytes, &mut || self.tick());
+                        }
+                        JsValue::HostObject("Promise") => {
+                            let args = self.guard_eval_depth(|vm| vm.eval_arguments(args))?;
+                            return self.construct_promise(args);
+                        }
+                        _ => {}
+                    }
+                }
+                self.eval_call(callee, args, *optional)
+            }
+            compound => self.guard_eval_depth(|vm| vm.eval_compound_expr(compound)),
+        }
+    }
+
+    fn eval_compound_expr(&mut self, expr: &Expr) -> EvalResult<JsValue> {
+        match expr {
             Expr::Template(parts) => {
                 let mut out = String::new();
                 for part in parts {
@@ -3293,17 +3379,16 @@ impl<'a> Vm<'a> {
                     }
                     return Ok(JsValue::String(out));
                 }
-                let strings = JsValue::Array(cooked.iter().cloned().map(JsValue::String).collect());
+                let strings = self.new_array(cooked.iter().cloned().map(JsValue::String).collect());
                 let mut call_args = Vec::with_capacity(subs.len() + 1);
                 call_args.push(strings);
                 call_args.extend(subs);
                 self.call_callable(&tag_val, call_args)
             }
-            Expr::Ident(name) => {
-                Self::check_global(name)?;
-                Ok(self.lookup(name))
+            Expr::Array(items) => {
+                let evaluated = self.eval_items(items, true)?;
+                Ok(self.new_array(evaluated))
             }
-            Expr::Array(items) => self.eval_items(items, true).map(JsValue::Array),
             Expr::Object(items) => {
                 let mut map = BTreeMap::new();
                 let limit = self.max_value_bytes();
@@ -3312,7 +3397,8 @@ impl<'a> Vm<'a> {
                     match item {
                         ObjectItem::Prop(k, e) => {
                             let v = self.eval_expr(e)?;
-                            if !check_object_entry(&map, k, &v, &mut total, limit) {
+                            if !check_object_entry_with_active(&map, k, &v, &mut total, limit, None)
+                            {
                                 return Err(self.range_error("Object literal"));
                             }
                             map.insert(k.clone(), v);
@@ -3320,16 +3406,25 @@ impl<'a> Vm<'a> {
                         ObjectItem::ComputedProp(ke, ve) => {
                             let k = self.eval_expr(ke)?.to_js_string();
                             let v = self.eval_expr(ve)?;
-                            if !check_object_entry(&map, &k, &v, &mut total, limit) {
+                            if !check_object_entry_with_active(
+                                &map, &k, &v, &mut total, limit, None,
+                            ) {
                                 return Err(self.range_error("Object literal"));
                             }
                             map.insert(k, v);
                         }
                         ObjectItem::Spread(e) => {
                             if let JsValue::Object(src) = self.eval_expr(e)? {
-                                for (k, v) in src {
+                                let entries: Vec<(String, JsValue)> = src
+                                    .borrow()
+                                    .iter()
+                                    .map(|(k, v)| (k.clone(), v.clone()))
+                                    .collect();
+                                for (k, v) in entries {
                                     self.tick()?;
-                                    if !check_object_entry(&map, &k, &v, &mut total, limit) {
+                                    if !check_object_entry_with_active(
+                                        &map, &k, &v, &mut total, limit, None,
+                                    ) {
                                         return Err(self.range_error("Object spread"));
                                     }
                                     map.insert(k, v);
@@ -3338,13 +3433,8 @@ impl<'a> Vm<'a> {
                         }
                     }
                 }
-                Ok(JsValue::Object(map))
+                Ok(self.new_object(map))
             }
-            Expr::Arrow { params, body } => Ok(JsValue::Function(JsFunc {
-                params: params.clone(),
-                body: body.clone(),
-                captured: self.snapshot_env(),
-            })),
             Expr::Unary { op, expr } => {
                 let v = self.eval_expr(expr)?;
                 match op {
@@ -3362,7 +3452,7 @@ impl<'a> Vm<'a> {
                     UnaryOp::Void => Ok(JsValue::Undefined),
                 }
             }
-            Expr::Binary { op, left, right } => self.eval_binary(*op, left, right),
+            Expr::Binary { .. } => self.eval_binary_expr(expr),
             Expr::Ternary {
                 cond,
                 then_e,
@@ -3435,61 +3525,54 @@ impl<'a> Vm<'a> {
                 let val = self.eval_expr(inner)?;
                 self.resolve_pending(val)
             }
-            Expr::Call {
-                callee,
-                args,
-                construct,
-                optional,
-            } => {
-                if let (true, Expr::Ident(name)) = (construct, callee.as_ref()) {
-                    match self.lookup(name) {
-                        JsValue::HostObject(kind @ ("Date" | "Set")) => {
-                            let args = self.eval_arguments(args)?;
-                            return builtins::construct(kind, args, &mut || self.tick());
-                        }
-                        JsValue::HostObject("Promise") => {
-                            let args = self.eval_arguments(args)?;
-                            return self.construct_promise(args);
-                        }
-                        _ => {}
-                    }
-                }
-                self.eval_call(callee, args, *optional)
-            }
+            _ => Ok(JsValue::Undefined),
         }
     }
 
-    fn eval_binary(&mut self, op: BinOp, left_e: &Expr, right_e: &Expr) -> EvalResult<JsValue> {
-        // Short-circuit operators
-        match op {
-            BinOp::And => {
-                let l = self.eval_expr(left_e)?;
-                return if l.is_truthy() {
-                    self.eval_expr(right_e)
-                } else {
-                    Ok(l)
-                };
+    fn eval_binary_expr(&mut self, expr: &Expr) -> EvalResult<JsValue> {
+        let mut chain: Vec<(BinOp, &Expr)> = Vec::new();
+        let mut cur = expr;
+        while let Expr::Binary { op, left, right } = cur {
+            if chain.len() >= PTC_MAX_CALL_DEPTH {
+                return Err(EvalSignal::Fatal(
+                    "PTC maximum evaluation depth exceeded".into(),
+                ));
             }
-            BinOp::Or => {
-                let l = self.eval_expr(left_e)?;
-                return if l.is_truthy() {
-                    Ok(l)
-                } else {
-                    self.eval_expr(right_e)
-                };
-            }
-            BinOp::Nullish => {
-                let l = self.eval_expr(left_e)?;
-                return if matches!(l, JsValue::Null | JsValue::Undefined) {
-                    self.eval_expr(right_e)
-                } else {
-                    Ok(l)
-                };
-            }
-            _ => {}
+            chain.push((*op, right.as_ref()));
+            cur = left.as_ref();
         }
-        let l = self.eval_expr(left_e)?;
-        let r = self.eval_expr(right_e)?;
+        let mut acc = self.eval_expr(cur)?;
+        let total_ops = chain.len();
+        for (idx, (op, right_e)) in chain.into_iter().rev().enumerate() {
+            if idx + 1 < total_ops {
+                self.tick()?;
+            }
+            match op {
+                BinOp::And => {
+                    if acc.is_truthy() {
+                        acc = self.eval_expr(right_e)?;
+                    }
+                }
+                BinOp::Or => {
+                    if !acc.is_truthy() {
+                        acc = self.eval_expr(right_e)?;
+                    }
+                }
+                BinOp::Nullish => {
+                    if matches!(acc, JsValue::Null | JsValue::Undefined) {
+                        acc = self.eval_expr(right_e)?;
+                    }
+                }
+                eager_op => {
+                    let r = self.eval_expr(right_e)?;
+                    acc = self.apply_binary(eager_op, acc, r)?;
+                }
+            }
+        }
+        Ok(acc)
+    }
+
+    fn apply_binary(&mut self, op: BinOp, l: JsValue, r: JsValue) -> EvalResult<JsValue> {
         match op {
             BinOp::Add => match (&l, &r) {
                 (JsValue::String(_), _) | (_, JsValue::String(_)) => Ok(JsValue::String(
@@ -3592,8 +3675,8 @@ impl<'a> Vm<'a> {
             BinOp::In => {
                 let key = l.to_js_string();
                 let found = match r {
-                    JsValue::Object(m) => m.contains_key(&key),
-                    JsValue::Array(a) => key.parse::<usize>().is_ok_and(|i| i < a.len()),
+                    JsValue::Object(m) => m.borrow().contains_key(&key),
+                    JsValue::Array(a) => key.parse::<usize>().is_ok_and(|i| i < a.borrow().len()),
                     _ => false,
                 };
                 Ok(JsValue::Bool(found))
@@ -3611,107 +3694,167 @@ impl<'a> Vm<'a> {
     }
 
     fn eval_location(&mut self, expr: &Expr) -> EvalResult<(JsValue, Option<Location>)> {
-        match expr {
-            Expr::Ident(name) => Ok((
-                self.eval_expr(expr)?,
-                Some(Location {
-                    root: name.clone(),
-                    keys: Vec::new(),
-                }),
-            )),
-            Expr::Member {
-                object,
-                optional,
-                prop,
-            } => {
-                self.tick()?;
-                let (obj, mut location) = self.eval_location(object)?;
-                if *optional && matches!(obj, JsValue::Null | JsValue::Undefined) {
-                    return Ok((JsValue::Undefined, None));
+        enum LocStep<'b> {
+            Member { prop: &'b str, optional: bool },
+            Index { index: &'b Expr, optional: bool },
+        }
+        let mut steps: Vec<LocStep<'_>> = Vec::new();
+        let mut cur = expr;
+        loop {
+            match cur {
+                Expr::Member {
+                    object,
+                    prop,
+                    optional,
+                } => {
+                    self.tick()?;
+                    if steps.len() >= PTC_MAX_CALL_DEPTH {
+                        return Err(EvalSignal::Fatal(
+                            "PTC maximum evaluation depth exceeded".into(),
+                        ));
+                    }
+                    steps.push(LocStep::Member {
+                        prop,
+                        optional: *optional,
+                    });
+                    cur = object;
                 }
-                let key = prop.clone();
-                let value = self.get_prop(&obj, &key);
-                let writable = match &obj {
-                    JsValue::Object(_) => true,
-                    JsValue::Array(a) => Self::index(&key).is_some_and(|i| i <= a.len()),
-                    _ => false,
-                };
-                if !writable {
-                    return Ok((value, None));
+                Expr::Index {
+                    object,
+                    index,
+                    optional,
+                } => {
+                    self.tick()?;
+                    if steps.len() >= PTC_MAX_CALL_DEPTH {
+                        return Err(EvalSignal::Fatal(
+                            "PTC maximum evaluation depth exceeded".into(),
+                        ));
+                    }
+                    steps.push(LocStep::Index {
+                        index,
+                        optional: *optional,
+                    });
+                    cur = object;
                 }
-                if let Some(loc) = &mut location {
-                    loc.keys.push(key);
-                }
-                Ok((value, location))
+                _ => break,
             }
-            Expr::Index {
-                object,
-                optional,
-                index,
-            } => {
-                self.tick()?;
-                let (obj, mut location) = self.eval_location(object)?;
-                if *optional && matches!(obj, JsValue::Null | JsValue::Undefined) {
-                    return Ok((JsValue::Undefined, None));
-                }
-                let key = self.eval_expr(index)?.to_js_string();
-                let value = self.get_prop(&obj, &key);
-                // A read may yield undefined, but an assignment must reject a
-                // missing parent or unsupported array key before evaluating its RHS.
-                let writable = match &obj {
-                    JsValue::Object(_) => true,
-                    JsValue::Array(a) => Self::index(&key).is_some_and(|i| i <= a.len()),
-                    _ => false,
-                };
-                if !writable {
-                    return Ok((value, None));
-                }
-                if let Some(loc) = &mut location {
-                    loc.keys.push(key);
-                }
-                Ok((value, location))
-            }
+        }
+        let (mut val, mut loc) = match cur {
+            Expr::Ident(name) => (self.eval_expr(cur)?, Some(Location::Var(name.clone()))),
             Expr::Assign { target, op, value } => {
                 self.tick()?;
-                self.eval_assign(target, *op, value)
+                self.guard_eval_depth(|vm| vm.eval_assign(target, *op, value))?
             }
-            _ => Ok((self.eval_expr(expr)?, None)),
+            _ => (self.eval_expr(cur)?, None),
+        };
+        for step in steps.into_iter().rev() {
+            match step {
+                LocStep::Member { prop, optional } => {
+                    if optional && matches!(val, JsValue::Null | JsValue::Undefined) {
+                        val = JsValue::Undefined;
+                        loc = None;
+                        continue;
+                    }
+                    let next_val = self.get_prop(&val, prop);
+                    loc = match &val {
+                        JsValue::Object(obj) => Some(Location::ObjectProp {
+                            obj: obj.clone(),
+                            key: prop.to_owned(),
+                        }),
+                        JsValue::Array(arr) => Self::index(prop)
+                            .filter(|&i| i <= arr.borrow().len())
+                            .map(|index| Location::ArrayElem {
+                                arr: arr.clone(),
+                                index,
+                            }),
+                        _ => None,
+                    };
+                    val = next_val;
+                }
+                LocStep::Index { index, optional } => {
+                    if optional && matches!(val, JsValue::Null | JsValue::Undefined) {
+                        val = JsValue::Undefined;
+                        loc = None;
+                        continue;
+                    }
+                    let key = self.eval_expr(index)?.to_js_string();
+                    let next_val = self.get_prop(&val, &key);
+                    loc = match &val {
+                        JsValue::Object(obj) => Some(Location::ObjectProp {
+                            obj: obj.clone(),
+                            key,
+                        }),
+                        JsValue::Array(arr) => Self::index(&key)
+                            .filter(|&i| i <= arr.borrow().len())
+                            .map(|index| Location::ArrayElem {
+                                arr: arr.clone(),
+                                index,
+                            }),
+                        _ => None,
+                    };
+                    val = next_val;
+                }
+            }
         }
+        Ok((val, loc))
     }
 
     fn write_location(&mut self, loc: &Location, value: JsValue) -> EvalResult<()> {
-        if loc.keys.is_empty() {
-            self.assign_var(&loc.root, value);
-            return Ok(());
-        }
-        let mut slot = self
-            .scopes
-            .iter_mut()
-            .rev()
-            .find_map(|scope| scope.get_mut(&loc.root))
-            .ok_or_else(Self::invalid_target)?;
-        for (pos, key) in loc.keys.iter().enumerate() {
-            let leaf = pos + 1 == loc.keys.len();
-            slot = match slot {
-                JsValue::Object(map) => {
-                    if leaf {
-                        map.entry(key.clone()).or_insert(JsValue::Undefined)
-                    } else {
-                        map.get_mut(key).ok_or_else(Self::invalid_target)?
+        match loc {
+            Location::Var(name) => {
+                self.assign_var(name, value);
+                Ok(())
+            }
+            Location::ObjectProp { obj, key } => {
+                let limit = self.max_value_bytes();
+                let owner_ptr = obj.ptr_id();
+                let key_size = std::mem::size_of::<String>();
+                {
+                    let map = obj.borrow();
+                    let Some(mut existing) =
+                        object_map_bytes_with_active(&map, Some(key), limit, Some(owner_ptr))
+                    else {
+                        return Err(self.range_error("Property assignment"));
+                    };
+                    if !value_ops::add_within(&mut existing, key_size, limit)
+                        || !value_ops::add_within(&mut existing, key.len(), limit)
+                        || !accumulate_bytes_with_active(
+                            &value,
+                            limit,
+                            &mut existing,
+                            Some(owner_ptr),
+                        )
+                    {
+                        return Err(self.range_error("Property assignment"));
                     }
                 }
-                JsValue::Array(arr) => {
-                    let idx = Self::index(key).ok_or_else(Self::invalid_target)?;
-                    if leaf && idx == arr.len() {
-                        arr.push(JsValue::Undefined);
+                obj.borrow_mut().insert(key.clone(), value);
+                Ok(())
+            }
+            Location::ArrayElem { arr, index } => {
+                let limit = self.max_value_bytes();
+                let owner_ptr = arr.ptr_id();
+                {
+                    let vec = arr.borrow();
+                    if *index > vec.len() {
+                        return Err(Self::invalid_target());
                     }
-                    arr.get_mut(idx).ok_or_else(Self::invalid_target)?
+                    if !check_array_assign_bytes(&vec, *index, &value, limit, owner_ptr) {
+                        return Err(self.range_error("Array assignment"));
+                    }
                 }
-                _ => return Err(Self::invalid_target()),
-            };
+                let mut vec = arr.borrow_mut();
+                if *index > vec.len() {
+                    return Err(Self::invalid_target());
+                }
+                if *index == vec.len() {
+                    vec.push(value);
+                } else {
+                    vec[*index] = value;
+                }
+                Ok(())
+            }
         }
-        *slot = value;
-        Ok(())
     }
 
     fn eval_assign(
@@ -3781,13 +3924,20 @@ impl<'a> Vm<'a> {
     fn get_prop(&self, obj: &JsValue, prop: &str) -> JsValue {
         match obj {
             JsValue::HostObject("String") if prop == "raw" => JsValue::HostObject("String.raw"),
-            JsValue::Object(m) => m.get(prop).cloned().unwrap_or(JsValue::Undefined),
+            JsValue::Object(m) => m.borrow().get(prop).cloned().unwrap_or(JsValue::Undefined),
+            JsValue::Regex(pat, flags) => match prop {
+                "source" => JsValue::String(pat.clone()),
+                "flags" => JsValue::String(flags.clone()),
+                "global" => JsValue::Bool(flags.contains('g')),
+                "ignoreCase" => JsValue::Bool(flags.contains('i')),
+                "multiline" => JsValue::Bool(flags.contains('m')),
+                _ => JsValue::Undefined,
+            },
             JsValue::Set(set) if prop == "size" => JsValue::Number(set.len() as f64),
-            JsValue::Array(a) if prop == "length" => JsValue::Number(a.len() as f64),
+            JsValue::Array(a) if prop == "length" => JsValue::Number(a.borrow().len() as f64),
             JsValue::String(s) if prop == "length" => JsValue::Number(s.chars().count() as f64),
             JsValue::Array(a) => Self::index(prop)
-                .and_then(|i| a.get(i))
-                .cloned()
+                .and_then(|i| a.borrow().get(i).cloned())
                 .unwrap_or(JsValue::Undefined),
             JsValue::String(s) => Self::index(prop)
                 .and_then(|i| s.chars().nth(i))
@@ -3803,12 +3953,13 @@ impl<'a> Vm<'a> {
         args: &Value,
         mode: PendingMode,
     ) -> EvalResult<JsValue> {
-        let idx = self.child_calls_count.fetch_add(1, Ordering::SeqCst);
-        if idx >= PTC_MAX_CHILD_CALLS {
+        self.check_cancelled()?;
+        if self.child_calls_count.load(Ordering::SeqCst) >= PTC_MAX_CHILD_CALLS {
             return Err(EvalSignal::Fatal(format!(
                 "PTC child call limit exceeded (max {PTC_MAX_CHILD_CALLS} calls per program)"
             )));
         }
+        let idx = self.child_calls_count.fetch_add(1, Ordering::SeqCst);
         self.call_stages += 1;
         self.host.on_child_start(name, args, idx);
         let outcome = self.host.invoke_tool(name, args, idx);
@@ -3832,7 +3983,7 @@ impl<'a> Vm<'a> {
         receipt["output"] = Value::String(outcome.output);
         let output = receipt["output"].as_str().unwrap_or_default();
         let (result, signal) = match mode {
-            PendingMode::Call => (Ok(JsValue::from_serde(&receipt)), raw_source_signal(output)),
+            PendingMode::Call => (self.from_serde(&receipt), raw_source_signal(output)),
             PendingMode::Invoke if outcome.is_error => (
                 Err(EvalSignal::Fatal(format!(
                     "Child tool '{}' failed: {}",
@@ -3840,10 +3991,10 @@ impl<'a> Vm<'a> {
                 ))),
                 raw_source_signal(output),
             ),
-            PendingMode::Invoke => {
-                let (value, signal) = decode_tool_output_with_signal(output);
-                (Ok(value), signal)
-            }
+            PendingMode::Invoke => match self.decode_tool_output_with_signal(output) {
+                Ok((value, signal)) => (Ok(value), signal),
+                Err(err) => (Err(err), raw_source_signal(output)),
+            },
         };
         self.truncated_results += usize::from(signal == Some("truncated"));
         if let Some(signal) = signal.filter(|_| !outcome.is_error) {
@@ -3855,19 +4006,36 @@ impl<'a> Vm<'a> {
         result
     }
 
+    fn unwrap_settled_promise(mut val: JsValue) -> EvalResult<Result<JsValue, JsValue>> {
+        let mut depth = 0usize;
+        while let JsValue::Promise(promise) = val {
+            depth += 1;
+            if depth > PTC_MAX_CALL_DEPTH {
+                return Err(EvalSignal::Fatal(
+                    "PTC maximum promise nesting depth exceeded".into(),
+                ));
+            }
+            match promise.into_state() {
+                PromiseState::Fulfilled(inner) => val = inner,
+                PromiseState::Rejected(reason) => return Ok(Err(reason)),
+            }
+        }
+        Ok(Ok(val))
+    }
+
     fn resolve_pending(&mut self, val: JsValue) -> EvalResult<JsValue> {
-        match val {
-            JsValue::PendingCall { name, args, mode } => self.execute_one_child(&name, &args, mode),
-            JsValue::PendingSearch(args) => self.run_catalog_search(&args),
-            JsValue::Promise(state) => match *state {
-                PromiseState::Fulfilled(inner) => self.resolve_pending(inner),
-                PromiseState::Rejected(reason) => Err(EvalSignal::Throw(reason)),
-            },
-            other => Ok(other),
+        match Self::unwrap_settled_promise(val)? {
+            Ok(JsValue::PendingCall { name, args, mode }) => {
+                self.execute_one_child(&name, &args, mode)
+            }
+            Ok(JsValue::PendingSearch(args)) => self.run_catalog_search(&args),
+            Ok(other) => Ok(other),
+            Err(reason) => Err(EvalSignal::Throw(reason)),
         }
     }
 
     fn run_catalog_search(&mut self, args: &Value) -> EvalResult<JsValue> {
+        self.check_cancelled()?;
         if self.catalog_searches >= PTC_MAX_CATALOG_SEARCHES {
             return Err(EvalSignal::Fatal(format!(
                 "PTC catalog.search limit exceeded (max {PTC_MAX_CATALOG_SEARCHES})"
@@ -3876,47 +4044,63 @@ impl<'a> Vm<'a> {
         self.catalog_searches += 1;
         let res = self.host.search_catalog(args);
         self.host.on_catalog_search(args, &res);
-        Ok(JsValue::from_serde(&res))
+        self.from_serde(&res)
     }
 
     fn resolve_promise_all(&mut self, items: Vec<JsValue>) -> EvalResult<JsValue> {
-        // Check whether all pending items are read-only tool calls so we can
-        // execute them concurrently in scoped threads without mutating shared VM state.
-        let all_parallelizable = items.iter().all(|item| match item {
-            JsValue::PendingCall { name, .. } => self.host.is_read_only(name),
-            JsValue::PendingSearch(_) => false,
-            _ => true,
-        });
-
-        let pending_count = items
-            .iter()
-            .filter(|i| matches!(i, JsValue::PendingCall { .. }))
-            .count();
+        // Inspect every item for synchronous rejections and unwrap nested
+        // Promise.resolve(PendingCall/PendingSearch) BEFORE advancing
+        // child_calls_count or stage telemetry.
+        let mut unwrapped: Vec<JsValue> = Vec::with_capacity(items.len());
+        let mut all_parallelizable = true;
+        let mut pending_count = 0usize;
+        for item in items {
+            match Self::unwrap_settled_promise(item)? {
+                Ok(val) => {
+                    match &val {
+                        JsValue::PendingCall { name, .. } => {
+                            pending_count += 1;
+                            if !self.host.is_read_only(name) {
+                                all_parallelizable = false;
+                            }
+                        }
+                        JsValue::PendingSearch(_) => {
+                            all_parallelizable = false;
+                        }
+                        _ => {}
+                    }
+                    unwrapped.push(val);
+                }
+                Err(reason) => return Err(EvalSignal::Throw(reason)),
+            }
+        }
 
         if all_parallelizable && pending_count > 1 {
-            let base_idx = self
+            self.check_cancelled()?;
+            if self
                 .child_calls_count
-                .fetch_add(pending_count, Ordering::SeqCst);
-            if base_idx.saturating_add(pending_count) > PTC_MAX_CHILD_CALLS {
+                .load(Ordering::SeqCst)
+                .saturating_add(pending_count)
+                > PTC_MAX_CHILD_CALLS
+            {
                 return Err(EvalSignal::Fatal(format!(
                     "PTC child call limit exceeded (max {PTC_MAX_CHILD_CALLS} calls per program)"
                 )));
             }
+            let base_idx = self
+                .child_calls_count
+                .fetch_add(pending_count, Ordering::SeqCst);
             self.call_stages += 1;
             self.parallel_stages += 1;
-            let mut slots: Vec<Option<JsValue>> = vec![None; items.len()];
+            let mut slots: Vec<Option<JsValue>> = vec![None; unwrapped.len()];
             let mut work: Vec<(usize, String, Value, PendingMode, usize)> = Vec::new();
             let mut seq = 0usize;
-            for (pos, item) in items.into_iter().enumerate() {
+            for (pos, item) in unwrapped.into_iter().enumerate() {
                 match item {
                     JsValue::PendingCall { name, args, mode } => {
                         work.push((pos, name, args, mode, base_idx + seq));
                         seq += 1;
                     }
-                    JsValue::Promise(state) => match *state {
-                        PromiseState::Fulfilled(v) => slots[pos] = Some(v),
-                        PromiseState::Rejected(reason) => return Err(EvalSignal::Throw(reason)),
-                    },
                     other => slots[pos] = Some(other),
                 }
             }
@@ -3961,20 +4145,19 @@ impl<'a> Vm<'a> {
             if let Some(error) = first_error {
                 return Err(error);
             }
-            return Ok(JsValue::Array(
-                slots
-                    .into_iter()
-                    .map(|s| s.unwrap_or(JsValue::Undefined))
-                    .collect(),
-            ));
+            let resolved: Vec<JsValue> = slots
+                .into_iter()
+                .map(|s| s.unwrap_or(JsValue::Undefined))
+                .collect();
+            return Ok(self.new_array(resolved));
         }
 
         // Sequential fallback (mutating tools or mixed promises).
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
+        let mut out = Vec::with_capacity(unwrapped.len());
+        for item in unwrapped {
             out.push(self.resolve_pending(item)?);
         }
-        Ok(JsValue::Array(out))
+        Ok(self.new_array(out))
     }
 
     fn construct_promise(&mut self, args: Vec<JsValue>) -> EvalResult<JsValue> {
@@ -3991,13 +4174,13 @@ impl<'a> Vm<'a> {
                 "TypeError: Promise resolver is not a function".into(),
             ));
         }
-        let state = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let state = JsPromiseSettler::new();
         let resolve = JsValue::PromiseSettler {
-            state: std::rc::Rc::clone(&state),
+            state: state.clone(),
             kind: PromiseSettlerKind::Resolve,
         };
         let reject = JsValue::PromiseSettler {
-            state: std::rc::Rc::clone(&state),
+            state: state.clone(),
             kind: PromiseSettlerKind::Reject,
         };
         match self.call_callable(&executor, vec![resolve, reject]) {
@@ -4015,58 +4198,74 @@ impl<'a> Vm<'a> {
                 "Promise executor must resolve or reject synchronously inside PTC sandbox".into(),
             )
         })?;
-        Ok(JsValue::Promise(Box::new(settled)))
+        Ok(JsValue::Promise(JsPromise::new(settled)))
+    }
+
+    fn make_settled_fulfilled(&mut self, value: JsValue) -> JsValue {
+        let mut m = BTreeMap::new();
+        m.insert("status".into(), JsValue::String("fulfilled".into()));
+        m.insert("value".into(), value);
+        self.new_object(m)
+    }
+
+    fn make_settled_rejected(&mut self, reason: JsValue) -> JsValue {
+        let mut m = BTreeMap::new();
+        m.insert("status".into(), JsValue::String("rejected".into()));
+        m.insert("reason".into(), reason);
+        self.new_object(m)
     }
 
     fn resolve_promise_all_settled(&mut self, items: Vec<JsValue>) -> EvalResult<JsValue> {
-        let all_parallelizable = items.iter().all(|item| match item {
-            JsValue::PendingCall { name, .. } => self.host.is_read_only(name),
-            JsValue::PendingSearch(_) => false,
-            _ => true,
-        });
-        let pending_count = items
-            .iter()
-            .filter(|i| matches!(i, JsValue::PendingCall { .. }))
-            .count();
-
-        let make_fulfilled = |value: JsValue| {
-            let mut m = BTreeMap::new();
-            m.insert("status".into(), JsValue::String("fulfilled".into()));
-            m.insert("value".into(), value);
-            JsValue::Object(m)
-        };
-        let make_rejected = |reason: JsValue| {
-            let mut m = BTreeMap::new();
-            m.insert("status".into(), JsValue::String("rejected".into()));
-            m.insert("reason".into(), reason);
-            JsValue::Object(m)
-        };
+        let mut unwrapped: Vec<Result<JsValue, JsValue>> = Vec::with_capacity(items.len());
+        let mut all_parallelizable = true;
+        let mut pending_count = 0usize;
+        for item in items {
+            let entry = Self::unwrap_settled_promise(item)?;
+            if let Ok(val) = &entry {
+                match val {
+                    JsValue::PendingCall { name, .. } => {
+                        pending_count += 1;
+                        if !self.host.is_read_only(name) {
+                            all_parallelizable = false;
+                        }
+                    }
+                    JsValue::PendingSearch(_) => {
+                        all_parallelizable = false;
+                    }
+                    _ => {}
+                }
+            }
+            unwrapped.push(entry);
+        }
 
         if all_parallelizable && pending_count > 1 {
-            let base_idx = self
+            self.check_cancelled()?;
+            if self
                 .child_calls_count
-                .fetch_add(pending_count, Ordering::SeqCst);
-            if base_idx.saturating_add(pending_count) > PTC_MAX_CHILD_CALLS {
+                .load(Ordering::SeqCst)
+                .saturating_add(pending_count)
+                > PTC_MAX_CHILD_CALLS
+            {
                 return Err(EvalSignal::Fatal(format!(
                     "PTC child call limit exceeded (max {PTC_MAX_CHILD_CALLS} calls per program)"
                 )));
             }
+            let base_idx = self
+                .child_calls_count
+                .fetch_add(pending_count, Ordering::SeqCst);
             self.call_stages += 1;
             self.parallel_stages += 1;
-            let mut slots: Vec<Option<JsValue>> = vec![None; items.len()];
+            let mut slots: Vec<Option<JsValue>> = vec![None; unwrapped.len()];
             let mut work: Vec<(usize, String, Value, PendingMode, usize)> = Vec::new();
             let mut seq = 0usize;
-            for (pos, item) in items.into_iter().enumerate() {
-                match item {
-                    JsValue::PendingCall { name, args, mode } => {
+            for (pos, entry) in unwrapped.into_iter().enumerate() {
+                match entry {
+                    Ok(JsValue::PendingCall { name, args, mode }) => {
                         work.push((pos, name, args, mode, base_idx + seq));
                         seq += 1;
                     }
-                    JsValue::Promise(state) => match *state {
-                        PromiseState::Fulfilled(v) => slots[pos] = Some(make_fulfilled(v)),
-                        PromiseState::Rejected(r) => slots[pos] = Some(make_rejected(r)),
-                    },
-                    other => slots[pos] = Some(make_fulfilled(other)),
+                    Ok(other) => slots[pos] = Some(self.make_settled_fulfilled(other)),
+                    Err(reason) => slots[pos] = Some(self.make_settled_rejected(reason)),
                 }
             }
             let host = self.host;
@@ -4101,8 +4300,10 @@ impl<'a> Vm<'a> {
             let mut first_fatal = None;
             for (pos, mode, outcome) in results {
                 match self.settle_child(mode, outcome) {
-                    Ok(value) => slots[pos] = Some(make_fulfilled(value)),
-                    Err(EvalSignal::Throw(reason)) => slots[pos] = Some(make_rejected(reason)),
+                    Ok(value) => slots[pos] = Some(self.make_settled_fulfilled(value)),
+                    Err(EvalSignal::Throw(reason)) => {
+                        slots[pos] = Some(self.make_settled_rejected(reason));
+                    }
                     Err(fatal) => {
                         first_fatal.get_or_insert(fatal);
                     }
@@ -4111,24 +4312,26 @@ impl<'a> Vm<'a> {
             if let Some(fatal) = first_fatal {
                 return Err(fatal);
             }
-            return Ok(JsValue::Array(
-                slots
-                    .into_iter()
-                    .map(|s| s.unwrap_or(JsValue::Undefined))
-                    .collect(),
-            ));
+            let settled: Vec<JsValue> = slots
+                .into_iter()
+                .map(|s| s.unwrap_or(JsValue::Undefined))
+                .collect();
+            return Ok(self.new_array(settled));
         }
 
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
+        let mut out = Vec::with_capacity(unwrapped.len());
+        for entry in unwrapped {
             self.tick()?;
-            match self.resolve_pending(item) {
-                Ok(v) => out.push(make_fulfilled(v)),
-                Err(EvalSignal::Throw(reason)) => out.push(make_rejected(reason)),
-                Err(sig) => return Err(sig),
+            match entry {
+                Ok(item) => match self.resolve_pending(item) {
+                    Ok(v) => out.push(self.make_settled_fulfilled(v)),
+                    Err(EvalSignal::Throw(reason)) => out.push(self.make_settled_rejected(reason)),
+                    Err(sig) => return Err(sig),
+                },
+                Err(reason) => out.push(self.make_settled_rejected(reason)),
             }
         }
-        Ok(JsValue::Array(out))
+        Ok(self.new_array(out))
     }
 
     fn eval_string_raw(&mut self, args: Vec<JsValue>) -> EvalResult<JsValue> {
@@ -4138,7 +4341,7 @@ impl<'a> Vm<'a> {
             )));
         };
         let raw_val = match template {
-            JsValue::Object(m) => m.get("raw").cloned().unwrap_or(JsValue::Undefined),
+            JsValue::Object(m) => m.borrow().get("raw").cloned().unwrap_or(JsValue::Undefined),
             JsValue::Array(_) => template.clone(),
             _ => {
                 return Err(EvalSignal::Throw(JsValue::String(
@@ -4147,7 +4350,8 @@ impl<'a> Vm<'a> {
             }
         };
         let raw_chunks: Vec<String> = match raw_val {
-            JsValue::Array(items) => {
+            JsValue::Array(arr) => {
+                let items = arr.borrow().clone();
                 let mut chunks = Vec::with_capacity(items.len());
                 for item in &items {
                     self.tick()?;
@@ -4185,7 +4389,7 @@ impl<'a> Vm<'a> {
                     let arg = args.into_iter().next().unwrap_or(JsValue::Undefined);
                     *slot = Some(match kind {
                         PromiseSettlerKind::Resolve => match arg {
-                            JsValue::Promise(inner) => *inner,
+                            JsValue::Promise(inner) => inner.into_state(),
                             other => PromiseState::Fulfilled(other),
                         },
                         PromiseSettlerKind::Reject => PromiseState::Rejected(arg),
@@ -4203,15 +4407,21 @@ impl<'a> Vm<'a> {
         if self.depth >= PTC_MAX_CALL_DEPTH {
             return Err(EvalSignal::Fatal("PTC maximum call depth exceeded".into()));
         }
+        let Some(captured_env) = func.env.borrow().clone() else {
+            return Err(EvalSignal::Fatal(
+                "PTC function environment unavailable".into(),
+            ));
+        };
         self.depth += 1;
-        let saved_scopes = std::mem::replace(&mut self.scopes, vec![func.captured.clone()]);
-        self.scopes.push(HashMap::new());
+        let saved_env = std::mem::replace(&mut self.env, captured_env);
+        let _frame_prev = self.push_scope();
         let res = (|| {
             let mut args = args.into_iter();
             for param in &func.params {
                 if param.rest {
                     let rest_vals: Vec<JsValue> = args.by_ref().collect();
-                    self.bind_pattern(&param.pattern, JsValue::Array(rest_vals))?;
+                    let rest_arr = self.new_array(rest_vals);
+                    self.bind_pattern(&param.pattern, rest_arr)?;
                     break;
                 }
                 let mut value = args.next().unwrap_or(JsValue::Undefined);
@@ -4224,7 +4434,7 @@ impl<'a> Vm<'a> {
             }
             self.exec_stmts(&func.body)
         })();
-        self.scopes = saved_scopes;
+        self.env = saved_env;
         self.depth -= 1;
         match res {
             Ok(()) => Ok(JsValue::Undefined),
@@ -4279,7 +4489,10 @@ impl<'a> Vm<'a> {
                 Ok(())
             };
             match spread {
-                JsValue::Array(a) => a.into_iter().try_for_each(push)?,
+                JsValue::Array(a) => {
+                    let snapshot = a.borrow().clone();
+                    snapshot.into_iter().try_for_each(push)?;
+                }
                 JsValue::Set(s) => s.for_each_value(&mut push)?,
                 JsValue::String(s) => s
                     .chars()
@@ -4312,25 +4525,24 @@ impl<'a> Vm<'a> {
             optional,
         } = callee
         {
-            let (recv, location) = self.eval_location(object)?;
+            let recv = self.guard_eval_depth(|vm| vm.eval_expr(object))?;
             if *optional && matches!(recv, JsValue::Null | JsValue::Undefined) {
                 return Ok(JsValue::Undefined);
             }
             // If `recv` is an ordinary object storing a closure (or nullish for `?.()`),
             // check before evaluating arguments so optional calls short-circuit cleanly.
-            if let JsValue::Object(ref map) = recv {
-                match map.get(prop) {
+            if let JsValue::Object(ref obj) = recv {
+                let prop_val = obj.borrow().get(prop).cloned();
+                match prop_val {
                     Some(JsValue::Function(f)) => {
-                        let func = f.clone();
-                        let args = self.eval_arguments(arg_exprs)?;
-                        return self.call_user_fn(&func, args);
+                        let args = self.guard_eval_depth(|vm| vm.eval_arguments(arg_exprs))?;
+                        return self.call_user_fn(&f, args);
                     }
                     Some(
                         callable @ (JsValue::PromiseSettler { .. }
                         | JsValue::HostObject("String.raw")),
                     ) => {
-                        let callable = callable.clone();
-                        let args = self.eval_arguments(arg_exprs)?;
+                        let args = self.guard_eval_depth(|vm| vm.eval_arguments(arg_exprs))?;
                         return self.call_callable(&callable, args);
                     }
                     None | Some(JsValue::Null | JsValue::Undefined) if optional_call => {
@@ -4339,8 +4551,8 @@ impl<'a> Vm<'a> {
                     _ => {}
                 }
             }
-            let args = self.eval_arguments(arg_exprs)?;
-            return self.eval_method_call(location, recv, prop, args);
+            let args = self.guard_eval_depth(|vm| vm.eval_arguments(arg_exprs))?;
+            return self.eval_method_call(recv, prop, args);
         }
 
         // Direct global / closure call (`fn(args)` or `fn?.(args)`)
@@ -4364,7 +4576,7 @@ impl<'a> Vm<'a> {
                 if optional_call && matches!(val, JsValue::Null | JsValue::Undefined) {
                     return Ok(JsValue::Undefined);
                 }
-                let args = self.eval_arguments(arg_exprs)?;
+                let args = self.guard_eval_depth(|vm| vm.eval_arguments(arg_exprs))?;
                 if matches!(
                     val,
                     JsValue::Function(_)
@@ -4377,7 +4589,7 @@ impl<'a> Vm<'a> {
                     "TypeError: {name} is not a function"
                 )));
             }
-            let args = self.eval_arguments(arg_exprs)?;
+            let args = self.guard_eval_depth(|vm| vm.eval_arguments(arg_exprs))?;
             return Ok(match name.as_str() {
                 "String" => JsValue::String(match args.first() {
                     Some(v) => self.value_to_js_string(v, "String")?,
@@ -4416,22 +4628,14 @@ impl<'a> Vm<'a> {
                 "isFinite" => {
                     JsValue::Bool(args.first().is_some_and(|v| v.to_number().is_finite()))
                 }
-                "Error" => JsValue::Object(BTreeMap::from([(
+                "Error" => self.new_object(BTreeMap::from([(
                     "message".into(),
                     JsValue::String(args.first().map(JsValue::to_js_string).unwrap_or_default()),
                 )])),
-                "RegExp" => JsValue::Object(BTreeMap::from([
-                    (
-                        "__regex_pattern".into(),
-                        JsValue::String(
-                            args.first().map(JsValue::to_js_string).unwrap_or_default(),
-                        ),
-                    ),
-                    (
-                        "__regex_flags".into(),
-                        JsValue::String(args.get(1).map(JsValue::to_js_string).unwrap_or_default()),
-                    ),
-                ])),
+                "RegExp" => JsValue::Regex(
+                    args.first().map(JsValue::to_js_string).unwrap_or_default(),
+                    args.get(1).map(JsValue::to_js_string).unwrap_or_default(),
+                ),
                 _ => {
                     return Err(EvalSignal::Fatal(format!(
                         "TypeError: {name} is not a function"
@@ -4442,36 +4646,46 @@ impl<'a> Vm<'a> {
 
         // Resolve a computed receiver and key once, before arguments. A host
         // namespace has no ordinary properties for get_index to look up.
-        let func_val = if let Expr::Index {
+        if let Expr::Index {
             object,
             index,
             optional,
         } = callee
         {
-            self.tick()?; // Charge the index expression, as in eval_expr.
-            let recv = self.eval_expr(object)?;
-            if *optional && matches!(recv, JsValue::Null | JsValue::Undefined) {
+            self.tick()?;
+            let (recv, key) = self.guard_eval_depth(|vm| {
+                let recv = vm.eval_expr(object)?;
+                if *optional && matches!(recv, JsValue::Null | JsValue::Undefined) {
+                    return Ok((recv, None));
+                }
+                let key = vm.eval_expr(index)?;
+                Ok((recv, Some(key)))
+            })?;
+            let Some(key) = key else {
                 return Ok(JsValue::Undefined);
-            }
-            let key = self.eval_expr(index)?;
+            };
             if matches!(recv, JsValue::HostObject("tools")) {
-                let args = self.eval_arguments(arg_exprs)?;
+                let args = self.guard_eval_depth(|vm| vm.eval_arguments(arg_exprs))?;
                 return self.eval_tools_method(&key.to_js_string(), args);
             }
-            self.get_prop(&recv, &key.to_js_string())
-        } else {
-            self.eval_expr(callee)?
-        };
+            let func_val = self.get_prop(&recv, &key.to_js_string());
+            if optional_call && matches!(func_val, JsValue::Null | JsValue::Undefined) {
+                return Ok(JsValue::Undefined);
+            }
+            let args = self.guard_eval_depth(|vm| vm.eval_arguments(arg_exprs))?;
+            return self.call_callable(&func_val, args);
+        }
+
+        let func_val = self.guard_eval_depth(|vm| vm.eval_expr(callee))?;
         if optional_call && matches!(func_val, JsValue::Null | JsValue::Undefined) {
             return Ok(JsValue::Undefined);
         }
-        let args = self.eval_arguments(arg_exprs)?;
+        let args = self.guard_eval_depth(|vm| vm.eval_arguments(arg_exprs))?;
         self.call_callable(&func_val, args)
     }
 
     fn eval_method_call(
         &mut self,
-        location: Option<Location>,
         recv: JsValue,
         method: &str,
         args: Vec<JsValue>,
@@ -4519,37 +4733,37 @@ impl<'a> Vm<'a> {
                 date.set(value);
                 Ok(out)
             }
-            JsValue::Set(set) => set.method(method, args),
+            JsValue::Set(set) => set.method(method, args, self.max_value_bytes()),
             JsValue::HostObject("Promise") => match method {
                 "all" => {
-                    let JsValue::Array(items) = args
-                        .into_iter()
-                        .next()
-                        .unwrap_or(JsValue::Array(Vec::new()))
-                    else {
-                        return Err(EvalSignal::Fatal("Promise.all requires an array".into()));
+                    let items = match args.into_iter().next() {
+                        None => Vec::new(),
+                        Some(JsValue::Array(arr)) => arr.borrow().clone(),
+                        _ => {
+                            return Err(EvalSignal::Fatal("Promise.all requires an array".into()));
+                        }
                     };
                     self.resolve_promise_all(items)
                 }
                 "allSettled" => {
-                    let JsValue::Array(items) = args
-                        .into_iter()
-                        .next()
-                        .unwrap_or(JsValue::Array(Vec::new()))
-                    else {
-                        return Err(EvalSignal::Fatal(
-                            "Promise.allSettled requires an array".into(),
-                        ));
+                    let items = match args.into_iter().next() {
+                        None => Vec::new(),
+                        Some(JsValue::Array(arr)) => arr.borrow().clone(),
+                        _ => {
+                            return Err(EvalSignal::Fatal(
+                                "Promise.allSettled requires an array".into(),
+                            ));
+                        }
                     };
                     self.resolve_promise_all_settled(items)
                 }
                 "race" => {
-                    let JsValue::Array(items) = args
-                        .into_iter()
-                        .next()
-                        .unwrap_or(JsValue::Array(Vec::new()))
-                    else {
-                        return Err(EvalSignal::Fatal("Promise.race requires an array".into()));
+                    let items = match args.into_iter().next() {
+                        None => Vec::new(),
+                        Some(JsValue::Array(arr)) => arr.borrow().clone(),
+                        _ => {
+                            return Err(EvalSignal::Fatal("Promise.race requires an array".into()));
+                        }
                     };
                     match items.into_iter().next() {
                         Some(first) => self.resolve_pending(first),
@@ -4559,12 +4773,12 @@ impl<'a> Vm<'a> {
                     }
                 }
                 "any" => {
-                    let JsValue::Array(items) = args
-                        .into_iter()
-                        .next()
-                        .unwrap_or(JsValue::Array(Vec::new()))
-                    else {
-                        return Err(EvalSignal::Fatal("Promise.any requires an array".into()));
+                    let items = match args.into_iter().next() {
+                        None => Vec::new(),
+                        Some(JsValue::Array(arr)) => arr.borrow().clone(),
+                        _ => {
+                            return Err(EvalSignal::Fatal("Promise.any requires an array".into()));
+                        }
                     };
                     let mut rejections = Vec::new();
                     for item in items {
@@ -4583,18 +4797,22 @@ impl<'a> Vm<'a> {
                     let val = args.into_iter().next().unwrap_or(JsValue::Undefined);
                     match val {
                         JsValue::Promise(_) => Ok(val),
-                        other => Ok(JsValue::Promise(Box::new(PromiseState::Fulfilled(other)))),
+                        other => Ok(JsValue::Promise(JsPromise::new(PromiseState::Fulfilled(
+                            other,
+                        )))),
                     }
                 }
                 "reject" => {
                     let reason = args.into_iter().next().unwrap_or(JsValue::Undefined);
-                    Ok(JsValue::Promise(Box::new(PromiseState::Rejected(reason))))
+                    Ok(JsValue::Promise(JsPromise::new(PromiseState::Rejected(
+                        reason,
+                    ))))
                 }
                 _ => Err(EvalSignal::Fatal(format!(
                     "Promise.{method} is not supported"
                 ))),
             },
-            JsValue::Promise(state) => {
+            JsValue::Promise(promise) => {
                 let is_callable = |v: &JsValue| {
                     matches!(v, JsValue::Function(_) | JsValue::PromiseSettler { .. })
                 };
@@ -4602,7 +4820,7 @@ impl<'a> Vm<'a> {
                     "then" => {
                         let on_fulfilled = args.first();
                         let on_rejected = args.get(1);
-                        let (handler, payload) = match *state {
+                        let (handler, payload) = match promise.into_state() {
                             PromiseState::Fulfilled(v) => (on_fulfilled, Ok(v)),
                             PromiseState::Rejected(r) => (on_rejected, Err(r)),
                         };
@@ -4610,55 +4828,55 @@ impl<'a> Vm<'a> {
                             (Some(cb), Ok(v)) if is_callable(cb) => {
                                 match self.call_callable(cb, vec![v]) {
                                     Ok(JsValue::Promise(p)) => Ok(JsValue::Promise(p)),
-                                    Ok(res) => {
-                                        Ok(JsValue::Promise(Box::new(PromiseState::Fulfilled(res))))
-                                    }
-                                    Err(EvalSignal::Throw(e)) => {
-                                        Ok(JsValue::Promise(Box::new(PromiseState::Rejected(e))))
-                                    }
+                                    Ok(res) => Ok(JsValue::Promise(JsPromise::new(
+                                        PromiseState::Fulfilled(res),
+                                    ))),
+                                    Err(EvalSignal::Throw(e)) => Ok(JsValue::Promise(
+                                        JsPromise::new(PromiseState::Rejected(e)),
+                                    )),
                                     Err(sig) => Err(sig),
                                 }
                             }
                             (Some(cb), Err(r)) if is_callable(cb) => {
                                 match self.call_callable(cb, vec![r]) {
                                     Ok(JsValue::Promise(p)) => Ok(JsValue::Promise(p)),
-                                    Ok(res) => {
-                                        Ok(JsValue::Promise(Box::new(PromiseState::Fulfilled(res))))
-                                    }
-                                    Err(EvalSignal::Throw(e)) => {
-                                        Ok(JsValue::Promise(Box::new(PromiseState::Rejected(e))))
-                                    }
+                                    Ok(res) => Ok(JsValue::Promise(JsPromise::new(
+                                        PromiseState::Fulfilled(res),
+                                    ))),
+                                    Err(EvalSignal::Throw(e)) => Ok(JsValue::Promise(
+                                        JsPromise::new(PromiseState::Rejected(e)),
+                                    )),
                                     Err(sig) => Err(sig),
                                 }
                             }
                             (_, Ok(v)) => {
-                                Ok(JsValue::Promise(Box::new(PromiseState::Fulfilled(v))))
+                                Ok(JsValue::Promise(JsPromise::new(PromiseState::Fulfilled(v))))
                             }
                             (_, Err(r)) => {
-                                Ok(JsValue::Promise(Box::new(PromiseState::Rejected(r))))
+                                Ok(JsValue::Promise(JsPromise::new(PromiseState::Rejected(r))))
                             }
                         }
                     }
                     "catch" => {
                         let on_rejected = args.first();
-                        match *state {
+                        match promise.into_state() {
                             PromiseState::Fulfilled(v) => {
-                                Ok(JsValue::Promise(Box::new(PromiseState::Fulfilled(v))))
+                                Ok(JsValue::Promise(JsPromise::new(PromiseState::Fulfilled(v))))
                             }
                             PromiseState::Rejected(r) => {
                                 if let Some(cb) = on_rejected.filter(|v| is_callable(v)) {
                                     match self.call_callable(cb, vec![r]) {
                                         Ok(JsValue::Promise(p)) => Ok(JsValue::Promise(p)),
-                                        Ok(res) => Ok(JsValue::Promise(Box::new(
+                                        Ok(res) => Ok(JsValue::Promise(JsPromise::new(
                                             PromiseState::Fulfilled(res),
                                         ))),
                                         Err(EvalSignal::Throw(e)) => Ok(JsValue::Promise(
-                                            Box::new(PromiseState::Rejected(e)),
+                                            JsPromise::new(PromiseState::Rejected(e)),
                                         )),
                                         Err(sig) => Err(sig),
                                     }
                                 } else {
-                                    Ok(JsValue::Promise(Box::new(PromiseState::Rejected(r))))
+                                    Ok(JsValue::Promise(JsPromise::new(PromiseState::Rejected(r))))
                                 }
                             }
                         }
@@ -4667,22 +4885,22 @@ impl<'a> Vm<'a> {
                         if let Some(cb) = args.first().filter(|v| is_callable(v)) {
                             match self.call_callable(cb, Vec::new()) {
                                 Ok(JsValue::Promise(p)) => {
-                                    if let PromiseState::Rejected(e) = *p {
-                                        return Ok(JsValue::Promise(Box::new(
+                                    if let PromiseState::Rejected(e) = p.into_state() {
+                                        return Ok(JsValue::Promise(JsPromise::new(
                                             PromiseState::Rejected(e),
                                         )));
                                     }
                                 }
                                 Ok(_) => {}
                                 Err(EvalSignal::Throw(e)) => {
-                                    return Ok(JsValue::Promise(Box::new(PromiseState::Rejected(
-                                        e,
-                                    ))));
+                                    return Ok(JsValue::Promise(JsPromise::new(
+                                        PromiseState::Rejected(e),
+                                    )));
                                 }
                                 Err(sig) => return Err(sig),
                             }
                         }
-                        Ok(JsValue::Promise(state))
+                        Ok(JsValue::Promise(promise))
                     }
                     other => Err(EvalSignal::Fatal(format!(
                         "TypeError: Promise.{other} is not a function"
@@ -4695,7 +4913,7 @@ impl<'a> Vm<'a> {
                     let parsed: Value = serde_json::from_str(&text).map_err(|e| {
                         EvalSignal::Throw(JsValue::String(format!("SyntaxError: {e}")))
                     })?;
-                    Ok(JsValue::from_serde(&parsed))
+                    self.from_serde_throw(&parsed)
                 }
                 "stringify" => {
                     let val = args.first().unwrap_or(&JsValue::Undefined);
@@ -4735,47 +4953,54 @@ impl<'a> Vm<'a> {
                 "keys" => {
                     let keys = match args.first() {
                         Some(JsValue::Object(m)) => {
-                            m.keys().cloned().map(JsValue::String).collect()
+                            m.borrow().keys().cloned().map(JsValue::String).collect()
                         }
-                        Some(JsValue::Array(a)) => (0..a.len())
+                        Some(JsValue::Array(a)) => (0..a.borrow().len())
                             .map(|i| JsValue::String(i.to_string()))
                             .collect(),
                         _ => Vec::new(),
                     };
-                    Ok(JsValue::Array(keys))
+                    Ok(self.new_array(keys))
                 }
                 "values" => {
                     let vals = match args.first() {
-                        Some(JsValue::Object(m)) => m.values().cloned().collect(),
-                        Some(JsValue::Array(a)) => a.clone(),
+                        Some(JsValue::Object(m)) => m.borrow().values().cloned().collect(),
+                        Some(JsValue::Array(a)) => a.borrow().clone(),
                         _ => Vec::new(),
                     };
-                    Ok(JsValue::Array(vals))
+                    Ok(self.new_array(vals))
                 }
                 "entries" => {
-                    let entries = match args.first() {
+                    let pairs: Vec<(String, JsValue)> = match args.first() {
                         Some(JsValue::Object(m)) => m
+                            .borrow()
                             .iter()
-                            .map(|(k, v)| {
-                                JsValue::Array(vec![JsValue::String(k.clone()), v.clone()])
-                            })
+                            .map(|(k, v)| (k.clone(), v.clone()))
                             .collect(),
                         _ => Vec::new(),
                     };
-                    Ok(JsValue::Array(entries))
+                    let mut entries = Vec::with_capacity(pairs.len());
+                    for (k, v) in pairs {
+                        entries.push(self.new_array(vec![JsValue::String(k), v]));
+                    }
+                    Ok(self.new_array(entries))
                 }
                 "fromEntries" => {
                     let mut out = BTreeMap::new();
                     let limit = self.max_value_bytes();
                     let mut total = 0usize;
-                    if let Some(JsValue::Array(pairs)) = args.first() {
+                    if let Some(JsValue::Array(pairs_arr)) = args.first() {
+                        let pairs = pairs_arr.borrow().clone();
                         for pair in pairs {
                             self.tick()?;
-                            if let JsValue::Array(kv) = pair {
+                            if let JsValue::Array(kv_arr) = pair {
+                                let kv = kv_arr.borrow().clone();
                                 if kv.len() >= 2 {
                                     let key =
                                         self.value_to_js_string(&kv[0], "Object.fromEntries")?;
-                                    if !check_object_entry(&out, &key, &kv[1], &mut total, limit) {
+                                    if !check_object_entry_with_active(
+                                        &out, &key, &kv[1], &mut total, limit, None,
+                                    ) {
                                         return Err(self.range_error("Object.fromEntries"));
                                     }
                                     out.insert(key, kv[1].clone());
@@ -4783,32 +5008,49 @@ impl<'a> Vm<'a> {
                             }
                         }
                     }
-                    Ok(JsValue::Object(out))
+                    Ok(self.new_object(out))
                 }
                 "assign" => {
-                    let mut target = match args.first() {
+                    let target_obj = match args.first() {
                         Some(JsValue::Object(m)) => m.clone(),
-                        _ => BTreeMap::new(),
+                        _ => self.new_object_raw(BTreeMap::new()),
                     };
                     let limit = self.max_value_bytes();
+                    let target_ptr = target_obj.ptr_id();
                     let mut total = if args.len() > 1 {
-                        object_map_bytes(&target, None, limit)
+                        let map = target_obj.borrow();
+                        object_map_bytes_with_active(&map, None, limit, Some(target_ptr))
                             .ok_or_else(|| self.range_error("Object.assign"))?
                     } else {
                         0
                     };
                     for src in args.iter().skip(1) {
                         if let JsValue::Object(m) = src {
-                            for (k, v) in m {
+                            let entries: Vec<(String, JsValue)> = m
+                                .borrow()
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect();
+                            for (k, v) in entries {
                                 self.tick()?;
-                                if !check_object_entry(&target, k, v, &mut total, limit) {
-                                    return Err(self.range_error("Object.assign"));
+                                {
+                                    let target_map = target_obj.borrow();
+                                    if !check_object_entry_with_active(
+                                        &target_map,
+                                        &k,
+                                        &v,
+                                        &mut total,
+                                        limit,
+                                        Some(target_ptr),
+                                    ) {
+                                        return Err(self.range_error("Object.assign"));
+                                    }
                                 }
-                                target.insert(k.clone(), v.clone());
+                                target_obj.borrow_mut().insert(k, v);
                             }
                         }
                     }
-                    Ok(JsValue::Object(target))
+                    Ok(JsValue::Object(target_obj))
                 }
                 _ => Err(EvalSignal::Fatal(format!(
                     "Object.{method} is not supported"
@@ -4843,8 +5085,9 @@ impl<'a> Vm<'a> {
                             out
                         }
                         Some(JsValue::Array(a)) => {
-                            self.charge_steps(a.len())?;
-                            a.clone()
+                            let items = a.borrow().clone();
+                            self.charge_steps(items.len())?;
+                            items
                         }
                         Some(JsValue::String(s)) => {
                             let mut out = Vec::new();
@@ -4857,7 +5100,8 @@ impl<'a> Vm<'a> {
                             }
                             out
                         }
-                        Some(JsValue::Object(map)) => {
+                        Some(JsValue::Object(obj)) => {
+                            let map = obj.borrow().clone();
                             let len = map.get("length").map(JsValue::to_number).unwrap_or(0.0);
                             let count = if len.is_finite() && len > 0.0 {
                                 (len.trunc() as usize).min(PTC_MAX_STEPS)
@@ -4891,7 +5135,7 @@ impl<'a> Vm<'a> {
                         }
                         raw_items = mapped;
                     }
-                    Ok(JsValue::Array(raw_items))
+                    Ok(self.new_array(raw_items))
                 }
                 _ => Err(EvalSignal::Fatal(format!(
                     "Array.{method} is not supported"
@@ -4918,8 +5162,7 @@ impl<'a> Vm<'a> {
                 };
                 Ok(JsValue::Number(res))
             }
-            JsValue::Array(mut arr) => {
-                let mut mutated = false;
+            JsValue::Array(arr) => {
                 let result = match method {
                     "map" | "filter" => {
                         let Some(
@@ -4931,14 +5174,15 @@ impl<'a> Vm<'a> {
                                 "Array.{method} requires a callback"
                             )));
                         };
+                        let items = arr.borrow().clone();
                         let mut out = if method == "map" {
-                            let cap = arr.len().min(PTC_MAX_STEPS.saturating_sub(self.steps));
+                            let cap = items.len().min(PTC_MAX_STEPS.saturating_sub(self.steps));
                             Vec::with_capacity(cap)
                         } else {
                             Vec::new()
                         };
                         let mut total = 0usize;
-                        for (i, item) in arr.iter().enumerate() {
+                        for (i, item) in items.iter().enumerate() {
                             let value = match callback {
                                 JsValue::Function(f) => self.call_user_fn(
                                     f,
@@ -4969,7 +5213,7 @@ impl<'a> Vm<'a> {
                                 out.push(item.clone());
                             }
                         }
-                        JsValue::Array(out)
+                        self.new_array(out)
                     }
                     "reduce" => {
                         let Some(JsValue::Function(f)) = args.first() else {
@@ -4977,16 +5221,17 @@ impl<'a> Vm<'a> {
                                 "Array.reduce requires a callback".into(),
                             ));
                         };
+                        let items = arr.borrow().clone();
                         let (mut acc, start_idx) = if let Some(init) = args.get(1) {
                             (init.clone(), 0)
-                        } else if !arr.is_empty() {
-                            (arr[0].clone(), 1)
+                        } else if !items.is_empty() {
+                            (items[0].clone(), 1)
                         } else {
                             return Err(EvalSignal::Throw(JsValue::String(
                                 "Reduce of empty array with no initial value".into(),
                             )));
                         };
-                        for (i, item) in arr.iter().enumerate().skip(start_idx) {
+                        for (i, item) in items.iter().enumerate().skip(start_idx) {
                             acc = self.call_user_fn(
                                 f,
                                 vec![acc, item.clone(), JsValue::Number(i as f64)],
@@ -4998,8 +5243,9 @@ impl<'a> Vm<'a> {
                         let Some(JsValue::Function(f)) = args.first() else {
                             return Err(EvalSignal::Fatal("Array.find requires a callback".into()));
                         };
+                        let items = arr.borrow().clone();
                         let mut found = JsValue::Undefined;
-                        for (i, item) in arr.iter().enumerate() {
+                        for (i, item) in items.iter().enumerate() {
                             if self
                                 .call_user_fn(f, vec![item.clone(), JsValue::Number(i as f64)])?
                                 .is_truthy()
@@ -5016,8 +5262,9 @@ impl<'a> Vm<'a> {
                                 "Array.findIndex requires a callback".into(),
                             ));
                         };
+                        let items = arr.borrow().clone();
                         let mut idx = -1.0;
-                        for (i, item) in arr.iter().enumerate() {
+                        for (i, item) in items.iter().enumerate() {
                             if self
                                 .call_user_fn(f, vec![item.clone(), JsValue::Number(i as f64)])?
                                 .is_truthy()
@@ -5032,8 +5279,9 @@ impl<'a> Vm<'a> {
                         let Some(JsValue::Function(f)) = args.first() else {
                             return Err(EvalSignal::Fatal("Array.some requires a callback".into()));
                         };
+                        let items = arr.borrow().clone();
                         let mut any = false;
-                        for (i, item) in arr.iter().enumerate() {
+                        for (i, item) in items.iter().enumerate() {
                             if self
                                 .call_user_fn(f, vec![item.clone(), JsValue::Number(i as f64)])?
                                 .is_truthy()
@@ -5050,8 +5298,9 @@ impl<'a> Vm<'a> {
                                 "Array.every requires a callback".into(),
                             ));
                         };
+                        let items = arr.borrow().clone();
                         let mut all = true;
-                        for (i, item) in arr.iter().enumerate() {
+                        for (i, item) in items.iter().enumerate() {
                             if !self
                                 .call_user_fn(f, vec![item.clone(), JsValue::Number(i as f64)])?
                                 .is_truthy()
@@ -5068,16 +5317,18 @@ impl<'a> Vm<'a> {
                                 "Array.forEach requires a callback".into(),
                             ));
                         };
-                        for (i, item) in arr.iter().enumerate() {
+                        let items = arr.borrow().clone();
+                        for (i, item) in items.iter().enumerate() {
                             self.call_user_fn(f, vec![item.clone(), JsValue::Number(i as f64)])?;
                         }
                         JsValue::Undefined
                     }
                     "flat" => {
+                        let items = arr.borrow().clone();
                         let mut total_len = 0usize;
-                        for item in &arr {
+                        for item in &items {
                             let add = match item {
-                                JsValue::Array(inner) => inner.len(),
+                                JsValue::Array(inner) => inner.borrow().len(),
                                 _ => 1,
                             };
                             total_len = total_len
@@ -5088,24 +5339,33 @@ impl<'a> Vm<'a> {
                             .checked_mul(std::mem::size_of::<JsValue>())
                             .ok_or_else(|| self.range_error("Array.flat"))?;
                         self.check_byte_ceiling(slot_bytes, "Array.flat")?;
-                        self.check_value_bytes_iter(
-                            arr.iter().flat_map(|item| match item {
-                                JsValue::Array(inner) => inner.as_slice(),
-                                other => std::slice::from_ref(other),
-                            }),
-                            "Array.flat",
-                        )?;
+                        let mut total_bytes = 0usize;
+                        for item in &items {
+                            match item {
+                                JsValue::Array(inner) => {
+                                    let inner_guard = inner.borrow();
+                                    for elem in inner_guard.iter() {
+                                        self.add_value_bytes(elem, &mut total_bytes, "Array.flat")?;
+                                    }
+                                }
+                                other => {
+                                    self.add_value_bytes(other, &mut total_bytes, "Array.flat")?;
+                                }
+                            }
+                        }
                         let cap = total_len.min(PTC_MAX_STEPS.saturating_sub(self.steps));
                         let mut out = Vec::with_capacity(cap);
-                        for item in std::mem::take(&mut arr) {
+                        for item in items {
                             match item {
-                                JsValue::Array(inner) if inner.is_empty() => {
-                                    self.tick()?;
-                                }
                                 JsValue::Array(inner) => {
-                                    for elem in inner {
+                                    let inner_items = inner.borrow().clone();
+                                    if inner_items.is_empty() {
                                         self.tick()?;
-                                        out.push(elem);
+                                    } else {
+                                        for elem in inner_items {
+                                            self.tick()?;
+                                            out.push(elem);
+                                        }
                                     }
                                 }
                                 other => {
@@ -5114,7 +5374,7 @@ impl<'a> Vm<'a> {
                                 }
                             }
                         }
-                        JsValue::Array(out)
+                        self.new_array(out)
                     }
                     "flatMap" => {
                         let Some(JsValue::Function(f)) = args.first() else {
@@ -5122,14 +5382,16 @@ impl<'a> Vm<'a> {
                                 "Array.flatMap requires a callback".into(),
                             ));
                         };
+                        let items = arr.borrow().clone();
                         let mut out = Vec::new();
                         let mut total = 0usize;
-                        for (i, item) in arr.iter().enumerate() {
+                        for (i, item) in items.iter().enumerate() {
                             match self
                                 .call_user_fn(f, vec![item.clone(), JsValue::Number(i as f64)])?
                             {
                                 JsValue::Array(inner) => {
-                                    for elem in inner {
+                                    let inner_items = inner.borrow().clone();
+                                    for elem in inner_items {
                                         self.tick()?;
                                         self.add_value_bytes(&elem, &mut total, "Array.flatMap")?;
                                         out.push(elem);
@@ -5141,29 +5403,34 @@ impl<'a> Vm<'a> {
                                 }
                             }
                         }
-                        JsValue::Array(out)
+                        self.new_array(out)
                     }
                     "slice" => {
-                        let len = arr.len() as isize;
-                        let start = normalize_slice_idx(
-                            args.first().map(|v| v.to_number() as isize).unwrap_or(0),
-                            len,
-                        );
-                        let end = normalize_slice_idx(
-                            args.get(1).map(|v| v.to_number() as isize).unwrap_or(len),
-                            len,
-                        );
-                        JsValue::Array(if start < end {
-                            arr[start..end].to_vec()
-                        } else {
-                            Vec::new()
-                        })
+                        let sliced = {
+                            let guard = arr.borrow();
+                            let len = guard.len() as isize;
+                            let start = normalize_slice_idx(
+                                args.first().map(|v| v.to_number() as isize).unwrap_or(0),
+                                len,
+                            );
+                            let end = normalize_slice_idx(
+                                args.get(1).map(|v| v.to_number() as isize).unwrap_or(len),
+                                len,
+                            );
+                            if start < end {
+                                guard[start..end].to_vec()
+                            } else {
+                                Vec::new()
+                            }
+                        };
+                        self.new_array(sliced)
                     }
                     "concat" => {
-                        let mut total_len = arr.len();
+                        let items = arr.borrow().clone();
+                        let mut total_len = items.len();
                         for arg in &args {
                             let add = match arg {
-                                JsValue::Array(a) => a.len(),
+                                JsValue::Array(a) => a.borrow().len(),
                                 _ => 1,
                             };
                             total_len = total_len
@@ -5174,23 +5441,38 @@ impl<'a> Vm<'a> {
                             .checked_mul(std::mem::size_of::<JsValue>())
                             .ok_or_else(|| self.range_error("Array.concat"))?;
                         self.check_byte_ceiling(slot_bytes, "Array.concat")?;
-                        self.check_value_bytes_iter(
-                            arr.iter().chain(args.iter().flat_map(|arg| match arg {
-                                JsValue::Array(a) => a.as_slice(),
-                                other => std::slice::from_ref(other),
-                            })),
-                            "Array.concat",
-                        )?;
+                        let mut total_bytes = 0usize;
+                        for item in &items {
+                            self.add_value_bytes(item, &mut total_bytes, "Array.concat")?;
+                        }
+                        for arg in &args {
+                            match arg {
+                                JsValue::Array(a) => {
+                                    let guard = a.borrow();
+                                    for item in guard.iter() {
+                                        self.add_value_bytes(
+                                            item,
+                                            &mut total_bytes,
+                                            "Array.concat",
+                                        )?;
+                                    }
+                                }
+                                other => {
+                                    self.add_value_bytes(other, &mut total_bytes, "Array.concat")?;
+                                }
+                            }
+                        }
                         let cap = total_len.min(PTC_MAX_STEPS.saturating_sub(self.steps));
                         let mut out = Vec::with_capacity(cap);
-                        for item in std::mem::take(&mut arr) {
+                        for item in items {
                             self.tick()?;
                             out.push(item);
                         }
                         for arg in args {
                             match arg {
                                 JsValue::Array(a) => {
-                                    for item in a {
+                                    let arg_items = a.borrow().clone();
+                                    for item in arg_items {
                                         self.tick()?;
                                         out.push(item);
                                     }
@@ -5201,19 +5483,21 @@ impl<'a> Vm<'a> {
                                 }
                             }
                         }
-                        JsValue::Array(out)
+                        self.new_array(out)
                     }
                     "join" => {
+                        let items = arr.borrow().clone();
+                        let arr_ptr = arr.ptr_id();
                         let sep = match args.first() {
                             Some(v) => self.value_to_js_string(v, "Array.join")?,
                             None => ",".into(),
                         };
                         let mut min_bytes = sep
                             .len()
-                            .checked_mul(arr.len().saturating_sub(1))
+                            .checked_mul(items.len().saturating_sub(1))
                             .ok_or_else(|| self.range_error("Array.join"))?;
                         self.check_byte_ceiling(min_bytes, "Array.join")?;
-                        for v in &arr {
+                        for v in &items {
                             self.tick()?;
                             if let JsValue::String(item) = v {
                                 min_bytes = min_bytes
@@ -5223,23 +5507,30 @@ impl<'a> Vm<'a> {
                             }
                         }
                         let mut out = String::with_capacity(min_bytes);
-                        for (i, v) in arr.iter().enumerate() {
+                        for (i, v) in items.iter().enumerate() {
                             if i > 0 {
                                 self.push_bounded_str(&mut out, &sep, "Array.join")?;
                             }
                             if !matches!(v, JsValue::Null | JsValue::Undefined) {
-                                self.append_js_string(v, &mut out, "Array.join")?;
+                                self.append_js_string_with_root(
+                                    v,
+                                    &mut out,
+                                    "Array.join",
+                                    Some(arr_ptr),
+                                )?;
                             }
                         }
                         JsValue::String(out)
                     }
                     "includes" => {
                         let target = args.first().unwrap_or(&JsValue::Undefined);
-                        JsValue::Bool(arr.iter().any(|v| v.strict_eq(target)))
+                        let found = arr.borrow().iter().any(|v| v.strict_eq(target));
+                        JsValue::Bool(found)
                     }
                     "indexOf" => {
                         let target = args.first().unwrap_or(&JsValue::Undefined);
                         let pos = arr
+                            .borrow()
                             .iter()
                             .position(|v| v.strict_eq(target))
                             .map(|i| i as f64)
@@ -5247,40 +5538,48 @@ impl<'a> Vm<'a> {
                         JsValue::Number(pos)
                     }
                     "push" => {
-                        self.check_value_bytes_iter(arr.iter().chain(args.iter()), "Array.push")?;
-                        arr.extend(args);
-                        mutated = true;
-                        JsValue::Number(arr.len() as f64)
+                        let arr_ptr = arr.ptr_id();
+                        {
+                            let guard = arr.borrow();
+                            self.check_value_bytes_iter_with_active(
+                                guard.iter().chain(args.iter()),
+                                "Array.push",
+                                Some(arr_ptr),
+                            )?;
+                        }
+                        let mut guard = arr.borrow_mut();
+                        guard.extend(args);
+                        JsValue::Number(guard.len() as f64)
                     }
-                    "pop" => {
-                        mutated = true;
-                        arr.pop().unwrap_or(JsValue::Undefined)
-                    }
+                    "pop" => arr.borrow_mut().pop().unwrap_or(JsValue::Undefined),
                     "shift" => {
-                        mutated = true;
-                        if arr.is_empty() {
+                        let mut guard = arr.borrow_mut();
+                        if guard.is_empty() {
                             JsValue::Undefined
                         } else {
-                            arr.remove(0)
+                            guard.remove(0)
                         }
                     }
                     "reverse" => {
-                        arr.reverse();
-                        mutated = true;
-                        JsValue::Array(arr.clone())
+                        arr.borrow_mut().reverse();
+                        JsValue::Array(arr)
                     }
                     "sort" => {
+                        let mut items = arr.borrow().clone();
                         if let Some(JsValue::Function(f)) = args.first() {
                             // Simple insertion sort to propagate EvalResult errors cleanly.
-                            for i in 1..arr.len() {
+                            for i in 1..items.len() {
                                 self.tick()?;
                                 let mut j = i;
                                 while j > 0 {
                                     let cmp = self
-                                        .call_user_fn(f, vec![arr[j - 1].clone(), arr[j].clone()])?
+                                        .call_user_fn(
+                                            f,
+                                            vec![items[j - 1].clone(), items[j].clone()],
+                                        )?
                                         .to_number();
                                     if cmp > 0.0 {
-                                        arr.swap(j - 1, j);
+                                        items.swap(j - 1, j);
                                         j -= 1;
                                     } else {
                                         break;
@@ -5288,18 +5587,18 @@ impl<'a> Vm<'a> {
                                 }
                             }
                         } else {
-                            let cap = arr.len().min(PTC_MAX_STEPS.saturating_sub(self.steps));
+                            let cap = items.len().min(PTC_MAX_STEPS.saturating_sub(self.steps));
                             let mut keyed = Vec::with_capacity(cap);
-                            for item in arr {
+                            for item in items {
                                 self.tick()?;
                                 let key = self.value_to_js_string(&item, "Array.sort")?;
                                 keyed.push((key, item));
                             }
                             keyed.sort_by(|a, b| a.0.cmp(&b.0));
-                            arr = keyed.into_iter().map(|(_, item)| item).collect();
+                            items = keyed.into_iter().map(|(_, item)| item).collect();
                         }
-                        mutated = true;
-                        JsValue::Array(arr.clone())
+                        *arr.borrow_mut() = items;
+                        JsValue::Array(arr)
                     }
                     other => {
                         return Err(EvalSignal::Fatal(format!(
@@ -5307,11 +5606,6 @@ impl<'a> Vm<'a> {
                         )))
                     }
                 };
-                if mutated {
-                    if let Some(loc) = location {
-                        self.write_location(&loc, JsValue::Array(arr))?;
-                    }
-                }
                 Ok(result)
             }
             JsValue::String(s) => match method {
@@ -5329,8 +5623,46 @@ impl<'a> Vm<'a> {
                 "trim" => Ok(JsValue::String(s.trim().to_owned())),
                 "trimStart" => Ok(JsValue::String(s.trim_start().to_owned())),
                 "trimEnd" => Ok(JsValue::String(s.trim_end().to_owned())),
-                "toLowerCase" => Ok(JsValue::String(s.to_lowercase())),
-                "toUpperCase" => Ok(JsValue::String(s.to_uppercase())),
+                "toLowerCase" => {
+                    let op = "String.toLowerCase";
+                    if s.is_ascii() {
+                        self.check_byte_ceiling(s.len(), op)?;
+                        return Ok(JsValue::String(s.to_ascii_lowercase()));
+                    }
+                    let limit = self.max_value_bytes();
+                    let mut out = String::with_capacity(s.len().min(limit));
+                    for ch in s.chars() {
+                        for mapped in ch.to_lowercase() {
+                            let next = out
+                                .len()
+                                .checked_add(mapped.len_utf8())
+                                .ok_or_else(|| self.range_error(op))?;
+                            self.check_byte_ceiling(next, op)?;
+                            out.push(mapped);
+                        }
+                    }
+                    Ok(JsValue::String(out))
+                }
+                "toUpperCase" => {
+                    let op = "String.toUpperCase";
+                    if s.is_ascii() {
+                        self.check_byte_ceiling(s.len(), op)?;
+                        return Ok(JsValue::String(s.to_ascii_uppercase()));
+                    }
+                    let limit = self.max_value_bytes();
+                    let mut out = String::with_capacity(s.len().min(limit));
+                    for ch in s.chars() {
+                        for mapped in ch.to_uppercase() {
+                            let next = out
+                                .len()
+                                .checked_add(mapped.len_utf8())
+                                .ok_or_else(|| self.range_error(op))?;
+                            self.check_byte_ceiling(next, op)?;
+                            out.push(mapped);
+                        }
+                    }
+                    Ok(JsValue::String(out))
+                }
                 "includes" => {
                     let needle = args.first().map(JsValue::to_js_string).unwrap_or_default();
                     Ok(JsValue::Bool(s.contains(&needle)))
@@ -5524,17 +5856,7 @@ impl<'a> Vm<'a> {
                 }
                 "search" => {
                     let (pat, flags) = match args.first() {
-                        Some(JsValue::Object(re_obj)) if re_obj.contains_key("__regex_pattern") => {
-                            let pat = match re_obj.get("__regex_pattern") {
-                                Some(v) => self.value_to_js_string(v, "String.search")?,
-                                None => String::new(),
-                            };
-                            let flags = match re_obj.get("__regex_flags") {
-                                Some(v) => self.value_to_js_string(v, "String.search")?,
-                                None => String::new(),
-                            };
-                            (pat, flags)
-                        }
+                        Some(JsValue::Regex(pat, flags)) => (pat.clone(), flags.clone()),
                         None | Some(JsValue::Undefined) => (String::new(), String::new()),
                         Some(v) => (self.value_to_js_string(v, "String.search")?, String::new()),
                     };
@@ -5558,63 +5880,73 @@ impl<'a> Vm<'a> {
                         }
                     };
                     if limit == Some(0) {
-                        return Ok(JsValue::Array(Vec::new()));
+                        return Ok(self.new_array(Vec::new()));
                     }
-                    if let Some(JsValue::Object(re_obj)) = args.first() {
-                        if let Some(JsValue::String(pat)) = re_obj.get("__regex_pattern") {
-                            let flags = match re_obj.get("__regex_flags") {
-                                Some(v) => self.value_to_js_string(v, "String.split")?,
-                                None => String::new(),
-                            };
-                            let re = self.compile_regex(pat, &flags)?;
-                            let mut out = Vec::new();
-                            let mut last = 0usize;
-                            let has_groups = re.captures_len() > 1;
-                            if has_groups {
-                                for caps in re.captures_iter(&s) {
-                                    self.tick()?;
-                                    let Some(m) = caps.get(0) else {
-                                        break;
-                                    };
-                                    out.push(JsValue::String(s[last..m.start()].to_owned()));
-                                    if limit.is_some_and(|l| out.len() >= l) {
-                                        return Ok(JsValue::Array(out));
-                                    }
-                                    for group in caps.iter().skip(1) {
-                                        out.push(match group {
-                                            Some(g) => JsValue::String(g.as_str().to_owned()),
-                                            None => JsValue::Undefined,
-                                        });
-                                        if limit.is_some_and(|l| out.len() >= l) {
-                                            return Ok(JsValue::Array(out));
-                                        }
-                                    }
-                                    last = m.end();
+                    if let Some(JsValue::Regex(pat, flags)) = args.first() {
+                        let re = self.compile_regex(pat, flags)?;
+                        let mut out = Vec::new();
+                        let mut total = 0usize;
+                        let mut last = 0usize;
+                        let has_groups = re.captures_len() > 1;
+                        if has_groups {
+                            for caps in re.captures_iter(&s) {
+                                self.tick()?;
+                                let Some(m) = caps.get(0) else {
+                                    break;
+                                };
+                                let part = JsValue::String(s[last..m.start()].to_owned());
+                                self.add_value_bytes(&part, &mut total, "String.split")?;
+                                out.push(part);
+                                if limit.is_some_and(|l| out.len() >= l) {
+                                    return Ok(self.new_array(out));
                                 }
-                                out.push(JsValue::String(s[last..].to_owned()));
-                            } else {
-                                for part in re.split(&s) {
-                                    self.tick()?;
-                                    out.push(JsValue::String(part.to_owned()));
+                                for group in caps.iter().skip(1) {
+                                    let val = match group {
+                                        Some(g) => JsValue::String(g.as_str().to_owned()),
+                                        None => JsValue::Undefined,
+                                    };
+                                    self.add_value_bytes(&val, &mut total, "String.split")?;
+                                    out.push(val);
                                     if limit.is_some_and(|l| out.len() >= l) {
-                                        break;
+                                        return Ok(self.new_array(out));
                                     }
+                                }
+                                last = m.end();
+                            }
+                            let tail = JsValue::String(s[last..].to_owned());
+                            self.add_value_bytes(&tail, &mut total, "String.split")?;
+                            out.push(tail);
+                        } else {
+                            for part in re.split(&s) {
+                                self.tick()?;
+                                let val = JsValue::String(part.to_owned());
+                                self.add_value_bytes(&val, &mut total, "String.split")?;
+                                out.push(val);
+                                if limit.is_some_and(|l| out.len() >= l) {
+                                    break;
                                 }
                             }
-                            return Ok(JsValue::Array(out));
                         }
+                        return Ok(self.new_array(out));
                     }
                     let sep = match args.first() {
                         None | Some(JsValue::Undefined) => None,
                         Some(v) => Some(self.value_to_js_string(v, "String.split")?),
                     };
+                    let mut total = 0usize;
                     let parts: Vec<JsValue> = match sep.as_deref() {
-                        None => vec![JsValue::String(s)],
+                        None => {
+                            let val = JsValue::String(s);
+                            self.add_value_bytes(&val, &mut total, "String.split")?;
+                            vec![val]
+                        }
                         Some("") => {
                             let mut out = Vec::new();
                             for c in s.chars() {
                                 self.tick()?;
-                                out.push(JsValue::String(c.to_string()));
+                                let val = JsValue::String(c.to_string());
+                                self.add_value_bytes(&val, &mut total, "String.split")?;
+                                out.push(val);
                                 if limit.is_some_and(|l| out.len() >= l) {
                                     break;
                                 }
@@ -5625,7 +5957,9 @@ impl<'a> Vm<'a> {
                             let mut out = Vec::new();
                             for p in s.split(d) {
                                 self.tick()?;
-                                out.push(JsValue::String(p.to_owned()));
+                                let val = JsValue::String(p.to_owned());
+                                self.add_value_bytes(&val, &mut total, "String.split")?;
+                                out.push(val);
                                 if limit.is_some_and(|l| out.len() >= l) {
                                     break;
                                 }
@@ -5633,7 +5967,7 @@ impl<'a> Vm<'a> {
                             out
                         }
                     };
-                    Ok(JsValue::Array(parts))
+                    Ok(self.new_array(parts))
                 }
                 "slice" => {
                     let chars: Vec<char> = s.chars().collect();
@@ -5692,45 +6026,38 @@ impl<'a> Vm<'a> {
                         _ => None,
                     };
                     if let Some(callback) = repl_fn {
-                        if let Some(JsValue::Object(re_obj)) = args.first() {
-                            if let Some(JsValue::String(pat)) = re_obj.get("__regex_pattern") {
-                                let flags = match re_obj.get("__regex_flags") {
-                                    Some(v) => self.value_to_js_string(v, op)?,
-                                    None => String::new(),
+                        if let Some(JsValue::Regex(pat, flags)) = args.first() {
+                            let re = self.compile_regex(pat, flags)?;
+                            let is_all = method == "replaceAll" || flags.contains('g');
+                            let mut out = String::new();
+                            let mut last = 0usize;
+                            for caps in re.captures_iter(&s) {
+                                self.tick()?;
+                                let Some(m) = caps.get(0) else {
+                                    break;
                                 };
-                                let re = self.compile_regex(pat, &flags)?;
-                                let is_all = method == "replaceAll" || flags.contains('g');
-                                let mut out = String::new();
-                                let mut last = 0usize;
-                                for caps in re.captures_iter(&s) {
-                                    self.tick()?;
-                                    let Some(m) = caps.get(0) else {
-                                        break;
-                                    };
-                                    self.push_bounded_str(&mut out, &s[last..m.start()], op)?;
-                                    let mut cb_args = Vec::with_capacity(caps.len() + 2);
-                                    cb_args.push(JsValue::String(m.as_str().to_owned()));
-                                    for group in caps.iter().skip(1) {
-                                        cb_args.push(match group {
-                                            Some(g) => JsValue::String(g.as_str().to_owned()),
-                                            None => JsValue::Undefined,
-                                        });
-                                    }
-                                    cb_args.push(JsValue::Number(
-                                        s[..m.start()].chars().count() as f64
-                                    ));
-                                    cb_args.push(JsValue::String(s.clone()));
-                                    let replaced_val = self.call_callable(&callback, cb_args)?;
-                                    let replaced = self.value_to_js_string(&replaced_val, op)?;
-                                    self.push_bounded_str(&mut out, &replaced, op)?;
-                                    last = m.end();
-                                    if !is_all {
-                                        break;
-                                    }
+                                self.push_bounded_str(&mut out, &s[last..m.start()], op)?;
+                                let mut cb_args = Vec::with_capacity(caps.len() + 2);
+                                cb_args.push(JsValue::String(m.as_str().to_owned()));
+                                for group in caps.iter().skip(1) {
+                                    cb_args.push(match group {
+                                        Some(g) => JsValue::String(g.as_str().to_owned()),
+                                        None => JsValue::Undefined,
+                                    });
                                 }
-                                self.push_bounded_str(&mut out, &s[last..], op)?;
-                                return Ok(JsValue::String(out));
+                                cb_args
+                                    .push(JsValue::Number(s[..m.start()].chars().count() as f64));
+                                cb_args.push(JsValue::String(s.clone()));
+                                let replaced_val = self.call_callable(&callback, cb_args)?;
+                                let replaced = self.value_to_js_string(&replaced_val, op)?;
+                                self.push_bounded_str(&mut out, &replaced, op)?;
+                                last = m.end();
+                                if !is_all {
+                                    break;
+                                }
                             }
+                            self.push_bounded_str(&mut out, &s[last..], op)?;
+                            return Ok(JsValue::String(out));
                         }
                         let needle = match args.first() {
                             Some(v) => self.value_to_js_string(v, op)?,
@@ -5805,72 +6132,70 @@ impl<'a> Vm<'a> {
                         Some(v) => self.value_to_js_string(v, op)?,
                         None => String::new(),
                     };
-                    if let Some(JsValue::Object(re_obj)) = args.first() {
-                        if let Some(JsValue::String(pat)) = re_obj.get("__regex_pattern") {
-                            let flags = match re_obj.get("__regex_flags") {
-                                Some(v) => self.value_to_js_string(v, op)?,
-                                None => String::new(),
-                            };
-                            let re = self.compile_regex(pat, &flags)?;
-                            let is_all = method == "replaceAll" || flags.contains('g');
-                            if !repl.contains('$') {
-                                if !is_all {
-                                    let Some(m) = re.find(&s) else {
-                                        return Ok(JsValue::String(s));
-                                    };
-                                    let out_len = (s.len() - (m.end() - m.start()))
-                                        .checked_add(repl.len())
-                                        .ok_or_else(|| self.range_error(op))?;
-                                    self.check_byte_ceiling(out_len, op)?;
-                                    let mut out = String::with_capacity(out_len);
-                                    out.push_str(&s[..m.start()]);
-                                    out.push_str(&repl);
-                                    out.push_str(&s[m.end()..]);
-                                    return Ok(JsValue::String(out));
-                                }
-                                if repl.is_empty() {
-                                    return Ok(JsValue::String(
-                                        re.replace_all(&s, "").into_owned(),
-                                    ));
-                                }
-                                let mut out_len = s.len();
-                                for m in re.find_iter(&s) {
-                                    let mlen = m.end() - m.start();
-                                    if repl.len() >= mlen {
-                                        out_len = out_len
-                                            .checked_add(repl.len() - mlen)
-                                            .ok_or_else(|| self.range_error(op))?;
-                                        self.check_byte_ceiling(out_len, op)?;
-                                    } else {
-                                        out_len -= mlen - repl.len();
-                                    }
-                                }
+                    if let Some(JsValue::Regex(pat, flags)) = args.first() {
+                        let re = self.compile_regex(pat, flags)?;
+                        let is_all = method == "replaceAll" || flags.contains('g');
+                        if !repl.contains('$') {
+                            if !is_all {
+                                let Some(m) = re.find(&s) else {
+                                    return Ok(JsValue::String(s));
+                                };
+                                let out_len = (s.len() - (m.end() - m.start()))
+                                    .checked_add(repl.len())
+                                    .ok_or_else(|| self.range_error(op))?;
+                                self.check_byte_ceiling(out_len, op)?;
                                 let mut out = String::with_capacity(out_len);
-                                let mut last = 0usize;
-                                for m in re.find_iter(&s) {
-                                    out.push_str(&s[last..m.start()]);
-                                    out.push_str(&repl);
-                                    last = m.end();
-                                }
-                                out.push_str(&s[last..]);
+                                out.push_str(&s[..m.start()]);
+                                out.push_str(&repl);
+                                out.push_str(&s[m.end()..]);
                                 return Ok(JsValue::String(out));
                             }
-                            let mut out = String::new();
-                            let mut last = 0usize;
-                            for caps in re.captures_iter(&s) {
-                                let Some(m) = caps.get(0) else {
-                                    break;
-                                };
-                                self.push_bounded_str(&mut out, &s[last..m.start()], op)?;
-                                self.expand_regex_replacement_bounded(&caps, &repl, &mut out, op)?;
-                                last = m.end();
-                                if !is_all {
-                                    break;
+                            if repl.is_empty() {
+                                return Ok(JsValue::String(re.replace_all(&s, "").into_owned()));
+                            }
+                            let mut out_len = s.len();
+                            for m in re.find_iter(&s) {
+                                self.tick()?;
+                                let mlen = m.end() - m.start();
+                                if repl.len() >= mlen {
+                                    out_len = out_len
+                                        .checked_add(repl.len() - mlen)
+                                        .ok_or_else(|| self.range_error(op))?;
+                                    self.check_byte_ceiling(out_len, op)?;
+                                } else {
+                                    out_len -= mlen - repl.len();
                                 }
                             }
-                            self.push_bounded_str(&mut out, &s[last..], op)?;
+                            let mut out = String::with_capacity(out_len);
+                            let mut last = 0usize;
+                            for m in re.find_iter(&s) {
+                                out.push_str(&s[last..m.start()]);
+                                out.push_str(&repl);
+                                last = m.end();
+                            }
+                            out.push_str(&s[last..]);
                             return Ok(JsValue::String(out));
                         }
+                        let has_named = re.capture_names().flatten().next().is_some();
+                        let limit = self.max_value_bytes();
+                        let mut out = String::new();
+                        let mut last = 0usize;
+                        for caps in re.captures_iter(&s) {
+                            self.tick()?;
+                            let Some(m) = caps.get(0) else {
+                                break;
+                            };
+                            self.push_bounded_str(&mut out, &s[last..m.start()], op)?;
+                            expand_ecma_replacement_bounded(
+                                &s, &caps, has_named, &repl, &mut out, limit, op,
+                            )?;
+                            last = m.end();
+                            if !is_all {
+                                break;
+                            }
+                        }
+                        self.push_bounded_str(&mut out, &s[last..], op)?;
+                        return Ok(JsValue::String(out));
                     }
                     let needle = match args.first() {
                         Some(v) => self.value_to_js_string(v, op)?,
@@ -5915,37 +6240,36 @@ impl<'a> Vm<'a> {
                     Ok(JsValue::String(out))
                 }
                 "match" => {
-                    if let Some(JsValue::Object(re_obj)) = args.first() {
-                        if let Some(JsValue::String(pat)) = re_obj.get("__regex_pattern") {
-                            let flags = match re_obj.get("__regex_flags") {
-                                Some(v) => self.value_to_js_string(v, "String.match")?,
-                                None => String::new(),
-                            };
-                            let re = self.compile_regex(pat, &flags)?;
-                            if flags.contains('g') {
-                                let mut matches = Vec::new();
-                                for m in re.find_iter(&s) {
-                                    self.tick()?;
-                                    matches.push(JsValue::String(m.as_str().to_owned()));
-                                }
-                                return Ok(if matches.is_empty() {
-                                    JsValue::Null
-                                } else {
-                                    JsValue::Array(matches)
-                                });
+                    if let Some(JsValue::Regex(pat, flags)) = args.first() {
+                        let re = self.compile_regex(pat, flags)?;
+                        let mut total = 0usize;
+                        if flags.contains('g') {
+                            let mut matches = Vec::new();
+                            for m in re.find_iter(&s) {
+                                self.tick()?;
+                                let val = JsValue::String(m.as_str().to_owned());
+                                self.add_value_bytes(&val, &mut total, "String.match")?;
+                                matches.push(val);
                             }
-                            if let Some(caps) = re.captures(&s) {
-                                let groups: Vec<JsValue> = caps
-                                    .iter()
-                                    .map(|m| {
-                                        m.map(|v| JsValue::String(v.as_str().to_owned()))
-                                            .unwrap_or(JsValue::Undefined)
-                                    })
-                                    .collect();
-                                return Ok(JsValue::Array(groups));
-                            }
-                            return Ok(JsValue::Null);
+                            return Ok(if matches.is_empty() {
+                                JsValue::Null
+                            } else {
+                                self.new_array(matches)
+                            });
                         }
+                        if let Some(caps) = re.captures(&s) {
+                            let mut groups = Vec::with_capacity(caps.len());
+                            for m in caps.iter() {
+                                self.tick()?;
+                                let val = m
+                                    .map(|v| JsValue::String(v.as_str().to_owned()))
+                                    .unwrap_or(JsValue::Undefined);
+                                self.add_value_bytes(&val, &mut total, "String.match")?;
+                                groups.push(val);
+                            }
+                            return Ok(self.new_array(groups));
+                        }
+                        return Ok(JsValue::Null);
                     }
                     Ok(JsValue::Null)
                 }
@@ -5968,15 +6292,7 @@ impl<'a> Vm<'a> {
                     "TypeError: string.{other} is not a function"
                 ))),
             },
-            JsValue::Object(ref obj) if obj.contains_key("__regex_pattern") && method == "test" => {
-                let pat = match obj.get("__regex_pattern") {
-                    Some(v) => self.value_to_js_string(v, "RegExp.test")?,
-                    None => String::new(),
-                };
-                let flags = match obj.get("__regex_flags") {
-                    Some(v) => self.value_to_js_string(v, "RegExp.test")?,
-                    None => String::new(),
-                };
+            JsValue::Regex(pat, flags) if method == "test" => {
                 let target = match args.first() {
                     Some(v) => self.value_to_js_string(v, "RegExp.test")?,
                     None => String::new(),
@@ -6039,27 +6355,28 @@ impl<'a> Vm<'a> {
                         "tools.value requires a receipt returned by tools.call".into(),
                     ));
                 };
-                if receipt.get("status").map(JsValue::to_js_string).as_deref() != Some("ok") {
-                    let out = receipt
-                        .get("output")
-                        .map(JsValue::to_js_string)
-                        .unwrap_or_else(|| "tool call failed".into());
+                let (status_ok, out) = {
+                    let guard = receipt.borrow();
+                    let ok =
+                        guard.get("status").map(JsValue::to_js_string).as_deref() == Some("ok");
+                    let output = guard.get("output").map(JsValue::to_js_string);
+                    (ok, output)
+                };
+                if !status_ok {
+                    let msg = out.unwrap_or_else(|| "tool call failed".into());
                     return Err(EvalSignal::Fatal(format!(
-                        "tools.value on failed receipt: {out}"
+                        "tools.value on failed receipt: {msg}"
                     )));
                 }
-                let out = receipt
-                    .get("output")
-                    .map(JsValue::to_js_string)
-                    .unwrap_or_default();
-                Ok(decode_tool_output_to_js(&out))
+                self.decode_tool_output_to_js(&out.unwrap_or_default())
             }
             "parallel" | "callMany" => {
-                let Some(JsValue::Array(entries)) = args.first() else {
+                let Some(JsValue::Array(entries_arr)) = args.first() else {
                     return Err(EvalSignal::Fatal(format!(
                         "tools.{method} requires an array of calls"
                     )));
                 };
+                let entries = entries_arr.borrow().clone();
                 let execution = if method == "parallel" {
                     "parallel".to_owned()
                 } else {
@@ -6069,17 +6386,22 @@ impl<'a> Vm<'a> {
                 };
                 let mut pending = Vec::with_capacity(entries.len());
                 for entry in entries {
-                    let JsValue::Object(map) = entry else {
+                    let JsValue::Object(obj) = entry else {
                         return Err(EvalSignal::Fatal(
                             "each call entry must be an object {name, arguments}".into(),
                         ));
                     };
-                    let name = map
-                        .get("name")
-                        .map(JsValue::to_js_string)
-                        .unwrap_or_default();
-                    let call_args = map
-                        .get("arguments")
+                    let (name, args_val) = {
+                        let map = obj.borrow();
+                        let name = map
+                            .get("name")
+                            .map(JsValue::to_js_string)
+                            .unwrap_or_default();
+                        let args_val = map.get("arguments").cloned();
+                        (name, args_val)
+                    };
+                    let call_args = args_val
+                        .as_ref()
                         .map(JsValue::to_serde)
                         .transpose()
                         .map_err(EvalSignal::Fatal)?
@@ -6095,7 +6417,7 @@ impl<'a> Vm<'a> {
                     for p in pending {
                         out.push(self.resolve_pending(p)?);
                     }
-                    Ok(JsValue::Array(out))
+                    Ok(self.new_array(out))
                 } else {
                     self.resolve_promise_all(pending)
                 }
@@ -6104,7 +6426,8 @@ impl<'a> Vm<'a> {
                 let text = args.first().map(JsValue::to_js_string).unwrap_or_default();
                 let parsed = parse_exact_json(&text)
                     .map_err(|e| EvalSignal::Throw(JsValue::String(format!("SyntaxError: {e}"))))?;
-                Ok(JsValue::from_exact_json_owned(parsed))
+                self.from_exact_json_owned(parsed)
+                    .map_err(|e| EvalSignal::Throw(JsValue::String(e)))
             }
             "keep" | "inputs" | "result" | "plan" | "reconcile" | "status" => {
                 if method == "keep" && self.kept.len() >= PTC_MAX_CHILD_CALLS {
@@ -6162,7 +6485,7 @@ impl<'a> Vm<'a> {
                     self.result_reads += 1;
                 }
                 match response {
-                    PtcLocalResult::Original(s) => Ok(decode_tool_output_to_js(&s)),
+                    PtcLocalResult::Original(s) => self.decode_tool_output_to_js(&s),
                     PtcLocalResult::Json(v) => {
                         if method == "keep" {
                             let remaining = PTC_MAX_RESULT_BYTES.saturating_sub(self.kept_bytes);
@@ -6175,7 +6498,7 @@ impl<'a> Vm<'a> {
                             self.kept_bytes += keep_input_bytes.max(output_bytes);
                             self.kept.push(v.clone());
                         }
-                        Ok(JsValue::from_serde(&v))
+                        self.from_serde(&v)
                     }
                 }
             }
@@ -6209,6 +6532,33 @@ impl<'a> Vm<'a> {
                 })
             }
         }
+    }
+    fn decode_tool_output_with_signal(
+        &mut self,
+        output: &str,
+    ) -> EvalResult<(JsValue, Option<&'static str>)> {
+        let trimmed = output.trim();
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            if let Ok(exact) = parse_exact_json(trimmed) {
+                let signal = match &exact {
+                    ExactJson::Object(entries) => source_signal(|name| {
+                        entries
+                            .iter()
+                            .any(|(k, v)| k == name && matches!(v, ExactJson::Bool(true)))
+                    }),
+                    _ => None,
+                };
+                let val = self
+                    .from_exact_json_owned(exact)
+                    .map_err(EvalSignal::Fatal)?;
+                return Ok((val, signal));
+            }
+        }
+        Ok((JsValue::String(output.to_owned()), None))
+    }
+
+    fn decode_tool_output_to_js(&mut self, output: &str) -> EvalResult<JsValue> {
+        self.decode_tool_output_with_signal(output).map(|(v, _)| v)
     }
 }
 
@@ -6252,46 +6602,14 @@ fn raw_source_signal(output: &str) -> Option<&'static str> {
     })
 }
 
-fn decode_tool_output_with_signal(output: &str) -> (JsValue, Option<&'static str>) {
-    let trimmed = output.trim();
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        if let Ok(exact) = parse_exact_json(trimmed) {
-            let signal = match &exact {
-                ExactJson::Object(entries) => source_signal(|name| {
-                    entries
-                        .iter()
-                        .any(|(k, v)| k == name && matches!(v, ExactJson::Bool(true)))
-                }),
-                _ => None,
-            };
-            return (JsValue::from_exact_json_owned(exact), signal);
-        }
-    }
-    (JsValue::String(output.to_owned()), None)
-}
-
-fn decode_tool_output_to_js(output: &str) -> JsValue {
-    decode_tool_output_with_signal(output).0
-}
-
 fn cmp_values(l: &JsValue, r: &JsValue, pred: impl FnOnce(std::cmp::Ordering) -> bool) -> bool {
     match (l, r) {
         (JsValue::String(a), JsValue::String(b)) => pred(a.cmp(b)),
         (JsValue::BigInt(a), JsValue::BigInt(b)) => pred(a.cmp(b)),
-        (JsValue::BigInt(a), JsValue::Number(b)) => {
-            if b.is_nan() {
-                false
-            } else {
-                (*a as f64).partial_cmp(b).is_some_and(pred)
-            }
-        }
-        (JsValue::Number(a), JsValue::BigInt(b)) => {
-            if a.is_nan() {
-                false
-            } else {
-                a.partial_cmp(&(*b as f64)).is_some_and(pred)
-            }
-        }
+        (JsValue::BigInt(a), JsValue::Number(b)) => cmp_bigint_f64(*a, *b).is_some_and(pred),
+        (JsValue::Number(a), JsValue::BigInt(b)) => cmp_bigint_f64(*b, *a)
+            .map(std::cmp::Ordering::reverse)
+            .is_some_and(pred),
         _ => l.to_number().partial_cmp(&r.to_number()).is_some_and(pred),
     }
 }
@@ -6390,6 +6708,17 @@ fn json_serialized_len_bounded(value: &impl serde::Serialize, limit: usize) -> O
 
 /// Execute an async JavaScript function body inside the pure-Rust PTC sandbox.
 pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecutionResult {
+    if host.is_cancelled() {
+        return PtcExecutionResult {
+            status: "error",
+            value: Value::Null,
+            observe_reason: None,
+            kept: Vec::new(),
+            child_calls: Vec::new(),
+            error: Some("Cancelled: PTC execution cancelled".into()),
+            stats: PtcExecutionStats::new("error"),
+        };
+    }
     if source.len() > PTC_MAX_SOURCE_BYTES {
         return PtcExecutionResult {
             status: "error",
@@ -6436,7 +6765,8 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
 
     let mut vm = Vm::new(host);
     let outcome = vm.exec_stmts(&stmts);
-    let child_calls = vm.child_receipts;
+    let child_calls = std::mem::take(&mut vm.child_receipts);
+    let kept = std::mem::take(&mut vm.kept);
     let tool_calls = child_calls.len();
     let stats_base = |outcome_label: &str, result_bytes: usize| PtcExecutionStats {
         engine: "tofu_ptc_rust",
@@ -6460,7 +6790,7 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
                 status: "ok",
                 value: Value::Null,
                 observe_reason: None,
-                kept: vm.kept,
+                kept,
                 child_calls,
                 error: None,
                 stats,
@@ -6468,7 +6798,7 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
         }
         Err(EvalSignal::Return(val)) => {
             let serialized = match val {
-                JsValue::Promise(state) => match *state {
+                JsValue::Promise(state) => match state.into_state() {
                     PromiseState::Fulfilled(inner) => inner.to_serde(),
                     PromiseState::Rejected(reason) => {
                         Err(format!("Uncaught rejection: {}", reason.to_js_string()))
@@ -6486,7 +6816,7 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
                             status: "ok",
                             value: json_val,
                             observe_reason: None,
-                            kept: vm.kept,
+                            kept,
                             child_calls,
                             error: None,
                             stats,
@@ -6497,7 +6827,7 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
                             status: "error",
                             value: Value::Null,
                             observe_reason: None,
-                            kept: vm.kept,
+                            kept,
                             child_calls,
                             error: Some(format!(
                                 "PTC return value exceeds {PTC_MAX_RESULT_BYTES} byte limit"
@@ -6512,7 +6842,7 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
                         status: "error",
                         value: Value::Null,
                         observe_reason: None,
-                        kept: vm.kept,
+                        kept,
                         child_calls,
                         error: Some(err),
                         stats,
@@ -6534,7 +6864,7 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
                     status: "error",
                     value: Value::Null,
                     observe_reason: None,
-                    kept: vm.kept,
+                    kept,
                     child_calls,
                     error: Some(format!(
                         "PTC observe payload exceeds {PTC_MAX_RESULT_BYTES} byte limit"
@@ -6547,7 +6877,7 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
                 status: "observe",
                 value: data,
                 observe_reason: Some(reason),
-                kept: vm.kept,
+                kept,
                 child_calls,
                 error: None,
                 stats,
@@ -6559,7 +6889,7 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
                 status: "error",
                 value: Value::Null,
                 observe_reason: None,
-                kept: vm.kept,
+                kept,
                 child_calls,
                 error: Some(format!("Uncaught exception: {}", val.to_js_string())),
                 stats,
@@ -6571,7 +6901,7 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
                 status: "error",
                 value: Value::Null,
                 observe_reason: None,
-                kept: vm.kept,
+                kept,
                 child_calls,
                 error: Some(msg),
                 stats,
@@ -6583,1409 +6913,11 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
                 status: "error",
                 value: Value::Null,
                 observe_reason: None,
-                kept: vm.kept,
+                kept,
                 child_calls,
                 error: Some("SyntaxError: illegal break/continue outside loop".into()),
                 stats,
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct MockBridge;
-
-    #[test]
-    fn ptc_workflow_nested_updates_keep_grouped_rows_and_evaluate_keys_once() {
-        let result = execute_ptc_program(
-            r#"
-            const report = {groups:{}, tally:[{count:0}]};
-            const rows = ["a","b","a"];
-            let n = 0;
-            for(const key of rows) {
-                (report.groups[key] = report.groups[key] || []).push(n++);
-                report.tally[0].count += 1;
-            }
-            let i = 0;
-            report.groups.a[i++]++;
-            report.groups.a.push((await tools.invoke("echo_num",{n:1})).v);
-            return [report,i,n];
-        "#,
-            &MockBridge,
-        );
-        assert_eq!(
-            result.value,
-            json!([{"groups":{"a":[1,2,10],"b":[1]},"tally":[{"count":3}]},1,3]),
-            "{:?}",
-            result.error
-        );
-        assert_eq!(result.stats.tool_calls, 1);
-        let unknown = execute_ptc_program("let o={}; o.missing.rows = [1]; return o;", &MockBridge);
-        assert_eq!(unknown.status, "error");
-    }
-
-    #[test]
-    fn ptc_workflow_resolves_writable_locations_before_child_effects() {
-        let updated = execute_ptc_program(
-            r#"
-            const groups = {"10":[]};
-            groups[(await tools.invoke("echo_num", {n:1})).v].push("kept");
-            const cells = [4]; cells[cells.length] = 7;
-            return [groups, cells, cells[0.5] === undefined, cells["01"] === undefined];
-            "#,
-            &MockBridge,
-        );
-        assert_eq!(updated.stats.tool_calls, 1);
-        assert_eq!(updated.value, json!([{"10":["kept"]}, [4,7], true, true]));
-        for target in ["x.missing.rows", "x.a[2]", "x.a[0.5]", "x.a['01']"] {
-            let program = format!(
-                r#"let x={{a:[0]}}; {target} = await tools.invoke("echo_num", {{n:1}}); return x;"#
-            );
-            let failed = execute_ptc_program(&program, &MockBridge);
-            assert_eq!(failed.status, "error", "{target}");
-            assert_eq!(failed.stats.tool_calls, 0, "{target}");
-        }
-    }
-
-    #[test]
-    fn ptc_workflow_declarations_and_callback_bindings_share_patterns() {
-        let result = execute_ptc_program(
-            r#"
-            const orders = [{id:1,qty:2}, {id:2,qty:5}], min = orders[0].qty;
-            let selected = 0, total = 0;
-            for (let i=0, end=orders.length; i<end; i++) total += orders[i].qty;
-            const above = orders.filter(({qty:q}) => q>min).map(({id})=>id);
-            const pairs = Object.entries({a: [1], b: [1,2]});
-            return [total, above, pairs.filter(([,v]) => v.length>1).map(([k,v]) => k+v.length)];
-        "#,
-            &MockBridge,
-        );
-        assert_eq!(result.value, json!([7, [2], ["b2"]]), "{:?}", result.error);
-    }
-
-    #[test]
-    fn ptc_parse_int_validates_guest_radix_and_reads_only_the_digit_prefix() {
-        let result = execute_ptc_program(
-            r#"return [parseInt("11",0),parseInt("-0x10"),parseInt("22px",10),isNaN(parseInt("1",1)),isNaN(parseInt("1",37))];"#,
-            &MockBridge,
-        );
-        assert_eq!(result.value, json!([11, -16, 22, true, true]));
-    }
-
-    #[test]
-    fn ptc_rotating_dates_carry_through_leap_months_and_preserve_aliases() {
-        let result = execute_ptc_program(
-            r#"
-            const d = new Date(2024, 1, 28, 23, 30);
-            const alias=d, copy=new Date(d);
-            const ret=alias.setUTCDate(alias.getUTCDate()+1);
-            const next=d.toISOString();
-            d.setUTCMonth(d.getUTCMonth()+1,0);
-            d.setUTCDate(0);
-            return [ret === Date.parse(next),next,d.toISOString(),copy.toISOString()];
-        "#,
-            &MockBridge,
-        );
-        assert_eq!(
-            result.value,
-            json!([
-                true,
-                "2024-02-29T23:30:00.000Z",
-                "2024-01-31T23:30:00.000Z",
-                "2024-02-28T23:30:00.000Z"
-            ]),
-            "{:?}",
-            result.error
-        );
-    }
-
-    #[test]
-    fn ptc_defaults_evaluate_left_to_right_on_undefined_only() {
-        let result = execute_ptc_program(
-            r#"
-            function pair(n=3,k=n+2) {return [n,k];}
-            const f=(x=false)=>x;
-            function guarded(x=process()) {return x;}
-            return [pair(),pair(1,0),pair(2,null),f(),f(true),guarded(4)];
-        "#,
-            &MockBridge,
-        );
-        assert_eq!(
-            result.value,
-            json!([[3, 5], [1, 0], [2, null], false, true, 4]),
-            "{:?}",
-            result.error
-        );
-        let fail = execute_ptc_program(
-            "function f(x=require('x')){} try{f();}catch(e){} return 1;",
-            &MockBridge,
-        );
-        assert!(fail.error.unwrap().contains("SecurityError"));
-    }
-
-    #[test]
-    fn ptc_workflow_deterministic_time_and_window_arithmetic() {
-        let result = execute_ptc_program(
-            r#"
-            const a = new Date("2024-02-29T23:30:00-05:00");
-            const b = new Date("2024-03-01T07:00:00Z");
-            const start = Math.max(a, Date.parse("2024-03-01T03:00:00Z"));
-            return [a.toISOString(), (b-start)/60000, a < b,
-                new Date(a.getTime()).getTime() === Date.parse("2024-03-01T04:30:00.000Z"),
-                isNaN(Date.parse("not a timestamp")), Date.parse("1970-01-01")];
-        "#,
-            &MockBridge,
-        );
-        assert_eq!(
-            result.value,
-            json!(["2024-03-01T04:30:00.000Z", 150, true, true, true, 0]),
-            "{:?}",
-            result.error
-        );
-        let now_res = execute_ptc_program("return Date.now();", &MockBridge);
-        assert_eq!(now_res.status, "ok", "{:?}", now_res.error);
-        assert!(
-            now_res
-                .value
-                .as_f64()
-                .is_some_and(|ms| ms > 1_700_000_000_000.0),
-            "Date.now() should return epoch ms, got {:?}",
-            now_res.value
-        );
-        for code in [
-            "return new Date();",
-            "return new Date(0);",
-            "return new Date('invalid').toISOString();",
-        ] {
-            assert_eq!(
-                execute_ptc_program(code, &MockBridge).status,
-                "error",
-                "{code}"
-            );
-        }
-    }
-
-    #[test]
-    fn ptc_workflow_set_membership_and_unique_order() {
-        let result = execute_ptc_program(
-            r#"
-            const excluded = new Set(["red", "blue", "red", 1, "1"]);
-            const keep = ["red","white","blue"].filter(v => !excluded.has(v));
-            return [keep, excluded.size, [...excluded], Array.from(new Set([2,2,1]))];
-        "#,
-            &MockBridge,
-        );
-        assert_eq!(
-            result.value,
-            json!([["white"], 4, ["red", "blue", 1, "1"], [2, 1]]),
-            "{:?}",
-            result.error
-        );
-    }
-
-    #[test]
-    fn ptc_selected_results_keep_host_coverage_without_leaking_source_rows() {
-        let result = execute_ptc_program(
-            r#"
-                const data = await Promise.all([
-                  tools.invoke("project",{body:{items:["private"],has_more:true}}),
-                  tools.call("project",{body:{hasMore:true}}),
-                  tools.invoke("project",{body:{items:[{has_more:true}],partial:false}}),
-                  tools.call("project",{body:{partial:"true"}})
-                ]);
-                await tools.invoke("project",{body:{truncated:true}});
-                await tools.call("project",{body:{partial:true}});
-                return {count:data[0].items.length, has_more:true};
-            "#,
-            &MockBridge,
-        );
-        let payload = result.model_payload();
-        assert_eq!(payload["status"], "ok", "{payload}");
-        assert_eq!(payload["result"]["count"], 1);
-        assert_eq!(
-            payload["incompleteSources"],
-            json!([
-                {"index":0,"signal":"more"},
-                {"index":1,"signal":"more"},
-                {"index":4,"signal":"truncated"},
-                {"index":5,"signal":"partial"}
-            ]),
-            "{payload}"
-        );
-        assert!(!payload.to_string().contains("private"));
-        assert_eq!(result.stats.tool_calls, 6);
-        let local = execute_ptc_program(
-            r#"await tools.invoke("project",{body:{has_more:false}});return {has_more:true};"#,
-            &MockBridge,
-        );
-        assert!(local.model_payload().get("incompleteSources").is_none());
-    }
-
-    #[test]
-    fn ptc_workflow_receipts_keep_success_and_invoke_still_stops() {
-        let result = execute_ptc_program(
-            r#"
-            const rows = await Promise.all([tools.call("echo_num",{n:3}),tools.call("missing",{})]);
-            return [await tools.value(rows[0]), rows[1].status];
-        "#,
-            &MockBridge,
-        );
-        assert_eq!(
-            result.value,
-            json!([{"v":30},"error"]),
-            "{:?}",
-            result.error
-        );
-        let failed = execute_ptc_program(
-            r#"
-            await tools.invoke("echo_num",{n:1});
-            try { await tools.invoke("missing",{}); } catch (e) { return "ignored"; }
-            await tools.invoke("echo_num",{n:2});
-        "#,
-            &MockBridge,
-        );
-        assert_eq!(failed.status, "error");
-        assert_eq!(failed.stats.tool_calls, 2);
-        let payload = failed.model_payload();
-        assert_eq!(payload["completedCalls"][0]["name"], "echo_num");
-        assert_eq!(
-            payload["completedCalls"][0]["call_id"],
-            failed.child_calls[0]["call_id"]
-        );
-        assert!(payload["completedCalls"][0].get("output").is_none());
-        assert_eq!(payload["failedCalls"][0]["name"], "missing");
-        assert!(payload["hint"].as_str().unwrap().contains("tools.call"));
-        let wrong = execute_ptc_program(
-            r#"return await tools.invoke("missing",{}).catch(e=>null);"#,
-            &MockBridge,
-        );
-        assert_eq!(wrong.stats.tool_calls, 0);
-        assert!(wrong.model_payload()["hint"]
-            .as_str()
-            .unwrap()
-            .contains("tools.call"));
-    }
-    #[test]
-    fn ptc_computed_tool_calls_share_dispatch_order_and_receipts() {
-        let code = r#"
-            const api = tools;
-            let i = 0;
-            const names = ["echo_num", "invoke"];
-            const [first, second] = await Promise.all([
-                api[names[i++]]({n: i}), tools[names[i++]]("echo_num", {n: i})
-            ]);
-            const orders = await tools['fetch_orders']({});
-            return [first.v, second.v, String(orders.items[0].id), i];
-        "#;
-        let res = execute_ptc_program(code, &MockBridge);
-        assert_eq!(res.status, "ok", "{:?}", res.error);
-        assert_eq!(res.value, json!([10, 20, "9007199254740993", 2]));
-        assert_eq!(res.stats.parallel_stages, 1);
-        assert_eq!(res.stats.tool_calls, 3);
-        assert_eq!(res.stats.successful_tool_calls, 3);
-        assert_eq!(res.child_calls[2]["name"], "fetch_orders");
-    }
-
-    #[test]
-    fn ptc_computed_calls_preserve_receiver_and_failure_boundaries() {
-        for code in [r#"await tools["then"]({});"#, "await tools.then({});"] {
-            let res = execute_ptc_program(code, &MockBridge);
-            assert_eq!(res.status, "error");
-            assert!(res.child_calls.is_empty());
-        }
-
-        let res = execute_ptc_program(
-            r#"const tools = [x => x + 1]; return tools[0](4);"#,
-            &MockBridge,
-        );
-        assert_eq!(res.value, json!(5), "{:?}", res.error);
-        assert!(res.child_calls.is_empty());
-
-        let res = execute_ptc_program(
-            r#"await tools["missing"]({}); return await tools.echo_num({n: 2});"#,
-            &MockBridge,
-        );
-        assert_eq!(res.status, "error");
-        assert_eq!(res.child_calls.len(), 1);
-        assert_eq!(res.child_calls[0]["name"], "missing");
-        assert_eq!(res.child_calls[0]["is_error"], true);
-    }
-
-    impl PtcHostBridge for MockBridge {
-        fn is_read_only(&self, tool_name: &str) -> bool {
-            tool_name != "mutate_thing"
-        }
-
-        fn invoke_tool(&self, tool_name: &str, args: &Value, call_index: usize) -> PtcChildOutcome {
-            match tool_name {
-                "project" => PtcChildOutcome {
-                    call_id: format!("c{call_index}"),
-                    name: tool_name.into(),
-                    output: args["body"].to_string(),
-                    is_error: false,
-                    read_only: true,
-                },
-                "fetch_orders" => PtcChildOutcome {
-                    call_id: format!("c{call_index}"),
-                    name: tool_name.into(),
-                    output: r#"{"items":[{"id":9007199254740993,"score":92},{"id":9007199254740999,"score":40}]}"#.into(),
-                    is_error: false,
-                    read_only: true,
-                },
-                "echo_num" => PtcChildOutcome {
-                    call_id: format!("c{call_index}"),
-                    name: tool_name.into(),
-                    output: json!({"v": args["n"].as_i64().unwrap_or(0) * 10}).to_string(),
-                    is_error: false,
-                    read_only: true,
-                },
-                _ => PtcChildOutcome {
-                    call_id: format!("c{call_index}"),
-                    name: tool_name.into(),
-                    output: "unknown mock tool".into(),
-                    is_error: true,
-                    read_only: true,
-                },
-            }
-        }
-
-        fn search_catalog(&self, args: &Value) -> Value {
-            json!({"status": "ok", "query": args["query"], "items": [{"name": "fetch_orders"}]})
-        }
-    }
-
-    #[test]
-    fn ptc_preserves_64bit_bigint_filters_maps_and_runs_promise_all() {
-        let code = r#"
-            const data = await tools.invoke("fetch_orders", {});
-            const high = data.items.filter(x => x.score > 50).map(x => String(x.id));
-            const [a, b] = await Promise.all([
-                tools.invoke("echo_num", {n: 2}),
-                tools.invoke("echo_num", {n: 5})
-            ]);
-            const cat = await catalog.search({query: "orders"});
-            return { high, sum: a.v + b.v, found: cat.items[0].name };
-        "#;
-        let res = execute_ptc_program(code, &MockBridge);
-        assert_eq!(res.status, "ok", "{:?}", res.error);
-        assert_eq!(res.value["high"], json!(["9007199254740993"]));
-        assert_eq!(res.value["sum"], json!(70));
-        assert_eq!(res.value["found"], json!("fetch_orders"));
-        assert_eq!(res.child_calls.len(), 3);
-    }
-
-    #[test]
-    fn ptc_observe_unwinds_through_loops_and_try_catch_finally() {
-        let code = r#"
-            let reached_finally = false;
-            try {
-                for (let i = 0; i < 5; i++) {
-                    if (i === 2) {
-                        tools.observe("needs_human_confirmation", { step: i });
-                    }
-                }
-            } catch (e) {
-                return { caught: true };
-            } finally {
-                reached_finally = true;
-            }
-            return { reached_finally };
-        "#;
-        let res = execute_ptc_program(code, &MockBridge);
-        assert_eq!(res.status, "observe");
-        assert_eq!(
-            res.observe_reason.as_deref(),
-            Some("needs_human_confirmation")
-        );
-        assert_eq!(res.value["step"], json!(2));
-    }
-
-    #[test]
-    fn ptc_sandbox_forbids_imports_and_infinite_loops() {
-        let r1 = execute_ptc_program("import fs from 'fs'; return 1;", &MockBridge);
-        assert_eq!(r1.status, "error");
-        assert!(r1.error.unwrap().contains("SecurityError"));
-
-        let r2 = execute_ptc_program("let x = 0; while (true) { x++; } return x;", &MockBridge);
-        assert_eq!(r2.status, "error");
-        assert!(r2.error.unwrap().contains("step ceiling"));
-    }
-
-    #[test]
-    fn ptc_tracks_execution_stats_payload_contract_and_live_hooks() {
-        struct HookBridge {
-            events: Mutex<Vec<String>>,
-        }
-        impl PtcHostBridge for HookBridge {
-            fn is_read_only(&self, tool_name: &str) -> bool {
-                tool_name != "mutate_thing"
-            }
-            fn invoke_tool(
-                &self,
-                tool_name: &str,
-                args: &Value,
-                call_index: usize,
-            ) -> PtcChildOutcome {
-                match tool_name {
-                    "echo_num" => PtcChildOutcome {
-                        call_id: format!("c{call_index}"),
-                        name: tool_name.into(),
-                        output: json!({"v": args["n"].as_i64().unwrap_or(0) * 10}).to_string(),
-                        is_error: false,
-                        read_only: true,
-                    },
-                    "truncated_read" => PtcChildOutcome {
-                        call_id: format!("c{call_index}"),
-                        name: tool_name.into(),
-                        output: json!({"truncated": true, "body": "partial"}).to_string(),
-                        is_error: false,
-                        read_only: true,
-                    },
-                    _ => PtcChildOutcome {
-                        call_id: format!("c{call_index}"),
-                        name: tool_name.into(),
-                        output: "failed".into(),
-                        is_error: true,
-                        read_only: true,
-                    },
-                }
-            }
-            fn search_catalog(&self, args: &Value) -> Value {
-                json!({"status": "ok", "query": args["query"], "items": []})
-            }
-            fn on_child_start(&self, tool_name: &str, _args: &Value, call_index: usize) {
-                self.events
-                    .lock()
-                    .unwrap()
-                    .push(format!("start:{tool_name}:{call_index}"));
-            }
-            fn on_child_finish(&self, outcome: &PtcChildOutcome, call_index: usize) {
-                self.events
-                    .lock()
-                    .unwrap()
-                    .push(format!("finish:{}:{call_index}", outcome.name));
-            }
-            fn on_catalog_search(&self, args: &Value, _result: &Value) {
-                self.events
-                    .lock()
-                    .unwrap()
-                    .push(format!("search:{}", args["query"].as_str().unwrap_or("")));
-            }
-        }
-
-        let bridge = HookBridge {
-            events: Mutex::new(Vec::new()),
-        };
-        let code = r#"
-            const r = await tools.call("truncated_read", {});
-            const decoded = tools.value(r);
-            const [a, b] = await Promise.all([
-                tools.invoke("echo_num", {n: 2}),
-                tools.invoke("echo_num", {n: 3})
-            ]);
-            await catalog.search({query: "files"});
-            return { body: decoded.body, sum: a.v + b.v };
-        "#;
-        let res = execute_ptc_program(code, &bridge);
-        assert_eq!(res.status, "ok", "{:?}", res.error);
-        assert_eq!(res.stats.engine, "tofu_ptc_rust");
-        assert_eq!(res.stats.outcome, "completed");
-        assert_eq!(res.stats.tool_calls, 3);
-        assert_eq!(res.stats.successful_tool_calls, 3);
-        assert_eq!(res.stats.call_stages, 2);
-        assert_eq!(res.stats.parallel_stages, 1);
-        assert_eq!(res.stats.catalog_searches, 1);
-        assert_eq!(res.stats.result_reads, 1);
-        assert_eq!(res.stats.truncated_results, 1);
-        assert!(res.stats.steps > 0);
-        assert!(res.stats.output_bytes > 0);
-        assert!(res.stats.result_bytes > 0);
-
-        let (status, result, stats_json) = res.to_program_output_payload();
-        assert_eq!(status, "completed");
-        assert_eq!(result, json!({"body": "partial", "sum": 50}));
-        assert_eq!(stats_json["engine"], "tofu_ptc_rust");
-        assert_eq!(stats_json["outcome"], "completed");
-        assert_eq!(stats_json["tool_calls"], 3);
-        assert_eq!(stats_json["successful_tool_calls"], 3);
-        assert_eq!(stats_json["call_stages"], 2);
-        assert_eq!(stats_json["parallel_stages"], 1);
-        assert_eq!(stats_json["result_reads"], 1);
-        assert_eq!(
-            stats_json["result_delivery"]["outputBytes"],
-            json!(res.stats.output_bytes)
-        );
-        assert_eq!(stats_json["result_delivery"]["truncatedResults"], json!(1));
-        assert_eq!(serde_json::to_value(&res.stats).unwrap(), stats_json);
-
-        let events = bridge.events.lock().unwrap();
-        assert!(events.iter().any(|e| e == "start:truncated_read:0"));
-        assert!(events.iter().any(|e| e == "finish:truncated_read:0"));
-        assert!(events.iter().any(|e| e == "search:files"));
-        assert_eq!(events.iter().filter(|e| e.starts_with("start:")).count(), 3);
-        assert_eq!(
-            events.iter().filter(|e| e.starts_with("finish:")).count(),
-            3
-        );
-    }
-
-    #[test]
-    fn ptc_observe_and_error_output_payloads_match_frontend_contract() {
-        let obs = execute_ptc_program(
-            r#"tools.observe("tool_not_done", { error: { code: "needs_approval" } });"#,
-            &MockBridge,
-        );
-        let (obs_status, obs_result, obs_stats) = obs.to_program_output_payload();
-        assert_eq!(obs_status, "completed");
-        assert_eq!(obs_stats["outcome"], "needs_model");
-        assert_eq!(obs_result["kind"], "observation");
-        assert_eq!(obs_result["reason"], "tool_not_done");
-        assert_eq!(obs_result["data"]["error"]["code"], "needs_approval");
-
-        let err = execute_ptc_program(r#"throw "boom";"#, &MockBridge);
-        let (err_status, err_result, err_stats) = err.to_program_output_payload();
-        assert_eq!(err_status, "error");
-        assert_eq!(err_stats["outcome"], "error");
-        assert_eq!(err_result["code"], "program_error");
-        assert!(err_result["message"]
-            .as_str()
-            .unwrap()
-            .contains("Uncaught exception: boom"));
-    }
-
-    struct SizedAndPanicBridge {
-        payload_bytes: usize,
-        chunk_bytes: usize,
-    }
-
-    impl PtcHostBridge for SizedAndPanicBridge {
-        fn is_read_only(&self, _tool_name: &str) -> bool {
-            true
-        }
-
-        fn invoke_tool(
-            &self,
-            tool_name: &str,
-            _args: &Value,
-            call_index: usize,
-        ) -> PtcChildOutcome {
-            match tool_name {
-                "big_text" => PtcChildOutcome {
-                    call_id: format!("c{call_index}"),
-                    name: tool_name.into(),
-                    output: "x".repeat(self.payload_bytes),
-                    is_error: false,
-                    read_only: true,
-                },
-                "chunk_text" => PtcChildOutcome {
-                    call_id: format!("c{call_index}"),
-                    name: tool_name.into(),
-                    output: "a".repeat(self.chunk_bytes),
-                    is_error: false,
-                    read_only: true,
-                },
-                "ok_tool" => PtcChildOutcome {
-                    call_id: format!("c{call_index}"),
-                    name: tool_name.into(),
-                    output: json!({"v": 42}).to_string(),
-                    is_error: false,
-                    read_only: true,
-                },
-                "boom" => panic!("simulated parallel child panic"),
-                _ => PtcChildOutcome {
-                    call_id: format!("c{call_index}"),
-                    name: tool_name.into(),
-                    output: "unknown".into(),
-                    is_error: true,
-                    read_only: true,
-                },
-            }
-        }
-
-        fn search_catalog(&self, _args: &Value) -> Value {
-            json!({"items": []})
-        }
-
-        fn workflow(&self, method: &str, args: &[Value]) -> Result<PtcLocalResult, String> {
-            match (method, args) {
-                ("keep", [v]) => Ok(PtcLocalResult::Json(v.clone())),
-                _ => Err("retained_result_unavailable".into()),
-            }
-        }
-    }
-
-    #[test]
-    fn ptc_rejects_excessive_parser_nesting() {
-        let valid = format!("return {}1{};", "(".repeat(10), ")".repeat(10));
-        let ok = execute_ptc_program(&valid, &MockBridge);
-        assert_eq!(ok.status, "ok", "{:?}", ok.error);
-        assert_eq!(ok.value, json!(1));
-
-        for (label, src) in [
-            ("parens_4000", "(".repeat(4000) + &")".repeat(4000)),
-            (
-                "parens_500_val",
-                format!("return {}1{};", "(".repeat(500), ")".repeat(500)),
-            ),
-            (
-                "brackets_500",
-                format!("return {}1{};", "[".repeat(500), "]".repeat(500)),
-            ),
-            (
-                "blocks_500",
-                format!("{}return 1;{}", "{".repeat(500), "}".repeat(500)),
-            ),
-            (
-                "objects_500",
-                format!("return ({}1{});", "{a:".repeat(500), "}".repeat(500)),
-            ),
-            (
-                "templates_500",
-                format!("return {}1{};", "`${".repeat(500), "}`".repeat(500)),
-            ),
-            (
-                "dead_template_500",
-                format!(
-                    "if (false) {{ const x = {}1{}; }} return 1;",
-                    "`${".repeat(500),
-                    "}`".repeat(500)
-                ),
-            ),
-            ("unary_500", format!("return {}true;", "!".repeat(500))),
-            ("pow_500", format!("return {}2;", "2**".repeat(500))),
-            ("if_500", format!("{}return 1;", "if(1)".repeat(500))),
-            (
-                "arrow_default_500",
-                format!(
-                    "const f = (x={}1{}) => x;",
-                    "(".repeat(500),
-                    ")".repeat(500)
-                ),
-            ),
-        ] {
-            let res = execute_ptc_program(&src, &MockBridge);
-            assert_eq!(res.status, "error", "expected depth error for {label}");
-            assert!(
-                res.error
-                    .as_deref()
-                    .unwrap_or("")
-                    .contains("maximum nesting depth exceeded"),
-                "{label}: {:?}",
-                res.error
-            );
-        }
-    }
-
-    #[test]
-    fn ptc_rejects_string_repeat_and_concat_amplification() {
-        for (label, code) in [
-            (
-                "repeat_nested",
-                r#"return "a".repeat(10000).repeat(10000).length;"#,
-            ),
-            ("repeat_over_mib", r#"return "a".repeat(2000000).length;"#),
-            ("repeat_inf", r#"return "a".repeat(Infinity).length;"#),
-            (
-                "add_double",
-                r#"let s = "a"; for (let i = 0; i < 30; i++) s = s + s; return s.length;"#,
-            ),
-            (
-                "add_assign_double",
-                r#"let s = "a"; for (let i = 0; i < 30; i++) s += s; return s.length;"#,
-            ),
-            (
-                "template_double",
-                r#"let s = "a"; for (let i = 0; i < 30; i++) s = `${s}${s}`; return s.length;"#,
-            ),
-            (
-                "stringify_double",
-                r#"let s = "\\"; for (let i = 0; i < 30; i++) s = JSON.stringify(s); return s.length;"#,
-            ),
-        ] {
-            let res = execute_ptc_program(code, &MockBridge);
-            assert_eq!(res.status, "error", "expected overflow error for {label}");
-            assert!(
-                res.error.as_deref().unwrap_or("").contains("RangeError"),
-                "{label}: {:?}",
-                res.error
-            );
-        }
-
-        let ok = execute_ptc_program(
-            r#"return ["".repeat(Infinity), "a".repeat(20000).length];"#,
-            &MockBridge,
-        );
-        assert_eq!(ok.status, "ok", "{:?}", ok.error);
-        assert_eq!(ok.value, json!(["", 20000]));
-    }
-
-    #[test]
-    fn ptc_rejects_array_and_replace_all_amplification() {
-        for (label, code) in [
-            (
-                "concat_num",
-                r#"let a = [1]; for (let i = 0; i < 30; i++) a = a.concat(a); return a.length;"#,
-            ),
-            (
-                "concat_str",
-                r#"const s = "a".repeat(600000); return [s].concat([s]).length;"#,
-            ),
-            (
-                "flat_json",
-                r#"const row = "[" + "1,".repeat(4000) + "1]"; const nested = JSON.parse("[" + row + "," + row + "," + row + "]"); return nested.flat().length;"#,
-            ),
-            (
-                "join_sep",
-                r#"const a = Array.from("a".repeat(1000)); return a.join("x".repeat(2000)).length;"#,
-            ),
-            (
-                "join_items",
-                r#"const s = "a".repeat(300000); const a = [s, s, s]; return a.join("x".repeat(200000)).length;"#,
-            ),
-            (
-                "array_tree",
-                r#"let a = [1]; for (let i = 0; i < 30; i++) a = [a, a]; return a.length;"#,
-            ),
-            (
-                "array_spread",
-                r#"let a = [1]; for (let i = 0; i < 30; i++) a = [...a, ...a]; return a.length;"#,
-            ),
-            (
-                "object_tree",
-                r#"let o = {x: 1}; for (let i = 0; i < 30; i++) o = {a: o, b: o}; return o.a.x;"#,
-            ),
-            (
-                "replace_all_str",
-                r#"const s = "a".repeat(10000); return s.replaceAll("a", s).length;"#,
-            ),
-            (
-                "replace_all_empty",
-                r#"const s = "a".repeat(10000); return s.replaceAll("", "x".repeat(200)).length;"#,
-            ),
-            (
-                "replace_single_str",
-                r#"const s = "a".repeat(600000); return s.replace("a", s).length;"#,
-            ),
-            (
-                "replace_all_re",
-                r#"const s = "a".repeat(10000); return s.replace(/a/g, s).length;"#,
-            ),
-            (
-                "replace_re_backref",
-                r#"const s = "a".repeat(50000); return s.replace(/.+/, "$0".repeat(100)).length;"#,
-            ),
-        ] {
-            let res = execute_ptc_program(code, &MockBridge);
-            assert_eq!(res.status, "error", "expected overflow error for {label}");
-            assert!(
-                res.error.as_deref().unwrap_or("").contains("RangeError"),
-                "{label}: {:?}",
-                res.error
-            );
-        }
-
-        let backref_ok = execute_ptc_program(
-            r#"return ["ab".replace(/(a)(b)/, "$2-$1-$$"), "ab".replace(/(?<first>a)(b)/, "${first}-$2")];"#,
-            &MockBridge,
-        );
-        assert_eq!(backref_ok.status, "ok", "{:?}", backref_ok.error);
-        assert_eq!(backref_ok.value, json!(["b-a-$", "a-b"]));
-    }
-
-    #[test]
-    fn ptc_rejects_bigint_i128_min_div_rem_overflow() {
-        let div = execute_ptc_program(
-            r#"return BigInt("-170141183460469231731687303715884105728") / -1n;"#,
-            &MockBridge,
-        );
-        assert_eq!(div.status, "error");
-        assert!(
-            div.error
-                .as_deref()
-                .unwrap_or("")
-                .contains("RangeError: BigInt division overflow"),
-            "{:?}",
-            div.error
-        );
-
-        let rem = execute_ptc_program(
-            r#"return BigInt("-170141183460469231731687303715884105728") % -1n;"#,
-            &MockBridge,
-        );
-        assert_eq!(rem.status, "error");
-        assert!(
-            rem.error
-                .as_deref()
-                .unwrap_or("")
-                .contains("RangeError: BigInt division overflow"),
-            "{:?}",
-            rem.error
-        );
-
-        let zero = execute_ptc_program(r#"return 10n / 0n;"#, &MockBridge);
-        assert_eq!(zero.status, "error");
-        assert!(
-            zero.error
-                .as_deref()
-                .unwrap_or("")
-                .contains("Division by zero"),
-            "{:?}",
-            zero.error
-        );
-
-        let half = execute_ptc_program(
-            r#"return String(BigInt("-170141183460469231731687303715884105728") / 2n);"#,
-            &MockBridge,
-        );
-        assert_eq!(half.status, "ok", "{:?}", half.error);
-        assert_eq!(half.value, json!((i128::MIN / 2).to_string()));
-    }
-
-    #[test]
-    fn ptc_rejects_oversized_observe_and_keep_and_charges_set_steps() {
-        let bridge = SizedAndPanicBridge {
-            payload_bytes: 2 * PTC_MAX_RESULT_BYTES,
-            chunk_bytes: 600_000,
-        };
-
-        let obs = execute_ptc_program(
-            r#"try { const big = await tools.invoke("big_text", {}); tools.observe("dump", big); } catch (e) { return "caught"; }"#,
-            &bridge,
-        );
-        assert_eq!(obs.status, "error", "expected oversized observe error");
-        assert!(
-            obs.error
-                .as_deref()
-                .unwrap_or("")
-                .contains("PTC observe payload exceeds"),
-            "{:?}",
-            obs.error
-        );
-
-        let obs_wrapper =
-            execute_ptc_program(r#"tools.observe("r", "a".repeat(1048576));"#, &MockBridge);
-        assert_eq!(obs_wrapper.status, "error");
-
-        let keep_single = execute_ptc_program(
-            r#"const big = await tools.invoke("big_text", {}); tools.keep(big);"#,
-            &bridge,
-        );
-        assert_eq!(keep_single.status, "error", "expected oversized keep error");
-        assert!(
-            keep_single
-                .error
-                .as_deref()
-                .unwrap_or("")
-                .contains("tools.keep exceeds"),
-            "{:?}",
-            keep_single.error
-        );
-
-        let keep_cum = execute_ptc_program(
-            r#"const c = await tools.invoke("chunk_text", {}); tools.keep(c); tools.keep(c);"#,
-            &bridge,
-        );
-        assert_eq!(
-            keep_cum.status, "error",
-            "expected cumulative oversized keep error"
-        );
-        assert!(
-            keep_cum
-                .error
-                .as_deref()
-                .unwrap_or("")
-                .contains("tools.keep exceeds"),
-            "{:?}",
-            keep_cum.error
-        );
-        assert_eq!(keep_cum.kept.len(), 1);
-
-        let set_steps = execute_ptc_program(
-            r#"const c = await tools.invoke("chunk_text", {}); return new Set(c).size;"#,
-            &bridge,
-        );
-        assert_eq!(set_steps.status, "error", "expected Set(str) step error");
-        assert!(
-            set_steps
-                .error
-                .as_deref()
-                .unwrap_or("")
-                .contains("step ceiling"),
-            "{:?}",
-            set_steps.error
-        );
-
-        let set_small = execute_ptc_program(r#"return new Set("abca").size;"#, &MockBridge);
-        assert_eq!(set_small.status, "ok", "{:?}", set_small.error);
-        assert_eq!(set_small.value, json!(3));
-
-        let arr_from = execute_ptc_program(
-            r#"const c = await tools.invoke("chunk_text", {}); return Array.from(c).length;"#,
-            &bridge,
-        );
-        assert_eq!(arr_from.status, "error");
-
-        let split_empty = execute_ptc_program(
-            r#"const c = await tools.invoke("chunk_text", {}); return c.split("").length;"#,
-            &bridge,
-        );
-        assert_eq!(split_empty.status, "error");
-
-        let lazy_for_of = execute_ptc_program(
-            r#"const c = await tools.invoke("chunk_text", {}); let first = ""; for (const ch of c) { first = ch; break; } return first;"#,
-            &bridge,
-        );
-        assert_eq!(lazy_for_of.status, "ok", "{:?}", lazy_for_of.error);
-        assert_eq!(lazy_for_of.value, json!("a"));
-    }
-
-    #[test]
-    fn ptc_allows_large_tool_output_within_ceiling_and_blocks_amplification() {
-        let bridge = SizedAndPanicBridge {
-            payload_bytes: 2 * PTC_MAX_RESULT_BYTES,
-            chunk_bytes: 600_000,
-        };
-
-        let ok = execute_ptc_program(
-            r#"
-            const big = await tools.invoke("big_text", {});
-            const plus_one = big + "!";
-            const replaced = big.replace("x", "y").slice(0, 2);
-            const obj = { body: big };
-            const overwritten = { ...obj, ...obj };
-            return [plus_one.length, replaced, overwritten.body.length];
-            "#,
-            &bridge,
-        );
-        assert_eq!(ok.status, "ok", "{:?}", ok.error);
-        assert_eq!(
-            ok.value,
-            json!([2 * PTC_MAX_RESULT_BYTES + 1, "yx", 2 * PTC_MAX_RESULT_BYTES])
-        );
-
-        let amp = execute_ptc_program(
-            r#"const big = await tools.invoke("big_text", {}); return big.repeat(2).length;"#,
-            &bridge,
-        );
-        assert_eq!(amp.status, "error");
-        assert!(
-            amp.error.as_deref().unwrap_or("").contains("RangeError"),
-            "{:?}",
-            amp.error
-        );
-
-        let ret_big = execute_ptc_program(r#"return await tools.invoke("big_text", {});"#, &bridge);
-        assert_eq!(ret_big.status, "error");
-    }
-
-    #[test]
-    fn ptc_caches_regex_per_vm_and_enforces_size_limit() {
-        let mut vm = Vm::new(&MockBridge);
-        assert!(vm.compile_regex("foo+", "i").is_ok());
-        assert!(vm.compile_regex("foo+", "i").is_ok());
-        assert_eq!(vm.regex_cache.len(), 1);
-        assert!(vm.compile_regex("foo+", "").is_ok());
-        assert_eq!(vm.regex_cache.len(), 2);
-
-        let too_big = execute_ptc_program(
-            r#"return RegExp("\\w{5000}", "").test("abc");"#,
-            &MockBridge,
-        );
-        assert_eq!(too_big.status, "error", "expected regex size limit error");
-        assert!(
-            too_big.error.as_deref().unwrap_or("").contains("limit"),
-            "{:?}",
-            too_big.error
-        );
-    }
-
-    #[test]
-    fn ptc_charges_steps_in_array_join_concat_flat_sort() {
-        let res = execute_ptc_program(
-            r#"
-            const a = Array.from("a".repeat(2000));
-            const b = a.concat(a);
-            const c = [a, a].flat();
-            const d = a.join(",");
-            const e = a.sort();
-            return [b.length, c.length, d.length, e.length];
-            "#,
-            &MockBridge,
-        );
-        assert_eq!(res.status, "ok", "{:?}", res.error);
-        assert_eq!(res.value, json!([4000, 4000, 3999, 2000]));
-        assert!(res.stats.steps > 10_000, "steps={}", res.stats.steps);
-    }
-
-    #[test]
-    fn ptc_catches_panicking_child_thread_in_promise_all() {
-        let bridge = SizedAndPanicBridge {
-            payload_bytes: 0,
-            chunk_bytes: 0,
-        };
-
-        let call_res = execute_ptc_program(
-            r#"
-            const [a, b] = await Promise.all([
-                tools.call("ok_tool", {}),
-                tools.call("boom", {})
-            ]);
-            return [a.status, b.status, b.is_error, b.name];
-            "#,
-            &bridge,
-        );
-        assert_eq!(call_res.status, "ok", "{:?}", call_res.error);
-        assert_eq!(call_res.value, json!(["ok", "error", true, "boom"]));
-
-        let invoke_res = execute_ptc_program(
-            r#"
-            return await Promise.all([
-                tools.invoke("ok_tool", {}),
-                tools.invoke("boom", {})
-            ]);
-            "#,
-            &bridge,
-        );
-        assert_eq!(invoke_res.status, "error");
-        assert!(
-            invoke_res
-                .error
-                .as_deref()
-                .unwrap_or("")
-                .contains("Child tool 'boom' failed"),
-            "{:?}",
-            invoke_res.error
-        );
-    }
-
-    #[test]
-    fn ptc_standard_string_date_console_and_bigint_serialization() {
-        let res = execute_ptc_program(
-            r#"
-            console.log("debug", 1, { ok: true });
-            console.warn("warn");
-            console.error("err");
-            const s = "ab-cd-ab";
-            const ts = Date.now();
-            const bigI64 = 9007199254740993n;
-            const bigU64 = 18446744073709551615n;
-            const huge = 170141183460469231731687303715884105727n;
-            const serialized = JSON.stringify({ id: bigI64, u: bigU64, huge });
-            return {
-                lastIdxAll: s.lastIndexOf("ab"),
-                lastIdxBound: s.lastIndexOf("ab", 4),
-                lastIdxMiss: s.lastIndexOf("zz"),
-                lastIdxEmpty: s.lastIndexOf("", 3),
-                padS: "7".padStart(4, "0"),
-                padSDefault: "x".padStart(3),
-                padE: "7".padEnd(4, "._"),
-                charAt0: "héllo".charAt(1),
-                charAtOob: "hi".charAt(9),
-                atNeg: "héllo".at(-1),
-                atPos: "héllo".at(1),
-                atOob: "hi".at(-9) === undefined,
-                cmpLt: "apple".localeCompare("banana"),
-                cmpEq: "same".localeCompare("same"),
-                cmpGt: "zeta".localeCompare("alpha"),
-                searchRe: "foo-42-bar".search(/\d+/),
-                searchStr: "foo-42-bar".search("42"),
-                searchMiss: "foo".search(/\d+/),
-                nowPositive: ts > 1700000000000,
-                bigI64,
-                bigU64,
-                huge,
-                serialized,
-            };
-            "#,
-            &MockBridge,
-        );
-        assert_eq!(res.status, "ok", "{:?}", res.error);
-        assert_eq!(res.value["lastIdxAll"], 6);
-        assert_eq!(res.value["lastIdxBound"], 0);
-        assert_eq!(res.value["lastIdxMiss"], -1);
-        assert_eq!(res.value["lastIdxEmpty"], 3);
-        assert_eq!(res.value["padS"], "0007");
-        assert_eq!(res.value["padSDefault"], "  x");
-        assert_eq!(res.value["padE"], "7._.");
-        assert_eq!(res.value["charAt0"], "é");
-        assert_eq!(res.value["charAtOob"], "");
-        assert_eq!(res.value["atNeg"], "o");
-        assert_eq!(res.value["atPos"], "é");
-        assert_eq!(res.value["atOob"], true);
-        assert_eq!(res.value["cmpLt"], -1);
-        assert_eq!(res.value["cmpEq"], 0);
-        assert_eq!(res.value["cmpGt"], 1);
-        assert_eq!(res.value["searchRe"], 4);
-        assert_eq!(res.value["searchStr"], 4);
-        assert_eq!(res.value["searchMiss"], -1);
-        assert_eq!(res.value["nowPositive"], true);
-        assert_eq!(res.value["bigI64"], json!(9_007_199_254_740_993_i64));
-        assert_eq!(res.value["bigU64"], json!(u64::MAX));
-        assert_eq!(
-            res.value["huge"],
-            json!("170141183460469231731687303715884105727")
-        );
-        assert!(res.value["serialized"]
-            .as_str()
-            .unwrap()
-            .contains("9007199254740993"));
-
-        // padStart/padEnd must still respect the VM byte ceiling.
-        let oom = execute_ptc_program(r#"return "a".padStart(5000000, "x");"#, &MockBridge);
-        assert_eq!(oom.status, "error");
-        assert!(
-            oom.error.as_deref().unwrap_or("").contains("RangeError"),
-            "{:?}",
-            oom.error
-        );
-    }
-
-    #[test]
-    fn ptc_js_modern_syntax_and_stdlib_edge_cases() {
-        let code = r#"
-            // 1. Template literal with quoted braces & nested template
-            const obj = {"a}b": "ok"};
-            const t1 = `${true ? "}" : "{"}-${obj["a}b"]}-${`nested ${1 + 2}`}`;
-
-            // 2. Rest parameters in function & arrow
-            function collect(head, ...tail) { return [head, tail]; }
-            const sumAll = (...nums) => nums.reduce((a, b) => a + b, 0);
-
-            // 3. String.substring clamping and swap (distinct from slice)
-            const sub1 = "abcdef".substring(4, 1);
-            const sub2 = "abcdef".substring(-3, 2);
-
-            // 4. String.split with regex, capture groups, and limit
-            const sp1 = "a12b34c".split(/\d+/);
-            const sp2 = "a12b34c".split(/\d+/, 2);
-            const sp3 = "a12b".split(/(\d+)/);
-
-            // 5. String.replace / replaceAll with callback
-            const rp1 = "foo 3 bar 7".replace(/\d+/g, (m, off) => String(Number(m) * 2) + "@" + off);
-            const rp2 = "ab-ab".replaceAll("ab", (m, off) => m.toUpperCase() + off);
-
-            // 6. Array.from(arrayLike, mapFn)
-            const af1 = Array.from({ length: 4 }, (_, i) => i * 10);
-            const af2 = Array.from("hi", (ch, i) => ch + i);
-
-            // 7. new Promise, Promise.resolve/reject, .then/.catch/.finally, allSettled/race/any
-            const p1 = await new Promise((resolve) => resolve(21))
-                .then(x => x * 2)
-                .finally(() => "ignored_return");
-            const pFinallyErr = await Promise.resolve("ok")
-                .finally(() => { throw "finally_ran"; })
-                .catch(e => e);
-            const p2 = await Promise.reject("boom").catch(e => "caught:" + e);
-            const settled = await Promise.allSettled([
-                Promise.resolve("ok"),
-                Promise.reject("bad"),
-                tools.call("echo_num", { n: 2 }),
-            ]);
-            const raced = await Promise.race([Promise.resolve("first"), Promise.resolve("second")]);
-            const anyOk = await Promise.any([Promise.reject("e1"), Promise.resolve("winner")]);
-
-            return {
-                t1,
-                restFn: collect(1, 2, 3),
-                restArrow: sumAll(1, 2, 3, 4),
-                sub1, sub2,
-                sp1, sp2, sp3,
-                rp1, rp2,
-                af1, af2,
-                p1, pFinallyErr, p2,
-                settledStatuses: settled.map(s => s.status),
-                settledVal0: settled[0].value,
-                settledReason1: settled[1].reason,
-                raced, anyOk,
-            };
-        "#;
-        let res = execute_ptc_program(code, &MockBridge);
-        assert_eq!(res.status, "ok", "{:?}", res.error);
-        assert_eq!(res.value["t1"], "}-ok-nested 3");
-        assert_eq!(res.value["restFn"], json!([1, [2, 3]]));
-        assert_eq!(res.value["restArrow"], json!(10));
-        assert_eq!(res.value["sub1"], "bcd");
-        assert_eq!(res.value["sub2"], "ab");
-        assert_eq!(res.value["sp1"], json!(["a", "b", "c"]));
-        assert_eq!(res.value["sp2"], json!(["a", "b"]));
-        assert_eq!(res.value["sp3"], json!(["a", "12", "b"]));
-        assert_eq!(res.value["rp1"], "foo 6@4 bar 14@10");
-        assert_eq!(res.value["rp2"], "AB0-AB3");
-        assert_eq!(res.value["af1"], json!([0, 10, 20, 30]));
-        assert_eq!(res.value["af2"], json!(["h0", "i1"]));
-        assert_eq!(res.value["p1"], json!(42));
-        assert_eq!(res.value["pFinallyErr"], "finally_ran");
-        assert_eq!(res.value["p2"], "caught:boom");
-        assert_eq!(
-            res.value["settledStatuses"],
-            json!(["fulfilled", "rejected", "fulfilled"])
-        );
-        assert_eq!(res.value["settledVal0"], "ok");
-        assert_eq!(res.value["settledReason1"], "bad");
-        assert_eq!(res.value["raced"], "first");
-        assert_eq!(res.value["anyOk"], "winner");
-    }
-
-    #[test]
-    fn ptc_supports_tagged_template_literals_and_string_raw() {
-        let code = r#"
-            const s = String.raw;
-            const w = "packages/tofu-research/src/research/writing_craft.rs";
-            const edits = [[
-                w,
-                'old',
-                s`    if !is_appendix_section_id(&sid) {\n        lint_reader_load(latex, &mut findings);\n    }`,
-            ]];
-            const directRaw = String.raw`line1\n\u{2014} ${2 + 3} \d+`;
-            const callRaw = String.raw({ raw: ['a\\nb', 'c'] }, 42);
-            const aliasCallRaw = s({ raw: ['x\\ty', 'z'] }, '!');
-            const tag = (parts, ...vals) =>
-                parts.map((p, i) => p.toUpperCase() + (i < vals.length ? `[${vals[i]}]` : '')).join('');
-            const tagged = tag`hello ${'world'}!`;
-            const plain = `cooked\n${1 + 2}`;
-            return {
-                editTarget: edits[0][2],
-                directRaw,
-                callRaw,
-                aliasCallRaw,
-                tagged,
-                plain,
-            };
-        "#;
-        let res = execute_ptc_program(code, &MockBridge);
-        assert_eq!(res.status, "ok", "{:?}", res.error);
-        assert_eq!(
-            res.value["editTarget"],
-            "    if !is_appendix_section_id(&sid) {\\n        lint_reader_load(latex, &mut findings);\\n    }"
-        );
-        assert_eq!(res.value["directRaw"], "line1\\n\\u{2014} 5 \\d+");
-        assert_eq!(res.value["callRaw"], "a\\nb42c");
-        assert_eq!(res.value["aliasCallRaw"], "x\\ty!z");
-        assert_eq!(res.value["tagged"], "HELLO [world]!");
-        assert_eq!(res.value["plain"], "cooked\n3");
-    }
-
-    #[test]
-    fn ptc_supports_es6_destructuring_rest_optional_call_bitwise_computed_keys_and_sequence() {
-        let code = r#"
-            // 1. Object & array rest destructuring + defaults + nesting + computed key
-            const dynKey = "extra";
-            const src = { a: 1, b: 2, [dynKey]: 9, nested: { x: 42 }, tail1: "t1", tail2: "t2" };
-            const { a, b: renamedB, missing = 7, [dynKey]: dynVal, nested: { x, y = 99 }, ...objRest } = src;
-            const [first, , third = 30, [innerA, ...innerRest], ...arrRest] = [10, 20, undefined, [1, 2, 3], 4, 5];
-            const arrowDestruct = ({ keep, ...others }) => ({ keep, restKeys: Object.keys(others) });
-
-            // 2. Optional calls `fn?.()`, `obj.method?.()`, `obj[k]?.()` with argument short-circuit
-            let sideEffects = 0;
-            const bump = () => (++sideEffects, 123);
-            const nilFn = null;
-            const undefFn = undefined;
-            const add1 = (n) => n + 1;
-            const holder = {
-                ok(v) { return v * 3; },
-                async asyncOk(v) { return v + 10; },
-                none: undefined,
-                [dynKey](v) { return v - 1; },
-            };
-            const opt1 = nilFn?.(bump());
-            const opt2 = undefFn?.(bump());
-            const opt3 = holder.missing?.(bump());
-            const opt4 = holder.none?.(bump());
-            const opt5 = holder[("no_such")]?.(bump());
-            const opt6 = add1?.(41);
-            const opt7 = holder.ok?.(7);
-            const opt8 = await holder.asyncOk?.(5);
-            const opt9 = holder[dynKey]?.(10);
-
-            // 3. Bitwise operators, precedence, 32-bit ToInt32/ToUint32, compound & logical assigns
-            let mask = 0b0 || (1 << 0);
-            mask |= 1 << 3;
-            mask &= 0xff;
-            mask ^= 1 << 1;
-            const shifted = (-1 >>> 0);
-            const signedShift = (-16 >> 2);
-            const bitNot = (~0);
-            const floorBit = (3.9 | 0);
-            let rem = 17;
-            rem %= 5;
-            let lazyVal = null;
-            lazyVal ??= 55;
-            lazyVal ??= bump();
-            let orVal = 0;
-            orVal ||= 88;
-            orVal ||= bump();
-            let andVal = 1;
-            andVal &&= 99;
-            let zeroAnd = 0;
-            zeroAnd &&= bump();
-
-            // 4. Sequence (comma) expressions & prefix ++/--
-            const counts = ["a", "b", "a", "c", "a"].reduce((acc, ch) => (acc[ch] = (acc[ch] || 0) + 1, acc), {});
-            let p = 5;
-            const preInc = ++p;
-            const preDec = --p;
-            let loopSum = 0;
-            for (let i = 0, j = 3; i < j; i++, j--) {
-                loopSum += i * 10 + j;
-            }
-
-            return {
-                a, renamedB, missing, dynVal, x, y, objRest,
-                first, third, innerA, innerRest, arrRest,
-                arrowOut: arrowDestruct({ keep: "k", u: 1, v: 2 }),
-                optNil: opt1 === undefined && opt2 === undefined && opt3 === undefined && opt4 === undefined && opt5 === undefined,
-                sideEffects,
-                opt6, opt7, opt8, opt9,
-                mask, shifted, signedShift, bitNot, floorBit, rem,
-                lazyVal, orVal, andVal, zeroAnd,
-                counts, preInc, preDec, p, loopSum,
-            };
-        "#;
-        let res = execute_ptc_program(code, &MockBridge);
-        assert_eq!(res.status, "ok", "{:?}", res.error);
-        assert_eq!(res.value["a"], json!(1));
-        assert_eq!(res.value["renamedB"], json!(2));
-        assert_eq!(res.value["missing"], json!(7));
-        assert_eq!(res.value["dynVal"], json!(9));
-        assert_eq!(res.value["x"], json!(42));
-        assert_eq!(res.value["y"], json!(99));
-        assert_eq!(res.value["objRest"], json!({"tail1": "t1", "tail2": "t2"}));
-        assert_eq!(res.value["first"], json!(10));
-        assert_eq!(res.value["third"], json!(30));
-        assert_eq!(res.value["innerA"], json!(1));
-        assert_eq!(res.value["innerRest"], json!([2, 3]));
-        assert_eq!(res.value["arrRest"], json!([4, 5]));
-        assert_eq!(
-            res.value["arrowOut"],
-            json!({"keep": "k", "restKeys": ["u", "v"]})
-        );
-        assert_eq!(res.value["optNil"], json!(true));
-        assert_eq!(
-            res.value["sideEffects"],
-            json!(0),
-            "short-circuited optional calls and logical assigns must not evaluate RHS/args"
-        );
-        assert_eq!(res.value["opt6"], json!(42));
-        assert_eq!(res.value["opt7"], json!(21));
-        assert_eq!(res.value["opt8"], json!(15));
-        assert_eq!(res.value["opt9"], json!(9));
-        assert_eq!(res.value["mask"], json!(1 | 8 | 2));
-        assert_eq!(res.value["shifted"], json!(4_294_967_295u64));
-        assert_eq!(res.value["signedShift"], json!(-4));
-        assert_eq!(res.value["bitNot"], json!(-1));
-        assert_eq!(res.value["floorBit"], json!(3));
-        assert_eq!(res.value["rem"], json!(2));
-        assert_eq!(res.value["lazyVal"], json!(55));
-        assert_eq!(res.value["orVal"], json!(88));
-        assert_eq!(res.value["andVal"], json!(99));
-        assert_eq!(res.value["zeroAnd"], json!(0));
-        assert_eq!(res.value["counts"], json!({"a": 3, "b": 1, "c": 1}));
-        assert_eq!(res.value["preInc"], json!(6));
-        assert_eq!(res.value["preDec"], json!(5));
-        assert_eq!(res.value["p"], json!(5));
-        assert_eq!(res.value["loopSum"], json!(15));
     }
 }

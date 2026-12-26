@@ -391,28 +391,74 @@ pub struct NodeManifest {
     pub policy: Option<DiscoveryPolicy>,
 }
 
-/// Patterns that indicate raw credential material leaked into a manifest.
-const SECRET_PATTERNS: &[&str] = &[
-    "sk-",
-    "sk-ant-",
-    "ghp_",
-    "gho_",
-    "github_pat_",
-    "AIza",
+/// Token-prefixed provider secret markers that require a left token boundary
+/// (so benign hostnames/paths like `disk-01`, `task-runner`, `desk-mac`,
+/// `flask-app`, or `kiosk-1` do not false-positive on `sk-`).
+const TOKEN_BOUNDED_SECRET_PREFIXES: &[&str] =
+    &["sk-ant-", "sk-", "ghp_", "gho_", "github_pat_", "AIza"];
+
+/// Case-sensitive PEM private-key header markers.
+const PEM_SECRET_PATTERNS: &[&str] = &[
     "BEGIN PRIVATE KEY",
     "BEGIN RSA PRIVATE KEY",
     "BEGIN OPENSSH PRIVATE KEY",
-    "Bearer ",
-    "api_key=",
-    "apikey=",
-    "password=",
-    "secret=",
+    "BEGIN EC PRIVATE KEY",
 ];
 
+/// Case-insensitive credential assignment/header markers requiring a left token boundary.
+const CASE_INSENSITIVE_SECRET_MARKERS: &[(&str, &str)] = &[
+    ("bearer ", "Bearer "),
+    ("api_key=", "api_key="),
+    ("apikey=", "apikey="),
+    ("password=", "password="),
+    ("secret=", "secret="),
+];
+
+fn has_left_token_boundary(bytes: &[u8], start: usize) -> bool {
+    if start == 0 {
+        return true;
+    }
+    let prev = bytes[start - 1];
+    !(prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-')
+}
+
+fn contains_token_bounded(text: &str, needle: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (pos, _) in text.match_indices(needle) {
+        if has_left_token_boundary(bytes, pos) {
+            // For `sk-`, require at least one alphanumeric character immediately after the prefix
+            // so lone punctuation/flags like `"sk-"` don't false-positive while all real keys do.
+            if needle == "sk-" {
+                let after = pos + needle.len();
+                if bytes.get(after).is_some_and(u8::is_ascii_alphanumeric) {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn contains_secret_material(text: &str) -> Option<&'static str> {
-    for pattern in SECRET_PATTERNS {
+    for pattern in PEM_SECRET_PATTERNS {
         if text.contains(pattern) {
             return Some(pattern);
+        }
+    }
+    for pattern in TOKEN_BOUNDED_SECRET_PREFIXES {
+        if contains_token_bounded(text, pattern) {
+            return Some(pattern);
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    for &(needle, label) in CASE_INSENSITIVE_SECRET_MARKERS {
+        for (pos, _) in lower.match_indices(needle) {
+            if has_left_token_boundary(lower_bytes, pos) {
+                return Some(label);
+            }
         }
     }
     // Check URL userinfo `://user:pass@` across EVERY URL occurrence, bounding
@@ -853,6 +899,40 @@ mod tests {
 
         let query_email = "https://host:8443/path?email=a@b.com";
         assert_eq!(contains_secret_material(query_email), None);
+
+        // Benign hostnames/paths containing `sk-` substrings must NOT brick discovery.
+        for benign in [
+            r#"{"node":{"name":"disk-01"},"path":"/srv/task-runner/desk-mac"}"#,
+            r#"{"service":"flask-api","host":"kiosk-1.local","note":"risk-free"}"#,
+        ] {
+            assert_eq!(
+                contains_secret_material(benign),
+                None,
+                "false positive on benign manifest text: {benign}"
+            );
+        }
+
+        // Real credentials and case-insensitive markers MUST still be caught.
+        assert_eq!(
+            contains_secret_material(r#"{"token":"sk-live-secret-12345"}"#),
+            Some("sk-")
+        );
+        assert_eq!(
+            contains_secret_material(r#"{"token":"sk-ant-api03-abcdef"}"#),
+            Some("sk-ant-")
+        );
+        assert_eq!(
+            contains_secret_material(r#"{"auth":"bearer eyJhbGciOi"}"#),
+            Some("Bearer ")
+        );
+        assert_eq!(
+            contains_secret_material(r#"{"url":"https://x.test?API_KEY=abc"}"#),
+            Some("api_key=")
+        );
+        assert_eq!(
+            contains_secret_material(r#"{"cfg":"PASSWORD=hunter2"}"#),
+            Some("password=")
+        );
     }
 
     #[test]

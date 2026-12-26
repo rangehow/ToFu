@@ -29,7 +29,8 @@ use tofu_paper::build_runner::toolchain::subprocess_output_max_bytes;
 use super::domain_cli::DEFAULT_DOMAIN_CLI_TIMEOUT;
 use super::fs_ops::{
     atomic_write_file, atomic_write_file_before_publish, atomic_write_file_with_mode,
-    resolve_confined_path, workspace_relative_display, FileEditMutex,
+    resolve_confined_parent_and_leaf, resolve_confined_path, workspace_relative_display,
+    FileEditMutex,
 };
 use super::paper_studio::run_bounded_subprocess;
 
@@ -879,7 +880,7 @@ fn normalize_filter_paths(
         let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
             return Err("paths entries must be non-empty strings".to_owned());
         };
-        let resolved = resolve_confined_path(workspace, raw)?;
+        let resolved = resolve_confined_parent_and_leaf(workspace, raw)?;
         let rel = workspace_relative_display(canonical_ws, &resolved);
         if path_touches_dot_git(&rel) {
             return Err(format!("refusing to operate on .git path {raw:?}"));
@@ -1446,7 +1447,7 @@ pub fn tool_workspace_rewind_with_touched(
                 Vec::new(),
             );
         }
-        let resolved = match resolve_confined_path(workspace, &rel) {
+        let resolved = match resolve_confined_parent_and_leaf(workspace, &rel) {
             Ok(p) => p,
             Err(err) => {
                 return (
@@ -1467,7 +1468,7 @@ pub fn tool_workspace_rewind_with_touched(
                 Vec::new(),
             );
         }
-        let resolved = match resolve_confined_path(workspace, &rel) {
+        let resolved = match resolve_confined_parent_and_leaf(workspace, &rel) {
             Ok(p) => p,
             Err(err) => {
                 return (
@@ -1511,7 +1512,9 @@ pub fn tool_workspace_rewind_with_touched(
         staged_blobs.push((rel, resolved, entry, bytes));
     }
 
-    // Snapshot preimages of all paths to be removed or restored for rollback on partial failure.
+    // Snapshot and execute removals FIRST (with empty-parent pruning) BEFORE
+    // snapshotting `staged_blobs` targets so file-to-directory and
+    // directory-to-file replacements clear path conflicts cleanly.
     let mut preimages: HashMap<PathBuf, DiskPreimage> = HashMap::new();
     for (_, path) in &resolved_remove {
         if !preimages.contains_key(path) {
@@ -1523,18 +1526,7 @@ pub fn tool_workspace_rewind_with_touched(
             }
         }
     }
-    for (_, path, _, _) in &staged_blobs {
-        if !preimages.contains_key(path) {
-            match snapshot_disk_preimage(path) {
-                Ok(pre) => {
-                    preimages.insert(path.clone(), pre);
-                }
-                Err(err) => return (format!("Error preparing rewind: {err}"), true, Vec::new()),
-            }
-        }
-    }
 
-    // Apply removals FIRST (clears path conflicts if a file became a dir or vice versa), then restores.
     let mut applied_paths: Vec<PathBuf> =
         Vec::with_capacity(resolved_remove.len() + staged_blobs.len());
     let mut removed_rels: Vec<String> = Vec::with_capacity(resolved_remove.len());
@@ -1565,6 +1557,24 @@ pub fn tool_workspace_rewind_with_touched(
         applied_paths.push(path.clone());
         removed_rels.push(rel.clone());
         touched.push((rel.clone(), path.clone()));
+    }
+
+    for (_, path, _, _) in &staged_blobs {
+        if !preimages.contains_key(path) {
+            match snapshot_disk_preimage(path) {
+                Ok(pre) => {
+                    preimages.insert(path.clone(), pre);
+                }
+                Err(err) => {
+                    rollback(&applied_paths, &preimages);
+                    return (
+                        format!("Error preparing rewind: {err} (rolled back)"),
+                        true,
+                        Vec::new(),
+                    );
+                }
+            }
+        }
     }
 
     // Only independent regular files can overlap their durable writes. Path
@@ -1966,7 +1976,7 @@ impl ShadowGitCheckpointService {
                 workspace.display()
             )
         })?;
-        let resolved = resolve_confined_path(workspace, trimmed)?;
+        let resolved = resolve_confined_parent_and_leaf(workspace, trimmed)?;
         let rel = workspace_relative_display(&canonical_ws, &resolved);
         if rel.is_empty() || rel == "." || path_touches_dot_git(&rel) {
             return Err(format!("refusing to revert protected path {trimmed:?}"));
@@ -3398,72 +3408,8 @@ mod tests {
         assert_eq!(seal_tree, first_tree);
         assert!(fs::symlink_metadata(&seal).unwrap().file_type().is_file());
     }
-
-    #[test]
-    fn w30_shadow_git_bounded_rejects_oversize_and_timeout_while_normal_succeeds() {
-        let ws = tempfile::tempdir().unwrap();
-        let store = tempfile::tempdir().unwrap();
-        let scratch = tempfile::tempdir().unwrap();
-        fs::write(ws.path().join("a.txt"), "hello\n").unwrap();
-        let git_dir = ensure_shadow_repo(ws.path(), store.path()).unwrap();
-        let empty = scratch.path().join("empty");
-
-        // Oversized metadata file is rejected before reading.
-        let big = scratch.path().join("big-config");
-        let big_file = fs::File::create(&big).unwrap();
-        big_file.set_len((MAX_FRAME_BODY_BYTES as u64) + 1).unwrap();
-        let err = read_regular_file_bounded(&big, "shadow git config")
-            .expect_err("oversized metadata file must fail");
-        assert!(err.contains("exceeds maximum size"), "{err}");
-
-        // Normal `staging_inputs` and bounded `write-tree` succeed.
-        assert!(staging_inputs(&git_dir, ws.path(), &empty).is_some());
-        let idx = scratch.path().join("idx");
-        run_shadow_git(
-            &git_dir,
-            Some(ws.path()),
-            Some(&idx),
-            &["add", "-A", "--", "."],
-        )
-        .unwrap();
-        let tree_out =
-            run_shadow_git_bounded(&git_dir, Some(ws.path()), Some(&idx), &["write-tree"]).unwrap();
-        let oid = String::from_utf8_lossy(&tree_out).trim().to_owned();
-        assert_eq!(oid.len(), 40, "unexpected tree oid: {oid}");
-
-        // Bounded metadata helper rejects oversized stdout.
-        let err = shadow_git_input_with_limits(
-            &git_dir,
-            Some(ws.path()),
-            Some(&idx),
-            &["write-tree"],
-            None,
-            Duration::from_secs(10),
-            8,
-        )
-        .expect_err("oversized stdout must be rejected");
-        assert!(err.contains("exceeded"), "unexpected error: {err}");
-
-        // Bounded metadata helper rejects hung subprocess on timeout.
-        #[cfg(unix)]
-        {
-            let started = std::time::Instant::now();
-            let err = shadow_git_input_with_limits(
-                &git_dir,
-                None,
-                None,
-                &["-c", "alias.slow=!sleep 10", "slow"],
-                None,
-                Duration::from_millis(120),
-                4096,
-            )
-            .expect_err("timed-out git subprocess must be rejected");
-            assert!(err.contains("timed out"), "unexpected error: {err}");
-            assert!(
-                started.elapsed() < Duration::from_secs(8),
-                "timeout took too long: {:?}",
-                started.elapsed()
-            );
-        }
-    }
 }
+
+#[cfg(test)]
+#[path = "checkpoint_git_w3a_tests.rs"]
+mod w3a_tests;

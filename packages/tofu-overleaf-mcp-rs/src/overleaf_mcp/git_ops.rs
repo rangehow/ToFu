@@ -2,22 +2,19 @@
 //! GitOperations argument/budget/result validation, workspace usage, request writing, resource budgeting, and push argv.
 
 use crate::error::{RpcError, RpcResult};
-use crate::overleaf_mcp::contract::{file_limit, file_receipts_schema, paper_limit, write_err};
+use crate::overleaf_mcp::contract::{file_limit, file_receipts_schema, write_err};
 use crate::overleaf_mcp::json_schema::{
     as_schema_f64, as_strict_i64, as_strict_u64, validate_schema,
 };
-use regex::Regex;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 const MIB: i128 = 1024 * 1024;
 
-fn project_id_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[0-9a-f]{24}$").expect("valid project id regex"))
+fn is_valid_project_id(id: &str) -> bool {
+    id.len() == 24 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 pub fn file_receipt_definition(name: &str) -> RpcResult<Value> {
@@ -127,7 +124,7 @@ pub fn git_ops_validate_arguments(payload: &Value) -> RpcResult<Value> {
         return Err(write_err("git_arguments_invalid"));
     }
     let project = obj.get("project_id").and_then(Value::as_str);
-    if !project.is_some_and(|p| project_id_re().is_match(p)) {
+    if !project.is_some_and(is_valid_project_id) {
         return Err(write_err("write_project_invalid"));
     }
     let control_field = file_receipts_schema()["x-mcp-write-protocol"]["control_field"]
@@ -251,111 +248,19 @@ fn parse_env_mib(val: &Value) -> RpcResult<i128> {
     Err(RpcError::value_error("git_budget_invalid"))
 }
 
-fn read_cgroup_file(path: &Path, limit: u64) -> std::io::Result<String> {
-    let file = crate::open_regular_file(path)?;
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidData,
-            "cgroup file exceeds probe limit",
-        ));
-    }
-    String::from_utf8(bytes).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))
-}
-
-fn read_optional_cgroup_file(path: &Path, limit: u64) -> Result<Option<String>, ()> {
-    match read_cgroup_file(path, limit) {
-        Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(()),
-    }
-}
-
+/// Compute the fixed, hardware-independent Overleaf git worker budget.
+///
+/// Per Standing Principle 3 (hardware never limits work), host memory, CPU
+/// affinity, cgroup quotas, and free disk space never size, cap, or shrink
+/// worker budgets. Only explicit schema-bounded overrides (`env_memory_mib`
+/// and `env_workspace_mib`) adjust the fixed defaults within contract limits.
 pub fn git_compute_budget(payload: &Value) -> RpcResult<Value> {
     let max_mem = i128::from(file_limit("overleaf_git_memory_bytes"));
     let max_ws = i128::from(file_limit("overleaf_git_workspace_bytes"));
 
-    let probe_ok = payload
-        .get("probe_ok")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let mut capacity: i128 = 0;
-    let mut available: i128 = 0;
-    let mut cpu: i128 = 1;
-
-    if probe_ok {
-        let raw_total = payload
-            .get("memory_total")
-            .and_then(as_strict_i64)
-            .unwrap_or(0);
-        let raw_avail = payload
-            .get("memory_available")
-            .and_then(as_strict_i64)
-            .unwrap_or(0);
-        let raw_cpu = payload
-            .get("cpu_affinity_count")
-            .and_then(as_strict_i64)
-            .unwrap_or(1);
-        capacity = i128::from(raw_total);
-        available = i128::from(raw_avail);
-        cpu = i128::from(raw_cpu).max(1);
-
-        let cgroup_root = payload
-            .get("cgroup_root")
-            .and_then(Value::as_str)
-            .unwrap_or("/sys/fs/cgroup");
-        let cgroup = Path::new(cgroup_root);
-        let probe_limit = paper_limit("toolchain_probe_bytes");
-        let cgroup_result: Result<(), ()> = (|| {
-            if let Some(text) = read_optional_cgroup_file(&cgroup.join("memory.max"), probe_limit)?
-            {
-                let maximum = text.trim();
-                if maximum != "max" {
-                    let max_num = maximum.parse::<i128>().map_err(|_| ())?;
-                    let cur_text = read_cgroup_file(&cgroup.join("memory.current"), probe_limit)
-                        .map_err(|_| ())?;
-                    let cur_num = cur_text.trim().parse::<i128>().map_err(|_| ())?;
-                    capacity = capacity.min(max_num);
-                    available = available.min(max_num.saturating_sub(cur_num).max(0));
-                }
-            }
-            if let Some(text) = read_optional_cgroup_file(&cgroup.join("cpu.max"), probe_limit)? {
-                let mut parts = text.split_whitespace();
-                let quota = parts.next().ok_or(())?;
-                let period = parts.next().ok_or(())?;
-                if parts.next().is_some() {
-                    return Err(());
-                }
-                if quota != "max" {
-                    let q = quota.parse::<f64>().map_err(|_| ())?;
-                    let p = period.parse::<f64>().map_err(|_| ())?;
-                    if !q.is_finite() || !p.is_finite() || q < 0.0 || p <= 0.0 {
-                        return Err(());
-                    }
-                    let ratio = q / p;
-                    if !ratio.is_finite() {
-                        return Err(());
-                    }
-                    let capped = ratio.ceil().clamp(1.0, i64::MAX as f64) as i128;
-                    cpu = cpu.min(capped.max(1));
-                }
-            }
-            Ok(())
-        })();
-        if cgroup_result.is_err() {
-            capacity = 0;
-            available = 0;
-            cpu = 1;
-        }
-    }
-
-    let disk_free = payload.get("disk_free").and_then(as_strict_i64);
     let mut memory: i128 = 256 * MIB;
-    let mut disk: i128 = match disk_free {
-        Some(free) => max_ws.min(i128::from(free) / 64),
-        None => 64 * MIB,
-    };
+    let mut disk: i128 = 64 * MIB;
+    let cpu: i128 = 1;
 
     if let Some(val) = payload.get("env_memory_mib").filter(|v| !v.is_null()) {
         let parsed = parse_env_mib(val)?;
@@ -377,9 +282,9 @@ pub fn git_compute_budget(payload: &Value) -> RpcResult<Value> {
         "memory_bytes": to_i64(memory),
         "workspace_bytes": to_i64(disk),
         "cpu_count": to_i64(cpu),
-        "memory_capacity": to_i64(capacity),
-        "memory_available": to_i64(available),
-        "disk_free": disk_free.unwrap_or(-1)
+        "memory_capacity": 0,
+        "memory_available": 0,
+        "disk_free": -1
     }))
 }
 
@@ -698,129 +603,42 @@ mod tests {
         });
         assert!(fifo_read.is_err());
 
-        // Cgroup reader accepts valid regular files up to toolchain_probe_bytes (4096 B).
-        let probe_limit =
-            crate::overleaf_mcp::contract::paper_limit("toolchain_probe_bytes") as usize;
-        assert_eq!(probe_limit, 4096);
-        let probe_payload = |cg: &Path| {
-            json!({
+        // Principle 3: git_compute_budget must never probe cgroups or size/shrink
+        // budgets from host CPU, memory, or disk headroom (even when cgroup_root
+        // holds FIFOs or tiny quotas/disk_free values).
+        let cg_fifo = dir.0.join("cg-fifo");
+        fs::create_dir(&cg_fifo).unwrap();
+        crate::tests::make_fifo(&cg_fifo.join("memory.max"));
+        crate::tests::make_fifo(&cg_fifo.join("cpu.max"));
+        let cg_fifo_str = cg_fifo.to_string_lossy().into_owned();
+        let out = crate::tests::run_nonblocking("git_compute_budget ignores cgroup", move || {
+            git_compute_budget(&json!({
                 "probe_ok": true,
                 "memory_total": 1_073_741_824_i64,
                 "memory_available": 1_073_741_824_i64,
-                "cpu_affinity_count": 8,
-                "cgroup_root": cg.to_string_lossy()
-            })
-        };
-        let assert_cgroup_rejected = |label: &str, cg: &Path| {
-            let payload = probe_payload(cg);
-            let out =
-                crate::tests::run_nonblocking(label, move || git_compute_budget(&payload)).unwrap();
-            assert_eq!(out["memory_capacity"], 0, "{label}");
-            assert_eq!(out["memory_available"], 0, "{label}");
-            assert_eq!(out["cpu_count"], 1, "{label}");
-        };
-
-        let cg_valid = dir.0.join("cg-valid");
-        fs::create_dir(&cg_valid).unwrap();
-        fs::write(cg_valid.join("memory.max"), "536870912\n").unwrap();
-        fs::write(cg_valid.join("memory.current"), "134217728\n").unwrap();
-        fs::write(cg_valid.join("cpu.max"), "200000 100000\n").unwrap();
-        let valid = git_compute_budget(&probe_payload(&cg_valid)).unwrap();
-        assert_eq!(valid["memory_capacity"], 536_870_912);
-        assert_eq!(valid["memory_available"], 402_653_184);
-        assert_eq!(valid["cpu_count"], 2);
-
-        let cg_empty = dir.0.join("cg-empty");
-        fs::create_dir(&cg_empty).unwrap();
-        let empty = git_compute_budget(&probe_payload(&cg_empty)).unwrap();
-        assert_eq!(empty["memory_capacity"], 1_073_741_824);
-        assert_eq!(empty["memory_available"], 1_073_741_824);
-        assert_eq!(empty["cpu_count"], 8);
-
-        let cg_exact = dir.0.join("cg-exact");
-        fs::create_dir(&cg_exact).unwrap();
-        fs::write(
-            cg_exact.join("memory.max"),
-            format!("max{}", " ".repeat(probe_limit - 3)),
-        )
+                "cpu_affinity_count": 16,
+                "disk_free": 1024,
+                "cgroup_root": cg_fifo_str
+            }))
+        })
         .unwrap();
-        let exact = git_compute_budget(&probe_payload(&cg_exact)).unwrap();
-        assert_eq!(exact["memory_capacity"], 1_073_741_824);
-        assert_eq!(exact["cpu_count"], 8);
+        assert_eq!(out["memory_bytes"], 256 * 1024 * 1024);
+        assert_eq!(out["workspace_bytes"], 64 * 1024 * 1024);
+        assert_eq!(out["cpu_count"], 1);
+        assert_eq!(out["memory_capacity"], 0);
+        assert_eq!(out["memory_available"], 0);
+        assert_eq!(out["disk_free"], -1);
 
-        // Symlinks, FIFOs, and > toolchain_probe_bytes are rejected for memory.max, memory.current, cpu.max.
-        let cg_sym_mem = dir.0.join("cg-sym-mem");
-        fs::create_dir(&cg_sym_mem).unwrap();
-        symlink(cg_valid.join("memory.max"), cg_sym_mem.join("memory.max")).unwrap();
-        fs::write(cg_sym_mem.join("memory.current"), "0\n").unwrap();
-        assert_cgroup_rejected("memory.max symlink", &cg_sym_mem);
-
-        let cg_dangling_mem = dir.0.join("cg-dangling-mem");
-        fs::create_dir(&cg_dangling_mem).unwrap();
-        symlink(
-            dir.0.join("no-such-file"),
-            cg_dangling_mem.join("memory.max"),
-        )
+        // Explicit schema-bounded overrides still work without hardware probing.
+        let overridden = git_compute_budget(&json!({
+            "probe_ok": true,
+            "disk_free": 1024,
+            "env_memory_mib": 384,
+            "env_workspace_mib": 128
+        }))
         .unwrap();
-        assert_cgroup_rejected("memory.max dangling symlink", &cg_dangling_mem);
-
-        let cg_fifo_mem = dir.0.join("cg-fifo-mem");
-        fs::create_dir(&cg_fifo_mem).unwrap();
-        crate::tests::make_fifo(&cg_fifo_mem.join("memory.max"));
-        assert_cgroup_rejected("memory.max fifo", &cg_fifo_mem);
-
-        let cg_sym_cur = dir.0.join("cg-sym-cur");
-        fs::create_dir(&cg_sym_cur).unwrap();
-        fs::write(cg_sym_cur.join("memory.max"), "536870912\n").unwrap();
-        symlink(
-            cg_valid.join("memory.current"),
-            cg_sym_cur.join("memory.current"),
-        )
-        .unwrap();
-        assert_cgroup_rejected("memory.current symlink", &cg_sym_cur);
-
-        let cg_fifo_cur = dir.0.join("cg-fifo-cur");
-        fs::create_dir(&cg_fifo_cur).unwrap();
-        fs::write(cg_fifo_cur.join("memory.max"), "536870912\n").unwrap();
-        crate::tests::make_fifo(&cg_fifo_cur.join("memory.current"));
-        assert_cgroup_rejected("memory.current fifo", &cg_fifo_cur);
-
-        let cg_sym_cpu = dir.0.join("cg-sym-cpu");
-        fs::create_dir(&cg_sym_cpu).unwrap();
-        symlink(cg_valid.join("cpu.max"), cg_sym_cpu.join("cpu.max")).unwrap();
-        assert_cgroup_rejected("cpu.max symlink", &cg_sym_cpu);
-
-        let cg_fifo_cpu = dir.0.join("cg-fifo-cpu");
-        fs::create_dir(&cg_fifo_cpu).unwrap();
-        crate::tests::make_fifo(&cg_fifo_cpu.join("cpu.max"));
-        assert_cgroup_rejected("cpu.max fifo", &cg_fifo_cpu);
-
-        let cg_big_mem = dir.0.join("cg-big-mem");
-        fs::create_dir(&cg_big_mem).unwrap();
-        fs::write(
-            cg_big_mem.join("memory.max"),
-            format!("max{}", " ".repeat(probe_limit - 2)),
-        )
-        .unwrap();
-        assert_cgroup_rejected("memory.max oversized", &cg_big_mem);
-
-        let cg_big_cur = dir.0.join("cg-big-cur");
-        fs::create_dir(&cg_big_cur).unwrap();
-        fs::write(cg_big_cur.join("memory.max"), "536870912\n").unwrap();
-        fs::write(
-            cg_big_cur.join("memory.current"),
-            format!("0{}", " ".repeat(probe_limit)),
-        )
-        .unwrap();
-        assert_cgroup_rejected("memory.current oversized", &cg_big_cur);
-
-        let cg_big_cpu = dir.0.join("cg-big-cpu");
-        fs::create_dir(&cg_big_cpu).unwrap();
-        fs::write(
-            cg_big_cpu.join("cpu.max"),
-            format!("max 100000{}", " ".repeat(probe_limit - 9)),
-        )
-        .unwrap();
-        assert_cgroup_rejected("cpu.max oversized", &cg_big_cpu);
+        assert_eq!(overridden["memory_bytes"], 384 * 1024 * 1024);
+        assert_eq!(overridden["workspace_bytes"], 128 * 1024 * 1024);
+        assert_eq!(overridden["cpu_count"], 1);
     }
 }

@@ -437,3 +437,69 @@ fn large_inventory_1000_nodes_5000_resources_10000_grants_parity_and_speed() {
         "indexed placement on 1k nodes / 5k resources / 10k grants took {elapsed:?}"
     );
 }
+
+#[test]
+fn offline_and_unknown_resources_are_hard_rejected_in_placement() {
+    for bad_health in [Health::Offline, Health::Unknown] {
+        let mut inventory = fixture_inventory();
+        for node in &mut inventory.nodes {
+            for res in &mut node.resources {
+                if res.id.as_str() == "backend" {
+                    res.health = bad_health;
+                }
+            }
+        }
+        // `backend` is skipped because its resource health is not usable; shared healthy copy wins.
+        let decision = place(&inventory, &read_backend(), now()).unwrap();
+        assert_eq!(decision.resource_id.as_str(), "shared");
+
+        // When every candidate resource is Offline/Unknown, placement refuses with NO_CANDIDATE.
+        for node in &mut inventory.nodes {
+            for res in &mut node.resources {
+                if res.id.as_str() == "shared" {
+                    res.health = bad_health;
+                }
+            }
+        }
+        let err = place(&inventory, &read_backend(), now()).unwrap_err();
+        assert_eq!(err.code, codes::NO_CANDIDATE);
+    }
+}
+
+#[test]
+fn placement_rejects_write_and_execute_on_read_only_workspace_binding() {
+    let mut inventory = fixture_inventory();
+    let ws = inventory
+        .workspaces
+        .iter_mut()
+        .find(|w| w.id == workspace_id())
+        .unwrap();
+    let binding = ws
+        .bindings
+        .iter_mut()
+        .find(|b| b.alias == "backend")
+        .unwrap();
+    let res_id = binding.resource_id.clone();
+    binding.mode = crate::workspace::WorkspaceMode::ReadOnly;
+    for grant in &mut inventory.grants {
+        if grant.resource_id == res_id {
+            grant
+                .capabilities
+                .insert(capability(crate::capability::WORKSPACE_WRITE));
+            grant
+                .capabilities
+                .insert(capability(crate::capability::WORKSPACE_EXEC));
+        }
+    }
+    let mut write_req = read_backend();
+    write_req.operation = OperationKind::Write;
+    let err = place(&inventory, &write_req, now()).unwrap_err();
+    assert_eq!(err.code, codes::NO_CANDIDATE);
+    assert!(err.reasons.iter().any(|r| r.contains("read-only")));
+
+    let mut exec_req = read_backend();
+    exec_req.operation = OperationKind::Execute;
+    let err = place(&inventory, &exec_req, now()).unwrap_err();
+    assert_eq!(err.code, codes::NO_CANDIDATE);
+    assert!(err.reasons.iter().any(|r| r.contains("read-only")));
+}

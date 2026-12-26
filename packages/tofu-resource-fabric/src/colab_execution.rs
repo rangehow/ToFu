@@ -101,7 +101,10 @@ pub fn normalize_inputs(value: Value) -> Result<Vec<InputFile>, String> {
     let mut names = BTreeSet::new();
     for input in &mut inputs {
         input.normalize()?;
-        if !names.insert(input.name.as_ref().expect("normalized input").clone()) {
+        let Some(name) = input.name.as_ref() else {
+            return Err("Missing normalized Colab input name.".into());
+        };
+        if !names.insert(name.clone()) {
             return Err("Two inputs use the same Colab name.".into());
         }
     }
@@ -131,41 +134,105 @@ pub fn valid_run_id(id: &str) -> bool {
 }
 
 impl Run {
+    pub fn validate(&self) -> Result<(), String> {
+        if valid_run_id(&self.id) {
+            Ok(())
+        } else {
+            Err("Invalid Colab run ID.".into())
+        }
+    }
+
     pub fn session_id(&self) -> &str {
         // The provider's lowercase, DNS-label session IDs also namespace the task directory.
         &self.id
     }
 
-    pub fn execution_id(&self) -> String {
-        let mut raw = self.id.as_bytes()[5..].to_vec();
-        raw[12] = b'4';
-        let nibble = if raw[16].is_ascii_digit() {
-            raw[16] - b'0'
-        } else {
-            raw[16] - b'a' + 10
-        };
-        raw[16] = b"89ab"[(nibble & 3) as usize];
-        let hex = String::from_utf8(raw).expect("validated receipt ID");
-        format!(
-            "{}-{}-{}-{}-{}",
-            &hex[..8],
-            &hex[8..12],
-            &hex[12..16],
-            &hex[16..20],
-            &hex[20..]
-        )
+    pub fn try_execution_id(&self) -> Result<String, String> {
+        self.validate()?;
+        Ok(format_uuid_v4_from_hex(&self.id.as_bytes()[5..]))
     }
 
-    fn root_expression(&self) -> String {
-        root_expression(&self.id, self.shared_files).expect("validated receipt ID")
+    pub fn execution_id(&self) -> String {
+        if let Some(hex) = self
+            .id
+            .strip_prefix("crun-")
+            .filter(|_| valid_run_id(&self.id))
+        {
+            format_uuid_v4_from_hex(hex.as_bytes())
+        } else {
+            let fallback = tofu_bytes_util::sha256_hex(self.id.as_bytes());
+            format_uuid_v4_from_hex(&fallback.as_bytes()[..32])
+        }
+    }
+
+    fn try_root_expression(&self) -> Result<String, String> {
+        root_expression(&self.id, self.shared_files).ok_or_else(|| "Invalid Colab run ID.".into())
+    }
+
+    pub fn try_cell(&self, source: &str) -> Result<String, String> {
+        let root = self.try_root_expression()?;
+        let source = serde_json::to_string(source)
+            .map_err(|_| "Python source string could not be serialized.".to_owned())?;
+        Ok(render_cell_script(&root, &source))
     }
 
     pub fn cell(&self, source: &str) -> String {
-        // Separate payload escaping from remote Python. The user supplies Python
-        // for Colab; this wrapper only creates the directory and keeps its receipt.
-        let source = serde_json::to_string(source).expect("Python source string serializes");
-        format!(
-            r#"def _tofu_colab_run():
+        match self.try_cell(source) {
+            Ok(script) => script,
+            Err(message) => {
+                let msg = serde_json::to_string(&message)
+                    .unwrap_or_else(|_| "\"Invalid Colab run ID.\"".into());
+                format!("raise ValueError({msg})\n")
+            }
+        }
+    }
+
+    pub fn try_probe(&self) -> Result<String, String> {
+        let root = self.try_root_expression()?;
+        Ok(render_probe_script(&root))
+    }
+
+    pub fn probe(&self) -> String {
+        match self.try_probe() {
+            Ok(script) => script,
+            Err(message) => {
+                let msg = serde_json::to_string(&message)
+                    .unwrap_or_else(|_| "\"Invalid Colab run ID.\"".into());
+                format!("raise ValueError({msg})\n")
+            }
+        }
+    }
+}
+
+fn format_uuid_v4_from_hex(hex32: &[u8]) -> String {
+    let mut raw = [b'0'; 32];
+    let n = hex32.len().min(32);
+    raw[..n].copy_from_slice(&hex32[..n]);
+    raw[12] = b'4';
+    let nibble = if raw[16].is_ascii_digit() {
+        raw[16] - b'0'
+    } else if (b'a'..=b'f').contains(&raw[16]) {
+        raw[16] - b'a' + 10
+    } else if (b'A'..=b'F').contains(&raw[16]) {
+        raw[16] - b'A' + 10
+    } else {
+        0
+    };
+    raw[16] = b"89ab"[(nibble & 3) as usize];
+    let hex: String = raw.iter().map(|&b| b as char).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
+fn render_cell_script(root: &str, source: &str) -> String {
+    format!(
+        r#"def _tofu_colab_run():
     import os
     import pathlib
     root = {root}
@@ -197,14 +264,13 @@ impl Run {
     else:
         finish("succeeded")
 _tofu_colab_run()
-"#,
-            root = self.root_expression()
-        )
-    }
+"#
+    )
+}
 
-    pub fn probe(&self) -> String {
-        format!(
-            r#"def _tofu_colab_read_receipt():
+fn render_probe_script(root: &str) -> String {
+    format!(
+        r#"def _tofu_colab_read_receipt():
     import pathlib
     receipt = {root} / ".receipt"
     try:
@@ -213,10 +279,8 @@ _tofu_colab_run()
         state = "missing"
     print(state if state in {{"failed", "succeeded", "running"}} else "unknown")
 _tofu_colab_read_receipt()
-"#,
-            root = self.root_expression()
-        )
-    }
+"#
+    )
 }
 
 fn root_expression(run_id: &str, shared_files: bool) -> Option<String> {
@@ -245,8 +309,8 @@ pub fn inspect_output(
         return Err("Invalid Colab transfer ID.".into());
     }
     let root = root_expression(run_id, shared_files).ok_or("Invalid Colab run ID.")?;
-    let relative =
-        serde_json::to_string(&remote_file_path(path)?).expect("relative file path serializes");
+    let relative = serde_json::to_string(&remote_file_path(path)?)
+        .map_err(|_| "Relative file path could not be serialized.".to_owned())?;
     let visible = if shared_files { "True" } else { "False" };
     Ok(format!(
         r#"def _tofu_colab_inspect_output():
@@ -420,5 +484,20 @@ mod tests {
         assert!(inspect_output(&shared_run.id, true, ".receipt", &nonce)
             .unwrap_err()
             .contains("reserved"));
+    }
+
+    #[test]
+    fn malformed_run_id_never_panics_and_fails_closed() {
+        let mut bad = sample_run(true);
+        bad.id = "bad".into();
+        assert!(bad.validate().is_err());
+        assert!(bad.try_execution_id().is_err());
+        assert!(bad.try_cell("print(1)").is_err());
+        assert!(bad.try_probe().is_err());
+        // Legacy infallible methods never panic even on a malformed Run::id.
+        let fallback_uuid = bad.execution_id();
+        assert_eq!(fallback_uuid.len(), 36);
+        assert!(bad.cell("print(1)").contains("raise ValueError"));
+        assert!(bad.probe().contains("raise ValueError"));
     }
 }

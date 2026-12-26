@@ -604,10 +604,13 @@ impl Host {
                 let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
                 let outcome = if method == "call_tool" {
                     match call_options(params, Some(cancel)) {
-                        Ok(options) => bridge
-                            .call_tool(&name, arguments, options)
-                            .await
-                            .map(|o| o.relay_encode()),
+                        Ok(mut options) => {
+                            options.request_id = Some(id.to_owned());
+                            bridge
+                                .call_tool(&name, arguments, options)
+                                .await
+                                .map(|o| o.relay_encode())
+                        }
                         Err(error) => Err(error),
                     }
                 } else {

@@ -366,3 +366,319 @@ fn baidu_and_quark_drivers_parse_and_execute_end_to_end() {
     let al_entries = run_sync(list(&alist_cfg, &transport, "/", 50, 1_700_000_000)).unwrap();
     assert_eq!(al_entries[0].name, "115网盘");
 }
+
+#[test]
+fn cloud_drive_hardening_ssrf_s3_prefix_webdav_dropbox_and_upload_completion() {
+    // 1. WebDAV /dav vs /dav2 prefix collision is avoided.
+    let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <D:multistatus xmlns:D="DAV:">
+          <D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+          <D:response><D:href>/dav/inside.txt</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response>
+          <D:response><D:href>/dav2/sibling.txt</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response>
+        </D:multistatus>"#;
+    let base = Url::parse("https://dav.example.com/dav/").unwrap();
+    let (entries, _, _) = parse_webdav_multistatus(xml, &base, "/");
+    assert_eq!(entries[0].path, "/inside.txt");
+    assert_eq!(entries[1].path, "/dav2/sibling.txt");
+
+    // 2. S3 base_prefix is stripped from returned entry paths so read(entry.path) does not double-prefix.
+    let s3_transport = MockTransport {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(|_| HttpReply {
+            status: 200,
+            headers: vec![],
+            body: br#"<ListBucketResult>
+                <CommonPrefixes><Prefix>team/sub/</Prefix></CommonPrefixes>
+                <Contents><Key>team/notes.md</Key><Size>10</Size></Contents>
+            </ListBucketResult>"#
+                .to_vec(),
+        }),
+    };
+    let s3_cfg = CloudDriveConfig {
+        driver: CloudDriveDriver::S3Compat,
+        endpoint: Some("https://mybucket.oss-cn-hangzhou.aliyuncs.com/team".into()),
+        region: Some("cn-hangzhou".into()),
+        secret: Some("AK:SK".into()),
+        cached_drive_id: None,
+    };
+    let s3_entries = run_sync(list(&s3_cfg, &s3_transport, "/", 50, 1_700_000_000)).unwrap();
+    assert_eq!(s3_entries[0].path, "/sub");
+    assert_eq!(s3_entries[1].path, "/notes.md");
+
+    // 3. Dropbox-API-Arg escapes non-ASCII characters to pure ASCII \uXXXX.
+    let dropbox_transport = MockTransport {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(|req| {
+            let arg = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("dropbox-api-arg"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            assert!(arg.is_ascii(), "Dropbox-API-Arg must be pure ASCII: {arg}");
+            assert!(arg.contains("\\u"), "expected unicode escape in {arg}");
+            HttpReply {
+                status: 200,
+                headers: vec![],
+                body: b"ok".to_vec(),
+            }
+        }),
+    };
+    let dbx_cfg = CloudDriveConfig {
+        driver: CloudDriveDriver::Dropbox,
+        endpoint: None,
+        region: None,
+        secret: Some("tok_dbx".into()),
+        cached_drive_id: None,
+    };
+    let res = run_sync(read(
+        &dbx_cfg,
+        &dropbox_transport,
+        "/论文.txt",
+        None,
+        1024,
+        1_700_000_000,
+    ))
+    .unwrap();
+    assert_eq!(res.content.as_deref(), Some("ok"));
+
+    // 4. Baidu rejects untrusted SSRF download dlink before forwarding access_token.
+    let ssrf_baidu = MockTransport {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(|req| {
+            if req.url.contains("method=filemetas") {
+                HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({
+                        "errno": 0,
+                        "list": [{"fs_id": 1002, "dlink": "http://169.254.169.254/latest/meta-data"}]
+                    }))
+                    .unwrap(),
+                }
+            } else {
+                panic!("SSRF target should never be contacted: {}", req.url);
+            }
+        }),
+    };
+    let baidu_cfg = CloudDriveConfig {
+        driver: CloudDriveDriver::BaiduPan,
+        endpoint: Some("baidu://netdisk".into()),
+        region: None,
+        secret: Some("tok_secret".into()),
+        cached_drive_id: None,
+    };
+    assert!(run_sync(read(
+        &baidu_cfg,
+        &ssrf_baidu,
+        "/a.txt",
+        Some("1002"),
+        1024,
+        1_700_000_000
+    ))
+    .is_err());
+
+    // 5. Aliyun write fails closed when part_info_list omits upload_url (and rapid_upload is false).
+    let aliyun_missing_url = MockTransport {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(|req| {
+            if req.url.contains("openFile/create") {
+                HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({
+                        "file_id": "f1",
+                        "upload_id": "u1",
+                        "part_info_list": []
+                    }))
+                    .unwrap(),
+                }
+            } else {
+                HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({"resource_drive_id": "drv1"})).unwrap(),
+                }
+            }
+        }),
+    };
+    let ali_cfg = CloudDriveConfig {
+        driver: CloudDriveDriver::AliyunDrive,
+        endpoint: None,
+        region: None,
+        secret: Some("tok_ali".into()),
+        cached_drive_id: Some("drv1".into()),
+    };
+    assert!(run_sync(write(
+        &ali_cfg,
+        &aliyun_missing_url,
+        "/test.txt",
+        b"hi",
+        1_700_000_000
+    ))
+    .is_err());
+
+    // 6. 123Pan write fails closed when upload_complete returns non-zero code.
+    let pan123_comp_fail = MockTransport {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(|req| {
+            if req.url.contains("file/create") {
+                HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({"code": 0, "data": {"preuploadID": "p1"}}))
+                        .unwrap(),
+                }
+            } else if req.url.contains("get_upload_url") {
+                HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({"code": 0, "data": {"presignedURL": "https://upload.123pan.com/part1"}}))
+                        .unwrap(),
+                }
+            } else if req.url.contains("upload.123pan.com/part1") {
+                HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: vec![],
+                }
+            } else if req.url.contains("upload_complete") {
+                HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(
+                        &json!({"code": 5001, "message": "checksum mismatch"}),
+                    )
+                    .unwrap(),
+                }
+            } else {
+                HttpReply {
+                    status: 404,
+                    headers: vec![],
+                    body: vec![],
+                }
+            }
+        }),
+    };
+    let p123_cfg = CloudDriveConfig {
+        driver: CloudDriveDriver::Pan123,
+        endpoint: None,
+        region: None,
+        secret: Some("eyJtoken".into()),
+        cached_drive_id: None,
+    };
+    assert!(run_sync(write(
+        &p123_cfg,
+        &pan123_comp_fail,
+        "/a.txt",
+        b"hi",
+        1_700_000_000
+    ))
+    .is_err());
+
+    // 7. Quark write uses live RFC1123 date (not 1970) and completes OSS multipart upload before finish.
+    let quark_transport = MockTransport {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(|req| {
+            if req.url.contains("upload/pre") {
+                HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({
+                        "status": 200, "code": 0,
+                        "data": {
+                            "task_id": "t1",
+                            "obj_key": "k/file.txt",
+                            "bucket": "pds-bucket",
+                            "upload_url": "https://oss-cn-shanghai.aliyuncs.com",
+                            "upload_id": "uid-1",
+                            "auth_info": "ai-1"
+                        }
+                    }))
+                    .unwrap(),
+                }
+            } else if req.url.contains("update/hash") {
+                HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(
+                        &json!({"status": 200, "code": 0, "data": {"finish": false}}),
+                    )
+                    .unwrap(),
+                }
+            } else if req.url.contains("upload/auth") {
+                let body_str = String::from_utf8_lossy(&req.body);
+                assert!(
+                    !body_str.contains("1970"),
+                    "must not sign with 1970 epoch date: {body_str}"
+                );
+                assert!(
+                    body_str.contains("Tue, 14 Nov 2023 22:13:20 GMT"),
+                    "missing real UTC date: {body_str}"
+                );
+                HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(
+                        &json!({"status": 200, "code": 0, "data": {"auth_key": "OSS key:sig"}}),
+                    )
+                    .unwrap(),
+                }
+            } else if req.method == "PUT" && req.url.contains("partNumber=1") {
+                HttpReply {
+                    status: 200,
+                    headers: vec![("etag".into(), "\"ETAG123\"".into())],
+                    body: vec![],
+                }
+            } else if req.method == "POST" && req.url.contains("uploadId=uid-1") {
+                let xml_body = String::from_utf8_lossy(&req.body);
+                assert!(xml_body.contains("<CompleteMultipartUpload>"));
+                assert!(xml_body.contains("\"ETAG123\""));
+                HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: vec![],
+                }
+            } else if req.url.contains("upload/finish") {
+                HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(
+                        &json!({"status": 200, "code": 0, "data": {"fid": "qf99"}}),
+                    )
+                    .unwrap(),
+                }
+            } else {
+                HttpReply {
+                    status: 404,
+                    headers: vec![],
+                    body: vec![],
+                }
+            }
+        }),
+    };
+    let quark_cfg = CloudDriveConfig {
+        driver: CloudDriveDriver::QuarkPan,
+        endpoint: None,
+        region: None,
+        secret: Some("Cookie: __pus=abc".into()),
+        cached_drive_id: None,
+    };
+    let qres = run_sync(write(
+        &quark_cfg,
+        &quark_transport,
+        "/hello.txt",
+        b"data",
+        1_700_000_000,
+    ))
+    .unwrap();
+    assert_eq!(qres.id.as_deref(), Some("qf99"));
+    let calls = quark_transport.calls.lock().unwrap();
+    assert!(
+        calls.iter().any(|c| c.starts_with(
+            "POST https://pds-bucket.oss-cn-shanghai.aliyuncs.com/k/file.txt?uploadId=uid-1"
+        )),
+        "missing OSS CompleteMultipartUpload call in {:?}",
+        *calls
+    );
+}

@@ -6,6 +6,7 @@ use serde_json::Value;
 use url::Url;
 
 const BAIDU_OPENAPI_UA: &str = "pan.baidu.com";
+const BAIDU_ALLOWED_DOWNLOAD_HOSTS: &[&str] = &["baidu.com", "baidupcs.com"];
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 1. Baidu Netdisk (百度网盘) — Official Open API & BDUSS Web Cookie
@@ -358,10 +359,11 @@ pub(super) async fn baidu_read(
                 .ok_or_else(|| {
                     CloudDriveError::NotFound("Baidu Netdisk returned no download link.".into())
                 })?;
-            let mut durl = Url::parse(dlink).map_err(|_| CloudDriveError::Upstream {
-                status: None,
-                message: "Baidu Netdisk returned invalid dlink URL.".into(),
-            })?;
+            let mut durl = validate_upstream_transfer_url(
+                dlink,
+                BAIDU_ALLOWED_DOWNLOAD_HOSTS,
+                "Baidu Netdisk download",
+            )?;
             durl.query_pairs_mut().append_pair("access_token", token);
             transport
                 .send(HttpRequest::get(durl.as_str()).with_header("user-agent", BAIDU_OPENAPI_UA))

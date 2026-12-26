@@ -144,6 +144,67 @@ pub(crate) fn evaluate_static_command_guards_with_roots(
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FindTailOp {
+    Head(usize),
+    Sort,
+    WcLines,
+}
+
+fn resolve_fast_path_target(
+    workspace_root: &Path,
+    cwd: &Path,
+    raw_target: &str,
+) -> Option<PathBuf> {
+    let confined_cwd = resolve_confined_path(workspace_root, &cwd.to_string_lossy()).ok()?;
+    let target = raw_target.trim();
+    if target.is_empty() || target == "." {
+        return Some(confined_cwd);
+    }
+    let candidate = if Path::new(target).is_absolute() {
+        PathBuf::from(target)
+    } else {
+        confined_cwd.join(target)
+    };
+    resolve_confined_path(workspace_root, &candidate.to_string_lossy()).ok()
+}
+
+fn parse_find_tail_ops_value(val: &Value) -> Option<Vec<FindTailOp>> {
+    let arr = val.as_array()?;
+    let mut ops = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(parts) = item.as_array() {
+            match parts.first().and_then(Value::as_str) {
+                Some("head") => {
+                    let n = parts.get(1).and_then(Value::as_i64)?;
+                    if n < 0 {
+                        return None;
+                    }
+                    ops.push(FindTailOp::Head(n as usize));
+                }
+                Some("sort") => ops.push(FindTailOp::Sort),
+                Some("wc" | "wc_l") => ops.push(FindTailOp::WcLines),
+                _ => return None,
+            }
+        } else {
+            let obj = item.as_object()?;
+            match obj.get("op").and_then(Value::as_str) {
+                Some("head") => {
+                    let n = obj.get("n").and_then(Value::as_i64)?;
+                    if n < 0 {
+                        return None;
+                    }
+                    ops.push(FindTailOp::Head(n as usize));
+                }
+                Some("sort") => ops.push(FindTailOp::Sort),
+                Some("wc" | "wc_l") => ops.push(FindTailOp::WcLines),
+                _ => return None,
+            }
+        }
+    }
+    Some(ops)
+}
+
 /// Fast-path execution for safe `ls` or `find` shell commands without forking `/bin/sh`.
 fn try_readonly_shell_fast_path(
     command: &str,
@@ -157,11 +218,7 @@ fn try_readonly_shell_fast_path(
             .get("show_hidden")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let target_base = if rel == "." || rel.is_empty() {
-            cwd.to_path_buf()
-        } else {
-            resolve_confined_path(workspace_root, rel).ok()?
-        };
+        let target_base = resolve_fast_path_target(workspace_root, cwd, rel)?;
         if !target_base.is_dir() {
             return None;
         }
@@ -187,9 +244,15 @@ fn try_readonly_shell_fast_path(
     }
 
     if let Some(find_plan) = tofu_project::run_cmd_core::parse_safe_file_find_command(command) {
-        let root_str = find_plan.get("root").and_then(Value::as_str).unwrap_or(".");
-        if root_str.starts_with('/') {
-            resolve_confined_path(workspace_root, root_str).ok()?;
+        let root_str = find_plan
+            .get("path")
+            .or_else(|| find_plan.get("root"))
+            .and_then(Value::as_str)
+            .unwrap_or(".");
+        let confined_cwd = resolve_confined_path(workspace_root, &cwd.to_string_lossy()).ok()?;
+        let confined_target = resolve_fast_path_target(workspace_root, &confined_cwd, root_str)?;
+        if !confined_target.is_dir() {
+            return None;
         }
         let patterns: Vec<String> = find_plan
             .get("patterns")
@@ -217,66 +280,64 @@ fn try_readonly_shell_fast_path(
             .get("min_depth")
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
-        let tail_ops = find_plan
-            .get("tail_ops")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        // Only run fast path when there are no complex tail ops (or simple head/sort/wc).
-        let mut head_limit: Option<usize> = None;
-        let mut sort_lines = false;
-        let mut count_only = false;
+        let tail_val = find_plan
+            .get("tail")
+            .filter(|v| !v.is_null())
+            .or_else(|| find_plan.get("tail_ops").filter(|v| !v.is_null()));
+        let tail_ops = match tail_val {
+            None => Vec::new(),
+            Some(val) => parse_find_tail_ops_value(val)?,
+        };
+        // Only bound `shell_find` early when the pipeline starts with `head`;
+        // `sort` / `wc -l` require the complete stream first.
+        let mut prefix_head_limit: Option<usize> = None;
         for op in &tail_ops {
-            match op.get("op").and_then(Value::as_str) {
-                Some("head") => {
-                    head_limit = op.get("n").and_then(Value::as_u64).map(|n| n as usize);
+            match *op {
+                FindTailOp::Head(n) => {
+                    prefix_head_limit = Some(prefix_head_limit.map_or(n, |cur| cur.min(n)));
                 }
-                Some("sort") => sort_lines = true,
-                Some("wc_l") => count_only = true,
-                _ => return None,
+                _ => break,
             }
         }
         let result = tofu_project::shell_find_core::shell_find(
-            &cwd.to_string_lossy(),
+            &confined_cwd.to_string_lossy(),
             root_str,
             &patterns,
             case_sensitive,
             entry_type,
             max_depth,
             min_depth,
-            if sort_lines || count_only {
-                None
-            } else {
-                head_limit
-            },
+            prefix_head_limit,
             200_000,
             10,
         )?;
-        if result.get("truncated").and_then(Value::as_bool) == Some(true)
-            && (sort_lines || count_only)
-        {
+        let exhausted = result.get("exhausted").and_then(Value::as_bool) == Some(true)
+            || result.get("complete").and_then(Value::as_bool) == Some(false)
+            || result.get("truncated").and_then(Value::as_bool) == Some(true);
+        if exhausted {
             return None;
         }
-        let mut entries: Vec<String> = result
+        let mut lines: Vec<String> = result
             .get("entries")
             .and_then(Value::as_array)?
             .iter()
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
-        if sort_lines {
-            entries.sort();
+        for op in tail_ops {
+            match op {
+                FindTailOp::Head(n) => lines.truncate(n),
+                FindTailOp::Sort => lines.sort(),
+                FindTailOp::WcLines => {
+                    lines = vec![lines.len().to_string()];
+                }
+            }
         }
-        if let Some(limit) = head_limit {
-            entries.truncate(limit);
-        }
-        let mut body = String::new();
-        if count_only {
-            body.push_str(&format!("{}\n", entries.len()));
-        } else if !entries.is_empty() {
-            body.push_str(&entries.join("\n"));
-            body.push('\n');
-        }
+        let body = if lines.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", lines.join("\n"))
+        };
         return Some(ToolRun::Finished {
             output: body,
             is_error: false,
@@ -386,7 +447,30 @@ struct ToolchainCacheKey {
     canonical_path: PathBuf,
     mtime: Option<SystemTime>,
     len: u64,
-    tmp_roots: Vec<String>,
+}
+
+fn validate_toolchain_tmp_roots(
+    reg: &serde_json::Map<String, Value>,
+    registry_path: &Path,
+    tmp_roots: &[String],
+) -> Result<(), String> {
+    if tmp_roots.is_empty() {
+        return Ok(());
+    }
+    for (name, spec_val) in reg {
+        let loc = spec_val["location"].as_str().unwrap_or("");
+        if !loc.is_empty() && tofu_project::toolchains_core::is_temporary_location(loc, tmp_roots) {
+            return Err(format!(
+                "Error starting command: {}: toolchain {name}: location {loc} is under a temporary root ({}), \
+                 which is erased between hosts and tasks; install it on persistent storage instead. \
+                 Fix {} (see docs/PROJECT_TOOLCHAINS.md); commands of this project refuse to start until it is valid.",
+                registry_path.display(),
+                tmp_roots.join(", "),
+                tofu_project::toolchains_core::REGISTRY_FILENAME,
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn cached_toolchain_registry(
@@ -418,7 +502,6 @@ fn cached_toolchain_registry(
         canonical_path,
         mtime: meta.modified().ok(),
         len: meta.len(),
-        tmp_roots: tmp_roots.to_vec(),
     };
     let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     if let Some(hit) = cache
@@ -427,18 +510,18 @@ fn cached_toolchain_registry(
         .get(&key)
         .cloned()
     {
+        validate_toolchain_tmp_roots(&hit, &registry_path, tmp_roots)?;
         return Ok(Some(hit));
     }
-    let parsed = tofu_project::toolchains_core::load_registry(Some(root_str.as_ref()), tmp_roots)
+    let parsed = tofu_project::toolchains_core::load_registry(Some(root_str.as_ref()), &[])
         .map_err(|err| format!("Error starting command: {err}"))?;
     let Some(Value::Object(map)) = parsed else {
         return Ok(None);
     };
+    validate_toolchain_tmp_roots(&map, &registry_path, tmp_roots)?;
     let entry = Arc::new(map);
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    guard.retain(|existing, _| {
-        !(existing.canonical_path == key.canonical_path && existing.tmp_roots == key.tmp_roots)
-    });
+    guard.retain(|existing, _| existing.canonical_path != key.canonical_path);
     guard.insert(key, Arc::clone(&entry));
     Ok(Some(entry))
 }
@@ -774,6 +857,37 @@ pub fn scrubbed_child_environment() -> BTreeMap<String, String> {
     env
 }
 
+/// Returns true if a model/caller-supplied environment variable name is a
+/// dynamic loader hook or shell startup/hook variable that could bypass static
+/// command guards or inject code into spawned shells.
+pub(super) fn is_blocked_caller_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("BASH_FUNC_")
+        || matches!(
+            upper.as_str(),
+            "BASH_ENV" | "ENV" | "PROMPT_COMMAND" | "SHELLOPTS" | "BASHOPTS"
+        )
+}
+
+/// Extract caller-supplied `args["env"]` entries while stripping dynamic loader
+/// and shell-hook variables.
+pub(super) fn extract_caller_extra_env(args: &Value) -> BTreeMap<String, String> {
+    let mut extra_env = BTreeMap::new();
+    if let Some(env_obj) = args.get("env").and_then(Value::as_object) {
+        for (k, v) in env_obj {
+            if is_blocked_caller_env_name(k) {
+                continue;
+            }
+            if let Some(vs) = v.as_str() {
+                extra_env.insert(k.clone(), vs.to_owned());
+            }
+        }
+    }
+    extra_env
+}
+
 /// Pure helper for scrubbing an arbitrary key/value environment iterator.
 pub fn scrub_environment<I>(vars: I) -> BTreeMap<String, String>
 where
@@ -1062,7 +1176,7 @@ fn collect_pipe_outputs(
             handle.join().unwrap_or_default()
         } else {
             eprintln!(
-                "tofu-core-rs command: detached {stream} drainer for cancelled pid={pid} after {REAP_GRACE_MS}ms (a detached descendant kept the pipe open)"
+                "tofu-core-rs command: detached {stream} drainer for pid={pid} after {REAP_GRACE_MS}ms (a detached descendant kept the pipe open)"
             );
             drop(handle);
             String::new()
@@ -1633,21 +1747,28 @@ where
 {
     type SpawnJob = Box<dyn FnOnce(libc::pid_t) + Send + 'static>;
 
-    static SPAWNER: OnceLock<std::sync::mpsc::Sender<SpawnJob>> = OnceLock::new();
-    let tx = SPAWNER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<SpawnJob>();
-        thread::Builder::new()
-            .name("tofu-pdeathsig-spawner".to_owned())
-            .spawn(move || {
-                // SAFETY: `getpid` is always safe and returns the host PID.
-                let host_pid = unsafe { libc::getpid() };
-                while let Ok(job) = rx.recv() {
-                    job(host_pid);
-                }
-            })
-            .expect("failed to start tofu-pdeathsig-spawner thread");
-        tx
-    });
+    static SPAWNER: OnceLock<Option<std::sync::mpsc::Sender<SpawnJob>>> = OnceLock::new();
+    let Some(tx) = SPAWNER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<SpawnJob>();
+            thread::Builder::new()
+                .name("tofu-pdeathsig-spawner".to_owned())
+                .spawn(move || {
+                    // SAFETY: `getpid` is always safe and returns the host PID.
+                    let host_pid = unsafe { libc::getpid() };
+                    while let Ok(job) = rx.recv() {
+                        job(host_pid);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+    else {
+        return Err(std::io::Error::other(
+            "failed to start tofu-pdeathsig-spawner thread",
+        ));
+    };
 
     let (res_tx, res_rx) = std::sync::mpsc::sync_channel(1);
     tx.send(Box::new(move |parent_pid| {
@@ -1789,6 +1910,37 @@ pub(crate) fn reap_session_and_process_group(pgid: libc::pid_t, extra_pgrp: Opti
     }
 }
 
+#[cfg(unix)]
+fn pid_was_recycled(pgid: libc::pid_t, expected_identity: Option<&Value>) -> bool {
+    if pgid <= 1 {
+        return true;
+    }
+    let Some(expected) = expected_identity else {
+        return false;
+    };
+    match tofu_process_identity::checkpoint_writer::capture_pid(pgid as u32) {
+        Some(current) => &current != expected,
+        None => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn child_is_zombie_or_gone(pid: libc::pid_t) -> bool {
+    if pid <= 1 {
+        return true;
+    }
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return true;
+    };
+    let Some(rparen) = stat.rfind(')') else {
+        return false;
+    };
+    matches!(
+        stat[rparen + 1..].split_ascii_whitespace().next(),
+        Some("Z" | "X" | "x")
+    )
+}
+
 /// RAII process-group reaper guard. Unless explicitly disarmed (for example on
 /// clean background handoff), dropping this guard guarantees the entire
 /// isolated child process group / session receives `SIGTERM -> SIGKILL` and
@@ -1799,6 +1951,8 @@ pub struct ProcessGroupReaperGuard {
     pgid: libc::pid_t,
     #[cfg(unix)]
     extra_pgrp: Option<libc::pid_t>,
+    #[cfg(unix)]
+    leader_identity: Option<Value>,
     child: Option<Child>,
     armed: bool,
 }
@@ -1812,6 +1966,8 @@ impl ProcessGroupReaperGuard {
             pgid: pid as libc::pid_t,
             #[cfg(unix)]
             extra_pgrp: None,
+            #[cfg(unix)]
+            leader_identity: tofu_process_identity::checkpoint_writer::capture_pid(pid),
             child: None,
             armed: true,
         }
@@ -1822,12 +1978,14 @@ impl ProcessGroupReaperGuard {
     /// group / session and waits on the direct child.
     pub fn for_child(child: Child) -> Self {
         #[cfg(unix)]
-        let pgid = child.id() as libc::pid_t;
+        let pid = child.id();
         Self {
             #[cfg(unix)]
-            pgid,
+            pgid: pid as libc::pid_t,
             #[cfg(unix)]
             extra_pgrp: None,
+            #[cfg(unix)]
+            leader_identity: tofu_process_identity::checkpoint_writer::capture_pid(pid),
             child: Some(child),
             armed: true,
         }
@@ -1853,6 +2011,11 @@ impl ProcessGroupReaperGuard {
     #[cfg(unix)]
     pub fn set_extra_pgrp(&mut self, extra_pgrp: Option<libc::pid_t>) {
         self.extra_pgrp = extra_pgrp;
+    }
+
+    #[cfg(unix)]
+    fn is_pid_recycled(&self) -> bool {
+        pid_was_recycled(self.pgid, self.leader_identity.as_ref())
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -1883,23 +2046,28 @@ impl ProcessGroupReaperGuard {
             return None;
         }
         self.armed = false;
-        let status = if let Some(mut child) = self.child.take() {
+        if let Some(mut child) = self.child.take() {
             #[cfg(unix)]
             {
-                let res = reap_process_group_with_extra(&mut child, self.pgid, self.extra_pgrp);
-                res.ok()
+                return reap_process_group_with_extra(
+                    &mut child,
+                    self.pgid,
+                    self.extra_pgrp,
+                    self.leader_identity.as_ref(),
+                )
+                .ok();
             }
             #[cfg(not(unix))]
             {
                 let _ = child.kill();
-                child.wait().ok()
+                return child.wait().ok();
             }
-        } else {
-            None
-        };
+        }
         #[cfg(unix)]
-        reap_session_and_process_group(self.pgid, self.extra_pgrp);
-        status
+        if !self.is_pid_recycled() {
+            reap_session_and_process_group(self.pgid, self.extra_pgrp);
+        }
+        None
     }
 }
 
@@ -1915,7 +2083,7 @@ pub(super) fn reap_process_group(
     child: &mut Child,
     pgid: libc::pid_t,
 ) -> std::io::Result<std::process::ExitStatus> {
-    reap_process_group_with_extra(child, pgid, None)
+    reap_process_group_with_extra(child, pgid, None, None)
 }
 
 /// Poll `try_wait` after `SIGKILL` up to `REAP_GRACE_MS`, returning
@@ -1947,42 +2115,67 @@ fn reap_process_group_with_extra(
     child: &mut Child,
     pgid: libc::pid_t,
     extra_pgrp: Option<libc::pid_t>,
+    leader_identity: Option<&Value>,
 ) -> std::io::Result<std::process::ExitStatus> {
-    signal_session_tree(pgid, extra_pgrp, libc::SIGTERM);
-    let grace_deadline = Instant::now() + Duration::from_millis(REAP_GRACE_MS);
-    loop {
-        if let Some(status) = child.try_wait()? {
-            // Ensure no lingering grandchild or sub-process-group member survives.
-            signal_session_tree(pgid, extra_pgrp, libc::SIGKILL);
-            return Ok(status);
-        }
-        if Instant::now() >= grace_deadline {
-            break;
-        }
-        thread::sleep(Duration::from_millis(COMMAND_POLL_MS));
+    let safe_to_signal_pgid = || !pid_was_recycled(pgid, leader_identity);
+    if safe_to_signal_pgid() {
+        signal_session_tree(pgid, extra_pgrp, libc::SIGTERM);
     }
-    signal_session_tree(pgid, extra_pgrp, libc::SIGKILL);
+    let grace_deadline = Instant::now() + Duration::from_millis(REAP_GRACE_MS);
+    #[cfg(target_os = "linux")]
+    {
+        // Wait for the session leader to become a zombie WITHOUT reaping it so
+        // the kernel keeps `pgid` pinned and cannot recycle the PID before we
+        // deliver `SIGKILL` to surviving grandchildren in the session tree.
+        while !child_is_zombie_or_gone(pgid) {
+            if Instant::now() >= grace_deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(COMMAND_POLL_MS));
+        }
+        if safe_to_signal_pgid() {
+            signal_session_tree(pgid, extra_pgrp, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        loop {
+            if let Some(status) = child.try_wait()? {
+                if safe_to_signal_pgid() {
+                    signal_session_tree(pgid, extra_pgrp, libc::SIGKILL);
+                }
+                return Ok(status);
+            }
+            if Instant::now() >= grace_deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(COMMAND_POLL_MS));
+        }
+        if safe_to_signal_pgid() {
+            signal_session_tree(pgid, extra_pgrp, libc::SIGKILL);
+        }
+    }
     let _ = child.kill();
     let pid = child.id();
-    let status = match wait_after_sigkill(|| child.try_wait()) {
-        Ok(status) => status,
+    match wait_after_sigkill(|| child.try_wait()) {
+        Ok(status) => Ok(status),
         Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
-            signal_session_tree(pgid, extra_pgrp, libc::SIGKILL);
+            if safe_to_signal_pgid() {
+                signal_session_tree(pgid, extra_pgrp, libc::SIGKILL);
+            }
             let _ = child.kill();
             eprintln!(
                 "tofu-core-rs command: child pid={pid} pgid={pgid} did not exit within {REAP_GRACE_MS}ms after SIGKILL; detaching waiter"
             );
-            return Err(std::io::Error::new(
+            Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!(
                     "child pid={pid} pgid={pgid} did not exit within {REAP_GRACE_MS}ms after SIGKILL"
                 ),
-            ));
+            ))
         }
-        Err(err) => return Err(err),
-    };
-    signal_session_tree(pgid, extra_pgrp, libc::SIGKILL);
-    Ok(status)
+        Err(err) => Err(err),
+    }
 }
 
 /// Execute one shell command with full isolation, scrubbed environment,
@@ -2800,7 +2993,7 @@ fn execute_prepared_command_with_background(
                         }
                         if cancelled || interrupted {
                             #[cfg(unix)]
-                            if pgid > 0 {
+                            if pgid > 0 && !pg_reaper.is_pid_recycled() {
                                 signal_process_group(pgid, libc::SIGKILL);
                             }
                         }
@@ -2879,7 +3072,11 @@ fn execute_prepared_command_with_background(
                 stderr_handle,
                 &wake,
                 pipes_expected,
-                cancelled || cancel.is_cancelled(),
+                cancelled
+                    || interrupted
+                    || timed_out
+                    || cancel.is_cancelled()
+                    || interrupt.is_cancelled(),
                 cancel,
                 pid,
             );
@@ -2926,7 +3123,7 @@ fn execute_prepared_command_with_background(
                     }
                     if cancelled || interrupted {
                         #[cfg(unix)]
-                        if pgid > 0 {
+                        if pgid > 0 && !pg_reaper.is_pid_recycled() {
                             // SAFETY: ensure no background grandchild survives in the cancelled
                             // isolated process group when the leader exits immediately on SIGTERM.
                             unsafe { libc::kill(-pgid, libc::SIGKILL) };
@@ -2952,7 +3149,11 @@ fn execute_prepared_command_with_background(
                         stderr_handle,
                         &wake,
                         pipes_expected,
-                        cancelled || cancel.is_cancelled(),
+                        cancelled
+                            || interrupted
+                            || timed_out
+                            || cancel.is_cancelled()
+                            || interrupt.is_cancelled(),
                         cancel,
                         pid,
                     );
@@ -3095,10 +3296,10 @@ fn execute_prepared_command_with_background(
                         foreground_signal.lock().unwrap_or_else(|e| e.into_inner());
                     let transfer_deadline = if automatic {
                         deadline
-                    } else {
-                        let requested_until =
-                            state.requested_until.expect("pending handoff deadline");
+                    } else if let Some(requested_until) = state.requested_until {
                         Some(deadline.map_or(requested_until, |limit| limit.min(requested_until)))
+                    } else {
+                        continue;
                     };
                     if let Some((claimed_at, conversation_id, stop_scope)) = registry
                         .claim_background_command(
@@ -3202,7 +3403,7 @@ fn execute_prepared_command_with_background(
         stderr_handle,
         &wake,
         pipes_expected,
-        cancelled || cancel.is_cancelled(),
+        cancelled || interrupted || timed_out || cancel.is_cancelled() || interrupt.is_cancelled(),
         cancel,
         pid,
     );
@@ -3372,14 +3573,7 @@ pub(super) fn tool_run_command_with_background(
 
     let timeout = requested_timeout(args, default_timeout);
 
-    let mut extra_env = BTreeMap::new();
-    if let Some(env_obj) = args.get("env").and_then(Value::as_object) {
-        for (k, v) in env_obj {
-            if let Some(vs) = v.as_str() {
-                extra_env.insert(k.clone(), vs.to_owned());
-            }
-        }
-    }
+    let mut extra_env = extract_caller_extra_env(args);
     // The managed scratch always wins: a model-supplied TMPDIR must not send
     // build artifacts back to the host's `/tmp` or `/dev/shm`.
     if let Some(env) = scratch_env {
@@ -4974,253 +5168,8 @@ mod stdin_tests {
         assert_eq!(meta_cancelled["interrupted"], json!(true));
         assert_eq!(meta_cancelled["badge"], json!("interrupted"));
     }
-
-    #[cfg(unix)]
-    #[test]
-    fn foreground_interrupt_sets_interrupted_without_cancelling_turn() {
-        let dir = std::env::temp_dir().join(format!(
-            "tofu-fg-interrupt-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let ready = dir.join("ready");
-        let registry = ActiveTurnRegistry::new();
-        let cancel = CancelToken::new();
-        let _turn = registry
-            .register(ActiveTurnRegistration {
-                owner_user_id: 7,
-                task_id: "task-intr".into(),
-                conversation_id: "conv-intr".into(),
-                turn_id: "turn-intr".into(),
-                attempt_id: "attempt-intr".into(),
-                status: "running".into(),
-                cancel: cancel.clone(),
-                pid: None,
-            })
-            .unwrap();
-
-        let dir_clone = dir.clone();
-        let registry_clone = Arc::clone(&registry);
-        let cancel_clone = cancel.clone();
-        let handle = thread::spawn(move || {
-            tool_run_command(
-                &dir_clone,
-                7,
-                "task-intr",
-                "call-intr",
-                Some(registry_clone),
-                Some(Duration::from_secs(10)),
-                None,
-                None,
-                Duration::from_secs(1),
-                &json!({
-                    "command": "printf 'partial-before-interrupt\\n'; touch ready; sleep 30"
-                }),
-                &cancel_clone,
-            )
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        // The shell can run before its parent has registered the interrupt
-        // token. Require both the partial output and an interruptible slot.
-        while !ready.is_file() || !registry.task_has_live_commands("task-intr") {
-            assert!(Instant::now() < deadline, "command did not become ready");
-            thread::sleep(Duration::from_millis(10));
-        }
-        let reply = registry
-            .interrupt_owned(7, "task-intr", "user_interrupt")
-            .expect("registered task");
-        assert_eq!(reply["interrupted"], json!(true), "{reply}");
-        let run = handle.join().unwrap();
-        assert!(
-            !cancel.is_cancelled(),
-            "foreground interrupt must not cancel the whole turn"
-        );
-        let ToolRun::Finished { output, is_error } = run else {
-            panic!("expected Finished after foreground interrupt, got {run:?}");
-        };
-        assert!(is_error);
-        assert!(output.contains("partial-before-interrupt"), "{output}");
-        assert!(output.contains("[Command interrupted by user]"), "{output}");
-        assert!(!output.contains("[Command cancelled]"), "{output}");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn wait_after_sigkill_returns_timed_out_bounded_by_reap_grace() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::mpsc;
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let polls = Arc::new(AtomicUsize::new(0));
-        let stop_bg = Arc::clone(&stop);
-        let polls_bg = Arc::clone(&polls);
-        let (tx, rx) = mpsc::channel();
-        let started = Instant::now();
-        let handle = thread::spawn(move || {
-            let res: std::io::Result<()> = wait_after_sigkill(|| {
-                polls_bg.fetch_add(1, Ordering::Relaxed);
-                if stop_bg.load(Ordering::Relaxed) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "test watchdog aborted unbounded wait",
-                    ));
-                }
-                Ok(None)
-            });
-            let _ = tx.send((res, started.elapsed()));
-        });
-
-        let watchdog = Duration::from_millis(REAP_GRACE_MS * 10);
-        let outcome = rx.recv_timeout(watchdog);
-        stop.store(true, Ordering::Relaxed);
-        handle.join().expect("waiter helper thread should exit");
-
-        let (res, elapsed) = outcome.expect("wait_after_sigkill must not hang past REAP_GRACE_MS");
-        let err = res.expect_err("expected TimedOut when try_wait keeps returning Ok(None)");
-        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
-        assert!(
-            elapsed >= Duration::from_millis(REAP_GRACE_MS),
-            "returned before REAP_GRACE_MS elapsed: {elapsed:?}"
-        );
-        assert!(
-            polls.load(Ordering::Relaxed) >= 2,
-            "expected multiple poll attempts within grace window"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn wait_after_sigkill_returns_status_and_propagates_errors() {
-        let mut attempts = 0_usize;
-        let status = wait_after_sigkill(|| {
-            attempts += 1;
-            if attempts == 3 {
-                Ok(Some(42_u8))
-            } else {
-                Ok(None)
-            }
-        })
-        .expect("should return status when child exits within grace");
-        assert_eq!(status, 42);
-        assert_eq!(attempts, 3);
-
-        let err: std::io::Error = wait_after_sigkill::<()>(|| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "boom",
-            ))
-        })
-        .expect_err("should propagate non-timeout try_wait errors");
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-    }
 }
 
 #[cfg(test)]
-mod w30_changed_json_tests {
-    use super::*;
-
-    #[test]
-    fn w30_validate_changed_json_file_rejects_oversized() {
-        let dir = tempfile::tempdir().unwrap();
-        let valid = dir.path().join("ok.json");
-        std::fs::write(&valid, r#"{"ok":true}"#).unwrap();
-        validate_changed_json_file(&valid, "ok.json").expect("valid JSON passes");
-
-        let invalid = dir.path().join("bad.json");
-        std::fs::write(&invalid, r#"{"ok":}"#).unwrap();
-        validate_changed_json_file(&invalid, "bad.json").expect_err("invalid JSON fails");
-
-        let max_bytes = tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
-        let big = dir.path().join("big.json");
-        let mut payload = vec![b' '; max_bytes + 1];
-        payload[0] = b'{';
-        payload[max_bytes] = b'}';
-        std::fs::write(&big, &payload).unwrap();
-        let err = validate_changed_json_file(&big, "big.json")
-            .expect_err("JSON exceeding MAX_FRAME_BODY_BYTES must fail");
-        assert!(
-            err.to_string().contains("exceeds maximum size"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn w30_validate_changed_json_file_rejects_symlink_and_fifo() {
-        use std::os::unix::fs::{symlink, OpenOptionsExt};
-
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("target.json");
-        std::fs::write(&target, r#"{"ok":true}"#).unwrap();
-        let link = dir.path().join("link.json");
-        symlink(&target, &link).unwrap();
-        let err =
-            validate_changed_json_file(&link, "link.json").expect_err("symlinked JSON must fail");
-        assert!(
-            err.to_string().contains("symlink"),
-            "unexpected error: {err}"
-        );
-
-        let fifo = dir.path().join("pipe.json");
-        let status = Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .expect("spawn mkfifo");
-        assert!(status.success(), "mkfifo failed: {status:?}");
-        let fifo_clone = fifo.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let handle = thread::spawn(move || {
-            let _ = tx.send(validate_changed_json_file(&fifo_clone, "pipe.json"));
-        });
-        let res = match rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(r) => {
-                handle.join().unwrap();
-                r
-            }
-            Err(_) => {
-                let _ = std::fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(&fifo);
-                let _ = handle.join();
-                panic!("validate_changed_json_file blocked on FIFO");
-            }
-        };
-        let err = res.expect_err("FIFO JSON must fail");
-        assert!(
-            err.to_string().contains("regular file"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn execute_command_supports_bash_pipefail_and_pipestatus_when_bash_present() {
-        if !Path::new("/bin/bash").is_file() && !Path::new("/usr/bin/bash").is_file() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let spec = CommandSpec {
-            command: "set -euo pipefail; printf 'ok\\n' | cat; echo status=${PIPESTATUS[0]}".into(),
-            cwd: dir.path().to_path_buf(),
-            timeout: Some(Duration::from_secs(10)),
-            extra_env: BTreeMap::new(),
-            owner_user_id: 0,
-            task_id: String::new(),
-            tool_call_id: String::new(),
-            registry: None,
-        };
-        let out = execute_command(&spec, &CancelToken::new());
-        assert!(
-            !out.is_error(),
-            "bash pipefail/PIPESTATUS command must succeed, got: {out:?}"
-        );
-        assert!(out.stdout.contains("status=0"), "stdout={}", out.stdout);
-    }
-}
+#[path = "command_w3a_tests.rs"]
+mod w3a_tests;

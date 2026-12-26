@@ -102,10 +102,17 @@ fn channel_role_gate_timestamps_and_fault_signal_classification_invariants() {
         channel_role_gate(SessionRole::GlobalRouterL0, true),
         Ok(false)
     );
-    assert_eq!(
-        channel_role_gate(SessionRole::Unspecified, false),
-        Ok(false)
-    );
+    for is_send in [false, true] {
+        let ToolRun::RefusedBeforeEntry { reason } =
+            channel_role_gate(SessionRole::Unspecified, is_send).unwrap_err()
+        else {
+            panic!("SessionRole::Unspecified must be refused channel access");
+        };
+        assert!(
+            reason.contains("SessionRole::Unspecified is not permitted"),
+            "{reason}"
+        );
+    }
     assert_eq!(
         channel_role_gate(SessionRole::ProjectCoordinatorL1, true),
         Ok(true)

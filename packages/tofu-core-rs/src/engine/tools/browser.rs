@@ -190,6 +190,99 @@ fn redact_cookie_entry(entry: &Value) -> Value {
     Value::Object(out)
 }
 
+fn cookie_domain_probe_url(domain: &str) -> Option<String> {
+    let host = domain.trim().trim_start_matches('.');
+    if host.is_empty()
+        || host.contains('/')
+        || host.contains('\\')
+        || host.contains('@')
+        || host.contains('?')
+        || host.contains('#')
+    {
+        return None;
+    }
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        Some(format!("https://[{host}]/"))
+    } else {
+        Some(format!("https://{host}/"))
+    }
+}
+
+const ALLOWED_BATCH_STEP_ACTIONS: &[&str] = &[
+    "fill", "type", "select", "check", "click", "hover", "press", "scroll", "wait",
+];
+
+const ALLOWED_BATCH_STEP_PASSTHROUGH_KEYS: &[&str] = &[
+    "ref",
+    "selector",
+    "value",
+    "text",
+    "checked",
+    "keys",
+    "condition",
+    "x",
+    "y",
+    "direction",
+    "amount",
+    "append",
+    "exact",
+];
+
+fn sanitize_batch_steps(steps: &[Value]) -> Result<Vec<Value>, CommandError> {
+    let mut out = Vec::with_capacity(steps.len());
+    for step in steps {
+        let Some(obj) = step.as_object() else {
+            return Err(refusal("Each browser_batch step must be an object."));
+        };
+        let action = match obj.get("action").or_else(|| obj.get("op")) {
+            None => "fill".to_owned(),
+            Some(Value::String(raw)) => {
+                let lowered = raw.trim().to_ascii_lowercase();
+                if !ALLOWED_BATCH_STEP_ACTIONS.contains(&lowered.as_str()) {
+                    return Err(refusal(&format!(
+                        "Unsupported browser_batch step action '{lowered}'; allowed actions: {}.",
+                        ALLOWED_BATCH_STEP_ACTIONS.join(", ")
+                    )));
+                }
+                lowered
+            }
+            Some(_) => {
+                return Err(refusal("browser_batch step 'action' must be a string."));
+            }
+        };
+        let mut clean = Map::new();
+        clean.insert("action".into(), Value::String(action));
+        for &key in ALLOWED_BATCH_STEP_PASSTHROUGH_KEYS {
+            if let Some(v) = obj.get(key) {
+                clean.insert(key.to_owned(), v.clone());
+            }
+        }
+        for (snake, camel) in [
+            ("search_text", "searchText"),
+            ("press_enter", "pressEnter"),
+            ("clear_first", "clearFirst"),
+            ("url_contains", "urlContains"),
+        ] {
+            if let Some(v) = obj.get(snake).or_else(|| obj.get(camel)) {
+                clean.insert(camel.to_owned(), v.clone());
+            }
+        }
+        if let Some(t) = obj
+            .get("timeout")
+            .and_then(Value::as_f64)
+            .filter(|t| t.is_finite() && *t > 0.0)
+        {
+            if t <= 60.0 {
+                clean.insert("timeout".into(), json!((t * 1000.0) as i64));
+            } else if let Some(v) = obj.get("timeout") {
+                clean.insert("timeout".into(), v.clone());
+            }
+        }
+        out.push(Value::Object(clean));
+    }
+    Ok(out)
+}
+
 fn collect_close_tab_ids(args: &Value) -> Result<Vec<u64>, CommandError> {
     let mut ids = Vec::new();
     let mut seen = BTreeSet::new();
@@ -796,11 +889,24 @@ pub(crate) fn run_browser_upload(
         params.insert("selector".into(), json!(s));
     }
     if device.is_headless() {
-        // Headless CDP fast path: pass canonical local paths directly to DOM.setFileInputFiles.
+        // Headless CDP fast path: pass canonical local paths and confined workspaceRoot
+        // so `cmd_page_upload` enforces defense-in-depth confinement.
+        let workspace_root = match std::fs::canonicalize(workspace) {
+            Ok(p) => p,
+            Err(err) => {
+                return refuse(format!(
+                    "browser_upload cannot resolve workspace root: {err}"
+                ))
+            }
+        };
         let paths: Vec<Value> = resolved_files
             .iter()
             .map(|p| json!(p.to_string_lossy()))
             .collect();
+        params.insert(
+            "workspaceRoot".into(),
+            json!(workspace_root.to_string_lossy()),
+        );
         params.insert("filePaths".into(), Value::Array(paths));
     } else {
         let mut encoded = Vec::with_capacity(resolved_files.len());
@@ -2095,7 +2201,9 @@ impl BrowserTools {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let probe_url = format!("https://{}/", d.trim_start_matches('.'));
+                let Some(probe_url) = cookie_domain_probe_url(d) else {
+                    return Err(refusal("Invalid cookie domain."));
+                };
                 if !self.bridge.read_allowed(owner, &probe_url) {
                     return Err(refusal("Browser read access denied for cookie domain."));
                 }
@@ -2128,6 +2236,13 @@ impl BrowserTools {
                 .unwrap_or_default();
             let redacted: Vec<Value> = raw_cookies
                 .iter()
+                .filter(|entry| {
+                    entry
+                        .get("domain")
+                        .and_then(Value::as_str)
+                        .and_then(cookie_domain_probe_url)
+                        .is_some_and(|probe| self.bridge.read_allowed(owner, &probe))
+                })
                 .map(redact_cookie_entry)
                 .filter(|v| !v.is_null())
                 .collect();
@@ -2368,7 +2483,6 @@ impl BrowserTools {
                 .map_err(|_| refusal("Cannot verify the target frame document."))?;
             let parent_url = http_url(&state["url"])?;
             let frame_url = http_url(&frame_state["url"])?;
-            let requires_write = browser_tool_requires_write("browser_check", Some(args));
             let mut params = normalize_browser_args(args).map_err(|e| refusal(&e.message))?;
             params["tabId"] = json!(tab_id);
             params["frameId"] = json!(frame);
@@ -2381,7 +2495,7 @@ impl BrowserTools {
             }
             let access = CommandAccess {
                 read_urls: vec![parent_url.to_owned(), frame_url.to_owned()],
-                write_url: requires_write.then(|| frame_url.to_owned()),
+                write_url: Some(frame_url.to_owned()),
             };
             let result = self.command(&device, "page_check", "click", params, access, cancel)?;
             let value = if result.get("value").is_some() {
@@ -2450,6 +2564,7 @@ impl BrowserTools {
                 .and_then(Value::as_array)
                 .filter(|arr| !arr.is_empty() && arr.len() <= 40)
                 .ok_or_else(|| refusal("browser_batch requires 1..40 steps."))?;
+            let norm_steps = sanitize_batch_steps(steps)?;
             let frame = args
                 .get("frame_id")
                 .map_or(Some(0), Value::as_i64)
@@ -2467,34 +2582,6 @@ impl BrowserTools {
                 .map_err(|_| refusal("Cannot verify the target frame document."))?;
             let parent_url = http_url(&state["url"])?;
             let frame_url = http_url(&frame_state["url"])?;
-            // Normalize snake_case step keys (`search_text`, `press_enter`, `clear_first`) to camelCase wire keys.
-            let norm_steps: Vec<Value> = steps
-                .iter()
-                .map(|step| {
-                    let mut m = step.as_object().cloned().unwrap_or_default();
-                    if !m.contains_key("action") && !m.contains_key("op") {
-                        m.insert("action".into(), json!("fill"));
-                    }
-                    if let Some(v) = m.remove("search_text") {
-                        m.insert("searchText".into(), v);
-                    }
-                    if let Some(v) = m.remove("press_enter") {
-                        m.insert("pressEnter".into(), v);
-                    }
-                    if let Some(v) = m.remove("clear_first") {
-                        m.insert("clearFirst".into(), v);
-                    }
-                    if let Some(v) = m.remove("url_contains") {
-                        m.insert("urlContains".into(), v);
-                    }
-                    if let Some(t) = m.get("timeout").and_then(Value::as_f64) {
-                        if t <= 60.0 {
-                            m.insert("timeout".into(), json!((t * 1000.0) as i64));
-                        }
-                    }
-                    Value::Object(m)
-                })
-                .collect();
             let params = json!({
                 "tabId": tab_id,
                 "frameId": frame,
@@ -2760,7 +2847,7 @@ impl BrowserTools {
 mod tests {
     use super::*;
     use crate::engine::{ports::ToolPort, tools::ProductionToolPort, types::ToolCall};
-    use std::{fs, io::Read as _, thread, time::Instant};
+    use std::{fs, thread, time::Instant};
 
     #[test]
     fn reads_candidate_records_from_the_authorized_browser_document() {
@@ -3931,363 +4018,8 @@ mod tests {
         let _ = server.join();
         let _ = fs::remove_dir_all(&workspace);
     }
-
-    #[cfg(unix)]
-    fn w32_run_nonblocking<T: Send + 'static>(
-        fifo: &Path,
-        label: &str,
-        f: impl FnOnce() -> T + Send + 'static,
-    ) -> T {
-        use std::os::unix::fs::OpenOptionsExt;
-        let (tx, rx) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            let _ = tx.send(f());
-        });
-        match rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(v) => v,
-            Err(_) => {
-                let _ = fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(fifo);
-                panic!("{label} blocked on FIFO");
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn w32_browser_preview_and_settings_reject_symlink_fifo_and_oversize() {
-        use std::os::unix::fs::symlink;
-        use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let ws = dir.path().join("ws");
-        fs::create_dir(&ws).unwrap();
-        let cancel = CancelToken::new();
-        let cfg = WebToolConfig::default();
-
-        match run_browser_preview_page(
-            &ws,
-            &cfg,
-            &json!({"path": "missing.html"}),
-            &cancel,
-            |_, _| {},
-        ) {
-            ToolRun::Finished {
-                is_error: true,
-                output,
-            } => {
-                assert!(
-                    output.contains("browser_preview_page file not found"),
-                    "{output}"
-                );
-            }
-            other => panic!("expected not found, got {other:?}"),
-        }
-
-        let pipe_html = ws.join("pipe.html");
-        assert!(std::process::Command::new("mkfifo")
-            .arg(&pipe_html)
-            .status()
-            .unwrap()
-            .success());
-        let ws_bg = ws.clone();
-        let pipe_res = w32_run_nonblocking(&pipe_html, "browser_preview_page fifo", move || {
-            run_browser_preview_page(
-                &ws_bg,
-                &WebToolConfig::default(),
-                &json!({"path": "pipe.html"}),
-                &CancelToken::new(),
-                |_, _| {},
-            )
-        });
-        match pipe_res {
-            ToolRun::Finished {
-                is_error: true,
-                output,
-            } => {
-                assert!(output.contains("failed reading"), "{output}");
-            }
-            other => panic!("expected read error for FIFO html, got {other:?}"),
-        }
-
-        let big_html = ws.join("big.html");
-        fs::File::create(&big_html)
-            .unwrap()
-            .set_len((MAX_FRAME_BODY_BYTES + 1) as u64)
-            .unwrap();
-        match run_browser_preview_page(&ws, &cfg, &json!({"path": "big.html"}), &cancel, |_, _| {})
-        {
-            ToolRun::Finished {
-                is_error: true,
-                output,
-            } => {
-                assert!(output.contains("exceeds maximum size"), "{output}");
-            }
-            other => panic!("expected oversize html error, got {other:?}"),
-        }
-
-        let settings_real = dir.path().join("settings-real.json");
-        fs::write(
-            &settings_real,
-            r#"{"search":{"fetch_skip_domains":["blocked.example"]}}"#,
-        )
-        .unwrap();
-        let settings_link = dir.path().join("settings-link.json");
-        symlink(&settings_real, &settings_link).unwrap();
-        let settings_fifo = dir.path().join("settings.fifo");
-        assert!(std::process::Command::new("mkfifo")
-            .arg(&settings_fifo)
-            .status()
-            .unwrap()
-            .success());
-        let settings_big = dir.path().join("settings-big.json");
-        let prefix = br#"{"search":{"fetch_skip_domains":["blocked.example"]}"#;
-        let mut big_json = Vec::with_capacity(MAX_FRAME_BODY_BYTES + 1);
-        big_json.extend_from_slice(prefix);
-        big_json.resize(MAX_FRAME_BODY_BYTES, b' ');
-        big_json.push(b'}');
-        fs::write(&settings_big, &big_json).unwrap();
-
-        let cancelled = CancelToken::new();
-        cancelled.cancel("test");
-        let url_args = json!({"url": "https://blocked.example/file.bin"});
-        let real_cfg = WebToolConfig {
-            fetch_quality_settings: Some(settings_real),
-            ..WebToolConfig::default()
-        };
-        assert!(matches!(
-            run_browser_preview_page(&ws, &real_cfg, &url_args, &cancelled, |_, _| {}),
-            ToolRun::RefusedBeforeEntry { .. }
-        ));
-        assert!(matches!(
-            run_browser_download_url_to_server(&ws, 7, &real_cfg, None, &url_args, &cancelled),
-            ToolRun::RefusedBeforeEntry { .. }
-        ));
-
-        for (label, path) in [("symlink", settings_link), ("oversize", settings_big)] {
-            let c = WebToolConfig {
-                fetch_quality_settings: Some(path),
-                ..WebToolConfig::default()
-            };
-            assert!(
-                matches!(
-                    run_browser_preview_page(&ws, &c, &url_args, &cancelled, |_, _| {}),
-                    ToolRun::Cancelled { entered: true }
-                ),
-                "preview must ignore {label} settings"
-            );
-            assert!(
-                matches!(
-                    run_browser_download_url_to_server(&ws, 7, &c, None, &url_args, &cancelled),
-                    ToolRun::Cancelled { entered: true }
-                ),
-                "download must ignore {label} settings"
-            );
-        }
-
-        for mode in ["preview", "download"] {
-            let ws_bg = ws.clone();
-            let fifo_bg = settings_fifo.clone();
-            let args_bg = url_args.clone();
-            let res = w32_run_nonblocking(&settings_fifo, mode, move || {
-                let c = WebToolConfig {
-                    fetch_quality_settings: Some(fifo_bg),
-                    ..WebToolConfig::default()
-                };
-                let tok = CancelToken::new();
-                tok.cancel("test");
-                if mode == "preview" {
-                    run_browser_preview_page(&ws_bg, &c, &args_bg, &tok, |_, _| {})
-                } else {
-                    run_browser_download_url_to_server(&ws_bg, 7, &c, None, &args_bg, &tok)
-                }
-            });
-            assert!(
-                matches!(res, ToolRun::Cancelled { entered: true }),
-                "{mode}: {res:?}"
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn w32_browser_download_stages_atomically_hashes_and_refuses_symlinks() {
-        use std::io::Write as _;
-        use std::net::{TcpListener, TcpStream};
-        use std::os::unix::fs::{symlink, PermissionsExt};
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let ws = dir.path().join("ws");
-        fs::create_dir(&ws).unwrap();
-        let payload = b"hello browser download";
-        let expected_sha = hex::encode(Sha256::digest(payload));
-
-        let spawn_once = || {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            let handle = thread::spawn(move || {
-                if let Ok((mut s, _)) = listener.accept() {
-                    let mut req = [0u8; 2048];
-                    let _ = s.read(&mut req);
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        payload.len()
-                    );
-                    let _ = s.write_all(hdr.as_bytes());
-                    let _ = s.write_all(payload);
-                    let _ = s.flush();
-                }
-            });
-            (addr, handle)
-        };
-
-        let cancel = CancelToken::new();
-        let cfg = WebToolConfig {
-            allow_private_ips: true,
-            ..WebToolConfig::default()
-        };
-
-        let (addr1, srv1) = spawn_once();
-        let ok_url = format!("http://{addr1}/ok.bin");
-        let res = run_browser_download_url_to_server(
-            &ws,
-            7,
-            &cfg,
-            None,
-            &json!({"url": ok_url}),
-            &cancel,
-        );
-        let _ = srv1.join();
-        let ToolRun::Finished {
-            is_error: false,
-            output,
-        } = res
-        else {
-            panic!("expected successful download, got {res:?}");
-        };
-        let doc: Value = serde_json::from_str(&output).unwrap();
-        assert_eq!(doc["bytes"], payload.len());
-        assert_eq!(doc["sha256"], expected_sha);
-        let staged_ok = std::path::PathBuf::from(doc["path"].as_str().unwrap());
-        assert_eq!(fs::read(&staged_ok).unwrap(), payload);
-        assert_eq!(
-            fs::metadata(&staged_ok).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-
-        let (addr2, srv2) = spawn_once();
-        let link_url = format!("http://{addr2}/link.bin");
-        let link_hash = hex::encode(Sha256::digest(link_url.as_bytes()));
-        let staging_dir = ws.join(".tofu-staging");
-        let victim = dir.path().join("victim.bin");
-        fs::write(&victim, b"keep").unwrap();
-        let staged_link = staging_dir.join(format!("{}-link.bin", &link_hash[..12]));
-        symlink(&victim, &staged_link).unwrap();
-        let res = run_browser_download_url_to_server(
-            &ws,
-            7,
-            &cfg,
-            None,
-            &json!({"url": link_url}),
-            &cancel,
-        );
-        let _ = TcpStream::connect(addr2);
-        let _ = srv2.join();
-        assert!(
-            matches!(res, ToolRun::Finished { is_error: true, .. }),
-            "{res:?}"
-        );
-        assert!(fs::symlink_metadata(&staged_link)
-            .unwrap()
-            .file_type()
-            .is_symlink());
-        assert_eq!(fs::read(&victim).unwrap(), b"keep");
-
-        // Fallback path uses write_private_bytes_atomic (refuses symlink, sets 0o600).
-        let fb_link_url = "http://127.0.0.1:1/fb-link.bin";
-        let fb_hash = hex::encode(Sha256::digest(fb_link_url.as_bytes()));
-        let victim2 = dir.path().join("victim2.bin");
-        fs::write(&victim2, b"keep2").unwrap();
-        let fb_staged_link = staging_dir.join(format!("{}-fb-link.bin", &fb_hash[..12]));
-        symlink(&victim2, &fb_staged_link).unwrap();
-
-        let bridge = BrowserBridge::new(ws.clone());
-        let b_bg = Arc::clone(&bridge);
-        let ext = thread::spawn(move || {
-            let mut poll = json!({"clientId":"dl","profile":"work","protocolVersion":2,
-                "capabilities":["read","downloads"],"results":[]});
-            for _ in 0..2 {
-                let Ok(resp) = b_bg.poll(7, &poll) else {
-                    break;
-                };
-                let Some(cmd) = resp["commands"].as_array().and_then(|a| a.first()) else {
-                    break;
-                };
-                poll["results"] =
-                    json!([{"id": cmd["id"], "error": null, "result": {"dataBase64": "YWJj"}}]);
-            }
-            let _ = b_bg.poll(7, &poll);
-        });
-        let ready = Instant::now() + Duration::from_secs(5);
-        while bridge.select_device(7, Some("dl")).is_err() {
-            assert!(Instant::now() < ready, "fixture browser did not register");
-            thread::yield_now();
-        }
-        let bt = BrowserTools::for_turn(&bridge, &json!({})).unwrap();
-        let deny_cfg = WebToolConfig {
-            allow_private_ips: false,
-            ..WebToolConfig::default()
-        };
-
-        let fb_err = run_browser_download_url_to_server(
-            &ws,
-            7,
-            &deny_cfg,
-            Some(&bt),
-            &json!({"url": fb_link_url}),
-            &cancel,
-        );
-        let fb_ok = run_browser_download_url_to_server(
-            &ws,
-            7,
-            &deny_cfg,
-            Some(&bt),
-            &json!({"url": "http://127.0.0.1:1/fb-ok.bin"}),
-            &cancel,
-        );
-        bridge.close();
-        let _ = ext.join();
-
-        assert!(
-            matches!(fb_err, ToolRun::Finished { is_error: true, .. }),
-            "{fb_err:?}"
-        );
-        assert!(fs::symlink_metadata(&fb_staged_link)
-            .unwrap()
-            .file_type()
-            .is_symlink());
-        assert_eq!(fs::read(&victim2).unwrap(), b"keep2");
-        let ToolRun::Finished {
-            is_error: false,
-            output,
-        } = fb_ok
-        else {
-            panic!("expected fallback download ok, got {fb_ok:?}");
-        };
-        let doc: Value = serde_json::from_str(&output).unwrap();
-        let fb_ok_path = std::path::PathBuf::from(doc["path"].as_str().unwrap());
-        assert_eq!(fs::read(&fb_ok_path).unwrap(), b"abc");
-        assert_eq!(
-            fs::metadata(&fb_ok_path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        let tmps: Vec<_> = fs::read_dir(&staging_dir)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
-            .collect();
-        assert!(tmps.is_empty(), "leftover temps: {tmps:?}");
-    }
 }
+
+#[cfg(test)]
+#[path = "browser_w3a_tests.rs"]
+mod w3a_tests;

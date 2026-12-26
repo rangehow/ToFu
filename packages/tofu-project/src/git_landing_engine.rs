@@ -2151,7 +2151,16 @@ pub fn bl_commit_tree_rust(
 /// Canonical ref prefix for Layer 1 integration branches (`refs/heads/tofu/integration/<slug>`).
 pub const INTEGRATION_REF_PREFIX: &str = "refs/heads/tofu/integration/";
 
-const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+/// Compute the Git zero object ID matching the repository's hash length
+/// (40 zeros for SHA-1, 64 zeros for SHA-256).
+pub(crate) fn zero_oid_for(oid: &str) -> String {
+    let len = if matches!(oid.len(), 40 | 64) {
+        oid.len()
+    } else {
+        40
+    };
+    "0".repeat(len)
+}
 
 /// Structured conflict returned when syncing an integration ref into a dirty
 /// canonical checkout whose uncommitted files overlap the integration delta.
@@ -2567,10 +2576,11 @@ pub fn land_to_integration_ref_with_env(
     }
     let integration_ref = normalize_integration_ref_name_with_env(&top, integration_ref_name, env)?;
 
+    let zero_oid = zero_oid_for(&head_oid);
     let (merge_commit, base_oid) = loop {
         let current_int_oid = cl_rev(&top, &integration_ref, env)?;
         let expected_old = if current_int_oid.is_empty() {
-            ZERO_OID
+            zero_oid.as_str()
         } else {
             current_int_oid.as_str()
         };

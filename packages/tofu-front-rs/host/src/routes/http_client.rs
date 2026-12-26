@@ -1857,10 +1857,10 @@ async fn resolve_provider_target(
     // same `provider_id`); reject dangling `provider_access_id` references.
     if !provider_access_id.is_empty()
         && !accesses.is_empty()
-        && !accesses
-            .iter()
-            .filter_map(Value::as_object)
-            .any(|a| str_field(a, "provider_access_id") == provider_access_id)
+        && !accesses.iter().filter_map(Value::as_object).any(|a| {
+            str_field(a, "provider_access_id") == provider_access_id
+                || str_field(a, "id") == provider_access_id
+        })
     {
         return Err(format!(
             "Provider access {provider_access_id:?} is missing from owner model routing"

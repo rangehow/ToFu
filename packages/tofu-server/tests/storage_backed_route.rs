@@ -2851,13 +2851,7 @@ fn supervision_intervene_stop_persists_durable_stop_fence() {
 
     let route = format!("/api/v4/conversations/{conversation}/intervene");
     let body = json!({"action": "stop", "reason": "stale_ship"}).to_string();
-    let response = request_with_body(
-        server.address,
-        "POST",
-        &route,
-        Some("application/json"),
-        &body,
-    );
+    let response = request_with_body(server.address, "POST", &route, None, &body);
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     drop(server);
 

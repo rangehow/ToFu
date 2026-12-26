@@ -172,45 +172,7 @@ impl Drop for CommandRoundGuard {
     }
 }
 
-/// Default `ResourceClass::Retention` TTL for in-memory settled task views
-/// (matches `TOFU_CHAT_TASK_TERMINAL_TTL_SECONDS` in `contracts/resource_policy_v1.json`).
-const DEFAULT_SETTLED_RETENTION_TTL_SECONDS: u64 = 600;
-const DEFAULT_SETTLED_RETENTION_MAX_ENTRIES: usize = 4096;
-
-fn settled_retention_ttl_ms() -> u64 {
-    std::env::var("TOFU_CHAT_TASK_TERMINAL_TTL_SECONDS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|secs| *secs > 0)
-        .unwrap_or(DEFAULT_SETTLED_RETENTION_TTL_SECONDS)
-        .saturating_mul(1_000)
-}
-
-fn prune_settled_turns(settled: &mut HashMap<String, SettledTaskEntry>, now_ms: u64) {
-    let cutoff = now_ms.saturating_sub(settled_retention_ttl_ms());
-    settled.retain(|_, entry| entry.finished_at_ms >= cutoff);
-    if settled.len() > DEFAULT_SETTLED_RETENTION_MAX_ENTRIES {
-        let mut by_age: Vec<(u64, String)> = settled
-            .iter()
-            .map(|(id, entry)| (entry.finished_at_ms, id.clone()))
-            .collect();
-        by_age.sort_by_key(|(finished, _)| *finished);
-        let overflow = settled
-            .len()
-            .saturating_sub(DEFAULT_SETTLED_RETENTION_MAX_ENTRIES);
-        for (_, id) in by_age.into_iter().take(overflow) {
-            settled.remove(&id);
-        }
-    }
-}
-
-struct SettledTaskEntry {
-    owner_user_id: u64,
-    started_at_ms: u64,
-    finished_at_ms: u64,
-    task_id: String,
-    snapshot: Value,
-}
+use super::settled_turns::{SettledTaskEntry, SettledTurnsTable};
 
 /// Owner-scoped registry of live Turns and background commands hosted in this
 /// resident process. Holds no capacity cap: every accepted Turn registers freely.
@@ -222,7 +184,7 @@ pub struct ActiveTurnRegistry {
     /// reaching a resumable boundary), so a stop observes quiescence instead of
     /// polling a wall clock (`engine::restart_drain`).
     turns_cv: Condvar,
-    settled_turns: Mutex<HashMap<String, SettledTaskEntry>>,
+    pub(super) settled_turns: Mutex<SettledTurnsTable>,
     /// A planned restart is draining: new attempt admissions are refused so the
     /// successor process owns them (`engine::restart_drain`).
     quiescing: std::sync::atomic::AtomicBool,
@@ -596,15 +558,14 @@ impl ActiveTurnRegistry {
             return false;
         };
         let finished_at_ms = now_unix_ms();
-        let settled = SettledTaskEntry {
-            owner_user_id: entry.owner_user_id,
-            started_at_ms: entry.started_at_ms,
+        let settled = SettledTaskEntry::new(
+            entry.owner_user_id,
+            entry.started_at_ms,
             finished_at_ms,
-            task_id: entry.task_id.clone(),
-            snapshot: Self::project_settled_task_view(&entry, finished_at_ms),
-        };
-        settled_map.insert(entry.task_id, settled);
-        prune_settled_turns(&mut settled_map, finished_at_ms);
+            entry.task_id.clone(),
+            Self::project_settled_task_view(&entry, finished_at_ms),
+        );
+        settled_map.insert(entry.task_id, settled, finished_at_ms);
         drop(settled_map);
         self.turns_cv.notify_all();
         true
@@ -1570,7 +1531,7 @@ impl ActiveTurnRegistry {
         // Consistent lock order: `settled_turns` -> `turns`.
         let mut settled_guard = include_settled.then(|| {
             let mut map = self.settled_turns.lock().unwrap_or_else(|e| e.into_inner());
-            prune_settled_turns(&mut map, now_unix_ms());
+            map.evict_expired(now_unix_ms());
             map
         });
         let mut rows: Vec<(bool, u64, String, Value)> = {
@@ -1619,7 +1580,7 @@ impl ActiveTurnRegistry {
     pub fn remove_settled_task_owned(&self, owner_user_id: u64, task_id: &str) -> Option<Value> {
         // Consistent lock order: `settled_turns` -> `turns`.
         let mut settled = self.settled_turns.lock().unwrap_or_else(|e| e.into_inner());
-        prune_settled_turns(&mut settled, now_unix_ms());
+        settled.evict_expired(now_unix_ms());
         {
             let active = self.turns.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = active.get(task_id) {

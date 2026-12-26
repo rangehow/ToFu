@@ -4,6 +4,7 @@
 import '../../../styles/application/09-workunit.css';
 import '../../../styles/application/09-workunit-outline.css';
 import { createLifecycleScope, type LifecycleScope } from '../../../lifecycle';
+import { isDocumentEffectivelyHidden } from '../../../core/native-bridge';
 import { createWorkUnitView } from './view';
 import { renderWorkUnitShell } from './shell';
 import { statusLabel } from './labels';
@@ -151,7 +152,7 @@ export function createWorkUnitTracker(ports: WorkUnitPorts) {
     });
     observer.observe(doc.body, { childList: true, subtree: true });
     scope.listen(doc, 'visibilitychange', () => {
-      if (doc.hidden) { if (pollTimer) scope?.cancelTimeout(pollTimer); pollTimer = 0; }
+      if (isDocumentEffectivelyHidden(doc)) { if (pollTimer) scope?.cancelTimeout(pollTimer); pollTimer = 0; }
       else { demand(); for (const entry of entries.values()) if (polling(entry)) void refresh(entry); }
     });
     scope.listen(win, 'tofu:language-change', () => { for (const entry of entries.values()) draw(entry); });

@@ -93,22 +93,38 @@ class LocalKernelCookieTest {
         assertEquals(1, jar.injected.size)
     }
 
-    @Test fun the_reserved_host_is_127_0_0_1_in_every_spelling_the_webview_accepts() {
+    @Test fun the_reserved_hosts_are_127_0_0_1_and_127_0_0_2_in_every_spelling_the_webview_accepts() {
         for (host in listOf("127.0.0.1", "127.1", "127.0.1", "2130706433", "0x7f000001", "0x7f.1", "0X7F.0.0.1", "0177.0.0.1", "017700000001", "127.0.0.1.")) {
+            assertTrue(host, LocalKernelCookie.isLocalHost(host))
+            assertFalse(host, LocalKernelCookie.isSshHost(host))
             assertTrue(host, LocalKernelCookie.isReservedHost(host))
         }
-        for (host in listOf("127.0.0.2", "127.0.0.10", "localhost", "127.0.0.1.example.com", "::1", "10.0.0.1", "1.2.3.4.5", "127.0.0.256", "0x7f.0x100.1", "lab.example", "")) {
+        for (host in listOf("127.0.0.2", "127.2", "127.0.2", "2130706434", "0x7f000002", "0x7f.2", "0X7F.0.0.2", "0177.0.0.2", "017700000002", "127.0.0.2.")) {
+            assertFalse(host, LocalKernelCookie.isLocalHost(host))
+            assertTrue(host, LocalKernelCookie.isSshHost(host))
+            assertTrue(host, LocalKernelCookie.isReservedHost(host))
+        }
+        for (host in listOf("127.0.0.10", "localhost", "127.0.0.1.example.com", "::1", "10.0.0.1", "1.2.3.4.5", "127.0.0.256", "0x7f.0x100.1", "lab.example", "")) {
             assertFalse(host, LocalKernelCookie.isReservedHost(host))
         }
         assertTrue(LocalKernelCookie.isReservedUrl("http://127.1:8080/"))
+        assertTrue(LocalKernelCookie.isReservedUrl("http://127.0.0.2:41234/"))
+        assertTrue(LocalKernelCookie.isReservedUrl("http://2130706434:41234/"))
         assertFalse(LocalKernelCookie.isReservedUrl("http://localhost:8080/"))
         assertFalse(LocalKernelCookie.isReservedUrl("not a url"))
     }
 
-    @Test fun the_webview_reaches_127_0_0_1_only_as_the_front_local_kernels_own_origin() {
+    @Test fun withdrawing_ssh_purges_exactly_the_ssh_forward_origin() {
+        val jar = Jar()
+        LocalKernelCookie.withdrawSsh(jar, 41234)
+        assertEquals(listOf("http://127.0.0.2:41234" to "http://127.0.0.2:41234/"), jar.purged)
+    }
+
+    @Test fun the_webview_isolates_both_127_0_0_1_and_127_0_0_2_to_their_exact_front_kernel_origin() {
         assertTrue(LocalKernelCookie.webViewMayLoad(local, "http://127.0.0.1:43567/api/v4/meta"))
-        assertFalse("another listener on the device", LocalKernelCookie.webViewMayLoad(local, "http://127.0.0.1:9999/"))
+        assertFalse("another listener on 127.0.0.1", LocalKernelCookie.webViewMayLoad(local, "http://127.0.0.1:9999/"))
         assertFalse(LocalKernelCookie.webViewMayLoad(local, "https://127.0.0.1:43567/"))
+        assertFalse("LOCAL front cannot reach SSH host", LocalKernelCookie.webViewMayLoad(local, "http://127.0.0.2:41234/"))
         assertTrue(LocalKernelCookie.webViewMayLoad(local, "https://cdn.example/app.js"))
         assertTrue("not http(s): not the cookie's concern", LocalKernelCookie.webViewMayLoad(local, "data:text/plain,hi"))
 
@@ -117,10 +133,17 @@ class LocalKernelCookieTest {
             assertTrue("${front.kind} front", LocalKernelCookie.webViewMayLoad(front, front.baseUrl))
         }
         assertTrue(LocalKernelCookie.webViewMayLoad(ssh, "http://127.0.0.2:41234/api/push"))
+        assertFalse("SSH front cannot reach another 127.0.0.2 port", LocalKernelCookie.webViewMayLoad(ssh, "http://127.0.0.2:9999/"))
+        assertFalse("SSH front cannot reach https://127.0.0.2", LocalKernelCookie.webViewMayLoad(ssh, "https://127.0.0.2:41234/"))
+        assertFalse("REMOTE_URL front cannot reach SSH host", LocalKernelCookie.webViewMayLoad(url, "http://127.0.0.2:41234/"))
+        assertFalse("REMOTE_URL front cannot reach alt-spelled SSH host", LocalKernelCookie.webViewMayLoad(url, "http://127.2:41234/"))
     }
 
-    @Test fun a_url_kernel_cannot_be_saved_on_this_phones_host() {
-        for (address in listOf("http://127.0.0.1:15000/", "http://127.1:15000/", "http://2130706433:15000/")) {
+    @Test fun a_url_kernel_cannot_be_saved_on_either_reserved_loopback_host() {
+        for (address in listOf(
+            "http://127.0.0.1:15000/", "http://127.1:15000/", "http://2130706433:15000/",
+            "http://127.0.0.2:15000/", "http://127.2:15000/", "http://2130706434:15000/",
+        )) {
             val result = ProfileForm.validate("termux", address, AuthType.NONE, "", emptySet())
             assertEquals(address, LocalKernelCookie.RESERVED_HOST_MESSAGE, result.errors["baseUrl"])
         }

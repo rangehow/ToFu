@@ -282,4 +282,36 @@ describe('OnboardingSurface', () => {
     expect(repopulateModels).toHaveBeenCalledTimes(1);
     expect(document.getElementById('obStart')).not.toBeNull();
   });
+
+  it('normalizes scheme-less loopback URLs to http:// before keyless validation', async () => {
+    const probeProvider = vi.fn(async () => ({
+      model_count: 2,
+      provider_bundle: {
+        provider: { provider_id: 'local-ollama', name: 'Ollama' },
+        credentials: [{ credential_id: 'local-id', kind: 'local_identity' }],
+        offerings: [{ offering_id: 'qwen3' }],
+      },
+    }));
+    const getModelRouting = vi.fn(async () => ({ revision: 1 }));
+    const createProvider = vi.fn(async () => ({ provider: { provider_id: 'local-ollama' }, revision: 2 }));
+
+    const ctrl = createOnboardingController({
+      t: (k) => k,
+      probeProvider,
+      getModelRouting,
+      createProvider,
+      repopulateModels: vi.fn(),
+    });
+    ctrl.maybeShow({ force: true });
+    document.getElementById('obCardApi')!.click();
+    await flush();
+
+    const baseInput = document.getElementById('obApiUrl') as HTMLInputElement;
+    baseInput.value = '127.0.0.1:11434/v1';
+    baseInput.dispatchEvent(new Event('input', { bubbles: true }));
+    // Leave API key blank — loopback host must allow keyless probe over http://
+    document.getElementById('obApiGo')!.click();
+    await flush();
+    expect(probeProvider).toHaveBeenCalledWith('http://127.0.0.1:11434/v1', '');
+  });
 });

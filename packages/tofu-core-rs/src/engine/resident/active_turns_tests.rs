@@ -461,13 +461,14 @@ fn settled_turns_prunes_expired_entries_under_retention_policy() {
         let mut settled = registry.settled_turns.lock().unwrap();
         settled.insert(
             "t-old".into(),
-            SettledTaskEntry {
-                owner_user_id: 7,
-                started_at_ms: 1,
-                finished_at_ms: 1,
-                task_id: "t-old".into(),
-                snapshot: json!({"id": "t-old", "active": false, "settled": true}),
-            },
+            SettledTaskEntry::new(
+                7,
+                1,
+                1,
+                "t-old".into(),
+                json!({"id": "t-old", "active": false, "settled": true}),
+            ),
+            1,
         );
     }
     let listed = registry.list_tasks_owned(7, true);

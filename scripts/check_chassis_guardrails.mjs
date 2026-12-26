@@ -38,9 +38,11 @@ const EXCLUDED_DIR_NAMES = new Set([
   ".git",
 ]);
 
-function isTargetBuildDir(name) {
+export function isTargetBuildDir(name) {
   return name === "target" || /^target[-_]/.test(name);
 }
+
+export const isTargetDirName = isTargetBuildDir;
 
 function isExcludedDirName(name) {
   return EXCLUDED_DIR_NAMES.has(name) || isTargetBuildDir(name);
@@ -924,7 +926,7 @@ function findPythonFiles(root) {
         if (
           entry.name === ".git" ||
           entry.name === "node_modules" ||
-          entry.name === "target" ||
+          isTargetDirName(entry.name) ||
           entry.name === "data" ||
           entry.name === "promo" ||
           entry.name === "codex"
@@ -1028,7 +1030,8 @@ export function isHandwrittenSizeTrackedFile(relPosixPath) {
     return false;
   }
   const segments = relPosixPath.split("/");
-  for (const seg of segments) {
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const seg = segments[i];
     if (
       isTargetBuildDir(seg) ||
       seg === "node_modules" ||
@@ -1082,7 +1085,7 @@ export function validateReadableJsonRegistries(root) {
     if (!relPath.endsWith(".json")) continue;
     const segments = relPath.split("/");
     if (
-      segments.some(
+      segments.slice(0, -1).some(
         (seg) =>
           isTargetBuildDir(seg) ||
           ["fixtures", "generated", "node_modules", "vendor", ".git"].includes(seg),
@@ -1228,7 +1231,7 @@ export function evaluateGuardrails(root, baselinePath) {
             .map((loc) => `  - ${loc.file}:${loc.line} (.${loc.method}().${loc.panicOp}())`)
             .join("\n");
           errors.push(
-            `[lock-poison regression] crate \`${crateName}\` has ${curLock} production lock/condvar unwrap/expect(s) (baseline ceiling: ${maxLock}). Use \`.unwrap_or_else(|p| p.into_inner())\` or return a typed error:\n${sample}`,
+            `[lock-poison regression] crate \`${crateName}\` has ${curLock} production lock/condvar unwrap/expect(s) (baseline ceiling: ${maxLock}). Return a typed error / propagate lock poisoning on mutable state machines (only recover via \`.unwrap_or_else(|p| p.into_inner())\` when invariants are demonstrably preserved after a panic):\n${sample}`,
           );
         } else if (curLock < maxLock) {
           tightenHints.push(

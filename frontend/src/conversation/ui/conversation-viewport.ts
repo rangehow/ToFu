@@ -52,7 +52,9 @@ export function createConversationViewportPort(
   const initiallyHidden = isHiddenByWorldWorkspace(viewport);
   let following = true;
   let lastScrollTop = initiallyHidden ? 0 : viewport.scrollTop;
+  let programmaticScrollTarget: number | null = null;
   let lastClientHeight = initiallyHidden ? 0 : viewport.clientHeight;
+  let cachedResizeHeight = lastClientHeight;
   let touchY: number | null = null;
   let cancelScheduled: (() => void) | null = null;
   let scheduledKind: 'follow' | 'turn' | null = null;
@@ -74,20 +76,28 @@ export function createConversationViewportPort(
     try { cancel?.(); }
     catch (error) { console.warn('[ConversationViewport] layout cancellation failed', error); }
   };
-  const suspendFollow = (): void => { following = false; needsResizePin = false; cancelLayout(); };
+  const suspendFollow = (): void => {
+    following = false;
+    needsResizePin = false;
+    programmaticScrollTarget = null;
+    cancelLayout();
+  };
   const onWheel = (event: WheelEvent): void => {
     /* The context card scrolls itself and stays pinned beside the reading, so
      * a wheel over it is no intent to leave the transcript's end. Once the
      * card cannot scroll further the wheel moves the transcript, which the
      * scroll handler judges like any other movement. */
     if ((event.target as Element | null)?.closest?.('[data-conversation-part="turn-context-card"]')) return;
+    programmaticScrollTarget = null;
     if (event.deltaY < 0 || (!following && event.deltaY !== 0)) suspendFollow();
   };
   const onTouchStart = (event: TouchEvent): void => {
+    programmaticScrollTarget = null;
     touchY = event.touches.item(0)?.clientY ?? null;
     if (!following && touchY !== null) cancelLayout();
   };
   const onTouchMove = (event: TouchEvent): void => {
+    programmaticScrollTarget = null;
     const nextY = event.touches.item(0)?.clientY;
     if (touchY !== null && nextY !== undefined && nextY > touchY + 4) {
       suspendFollow();
@@ -96,6 +106,18 @@ export function createConversationViewportPort(
   };
   const onScroll = (): void => {
     const nextTop = viewport.scrollTop;
+    const currentHeight = viewport.clientHeight;
+    const pendingTarget = programmaticScrollTarget;
+    programmaticScrollTarget = null;
+    // Browser subpixel rounding or padding-box/content-box differences can clamp
+    // a programmatic tail-pin slightly below `maxTop`; recognize that settlement
+    // without mistaking it for an upward reader scroll.
+    if (pendingTarget !== null && following && nextTop <= pendingTarget
+        && (pendingTarget - nextTop <= 2 || nearBottomAt(nextTop, currentHeight, 2))) {
+      lastClientHeight = currentHeight;
+      lastScrollTop = nextTop;
+      return;
+    }
     // Intent wins even within the near-bottom slack. An upward wheel followed
     // by a 2px scroll must not rearm the latch and fight the next stream paint.
     const delta = nextTop - lastScrollTop;
@@ -107,8 +129,10 @@ export function createConversationViewportPort(
      * at the physical bottom, which no upward reader movement does, unless the
      * pane also shrank in that layout (chrome above it grew): then the observed
      * pane height changed, which no reader movement does either. */
-    const currentHeight = viewport.clientHeight;
-    const paneResized = currentHeight !== lastClientHeight;
+    const paneResized = lastClientHeight > 0 && currentHeight !== lastClientHeight;
+    if (lastClientHeight === 0 || currentHeight !== lastClientHeight) {
+      cachedResizeHeight = currentHeight;
+    }
     lastClientHeight = currentHeight;
     const nearOne = delta < -0.5 && following ? nearBottomAt(nextTop, currentHeight, 1) : false;
     if (delta < -0.5 && !(following && (nearOne || paneResized))) suspendFollow();
@@ -121,6 +145,7 @@ export function createConversationViewportPort(
     if (event.defaultPrevented) return;
     const target = event.target as Element | null;
     if (target?.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
+    programmaticScrollTarget = null;
     if (['ArrowUp', 'PageUp', 'Home'].includes(event.key)
       || (event.key === ' ' && event.shiftKey)
       || (!following && ['ArrowDown', 'PageDown', 'End', ' '].includes(event.key))) suspendFollow();
@@ -142,13 +167,15 @@ export function createConversationViewportPort(
     const clientHeight = typeof knownClientHeight === 'number'
       && Number.isFinite(knownClientHeight) && knownClientHeight >= 0
       ? knownClientHeight
-      : (lastClientHeight = viewport.clientHeight);
+      : (cachedResizeHeight = lastClientHeight = viewport.clientHeight);
     const maxTop = Math.max(0, scrollHeight - clientHeight);
     const currentTop = viewport.scrollTop;
     if (Math.abs(currentTop - maxTop) <= 0.5) {
+      programmaticScrollTarget = null;
       lastScrollTop = currentTop;
       return;
     }
+    programmaticScrollTarget = maxTop;
     writeTopInstantly(viewport, maxTop);
     // Record maxTop directly instead of reading viewport.scrollTop right after
     // writing, which forces a synchronous layout flush on content-visibility turns.
@@ -171,13 +198,17 @@ export function createConversationViewportPort(
     if (entries && entries.length > 0) {
       const rawHeight = entries[0]?.contentRect?.height;
       if (typeof rawHeight === 'number' && Number.isFinite(rawHeight)) {
-        const prevHeight = lastClientHeight;
+        const prevHeight = cachedResizeHeight;
         if (rawHeight <= 0) {
+          cachedResizeHeight = 0;
           lastClientHeight = 0;
           needsResizePin = false;
           return;
         }
-        lastClientHeight = rawHeight;
+        // Keep floating-point contentRect.height separate from integer padding-box
+        // `lastClientHeight` so `onScroll` never treats a fractional/padding diff
+        // as a pane resize and snaps upward reader scrolls back to bottom.
+        cachedResizeHeight = rawHeight;
         if (rawHeight === prevHeight && !needsResizePin) return;
         needsResizePin = false;
         pinOnResize(rawHeight);
@@ -185,6 +216,7 @@ export function createConversationViewportPort(
       }
     }
     const measured = viewport.clientHeight;
+    cachedResizeHeight = measured;
     lastClientHeight = measured;
     pinOnResize(measured);
   }) : null;
@@ -217,7 +249,7 @@ export function createConversationViewportPort(
   return {
     get following() { return following; },
     isNearBottom: nearBottom,
-    cachedClientHeight: () => (lastClientHeight > 0 ? lastClientHeight : null),
+    cachedClientHeight: () => (cachedResizeHeight > 0 ? cachedResizeHeight : (lastClientHeight > 0 ? lastClientHeight : null)),
     scrollToTurn(root, turnId, onScroll, target) {
       if (disposed || !viewport.contains(root)) return false;
       const findTurn = (): HTMLElement | undefined => {

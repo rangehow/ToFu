@@ -11,16 +11,15 @@ use tofu_contracts::video_attachments::submitted_video_ids;
 use super::turn_references::owned_references;
 use super::turn_submit::{
     attended_tenant, authorize_external_runtime_selection, coordinator_session_role,
-    coordinator_workspace_matches_for_role, is_supported_external_runtime_selection, meaningful,
-    ordinary_project_chat, protected_except_plan, resolve_explicit_external_runtime,
-    resolve_local_cli_external_pair, valid_reply_quotes, AdmissionError, ExternalTurnSelection,
-    LocalCliAutoPolicy,
+    coordinator_workspace_matches_for_role, external_runtime_display_name,
+    is_supported_external_runtime_selection, meaningful, ordinary_project_chat,
+    protected_except_plan, resolve_explicit_external_runtime, resolve_local_cli_external_pair,
+    valid_reply_quotes, AdmissionError, ExternalTurnSelection, LocalCliAutoPolicy,
 };
 use super::*;
 use crate::routes::projects::{coordinator_turn_scope, project_error_response};
 use crate::routes::{raw_json_response, sha256_hex, v4_json_response, v4_problem_with_code};
 use tofu_contracts::coordinator_report::ATTEMPT_SCOPE as COORDINATOR_REPORT_SCOPE;
-use tofu_conversation_sync::execution_identity::OPENCODE_EXTERNAL_RUNTIME_ACTION;
 
 fn resume_anchor_is_empty(parsed: &Map<String, Value>) -> bool {
     parsed
@@ -462,11 +461,7 @@ pub(super) async fn submit(
         };
     let mut effective_regenerate = regenerate;
     if let Some(ref ext) = external_selection {
-        let vendor = if ext.action == OPENCODE_EXTERNAL_RUNTIME_ACTION {
-            "OpenCode"
-        } else {
-            "Antigravity"
-        };
+        let vendor = external_runtime_display_name(ext.action, &ext.selection);
         if !regenerate {
             if late_guidance {
                 return unsupported_msg(&format!(
@@ -484,8 +479,9 @@ pub(super) async fn submit(
     }
     // A declared-owner Turn needs its own binding. An ordinary project chat
     // needs one only when this conversation is that project's bound lead.
+    // Always perform the server-side binding lookup regardless of caller scopes
+    // so a chat-only token cannot bypass coordinator workspace fences.
     let coordinator = if (coordinator_required || project_ordinary)
-        && principal.has_scope("conversations")
         && !conversation_id.starts_with("worker-")
     {
         let project = settings
@@ -506,6 +502,9 @@ pub(super) async fn submit(
             Some(project) => {
                 match coordinator_turn_scope(routes, owner, project, conversation_id).await {
                     Ok(Some(scope)) => {
+                        if !principal.has_scope("conversations") {
+                            return unsupported();
+                        }
                         let Some(canonical) = scope["projectPath"].as_str() else {
                             return unsupported();
                         };
@@ -552,7 +551,11 @@ pub(super) async fn submit(
     let Some(conversation_revision) = metadata.get("rev").and_then(Value::as_u64) else {
         return unavailable();
     };
-    let mut config = match super::turn_submit::ordinary_config_async(
+    let bound_coordinator_root = coordinator
+        .as_ref()
+        .and_then(|scope| scope["projectPath"].as_str())
+        .map(std::path::Path::new);
+    let mut config = match super::turn_submit::ordinary_config_async_with_bound_root(
         routes,
         principal,
         owner,
@@ -561,6 +564,7 @@ pub(super) async fn submit(
         config,
         settings,
         external_selection.as_ref(),
+        bound_coordinator_root,
     )
     .await
     {
@@ -620,9 +624,12 @@ pub(super) async fn submit(
             _ => Map::new(),
         }
     };
+    let tenant_scope = tenant.as_deref().unwrap_or("");
     let receipt_id = format!(
         "conversation-{operation}:{}",
-        sha256_hex(format!("{conversation_id}\n{turn_id}\n{command}").as_bytes())
+        sha256_hex(
+            format!("{tenant_scope}\n{owner}\n{conversation_id}\n{turn_id}\n{command}").as_bytes()
+        )
     );
     let initial_payload = build_payload(effective_regenerate, promoted_from_resume);
     let mut attempt_res = routes

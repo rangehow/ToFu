@@ -128,10 +128,11 @@ pub(super) const UNSAFE_TOOL_FLAGS: [&str; 10] = [
 ];
 pub(super) const UNSAFE_TOOL_STATUSES: [&str; 5] =
     ["error", "failed", "rejected", "interrupted", "running"];
-pub(super) const RESERVED_EXECUTION_FIELDS: [&str; 13] = [
+pub(super) const RESERVED_EXECUTION_FIELDS: [&str; 14] = [
     "_turnOwnerUserId",
     "_turnPrincipalKind",
     "_turnPrincipalSubject",
+    "_turnPrincipalSubjectId",
     "_turnPrincipalTenantId",
     "_turnPrincipalScopes",
     "_turnExecutionCaps",
@@ -143,6 +144,29 @@ pub(super) const RESERVED_EXECUTION_FIELDS: [&str; 13] = [
     "_workspaceTaskId",
     tofu_contracts::conversation_dispatch::USAGE_RECOVERY_CONFIRMATION_FIELD,
 ];
+
+/// Canonical union of `contracts/conversation_execution_identity_v1.json`'s
+/// `reservedConfigFields` and legacy runtime execution authority keys.
+pub(super) fn canonical_reserved_execution_fields() -> &'static std::collections::BTreeSet<String> {
+    static FIELDS: std::sync::OnceLock<std::collections::BTreeSet<String>> =
+        std::sync::OnceLock::new();
+    FIELDS.get_or_init(|| {
+        let mut set = std::collections::BTreeSet::new();
+        if let Ok(doc) = serde_json::from_str::<Value>(include_str!(
+            "../../../../../../contracts/conversation_execution_identity_v1.json"
+        )) {
+            if let Ok(contract) =
+                tofu_conversation_sync::execution_identity::IdentityContract::from_value(&doc)
+            {
+                set.extend(contract.reserved_fields);
+            }
+        }
+        for key in RESERVED_EXECUTION_FIELDS {
+            set.insert(key.to_owned());
+        }
+        set
+    })
+}
 
 pub(super) fn server_boot_id() -> &'static str {
     crate::process_boot_id()

@@ -143,4 +143,33 @@ describe('incremental conversation shell projection', () => {
     expect(reconciler.apply({conversation: peer, state: next})).toBe(true);
     expect(reconciler.apply({conversation, state: before})).toBe(true);
   });
+
+  it('skips sidebar catalog rebuilds on streamed content deltas while repainting on lifecycle and phase changes', () => {
+    const reconciler = createTurnProjectionReconciler();
+    const conversation: ProjectedConversation = {};
+    const store = createTurnStore('projection');
+    const catalogCalls: Array<[string, boolean]> = [];
+    let label = '';
+    store.subscribe((state, update) => {
+      const effects: string[] = [];
+      reconciler.apply(ports(conversation, state, effects), update);
+      catalogCalls.push([label, effects.includes('catalog')]);
+    });
+    const step = (name: string, action: TurnAction) => { label = name; store.dispatch(action); };
+    step('snapshot', {type: 'snapshot', snapshot: {conversationRevision: 1,
+      turns: Object.values(initial().turnsById).filter(value => value !== undefined),
+      attempts: Object.values(initial().attemptsById).filter(value => value !== undefined)}});
+    step('content delta 1', event(2));
+    step('content delta 2', event(3));
+    step('phase change', event(4, {phase: {phase: 'tool_exec', seq: 1}}));
+    step('settled', {type: 'snapshot', snapshot: {conversationRevision: 5,
+      turns: [{...turn('live', 1), projectionRevision: 5, status: 'completed'}]}});
+    expect(catalogCalls).toEqual([
+      ['snapshot', true],
+      ['content delta 1', false],
+      ['content delta 2', false],
+      ['phase change', true],
+      ['settled', true],
+    ]);
+  });
 });

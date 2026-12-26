@@ -579,7 +579,7 @@ impl Server {
                 } else {
                     slog!(
                         Warning,
-                        "deferred worker restart proceeding without observed quiescence: outcome={} settlement={} after {:.1}s project={project} source={source} (the requester already holds its 202; this line is the record of what the restart discarded)",
+                        "deferred worker restart proceeding without observed quiescence: outcome={} settlement={} after {:.1}s project={project} source={source} (the requester already holds its 202; this records the gate decision, not the subsequent drain outcomes)",
                         decision.outcome,
                         decision.settlement(),
                         decision.waited_s

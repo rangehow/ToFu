@@ -94,6 +94,20 @@ export interface OnboardingPorts {
   startOAuthLogin?(provider: 'claude' | 'codex'): void;
 }
 
+function normalizeProbeUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  const hostPart = trimmed.split(/[/?#]/)[0]?.toLowerCase() ?? '';
+  const isLoopbackHost = hostPart === 'localhost'
+    || hostPart.startsWith('localhost:')
+    || hostPart === '127.0.0.1'
+    || hostPart.startsWith('127.0.0.1:')
+    || hostPart === '[::1]'
+    || hostPart.startsWith('[::1]:');
+  return `${isLoopbackHost ? 'http' : 'https'}://${trimmed}`;
+}
+
 function isLoopbackUrl(raw: string): boolean {
   try {
     const parsed = new URL(raw);
@@ -405,7 +419,7 @@ export function createOnboardingController(ports: OnboardingPorts) {
     opts: { doneKind?: 'api' | 'gemini'; allowEmptyKey?: boolean; connectingLocalId?: string | null } = {},
   ): Promise<boolean> {
     if (state.submitting) return false;
-    let baseUrl = rawBaseUrl.trim();
+    const baseUrl = normalizeProbeUrl(rawBaseUrl);
     const apiKey = rawApiKey.trim();
     const keylessOk = Boolean(opts.allowEmptyKey) || isLoopbackUrl(baseUrl);
 
@@ -416,10 +430,6 @@ export function createOnboardingController(ports: OnboardingPorts) {
       };
       repaint();
       return false;
-    }
-
-    if (!baseUrl.startsWith('http://') && !baseUrl.startsWith('https://')) {
-      baseUrl = `https://${baseUrl}`;
     }
 
     state = {

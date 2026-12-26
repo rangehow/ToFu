@@ -513,7 +513,7 @@ impl ModelRoutingStore for Arc<StorageV2Client> {
 pub struct CachedModelRoutingStore<S: ModelRoutingStore = Arc<StorageV2Client>> {
     inner: S,
     authorities: Mutex<HashMap<(u64, String), Option<Value>>>,
-    secrets: Mutex<HashMap<(u64, String, String), Option<String>>>,
+    secrets: Mutex<HashMap<(u64, String, String), (Option<String>, u64)>>,
 }
 
 impl<S: ModelRoutingStore> CachedModelRoutingStore<S> {
@@ -523,6 +523,26 @@ impl<S: ModelRoutingStore> CachedModelRoutingStore<S> {
             authorities: Mutex::new(HashMap::new()),
             secrets: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Evict one cached secret entry (for example after explicit rotation).
+    pub fn invalidate_secret(&self, owner_user_id: u64, tenant_id: &str, secret_reference: &str) {
+        self.secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(
+                owner_user_id,
+                tenant_id.to_owned(),
+                secret_reference.to_owned(),
+            ));
+    }
+
+    /// Evict all cached secret entries.
+    pub fn invalidate_all_secrets(&self) {
+        self.secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Return a previously fetched authority snapshot for `(owner_user_id, tenant_id)`,
@@ -579,22 +599,30 @@ impl<S: ModelRoutingStore> ModelRoutingStore for CachedModelRoutingStore<S> {
             tenant_id.to_owned(),
             secret_reference.to_owned(),
         );
-        if let Some(hit) = self
+        let current_epoch =
+            super::oauth::oauth_secret_rotation_epoch(owner_user_id, tenant_id, secret_reference);
+        if let Some((hit, cached_epoch)) = self
             .secrets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .cloned()
         {
-            return Ok(hit);
+            if cached_epoch == current_epoch {
+                return Ok(hit);
+            }
         }
         let fetched = self
             .inner
             .get_secret(owner_user_id, tenant_id, secret_reference)?;
-        self.secrets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, fetched.clone());
+        let post_epoch =
+            super::oauth::oauth_secret_rotation_epoch(owner_user_id, tenant_id, secret_reference);
+        if post_epoch == current_epoch {
+            self.secrets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, (fetched.clone(), current_epoch));
+        }
         Ok(fetched)
     }
 }
@@ -2460,6 +2488,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             creator_id: String,
             logical_model_id: String,
             wire_model_id: String,
+            account_grant_scope: AccountGrantScope,
         }
 
         let mut candidates: Vec<Candidate<'_>> = Vec::new();
@@ -2625,7 +2654,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     else {
                         continue;
                     };
-                    match check_credential_authorization(
+                    let account_grant_scope = match check_credential_authorization_with_accounts(
                         credential,
                         connection_id,
                         &creator_id,
@@ -2635,13 +2664,13 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                         wire_model_id,
                         &revocations,
                     ) {
-                        AuthCheck::Allowed => {}
-                        AuthCheck::Revoked => {
+                        (AuthCheck::Allowed, scope) => scope,
+                        (AuthCheck::Revoked, _) => {
                             saw_revoked = true;
                             continue;
                         }
-                        AuthCheck::Denied => continue,
-                    }
+                        (AuthCheck::Denied, _) => continue,
+                    };
                     let preferred_rank = lookup
                         .preferred_provider_id
                         .as_deref()
@@ -2688,6 +2717,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                         creator_id: creator_id.clone(),
                         logical_model_id: logical_model_id.clone(),
                         wire_model_id: wire_model_id.to_owned(),
+                        account_grant_scope,
                     });
                 }
             }
@@ -2875,8 +2905,10 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
 
                     // Expand all linked `subscription_accounts[]` for this OAuth provider
                     // (default account ranked first, healthy sibling accounts preserved for
-                    // zero-downtime exact-reset failover).
-                    let mut linked_accounts: Vec<&Map<String, Value>> = subscription_accounts
+                    // zero-downtime exact-reset failover). When `codex_account_grants`
+                    // scopes this model to specific accounts, strictly filter out
+                    // unauthorized sibling accounts.
+                    let all_provider_accounts: Vec<&Map<String, Value>> = subscription_accounts
                         .iter()
                         .copied()
                         .filter(|acct| {
@@ -2885,6 +2917,16 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                                 .is_some_and(|p| p.eq_ignore_ascii_case(fallback_provider.as_str()))
                         })
                         .collect();
+                    let provider_has_linked_accounts = !all_provider_accounts.is_empty();
+                    let mut linked_accounts: Vec<&Map<String, Value>> = match &candidate
+                        .account_grant_scope
+                    {
+                        AccountGrantScope::AllAccounts => all_provider_accounts,
+                        AccountGrantScope::ScopedAccounts { allowed, .. } => all_provider_accounts
+                            .into_iter()
+                            .filter(|acct| subscription_account_matches_allowlist(acct, allowed))
+                            .collect(),
+                    };
                     linked_accounts.sort_by(|a, b| {
                         let a_def = if a.get("is_default").and_then(Value::as_bool) == Some(true) {
                             0u8
@@ -2973,7 +3015,8 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     }
 
                     // Fallback to the primary credential secret when no `subscription_accounts`
-                    // rows exist or none could be materialized.
+                    // rows exist or none could be materialized — enforcing `codex_account_grants`
+                    // so an unauthorized primary account never bypasses the allowlist.
                     if materialized.is_empty() {
                         match oauth_mgr.resolve_access_token(
                             lookup.owner_user_id,
@@ -2994,6 +3037,21 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                                 } else {
                                     String::new()
                                 };
+                                let primary_allowed = match &candidate.account_grant_scope {
+                                    AccountGrantScope::AllAccounts => true,
+                                    AccountGrantScope::ScopedAccounts {
+                                        allowed,
+                                        flat_model_allowed,
+                                    } => {
+                                        resolved_account_matches_allowlist(
+                                            &resolved_acct_id,
+                                            allowed,
+                                        ) || (!provider_has_linked_accounts && *flat_model_allowed)
+                                    }
+                                };
+                                if !primary_allowed {
+                                    continue;
+                                }
                                 materialized.push(MaterializedAuth {
                                     oauth_bearer: true,
                                     api_key: tok.access_token,
@@ -3191,6 +3249,52 @@ enum AuthCheck {
     Denied,
 }
 
+enum AccountGrantScope {
+    AllAccounts,
+    ScopedAccounts {
+        allowed: HashSet<String>,
+        flat_model_allowed: bool,
+    },
+}
+
+fn subscription_account_matches_allowlist(
+    acct: &Map<String, Value>,
+    allowed: &HashSet<String>,
+) -> bool {
+    for field in ["subject_fingerprint", "account_fingerprint", "account_id"] {
+        if let Some(val) = acct.get(field).and_then(Value::as_str).map(str::trim) {
+            if !val.is_empty() && allowed.contains(val) {
+                return true;
+            }
+        }
+    }
+    if let Some(acct_id) = acct
+        .get("account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        if !acct_id.is_empty() {
+            let fp = tofu_oauth::jwt::account_fingerprint(acct_id);
+            if !fp.is_empty() && allowed.contains(&fp) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolved_account_matches_allowlist(account_id: &str, allowed: &HashSet<String>) -> bool {
+    let trimmed = account_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if allowed.contains(trimmed) {
+        return true;
+    }
+    let fp = tofu_oauth::jwt::account_fingerprint(trimmed);
+    !fp.is_empty() && allowed.contains(&fp)
+}
+
 struct RevocationEntry {
     model_revoked: bool,
     excluded_wire_model_ids: HashSet<String>,
@@ -3229,6 +3333,8 @@ fn index_revocations(value: Option<&Value>) -> HashMap<(String, String, String),
     map
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn check_credential_authorization(
     credential: &Map<String, Value>,
     connection_id: &str,
@@ -3239,15 +3345,39 @@ fn check_credential_authorization(
     wire_model_id: &str,
     revocations: &HashMap<(String, String, String), RevocationEntry>,
 ) -> AuthCheck {
+    check_credential_authorization_with_accounts(
+        credential,
+        connection_id,
+        creator_id,
+        model_id,
+        offering_id,
+        is_pending_identity,
+        wire_model_id,
+        revocations,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_credential_authorization_with_accounts(
+    credential: &Map<String, Value>,
+    connection_id: &str,
+    creator_id: &str,
+    model_id: &str,
+    offering_id: &str,
+    is_pending_identity: bool,
+    wire_model_id: &str,
+    revocations: &HashMap<(String, String, String), RevocationEntry>,
+) -> (AuthCheck, AccountGrantScope) {
     let Some(auth) = credential.get("authorization").and_then(Value::as_object) else {
-        return AuthCheck::Denied;
+        return (AuthCheck::Denied, AccountGrantScope::AllAccounts);
     };
     let conn_ok = auth
         .get("connection_ids")
         .and_then(Value::as_array)
         .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(connection_id)));
     if !conn_ok {
-        return AuthCheck::Denied;
+        return (AuthCheck::Denied, AccountGrantScope::AllAccounts);
     }
 
     if is_pending_identity {
@@ -3255,19 +3385,22 @@ fn check_credential_authorization(
             .get("codex_account_grants")
             .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()))
         {
-            return AuthCheck::Denied;
+            return (AuthCheck::Denied, AccountGrantScope::AllAccounts);
         }
         if let Some(offering_ids) = auth.get("offering_ids").and_then(Value::as_array) {
             let allowed = offering_ids
                 .iter()
                 .any(|id| id.as_str() == Some(offering_id));
-            return if allowed {
-                AuthCheck::Allowed
-            } else {
-                AuthCheck::Denied
-            };
+            return (
+                if allowed {
+                    AuthCheck::Allowed
+                } else {
+                    AuthCheck::Denied
+                },
+                AccountGrantScope::AllAccounts,
+            );
         }
-        return AuthCheck::Allowed;
+        return (AuthCheck::Allowed, AccountGrantScope::AllAccounts);
     }
 
     if let Some(cred_id) = credential.get("credential_id").and_then(Value::as_str) {
@@ -3277,7 +3410,7 @@ fn check_credential_authorization(
             model_id.to_owned(),
         )) {
             if rev.model_revoked || rev.excluded_wire_model_ids.contains(wire_model_id) {
-                return AuthCheck::Revoked;
+                return (AuthCheck::Revoked, AccountGrantScope::AllAccounts);
             }
         }
     }
@@ -3300,33 +3433,43 @@ fn check_credential_authorization(
             })
         });
     if flat_excluded {
-        return AuthCheck::Revoked;
+        return (AuthCheck::Revoked, AccountGrantScope::AllAccounts);
     }
     let Some(grants) = auth.get("models").and_then(Value::as_array) else {
-        return AuthCheck::Denied;
+        return (AuthCheck::Denied, AccountGrantScope::AllAccounts);
     };
-    for grant in grants.iter().filter_map(Value::as_object) {
-        if grant.get("creator_id").and_then(Value::as_str) == Some(creator_id)
+    let flat_allowed = grants.iter().filter_map(Value::as_object).any(|grant| {
+        grant.get("creator_id").and_then(Value::as_str) == Some(creator_id)
             && grant.get("model_id").and_then(Value::as_str) == Some(model_id)
-        {
-            return AuthCheck::Allowed;
-        }
-    }
+    });
     if let Some(acct_map) = account_grants_obj {
-        let matched = acct_map.values().any(|rows| {
-            rows.as_array().is_some_and(|arr| {
+        let mut allowed_accounts: HashSet<String> = HashSet::new();
+        for (acct_key, rows) in acct_map {
+            let matched = rows.as_array().is_some_and(|arr| {
                 arr.iter().filter_map(Value::as_object).any(|g| {
                     g.get("creator_id").and_then(Value::as_str) == Some(creator_id)
                         && g.get("model_id").and_then(Value::as_str) == Some(model_id)
                         && g.get("wire_model_id").and_then(Value::as_str) == Some(wire_model_id)
                 })
-            })
-        });
-        if matched {
-            return AuthCheck::Allowed;
+            });
+            if matched {
+                allowed_accounts.insert(acct_key.clone());
+            }
+        }
+        if !allowed_accounts.is_empty() {
+            return (
+                AuthCheck::Allowed,
+                AccountGrantScope::ScopedAccounts {
+                    allowed: allowed_accounts,
+                    flat_model_allowed: flat_allowed,
+                },
+            );
         }
     }
-    AuthCheck::Denied
+    if flat_allowed {
+        return (AuthCheck::Allowed, AccountGrantScope::AllAccounts);
+    }
+    (AuthCheck::Denied, AccountGrantScope::AllAccounts)
 }
 
 fn collect_objects(value: Option<&Value>) -> Vec<&Map<String, Value>> {

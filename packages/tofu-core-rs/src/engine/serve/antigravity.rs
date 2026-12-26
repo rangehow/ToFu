@@ -967,19 +967,28 @@ fn build_mode_c_bridge(
     let is_coordinator = coordinator_report.is_some() || session_role.is_coordination_role();
     let coordinator_accepts_files = coordinator_report.as_ref().is_some_and(|b| b.accepts_files);
 
-    let mut tools = super::super::tools::ProductionToolPort::new(
-        PathBuf::from(cwd),
+    let workspace_path = PathBuf::from(cwd);
+    let mut tools = super::super::tools::coordination_runtime::attach_role_workspace_roots(
+        super::super::tools::ProductionToolPort::new(
+            workspace_path.clone(),
+            identity.owner_user_id,
+            &identity.task_id,
+            Some(Arc::clone(&ctx.registry)),
+            ctx.mcp_client.clone(),
+        )
+        .with_storage(Arc::clone(&ctx.client), &identity.conversation_id)
+        .with_domain_cli(Arc::clone(&ctx.domain_cli))
+        .with_session_role(session_role)
+        .with_data_root(ctx.data_root.clone())
+        .with_tenant_id(attempt_tenant_id)
+        .with_disabled_tools(disabled_tools),
+        session_role,
+        &workspace_path,
+        Some(config),
+        Some(ctx.client.as_ref()),
+        Some(ctx.data_root.as_path()),
         identity.owner_user_id,
-        &identity.task_id,
-        Some(Arc::clone(&ctx.registry)),
-        ctx.mcp_client.clone(),
-    )
-    .with_storage(Arc::clone(&ctx.client), &identity.conversation_id)
-    .with_domain_cli(Arc::clone(&ctx.domain_cli))
-    .with_session_role(session_role)
-    .with_data_root(ctx.data_root.clone())
-    .with_tenant_id(attempt_tenant_id)
-    .with_disabled_tools(disabled_tools);
+    );
 
     if let Some(binding) = coordinator_report {
         tools = tools.with_coordinator_report(binding);

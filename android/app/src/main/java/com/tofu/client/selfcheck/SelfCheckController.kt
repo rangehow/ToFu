@@ -46,13 +46,25 @@ object SelfCheckController {
         run ?: SelfCheckRun(environment(context), scope).also { run = it }
     }
 
+    private val recoveryLock = Any()
+
     fun start(context: Context, minutes: Int) {
         val app = context.applicationContext
-        recoverInterruptedRun(app)
-        if (!runner(app).start(minutes)) return
+        if (runner(app).state.value.running) return
         mutableStatus.value = null
-        ContextCompat.startForegroundService(app, Intent(app, SelfCheckService::class.java).setAction(SelfCheckService.ACTION_START))
-        watch(app)
+        scope.launch(Dispatchers.IO) {
+            recoverInterruptedRun(app)
+            if (!runner(app).start(minutes)) return@launch
+            try {
+                ContextCompat.startForegroundService(app, Intent(app, SelfCheckService::class.java).setAction(SelfCheckService.ACTION_START))
+            } catch (_: IllegalStateException) {
+                // Covers Android 12+ ForegroundServiceStartNotAllowedException if backgrounded mid-tap.
+                runner(app).cancel()
+                mutableStatus.value = "not_in_foreground"
+                return@launch
+            }
+            watch(app)
+        }
     }
 
     fun cancel(context: Context) = runner(context).cancel()
@@ -63,34 +75,38 @@ object SelfCheckController {
     private fun watch(context: Context) {
         if (watcher?.isActive == true) return
         watcher = scope.launch {
-            var finished = false
+            var wasRunning = false
             runner(context).state.collect { state ->
                 if (state.running) {
+                    wasRunning = true
                     SelfCheckService.update(context, state)
-                } else if (!finished && state.report != null) {
-                    finished = true
+                } else if (wasRunning) {
+                    wasRunning = false
                     context.stopService(Intent(context, SelfCheckService::class.java))
-                    SelfCheckNotifications.finished(context, state)
+                    if (state.report != null && state.report.status == RunStatus.FINISHED) {
+                        SelfCheckNotifications.finished(context, state)
+                    }
                 }
             }
         }
     }
 
     /**
-     * The previous process died mid-run: kill the pids it recorded (matched by
-     * start time, so a recycled pid is untouched), then turn its last report
-     * into an interrupted one with the app's own exit records — the system's
-     * account of why the process ended.
+     * The previous process died mid-run: kill only persisted `(pid, startTimeTicks)`
+     * pairs whose `/proc/<pid>/stat` start time matches (so a recycled PID is
+     * never signalled), then turn its last report into an interrupted one with
+     * the app's own exit records.
      */
-    fun recoverInterruptedRun(context: Context) {
+    fun recoverInterruptedRun(context: Context) = synchronized(recoveryLock) {
+        if (run?.state?.value?.running == true) return
         val environment = environment(context)
         val store = environment.store
         if (!store.interruptedRun()) return
         val host = environment.stressHost()
-        for (pid in store.pids()) {
-            val stat = host.stat(pid) ?: continue
-            if (stat.zombie) continue
-            runCatching { host.signal(pid, android.os.Process.SIGNAL_KILL) }
+        for (tracked in store.trackedPids()) {
+            val stat = host.stat(tracked.pid) ?: continue
+            if (stat.zombie || stat.startTimeTicks != tracked.startTimeTicks) continue
+            runCatching { host.signal(tracked.pid, android.os.Process.SIGNAL_KILL) }
         }
         val previous = store.previousReportJson()
         val startedAt = "\"startedAt\"\\s*:\\s*\"([^\"]+)\"".toRegex().find(previous.orEmpty())?.groupValues?.get(1)

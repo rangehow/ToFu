@@ -390,6 +390,20 @@ pub trait OAuthRefreshTransport: Send + Sync {
         body: &[u8],
         identity_headers: &[(String, String)],
     ) -> Result<OAuthHttpResponse, String>;
+
+    fn post_refresh_with_cancel(
+        &self,
+        url: &str,
+        content_type: &str,
+        body: &[u8],
+        identity_headers: &[(String, String)],
+        cancel: &CancelToken,
+    ) -> Result<OAuthHttpResponse, String> {
+        if cancel.is_cancelled() {
+            return Err("OAuth refresh cancelled".into());
+        }
+        self.post_refresh(url, content_type, body, identity_headers)
+    }
 }
 
 /// Production pure-Rust HTTPS/HTTP OAuth refresh transport backed by `rustls`.
@@ -406,6 +420,26 @@ impl OAuthRefreshTransport for RustlsOAuthRefreshTransport {
         body: &[u8],
         identity_headers: &[(String, String)],
     ) -> Result<OAuthHttpResponse, String> {
+        self.post_refresh_with_cancel(
+            url,
+            content_type,
+            body,
+            identity_headers,
+            &CancelToken::new(),
+        )
+    }
+
+    fn post_refresh_with_cancel(
+        &self,
+        url: &str,
+        content_type: &str,
+        body: &[u8],
+        identity_headers: &[(String, String)],
+        cancel: &CancelToken,
+    ) -> Result<OAuthHttpResponse, String> {
+        if cancel.is_cancelled() {
+            return Err("OAuth refresh cancelled".into());
+        }
         let mut headers = vec![
             ("Content-Type".to_owned(), content_type.to_owned()),
             ("Accept".to_owned(), "application/json".to_owned()),
@@ -418,7 +452,7 @@ impl OAuthRefreshTransport for RustlsOAuthRefreshTransport {
             &headers,
             Some(body),
             false,
-            &CancelToken::new(),
+            cancel,
         )
         .map_err(|err| err.to_string())?;
         Ok(OAuthHttpResponse {
@@ -463,6 +497,26 @@ impl OAuthRefreshTransport for RoutedOAuthRefreshTransport {
         body: &[u8],
         identity_headers: &[(String, String)],
     ) -> Result<OAuthHttpResponse, String> {
+        self.post_refresh_with_cancel(
+            url,
+            content_type,
+            body,
+            identity_headers,
+            &CancelToken::new(),
+        )
+    }
+
+    fn post_refresh_with_cancel(
+        &self,
+        url: &str,
+        content_type: &str,
+        body: &[u8],
+        identity_headers: &[(String, String)],
+        cancel: &CancelToken,
+    ) -> Result<OAuthHttpResponse, String> {
+        if cancel.is_cancelled() {
+            return Err("OAuth refresh cancelled".into());
+        }
         let mut headers = vec![
             ("Content-Type".to_owned(), content_type.to_owned()),
             ("Accept".to_owned(), "application/json".to_owned()),
@@ -471,6 +525,8 @@ impl OAuthRefreshTransport for RoutedOAuthRefreshTransport {
         if self.web_config.proxy_url.is_none() && self.web_config.tls_config.is_none() {
             let transport = HttpStreamingTransport::new()
                 .map_err(|err| format!("OAuth refresh transport init failed: {err:?}"))?
+                .with_connect_timeout(self.web_config.timeout)
+                .with_io_timeout(self.web_config.timeout)
                 .with_route_service_scope(
                     self.owner_id,
                     Arc::clone(&self.route_service),
@@ -483,7 +539,7 @@ impl OAuthRefreshTransport for RoutedOAuthRefreshTransport {
                 tool_names: Vec::new(),
             };
             let mut stream = transport
-                .open_stream(&sealed, "oauth-refresh", &CancelToken::new())
+                .open_stream(&sealed, "oauth-refresh", cancel)
                 .map_err(|err| format!("OAuth refresh request failed: {err:?}"))?;
             let resp_bytes =
                 read_oauth_refresh_body(&mut stream.reader, self.web_config.max_body_bytes)?;
@@ -499,7 +555,7 @@ impl OAuthRefreshTransport for RoutedOAuthRefreshTransport {
             &headers,
             Some(body),
             false,
-            &CancelToken::new(),
+            cancel,
         )
         .map_err(|err| err.to_string())?;
         Ok(OAuthHttpResponse {
@@ -643,6 +699,41 @@ type RefreshScope = (u64, String, String);
 type RefreshLocks = HashMap<RefreshScope, Arc<Mutex<()>>>;
 static ACTIVE_REFRESHES: LazyLock<Mutex<RefreshLocks>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static OAUTH_ROTATION_SEQ: AtomicU64 = AtomicU64::new(0);
+static OAUTH_ROTATION_EPOCHS: LazyLock<Mutex<HashMap<RefreshScope, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) fn oauth_secret_rotation_epoch(
+    owner_user_id: u64,
+    tenant_id: &str,
+    secret_reference: &str,
+) -> u64 {
+    OAUTH_ROTATION_EPOCHS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(
+            owner_user_id,
+            tenant_id.to_owned(),
+            secret_reference.to_owned(),
+        ))
+        .copied()
+        .unwrap_or(0)
+}
+
+fn record_oauth_secret_rotated(owner_user_id: u64, tenant_id: &str, secret_reference: &str) {
+    let next = OAUTH_ROTATION_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    OAUTH_ROTATION_EPOCHS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(
+            (
+                owner_user_id,
+                tenant_id.to_owned(),
+                secret_reference.to_owned(),
+            ),
+            next,
+        );
+}
 
 struct RefreshGate {
     scope: RefreshScope,
@@ -715,9 +806,73 @@ impl OAuthTokenManager {
         }
     }
 
-    /// Resolve a fresh OAuth access token for `(owner_user_id, tenant_id, secret_reference)`,
-    /// automatically performing an RFC 6749 refresh-token exchange and persisting
-    /// the newly Fernet-sealed record when nearing expiry.
+    fn read_stored_record(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        secret_reference: &str,
+        key_bytes: &[u8],
+        fallback_provider: OAuthProviderKind,
+    ) -> Result<OAuthTokenRecord, RouteResolveError> {
+        let ciphertext = self
+            .store
+            .read_ciphertext(owner_user_id, tenant_id, secret_reference)?
+            .ok_or_else(|| {
+                RouteResolveError::new(
+                    RouteResolveErrorKind::CredentialSecretMissing,
+                    format!("OAuth secret {secret_reference:?} is missing"),
+                )
+            })?;
+        let plaintext = open_secret(&ciphertext, owner_user_id, secret_reference, key_bytes)?;
+        parse_token_record(&plaintext, fallback_provider)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_adopt_host_record(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        secret_reference: &str,
+        key_bytes: &[u8],
+        record: &mut OAuthTokenRecord,
+        now: f64,
+        adopt_refresh_token: bool,
+    ) -> Result<Option<OAuthTokenRecord>, RouteResolveError> {
+        let Some(host) = self.resolve_personal_host_record(owner_user_id, tenant_id, record, now)
+        else {
+            return Ok(None);
+        };
+        if host.credential_source == "local_codex" {
+            if !host.is_expired(now) {
+                return Ok(Some(host));
+            }
+            return Err(RouteResolveError::new(
+                RouteResolveErrorKind::CredentialRevoked,
+                "Shared local Codex login expired — run `codex login` or sign in again",
+            ));
+        }
+        if !host.needs_refresh(now) {
+            if host.access_token != record.access_token
+                || host.refresh_token != record.refresh_token
+            {
+                self.sync_host_token_to_storage(
+                    owner_user_id,
+                    tenant_id,
+                    secret_reference,
+                    key_bytes,
+                    &host,
+                    now,
+                );
+            }
+            return Ok(Some(host));
+        }
+        if adopt_refresh_token && record.refresh_token.is_empty() && !host.refresh_token.is_empty()
+        {
+            *record = host;
+        }
+        Ok(None)
+    }
+
     pub fn resolve_access_token(
         &self,
         owner_user_id: u64,
@@ -726,72 +881,78 @@ impl OAuthTokenManager {
         fallback_provider: OAuthProviderKind,
         existing_plaintext: Option<&str>,
     ) -> Result<OAuthTokenRecord, RouteResolveError> {
+        self.resolve_access_token_with_cancel(
+            owner_user_id,
+            tenant_id,
+            secret_reference,
+            fallback_provider,
+            existing_plaintext,
+            &CancelToken::new(),
+        )
+    }
+
+    pub fn resolve_access_token_with_cancel(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        secret_reference: &str,
+        fallback_provider: OAuthProviderKind,
+        existing_plaintext: Option<&str>,
+        cancel: &CancelToken,
+    ) -> Result<OAuthTokenRecord, RouteResolveError> {
         let key_bytes = self.key_source.resolve_key_bytes()?;
-        let read_current = || {
-            let ciphertext = self
-                .store
-                .read_ciphertext(owner_user_id, tenant_id, secret_reference)?
-                .ok_or_else(|| {
-                    RouteResolveError::new(
-                        RouteResolveErrorKind::CredentialSecretMissing,
-                        format!("OAuth secret {secret_reference:?} is missing"),
-                    )
-                })?;
-            let plaintext = open_secret(&ciphertext, owner_user_id, secret_reference, &key_bytes)?;
-            parse_token_record(&plaintext, fallback_provider)
-        };
-        let record = match existing_plaintext {
+        let mut record = match existing_plaintext {
             Some(plaintext) => parse_token_record(plaintext, fallback_provider)?,
-            None => read_current()?,
+            None => self.read_stored_record(
+                owner_user_id,
+                tenant_id,
+                secret_reference,
+                &key_bytes,
+                fallback_provider,
+            )?,
         };
         let now_initial = self.now_secs();
-        // Resolve borrowed `local_codex` credentials or legacy sentinel envelopes
-        // (`{"format":"tofu.credential-secret/v1","oauth":"codex"}` with no inline tokens)
-        // from the personal host's `config/oauth/{provider}.json` (and `~/.codex/auth.json`).
-        if let Some(host_record) =
-            self.resolve_personal_host_record(owner_user_id, tenant_id, &record, now_initial)
-        {
-            if host_record.credential_source == "local_codex" {
-                if !host_record.is_expired(now_initial) {
-                    return Ok(host_record);
-                }
-                return Err(RouteResolveError::new(
-                    RouteResolveErrorKind::CredentialRevoked,
-                    "Shared local Codex login expired — run `codex login` or sign in again",
-                ));
-            }
-            if !host_record.needs_refresh(now_initial) {
-                return Ok(host_record);
-            }
-            // Service-owned host file has a refresh_token: refresh under the gate below.
+        if let Some(adopted) = self.try_adopt_host_record(
+            owner_user_id,
+            tenant_id,
+            secret_reference,
+            &key_bytes,
+            &mut record,
+            now_initial,
+            false,
+        )? {
+            return Ok(adopted);
         }
         if !record.needs_refresh(now_initial) {
             return Ok(record);
         }
+        if cancel.is_cancelled() {
+            return Err(RouteResolveError::new(
+                RouteResolveErrorKind::StorageUnavailable,
+                "OAuth refresh cancelled",
+            ));
+        }
 
         let gate = RefreshGate::for_secret(owner_user_id, tenant_id, secret_reference);
         let _refresh = gate.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        // Waiting callers may hold a snapshot from before a successful rotation.
-        let mut record = read_current()?;
+        let mut record = self.read_stored_record(
+            owner_user_id,
+            tenant_id,
+            secret_reference,
+            &key_bytes,
+            fallback_provider,
+        )?;
         let now = self.now_secs();
-        if let Some(host_record) =
-            self.resolve_personal_host_record(owner_user_id, tenant_id, &record, now)
-        {
-            if host_record.credential_source == "local_codex" {
-                if !host_record.is_expired(now) {
-                    return Ok(host_record);
-                }
-                return Err(RouteResolveError::new(
-                    RouteResolveErrorKind::CredentialRevoked,
-                    "Shared local Codex login expired — run `codex login` or sign in again",
-                ));
-            }
-            if !host_record.needs_refresh(now) {
-                return Ok(host_record);
-            }
-            if record.refresh_token.is_empty() && !host_record.refresh_token.is_empty() {
-                record = host_record;
-            }
+        if let Some(adopted) = self.try_adopt_host_record(
+            owner_user_id,
+            tenant_id,
+            secret_reference,
+            &key_bytes,
+            &mut record,
+            now,
+            true,
+        )? {
+            return Ok(adopted);
         }
         if !record.needs_refresh(now) {
             return Ok(record);
@@ -808,7 +969,6 @@ impl OAuthTokenManager {
                 ),
             ));
         }
-
         self.execute_refresh_locked(
             owner_user_id,
             tenant_id,
@@ -816,21 +976,10 @@ impl OAuthTokenManager {
             &key_bytes,
             record,
             now,
+            cancel,
         )
     }
 
-    /// Singleflight forced refresh invoked after an upstream HTTP 401 on an active OAuth
-    /// bearer token (early revocation, server-side rotation, or clock skew).
-    ///
-    /// Guarantees:
-    /// - Concurrent 401 callers on the same `(owner, tenant, secret_reference)` share one
-    ///   refresh gate; followers immediately observe the rotated token with zero extra
-    ///   upstream token-endpoint calls.
-    /// - Borrowed `local_codex` credentials re-read `~/.codex/auth.json` fresh from disk
-    ///   (succeeding if `codex` CLI already rotated it) without mutating that file.
-    /// - Terminal refresh failures (`401`/`403`/`invalid_grant`/`refresh_token_reused`)
-    ///   atomically clear the dead `refresh_token` and return `CredentialRevoked` so
-    ///   callers never loop infinitely.
     pub fn force_refresh_access_token(
         &self,
         owner_user_id: u64,
@@ -839,51 +988,73 @@ impl OAuthTokenManager {
         fallback_provider: OAuthProviderKind,
         failed_access_token: &str,
     ) -> Result<OAuthTokenRecord, RouteResolveError> {
+        self.force_refresh_access_token_with_cancel(
+            owner_user_id,
+            tenant_id,
+            secret_reference,
+            fallback_provider,
+            failed_access_token,
+            &CancelToken::new(),
+        )
+    }
+
+    pub fn force_refresh_access_token_with_cancel(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        secret_reference: &str,
+        fallback_provider: OAuthProviderKind,
+        failed_access_token: &str,
+        cancel: &CancelToken,
+    ) -> Result<OAuthTokenRecord, RouteResolveError> {
+        if cancel.is_cancelled() {
+            return Err(RouteResolveError::new(
+                RouteResolveErrorKind::StorageUnavailable,
+                "OAuth refresh cancelled",
+            ));
+        }
         let key_bytes = self.key_source.resolve_key_bytes()?;
         let gate = RefreshGate::for_secret(owner_user_id, tenant_id, secret_reference);
         let _refresh = gate.lock.lock().unwrap_or_else(PoisonError::into_inner);
         let now = self.now_secs();
-
-        let ciphertext = self
-            .store
-            .read_ciphertext(owner_user_id, tenant_id, secret_reference)?
-            .ok_or_else(|| {
-                RouteResolveError::new(
-                    RouteResolveErrorKind::CredentialSecretMissing,
-                    format!("OAuth secret {secret_reference:?} is missing"),
-                )
-            })?;
-        let plaintext = open_secret(&ciphertext, owner_user_id, secret_reference, &key_bytes)?;
-        let mut record = parse_token_record(&plaintext, fallback_provider)?;
-
+        let mut record = self.read_stored_record(
+            owner_user_id,
+            tenant_id,
+            secret_reference,
+            &key_bytes,
+            fallback_provider,
+        )?;
         if let Some(host_record) =
             self.resolve_personal_host_record(owner_user_id, tenant_id, &record, now)
         {
-            if host_record.credential_source == "local_codex" {
-                if !host_record.access_token.is_empty()
-                    && host_record.access_token != failed_access_token
-                    && !host_record.is_expired(now)
-                {
-                    return Ok(host_record);
-                }
-                return Err(RouteResolveError::new(
-                    RouteResolveErrorKind::CredentialRevoked,
-                    "Shared local Codex token was rejected (HTTP 401) — run `codex login` or sign in again",
-                ));
-            }
-            if !host_record.access_token.is_empty()
+            let host_fresh = !host_record.access_token.is_empty()
                 && host_record.access_token != failed_access_token
-                && !host_record.is_expired(now)
-            {
+                && !host_record.is_expired(now);
+            if host_record.credential_source == "local_codex" {
+                return if host_fresh {
+                    Ok(host_record)
+                } else {
+                    Err(RouteResolveError::new(
+                        RouteResolveErrorKind::CredentialRevoked,
+                        "Shared local Codex token was rejected (HTTP 401) — run `codex login` or sign in again",
+                    ))
+                };
+            }
+            if host_fresh {
+                self.sync_host_token_to_storage(
+                    owner_user_id,
+                    tenant_id,
+                    secret_reference,
+                    &key_bytes,
+                    &host_record,
+                    now,
+                );
                 return Ok(host_record);
             }
             if record.refresh_token.is_empty() && !host_record.refresh_token.is_empty() {
                 record = host_record;
             }
         }
-
-        // Another concurrent caller may already have refreshed this secret while we waited
-        // on the singleflight gate.
         if !record.access_token.is_empty()
             && !failed_access_token.is_empty()
             && record.access_token != failed_access_token
@@ -891,14 +1062,12 @@ impl OAuthTokenManager {
         {
             return Ok(record);
         }
-
         if record.credential_source == "local_codex" {
             return Err(RouteResolveError::new(
                 RouteResolveErrorKind::CredentialRevoked,
                 "Shared local Codex token was rejected (HTTP 401) — run `codex login` or sign in again",
             ));
         }
-
         if record.refresh_token.is_empty() {
             return Err(RouteResolveError::new(
                 RouteResolveErrorKind::CredentialRevoked,
@@ -908,7 +1077,6 @@ impl OAuthTokenManager {
                 ),
             ));
         }
-
         self.execute_refresh_locked(
             owner_user_id,
             tenant_id,
@@ -916,9 +1084,74 @@ impl OAuthTokenManager {
             &key_bytes,
             record,
             now,
+            cancel,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn persist_sealed_record(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        secret_reference: &str,
+        key_bytes: &[u8],
+        plaintext: &str,
+        phase: &str,
+        now: f64,
+    ) -> Result<(), RouteResolveError> {
+        let iv = tofu_core_utils::fernet::random_iv().map_err(|err| {
+            RouteResolveError::new(
+                RouteResolveErrorKind::StorageUnavailable,
+                format!("CSPRNG unavailable while sealing OAuth token: {err}"),
+            )
+        })?;
+        let new_ciphertext = seal_secret(
+            plaintext,
+            owner_user_id,
+            secret_reference,
+            key_bytes,
+            iv,
+            now.max(1.0) as u64,
+        )?;
+        self.store.write_ciphertext_with_phase(
+            owner_user_id,
+            tenant_id,
+            secret_reference,
+            &new_ciphertext,
+            phase,
+        )?;
+        record_oauth_secret_rotated(owner_user_id, tenant_id, secret_reference);
+        Ok(())
+    }
+
+    fn sync_host_token_to_storage(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        secret_reference: &str,
+        key_bytes: &[u8],
+        host_record: &OAuthTokenRecord,
+        now: f64,
+    ) {
+        if matches!(
+            host_record.credential_source.as_str(),
+            "local_codex" | "desktop_codex"
+        ) || host_record.access_token.is_empty()
+        {
+            return;
+        }
+        let _ = self.persist_sealed_record(
+            owner_user_id,
+            tenant_id,
+            secret_reference,
+            key_bytes,
+            &host_record.to_json().to_string(),
+            "refresh",
+            now,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn execute_refresh_locked(
         &self,
         owner_user_id: u64,
@@ -927,13 +1160,16 @@ impl OAuthTokenManager {
         key_bytes: &[u8],
         mut record: OAuthTokenRecord,
         now: f64,
+        cancel: &CancelToken,
     ) -> Result<OAuthTokenRecord, RouteResolveError> {
+        if cancel.is_cancelled() {
+            return Err(RouteResolveError::new(
+                RouteResolveErrorKind::StorageUnavailable,
+                "OAuth refresh cancelled",
+            ));
+        }
         let provider = record.provider;
         let failed_access_token = record.access_token.clone();
-        // Coordinate cross-process refreshes on the personal host file using
-        // the same lock ordering as `tofu-front-host` (`*.refresh.lock` before
-        // `*.lock`). Borrowed `local_codex`/`desktop_codex` records never lock
-        // or touch `~/.codex/auth.json`.
         let _host_refresh_lock =
             self.acquire_personal_host_refresh_lock(owner_user_id, tenant_id, &record);
         if _host_refresh_lock.is_some() {
@@ -950,15 +1186,22 @@ impl OAuthTokenManager {
                 return Ok(rotated);
             }
         }
+        if cancel.is_cancelled() {
+            return Err(RouteResolveError::new(
+                RouteResolveErrorKind::StorageUnavailable,
+                "OAuth refresh cancelled",
+            ));
+        }
         let failed_refresh_token = record.refresh_token.trim().to_owned();
         let (content_type, body) = build_refresh_body(&record);
         let response = self
             .transport
-            .post_refresh(
+            .post_refresh_with_cancel(
                 &record.token_url,
                 content_type,
                 &body,
                 &record.refresh_headers(),
+                cancel,
             )
             .map_err(|err| {
                 RouteResolveError::new(
@@ -979,8 +1222,6 @@ impl OAuthTokenManager {
                 } else {
                     err_code.clone()
                 };
-                // Re-read storage before invalidating so a losing refresh race
-                // never wipes a newer rotated refresh_token written by a winner.
                 let current_storage_json = self
                     .store
                     .read_ciphertext(owner_user_id, tenant_id, secret_reference)
@@ -1008,9 +1249,6 @@ impl OAuthTokenManager {
                         ));
                     }
                 }
-                // CAS-invalidate the service-owned personal host file under its
-                // advisory lock; if the file already rotated to a newer token,
-                // keep it and return it instead of wiping either store.
                 if let Some(rotated_host) = self.invalidate_personal_host_record_cas(
                     owner_user_id,
                     tenant_id,
@@ -1024,24 +1262,14 @@ impl OAuthTokenManager {
                             .as_ref()
                             .is_some_and(|s| s.refresh_token.trim() == failed_refresh_token)
                         {
-                            if let Ok(iv) = tofu_core_utils::fernet::random_iv() {
-                                if let Ok(new_ct) = seal_secret(
-                                    &rotated_host.to_json().to_string(),
-                                    owner_user_id,
-                                    secret_reference,
-                                    key_bytes,
-                                    iv,
-                                    now.max(1.0) as u64,
-                                ) {
-                                    let _ = self.store.write_ciphertext_with_phase(
-                                        owner_user_id,
-                                        tenant_id,
-                                        secret_reference,
-                                        &new_ct,
-                                        "refresh",
-                                    );
-                                }
-                            }
+                            self.sync_host_token_to_storage(
+                                owner_user_id,
+                                tenant_id,
+                                secret_reference,
+                                key_bytes,
+                                &rotated_host,
+                                now,
+                            );
                         }
                         return Ok(rotated_host);
                     }
@@ -1053,9 +1281,6 @@ impl OAuthTokenManager {
                         ),
                     ));
                 }
-                // Neither store rotated away from `failed_refresh_token`: CAS-clear
-                // the dead refresh_token in storage using the shared `tofu_oauth`
-                // helper so subsequent turns fail fast with a re-auth prompt.
                 if let Some(ref storage_val) = current_storage_json {
                     let stored_obj = storage_val.as_object();
                     let expected_rt = stored_obj
@@ -1070,24 +1295,15 @@ impl OAuthTokenManager {
                                 if let Some(obj) = invalidated.as_object_mut() {
                                     obj.insert("expire".to_owned(), json!(0.0));
                                 }
-                                if let Ok(iv) = tofu_core_utils::fernet::random_iv() {
-                                    if let Ok(new_ciphertext) = seal_secret(
-                                        &invalidated.to_string(),
-                                        owner_user_id,
-                                        secret_reference,
-                                        key_bytes,
-                                        iv,
-                                        now.max(1.0) as u64,
-                                    ) {
-                                        let _ = self.store.write_ciphertext_with_phase(
-                                            owner_user_id,
-                                            tenant_id,
-                                            secret_reference,
-                                            &new_ciphertext,
-                                            "invalidate",
-                                        );
-                                    }
-                                }
+                                let _ = self.persist_sealed_record(
+                                    owner_user_id,
+                                    tenant_id,
+                                    secret_reference,
+                                    key_bytes,
+                                    &invalidated.to_string(),
+                                    "invalidate",
+                                    now,
+                                );
                             }
                         }
                     }
@@ -1139,12 +1355,15 @@ impl OAuthTokenManager {
             .filter(|&f| f.is_finite() && f > 0.0)
         {
             record.expire_unix_secs = now + expires_in;
-        } else if record.provider == OAuthProviderKind::Codex {
-            if let Some(jwt_exp) = decode_jwt_exp(&record.access_token) {
-                if jwt_exp.is_finite() && jwt_exp > 0.0 {
-                    record.expire_unix_secs = jwt_exp;
-                }
-            }
+        } else if let Some(jwt_exp) = decode_jwt_exp(&record.access_token)
+            .filter(|&e| e.is_finite() && e > now + TOKEN_REFRESH_BUFFER_SECS)
+        {
+            record.expire_unix_secs = jwt_exp;
+        } else if record.expire_unix_secs > 0.0
+            && now >= (record.expire_unix_secs - TOKEN_REFRESH_BUFFER_SECS)
+        {
+            // Guard missing/zero `expires_in` against infinite refresh loops.
+            record.expire_unix_secs = 0.0;
         }
         if record.provider == OAuthProviderKind::Codex && record.account_id.trim().is_empty() {
             let derived = codex_access_token_account_id(&record.access_token);
@@ -1152,29 +1371,14 @@ impl OAuthTokenManager {
                 record.account_id = derived;
             }
         }
-
-        // Re-seal refreshed token with strict ownership binding and write back to storage.
-        let iv = tofu_core_utils::fernet::random_iv().map_err(|err| {
-            RouteResolveError::new(
-                RouteResolveErrorKind::StorageUnavailable,
-                format!("CSPRNG unavailable while sealing OAuth token: {err}"),
-            )
-        })?;
-        let new_plaintext = record.to_json().to_string();
-        let new_ciphertext = seal_secret(
-            &new_plaintext,
-            owner_user_id,
-            secret_reference,
-            key_bytes,
-            iv,
-            now.max(1.0) as u64,
-        )?;
-        self.store.write_ciphertext_with_phase(
+        self.persist_sealed_record(
             owner_user_id,
             tenant_id,
             secret_reference,
-            &new_ciphertext,
+            key_bytes,
+            &record.to_json().to_string(),
             "refresh",
+            now,
         )?;
         self.sync_personal_host_record(
             owner_user_id,
@@ -1183,7 +1387,6 @@ impl OAuthTokenManager {
             &failed_refresh_token,
             now,
         );
-
         Ok(record)
     }
 
@@ -1193,6 +1396,7 @@ impl OAuthTokenManager {
         tenant_id: &str,
         record: &OAuthTokenRecord,
     ) -> Option<PathBuf> {
+        // TODO(enterprise): personal desktop host OAuth file bridge is single-user only.
         if owner_user_id != 1 || !tenant_id.is_empty() {
             return None;
         }
@@ -1265,7 +1469,18 @@ impl OAuthTokenManager {
             return None;
         }
         let host_rec = OAuthTokenRecord::from_json(&existing, record.provider).ok()?;
-        is_fresher(&host_rec).then_some(host_rec)
+        if is_fresher(&host_rec) {
+            self.sync_host_token_to_storage(
+                owner_user_id,
+                tenant_id,
+                secret_reference,
+                key_bytes,
+                &host_rec,
+                now,
+            );
+            return Some(host_rec);
+        }
+        None
     }
 
     /// CAS-invalidate the service-owned personal host's `config/oauth/{provider}.json`
@@ -1398,6 +1613,7 @@ impl OAuthTokenManager {
         if !is_shared_ref && !is_sentinel {
             return None;
         }
+        // TODO(enterprise): personal desktop host OAuth file lookup is single-user only.
         if owner_user_id != 1 || !tenant_id.is_empty() {
             return None;
         }
@@ -1618,609 +1834,5 @@ fn now_unix_nanos() -> u128 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn codex_model_headers_emit_required_cloaking_and_refresh_headers_stay_empty() {
-        let record = OAuthTokenRecord::from_json(
-            &json!({
-                "provider": "codex",
-                "access_token": "tok-codex",
-                "refresh_token": "rt-codex",
-                "account_id": "acct-123",
-                "expire": 2_000_000_000.0
-            }),
-            OAuthProviderKind::Codex,
-        )
-        .unwrap();
-        let headers = record.model_headers();
-        let has = |k: &str| {
-            headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(k))
-                .map(|(_, v)| v.as_str())
-        };
-        assert_eq!(has("originator"), Some("codex-tui"));
-        assert_eq!(has("chatgpt-account-id"), Some("acct-123"));
-        assert!(has("user-agent").is_some_and(|ua| ua.contains("codex-tui")));
-        assert!(has("session-id").is_some_and(|s| !s.is_empty()));
-        assert!(has("thread-id").is_some_and(|s| !s.is_empty()));
-        assert!(record.refresh_headers().is_empty());
-    }
-
-    const TEST_FERNET_KEY: &[u8] = b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-
-    #[derive(Default)]
-    struct MemStore {
-        rows: Mutex<HashMap<(u64, String, String), String>>,
-        phases: Mutex<Vec<String>>,
-    }
-
-    impl MemStore {
-        fn seed(&self, owner: u64, tenant: &str, secret_ref: &str, doc: &Value) {
-            let ct = seal_secret(
-                &doc.to_string(),
-                owner,
-                secret_ref,
-                TEST_FERNET_KEY,
-                [9u8; 16],
-                1_800_000_000,
-            )
-            .unwrap();
-            self.rows
-                .lock()
-                .unwrap()
-                .insert((owner, tenant.to_owned(), secret_ref.to_owned()), ct);
-        }
-
-        fn read_json(&self, owner: u64, tenant: &str, secret_ref: &str) -> Value {
-            let ct = self
-                .rows
-                .lock()
-                .unwrap()
-                .get(&(owner, tenant.to_owned(), secret_ref.to_owned()))
-                .cloned()
-                .unwrap();
-            let pt = open_secret(&ct, owner, secret_ref, TEST_FERNET_KEY).unwrap();
-            serde_json::from_str(&pt).unwrap()
-        }
-    }
-
-    impl OAuthSecretStore for MemStore {
-        fn read_ciphertext(
-            &self,
-            owner_user_id: u64,
-            tenant_id: &str,
-            secret_reference: &str,
-        ) -> Result<Option<String>, RouteResolveError> {
-            Ok(self
-                .rows
-                .lock()
-                .unwrap()
-                .get(&(
-                    owner_user_id,
-                    tenant_id.to_owned(),
-                    secret_reference.to_owned(),
-                ))
-                .cloned())
-        }
-
-        fn write_ciphertext(
-            &self,
-            owner_user_id: u64,
-            tenant_id: &str,
-            secret_reference: &str,
-            ciphertext: &str,
-        ) -> Result<(), RouteResolveError> {
-            self.rows.lock().unwrap().insert(
-                (
-                    owner_user_id,
-                    tenant_id.to_owned(),
-                    secret_reference.to_owned(),
-                ),
-                ciphertext.to_owned(),
-            );
-            Ok(())
-        }
-
-        fn write_ciphertext_with_phase(
-            &self,
-            owner_user_id: u64,
-            tenant_id: &str,
-            secret_reference: &str,
-            ciphertext: &str,
-            phase: &str,
-        ) -> Result<(), RouteResolveError> {
-            self.phases.lock().unwrap().push(phase.to_owned());
-            self.write_ciphertext(owner_user_id, tenant_id, secret_reference, ciphertext)
-        }
-    }
-
-    struct HookTransport<F>(F);
-
-    impl<F> OAuthRefreshTransport for HookTransport<F>
-    where
-        F: Fn(&str, &[u8]) -> OAuthHttpResponse + Send + Sync,
-    {
-        fn post_refresh(
-            &self,
-            url: &str,
-            _content_type: &str,
-            body: &[u8],
-            _identity_headers: &[(String, String)],
-        ) -> Result<OAuthHttpResponse, String> {
-            Ok((self.0)(url, body))
-        }
-    }
-
-    fn temp_oauth_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "tofu-oauth-cas-{label}-{}-{}",
-            std::process::id(),
-            now_unix_nanos()
-        ));
-        std::fs::create_dir_all(dir.join("oauth")).unwrap();
-        std::fs::write(dir.join(".secret_encryption.key"), TEST_FERNET_KEY).unwrap();
-        dir
-    }
-
-    #[test]
-    fn terminal_refresh_cas_preserves_and_returns_rotated_storage_token() {
-        let now = 1_800_000_000.0;
-        let secret_ref = "oauth_11111111111111111111111111111111";
-        let store = Arc::new(MemStore::default());
-        store.seed(
-            1,
-            "",
-            secret_ref,
-            &json!({
-                "provider": "codex",
-                "access_token": "at1-expired",
-                "refresh_token": "rt1",
-                "account_id": "acct-1",
-                "expire": now - 10.0,
-            }),
-        );
-        let winner_store = Arc::clone(&store);
-        let transport = Arc::new(HookTransport(move |_: &str, body: &[u8]| {
-            let body_str = String::from_utf8_lossy(body);
-            assert!(body_str.contains("refresh_token=rt1"));
-            // Simulate a concurrent winner process rotating rt1 -> rt2 in storage
-            // while our request with stale rt1 is in flight.
-            winner_store.seed(
-                1,
-                "",
-                secret_ref,
-                &json!({
-                    "provider": "codex",
-                    "access_token": "at2-fresh",
-                    "refresh_token": "rt2",
-                    "account_id": "acct-1",
-                    "expire": now + 3600.0,
-                }),
-            );
-            OAuthHttpResponse {
-                status: 400,
-                body: r#"{"error":"refresh_token_reused"}"#.to_owned(),
-            }
-        }));
-        let mgr = OAuthTokenManager::with_clock(
-            Arc::clone(&store) as Arc<dyn OAuthSecretStore>,
-            transport,
-            SecretKeySource::Explicit(TEST_FERNET_KEY.to_vec()),
-            Arc::new(move || now),
-        );
-        let resolved = mgr
-            .resolve_access_token(1, "", secret_ref, OAuthProviderKind::Codex, None)
-            .expect("losing refresh must return concurrently rotated rt2 instead of failing");
-        assert_eq!(resolved.access_token, "at2-fresh");
-        assert_eq!(resolved.refresh_token, "rt2");
-
-        let persisted = store.read_json(1, "", secret_ref);
-        assert_eq!(persisted["refresh_token"], "rt2");
-        assert_eq!(persisted["access_token"], "at2-fresh");
-        assert!(store.phases.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn terminal_refresh_cas_preserves_rotated_host_file_and_clears_unrotated_dead_token() {
-        let now = 1_800_000_000.0;
-        let secret_ref = "oauth_22222222222222222222222222222222";
-        let cfg = temp_oauth_dir("host-race");
-        let codex_file = cfg.join("oauth").join("codex.json");
-        std::fs::write(
-            &codex_file,
-            json!({
-                "type": "codex",
-                "owner_user_id": 1,
-                "account_id": "acct-1",
-                "access_token": "at1-expired",
-                "refresh_token": "rt1",
-                "expire": now - 10.0,
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let store = Arc::new(MemStore::default());
-        store.seed(
-            1,
-            "",
-            secret_ref,
-            &json!({
-                "provider": "codex",
-                "access_token": "at1-expired",
-                "refresh_token": "rt1",
-                "account_id": "acct-1",
-                "expire": now - 10.0,
-            }),
-        );
-        let host_for_winner = codex_file.clone();
-        let transport = Arc::new(HookTransport(move |_: &str, _: &[u8]| {
-            std::fs::write(
-                &host_for_winner,
-                json!({
-                    "type": "codex",
-                    "owner_user_id": 1,
-                    "account_id": "acct-1",
-                    "access_token": "at2-host-fresh",
-                    "refresh_token": "rt2-host",
-                    "expire": now + 3600.0,
-                })
-                .to_string(),
-            )
-            .unwrap();
-            OAuthHttpResponse {
-                status: 401,
-                body: r#"{"error":"invalid_grant"}"#.to_owned(),
-            }
-        }));
-        let mgr = OAuthTokenManager::with_clock(
-            Arc::clone(&store) as Arc<dyn OAuthSecretStore>,
-            transport,
-            SecretKeySource::ConfigDir(cfg.clone()),
-            Arc::new(move || now),
-        );
-        let resolved = mgr
-            .resolve_access_token(1, "", secret_ref, OAuthProviderKind::Codex, None)
-            .expect("host rotation must rescue losing refresh");
-        assert_eq!(resolved.access_token, "at2-host-fresh");
-        assert_eq!(resolved.refresh_token, "rt2-host");
-        let on_disk: Value = serde_json::from_slice(&std::fs::read(&codex_file).unwrap()).unwrap();
-        assert_eq!(on_disk["refresh_token"], "rt2-host");
-
-        // Now verify a genuine revocation (no concurrent rotation) clears rt2-host.
-        let mgr_revoke = OAuthTokenManager::with_clock(
-            Arc::clone(&store) as Arc<dyn OAuthSecretStore>,
-            Arc::new(HookTransport(|_: &str, _: &[u8]| OAuthHttpResponse {
-                status: 401,
-                body: r#"{"error":"invalid_grant"}"#.to_owned(),
-            })),
-            SecretKeySource::ConfigDir(cfg.clone()),
-            Arc::new(move || now + 7200.0),
-        );
-        let err = mgr_revoke
-            .resolve_access_token(1, "", secret_ref, OAuthProviderKind::Codex, None)
-            .unwrap_err();
-        assert_eq!(err.kind, RouteResolveErrorKind::CredentialRevoked);
-        assert_eq!(store.read_json(1, "", secret_ref)["refresh_token"], "");
-        let on_disk: Value = serde_json::from_slice(&std::fs::read(&codex_file).unwrap()).unwrap();
-        assert_eq!(on_disk["refresh_token"], "");
-        assert!(on_disk["refresh_invalidated_at"].as_f64().is_some());
-        let _ = std::fs::remove_dir_all(&cfg);
-    }
-
-    #[test]
-    fn idempotency_keys_within_same_second_are_distinct() {
-        let sec_nanos: u128 = 1_800_000_000_000_000_000;
-        let k1 = oauth_write_idempotency_key("oauth_ref", "refresh", "ct-a", sec_nanos, 1);
-        let k2 = oauth_write_idempotency_key("oauth_ref", "refresh", "ct-b", sec_nanos, 2);
-        let k3 = oauth_write_idempotency_key("oauth_ref", "invalidate", "ct-b", sec_nanos, 3);
-        let k4 = oauth_write_idempotency_key("oauth_ref", "invalidate", "ct-b", sec_nanos, 4);
-        assert_ne!(k1, k2);
-        assert_ne!(k2, k3);
-        assert_ne!(k3, k4);
-        assert!(k1.contains(":refresh:"));
-        assert!(k3.contains(":invalidate:"));
-    }
-
-    #[test]
-    fn concurrent_sync_personal_host_record_temp_paths_do_not_collide() {
-        let cfg = temp_oauth_dir("concurrent");
-        let codex_file = cfg.join("oauth").join("codex.json");
-        let now = 1_800_000_000.0;
-        std::fs::write(
-            &codex_file,
-            json!({
-                "type": "codex",
-                "owner_user_id": 1,
-                "account_id": "acct-1",
-                "access_token": "at-init",
-                "refresh_token": "rt-init",
-                "expire": now + 100.0,
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let store = Arc::new(MemStore::default());
-        let mgr = OAuthTokenManager::new(
-            store,
-            Arc::new(HookTransport(|_: &str, _: &[u8]| OAuthHttpResponse {
-                status: 500,
-                body: String::new(),
-            })),
-            SecretKeySource::ConfigDir(cfg.clone()),
-        );
-        std::thread::scope(|s| {
-            for idx in 0..8u64 {
-                let mgr = Arc::clone(&mgr);
-                s.spawn(move || {
-                    let rec = OAuthTokenRecord::from_json(
-                        &json!({
-                            "provider": "codex",
-                            "access_token": format!("at-{idx}"),
-                            "refresh_token": format!("rt-{idx}"),
-                            "account_id": "acct-1",
-                            "expire": now + 1000.0 + idx as f64,
-                        }),
-                        OAuthProviderKind::Codex,
-                    )
-                    .unwrap();
-                    mgr.sync_personal_host_record(1, "", &rec, "rt-init", now);
-                });
-            }
-        });
-        let final_doc: Value =
-            serde_json::from_slice(&std::fs::read(&codex_file).unwrap()).unwrap();
-        assert_eq!(final_doc["account_id"], "acct-1");
-        let leftover_tmps: Vec<_> = std::fs::read_dir(cfg.join("oauth"))
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
-            .collect();
-        assert!(
-            leftover_tmps.is_empty(),
-            "leftover tmp files: {leftover_tmps:?}"
-        );
-
-        // Borrowed local_codex shared reference must never be modified.
-        let borrowed_before = json!({
-            "type": "codex",
-            "credential_source": "local_codex",
-            "codex_shared_reference": {"kind": "local", "owner_user_id": 1, "account_id": "acct-1"},
-        })
-        .to_string();
-        std::fs::write(&codex_file, &borrowed_before).unwrap();
-        let rec = OAuthTokenRecord::from_json(
-            &json!({
-                "provider": "codex",
-                "access_token": "at-overwrite",
-                "refresh_token": "rt-overwrite",
-                "account_id": "acct-1",
-                "expire": now + 9999.0,
-            }),
-            OAuthProviderKind::Codex,
-        )
-        .unwrap();
-        mgr.sync_personal_host_record(1, "", &rec, "rt-init", now);
-        assert_eq!(
-            std::fs::read_to_string(&codex_file).unwrap(),
-            borrowed_before
-        );
-        let _ = std::fs::remove_dir_all(&cfg);
-    }
-
-    #[test]
-    fn oauth_refresh_stream_body_respects_max_body_bytes() {
-        use std::io::Read;
-        use std::sync::atomic::AtomicUsize;
-
-        struct CountingCursor {
-            data: Vec<u8>,
-            pos: usize,
-            bytes_read: Arc<AtomicUsize>,
-        }
-
-        impl Read for CountingCursor {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                let remaining = self.data.len().saturating_sub(self.pos);
-                let n = remaining.min(buf.len());
-                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
-                self.pos += n;
-                self.bytes_read.fetch_add(n, Ordering::SeqCst);
-                Ok(n)
-            }
-        }
-
-        let run = |data: Vec<u8>, limit: usize| -> (Result<Vec<u8>, String>, usize) {
-            let bytes_read = Arc::new(AtomicUsize::new(0));
-            let mut reader = CountingCursor {
-                data,
-                pos: 0,
-                bytes_read: Arc::clone(&bytes_read),
-            };
-            let res = read_oauth_refresh_body(&mut reader, limit);
-            (res, bytes_read.load(Ordering::SeqCst))
-        };
-
-        let limit = 256;
-        for over in [limit + 100, limit + 1] {
-            let (res, read) = run(vec![b'a'; over], limit);
-            let err = res.expect_err("oversized OAuth refresh body must fail");
-            assert!(
-                err.contains("OAuth refresh response"),
-                "unexpected error: {err}"
-            );
-            assert_eq!(read, limit + 1, "over={over} consumed {read}");
-        }
-
-        for ok_len in [limit, limit - 10, 0] {
-            let payload = vec![b'b'; ok_len];
-            let (res, read) = run(payload.clone(), limit);
-            assert_eq!(res.expect("bounded body must succeed"), payload);
-            assert_eq!(read, ok_len);
-        }
-
-        // Zero-byte limit permits empty body and rejects 1 byte after reading 1 byte.
-        let (res, read) = run(Vec::new(), 0);
-        assert_eq!(res.expect("empty body at limit 0"), Vec::<u8>::new());
-        assert_eq!(read, 0);
-        let (res, read) = run(vec![b'z'; 10], 0);
-        assert!(res.is_err());
-        assert_eq!(read, 1);
-
-        // Extreme limit must saturate without overflowing or pre-allocating.
-        let (res, read) = run(b"hello".to_vec(), usize::MAX);
-        assert_eq!(res.expect("usize::MAX limit must succeed"), b"hello");
-        assert_eq!(read, 5);
-    }
-
-    #[cfg(unix)]
-    fn make_fifo(path: &Path) {
-        let status = std::process::Command::new("mkfifo")
-            .arg(path)
-            .status()
-            .expect("spawn mkfifo");
-        assert!(status.success(), "mkfifo failed for {}", path.display());
-    }
-
-    #[cfg(unix)]
-    fn run_nonblocking<T: Send + 'static>(
-        fifo: &Path,
-        label: &str,
-        f: impl FnOnce() -> T + Send + 'static,
-    ) -> T {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        use std::sync::mpsc;
-        use std::time::Duration;
-        let (tx, rx) = mpsc::channel();
-        let handle = std::thread::spawn(move || {
-            let _ = tx.send(f());
-        });
-        match rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(value) => {
-                let _ = handle.join();
-                value
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = handle.join();
-                panic!("{label}: worker thread panicked on FIFO");
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let _ = std::fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(fifo);
-                let _ = handle.join();
-                panic!("{label}: blocked on FIFO");
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn host_lock_and_atomic_write_refuse_symlinked_lock_and_target() {
-        use std::os::unix::fs::symlink;
-
-        let dir = temp_oauth_dir("nofollow-write");
-        let lock_path = dir.join("oauth").join("codex.json.lock");
-        let lock_target = dir.join("lock-target");
-        std::fs::write(&lock_target, b"lock-target").unwrap();
-        symlink(&lock_target, &lock_path).unwrap();
-        assert!(
-            acquire_advisory_file_lock(&lock_path).is_none(),
-            "symlinked lock file must be rejected"
-        );
-        std::fs::remove_file(&lock_path).unwrap();
-        make_fifo(&lock_path);
-        let lock_fifo = run_nonblocking(&lock_path, "oauth lock", {
-            let lock_path = lock_path.clone();
-            move || acquire_advisory_file_lock(&lock_path).is_none()
-        });
-        assert!(
-            lock_fifo,
-            "FIFO lock file must be rejected without blocking"
-        );
-        std::fs::remove_file(&lock_path).unwrap();
-
-        let host_path = dir.join("oauth").join("codex.json");
-        let outside = dir.join("outside-host.json");
-        let original = br#"{"refresh_token":"keep"}"#;
-        std::fs::write(&outside, original).unwrap();
-        symlink(&outside, &host_path).unwrap();
-        assert!(
-            !write_host_file_atomic(&host_path, br#"{"refresh_token":"overwrite"}"#),
-            "symlinked host target must be refused"
-        );
-        assert!(std::fs::symlink_metadata(&host_path)
-            .unwrap()
-            .file_type()
-            .is_symlink());
-        assert_eq!(std::fs::read(&outside).unwrap(), original);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn personal_host_record_reads_refuse_symlink_fifo_and_oversized_files() {
-        use std::os::unix::fs::symlink;
-
-        let dir = temp_oauth_dir("nofollow-read");
-        let host_path = dir.join("oauth").join("claude.json");
-        let outside = dir.join("outside-claude.json");
-        std::fs::write(
-            &outside,
-            json!({
-                "provider": "claude",
-                "access_token": "target-token",
-                "refresh_token": "target-refresh",
-            })
-            .to_string(),
-        )
-        .unwrap();
-        symlink(&outside, &host_path).unwrap();
-        let mgr = OAuthTokenManager::new(
-            Arc::new(MemStore::default()),
-            Arc::new(HookTransport(|_: &str, _: &[u8]| OAuthHttpResponse {
-                status: 500,
-                body: String::new(),
-            })),
-            SecretKeySource::ConfigDir(dir.clone()),
-        );
-        let sentinel = OAuthTokenRecord::from_json(
-            &json!({"format": "tofu.credential-secret/v1", "oauth": "claude"}),
-            OAuthProviderKind::Claude,
-        )
-        .unwrap();
-        assert!(
-            mgr.resolve_personal_host_record(1, "", &sentinel, 1_800_000_000.0)
-                .is_none(),
-            "symlinked host record must be rejected"
-        );
-
-        std::fs::remove_file(&host_path).unwrap();
-        make_fifo(&host_path);
-        let fifo_mgr = Arc::clone(&mgr);
-        let fifo_sentinel = sentinel.clone();
-        let fifo_result = run_nonblocking(&host_path, "oauth host record", move || {
-            fifo_mgr.resolve_personal_host_record(1, "", &fifo_sentinel, 1_800_000_000.0)
-        });
-        assert!(
-            fifo_result.is_none(),
-            "FIFO host record must be rejected without blocking"
-        );
-
-        std::fs::remove_file(&host_path).unwrap();
-        let oversized = format!(
-            "{{\"provider\":\"claude\",\"access_token\":\"big\"}}{}",
-            " ".repeat(tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES)
-        );
-        std::fs::write(&host_path, oversized).unwrap();
-        assert!(
-            mgr.resolve_personal_host_record(1, "", &sentinel, 1_800_000_000.0)
-                .is_none(),
-            "oversized host record must be rejected"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "oauth_tests.rs"]
+mod tests;

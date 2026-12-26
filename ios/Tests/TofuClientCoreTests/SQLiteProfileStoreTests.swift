@@ -8,12 +8,12 @@ final class SQLiteProfileStoreTests: XCTestCase {
         let login = try SQLiteProfileStore(path: path.path)
         let editor = try SQLiteProfileStore(path: path.path)
         for mutation in ["url", "alias", "auth", "delete"] {
-            var snapshot = Profile(id: 0, alias: "original", baseUrl: "https://h.example/app/", authType: .codeServerPassword)
+            var snapshot = Profile(id: 0, alias: "original-\(mutation)", baseUrl: "https://h.example/app/", authType: .codeServerPassword)
             snapshot.id = editor.insert(snapshot)
             var changed = snapshot
             switch mutation {
             case "url": changed.baseUrl = "https://new.example/app/"
-            case "alias": changed.alias = "renamed"
+            case "alias": changed.alias = "renamed-\(mutation)"
             case "auth": changed.authType = .none
             default: break
             }
@@ -36,5 +36,19 @@ final class SQLiteProfileStoreTests: XCTestCase {
         XCTAssertEqual(saved?.projectPath, "/new/project")
         XCTAssertEqual(saved?.lastUsedAt, 99)
         XCTAssertEqual(saved?.cookieHost, "h.example")
+    }
+
+    func test_unique_alias_rejects_duplicate_insert_without_stale_rowid() throws {
+        let store = try SQLiteProfileStore(path: ":memory:")
+        let first = Profile(id: 0, alias: "dup", baseUrl: "https://one.example/", authType: .none)
+        let firstId = try store.insertChecked(first)
+        XCTAssertGreaterThan(firstId, 0)
+        XCTAssertNil(store.lastWriteError)
+
+        let second = Profile(id: 0, alias: "dup", baseUrl: "https://two.example/", authType: .none)
+        XCTAssertThrowsError(try store.insertChecked(second))
+        XCTAssertEqual(store.insert(second), -1)
+        XCTAssertNotNil(store.lastWriteError)
+        XCTAssertEqual(store.getAllOnce().count, 1)
     }
 }

@@ -4,6 +4,11 @@ import { ERROR_KIND_LABELS, createErrorEnvelopePresentation } from './error-pres
 import type { Translator } from './i18n';
 import en from './i18n/locales/en.json';
 import zh from './i18n/locales/zh.json';
+import ja from './i18n/locales/ja.json';
+import ko from './i18n/locales/ko.json';
+import fr from './i18n/locales/fr.json';
+import de from './i18n/locales/de.json';
+import ru from './i18n/locales/ru.json';
 
 const translate = ((key: string) => key === 'err.k.internal.title'
   ? 'Internal error'
@@ -81,6 +86,41 @@ describe('delivery_unknown error kind presentation', () => {
       expect(typeof locale['err.k.delivery_unknown.chip']).toBe('string');
       expect(typeof locale['err.k.delivery_unknown.title']).toBe('string');
       expect(typeof locale['err.k.delivery_unknown.hint']).toBe('string');
+    }
+  });
+});
+
+describe('external_runtime error kinds and diffReview.drawer localization', () => {
+  const allLocales = [en, zh, ja, ko, fr, de, ru] as Readonly<Record<string, string>>[];
+
+  it('labels external_runtime_unavailable and sibling external runtime kinds', () => {
+    expect(ERROR_KIND_LABELS.external_runtime_unavailable).toBe('External runtime unavailable');
+    expect(ERROR_KIND_LABELS.external_runtime_model_unavailable).toBe('Runtime model unavailable');
+    expect(ERROR_KIND_LABELS.external_runtime_unsupported).toBe('Unsupported by runtime');
+    expect(presentation.errorEnvelopeKindLabel({
+      kind: 'external_runtime_unavailable',
+      message: 'CLI failed',
+    })).toBe('External runtime unavailable');
+  });
+
+  it('localizes diffReview.drawer and external_runtime error keys across all locales', () => {
+    const requiredKeys = [
+      'diffReview.drawer',
+      'err.k.external_runtime_unavailable.chip',
+      'err.k.external_runtime_unavailable.title',
+      'err.k.external_runtime_unavailable.hint',
+      'err.k.external_runtime_model_unavailable.chip',
+      'err.k.external_runtime_model_unavailable.title',
+      'err.k.external_runtime_model_unavailable.hint',
+      'err.k.external_runtime_unsupported.chip',
+      'err.k.external_runtime_unsupported.title',
+      'err.k.external_runtime_unsupported.hint',
+    ];
+    for (const locale of allLocales) {
+      for (const key of requiredKeys) {
+        expect(typeof locale[key], `missing ${key}`).toBe('string');
+        expect(locale[key].trim().length, `empty ${key}`).toBeGreaterThan(0);
+      }
     }
   });
 });

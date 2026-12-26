@@ -1,6 +1,6 @@
 //! Admit explicit conversation references through the current owner's conversation scope.
 
-use super::turn_submit::{scoped_tenant, AdmissionError};
+use super::turn_submit::{attended_tenant, AdmissionError};
 use super::{AuthContext, NativeRoutes};
 use crate::routes::{
     v4_bad_request, v4_forbidden, v4_not_found, v4_storage_problem, RouteStorageError,
@@ -62,7 +62,7 @@ pub(super) async fn owned_references(
         if !principal.has_scope("conversations") {
             return Err(ReferenceError::Forbidden);
         }
-        scoped_tenant(routes, principal).map_err(ReferenceError::Scope)?;
+        attended_tenant(routes, principal, owner).map_err(ReferenceError::Scope)?;
     }
     let mut seen = BTreeSet::new();
     let ids: Vec<&str> = refs

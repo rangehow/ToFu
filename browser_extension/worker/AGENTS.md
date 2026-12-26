@@ -14,6 +14,9 @@
 - `server-url.js`: the only server-address authority. Every path that accepts
   or restores a server URL (popup, storage, preseed, tab detection, repair
   reaper) normalizes through it; resolve probes `<base>/api/health`.
+- `security-guards.js`: single authority for protected/binary URL checks,
+  expected-domain matching, batch target isolation (`mergePageBatchStepParams`),
+  origin-marker match prefix scoping, and URL/text/cookie secret redaction.
 - `../background.js` supplies explicit Chrome/network/timer ports. These are
   classic worker scripts, loaded synchronously before registering listeners;
   never capture these classes from a function serialized into a page.

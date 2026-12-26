@@ -327,7 +327,7 @@ fn normalize_rel_path(path: &str) -> String {
         .to_owned()
 }
 
-fn plan_sources(
+pub(crate) fn plan_sources(
     graph: &WorkspaceGraph,
     changed_files: &[String],
     transitive_dependents: bool,
@@ -342,19 +342,17 @@ fn plan_sources(
         })
     };
     // Explicit CLI paths are normalized at parsing time. Git paths are literal.
-    let mut plan = BehaviorPlan {
-        changed_files: changed_files
-            .iter()
-            .filter(|p| !p.is_empty())
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect(),
-        ..BehaviorPlan::default()
-    };
+    let unique_files: Vec<String> = changed_files
+        .iter()
+        .filter(|p| !p.is_empty())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut plan = BehaviorPlan::default();
     let mut reasons: BTreeSet<String> = BTreeSet::new();
 
-    for path in &plan.changed_files {
+    for path in &unique_files {
         // 1. Root Cargo manifests/lockfile affect the entire workspace.
         if matches!(
             path.as_str(),
@@ -362,6 +360,9 @@ fn plan_sources(
         ) {
             plan.full_workspace = true;
             plan.xtask_gates.insert("architecture".to_owned());
+            if path == "Cargo.toml" {
+                plan.xtask_gates.insert("guardrails-check".to_owned());
+            }
             reasons.insert(format!("{path} -> full workspace verification"));
             continue;
         }
@@ -370,48 +371,20 @@ fn plan_sources(
         if path.starts_with("docs/") || path.ends_with(".md") {
             plan.xtask_gates.insert("docs-paths".to_owned());
             plan.xtask_gates.insert("package-map".to_owned());
-            reasons.insert(format!("{path} -> docs-paths + package-map gates"));
+            if path == "docs/chassis_guardrails_baseline.json" {
+                plan.xtask_gates.insert("guardrails-check".to_owned());
+                reasons.insert(format!(
+                    "{path} -> guardrails-check + docs-paths + package-map gates"
+                ));
+            } else {
+                reasons.insert(format!("{path} -> docs-paths + package-map gates"));
+            }
             continue;
         }
 
         // 3. Machine-readable contracts cross crate & browser boundaries.
         if path.starts_with("contracts/") {
-            plan.xtask_gates.insert("contracts".to_owned());
-            plan.rust_packages.insert("tofu-contracts".to_owned());
-            reasons.insert(format!("{path} -> contracts-check + tofu-contracts"));
-            if path.contains("api_v1")
-                || path.contains("api_v4")
-                || path.contains("api_endpoint_index")
-            {
-                for t in ["contract_registration", "authz_census", "streaming_census"] {
-                    plan.rust_targets
-                        .entry("tofu-front-host".to_owned())
-                        .or_default()
-                        .insert(t.to_owned());
-                }
-                plan.frontend_checks.insert("check:api-contract".to_owned());
-                plan.frontend_checks.insert("typecheck".to_owned());
-            }
-            if path.contains("events_v1") || path.contains("conversation_sync") {
-                plan.rust_packages.insert("tofu-db".to_owned());
-                plan.frontend_checks.insert("typecheck".to_owned());
-            }
-            if path.contains("storage_")
-                || path.contains("tofudb_ir")
-                || path.contains("native_storage")
-            {
-                plan.rust_packages.insert("tofu-db".to_owned());
-                plan.rust_packages.insert("tofu-sql-authority".to_owned());
-                plan.rust_packages.insert("tofu-storage-client".to_owned());
-            }
-            if path.contains("resource_policy") || path.contains("restart_preparation") {
-                plan.rust_packages.insert("tofu-manager".to_owned());
-                plan.rust_packages.insert("tofu-sql-authority".to_owned());
-            }
-            if path.contains("project_") || path.contains("router_") {
-                plan.rust_packages.insert("tofu-project".to_owned());
-                plan.frontend_checks.insert("typecheck".to_owned());
-            }
+            crate::test_behavior_rules::plan_contract_path(&mut plan, path, &mut reasons);
             continue;
         }
 
@@ -445,17 +418,29 @@ fn plan_sources(
                 reasons.insert(format!("{path} -> integration tests in {}", owner.name));
                 continue;
             }
+            if crate::test_behavior_rules::is_production_rust_source(path, inside) {
+                plan.xtask_gates.insert("guardrails-check".to_owned());
+            }
             if inside == "Cargo.toml" {
                 plan.xtask_gates.insert("package-map".to_owned());
                 plan.xtask_gates.insert("architecture".to_owned());
             }
-            if owner.name == "tofu-contracts" {
+            if owner.name == "tofu-contracts" || owner.name == "tofu-api-contracts" {
                 plan.xtask_gates.insert("contracts".to_owned());
             }
+            crate::test_behavior_rules::apply_rust_frontend_bridge(
+                &mut plan,
+                path,
+                &owner.name,
+                &mut reasons,
+            );
             if !direct_only {
                 let deps = graph.test_dependents_of(
                     &owner.name,
-                    transitive_dependents || owner.name == "tofu-contracts",
+                    transitive_dependents
+                        || crate::test_behavior_rules::is_high_blast_radius_shared_crate(
+                            &owner.name,
+                        ),
                 );
                 if !deps.is_empty() {
                     reasons.insert(format!(
@@ -493,6 +478,7 @@ fn plan_sources(
         if path.starts_with("frontend/src/")
             || path == "index.html"
             || path.starts_with("static/settings_panels/")
+            || path == "static/styles.css"
             || path == "vite.config.mjs"
         {
             if path.starts_with("frontend/src/runtime/")
@@ -508,6 +494,9 @@ fn plan_sources(
                     "check:settings-panels",
                 ] {
                     plan.frontend_checks.insert(check.to_owned());
+                }
+                if path.starts_with("frontend/src/runtime/sections/") {
+                    plan.frontend_checks.insert("check:node-tests".to_owned());
                 }
             }
             if path.starts_with("frontend/src/styles/") || path == "static/styles.css" {
@@ -571,68 +560,7 @@ fn plan_sources(
 
         // 7. Deployment, restart, and frontend build/check scripts.
         if path.starts_with("scripts/") {
-            if path.ends_with(".sh") && present(path) {
-                plan.shell_syntax_checks.insert(path.clone());
-            }
-            if path.contains("deploy_")
-                || path.contains("release_")
-                || path.contains("manager_")
-                || path.contains("build_release_binaries")
-            {
-                for target in [
-                    "deploy_restart_gate",
-                    "deferred_restart_gate",
-                    "engine_identity_self_measurement",
-                    "manager_activation_evidence",
-                    "serving_artefact_honesty",
-                    "restart_trigger_quiesce",
-                ] {
-                    plan.rust_targets
-                        .entry("tofu-manager".to_owned())
-                        .or_default()
-                        .insert(target.to_owned());
-                }
-                reasons.insert(format!(
-                    "{path} -> shell syntax + tofu-manager restart/deploy gates"
-                ));
-                continue;
-            }
-            if path.contains("runtime") || path.contains("lazy") || path.contains("tdz") {
-                for check in [
-                    "check:runtime-compose",
-                    "check:lazy-bindings",
-                    "check:tdz",
-                    "check:reachability",
-                    "check:actions",
-                ] {
-                    plan.frontend_checks.insert(check.to_owned());
-                }
-            }
-            if path.contains("i18n") {
-                for check in [
-                    "check:i18n-contract",
-                    "check:i18n-usage",
-                    "check:i18n-dead-keys",
-                ] {
-                    plan.frontend_checks.insert(check.to_owned());
-                }
-            }
-            if path.contains("style") {
-                for check in ["check:styles-compose", "check:style-tokens"] {
-                    plan.frontend_checks.insert(check.to_owned());
-                }
-            }
-            if path.contains("frontend_api") {
-                plan.frontend_checks.insert("check:api-contract".to_owned());
-            }
-            if path.contains("vite_asset")
-                || path.contains("build_frontend")
-                || path.contains("canary")
-            {
-                plan.node_tests
-                    .insert("tests/vite_asset_publication.test.cjs".to_owned());
-            }
-            reasons.insert(format!("{path} -> targeted script behavioral gates"));
+            crate::test_behavior_rules::plan_script_path(&mut plan, path, &present, &mut reasons);
             continue;
         }
 
@@ -643,15 +571,13 @@ fn plan_sources(
             continue;
         }
 
-        // 9. Root Makefile or VERSION.
-        if path == "Makefile" {
-            plan.xtask_gates.insert("architecture".to_owned());
-            reasons.insert("Makefile -> architecture gate".to_owned());
-        } else if path == "VERSION" {
-            plan.rust_packages.insert("tofu-cli".to_owned());
-            plan.rust_packages.insert("tofu-front-host".to_owned());
-            reasons.insert("VERSION -> tofu-cli + tofu-front-host".to_owned());
-        }
+        // 9. Frontend scripts, authoring inputs, delivery config, workflows, Makefile, VERSION.
+        crate::test_behavior_rules::plan_repo_config_and_workflow(
+            &mut plan,
+            path,
+            &present,
+            &mut reasons,
+        );
     }
 
     // Deduplicate: any crate already scheduled for full tests doesn't need
@@ -664,6 +590,7 @@ fn plan_sources(
         plan.vitest_related.clear();
     }
 
+    plan.changed_files = unique_files;
     plan.reasons = reasons.into_iter().collect();
     plan
 }
@@ -832,6 +759,14 @@ fn run_subprocess(
 
 fn run_xtask_gate(root: &Path, gate: &str) -> Result<(String, bool, f64, String), String> {
     let started = Instant::now();
+    if gate == "guardrails-check" {
+        return run_subprocess(
+            root,
+            "xtask:guardrails-check",
+            "node",
+            &["scripts/check_chassis_guardrails.mjs".to_owned()],
+        );
+    }
     let res = match gate {
         "docs-paths" => crate::docs_paths::run(root, true, false),
         "package-map" => crate::package_map::run(root, true, false),

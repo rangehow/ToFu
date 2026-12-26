@@ -136,9 +136,10 @@ export const MAX_MULTIPLEX_URL_CHARS = 7_168;
 
 export function createConversationEventMultiplexer(
   options: ConversationEventMultiplexerOptions,
-): { open: ConversationEventSourceFactory } {
+): { open: ConversationEventSourceFactory; dispose: () => void } {
   const members = new Set<MultiplexedConversationSource>();
   const connections = new Set<Connection>();
+  let disposed = false;
   let connectQueued = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let failures = 0;
@@ -235,16 +236,19 @@ export function createConversationEventMultiplexer(
         member.readyState = CLOSED;
         members.delete(member);
       }
-      if (members.size) scheduleConnect();
-      else stop();
+      if (!members.size) stop();
+      else if (connections.size === 0) scheduleConnect();
     } else {
       failures += 1;
       for (const member of affected) member.readyState = CONNECTING;
       // Claim the retry before observers run: a reentrant open joins it.
-      if (members.size && !retryTimer) {
+      if (members.size && !retryTimer && !disposed) {
         retryTimer = setTimeout(() => {
           retryTimer = null;
-          connect();
+          if (disposed || suspended) return;
+          // Reconnect only unserved members so healthy sibling shards stay open.
+          const unserved = [...members].filter(member => member.servedBy === null);
+          if (unserved.length) connectShards(unserved);
         }, conversationStreamRetryDelayMs(failures));
       }
     }
@@ -335,17 +339,15 @@ export function createConversationEventMultiplexer(
     return shards;
   }
 
-  function connect(): void {
-    closeConnection();
-    if (suspended || !members.size) return;
-    const streams = [...members];
+  function connectShards(streams: ReadonlyArray<MultiplexedConversationSource>): void {
+    if (disposed || suspended || !streams.length) return;
     streamGeneration += 1;
     let shards: Array<{ members: MultiplexedConversationSource[]; url: string }>;
     try {
       shards = buildUrlShards(streams, streamGeneration);
     } catch (error) {
       protocolError(error);
-      fail(streams, false);
+      fail([...streams], false);
       return;
     }
     for (const shard of shards) {
@@ -380,7 +382,7 @@ export function createConversationEventMultiplexer(
         closeSingleConnection(current);
         if (!refused && !affected.length) {
           // The response ended after its last stream closed.
-          if (members.size) scheduleConnect();
+          if (members.size && connections.size === 0) scheduleConnect();
           return;
         }
         fail(affected, refused);
@@ -393,6 +395,12 @@ export function createConversationEventMultiplexer(
     }
   }
 
+  function connect(): void {
+    closeConnection();
+    if (disposed || suspended || !members.size) return;
+    connectShards([...members]);
+  }
+
   const release = (member: MultiplexedConversationSource): void => {
     if (!members.delete(member)) return;
     const served = member.servedBy !== null;
@@ -401,8 +409,25 @@ export function createConversationEventMultiplexer(
     else if (served) scheduleConnect();
   };
 
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    if (visibilityTarget) {
+      visibilityTarget.removeEventListener('visibilitychange', applyVisibility);
+    }
+    stop();
+    for (const member of [...members]) {
+      member.servedBy = null;
+      member.readyState = CLOSED;
+    }
+    members.clear();
+  };
+
   return {
     open(request) {
+      if (disposed) {
+        throw new Error('Multiplexed conversation stream owner was disposed');
+      }
       if (!options.streamClientId) {
         throw new Error('Multiplexed conversation streams require a stream client id');
       }
@@ -421,5 +446,6 @@ export function createConversationEventMultiplexer(
       for (const existing of superseded) existing.dispatchEvent(new Event('error'));
       return member;
     },
+    dispose,
   };
 }

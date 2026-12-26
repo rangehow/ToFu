@@ -54,12 +54,10 @@ class UrlKernelController(
             signedIn = signedIn,
             login = login,
             call = { action, p ->
-                withContext(Dispatchers.IO) {
-                    when (action) {
-                        SupervisorAction.START -> supervisor.start(p)
-                        SupervisorAction.STOP -> supervisor.stop(p)
-                        SupervisorAction.STATUS -> supervisor.status(p)
-                    }
+                when (action) {
+                    SupervisorAction.START -> supervisor.startCancellable(p)
+                    SupervisorAction.STOP -> supervisor.stopCancellable(p)
+                    SupervisorAction.STATUS -> supervisor.statusCancellable(p)
                 }
             },
             isCurrent = { true },

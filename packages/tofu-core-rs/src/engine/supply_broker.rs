@@ -57,7 +57,7 @@ impl<P: ProviderPort> FailoverProviderPort<P> {
                 // Never replay or fail over to another model when upstream
                 // delivery is unknown (body already sent, no response head) or
                 // partial output already streamed — mirrors main-Turn safety.
-                partial_text.is_empty() && !super::provider_wire::is_delivery_unknown_detail(detail)
+                super::delivery_fence::allows_dropped_replay(partial_text, detail)
             }
             ProviderOutcome::RouteUnavailable { .. } => true,
             ProviderOutcome::Internal { detail }
@@ -104,7 +104,7 @@ impl<P: ProviderPort> FailoverProviderPort<P> {
                 &mut |item| {
                     if matches!(
                         &item,
-                        StreamItem::Text(t) if !t.is_empty()
+                        StreamItem::Text(t) | StreamItem::Thinking(t) if !t.is_empty()
                     ) || matches!(&item, StreamItem::ToolCall(_))
                     {
                         emitted_visible = true;
@@ -693,6 +693,30 @@ mod tests {
         assert_eq!(served, "primary-model");
         assert_eq!(
             tool_port.inner.calls.lock().unwrap().as_slice(),
+            &["primary-model".to_string()]
+        );
+
+        // 3b. Non-empty Thinking delta already emitted MUST NOT fail over (no duplicate thinking).
+        let thinking_port = FailoverProviderPort::new(
+            DropProvider {
+                calls: Mutex::new(Vec::new()),
+                outcome: |on_item| {
+                    on_item(StreamItem::Thinking("step 1 reasoning".into()));
+                    ProviderOutcome::Dropped {
+                        partial_text: String::new(),
+                        detail: "stream truncated mid-thinking".into(),
+                    }
+                },
+            },
+            vec!["fallback-model".into()],
+            None,
+            7,
+        );
+        let (out, served) = thinking_port.stream_with_model(&req, &mut |_| {}, &CancelToken::new());
+        assert!(matches!(out, ProviderOutcome::Dropped { .. }));
+        assert_eq!(served, "primary-model");
+        assert_eq!(
+            thinking_port.inner.calls.lock().unwrap().as_slice(),
             &["primary-model".to_string()]
         );
 

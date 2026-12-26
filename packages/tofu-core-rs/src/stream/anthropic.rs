@@ -732,10 +732,6 @@ impl AnthropicTranslator {
                         if value.is_null() {
                             continue;
                         }
-                        if key == "output_tokens" {
-                            self.usage_raw.insert(key.clone(), value.clone());
-                            continue;
-                        }
                         let previous = self.usage_raw.get(key).filter(|v| truthy(Some(v)));
                         let previous = match previous {
                             None => Ok(0),

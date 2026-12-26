@@ -7,18 +7,23 @@ import com.tofu.client.data.KernelKind
 import com.tofu.client.data.Profile
 import com.tofu.client.data.ProfileDao
 import com.tofu.client.data.SshEndpoint
+import com.tofu.client.data.sameConnectionConfiguration
 import com.tofu.client.session.DiagLog
 import com.tofu.client.session.InteractiveSso
 import com.tofu.client.session.KernelControllers
 import com.tofu.client.session.KernelList
 import com.tofu.client.session.KernelState
+import com.tofu.client.session.LocalKernelCookie
 import com.tofu.client.session.LoginResult
+import com.tofu.client.session.RecoverableSecretVault
 import com.tofu.client.session.SecretVault
 import com.tofu.client.session.ServerUrl
 import com.tofu.client.session.SessionController
 import com.tofu.client.session.SessionManager
+import com.tofu.client.session.SupervisorClient
 import com.tofu.client.session.UpdateChecker
 import com.tofu.client.session.UpdateStatus
+import com.tofu.client.session.VaultState
 import com.tofu.client.ssh.SshSetup
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -63,11 +68,22 @@ class ProfilesViewModel(
     private val diagnostics: DiagLog? = null,
     /** The retained graph is also used by each recreated Activity's WebView. */
     val session: SessionManager,
+    /** ViewModel-owned shared supervisor client (null in pure-JVM tests without a UI). */
+    val supervisorClient: SupervisorClient? = null,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
     private val release: () -> Unit = {},
 ) : ViewModel() {
     private val ownedJob = checkNotNull(viewModelScope.coroutineContext[Job])
+    private val recoverableVault = secrets as? RecoverableSecretVault
+    val vaultState: StateFlow<VaultState> =
+        recoverableVault?.state ?: MutableStateFlow<VaultState>(VaultState.Ready)
+
     init {
+        // Warm AndroidKeyStore/EncryptedSharedPreferences off the main thread
+        // so MainActivity.onCreate never blocks or bricks on Keystore errors.
+        if (recoverableVault != null) {
+            viewModelScope.launch { recoverableVault.initialize() }
+        }
         // Completion waits for all children, including bounded save reconciliation.
         // No Activity or unowned cleanup coroutine is retained.
         ownedJob.invokeOnCompletion {
@@ -95,6 +111,7 @@ class ProfilesViewModel(
     private val _update = MutableStateFlow<UpdateStatus?>(null)
     val update: StateFlow<UpdateStatus?> = _update
     private var loginJob: Job? = null
+    private var deleteJob: Job? = null
     private var loginGeneration = 0L
     private var formGeneration = 0L
     private var prefillRevision = 0L
@@ -160,8 +177,12 @@ class ProfilesViewModel(
 
     fun startAdd(prefillUrl: String? = null, prefillAlias: String? = null) {
         formChanged()
-        if (prefillUrl != null) ServerUrl.storageError(prefillUrl)?.let {
-            _status.value = UiStatus.Error(it); return
+        if (prefillUrl != null) {
+            val urlErr = ServerUrl.storageError(prefillUrl)
+                ?: LocalKernelCookie.RESERVED_HOST_MESSAGE.takeIf { LocalKernelCookie.isReservedUrl(prefillUrl) }
+            if (urlErr != null) {
+                _status.value = UiStatus.Error(urlErr); return
+            }
         }
         val label = prefillAlias ?: prefillUrl?.let(ServerUrl::displayLabel)
         val incoming = Prefill(prefillUrl, label, ++prefillRevision)
@@ -366,13 +387,44 @@ class ProfilesViewModel(
     fun deleteProfile(profile: Profile) {
         formChanged()
         val generation = loginGeneration
-        viewModelScope.launch {
+        val prior = deleteJob
+        deleteJob = viewModelScope.launch {
             try {
+                prior?.join()
                 controller.deleteProfile(profile)
                 currentCoroutineContext().ensureActive()
                 if (_activeKernel.value?.id == profile.id) _activeKernel.value = null
             } catch (error: CancellationException) { throw error }
               catch (error: Exception) { if (generation == loginGeneration) failure("DeleteProfile", error) }
+        }
+    }
+
+    /** Explicit stop action for running non-URL kernels (e.g., SSH tunnels). */
+    fun stopKernel(profile: Profile) {
+        viewModelScope.launch {
+            try {
+                kernels.of(profile.kind).stop(profile)
+                currentCoroutineContext().ensureActive()
+                if (_activeKernel.value?.id == profile.id && _activeKernel.value?.kind == profile.kind) {
+                    _activeKernel.value = null
+                }
+            } catch (error: CancellationException) { throw error }
+              catch (error: Exception) { failure("StopKernel", error) }
+        }
+    }
+
+    /** Explicit user-confirmed password vault reset: clears only tofu_secrets. */
+    fun resetPasswordVault() {
+        val vault = recoverableVault ?: return
+        viewModelScope.launch {
+            try {
+                val ok = vault.resetVault()
+                diagnostics?.record(if (ok) "I" else "E", "SecretStore", "vault reset ok=$ok")
+                if (!ok) {
+                    _status.value = UiStatus.Error("Could not reset the saved password vault.")
+                }
+            } catch (error: CancellationException) { throw error }
+              catch (error: Exception) { failure("SecretStore", error) }
         }
     }
 
@@ -394,9 +446,8 @@ class ProfilesViewModel(
         val current = if (profile.kind == KernelKind.LOCAL && profile.id == 0L) profile else dao.getById(profile.id)
         currentCoroutineContext().ensureActive()
         if (generation != loginGeneration) return null
-        if (current == null || current.kind != profile.kind || current.alias != profile.alias ||
-            current.authType != profile.authType || current.projectPath != profile.projectPath || current.ssh != profile.ssh ||
-            (profile.kind == KernelKind.REMOTE_URL && current.baseUrl != profile.baseUrl)) {
+        val expected = if (profile.kind == KernelKind.REMOTE_URL) profile else profile.copy(baseUrl = "")
+        if (current == null || !current.sameConnectionConfiguration(expected)) {
             _status.value = UiStatus.Error("This server changed or was deleted. Return to the list and select it again.")
             return null
         }
@@ -476,6 +527,7 @@ class ProfilesViewModel(
     override fun onCleared() {
         loginGeneration++
         loginJob?.cancel()
+        deleteJob?.cancel()
         sshKeyGeneration++
         sshKeyJob?.cancel()
         updateGeneration++

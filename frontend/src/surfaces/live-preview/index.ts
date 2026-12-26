@@ -4,6 +4,7 @@
  * presets (Desktop / 768px / 390px), and 1-click "Attach to Agent".
  */
 import './surface.css';
+import { bindDialogBackdrop } from '../../ui/dialog-backdrop';
 import { defineSurface, type SurfaceHandle } from '../runtime';
 import {
   renderLivePreviewView,
@@ -31,7 +32,10 @@ export interface LivePreviewPorts {
   readonly onClose?: () => void;
 }
 
-export function normalizePreviewUrl(raw: string): { ok: true; url: string } | { ok: false; error: string } {
+export function normalizePreviewUrl(
+  raw: string,
+  baseOrigin?: string,
+): { ok: true; url: string } | { ok: false; error: string } {
   const trimmed = raw.trim();
   if (!trimmed) return { ok: false, error: 'URL cannot be empty' };
   const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
@@ -39,6 +43,10 @@ export function normalizePreviewUrl(raw: string): { ok: true; url: string } | { 
     const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return { ok: false, error: 'Only http:// and https:// URLs are allowed in preview' };
+    }
+    const ownOrigin = baseOrigin ?? (typeof location !== 'undefined' ? location.origin : '');
+    if (ownOrigin && ownOrigin !== 'null' && parsed.origin === ownOrigin) {
+      return { ok: false, error: 'Same-origin URLs cannot be framed inside Live Preview' };
     }
     return { ok: true, url: parsed.toString().replace(/\/$/, '') };
   } catch {
@@ -52,7 +60,7 @@ const previewSurface = defineSurface<LivePreviewViewProps, LivePreviewViewPorts>
   render: renderLivePreviewView,
 });
 
-let activePreview: { dialog: HTMLDialogElement; cleanup: () => void } | null = null;
+let activePreview: { dialog: HTMLDialogElement; navigate: (raw: string) => void; cleanup: () => void } | null = null;
 
 export function closeLivePreview(): void {
   if (!activePreview) return;
@@ -63,11 +71,17 @@ export function closeLivePreview(): void {
 
 export function openLivePreview(ports: LivePreviewPorts = {}): () => void {
   const doc = ports.document ?? document;
+  const ownOrigin = doc.defaultView?.location?.origin || '';
   if (activePreview?.dialog.isConnected) {
+    if (ports.initialUrl && ports.initialUrl.trim()) {
+      activePreview.navigate(ports.initialUrl);
+      return activePreview.cleanup;
+    }
     closeLivePreview();
     return closeLivePreview;
   }
 
+  const previousFocus = doc.activeElement instanceof HTMLElement ? doc.activeElement : null;
   const lang = ports.lang?.() || (doc.documentElement.lang?.startsWith('zh') ? 'zh' : 'en');
   let stored = '';
   try {
@@ -76,7 +90,7 @@ export function openLivePreview(ports: LivePreviewPorts = {}): () => void {
 
   const validPreviewUrl = (raw: string | undefined): string => {
     if (!raw || !raw.trim()) return '';
-    const res = normalizePreviewUrl(raw);
+    const res = normalizePreviewUrl(raw, ownOrigin);
     return res.ok ? res.url : '';
   };
 
@@ -108,7 +122,7 @@ export function openLivePreview(ports: LivePreviewPorts = {}): () => void {
   };
 
   const navigate = (raw: string): void => {
-    const res = normalizePreviewUrl(raw);
+    const res = normalizePreviewUrl(raw, ownOrigin);
     if (!res.ok) {
       error = res.error;
       paint();
@@ -126,19 +140,18 @@ export function openLivePreview(ports: LivePreviewPorts = {}): () => void {
     if (closed) return;
     closed = true;
     dialog.removeEventListener('keydown', onKeyDown);
-    dialog.removeEventListener('click', onBackdropClick);
     dialog.removeEventListener('close', onNativeClose);
     handle.dispose();
     if (dialog.open && typeof dialog.close === 'function') dialog.close();
     dialog.remove();
     if (activePreview?.dialog === dialog) activePreview = null;
+    if (previousFocus?.isConnected && typeof previousFocus.focus === 'function') {
+      previousFocus.focus();
+    }
     ports.onClose?.();
   };
 
   const onNativeClose = (): void => cleanup();
-  const onBackdropClick = (e: MouseEvent): void => {
-    if (e.target === dialog) cleanup();
-  };
   const onKeyDown = (e: KeyboardEvent): void => {
     const mod = e.metaKey || e.ctrlKey;
     const key = e.key.toLowerCase();
@@ -203,7 +216,7 @@ export function openLivePreview(ports: LivePreviewPorts = {}): () => void {
   );
 
   dialog.addEventListener('keydown', onKeyDown);
-  dialog.addEventListener('click', onBackdropClick);
+  bindDialogBackdrop(dialog, () => cleanup());
   dialog.addEventListener('close', onNativeClose);
 
   if (typeof dialog.showModal === 'function') {
@@ -212,7 +225,7 @@ export function openLivePreview(ports: LivePreviewPorts = {}): () => void {
     dialog.setAttribute('open', '');
   }
 
-  activePreview = { dialog, cleanup };
+  activePreview = { dialog, navigate, cleanup };
   queueMicrotask(() => {
     dialog.querySelector<HTMLInputElement>('#lpUrlInput')?.focus();
   });

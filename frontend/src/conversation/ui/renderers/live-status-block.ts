@@ -22,6 +22,7 @@ import {
 import { swarmAgentPhaseLabel } from '../../presentation/swarm-launch-summary';
 import { createButton } from '../../../ui/button';
 import { observeVisibleAnimation } from '../../../ui/visible-animation';
+import { isDocumentEffectivelyHidden } from '../../../core/native-bridge';
 
 const liveStatusAnimCleanups = new WeakMap<HTMLElement, () => void>();
 
@@ -69,7 +70,7 @@ export function disposeLiveStatusAnimation(node: HTMLElement): void {
 }
 
 function isWaitTickDocumentHidden(doc: Document): boolean {
-  return doc.hidden === true || doc.visibilityState === 'hidden';
+  return isDocumentEffectivelyHidden(doc);
 }
 
 function isWaitTickChatColumnHidden(doc: Document): boolean {

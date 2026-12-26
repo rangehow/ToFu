@@ -3,12 +3,20 @@ import Foundation
 /// Browser cookie request matching shared by the WebKit adapter and portable
 /// specifications. Ports do not scope cookies; scheme, host, path and expiry do.
 enum CookieScope {
+    private static func normalizeHost(_ raw: String) -> String {
+        raw.lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+    }
+
     static func matches(domain: String, hostOnly: Bool, path: String, secure: Bool,
                         expires: Date?, url: URL, now: Date = Date()) -> Bool {
-        guard let host = url.host?.lowercased(), expires.map({ $0 > now }) ?? true,
+        guard let rawHost = url.host, expires.map({ $0 > now }) ?? true,
               !secure || url.scheme?.lowercased() == "https" else { return false }
-        let domain = domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        guard host == domain || (!hostOnly && host.hasSuffix(".\(domain)")) else { return false }
+        let host = normalizeHost(rawHost)
+        let domain = normalizeHost(domain)
+        guard !host.isEmpty, !domain.isEmpty,
+              host == domain || (!hostOnly && host.hasSuffix(".\(domain)")) else { return false }
         return pathMatches(cookiePath: path, requestPath: requestPath(url))
     }
 
@@ -18,7 +26,8 @@ enum CookieScope {
     }
 
     static func belongsToProfile(domain: String, path: String, appURL: URL) -> Bool {
-        domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased() == appURL.host?.lowercased() &&
+        guard let rawHost = appURL.host else { return false }
+        return normalizeHost(domain) == normalizeHost(rawHost) &&
             pathMatches(cookiePath: path, requestPath: requestPath(appURL))
     }
 

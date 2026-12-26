@@ -8739,7 +8739,8 @@ function createOrchestrationNodePresentation(options) {
 
   function cardHtml(node, selected, connectingFrom) {
     var view = _presentation(node);
-    var title = _escape(node.name || autoLabel(node));
+    var rawTitle = node.name || autoLabel(node);
+    var title = _escape(rawTitle);
     var id = _escape(node.id);
     var hasInput = node.kind !== 'start';
     var hasOutput = node.kind !== 'stop';
@@ -8772,7 +8773,7 @@ function createOrchestrationNodePresentation(options) {
     if (hasInput) {
       html += '<button type="button" class="orch-port orch-port-in" '
         + inputTab + ' aria-label="'
-        + _escape(_translate('orch.port.input', { name: title }))
+        + _escape(_translate('orch.port.input', { name: rawTitle }))
         + '"></button>';
     }
     html += '<div class="orch-node-head"'
@@ -8794,7 +8795,7 @@ function createOrchestrationNodePresentation(options) {
       + '<div class="orch-node-sub">' + view.subtitle + '</div>';
     if (hasOutput) {
       html += '<button type="button" class="orch-port orch-port-out" aria-label="'
-        + _escape(_translate('orch.port.output', { name: title }))
+        + _escape(_translate('orch.port.output', { name: rawTitle }))
         + '"' + localTab + ' aria-pressed="'
         + (connectingFrom === node.id) + '"></button>';
     }

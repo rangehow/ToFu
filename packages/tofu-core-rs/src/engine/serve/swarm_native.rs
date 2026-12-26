@@ -1535,6 +1535,13 @@ impl LaunchPort {
         let primary_targets_for_fb = resolved_routes.primary_targets.clone();
         let data_root = self.data_root.clone();
         let owner_user_id = self.owner_user_id;
+        let owner_project_roots = Arc::new(
+            super::super::tools::coordination_runtime::owner_project_workspace_roots(
+                client.as_ref(),
+                &data_root,
+                owner_user_id,
+            ),
+        );
         let conversation_id = self.conversation_id.clone();
         let parent_frame_id = self.parent_frame_id;
         let bg_swarm_key = swarm_key.clone();
@@ -1572,6 +1579,7 @@ impl LaunchPort {
                         let primary_model_for_fb = primary_model_for_fb.clone();
                         let primary_targets_for_fb = primary_targets_for_fb.clone();
                         let data_root = data_root.clone();
+                        let owner_project_roots = Arc::clone(&owner_project_roots);
                         let conversation_id = conversation_id.clone();
                         let swarm_key = bg_swarm_key.clone();
                         let run_id = bg_run_id.clone();
@@ -1896,6 +1904,14 @@ impl LaunchPort {
                                     Some(circuit_breaker),
                                     owner_user_id,
                                 );
+                            let agent_read_only_roots =
+                                super::super::tools::coordination_runtime::owner_sibling_read_only_roots(
+                                    owner_project_roots.as_slice(),
+                                    &[
+                                        prepared_ws.workspace.as_path(),
+                                        Path::new(&prepared_ws.project_path),
+                                    ],
+                                );
                             let mut effective_runtime_label = spec.runtime.clone();
                             let mut effective_model_label = model.clone();
                             let mut external_failover_note: Option<String> = None;
@@ -1937,6 +1953,7 @@ impl LaunchPort {
                                         owner_user_id,
                                         conversation_id: &conversation_id,
                                         workspace: &prepared_ws.workspace,
+                                        read_only_roots: &agent_read_only_roots,
                                         data_root: &data_root,
                                         task_id: &agent_task_id,
                                         model: &native_model_for_exec,
@@ -1967,6 +1984,7 @@ impl LaunchPort {
                                     owner_user_id,
                                     conversation_id: &conversation_id,
                                     workspace: &prepared_ws.workspace,
+                                    read_only_roots: &agent_read_only_roots,
                                     data_root: &data_root,
                                     task_id: &agent_task_id,
                                     model: &model,
@@ -2821,6 +2839,7 @@ struct SubagentExecArgs<'a> {
     owner_user_id: u64,
     conversation_id: &'a str,
     workspace: &'a std::path::Path,
+    read_only_roots: &'a [PathBuf],
     data_root: &'a std::path::Path,
     task_id: &'a str,
     model: &'a str,
@@ -2861,6 +2880,7 @@ fn run_subagent_session(args: SubagentExecArgs<'_>) -> SubagentRunOutcome {
         owner_user_id: args.owner_user_id,
         conversation_id: args.conversation_id,
         workspace: args.workspace,
+        read_only_roots: args.read_only_roots,
         data_root: args.data_root,
         task_id: args.task_id,
         model: args.model,
@@ -3101,6 +3121,17 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         &launch.agent_id,
         &cmd_prefix,
     );
+    let worker_owner_roots =
+        super::super::tools::coordination_runtime::owner_project_workspace_roots(
+            ctx.client.as_ref(),
+            &ctx.data_root,
+            ctx.owner_user_id,
+        );
+    let worker_read_only_roots =
+        super::super::tools::coordination_runtime::owner_sibling_read_only_roots(
+            &worker_owner_roots,
+            &[workspace.as_path()],
+        );
     let exec = run_subagent_session(SubagentExecArgs {
         provider: &provider,
         client: Arc::clone(&ctx.client),
@@ -3109,6 +3140,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         owner_user_id: ctx.owner_user_id,
         conversation_id: &launch.conversation_id,
         workspace: &workspace,
+        read_only_roots: &worker_read_only_roots,
         data_root: &ctx.data_root,
         task_id,
         model: &price.model,

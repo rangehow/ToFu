@@ -22,6 +22,7 @@ import {
   subscribeTaskPushReconnect,
   subscribeTaskPushStatusChange,
 } from '../../core/task-event-transport';
+import { isDocumentEffectivelyHidden } from '../../core/native-bridge';
 import { featureRegistry } from '../../feature-registry';
 import { _i18nLang, t } from '../../i18n';
 import type {
@@ -781,7 +782,7 @@ export class UnifiedMediaStudioController {
       entry.timer = null;
     }
     if (this.pollStates.get(generationId) !== entry) return;
-    if (entry.inFlight || this.doc.hidden) return;
+    if (entry.inFlight || isDocumentEffectivelyHidden(this.doc)) return;
     if (this.pushUnsubscribe && isTaskPushConnected()) {
       this.stopJobPolling(generationId);
       return;
@@ -793,7 +794,7 @@ export class UnifiedMediaStudioController {
   }
 
   private async runPollTick(generationId: string, entry: PollEntry): Promise<void> {
-    if (this.pollStates.get(generationId) !== entry || entry.inFlight || this.doc.hidden) return;
+    if (this.pollStates.get(generationId) !== entry || entry.inFlight || isDocumentEffectivelyHidden(this.doc)) return;
     if (entry.timer !== null) {
       clearTimeout(entry.timer);
       entry.timer = null;
@@ -845,7 +846,7 @@ export class UnifiedMediaStudioController {
     const signal = this.ensureLifecycleSignal();
 
     this.doc.addEventListener('visibilitychange', () => {
-      if (this.doc.hidden) {
+      if (isDocumentEffectivelyHidden(this.doc)) {
         for (const entry of this.pollStates.values()) {
           if (entry.timer !== null) {
             clearTimeout(entry.timer);

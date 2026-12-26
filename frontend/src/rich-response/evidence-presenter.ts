@@ -464,8 +464,16 @@ function buildMediaStripElement(
           }
         }
       } else if (item.url) {
-        const resolved = ports.resolveMediaUrl?.(item.url) ?? item.url;
-        mountImg(resolved, false);
+        const resolved = (ports.resolveMediaUrl?.(item.url) ?? item.url).trim();
+        const safeMedia = /^(?:https?:|blob:)/i.test(resolved)
+          || /^\/(?!\/)/.test(resolved)
+          || /^data:image\/(?:png|jpe?g|webp|gif|avif|bmp);base64,/i.test(resolved);
+        if (safeMedia) {
+          mountImg(resolved, false);
+        } else {
+          status.hidden = false;
+          message.textContent = text('rich.imageError', 'Image unavailable.');
+        }
       } else {
         message.textContent = text('rich.imageError', 'Image unavailable.');
       }

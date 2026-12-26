@@ -81,6 +81,7 @@ function isPermanentReadError(error: unknown): boolean {
 export function createCoordinatorConversationGroup(ports: CoordinatorConversationGroupPorts) {
   let coordinatorId = '', expanded = false, loaded = false, failed = false, loading = false, disposed = false;
   let reloadRequested = false;
+  let pendingNextCursor: string | undefined;
   let permanentFailure = false, failureCount = 0, nextRetryAt = 0;
   let membership = '';
   let flight: AbortController | null = null;
@@ -322,14 +323,18 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
   }
   async function load() {
     if (loading || permanentFailure || disposed || !coordinatorId) return;
-    if (loaded && !reloadRequested) return;
+    const needsResume = loaded && expanded && pendingNextCursor !== undefined;
+    if (loaded && !reloadRequested && !needsResume) return;
+    const resumeFromCursor = needsResume && !reloadRequested ? pendingNextCursor : undefined;
     reloadRequested = false;
     loading = true;
     failed = false;
     const controller = new AbortController(); flight = controller;
     try {
-      let cursor: string | undefined, coverage: 'page' | 'complete' = 'complete';
+      let cursor: string | undefined = resumeFromCursor;
+      let coverage: 'page' | 'complete' = 'complete';
       const seenCursors = new Set<string>();
+      if (cursor) seenCursors.add(cursor);
       for (;;) {
         const page = await ports.readPage(cursor, controller.signal);
         if (disposed || controller.signal.aborted) return;
@@ -342,7 +347,17 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
         // stall: the endpoint filters by project across all owner pages, so a
         // page holding only other conversations precedes later members.
         const stalled = !!next && seenCursors.has(next);
-        if (!next || stalled) break;
+        if (!next || stalled) {
+          pendingNextCursor = undefined;
+          break;
+        }
+        // Defer full multi-page cursor draining until the group is actually
+        // expanded so collapsed coordinators never storm paginated reads on boot.
+        if (!expanded) {
+          pendingNextCursor = next;
+          coverage = 'page';
+          break;
+        }
         seenCursors.add(next);
         cursor = next;
       }
@@ -361,9 +376,7 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
         permanentFailure = true;
         nextRetryAt = Infinity;
       } else {
-        const delay = failureCount === 1
-          ? 0
-          : Math.min(BASE_RETRY_BACKOFF_MS * (2 ** (failureCount - 2)), MAX_RETRY_BACKOFF_MS);
+        const delay = Math.min(BASE_RETRY_BACKOFF_MS * (2 ** (failureCount - 1)), MAX_RETRY_BACKOFF_MS);
         nextRetryAt = Date.now() + delay;
       }
       console.warn('[CoordinatorConversations] inventory read failed', error);
@@ -374,6 +387,9 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
       if (reloadRequested && !disposed) {
         reloadRequested = false;
         loaded = false;
+        pendingNextCursor = undefined;
+        void load();
+      } else if (expanded && pendingNextCursor !== undefined && !failed && !disposed) {
         void load();
       }
     }
@@ -398,11 +414,11 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
       setStableData(root, 'coordinatorId', id);
       const nextMembership = membershipOf(id);
       if (nextMembership !== membership) {
-        membership = nextMembership; loaded = false; resetFailureState();
+        membership = nextMembership; loaded = false; pendingNextCursor = undefined; resetFailureState();
       }
       if (id !== coordinatorId) {
         coordinatorId = id; expanded = ports.readExpanded(id) === true;
-        loaded = false; resetFailureState(); flight?.abort(); resetRows();
+        loaded = false; pendingNextCursor = undefined; resetFailureState(); flight?.abort(); resetRows();
         if (loading) reloadRequested = true;
       }
       paint();
@@ -421,6 +437,7 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
         failureCount = 0;
         nextRetryAt = 0;
         loaded = false;
+        pendingNextCursor = undefined;
         if (loading) { reloadRequested = true; return; }
         void load();
         return;
@@ -584,7 +601,6 @@ export function createCoordinatorConversationGroups(ports: {
         }
         if (record.row && next.coordinator) paintRow(record, next.coordinator);
         record.group.update(id);
-        record.group.revalidate();
       }
     },
     /** Revalidates every mounted Coordinator inventory, e.g. after a push reconnect. */

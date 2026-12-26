@@ -785,3 +785,878 @@ mod prompt_cache_key_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod w2d_regressions {
+    use super::*;
+    use crate::engine::oauth::{
+        OAuthHttpResponse, OAuthProviderKind, OAuthRefreshTransport, OAuthSecretStore,
+        OAuthTokenManager,
+    };
+    use crate::engine::provider_routing::{
+        open_secret, seal_secret, OAuthRouteContext, RouteResolveError, SecretKeySource,
+    };
+    use crate::engine::types::Role;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const TEST_FERNET_KEY: &[u8] = b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    fn make_target(provider: &str, cred: &str, acct: &str, model: &str) -> WireEndpointTarget {
+        WireEndpointTarget {
+            wire_model_id: model.to_owned(),
+            base_url: "https://api.example.test/v1".to_owned(),
+            api_key: format!("sk-{cred}-{acct}"),
+            protocol: Protocol::OpenAi,
+            extra_headers: Vec::new(),
+            inference_profile: None,
+            max_tokens: 4096,
+            provider_id: provider.to_owned(),
+            subscription_provider: provider.to_owned(),
+            credential_id: cred.to_owned(),
+            key_tail: String::new(),
+            account_id: acct.to_owned(),
+            account_label: acct.to_owned(),
+            oauth_context: None,
+        }
+    }
+
+    #[test]
+    fn circuit_breaker_authority_unification_reads_writes_and_strict_total_sort() {
+        let now_ms = Arc::new(AtomicU64::new(1_000_000));
+        let clock = Arc::clone(&now_ms);
+        let cb = ProviderCircuitBreaker::with_clock(
+            2,
+            Duration::from_secs(30),
+            Arc::new(move || clock.load(Ordering::SeqCst)),
+        );
+        let observed_quotas: Arc<Mutex<Vec<(u64, String, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let obs_clone = Arc::clone(&observed_quotas);
+        cb.set_quota_observer(Some(Arc::new(move |owner, target, reset_ms, _detail| {
+            obs_clone
+                .lock()
+                .unwrap()
+                .push((owner, target.credential_scope_key(), reset_ms));
+        })));
+
+        // 1. Authority-only block is visible via target_open_until_for_owner & all-open fallback.
+        let t_a = make_target("codex", "cred-a", "acct-a", "gpt-5.4");
+        let t_b = make_target("codex", "cred-b", "acct-b", "gpt-5.4");
+        let t_b_sib = make_target("codex", "cred-b", "acct-b", "gpt-5.4-mini");
+        cb.authority().record_verdict(
+            "",
+            7,
+            &tofu_model_routing::resilience::FailureVerdict {
+                class: tofu_model_routing::resilience::FailureClass::RateLimitBurst,
+                scope: t_a.to_route_identity("gpt-5.4", 0).deployment_scope(),
+                horizon: tofu_model_routing::resilience::OutageHorizon::KnownResetAt {
+                    reset_at_ms: 1_120_000,
+                    is_quota_window: false,
+                },
+                persist_durable: false,
+                upstream_code: Some("rate_limit_exceeded".into()),
+                reset_at_ms: Some(1_120_000),
+                quota_snapshot: None,
+                detail: "burst".into(),
+            },
+            tofu_model_routing::resilience::ObservationSource::LiveHttp,
+            1_000_000,
+        );
+        let open_a = cb
+            .target_open_until_for_owner(7, &t_a)
+            .expect("authority-only rate limit must surface in target_open_until_for_owner");
+        assert_eq!(open_a.0, 1_120_000);
+
+        // 2. record_target_rate_limit_for_owner propagates to deployment_scope in authority
+        //    without poisoning sibling model on the same credential.
+        cb.record_target_rate_limit_for_owner(
+            7,
+            &t_b,
+            "gpt-5.4",
+            Some(1_060_000),
+            None,
+            "429 burst",
+        );
+        assert_eq!(cb.state_for_target_for_owner(7, &t_b), CircuitState::Open);
+        assert_eq!(
+            cb.state_for_target_for_owner(7, &t_b_sib),
+            CircuitState::Closed,
+            "deployment-scoped 429 burst must not poison sibling models on same credential"
+        );
+        // All-open fallback picks earlier authority reset (t_b @ 1_060_000 < t_a @ 1_120_000).
+        let targets = vec![t_a.clone(), t_b.clone()];
+        let picked = cb.select_available_for_lineage_for_owner(7, &targets, "");
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].endpoint_key(), t_b.endpoint_key());
+
+        // 3. Proactive 100% quota exhaustion propagates to cred_key + quota_observer + authority.
+        let t_c = make_target("codex", "cred-c", "acct-c", "gpt-5.4");
+        let t_c_sib = make_target("codex", "cred-c", "acct-c", "gpt-5.4-mini");
+        let meta = UpstreamResponseMeta {
+            retry_after_at_ms: None,
+            quota: Some(UpstreamQuotaSnapshot {
+                primary: Some(UpstreamQuotaWindow {
+                    window_minutes: Some(300),
+                    used_percent: 100.0,
+                    reset_at_ms: Some(4_600_000),
+                }),
+                secondary: None,
+                max_used_percent: Some(100.0),
+                exhausted_reset_at_ms: Some(4_600_000),
+                has_credits_override: false,
+            }),
+            codex_turn_state: None,
+        };
+        cb.record_target_success_with_telemetry_for_owner(7, &t_c, "lin", "lin|m", false, &meta);
+        assert_eq!(
+            cb.state_for_target_for_owner(7, &t_c_sib),
+            CircuitState::Open,
+            "100% subscription quota must propagate to credential_scope_key for sibling models"
+        );
+        assert!(
+            observed_quotas
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(owner, scope, reset)| *owner == 7
+                    && scope == &t_c.credential_scope_key()
+                    && *reset == 4_600_000),
+            "quota_observer must be notified on proactive 100% exhaustion"
+        );
+
+        // 4. record_target_transient_failure_for_owner propagates tripped Open to authority.
+        let t_d = make_target("openai", "cred-d", "", "gpt-5.4");
+        assert_eq!(
+            cb.record_target_transient_failure_for_owner(
+                7,
+                &t_d,
+                "gpt-5.4",
+                Some(503),
+                Some("upstream_transient"),
+                "503 unavailable",
+            ),
+            CircuitState::Closed
+        );
+        assert_eq!(
+            cb.record_target_transient_failure_for_owner(
+                7,
+                &t_d,
+                "gpt-5.4",
+                Some(503),
+                Some("upstream_transient"),
+                "503 unavailable",
+            ),
+            CircuitState::Open
+        );
+        assert!(cb.target_open_until_for_owner(7, &t_d).is_some());
+
+        // 5. Strict total ordering sort comparator never panics on NaN / None / mixed values.
+        let sort_targets: Vec<WireEndpointTarget> = (0..6)
+            .map(|i| make_target("codex", &format!("sc-{i}"), &format!("sa-{i}"), "gpt-5.4"))
+            .collect();
+        let percents = [
+            Some(90.0),
+            None,
+            Some(f64::NAN),
+            Some(10.0),
+            Some(f64::INFINITY),
+            Some(50.0),
+        ];
+        for (t, pct) in sort_targets.iter().zip(percents) {
+            let m = UpstreamResponseMeta {
+                retry_after_at_ms: None,
+                quota: pct.map(|p| UpstreamQuotaSnapshot {
+                    max_used_percent: Some(p),
+                    ..UpstreamQuotaSnapshot::default()
+                }),
+                codex_turn_state: None,
+            };
+            cb.record_target_success_with_telemetry_for_owner(9, t, "", "", false, &m);
+        }
+        let ordered = cb.select_available_for_lineage_for_owner(9, &sort_targets, "");
+        assert_eq!(ordered.len(), 6);
+        assert_eq!(ordered.last().unwrap().account_id, "sa-0");
+    }
+
+    #[test]
+    fn resilient_provider_pass1_filters_skipped_before_select_and_oauth_failover() {
+        // Part A: Target 0 returns 403 (skipped), Target 1 returns 429 on Pass 0 and 200 on Pass 1.
+        // Filtering skipped_endpoint_keys BEFORE select_available ensures Pass 1 still retries Target 1.
+        struct Pass1Transport {
+            calls: Arc<Mutex<Vec<String>>>,
+        }
+        impl StreamingTransportPort for Pass1Transport {
+            fn open_stream(
+                &self,
+                request: &SealedRequest,
+                _trace_id: &str,
+                _cancel: &CancelToken,
+            ) -> Result<StreamingHttpBody, TransportFailure> {
+                let auth = request
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(auth.clone());
+                let count_t1 = calls.iter().filter(|a| a.contains("sk-t1")).count();
+                drop(calls);
+                if auth.contains("sk-t0") {
+                    return Ok(StreamingHttpBody {
+                        status: 403,
+                        retry_after_secs: None,
+                        response_meta: UpstreamResponseMeta::default(),
+                        reader: Box::new(std::io::Cursor::new(
+                            br#"{"error":{"message":"forbidden"}}"#.to_vec(),
+                        )),
+                    });
+                }
+                if count_t1 == 1 {
+                    return Ok(StreamingHttpBody {
+                        status: 429,
+                        retry_after_secs: Some(1),
+                        response_meta: UpstreamResponseMeta::default(),
+                        reader: Box::new(std::io::Cursor::new(
+                            br#"{"error":{"message":"slow down"}}"#.to_vec(),
+                        )),
+                    });
+                }
+                let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                Ok(StreamingHttpBody {
+                    status: 200,
+                    retry_after_secs: None,
+                    response_meta: UpstreamResponseMeta::default(),
+                    reader: Box::new(std::io::Cursor::new(sse.as_bytes().to_vec())),
+                })
+            }
+        }
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let t0 = make_target("p0", "t0", "", "gpt-5.4");
+        let t1 = make_target("p1", "t1", "", "gpt-5.4");
+        let mut routes = HashMap::new();
+        routes.insert("gpt-5.4".to_owned(), vec![t0, t1]);
+        let cb = ProviderCircuitBreaker::new(1, Duration::from_secs(60));
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: Pass1Transport {
+                calls: Arc::clone(&calls),
+            },
+            retry: RetryBackoffConfig {
+                max_retries_per_endpoint: 1,
+                max_total_attempts: 4,
+                ..RetryBackoffConfig::default()
+            },
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "t-pass1".into(),
+            sleep_fn: Some(Arc::new(|_, _| true)),
+            circuit_breaker: Some(cb),
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 7,
+            lazy_fallback_routes: None,
+        };
+        let req = ProviderRequest::new(
+            "gpt-5.4".into(),
+            vec![Message::text(Role::User, "hi")],
+            1,
+            false,
+        );
+        let (outcome, _) = provider.stream_with_stats(&req, &mut |_| {}, &CancelToken::new());
+        assert!(
+            matches!(outcome, ProviderOutcome::Completed { ref text, .. } if text == "recovered"),
+            "Pass 1 must retry open Target 1 after Target 0 was skipped: {outcome:?}"
+        );
+        let seen = calls.lock().unwrap();
+        assert_eq!(seen.iter().filter(|a| a.contains("sk-t0")).count(), 1);
+        assert_eq!(seen.iter().filter(|a| a.contains("sk-t1")).count(), 2);
+
+        // Part B: OAuth refresh transient error (500) fails over to healthy sibling, and
+        // CredentialRevoked adds endpoint to skipped_endpoint_keys (never retried on Pass 1).
+        struct MemOAuthStore(Mutex<HashMap<String, String>>);
+        impl OAuthSecretStore for MemOAuthStore {
+            fn read_ciphertext(
+                &self,
+                _owner: u64,
+                _tenant: &str,
+                secret_ref: &str,
+            ) -> Result<Option<String>, RouteResolveError> {
+                Ok(self.0.lock().unwrap().get(secret_ref).cloned())
+            }
+            fn write_ciphertext(
+                &self,
+                _owner: u64,
+                _tenant: &str,
+                secret_ref: &str,
+                ct: &str,
+            ) -> Result<(), RouteResolveError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert(secret_ref.to_owned(), ct.to_owned());
+                Ok(())
+            }
+        }
+        struct FailingRefreshTransport(u16, &'static str);
+        impl OAuthRefreshTransport for FailingRefreshTransport {
+            fn post_refresh(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[u8],
+                _: &[(String, String)],
+            ) -> Result<OAuthHttpResponse, String> {
+                Ok(OAuthHttpResponse {
+                    status: self.0,
+                    body: self.1.to_owned(),
+                })
+            }
+        }
+        struct OAuthFailoverTransport(Arc<Mutex<Vec<String>>>);
+        impl StreamingTransportPort for OAuthFailoverTransport {
+            fn open_stream(
+                &self,
+                request: &SealedRequest,
+                _trace_id: &str,
+                _cancel: &CancelToken,
+            ) -> Result<StreamingHttpBody, TransportFailure> {
+                let auth = request
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                self.0.lock().unwrap().push(auth.clone());
+                if auth.contains("tok-bad") {
+                    return Ok(StreamingHttpBody {
+                        status: 401,
+                        retry_after_secs: None,
+                        response_meta: UpstreamResponseMeta::default(),
+                        reader: Box::new(std::io::Cursor::new(
+                            br#"{"error":{"message":"unauthorized"}}"#.to_vec(),
+                        )),
+                    });
+                }
+                let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"sibling-ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                Ok(StreamingHttpBody {
+                    status: 200,
+                    retry_after_secs: None,
+                    response_meta: UpstreamResponseMeta::default(),
+                    reader: Box::new(std::io::Cursor::new(sse.as_bytes().to_vec())),
+                })
+            }
+        }
+
+        for (refresh_status, refresh_body) in [
+            (503u16, r#"{"error":"temporarily_unavailable"}"#),
+            (401u16, r#"{"error":"invalid_grant"}"#),
+        ] {
+            let store = Arc::new(MemOAuthStore(Mutex::new(HashMap::new())));
+            let ct = seal_secret(
+                &json!({"provider":"codex","access_token":"tok-bad","refresh_token":"rt-1","expire":2_000_000_000.0}).to_string(),
+                7,
+                "sec-bad",
+                TEST_FERNET_KEY,
+                [1u8; 16],
+                1_800_000_000,
+            )
+            .unwrap();
+            store.0.lock().unwrap().insert("sec-bad".into(), ct);
+            let mgr = OAuthTokenManager::with_clock(
+                store,
+                Arc::new(FailingRefreshTransport(refresh_status, refresh_body)),
+                SecretKeySource::Explicit(TEST_FERNET_KEY.to_vec()),
+                Arc::new(|| 1_800_000_000.0),
+            );
+            let mut ep_bad = make_target("oauth_codex", "c1", "a1", "gpt-5.4");
+            ep_bad.api_key = "tok-bad".into();
+            ep_bad.oauth_context = Some(OAuthRouteContext {
+                owner_user_id: 7,
+                tenant_id: String::new(),
+                secret_reference: "sec-bad".into(),
+                provider_kind: OAuthProviderKind::Codex,
+            });
+            let mut ep_good = make_target("oauth_codex", "c1", "a2", "gpt-5.4");
+            ep_good.api_key = "tok-good".into();
+            let mut r = HashMap::new();
+            r.insert("gpt-5.4".to_owned(), vec![ep_bad, ep_good]);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let p = ResilientStreamingProvider {
+                routes: r,
+                transport: OAuthFailoverTransport(Arc::clone(&seen)),
+                retry: RetryBackoffConfig::default(),
+                temperature: None,
+                tools: None,
+                reasoning: None,
+                lineage: String::new(),
+                working_dir: String::new(),
+                trace_id: "t-oauth".into(),
+                sleep_fn: Some(Arc::new(|_, _| true)),
+                circuit_breaker: Some(ProviderCircuitBreaker::new(1, Duration::from_secs(60))),
+                wire_extras: None,
+                oauth_manager: Some(mgr),
+                owner_user_id: 7,
+                lazy_fallback_routes: None,
+            };
+            let (out, _) = p.stream_with_stats(&req, &mut |_| {}, &CancelToken::new());
+            assert!(
+                matches!(out, ProviderOutcome::Completed { ref text, .. } if text == "sibling-ok"),
+                "refresh_status={refresh_status} must fail over to healthy sibling: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_explicit_cache_partitioning_403_evict_and_deterministic_4xx_negative_cache() {
+        let reg = GeminiExplicitCacheRegistry::for_test();
+        let now = SystemTime::now();
+        let mut t1 = make_target("google", "cred-1", "", "gemini-2.5-pro");
+        t1.protocol = Protocol::Gemini;
+        t1.base_url = "https://mock-gemini.local/v1beta".into();
+        let mut t2 = t1.clone();
+        t2.credential_id = "cred-2".into();
+        let k_owner1_c1 = GeminiCachePartitionKey::for_target(1, &t1, "sha-abc".into());
+        let k_owner2_c1 = GeminiCachePartitionKey::for_target(2, &t1, "sha-abc".into());
+        let k_owner1_c2 = GeminiCachePartitionKey::for_target(1, &t2, "sha-abc".into());
+        reg.insert_partitioned(
+            k_owner1_c1.clone(),
+            "cachedContents/owner1-c1".into(),
+            now + Duration::from_secs(3600),
+        );
+        assert_eq!(
+            reg.get_live_partitioned(&k_owner1_c1, now).as_deref(),
+            Some("cachedContents/owner1-c1")
+        );
+        assert!(reg.get_live_partitioned(&k_owner2_c1, now).is_none());
+        assert!(reg.get_live_partitioned(&k_owner1_c2, now).is_none());
+
+        // Deterministic 4xx vs transient 429/503 classification + TTL expiry on failed_creates.
+        assert!(is_deterministic_gemini_cache_rejection(400));
+        assert!(is_deterministic_gemini_cache_rejection(403));
+        assert!(is_deterministic_gemini_cache_rejection(404));
+        assert!(!is_deterministic_gemini_cache_rejection(401));
+        assert!(!is_deterministic_gemini_cache_rejection(429));
+        assert!(!is_deterministic_gemini_cache_rejection(503));
+        reg.record_create_failure_partitioned(k_owner1_c2.clone(), now);
+        assert!(reg.is_create_failed_partitioned(&k_owner1_c2, now));
+        assert!(!reg.is_create_failed_partitioned(
+            &k_owner1_c2,
+            now + GEMINI_CACHED_CONTENT_DEFAULT_TTL + Duration::from_secs(1)
+        ));
+
+        // End-to-end: transient 503 on cachedContents create does NOT poison negative cache;
+        // subsequent create succeeds, then HTTP 403 on generateContent evicts and retries uncached.
+        struct Gemini403Transport {
+            create_calls: AtomicUsize,
+            gen_calls: AtomicUsize,
+            saw_cached_on_gen: Mutex<Vec<bool>>,
+        }
+        impl StreamingTransportPort for Gemini403Transport {
+            fn open_stream(
+                &self,
+                request: &SealedRequest,
+                _trace_id: &str,
+                _cancel: &CancelToken,
+            ) -> Result<StreamingHttpBody, TransportFailure> {
+                if request.url.contains("cachedContents") {
+                    let n = self.create_calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        return Ok(StreamingHttpBody {
+                            status: 503,
+                            retry_after_secs: None,
+                            response_meta: UpstreamResponseMeta::default(),
+                            reader: Box::new(std::io::Cursor::new(b"{}".to_vec())),
+                        });
+                    }
+                    let body = json!({
+                        "name": "cachedContents/c-99",
+                        "expireTime": "2099-01-01T00:00:00Z"
+                    })
+                    .to_string();
+                    return Ok(StreamingHttpBody {
+                        status: 200,
+                        retry_after_secs: None,
+                        response_meta: UpstreamResponseMeta::default(),
+                        reader: Box::new(std::io::Cursor::new(body.into_bytes())),
+                    });
+                }
+                let payload: Value = serde_json::from_slice(&request.payload).unwrap();
+                let has_cache = payload.get("cachedContent").is_some();
+                self.saw_cached_on_gen.lock().unwrap().push(has_cache);
+                let g = self.gen_calls.fetch_add(1, Ordering::SeqCst);
+                if g == 1 && has_cache {
+                    return Ok(StreamingHttpBody {
+                        status: 403,
+                        retry_after_secs: None,
+                        response_meta: UpstreamResponseMeta::default(),
+                        reader: Box::new(std::io::Cursor::new(
+                            br#"{"error":{"message":"permission denied on cachedContent"}}"#
+                                .to_vec(),
+                        )),
+                    });
+                }
+                let sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":2}}\n\n";
+                Ok(StreamingHttpBody {
+                    status: 200,
+                    retry_after_secs: None,
+                    response_meta: UpstreamResponseMeta::default(),
+                    reader: Box::new(std::io::Cursor::new(sse.as_bytes().to_vec())),
+                })
+            }
+        }
+        let mut routes = HashMap::new();
+        routes.insert("gemini-2.5-pro".to_owned(), vec![t1]);
+        let transport = Gemini403Transport {
+            create_calls: AtomicUsize::new(0),
+            gen_calls: AtomicUsize::new(0),
+            saw_cached_on_gen: Mutex::new(Vec::new()),
+        };
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport,
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "t-gcache".into(),
+            sleep_fn: None,
+            circuit_breaker: None,
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 7,
+            lazy_fallback_routes: None,
+        };
+        let long_sys = "S".repeat(12_000);
+        let req = ProviderRequest::new(
+            "gemini-2.5-pro".into(),
+            vec![
+                Message::text(Role::System, long_sys),
+                Message::text(Role::User, "hello"),
+            ],
+            1,
+            false,
+        );
+        let cache_reg = GeminiExplicitCacheRegistry::for_test();
+        // Call 1: create gets 503 (transient) -> proceeds uncached, MUST NOT poison failed_creates.
+        let (out1, _) = provider.stream_with_gemini_cache_registry(
+            &req,
+            &mut |_| {},
+            &CancelToken::new(),
+            &cache_reg,
+        );
+        assert!(matches!(out1, ProviderOutcome::Completed { .. }));
+        assert_eq!(cache_reg.failed_creates_len(), 0);
+        // Call 2: create succeeds -> generateContent gets 403 -> evicts cache & retries uncached -> 200!
+        let (out2, _) = provider.stream_with_gemini_cache_registry(
+            &req,
+            &mut |_| {},
+            &CancelToken::new(),
+            &cache_reg,
+        );
+        assert!(matches!(out2, ProviderOutcome::Completed { ref text, .. } if text == "ok"));
+        assert_eq!(provider.transport.create_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *provider.transport.saw_cached_on_gen.lock().unwrap(),
+            vec![false, true, false]
+        );
+    }
+
+    #[test]
+    fn stream_decode_flushes_partial_usage_on_err_and_accepts_gemini_terminal_eof() {
+        // 1. Stream read Err flushes partial usage to on_item before returning Dropped.
+        struct ChunkThenErrReader {
+            chunk: Option<Vec<u8>>,
+        }
+        impl std::io::Read for ChunkThenErrReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(data) = self.chunk.take() {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    return Ok(n);
+                }
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "peer reset",
+                ))
+            }
+        }
+        let prep_anth = PreparedRequest {
+            protocol: Protocol::Anthropic,
+            model: "claude-sonnet-4".into(),
+            max_tokens: 4096,
+            claude_tool_name_map: HashMap::new(),
+            responses_account_hint: None,
+            sealed: SealedRequest {
+                url: "https://api.anthropic.com/v1/messages".into(),
+                headers: Vec::new(),
+                payload: Vec::new(),
+                tool_names: Vec::new(),
+            },
+        };
+        let sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":123,\"output_tokens\":4}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n";
+        let mut saw_usage = None;
+        let report = stream_decode(
+            &prep_anth,
+            StreamingHttpBody {
+                status: 200,
+                retry_after_secs: None,
+                response_meta: UpstreamResponseMeta::default(),
+                reader: Box::new(ChunkThenErrReader {
+                    chunk: Some(sse.as_bytes().to_vec()),
+                }),
+            },
+            "t-err-usage",
+            &mut |item| {
+                if let StreamItem::Usage(u) = item {
+                    saw_usage = Some(u);
+                }
+            },
+            &CancelToken::new(),
+        );
+        assert!(matches!(report.outcome, ProviderOutcome::Dropped { .. }));
+        let flushed = saw_usage.expect("stream_decode must flush partial_usage() on read Err");
+        assert_eq!(flushed["prompt_tokens"], json!(123));
+
+        // 2. Gemini terminal finishReason + usageMetadata followed by trailing EOF completes cleanly.
+        let prep_gem = PreparedRequest {
+            protocol: Protocol::Gemini,
+            model: "gemini-2.5-pro".into(),
+            max_tokens: 4096,
+            claude_tool_name_map: HashMap::new(),
+            responses_account_hint: None,
+            sealed: SealedRequest {
+                url: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent".into(),
+                headers: Vec::new(),
+                payload: Vec::new(),
+                tool_names: Vec::new(),
+            },
+        };
+        let gem_sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"done\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":5}}\n\n";
+        let report_gem = stream_decode(
+            &prep_gem,
+            StreamingHttpBody {
+                status: 200,
+                retry_after_secs: None,
+                response_meta: UpstreamResponseMeta::default(),
+                reader: Box::new(ChunkThenErrReader {
+                    chunk: Some(gem_sse.as_bytes().to_vec()),
+                }),
+            },
+            "t-gem-eof",
+            &mut |_| {},
+            &CancelToken::new(),
+        );
+        assert!(
+            matches!(report_gem.outcome, ProviderOutcome::Completed { ref text, .. } if text == "done"),
+            "Gemini terminal finishReason+usageMetadata must complete on trailing EOF: {:?}",
+            report_gem.outcome
+        );
+    }
+
+    #[test]
+    fn oauth_cancel_host_sync_and_missing_expires_in_guard() {
+        #[derive(Default)]
+        struct SimpleStore(Mutex<HashMap<String, String>>);
+        impl OAuthSecretStore for SimpleStore {
+            fn read_ciphertext(
+                &self,
+                _: u64,
+                _: &str,
+                secret_ref: &str,
+            ) -> Result<Option<String>, RouteResolveError> {
+                Ok(self.0.lock().unwrap().get(secret_ref).cloned())
+            }
+            fn write_ciphertext(
+                &self,
+                _: u64,
+                _: &str,
+                secret_ref: &str,
+                ct: &str,
+            ) -> Result<(), RouteResolveError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert(secret_ref.to_owned(), ct.to_owned());
+                Ok(())
+            }
+        }
+        struct CountingRefresh {
+            calls: AtomicUsize,
+            body: String,
+        }
+        impl OAuthRefreshTransport for CountingRefresh {
+            fn post_refresh(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[u8],
+                _: &[(String, String)],
+            ) -> Result<OAuthHttpResponse, String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(OAuthHttpResponse {
+                    status: 200,
+                    body: self.body.clone(),
+                })
+            }
+        }
+
+        let now = 1_800_000_000.0;
+        let store = Arc::new(SimpleStore::default());
+        let seed_ct = seal_secret(
+            &json!({"provider":"claude","access_token":"old-at","refresh_token":"rt-1","expire":now - 5.0}).to_string(),
+            1,
+            "sec-exp",
+            TEST_FERNET_KEY,
+            [2u8; 16],
+            now as u64,
+        )
+        .unwrap();
+        store.0.lock().unwrap().insert("sec-exp".into(), seed_ct);
+        let transport = Arc::new(CountingRefresh {
+            calls: AtomicUsize::new(0),
+            body: r#"{"access_token":"new-at-no-exp","expires_in":0}"#.to_owned(),
+        });
+        let mgr = OAuthTokenManager::with_clock(
+            Arc::clone(&store) as Arc<dyn OAuthSecretStore>,
+            Arc::clone(&transport) as Arc<dyn OAuthRefreshTransport>,
+            SecretKeySource::Explicit(TEST_FERNET_KEY.to_vec()),
+            Arc::new(move || now),
+        );
+        // 1. Pre-cancelled token aborts before entering transport.
+        let cancelled = CancelToken::new();
+        cancelled.cancel("user_stop");
+        assert!(mgr
+            .resolve_access_token_with_cancel(
+                1,
+                "",
+                "sec-exp",
+                OAuthProviderKind::Claude,
+                None,
+                &cancelled
+            )
+            .is_err());
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
+
+        // 2. Refresh returning `expires_in: 0` clears stale expiry so a 2nd resolve does NOT loop!
+        let r1 = mgr
+            .resolve_access_token(1, "", "sec-exp", OAuthProviderKind::Claude, None)
+            .expect("first refresh succeeds");
+        assert_eq!(r1.access_token, "new-at-no-exp");
+        assert_eq!(r1.expire_unix_secs, 0.0);
+        let r2 = mgr
+            .resolve_access_token(1, "", "sec-exp", OAuthProviderKind::Claude, None)
+            .expect("second resolve reuses token without looping");
+        assert_eq!(r2.access_token, "new-at-no-exp");
+        assert_eq!(
+            transport.calls.load(Ordering::SeqCst),
+            1,
+            "missing/zero expires_in must not cause infinite refresh loop"
+        );
+
+        // 3. Host-rotated service-owned token syncs back into durable storage.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("oauth")).unwrap();
+        std::fs::write(dir.path().join(".secret_encryption.key"), TEST_FERNET_KEY).unwrap();
+        std::fs::write(
+            dir.path().join("oauth/claude.json"),
+            json!({
+                "provider": "claude",
+                "access_token": "host-fresh-at",
+                "refresh_token": "host-fresh-rt",
+                "expire": now + 3600.0
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let sentinel_ct = seal_secret(
+            &json!({"format":"tofu.credential-secret/v1","oauth":"claude"}).to_string(),
+            1,
+            "sec-host",
+            TEST_FERNET_KEY,
+            [3u8; 16],
+            now as u64,
+        )
+        .unwrap();
+        store
+            .0
+            .lock()
+            .unwrap()
+            .insert("sec-host".into(), sentinel_ct);
+        let host_mgr = OAuthTokenManager::with_clock(
+            Arc::clone(&store) as Arc<dyn OAuthSecretStore>,
+            Arc::clone(&transport) as Arc<dyn OAuthRefreshTransport>,
+            SecretKeySource::ConfigDir(dir.path().to_path_buf()),
+            Arc::new(move || now),
+        );
+        let adopted = host_mgr
+            .resolve_access_token(1, "", "sec-host", OAuthProviderKind::Claude, None)
+            .expect("adopts host token");
+        assert_eq!(adopted.access_token, "host-fresh-at");
+        let persisted_ct = store.0.lock().unwrap().get("sec-host").cloned().unwrap();
+        let persisted_pt = open_secret(&persisted_ct, 1, "sec-host", TEST_FERNET_KEY).unwrap();
+        assert!(
+            persisted_pt.contains("host-fresh-at"),
+            "host-rotated token must sync back to durable storage: {persisted_pt}"
+        );
+    }
+
+    #[test]
+    fn h2_and_tls_dial_respect_connect_timeout_and_release_dialing_slot() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_done = Arc::new(AtomicUsize::new(0));
+        let done_flag = Arc::clone(&server_done);
+        let server = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            let _ = listener.set_nonblocking(true);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while done_flag.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+                if let Ok((sock, _)) = listener.accept() {
+                    // Blackhole peer: accepts TCP but never speaks TLS!
+                    held.push(sock);
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            drop(held);
+        });
+
+        let transport = HttpStreamingTransport::new()
+            .unwrap()
+            .with_connect_timeout(Duration::from_millis(150));
+        let req = SealedRequest {
+            url: format!("https://127.0.0.1:{}/v1/chat/completions", addr.port()),
+            headers: Vec::new(),
+            payload: b"{}".to_vec(),
+            tool_names: Vec::new(),
+        };
+        let started = Instant::now();
+        let res1 = transport.open_stream(&req, "t-blackhole-1", &CancelToken::new());
+        let elapsed1 = started.elapsed();
+        let err1 = res1
+            .err()
+            .expect("blackhole TLS dial must fail with NotDelivered timeout");
+        assert!(
+            matches!(err1, TransportFailure::NotDelivered(ref d) if d.contains("timed out")),
+            "blackhole TLS dial must fail with NotDelivered timeout, got {err1:?}"
+        );
+        assert!(
+            elapsed1 < Duration::from_secs(2),
+            "blackhole TLS dial hung too long: {elapsed1:?}"
+        );
+
+        // Second caller on same KeepAliveKey must NOT deadlock on stuck H2Slot::Dialing.
+        let started2 = Instant::now();
+        let res2 = transport.open_stream(&req, "t-blackhole-2", &CancelToken::new());
+        assert!(matches!(res2, Err(TransportFailure::NotDelivered(_))));
+        assert!(started2.elapsed() < Duration::from_secs(2));
+
+        server_done.store(1, Ordering::SeqCst);
+        let _ = server.join();
+    }
+}

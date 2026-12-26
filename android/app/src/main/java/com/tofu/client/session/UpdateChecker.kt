@@ -85,13 +85,11 @@ class UpdateProbe(
     companion object {
         private const val MAX_RESPONSE_BYTES = NATIVE_HTTP_RESPONSE_MAX_BYTES
         private const val PROBE_DEADLINE_SECONDS = 8L
-        private const val SSH_FORWARD_COOKIE_ADDRESS = 0x7F00_0002L
 
         internal fun acceptsRemoteUrl(baseUrl: String): Boolean {
             if (ServerUrl.storageError(baseUrl) != null) return false
             val server = ServerUrl.parse(baseUrl) ?: return false
-            return !LocalKernelCookie.isReservedHost(server.host) &&
-                LocalKernelCookie.ipv4(server.host.lowercase()) != SSH_FORWARD_COOKIE_ADDRESS
+            return !LocalKernelCookie.isReservedHost(server.host)
         }
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()

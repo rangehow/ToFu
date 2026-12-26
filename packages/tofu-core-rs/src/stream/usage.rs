@@ -79,8 +79,12 @@ pub fn normalize_usage(usage: &Map<String, Value>) -> Flow<Normalized> {
         }
     }
     for (index, parent, child) in [
+        (2, "prompt_tokens_details", "cache_write_tokens"),
+        (2, "input_tokens_details", "cache_write_tokens"),
         (3, "prompt_tokens_details", "cached_tokens"),
+        (3, "input_tokens_details", "cached_tokens"),
         (4, "completion_tokens_details", "reasoning_tokens"),
+        (4, "output_tokens_details", "reasoning_tokens"),
     ] {
         if out.get(index) != 0 {
             continue;
@@ -252,8 +256,8 @@ pub fn convert_anthropic_usage(usage: &Map<String, Value>) -> Flow<Map<String, V
                 .try_fold(0_i64, |acc, row| Ok(acc.saturating_add(count(row, key)?)))
         };
         (
-            sum("input_tokens")?,
-            sum("output_tokens")?,
+            sum("input_tokens")?.max(top_inp),
+            sum("output_tokens")?.max(top_out),
             sum("cache_creation_input_tokens")?.max(top_cw),
             sum("cache_read_input_tokens")?.max(top_cr),
             sum("thinking_tokens")?.max(top_thinking),

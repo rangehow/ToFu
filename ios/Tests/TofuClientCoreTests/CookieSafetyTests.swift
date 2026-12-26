@@ -42,6 +42,16 @@ final class CookieSafetyTests: XCTestCase {
             let cookie = try XCTUnwrap(BrowserCookies.make([source], responseURL: url).first)
             XCTAssertEqual(cookie.sameSitePolicy?.rawValue, policy.lowercased())
         }
+        let noneSource = TofuCookie.parse("s=value; SameSite=None; Secure", responseURL: url)!
+        let noneCookie = try XCTUnwrap(BrowserCookies.make([noneSource], responseURL: url).first)
+        XCTAssertNil(noneCookie.sameSitePolicy)
     }
     #endif
+
+    func test_cookie_scope_normalizes_ipv6_brackets() {
+        let ipv6URL = URL(string: "https://[::1]:9443/proxy/15000/")!
+        XCTAssertTrue(CookieScope.matches(domain: "::1", hostOnly: true, path: "/", secure: true, expires: nil, url: ipv6URL))
+        XCTAssertTrue(CookieScope.matches(domain: "[::1]", hostOnly: true, path: "/", secure: true, expires: nil, url: ipv6URL))
+        XCTAssertTrue(CookieScope.belongsToProfile(domain: "[::1]", path: "/proxy/15000", appURL: ipv6URL))
+    }
 }

@@ -893,9 +893,15 @@ pre code.hljs {
 /* ── 8. Unified Calm Connectivity Status Host ──────────────────────────── */
 .tofu-connectivity-host {
   position: fixed;
+  inset: auto;
   top: calc(var(--space-12) + var(--space-2) + env(safe-area-inset-top, 0px));
   left: 50%;
   transform: translateX(-50%);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: visible;
   z-index: var(--z-toast);
   width: min(680px, calc(100vw - var(--space-8)));
   display: flex;

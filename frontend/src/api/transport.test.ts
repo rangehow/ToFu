@@ -9,6 +9,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
+  observeAuthExpired,
   observeBackendUnavailable,
   request,
 } from './transport';
@@ -237,5 +238,61 @@ describe('onError:null warning filtering', () => {
       signal: unaborted.signal,
     })).resolves.toBeNull();
     expect(warn).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('RFC 7807 401 session-expiry notification', () => {
+  afterEach(() => {
+    observeAuthExpired(null);
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('notifies authExpiredObserver on ToFu RFC 7807 HTTP 401 unauthorized problem', async () => {
+    const expired = vi.fn();
+    observeAuthExpired(expired);
+    const problem = {
+      type: 'urn:tofu:problem:unauthorized',
+      title: 'Unauthorized',
+      status: 401,
+      code: 'unauthorized',
+      detail: 'Session expired',
+      instance: '/api/v4/conversations',
+      requestId: 'req-401',
+    };
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(problem), {
+      status: 401,
+      headers: { 'content-type': 'application/problem+json' },
+    })));
+    await expect(request('/api/v4/conversations', { onError: 'throw' })).rejects.toMatchObject({
+      status: 401,
+      code: 'unauthorized',
+    });
+    expect(expired).toHaveBeenCalledTimes(1);
+    expect(expired).toHaveBeenCalledWith(expect.objectContaining({ status: 401, method: 'GET' }));
+  });
+
+  it('does not invoke TofuNative.requestReauth for ToFu RFC 7807 401 problems', async () => {
+    const requestReauth = vi.fn();
+    const expired = vi.fn();
+    (window as Window & { TofuNative?: { requestReauth: (r: string) => void } }).TofuNative = { requestReauth };
+    observeAuthExpired(expired);
+    const problem = {
+      type: 'urn:tofu:problem:session_expired',
+      title: 'Unauthorized',
+      status: 401,
+      code: 'session_expired',
+      detail: 'Session expired',
+      instance: '/api/v4/conversations',
+      requestId: 'req-401b',
+    };
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(problem), {
+      status: 401,
+      headers: { 'content-type': 'application/problem+json' },
+    })));
+    await expect(request('/api/v4/conversations', { onError: 'throw' })).rejects.toMatchObject({ status: 401 });
+    expect(requestReauth).not.toHaveBeenCalled();
+    expect(expired).toHaveBeenCalledTimes(1);
+    delete (window as Window & { TofuNative?: unknown }).TofuNative;
   });
 });

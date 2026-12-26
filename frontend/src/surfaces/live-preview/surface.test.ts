@@ -52,4 +52,20 @@ describe('live-preview surface', () => {
     expect(sent[0]).toContain('http://127.0.0.1:5173');
     expect(sent[0]).toContain('mobile');
   });
+
+  it('blocks same-origin preview URLs, preserves #hash fragments on reload, and navigates instead of closing when already open with initialUrl', () => {
+    expect(normalizePreviewUrl('http://localhost:15000/app', 'http://localhost:15000').ok).toBe(false);
+    expect(normalizePreviewUrl('http://127.0.0.1:5173/#/dashboard', 'http://localhost:15000').ok).toBe(true);
+
+    openLivePreview({ document, lang: () => 'en', initialUrl: 'http://127.0.0.1:5173/#/dashboard' });
+    const dialog = document.querySelector<HTMLDialogElement>('dialog.lp-dialog')!;
+    dialog.querySelector<HTMLButtonElement>('[data-lp-action="reload"]')!.click();
+    const reloadedSrc = dialog.querySelector<HTMLIFrameElement>('iframe.lp-frame')!.src;
+    expect(reloadedSrc).toBe('http://127.0.0.1:5173/?_tofu_r=1#/dashboard');
+
+    // Calling openLivePreview with a new initialUrl navigates in place instead of closing
+    openLivePreview({ document, lang: () => 'en', initialUrl: 'http://127.0.0.1:3000/docs' });
+    expect(document.querySelector('dialog.lp-dialog')).toBe(dialog);
+    expect(dialog.querySelector<HTMLIFrameElement>('iframe.lp-frame')?.src).toContain('http://127.0.0.1:3000/docs');
+  });
 });

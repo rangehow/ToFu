@@ -35,12 +35,13 @@ export function resetNetworkOwnerAuthCacheForTest(): void {
   ownerAuthError = false;
 }
 
-async function copyText(text: string): Promise<void> {
+async function copyText(text: string): Promise<boolean> {
   if (await copyTextToClipboard(text)) {
     toast(t('devicesPage.wizard.copied'), { variant: 'success' });
-  } else {
-    toast(text, { variant: 'info' });
+    return true;
   }
+  toast(t('convLifecycle.copyFailed'), { variant: 'warning' });
+  return false;
 }
 
 export function syncNetworkRemoteAccessCard(
@@ -226,8 +227,11 @@ export async function mintAndCopyMagicLoginLink(
       onError: 'throw',
     });
     if (res?.login_url) {
-      await copyText(res.login_url);
-      toast(t('settings.networkRemote.magicCopied'), { variant: 'success' });
+      if (await copyTextToClipboard(res.login_url)) {
+        toast(t('settings.networkRemote.magicCopied'), { variant: 'success' });
+      } else {
+        toast(t('convLifecycle.copyFailed'), { variant: 'warning' });
+      }
     }
     return res;
   } catch (err) {

@@ -111,8 +111,8 @@ export function startWorkspaceBootstrap(
 /**
  * Consume one bootstrap section at most once during initial cold boot.
  * Concurrent cold-boot callers requesting the same section while bootstrap is
- * still in-flight share the single resolution; any call after settlement
- * returns `undefined` so refreshes always hit the live dedicated endpoint.
+ * still in-flight share the single resolution; a waiter whose signal aborts
+ * before settlement never burns the section for subsequent cold-boot callers.
  */
 export function consumeBootstrapSection<K extends BootstrapSectionKey>(
   key: K,
@@ -121,27 +121,29 @@ export function consumeBootstrapSection<K extends BootstrapSectionKey>(
   const state = activeBootstrap;
   if (!state) return Promise.resolve(undefined);
   if (state.excluded.has(key)) return Promise.resolve(undefined);
-
-  const sharedPending = !state.settled ? state.pendingReads.get(key) : undefined;
-  if (sharedPending) {
-    return awaitWithSignal(
-      sharedPending as Promise<NonNullable<WorkspaceBootstrapPayload[K]> | undefined>,
-      signal,
-    );
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
   }
-  if (state.consumed.has(key)) return Promise.resolve(undefined);
 
-  state.consumed.add(key);
-  const read = state.inflight.then((payload) => {
-    const value = payload?.[key];
-    return value === null || value === undefined
-      ? undefined
-      : (value as NonNullable<WorkspaceBootstrapPayload[K]>);
+  let read = !state.settled
+    ? (state.pendingReads.get(key) as Promise<NonNullable<WorkspaceBootstrapPayload[K]> | undefined> | undefined)
+    : undefined;
+  if (!read) {
+    if (state.consumed.has(key)) return Promise.resolve(undefined);
+    read = state.inflight.then((payload) => {
+      const value = payload?.[key];
+      return value === null || value === undefined
+        ? undefined
+        : (value as NonNullable<WorkspaceBootstrapPayload[K]>);
+    });
+    if (!state.settled) {
+      state.pendingReads.set(key, read);
+    }
+  }
+  return awaitWithSignal(read, signal).then((value) => {
+    state.consumed.add(key);
+    return value;
   });
-  if (!state.settled) {
-    state.pendingReads.set(key, read);
-  }
-  return awaitWithSignal(read, signal);
 }
 
 /** Consume the initial conversation metadata catalog together with its response headers. */
@@ -151,20 +153,36 @@ export function consumeBootstrapConversations(signal?: AbortSignal): Promise<{
 } | undefined> {
   const state = activeBootstrap;
   if (!state) return Promise.resolve(undefined);
-  if (state.excluded.has('conversations') || state.consumed.has('conversations')) {
-    return Promise.resolve(undefined);
+  if (state.excluded.has('conversations')) return Promise.resolve(undefined);
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
   }
 
-  state.consumed.add('conversations');
-  const read = state.inflight.then((payload) => {
-    const data = payload?.conversations;
-    if (!data || !Array.isArray(data.items)) return undefined;
-    return {
-      data,
-      headers: payload?.conversationsHeaders ?? null,
-    };
+  type ConversationsResult = {
+    data: NonNullable<WorkspaceBootstrapPayload['conversations']>;
+    headers: WorkspaceBootstrapConversationHeaders | null;
+  } | undefined;
+  let read = !state.settled
+    ? (state.pendingReads.get('conversations') as Promise<ConversationsResult> | undefined)
+    : undefined;
+  if (!read) {
+    if (state.consumed.has('conversations')) return Promise.resolve(undefined);
+    read = state.inflight.then((payload) => {
+      const data = payload?.conversations;
+      if (!data || !Array.isArray(data.items)) return undefined;
+      return {
+        data,
+        headers: payload?.conversationsHeaders ?? null,
+      };
+    });
+    if (!state.settled) {
+      state.pendingReads.set('conversations', read);
+    }
+  }
+  return awaitWithSignal(read, signal).then((value) => {
+    state.consumed.add('conversations');
+    return value;
   });
-  return awaitWithSignal(read, signal);
 }
 
 /** Reset module state for deterministic unit testing. */

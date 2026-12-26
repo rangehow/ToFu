@@ -42,4 +42,30 @@ final class ReauthBoundaryTests: XCTestCase {
         }
         XCTAssertTrue(actions.isEmpty)
     }
+
+    func test_native_bridge_allows_page_enforces_base_path_prefix() {
+        let server = "https://h.example:9443/team/proxy/15000/"
+        XCTAssertTrue(TrustedWebBridge.allowsPage(
+            serverURL: server,
+            pageURL: URL(string: "https://h.example:9443/team/proxy/15000/chat/1"),
+            scheme: "https", host: "h.example", port: 9443, isMainFrame: true
+        ))
+        XCTAssertTrue(TrustedWebBridge.allowsPage(
+            serverURL: server,
+            pageURL: URL(string: "https://h.example:9443/team/proxy/15000"),
+            scheme: "https", host: "h.example", port: 9443, isMainFrame: true
+        ))
+        for sibling in [
+            "https://h.example:9443/team/proxy/16000/",
+            "https://h.example:9443/team/proxy/150000/",
+            "https://h.example:9443/login",
+            "https://other.example:9443/team/proxy/15000/",
+        ] {
+            XCTAssertFalse(TrustedWebBridge.allowsPage(
+                serverURL: server,
+                pageURL: URL(string: sibling),
+                scheme: "https", host: "h.example", port: 9443, isMainFrame: true
+            ), sibling)
+        }
+    }
 }

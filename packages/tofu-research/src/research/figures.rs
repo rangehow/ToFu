@@ -2456,8 +2456,10 @@ pub fn render_multipanel_line_tex(spec: &MultiPanelSpec) -> String {
     }
     out.push_str("\\end{groupplot}\n");
     if total_leg_entries > 0 {
+        // Include all tick labels, titles and annotations before adding the legend.
+        // The axis rectangle alone misses asymmetric margins.
         out.push_str(&format!(
-            "\\node[anchor=south, yshift=22pt] at ($(group c1r1.north west)!0.5!(group c{grid_cols}r1.north east)$) {{\\pgfplotslegendfromname{{{legend_name}}}}};\n"
+            "\\node[anchor=south] at (current bounding box.north) {{\\pgfplotslegendfromname{{{legend_name}}}}};\n"
         ));
     }
     out.push_str("\\end{tikzpicture}");

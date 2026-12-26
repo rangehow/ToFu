@@ -823,20 +823,26 @@ impl ApiStoragePort for Wave3MockStore {
                 Ok(json!({"cleared": count}))
             }
             "credential.create" => {
-                let src = payload
+                let cred = payload
                     .get("credential")
                     .and_then(Value::as_object)
                     .unwrap_or(payload);
+                let owner_id = payload
+                    .get("owner_user_id")
+                    .or_else(|| payload.get("target_owner_user_id"))
+                    .or_else(|| cred.get("owner_user_id"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 let row = json!({
-                    "id": src["credential_id"],
-                    "name": src["name"],
-                    "prefix": src["prefix"],
-                    "scopes": src["scopes"],
-                    "rate_limit_rpm": src["rate_limit_rpm"],
-                    "rate_limit_tpd": src["rate_limit_tpd"],
-                    "owner_user_id": payload["owner_user_id"],
-                    "account_user_id": src["account_user_id"],
-                    "metadata": src.get("metadata").cloned().unwrap_or_else(|| json!({})),
+                    "id": cred["credential_id"],
+                    "name": cred["name"],
+                    "prefix": cred["prefix"],
+                    "scopes": cred["scopes"],
+                    "rate_limit_rpm": cred["rate_limit_rpm"],
+                    "rate_limit_tpd": cred["rate_limit_tpd"],
+                    "owner_user_id": owner_id,
+                    "account_user_id": cred["account_user_id"],
+                    "metadata": cred.get("metadata").cloned().unwrap_or(Value::Null),
                 });
                 self.credentials.lock().unwrap().push(row.clone());
                 Ok(row)

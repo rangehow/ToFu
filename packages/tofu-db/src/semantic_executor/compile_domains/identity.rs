@@ -322,35 +322,11 @@ pub(in super::super) fn compile_credential(
             let request: tofu_contracts::account_patch::AdminUserKeyMint =
                 serde_json::from_value(Value::Object(payload.clone()))
                     .map_err(|_| SemanticExecutionError::InvalidPayload)?;
-            let actor_matches_requester = match &request.actor {
-                tofu_contracts::account_patch::AccountPatchActor::Credential {
-                    owner_user_id,
-                    credential_id,
-                    tenant_id,
-                } => {
-                    *owner_user_id == admitted.request.owner_id
-                        && request.requester_owner_user_id == admitted.request.owner_id
-                        && tenant_id.is_empty()
-                        && !credential_id.is_empty()
-                        && credential_id.chars().count() <= 128
-                }
-                tofu_contracts::account_patch::AccountPatchActor::PersonalOpen => {
-                    admitted.request.owner_id == 1 && request.requester_owner_user_id == 1
-                }
-            };
-            if !actor_matches_requester {
+            if request.sqlite_actor_owner() != Some(admitted.request.owner_id) {
                 return Err(SemanticExecutionError::AuthorityScopeMismatch);
             }
-            if request.target_owner_user_id == 0
-                || request.credential.account_user_id.is_empty()
-                || request.credential.rate_limit_rpm < 0
-                || request.credential.rate_limit_tpd < 0
-                || request.credential.scopes.is_empty()
-            {
-                return Err(SemanticExecutionError::InvalidPayload);
-            }
             (
-                vec![TransactionIrStep::AdminUserKeyMint {
+                vec![TransactionIrStep::CredentialAdminMint {
                     request,
                     authority_now_ms,
                     slot: 0,

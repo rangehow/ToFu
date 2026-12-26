@@ -200,7 +200,6 @@ fn needs_identity_claim_scopes(ir: &TransactionIr) -> bool {
                 | TransactionIrStep::TenantUserGet { .. }
                 | TransactionIrStep::TenantUserList { .. }
                 | TransactionIrStep::TenantUserPatch { .. }
-                | TransactionIrStep::AdminUserKeyMint { .. }
                 | TransactionIrStep::TenantUserSetStatus { .. }
                 | TransactionIrStep::TenantUserSetRole { .. }
                 | TransactionIrStep::TenantUserAuthentication { .. }
@@ -212,6 +211,7 @@ fn needs_identity_claim_scopes(ir: &TransactionIr) -> bool {
                 | TransactionIrStep::DesktopTokenDetach { .. }
                 | TransactionIrStep::DesktopPairingRedemption { .. }
                 | TransactionIrStep::CredentialCreate { .. }
+                | TransactionIrStep::CredentialAdminMint { .. }
                 | TransactionIrStep::CredentialCreateIfOwnerEmpty { .. }
                 | TransactionIrStep::CredentialGet { .. }
                 | TransactionIrStep::CredentialList { .. }

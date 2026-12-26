@@ -527,11 +527,6 @@ pub enum TransactionIrStep {
         authority_now_ms: u64,
         slot: usize,
     },
-    AdminUserKeyMint {
-        request: tofu_contracts::account_patch::AdminUserKeyMint,
-        authority_now_ms: u64,
-        slot: usize,
-    },
     TenantUserSetStatus {
         user_id: String,
         status: String,
@@ -553,6 +548,11 @@ pub enum TransactionIrStep {
     },
     CredentialCreate {
         request: crate::credential::CreateRequest,
+        slot: usize,
+    },
+    CredentialAdminMint {
+        request: tofu_contracts::account_patch::AdminUserKeyMint,
+        authority_now_ms: u64,
         slot: usize,
     },
     CredentialCreateIfOwnerEmpty {

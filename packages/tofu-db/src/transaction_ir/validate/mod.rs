@@ -229,7 +229,6 @@ fn step_mutates_state(step: &TransactionIrStep) -> bool {
                 | TransactionIrStep::TaskResultRecoverRunning { .. }
                 | TransactionIrStep::TenantUserCreate { .. }
                 | TransactionIrStep::TenantUserPatch { .. }
-                | TransactionIrStep::AdminUserKeyMint { .. }
                 | TransactionIrStep::TenantUserSetStatus { .. }
                 | TransactionIrStep::TenantUserSetRole { .. }
                 | TransactionIrStep::TenantUserRecordLogin { .. }
@@ -240,6 +239,7 @@ fn step_mutates_state(step: &TransactionIrStep) -> bool {
                 | TransactionIrStep::DesktopTokenDetach { .. }
                 | TransactionIrStep::DesktopPairingRedemption { .. }
                 | TransactionIrStep::CredentialCreate { .. }
+                | TransactionIrStep::CredentialAdminMint { .. }
                 | TransactionIrStep::CredentialCreateIfOwnerEmpty { .. }
                 | TransactionIrStep::CredentialAuthenticate { .. }
                 | TransactionIrStep::CredentialTouch { .. }

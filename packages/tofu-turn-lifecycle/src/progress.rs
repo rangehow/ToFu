@@ -871,7 +871,7 @@ pub fn board_revival_assessment(
                     crate::continuation::phase_for_unlinked(task)
                 }
             });
-            if derived_phase == "unverified" {
+            if derived_phase == "unverified" && !review_deferred {
                 out.unverified_in_progress += 1;
                 push_assessment_key(&mut out.unverified_in_progress_task_keys, key);
                 push_revival_fact(&mut facts, key, "unverified_in_progress", task, ev);

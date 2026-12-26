@@ -207,8 +207,8 @@ pub fn build_route_lookup(
     let spec = parse_execution_spec(attempt_config, model, None, owner_user_id);
     let mut lookup = RouteLookup::for_model(owner_user_id, model);
     lookup.tenant_id = spec.route.tenant_id;
-    if spec.route.creator_id.is_some() {
-        lookup.creator_id = spec.route.creator_id;
+    if let Some(creator_id) = spec.route.creator_id {
+        lookup.creator_id = Some(creator_id);
     }
     lookup.preferred_provider_id = spec.route.preferred_provider_id;
     lookup.offering_id = spec.route.offering_id;

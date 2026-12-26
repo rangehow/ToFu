@@ -70,7 +70,11 @@ const RUNTIME_WRITTEN_CUSTOM_PROPERTIES = new Set([
 ]);
 
 /** The token layer defines colors; everyone else consumes them. */
-const COLOR_DEFINITION_FILES = new Set(['styles/application/00-design-tokens.css']);
+const COLOR_DEFINITION_FILES = new Set([
+  'styles/application/00-design-tokens.css',
+  // Standalone /admin Vite entry does not load static/styles.css.
+  'admin/studio-console-tokens.css',
+]);
 /** The kit must stay theme-agnostic (rule 4 applies only to it). */
 const THEME_AGNOSTIC_FILES = new Set(['styles/application/30-ui-kit.css']);
 

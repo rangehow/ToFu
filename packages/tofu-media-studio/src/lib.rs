@@ -7,6 +7,7 @@
 pub mod common;
 pub mod generation;
 pub mod motion;
+pub mod replay_policy;
 pub mod slides;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

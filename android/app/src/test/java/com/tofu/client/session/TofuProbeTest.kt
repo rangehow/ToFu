@@ -20,7 +20,7 @@ class TofuProbeTest {
     // ── isTofuErrorEnvelope ───────────────────────────────────────────────
 
     @Test
-    fun `tofu envelope has ok false and an error OBJECT`() {
+    fun `tofu envelope matches both legacy api_error and RFC 9457 Problem Details`() {
         assertTrue(
             TofuProbe.isTofuErrorEnvelope(
                 """{"ok":false,"error":{"code":"unauthorized","message":"bad key"}}""",
@@ -28,6 +28,17 @@ class TofuProbeTest {
         )
         // Whitespace-tolerant.
         assertTrue(TofuProbe.isTofuErrorEnvelope("""{ "ok" : false, "error" : { } }"""))
+        // API v4 RFC 9457 Problem Details refusal.
+        assertTrue(
+            TofuProbe.isTofuErrorEnvelope(
+                """{"type":"urn:tofu:problem:unauthorized","title":"Unauthorized","status":401,"requestId":"req-1"}""",
+            ),
+        )
+        assertEquals(
+            TofuProbe.Verdict.TOFU_AUTH,
+            TofuProbe.classify(401, """{"type":"urn:tofu:problem:unauthorized","status":401}"""),
+        )
+        assertFalse("empty bootId is not valid Tofu health", TofuProbe.hasBootId("""{"bootId":""}"""))
     }
 
     @Test

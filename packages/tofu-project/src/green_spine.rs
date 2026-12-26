@@ -5,7 +5,8 @@
 //! # Architecture
 //!
 //! - **Green Spine (`GreenSpineVerifier`)**: Runs a repository's post-merge
-//!   verification suite (`.tofu/green-spine.json` or explicit check command) on a
+//!   verification suite (`TOFU_GREEN_SPINE_CHECK_CMD`, `.tofu/green-spine.json`,
+//!   tracked `tofu.green-spine.json`, or explicit check command) on a
 //!   detached verification worktree. If regression is detected across a batch of `N`
 //!   landed commits `[c_1, ..., c_N]`, [`bisect_first_bad_commit`] pinpoints the exact
 //!   first failing commit in `<= ceil(log2(N))` runs and can automatically emit and
@@ -602,19 +603,10 @@ where
 
 // ── Live Green Spine Verifier & Auto-Revert ──────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GreenSpineConfig {
-    pub check_command: String,
-    #[serde(default)]
-    pub auto_revert: bool,
-    #[serde(default = "default_max_bisect_window")]
-    pub max_bisect_window: usize,
-}
-
-fn default_max_bisect_window() -> usize {
-    16
-}
+pub use crate::green_spine_config::{
+    load_green_spine_config, load_green_spine_config_with_env, GreenSpineConfig,
+    TRACKED_GREEN_SPINE_CONFIG_FILENAME,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -626,32 +618,6 @@ pub struct GreenSpineReport {
     pub reverted_commit: Option<String>,
     pub revert_commit_sha: Option<String>,
     pub error: Option<String>,
-}
-
-/// Loads optional `.tofu/green-spine.json` or `TOFU_GREEN_SPINE_CHECK_CMD` for a repo.
-pub fn load_green_spine_config(repo_root: &Path) -> Option<GreenSpineConfig> {
-    let cfg_path = repo_root.join(".tofu").join("green-spine.json");
-    if let Some(raw) = read_regular_utf8_nofollow_bounded(
-        &cfg_path,
-        crate::context_core::MAX_GUIDANCE_BYTES as u64,
-    ) {
-        if let Ok(cfg) = serde_json::from_str::<GreenSpineConfig>(&raw) {
-            if !cfg.check_command.trim().is_empty() {
-                return Some(cfg);
-            }
-        }
-    }
-    std::env::var("TOFU_GREEN_SPINE_CHECK_CMD")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .map(|check_command| GreenSpineConfig {
-            check_command,
-            auto_revert: std::env::var("TOFU_GREEN_SPINE_AUTO_REVERT")
-                .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-                .unwrap_or(false),
-            max_bisect_window: default_max_bisect_window(),
-        })
 }
 
 fn spawn_pipe_reader<R: Read + Send + 'static>(
@@ -1140,7 +1106,8 @@ pub enum GreenSpineSweepEnqueue {
     Enqueued(GreenSpineSweepReceipt),
     /// The revision already has a receipt (pending, running, passed, or failed).
     Duplicate(GreenSpineSweepReceipt),
-    /// No `.tofu/green-spine.json` or `TOFU_GREEN_SPINE_CHECK_CMD` is configured.
+    /// No `TOFU_GREEN_SPINE_CHECK_CMD`, `.tofu/green-spine.json`, or tracked
+    /// `tofu.green-spine.json` is configured.
     NotConfigured,
     /// The path is not a Git checkout, so the shared sweep ledger cannot be resolved.
     Unavailable,

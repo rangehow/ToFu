@@ -1,22 +1,24 @@
 import SwiftUI
+import UIKit
 import WebKit
 import TofuClientCore
 
 /// The hosted Tofu SPA. Port of WebScreen.kt + ReauthWebViewClient.kt — every
-/// WebKit hook delegates its DECISION to the tested ``ReauthCoordinator`` /
-/// ``SessionManager`` core; this file is only wiring.
+/// WebKit policy decision is delegated to ``ReauthCoordinator``,
+/// ``TrustedWebBridge``, ``SessionTrustStore``, and ``SessionManager``.
 ///
-/// Ported invariants:
-///  * three re-auth triggers (main-frame 302→login, main-frame bare 401, the
-///    page's own `TofuNative.requestReauth`) funnel into one latched,
-///    failure-capped headless re-login, then a reload;
-///  * INTERACTIVE_SSO is never intercepted — its sign-in IS main-frame
-///    login-page navigation;
-///  * a Start hand-off arms `window.tofuStartPending` at document start
-///    (one-shot, from UserDefaults) so the page forgives the login bounce
-///    that a headless START necessarily causes;
-///  * certificates are never auto-proceeded — the user decides, once;
-///  * the page learns app foreground/background via `tofu:native-visibility`.
+/// Key invariants:
+///  * valid CA-signed TLS certificates pass via `SecTrustEvaluateWithError`
+///    without prompting; untrusted certs queue in FIFO order (never dropping
+///    a WebKit completion handler) and share ephemeral approval with
+///    `URLSessionHTTPClient` via `SessionTrustStore`;
+///  * JS bridge injection and message/media handlers are scoped to the
+///    configured origin AND base-path prefix; camera always prompts;
+///  * downloads (`WKDownloadDelegate`), JS `alert`/`confirm`/`prompt`, in-app
+///    SSO popups (`createWebViewWith`), HTTP >= 500, and committed `didFail`
+///    are all handled natively;
+///  * layout respects safe-area insets with collapsed top-bar tools so chrome
+///    never overlaps the SPA header or bottom Send button.
 struct WebScreenView: View {
     let profile: Profile
     let onBack: () -> Void
@@ -24,33 +26,39 @@ struct WebScreenView: View {
     @StateObject private var store: WebViewStore
     @Environment(\.scenePhase) private var scenePhase
 
-    init(profile: Profile, session: SessionManager, onBack: @escaping () -> Void) {
+    init(
+        profile: Profile,
+        session: SessionManager,
+        trustStore: SessionTrustStore,
+        onBack: @escaping () -> Void
+    ) {
         self.profile = profile
         self.onBack = onBack
         _store = StateObject(wrappedValue: WebViewStore(
-            profile: profile, session: session, onBack: onBack
+            profile: profile,
+            session: session,
+            trustStore: trustStore,
+            onBack: onBack
         ))
     }
 
     var body: some View {
         ZStack {
             WebViewRepresentable(store: store)
-                .ignoresSafeArea()
 
             if !store.firstLoadDone || store.progress < 1 {
                 ProgressView(value: store.progress)
                     .progressViewStyle(.linear)
                     .frame(maxHeight: .infinity, alignment: .top)
-                    .ignoresSafeArea()
             }
-
-            chrome
 
             if let loadError = store.loadError {
                 errorCover(loadError)
             } else if !store.firstLoadDone {
                 loadingCover
             }
+
+            chrome
 
             if store.diagCopied {
                 Text("Diagnostics copied — paste to the maintainer")
@@ -59,7 +67,7 @@ struct WebScreenView: View {
                     .background(.ultraThinMaterial)
                     .clipShape(Capsule())
                     .frame(maxHeight: .infinity, alignment: .bottom)
-                    .padding(.bottom, 32)
+                    .padding(.bottom, 24)
                     .transition(.opacity)
             }
         }
@@ -67,12 +75,39 @@ struct WebScreenView: View {
             Button("Proceed once", role: .destructive) { store.answerTls(proceed: true) }
             Button("Cancel", role: .cancel) { store.answerTls(proceed: false) }
         } message: {
-            Text("The server's certificate could not be verified. Proceeding trusts it for this load only.")
+            Text(store.tlsPromptMessage)
         }
         .alert("Session expired", isPresented: $store.exhaustedAlert) {
             Button("Back to servers", action: onBack)
         } message: {
             Text("The saved sign-in no longer works (password changed or gateway down). Fix it from the server list.")
+        }
+        .alert(store.jsAlertMessage, isPresented: $store.jsAlertPresented) {
+            Button("OK") { store.answerJsAlert() }
+        }
+        .alert(store.jsConfirmMessage, isPresented: $store.jsConfirmPresented) {
+            Button("OK") { store.answerJsConfirm(true) }
+            Button("Cancel", role: .cancel) { store.answerJsConfirm(false) }
+        }
+        .sheet(isPresented: $store.jsPromptPresented, onDismiss: {
+            store.cancelPendingJsPromptIfNeeded()
+        }) {
+            JsPromptSheet(
+                prompt: store.jsPromptMessage,
+                text: $store.jsPromptInput,
+                onSubmit: { store.answerJsPrompt($0) },
+                onCancel: { store.answerJsPrompt(nil) }
+            )
+        }
+        .sheet(item: $store.popupSession, onDismiss: {
+            store.closePopup()
+        }) { popup in
+            PopupWebViewSheet(webView: popup.webView, onClose: { store.closePopup() })
+        }
+        .sheet(item: $store.exportedDownload, onDismiss: {
+            store.clearExportedDownload()
+        }) { item in
+            ActivityShareSheet(url: item.url)
         }
         .onChange(of: scenePhase) { store.postVisibility(hidden: $0 != .active) }
     }
@@ -87,30 +122,29 @@ struct WebScreenView: View {
                         .background(.ultraThinMaterial)
                         .clipShape(Circle())
                 }
-                .padding(.leading, 12)
-                .padding(.top, 54)
                 Spacer()
-            }
-            Spacer()
-            HStack {
-                Spacer()
-                VStack(spacing: 12) {
-                    Button(action: store.reload) {
-                        Image(systemName: "arrow.clockwise")
-                            .frame(width: 44, height: 44)
-                            .background(.ultraThinMaterial)
-                            .clipShape(Circle())
+                Menu {
+                    Button {
+                        store.reload()
+                    } label: {
+                        Label("Reload", systemImage: "arrow.clockwise")
                     }
-                    Button(action: store.runDiagnostics) {
-                        Image(systemName: "stethoscope")
-                            .frame(width: 44, height: 44)
-                            .background(.ultraThinMaterial)
-                            .clipShape(Circle())
+                    Button {
+                        store.runDiagnostics()
+                    } label: {
+                        Label("Copy diagnostics", systemImage: "stethoscope")
                     }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.body.weight(.semibold))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial)
+                        .clipShape(Circle())
                 }
-                .padding(.trailing, 14)
-                .padding(.bottom, 40)
             }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            Spacer()
         }
     }
 
@@ -137,8 +171,9 @@ struct WebScreenView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 32)
-            HStack(spacing: 16) {
+            HStack(spacing: 12) {
                 Button("Back", action: onBack).buttonStyle(.bordered)
+                Button("Copy diagnostics", action: store.runDiagnostics).buttonStyle(.bordered)
                 Button("Retry", action: store.reload).buttonStyle(.borderedProminent)
             }
             .padding(.top, 8)
@@ -148,42 +183,91 @@ struct WebScreenView: View {
     }
 }
 
+/// Active modal popup WebView (e.g. corporate SSO / OAuth popup sharing cookies).
+struct PopupWebViewSession: Identifiable {
+    let id = UUID()
+    let webView: WKWebView
+}
+
+/// Downloaded file staged for the iOS share / save sheet.
+struct ExportedDownload: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
 /// Owns the WKWebView and implements its delegates; every policy decision is
 /// delegated to the core. @MainActor: all WK delegate callbacks are main-thread.
 @MainActor
 final class WebViewStore: NSObject, ObservableObject {
 
+    private static let maxDiagPayloadBytes = 1_048_576
+
+    private struct PendingTlsChallenge {
+        let challenge: URLAuthenticationChallenge
+        let handler: (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        let host: String
+        let port: Int
+        let fingerprintSha256: String?
+    }
+
     @Published var progress: Double = 0
     @Published var firstLoadDone = false
     @Published var loadError: String?
     @Published var tlsPrompt = false
+    @Published var tlsPromptMessage = "The server's certificate could not be verified. Proceeding trusts it for this session only."
     @Published var exhaustedAlert = false
     @Published var diagCopied = false
+    @Published var jsAlertPresented = false
+    @Published var jsAlertMessage = ""
+    @Published var jsConfirmPresented = false
+    @Published var jsConfirmMessage = ""
+    @Published var jsPromptPresented = false
+    @Published var jsPromptMessage = ""
+    @Published var jsPromptInput = ""
+    @Published var popupSession: PopupWebViewSession?
+    @Published var exportedDownload: ExportedDownload?
 
     let profile: Profile
     private let session: SessionManager
+    private let trustStore: SessionTrustStore
     private let onBack: () -> Void
 
-    /// Set once by the representable; implicitly unwrapped like every
-    /// Android `lateinit` WebView ref.
-    private(set) var webView: WKWebView!
+    private(set) var webView: WKWebView?
+    private weak var popupWebView: WKWebView?
     private var reauth: ReauthCoordinator!
     private var progressObservation: NSKeyValueObservation?
-    private var parkedTls: (URLAuthenticationChallenge, (URLSession.AuthChallengeDisposition, URLCredential?) -> Void)?
+    private var tlsQueue: [PendingTlsChallenge] = []
+    private var jsAlertHandler: (() -> Void)?
+    private var jsConfirmHandler: ((Bool) -> Void)?
+    private var jsPromptHandler: ((String?) -> Void)?
+    private var activeDownloads: [ObjectIdentifier: WKDownload] = [:]
+    private var downloadDestinations: [ObjectIdentifier: URL] = [:]
     private var reauthTask: Task<Void, Never>?
     private var completionTask: Task<Void, Never>?
+    private var diagToastTask: Task<Void, Never>?
     private var browserProfile: Profile
-    private var passwordResumeAttempted = false
+    private var isHidden = false
     private var disposed = false
 
-    init(profile: Profile, session: SessionManager, onBack: @escaping () -> Void) {
+    init(
+        profile: Profile,
+        session: SessionManager,
+        trustStore: SessionTrustStore,
+        onBack: @escaping () -> Void
+    ) {
         self.profile = profile
         self.browserProfile = profile
         self.session = session
+        self.trustStore = trustStore
         self.onBack = onBack
         super.init()
         self.reauth = ReauthCoordinator(authType: profile.authType) { [weak self] action in
-            Task { @MainActor in self?.handleReauth(action) }
+            guard let self else { return }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self.handleReauth(action) }
+            } else {
+                Task { @MainActor [weak self] in self?.handleReauth(action) }
+            }
         }
     }
 
@@ -196,27 +280,31 @@ final class WebViewStore: NSObject, ObservableObject {
         config.websiteDataStore = .default()
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
 
         let userContent = WKUserContentController()
-        // Bridge shims at document start: the SPA's native-shell contract
-        // (window.TofuNative.requestReauth) and the diag return channel
-        // (TofuDiag.deliver), both backed by script message handlers.
-        var startJs = """
-        window.TofuNative={requestReauth:function(r){try{window.webkit.messageHandlers.tofuNative.postMessage({reason:String(r)})}catch(e){}}};
-        window.TofuDiag={deliver:function(s){try{window.webkit.messageHandlers.tofuDiag.postMessage(String(s))}catch(e){}}};
-        """
-        // A Start hand-off parks its armed expectation in UserDefaults; stamp
-        // it into the page BEFORE the SPA's scripts run, one-shot.
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        if let raw = UserDefaults.standard.string(forKey: SupervisorBridge.pendingDefaultsKey),
-           SupervisorBridge.isArmed(rawPending: raw, nowMs: nowMs),
-           let until = SupervisorBridge.parsePending(raw) {
-            startJs += SupervisorBridge.armingScript(untilMs: until)
-            UserDefaults.standard.removeObject(forKey: SupervisorBridge.pendingDefaultsKey)
+        // Bridge shims at document start, gated at runtime to the configured
+        // origin AND base-path prefix so neither third-party SSO IdPs nor
+        // sibling proxy apps receive window.TofuNative / window.TofuDiag.
+        if let server = ServerUrl.parse(profile.baseUrl),
+           let basePath = TrustedWebBridge.normalizedBasePath(for: profile.baseUrl) {
+            let originLiteral = Self.jsStringLiteral(server.origin)
+            let basePathLiteral = Self.jsStringLiteral(basePath)
+            let startJs = """
+            (function(){
+              var allowedOrigin=\(originLiteral);
+              var basePath=\(basePathLiteral);
+              var path=(window.location.pathname||'').replace(/\\/+$/,'');
+              if(window.location.origin!==allowedOrigin)return;
+              if(basePath&&path!==basePath&&path.indexOf(basePath+'/')!==0)return;
+              window.TofuNative={requestReauth:function(r){try{window.webkit.messageHandlers.tofuNative.postMessage({reason:String(r)})}catch(e){}}};
+              window.TofuDiag={deliver:function(s){try{window.webkit.messageHandlers.tofuDiag.postMessage(String(s))}catch(e){}}};
+            })();
+            """
+            userContent.addUserScript(WKUserScript(
+                source: startJs, injectionTime: .atDocumentStart, forMainFrameOnly: true
+            ))
         }
-        userContent.addUserScript(WKUserScript(
-            source: startJs, injectionTime: .atDocumentStart, forMainFrameOnly: true
-        ))
         let weakHandler = WeakScriptMessageHandler(delegate: self)
         userContent.add(weakHandler, name: "tofuNative")
         userContent.add(weakHandler, name: "tofuDiag")
@@ -226,7 +314,6 @@ final class WebViewStore: NSObject, ObservableObject {
         webView.navigationDelegate = self
         webView.uiDelegate = self
         #if DEBUG
-        // Remote-debuggable via Safari on a connected Mac — debug builds only.
         if #available(iOS 16.4, *) { webView.isInspectable = true }
         #endif
         webView.allowsBackForwardNavigationGestures = true
@@ -241,6 +328,7 @@ final class WebViewStore: NSObject, ObservableObject {
 
     private func loadBaseUrl(into webView: WKWebView) {
         guard let url = ServerUrl.parse(profile.baseUrl)?.components.url else {
+            firstLoadDone = true
             loadError = "Invalid server URL"
             return
         }
@@ -249,22 +337,53 @@ final class WebViewStore: NSObject, ObservableObject {
 
     func dispose() {
         disposed = true
-        reauthTask?.cancel(); completionTask?.cancel()
-        reauthTask = nil; completionTask = nil
-        if let (_, handler) = parkedTls { handler(.cancelAuthenticationChallenge, nil) }
-        parkedTls = nil
+        reauthTask?.cancel(); completionTask?.cancel(); diagToastTask?.cancel()
+        reauthTask = nil; completionTask = nil; diagToastTask = nil
+
+        // Never drop any WebKit completion handler on teardown.
+        let pendingTls = tlsQueue
+        tlsQueue.removeAll()
+        tlsPrompt = false
+        for item in pendingTls {
+            item.handler(.cancelAuthenticationChallenge, nil)
+        }
+        if let alert = jsAlertHandler { jsAlertHandler = nil; alert() }
+        if let confirm = jsConfirmHandler { jsConfirmHandler = nil; confirm(false) }
+        if let prompt = jsPromptHandler { jsPromptHandler = nil; prompt(nil) }
+        jsAlertPresented = false; jsConfirmPresented = false; jsPromptPresented = false
+
+        for (_, download) in activeDownloads {
+            download.cancel(nil)
+        }
+        activeDownloads.removeAll()
+        for (_, url) in downloadDestinations {
+            try? FileManager.default.removeItem(at: url)
+        }
+        downloadDestinations.removeAll()
+        clearExportedDownload()
+        closePopup()
+
         progressObservation?.invalidate(); progressObservation = nil
         webView?.stopLoading()
         webView?.navigationDelegate = nil; webView?.uiDelegate = nil
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "tofuNative")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "tofuDiag")
+        webView = nil
     }
 
     // MARK: - Chrome actions
 
     func goBackOrExit() {
-        if webView?.canGoBack == true {
-            webView.goBack()
+        if popupSession != nil {
+            closePopup()
+            return
+        }
+        if loadError != nil {
+            onBack()
+            return
+        }
+        if let wv = webView, wv.canGoBack {
+            wv.goBack()
         } else {
             onBack()
         }
@@ -272,83 +391,201 @@ final class WebViewStore: NSObject, ObservableObject {
 
     func reload() {
         loadError = nil
-        if webView.url != nil {
-            webView.reload()
+        guard let wv = webView else { return }
+        if let current = wv.url, current.absoluteString != "about:blank" {
+            wv.reload()
         } else {
-            loadBaseUrl(into: webView)
+            loadBaseUrl(into: wv)
         }
     }
 
     func postVisibility(hidden: Bool) {
-        guard webView != nil else { return }
+        isHidden = hidden
+        guard let wv = webView else { return }
         let js = "(function(){try{document.dispatchEvent(new CustomEvent("
             + "'tofu:native-visibility',{detail:{hidden:\(hidden)}}));}catch(e){}})()"
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        wv.evaluateJavaScript(js, completionHandler: nil)
     }
 
-    /// The one-click diagnostics FAB: fire the web collector and route its
-    /// async JSON back through the TofuDiag shim to the native clipboard —
-    /// same snippet as Android, so both shells behave identically on a
-    /// wedged page (the failure we diagnose).
     func runDiagnostics() {
-        guard webView != nil else { return }
+        guard let wv = webView else {
+            copyDiagnostics("{\"error\":\"webView not ready\"}")
+            return
+        }
         let js = """
         (function(){
           try {
+            if (!window.TofuDiag || typeof window.TofuDiag.deliver !== 'function') { return; }
             if (typeof window.__tofuCollectDiagnostics !== 'function') {
-              TofuDiag.deliver('{"error":"diagnostics collector missing — web build predates diag_collect.js; Refresh once on a newer server build"}');
+              window.TofuDiag.deliver('{"error":"diagnostics collector missing — web build predates diag_collect.js; Refresh once on a newer server build"}');
               return;
             }
             Promise.resolve(window.__tofuCollectDiagnostics()).then(
-              function(s){ TofuDiag.deliver(String(s)); },
-              function(e){ TofuDiag.deliver('{"error":"collector rejected: '+(e&&e.message||e)+'"}'); }
+              function(s){ window.TofuDiag.deliver(String(s)); },
+              function(e){ window.TofuDiag.deliver('{"error":"collector rejected: '+(e&&e.message||e)+'"}'); }
             );
           } catch (e) {
-            TofuDiag.deliver('{"error":"collector threw: '+(e&&e.message||e)+'"}');
+            if (window.TofuDiag && typeof window.TofuDiag.deliver === 'function') {
+              window.TofuDiag.deliver('{"error":"collector threw: '+(e&&e.message||e)+'"}');
+            }
           }
         })();
         """
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        wv.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    private func copyDiagnostics(_ json: String) {
+        guard json.utf8.count <= Self.maxDiagPayloadBytes else { return }
+        UIPasteboard.general.string = json
+        withAnimation { diagCopied = true }
+        diagToastTask?.cancel()
+        diagToastTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled, let self, !self.disposed else { return }
+            withAnimation { self.diagCopied = false }
+        }
+    }
+
+    // MARK: - TLS FIFO queue
+
+    private func enqueueTlsChallenge(_ item: PendingTlsChallenge) {
+        tlsQueue.append(item)
+        presentNextTlsIfNeeded()
+    }
+
+    private func presentNextTlsIfNeeded() {
+        guard !tlsPrompt, let head = tlsQueue.first else { return }
+        if let fp = head.fingerprintSha256 {
+            tlsPromptMessage = "The certificate for \(head.host):\(head.port) could not be verified (SHA-256 \(fp.prefix(16))…). Proceeding trusts it for this session only."
+        } else {
+            tlsPromptMessage = "The certificate for \(head.host):\(head.port) could not be verified. Proceeding trusts it for this session only."
+        }
+        tlsPrompt = true
     }
 
     func answerTls(proceed: Bool) {
-        guard let (challenge, handler) = parkedTls else { return }
-        parkedTls = nil
-        if proceed, let trust = challenge.protectionSpace.serverTrust {
-            handler(.useCredential, URLCredential(trust: trust))
-        } else {
-            handler(.cancelAuthenticationChallenge, nil)
+        guard !tlsQueue.isEmpty else {
+            tlsPrompt = false
+            return
         }
+        let head = tlsQueue.removeFirst()
+        tlsPrompt = false
+        if proceed, let trust = head.challenge.protectionSpace.serverTrust {
+            if let fp = head.fingerprintSha256 {
+                trustStore.approve(host: head.host, port: head.port, fingerprintSha256: fp)
+            }
+            head.handler(.useCredential, URLCredential(trust: trust))
+            // Auto-satisfy any queued challenges matching the same approved cert.
+            var remaining: [PendingTlsChallenge] = []
+            for queued in tlsQueue {
+                if let qfp = queued.fingerprintSha256,
+                   let qTrust = queued.challenge.protectionSpace.serverTrust,
+                   trustStore.isApproved(host: queued.host, port: queued.port, fingerprintSha256: qfp) {
+                    queued.handler(.useCredential, URLCredential(trust: qTrust))
+                } else {
+                    remaining.append(queued)
+                }
+            }
+            tlsQueue = remaining
+        } else {
+            head.handler(.cancelAuthenticationChallenge, nil)
+        }
+        presentNextTlsIfNeeded()
+    }
+
+    // MARK: - JS dialog & popup & download completion
+
+    func answerJsAlert() {
+        let handler = jsAlertHandler
+        jsAlertHandler = nil
+        jsAlertPresented = false
+        handler?()
+    }
+
+    func answerJsConfirm(_ confirmed: Bool) {
+        let handler = jsConfirmHandler
+        jsConfirmHandler = nil
+        jsConfirmPresented = false
+        handler?(confirmed)
+    }
+
+    func answerJsPrompt(_ text: String?) {
+        let handler = jsPromptHandler
+        jsPromptHandler = nil
+        jsPromptPresented = false
+        handler?(text)
+    }
+
+    func cancelPendingJsPromptIfNeeded() {
+        if jsPromptHandler != nil {
+            answerJsPrompt(nil)
+        }
+    }
+
+    func closePopup() {
+        popupWebView?.stopLoading()
+        popupWebView?.navigationDelegate = nil
+        popupWebView?.uiDelegate = nil
+        popupWebView = nil
+        popupSession = nil
+    }
+
+    func clearExportedDownload() {
+        if let item = exportedDownload {
+            try? FileManager.default.removeItem(at: item.url)
+        }
+        exportedDownload = nil
     }
 
     // MARK: - Re-auth
 
     private func handleReauth(_ action: ReauthCoordinator.Action) {
+        guard !disposed else { return }
         switch action {
         case .reauthStarted:
             reauthTask?.cancel()
             reauthTask = Task { [weak self] in
-                guard let self else { return }
+                guard let self, !self.disposed else { return }
                 let result = await self.session.login(self.profile)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !self.disposed else { return }
                 switch result {
                 case .success:
                     self.reauth.settle(succeeded: true)
-                    self.webView?.reload()
+                    if let wv = self.webView {
+                        if let current = wv.url, current.absoluteString != "about:blank" {
+                            wv.reload()
+                        } else {
+                            self.loadBaseUrl(into: wv)
+                        }
+                    }
                 case .incompatible(let message):
+                    self.firstLoadDone = true
                     self.loadError = message
-                    self.reauth.settle(succeeded: false)
+                    self.reauth.settle(succeeded: false, fatal: true)
+                case .badCredentials:
+                    self.reauth.settle(succeeded: false, fatal: true)
                 case .needsInteractiveSso:
                     self.browserProfile = InteractiveSso.profileForWebView(self.profile, result: result)
                     self.reauth.handoffToBrowser()
-                    self.webView?.reload()
-                default:
+                    if let wv = self.webView {
+                        self.loadBaseUrl(into: wv)
+                    }
+                case .error:
                     self.reauth.settle(succeeded: false)
                 }
             }
         case .exhausted:
             exhaustedAlert = true
         }
+    }
+
+    private static func jsStringLiteral(_ value: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+              let encoded = String(data: data, encoding: .utf8),
+              encoded.count >= 2 else {
+            return "\"\""
+        }
+        return String(encoded.dropFirst().dropLast())
     }
 }
 
@@ -361,16 +598,37 @@ extension WebViewStore: WKNavigationDelegate {
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.download)
+            return
+        }
         guard let url = navigationAction.request.url else {
             decisionHandler(.allow)
             return
         }
-        // window.open / target=_blank: the shell has no tabs — hand to the system.
-        if navigationAction.targetFrame == nil {
-            if url.scheme == "http" || url.scheme == "https" {
-                UIApplication.shared.open(url)
+        // Popup WebView (e.g. OAuth modal) only permits standard web schemes.
+        if webView !== self.webView {
+            let scheme = url.scheme?.lowercased() ?? ""
+            if ["http", "https", "about", "blob", "data"].contains(scheme) {
+                decisionHandler(.allow)
+            } else {
+                decisionHandler(.cancel)
             }
-            decisionHandler(.cancel)
+            return
+        }
+        // targetFrame == nil is handled via WKUIDelegate.createWebViewWith when
+        // possible; if reached here without createWebViewWith, open external
+        // http(s) links only when user-initiated outside interactive SSO.
+        if navigationAction.targetFrame == nil {
+            let scheme = url.scheme?.lowercased() ?? ""
+            if (scheme == "http" || scheme == "https"),
+               navigationAction.navigationType == .linkActivated,
+               !reauth.isInteractiveAuth {
+                UIApplication.shared.open(url)
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
             return
         }
         let verdict = reauth.navigationVerdict(
@@ -383,10 +641,11 @@ extension WebViewStore: WKNavigationDelegate {
         case .allow:
             decisionHandler(.allow)
         case .interceptForReauth:
-            // trigger() already fired inside navigationVerdict.
             decisionHandler(.cancel)
         case .openExternally:
             UIApplication.shared.open(url)
+            decisionHandler(.cancel)
+        case .cancel:
             decisionHandler(.cancel)
         }
     }
@@ -396,35 +655,79 @@ extension WebViewStore: WKNavigationDelegate {
         decidePolicyFor navigationResponse: WKNavigationResponse,
         decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
     ) {
-        // The edge session can die UNDER the page: a bare main-frame 401 is
-        // the third re-auth trigger (latched — fires once).
-        if let http = navigationResponse.response as? HTTPURLResponse,
-           navigationResponse.isForMainFrame, http.statusCode == 401,
-           TrustedWebBridge.allowsURL(http.url, serverURL: profile.baseUrl, isMainFrame: true) {
-            reauth.trigger()
+        let http = navigationResponse.response as? HTTPURLResponse
+        let isAttachment = http?.value(forHTTPHeaderField: "Content-Disposition")?
+            .lowercased().contains("attachment") == true
+
+        if webView === self.webView,
+           navigationResponse.isForMainFrame,
+           let http {
+            if http.statusCode == 401,
+               TrustedWebBridge.allowsURL(http.url, serverURL: profile.baseUrl, isMainFrame: true) {
+                reauth.trigger()
+            } else if http.statusCode >= 500 {
+                firstLoadDone = true
+                loadError = LoginRetryPolicy.isWarmingStatus(http.statusCode)
+                    ? LoginRetryPolicy.warmingMessage("the proxy answered HTTP \(http.statusCode)")
+                    : "The server returned HTTP \(http.statusCode)."
+                decisionHandler(.cancel)
+                return
+            }
+        }
+
+        if !navigationResponse.canShowMIMEType || isAttachment {
+            decisionHandler(.download)
+            return
         }
         decisionHandler(.allow)
     }
 
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        registerDownload(download)
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        registerDownload(download)
+    }
+
+    private func registerDownload(_ download: WKDownload) {
+        download.delegate = self
+        activeDownloads[ObjectIdentifier(download)] = download
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === self.webView else { return }
         firstLoadDone = true
         loadError = nil
-        guard !disposed, browserProfile.authType == .interactiveSso,
+        postVisibility(hidden: isHidden)
+
+        guard !disposed,
+              reauth.needsInteractiveVerification,
               let finished = webView.url?.absoluteString else { return }
         completionTask?.cancel()
+        let shouldResumePassword = reauth.claimPasswordContinuation(url: finished, ownURL: profile.baseUrl)
+        var interactiveProfile = browserProfile
+        interactiveProfile.authType = .interactiveSso
         completionTask = Task { [weak self] in
             guard let self else { return }
-            // Resume at most once for this browser session; the stored row
-            // decides whether a password policy still exists.
-            if !self.passwordResumeAttempted,
-               let server = ServerUrl.parse(self.profile.baseUrl), server.isLoginURL(finished) {
-                self.passwordResumeAttempted = true
+            if shouldResumePassword {
                 let result = await self.session.resumePasswordSignIn(self.profile, finishedUrl: finished)
                 guard !Task.isCancelled, !self.disposed else { return }
-                if case .success? = result { self.loadBaseUrl(into: webView); return }
-                if case .incompatible(let message)? = result { self.loadError = message; return }
+                if case .success? = result {
+                    self.reauth.endInteractiveAuth()
+                    if let wv = self.webView { self.loadBaseUrl(into: wv) }
+                    return
+                }
+                if case .incompatible(let message)? = result {
+                    self.loadError = message
+                    return
+                }
             }
-            _ = await self.session.noteInteractiveSignIn(self.browserProfile, finishedUrl: finished)
+            let verified = await self.session.noteInteractiveSignIn(interactiveProfile, finishedUrl: finished)
+            guard !Task.isCancelled, !self.disposed else { return }
+            if verified {
+                self.reauth.noteVerifiedInteractiveSession()
+            }
         }
     }
 
@@ -433,8 +736,23 @@ extension WebViewStore: WKNavigationDelegate {
         didFailProvisionalNavigation navigation: WKNavigation!,
         withError error: Error
     ) {
+        guard webView === self.webView else { return }
+        handleNavigationFailure(error)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFail navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        guard webView === self.webView else { return }
+        handleNavigationFailure(error)
+    }
+
+    private func handleNavigationFailure(_ error: Error) {
         let nsError = error as NSError
         guard nsError.domain == NSURLErrorDomain, nsError.code != NSURLErrorCancelled else { return }
+        firstLoadDone = true
         loadError = nsError.localizedDescription
     }
 
@@ -443,20 +761,91 @@ extension WebViewStore: WKNavigationDelegate {
         didReceive challenge: URLAuthenticationChallenge,
         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
-        // Never auto-proceed: park the challenge and let the user decide once.
-        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-           challenge.protectionSpace.serverTrust != nil {
-            parkedTls = (challenge, completionHandler)
-            tlsPrompt = true
-        } else {
-            completionHandler(.performDefaultHandling, nil)
+        guard !disposed else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
         }
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let trust = challenge.protectionSpace.serverTrust else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        // Valid CA-signed certificates pass immediately without prompting.
+        if SessionTrustStore.evaluateServerTrust(trust) {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        let host = challenge.protectionSpace.host
+        let port = challenge.protectionSpace.port
+        let fingerprint = SessionTrustStore.leafFingerprintSha256(for: trust)
+        if let fingerprint, trustStore.isApproved(host: host, port: port, fingerprintSha256: fingerprint) {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        enqueueTlsChallenge(PendingTlsChallenge(
+            challenge: challenge,
+            handler: completionHandler,
+            host: host,
+            port: port,
+            fingerprintSha256: fingerprint
+        ))
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        // Same posture as Android's onRenderProcessGone: the page is gone;
-        // drop to the list rather than sit on a dead surface.
+        guard webView === self.webView else {
+            closePopup()
+            return
+        }
         onBack()
+    }
+}
+
+// MARK: - WKDownloadDelegate
+
+extension WebViewStore: WKDownloadDelegate {
+
+    func download(
+        _ download: WKDownload,
+        decideDestinationUsing response: URLResponse,
+        suggestedFilename: String,
+        completionHandler: @escaping (URL?) -> Void
+    ) {
+        guard !disposed else {
+            completionHandler(nil)
+            return
+        }
+        let rawName = URL(fileURLWithPath: suggestedFilename).lastPathComponent
+        let safeName = rawName.isEmpty || rawName == "." || rawName == ".." ? "download" : rawName
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tofu-downloads", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let dest = directory.appendingPathComponent("\(UUID().uuidString)-\(safeName)")
+            downloadDestinations[ObjectIdentifier(download)] = dest
+            completionHandler(dest)
+        } catch {
+            completionHandler(nil)
+        }
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        let key = ObjectIdentifier(download)
+        activeDownloads.removeValue(forKey: key)
+        guard let dest = downloadDestinations.removeValue(forKey: key) else { return }
+        guard !disposed else {
+            try? FileManager.default.removeItem(at: dest)
+            return
+        }
+        clearExportedDownload()
+        exportedDownload = ExportedDownload(url: dest)
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        let key = ObjectIdentifier(download)
+        activeDownloads.removeValue(forKey: key)
+        if let dest = downloadDestinations.removeValue(forKey: key) {
+            try? FileManager.default.removeItem(at: dest)
+        }
     }
 }
 
@@ -464,8 +853,85 @@ extension WebViewStore: WKNavigationDelegate {
 
 extension WebViewStore: WKUIDelegate {
 
-    /// getUserMedia (voice input): Tofu requests the mic only on explicit user
-    /// action, so granting inside the hosted app matches the browser default.
+    /// Open window.open / target=_blank popups in-app when sharing cookies
+    /// during SSO/auth or same-origin flows; user-tapped foreign links outside
+    /// interactive auth open in Safari.
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        guard !disposed else { return nil }
+        if let url = navigationAction.request.url {
+            let scheme = url.scheme?.lowercased() ?? ""
+            if scheme == "http" || scheme == "https" {
+                let isSameOrigin = TrustedWebBridge.allowsURL(url, serverURL: profile.baseUrl, isMainFrame: true)
+                if !reauth.isInteractiveAuth && !isSameOrigin && navigationAction.navigationType == .linkActivated {
+                    UIApplication.shared.open(url)
+                    return nil
+                }
+            }
+        }
+        closePopup()
+        let popup = WKWebView(frame: .zero, configuration: configuration)
+        popup.navigationDelegate = self
+        popup.uiDelegate = self
+        popupWebView = popup
+        popupSession = PopupWebViewSession(webView: popup)
+        return popup
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        if webView === popupWebView {
+            closePopup()
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping () -> Void
+    ) {
+        guard !disposed else { completionHandler(); return }
+        if let prior = jsAlertHandler { jsAlertHandler = nil; prior() }
+        jsAlertMessage = message
+        jsAlertHandler = completionHandler
+        jsAlertPresented = true
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        guard !disposed else { completionHandler(false); return }
+        if let prior = jsConfirmHandler { jsConfirmHandler = nil; prior(false) }
+        jsConfirmMessage = message
+        jsConfirmHandler = completionHandler
+        jsConfirmPresented = true
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (String?) -> Void
+    ) {
+        guard !disposed else { completionHandler(nil); return }
+        if let prior = jsPromptHandler { jsPromptHandler = nil; prior(nil) }
+        jsPromptMessage = prompt
+        jsPromptInput = defaultText ?? ""
+        jsPromptHandler = completionHandler
+        jsPromptPresented = true
+    }
+
+    /// getUserMedia: auto-grant microphone ONLY on the exact trusted Tofu
+    /// origin + base-path prefix; always prompt for camera so silent video
+    /// capture is impossible.
     func webView(
         _ webView: WKWebView,
         requestMediaCapturePermissionFor origin: WKSecurityOrigin,
@@ -473,9 +939,15 @@ extension WebViewStore: WKUIDelegate {
         type: WKMediaCaptureType,
         decisionHandler: @escaping (WKPermissionDecision) -> Void
     ) {
-        let trusted = TrustedWebBridge.allows(serverURL: profile.baseUrl, scheme: origin.protocol,
-            host: origin.host, port: origin.port, isMainFrame: frame.isMainFrame)
-        decisionHandler(trusted ? .grant : .prompt)
+        let trusted = TrustedWebBridge.allowsPage(
+            serverURL: profile.baseUrl,
+            pageURL: webView.url,
+            scheme: origin.protocol,
+            host: origin.host,
+            port: origin.port,
+            isMainFrame: frame.isMainFrame
+        )
+        decisionHandler(trusted && type == .microphone ? .grant : .prompt)
     }
 }
 
@@ -488,20 +960,21 @@ extension WebViewStore: WKScriptMessageHandler {
         didReceive message: WKScriptMessage
     ) {
         let origin = message.frameInfo.securityOrigin
-        guard !disposed, TrustedWebBridge.allows(serverURL: profile.baseUrl, scheme: origin.protocol,
-            host: origin.host, port: origin.port, isMainFrame: message.frameInfo.isMainFrame) else { return }
+        guard !disposed,
+              TrustedWebBridge.allowsPage(
+                  serverURL: profile.baseUrl,
+                  pageURL: webView?.url,
+                  scheme: origin.protocol,
+                  host: origin.host,
+                  port: origin.port,
+                  isMainFrame: message.frameInfo.isMainFrame
+              ) else { return }
         switch message.name {
         case "tofuNative":
-            // The page saw the outer gateway's bare 401 on its API transport.
             reauth.trigger()
         case "tofuDiag":
             guard let json = message.body as? String else { return }
-            UIPasteboard.general.string = json
-            withAnimation { diagCopied = true }
-            Task {
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
-                withAnimation { diagCopied = false }
-            }
+            copyDiagnostics(json)
         default:
             break
         }
@@ -533,4 +1006,62 @@ private struct WebViewRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+private struct ExistingWebViewRepresentable: UIViewRepresentable {
+    let webView: WKWebView
+    func makeUIView(context: Context) -> WKWebView { webView }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+private struct PopupWebViewSheet: View {
+    let webView: WKWebView
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Sign in").font(.headline)
+                Spacer()
+                Button("Done", action: onClose)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            Divider()
+            ExistingWebViewRepresentable(webView: webView)
+        }
+    }
+}
+
+private struct JsPromptSheet: View {
+    let prompt: String
+    @Binding var text: String
+    let onSubmit: (String) -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(prompt)
+                .font(.headline)
+            TextField("", text: $text)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel, action: onCancel)
+                    .buttonStyle(.bordered)
+                Button("OK") { onSubmit(text) }
+                    .buttonStyle(.borderedProminent)
+            }
+            Spacer()
+        }
+        .padding(20)
+    }
+}
+
+private struct ActivityShareSheet: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

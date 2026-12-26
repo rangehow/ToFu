@@ -66,10 +66,16 @@ object LocalKernel {
         val availability = availability(context)
         if (availability is LocalKernelAvailability.NotInThisBuild) return StartResult.NotAvailable(availability)
         if (!isAppInForeground()) return StartResult.NotInForeground
-        ContextCompat.startForegroundService(
-            context,
-            Intent(context, LocalKernelService::class.java).setAction(LocalKernelService.ACTION_START),
-        )
+        try {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, LocalKernelService::class.java).setAction(LocalKernelService.ACTION_START),
+            )
+        } catch (_: IllegalStateException) {
+            // Covers Android 12+ ForegroundServiceStartNotAllowedException on
+            // foreground->background TOCTOU race after isAppInForeground().
+            return StartResult.NotInForeground
+        }
         supervisor(context).start()
         return StartResult.Requested
     }

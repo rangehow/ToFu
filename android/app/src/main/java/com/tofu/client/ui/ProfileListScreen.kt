@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.SystemUpdateAlt
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
@@ -77,7 +78,9 @@ import com.tofu.client.session.ServerLifecycle
 import com.tofu.client.session.ServerState
 import com.tofu.client.session.ServerUrl
 import com.tofu.client.session.SessionManager
+import com.tofu.client.session.SupervisorClient
 import com.tofu.client.session.UpdateStatus
+import com.tofu.client.session.VaultState
 import com.tofu.client.ui.theme.CardShape
 import com.tofu.client.ui.theme.TofuButtonShape
 import kotlinx.coroutines.flow.StateFlow
@@ -132,6 +135,14 @@ fun ProfileListScreen(
     onUpdate: (String) -> Unit = {},
     /** Kick off the one-shot update check (idempotent). */
     onCheckUpdate: () -> Unit = {},
+    /** Shared ViewModel-owned supervisor client; null only in previews/screenshots. */
+    supervisorClient: SupervisorClient? = null,
+    /** Encrypted password vault status; surfaces non-destructive reset when corrupted. */
+    vaultState: VaultState = VaultState.Ready,
+    /** Confirmed recovery callback clearing only saved passwords (`tofu_secrets`). */
+    onResetVault: () -> Unit = {},
+    /** Explicit stop action for running SSH kernels. */
+    onStopKernel: ((Profile) -> Unit)? = null,
 ) {
     // Per-profile lifecycle state, lifted here so the header can summarize how
     // many servers are up without each card re-polling.
@@ -140,6 +151,12 @@ fun ProfileListScreen(
     // LOCAL/SSH kernels that are up (Ready or SafeMode), for the same summary.
     val kernelsUp = remember { mutableStateMapOf<Long, Boolean>() }
     var reportOpen by remember { mutableStateOf(false) }
+    var confirmVaultReset by remember { mutableStateOf(false) }
+    val activeIds = remember(profiles) { profiles.map { it.id }.toSet() }
+    LaunchedEffect(activeIds) {
+        states.keys.retainAll(activeIds)
+        kernelsUp.keys.retainAll(activeIds)
+    }
     val phone = profiles.firstOrNull { it.kind == KernelKind.LOCAL }
     val others = profiles.filter { it.kind != KernelKind.LOCAL }
     // The app's "This phone" host; none in previews and screenshots.
@@ -173,6 +190,7 @@ fun ProfileListScreen(
         ) {
             HomeHeader(
                 serverCount = profiles.size,
+                activeIds = activeIds,
                 states = states,
                 kernelsUp = kernelsUp,
                 onReport = { reportOpen = true },
@@ -185,13 +203,8 @@ fun ProfileListScreen(
                     onDownload = { status.downloadUrl?.let(onUpdate) },
                 )
             }
-            TextButton(onClick = { copyDiagnostics(context, diag) }) {
-                Text(stringResource(R.string.diagnostics_copy))
-            }
-            TextButton(onClick = {
-                context.startActivity(android.content.Intent(context, com.tofu.client.selfcheck.SelfCheckActivity::class.java))
-            }) {
-                Text(stringResource(R.string.selfcheck_title))
+            if (vaultState is VaultState.Unavailable) {
+                VaultUnavailableBanner(onReset = { confirmVaultReset = true })
             }
             StatusBanner(status)
             Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -200,7 +213,7 @@ fun ProfileListScreen(
                         if (phone != null) {
                             val setUp = remember(phone.id) { { up: Boolean -> kernelsUp[phone.id] = up } }
                             Box(Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp)) {
-                                KernelCard(phone, kernelState, openPhone, onEdit, onDelete, setUp, phoneHost)
+                                KernelCard(phone, kernelState, openPhone, onEdit, onDelete, setUp, phoneHost, onStopKernel)
                             }
                         }
                         Box(Modifier.weight(1f)) { EmptyState(onAdd, onAddSsh) }
@@ -219,7 +232,7 @@ fun ProfileListScreen(
                     ) {
                         if (phone != null) item(key = "kernel-this-phone") {
                             val setUp = remember(phone.id) { { up: Boolean -> kernelsUp[phone.id] = up } }
-                            KernelCard(phone, kernelState, openPhone, onEdit, onDelete, setUp, phoneHost)
+                            KernelCard(phone, kernelState, openPhone, onEdit, onDelete, setUp, phoneHost, onStopKernel)
                         }
                         items(others, key = { it.id }) { p ->
                             when (p.kind) {
@@ -234,6 +247,7 @@ fun ProfileListScreen(
                                     ServerCard(
                                         profile = p,
                                         session = session,
+                                        supervisorClient = supervisorClient,
                                         onActivate = onActivate,
                                         onEdit = onEdit,
                                         onDelete = onDelete,
@@ -242,7 +256,7 @@ fun ProfileListScreen(
                                 }
                                 KernelKind.LOCAL, KernelKind.SSH -> {
                                     val setUp = remember(p.id) { { up: Boolean -> kernelsUp[p.id] = up } }
-                                    KernelCard(p, kernelState, onActivate, onEdit, onDelete, setUp)
+                                    KernelCard(p, kernelState, onActivate, onEdit, onDelete, setUp, onStopKernel = onStopKernel)
                                 }
                             }
                         }
@@ -251,6 +265,24 @@ fun ProfileListScreen(
             }
             VersionFooter()
         }
+    }
+
+    if (confirmVaultReset) {
+        AlertDialog(
+            onDismissRequest = { confirmVaultReset = false },
+            title = { Text(stringResource(R.string.vault_reset_confirm_title)) },
+            text = { Text(stringResource(R.string.vault_reset_confirm_body)) },
+            confirmButton = {
+                TextButton(onClick = { confirmVaultReset = false; onResetVault() }) {
+                    Text(stringResource(R.string.vault_reset_confirm_button), color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmVaultReset = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
     }
 
     if (reportOpen) {
@@ -263,7 +295,39 @@ fun ProfileListScreen(
             onDismiss = { reportOpen = false },
             buildReport = { note -> buildClientReport(diag, null, note, null) },
             sendToServer = { "" },
+            onSelfCheck = {
+                context.startActivity(
+                    android.content.Intent(context, com.tofu.client.selfcheck.SelfCheckActivity::class.java),
+                )
+            },
         )
+    }
+}
+
+@Composable
+private fun VaultUnavailableBanner(onReset: () -> Unit) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.error.copy(alpha = 0.10f))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            stringResource(R.string.vault_unavailable_title),
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+        Text(
+            stringResource(R.string.vault_unavailable_body),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        TextButton(onClick = onReset, modifier = TouchTarget) {
+            Text(stringResource(R.string.vault_reset_action), fontWeight = FontWeight.SemiBold)
+        }
     }
 }
 
@@ -275,6 +339,7 @@ fun ProfileListScreen(
 @Composable
 private fun HomeHeader(
     serverCount: Int,
+    activeIds: Set<Long>,
     states: Map<Long, ServerState>,
     kernelsUp: Map<Long, Boolean>,
     onReport: () -> Unit,
@@ -282,7 +347,8 @@ private fun HomeHeader(
     // Read the per-server states HERE, not in the caller: a snapshot read in
     // the parent would recompose the whole list every time any card's status
     // changes. Scoped to the header, the same read recomposes only the header.
-    val runningCount = states.values.count { it == ServerState.RUNNING } + kernelsUp.values.count { it }
+    val runningCount = states.entries.count { it.key in activeIds && it.value == ServerState.RUNNING } +
+        kernelsUp.entries.count { it.key in activeIds && it.value }
     Column(
         Modifier
             .fillMaxWidth()
@@ -394,6 +460,7 @@ private fun summaryText(serverCount: Int, runningCount: Int): String = when {
 private fun ServerCard(
     profile: Profile,
     session: SessionManager,
+    supervisorClient: SupervisorClient?,
     onActivate: (Profile) -> Unit,
     onEdit: (Profile) -> Unit,
     onDelete: (Profile) -> Unit,
@@ -478,6 +545,7 @@ private fun ServerCard(
                 SupervisorControls(
                     profile = profile,
                     session = session,
+                    client = supervisorClient,
                     onStateChange = { state = it; onStateChange(it) },
                     // A server the user just started is a server they want to
                     // use — go straight in rather than making them tap Open.
@@ -524,6 +592,7 @@ private fun KernelCard(
     onUpChange: (Boolean) -> Unit,
     /** This phone's controls, for the LOCAL row of the app (null elsewhere). */
     thisPhone: LocalKernelHost? = null,
+    onStopKernel: ((Profile) -> Unit)? = null,
 ) {
     val state by remember(profile) { kernelState(profile) }.collectAsState()
     val up = state == KernelState.Ready || state == KernelState.SafeMode
@@ -598,6 +667,16 @@ private fun KernelCard(
                 )
             }
             if (local && thisPhone != null) ThisPhoneDetails(thisPhone, profile, state)
+            if (!local && onStopKernel != null && (state == KernelState.Ready || state == KernelState.Starting)) {
+                Spacer(Modifier.height(10.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Spacer(Modifier.height(6.dp))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { onStopKernel(profile) }, modifier = TouchTarget) {
+                        Text(stringResource(R.string.ssh_stop_action))
+                    }
+                }
+            }
         }
     }
 }

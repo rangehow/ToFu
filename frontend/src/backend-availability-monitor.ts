@@ -10,6 +10,11 @@ import type {
   AvailabilityLogger,
   AvailabilitySchedule,
 } from './availability-monitor-ports';
+import {
+  cleanupConnectivityHostFallback,
+  mountConnectivityBannerFallback,
+} from './connectivity-banner-fallback';
+import { offerFeatureLoadRecovery } from './core/feature-load-recovery';
 
 export type BackendAvailabilityPhase = 'online' | 'suspect' | 'offline';
 
@@ -255,7 +260,11 @@ export function createBackendAvailabilityMonitor(
     bannerSeq += 1;
     bannerMountPending = false;
     state.banner?.remove();
-    connectivityHostModule?.cleanupConnectivityHostIfEmpty(browserDocument);
+    if (connectivityHostModule) {
+      connectivityHostModule.cleanupConnectivityHostIfEmpty(browserDocument);
+    } else {
+      cleanupConnectivityHostFallback(browserDocument);
+    }
     state.banner = null;
     state.elapsedElement = null;
   };
@@ -398,9 +407,14 @@ export function createBackendAvailabilityMonitor(
       (error: unknown) => {
         if (seq !== bannerSeq || state.banner !== banner) return;
         bannerMountPending = false;
-        state.banner = null;
-        state.elapsedElement = null;
-        ports.log.warn('[BackendAvailability] connectivity banner host load failed', error);
+        const existing = browserDocument.getElementById(OFFLINE_BANNER_ID);
+        if (existing && existing !== banner) existing.remove();
+        mountConnectivityBannerFallback(browserDocument, banner);
+        ports.log.warn(
+          '[BackendAvailability] connectivity banner host load failed; mounted inline fallback',
+          error,
+        );
+        offerFeatureLoadRecovery('connectivityBanner', error);
       },
     );
   };

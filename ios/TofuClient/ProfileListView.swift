@@ -20,6 +20,7 @@ struct ProfileListView: View {
                         ServerCardView(
                             profile: profile,
                             session: model.session,
+                            supervisorClient: model.supervisorClient,
                             onActivate: { model.activate(profile) },
                             onEdit: { model.startEdit(profile) },
                             onDelete: { model.deleteProfile(profile) },
@@ -34,6 +35,10 @@ struct ProfileListView: View {
             versionFooter
         }
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: model.profiles) { currentProfiles in
+            let activeIds = Set(currentProfiles.map(\.id))
+            states = states.filter { activeIds.contains($0.key) }
+        }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button(action: model.startAdd) {
@@ -63,8 +68,9 @@ struct ProfileListView: View {
     }
 
     private var summaryLine: String {
+        let activeIds = Set(model.profiles.map(\.id))
         let count = model.profiles.count
-        let running = states.values.filter { $0 == .running }.count
+        let running = states.filter { activeIds.contains($0.key) && $0.value == .running }.count
         if count == 0 { return "No servers yet" }
         let noun = count == 1 ? "server" : "servers"
         return running > 0 ? "\(count) \(noun) · \(running) running" : "\(count) \(noun)"
@@ -158,6 +164,7 @@ struct StatusBanner: View {
 struct ServerCardView: View {
     let profile: Profile
     let session: SessionManager
+    let supervisorClient: SupervisorClient
     let onActivate: () -> Void
     let onEdit: () -> Void
     let onDelete: () -> Void
@@ -169,6 +176,7 @@ struct ServerCardView: View {
     init(
         profile: Profile,
         session: SessionManager,
+        supervisorClient: SupervisorClient,
         onActivate: @escaping () -> Void,
         onEdit: @escaping () -> Void,
         onDelete: @escaping () -> Void,
@@ -176,6 +184,7 @@ struct ServerCardView: View {
     ) {
         self.profile = profile
         self.session = session
+        self.supervisorClient = supervisorClient
         self.onActivate = onActivate
         self.onEdit = onEdit
         self.onDelete = onDelete
@@ -214,6 +223,7 @@ struct ServerCardView: View {
                 SupervisorControlsView(
                     profile: profile,
                     session: session,
+                    client: supervisorClient,
                     onStateChange: { state = $0; onStateChange($0) },
                     onServerReady: onActivate
                 )

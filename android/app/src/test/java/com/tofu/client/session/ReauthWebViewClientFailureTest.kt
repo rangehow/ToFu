@@ -35,7 +35,9 @@ class ReauthWebViewClientFailureTest {
 
     private class Harness(auth: AuthType = AuthType.CODE_SERVER_PASSWORD) {
         var reauthCount = 0
+        var exhaustedCount = 0
         var failure: String? = null
+        val externalUrls = mutableListOf<Uri>()
         val client = ReauthWebViewClient(
             Profile(
                 id = 1L,
@@ -44,6 +46,8 @@ class ReauthWebViewClientFailureTest {
                 authType = auth,
             ),
             onReauth = { reauthCount++ },
+            onReauthExhausted = { exhaustedCount++ },
+            onExternalUrl = { externalUrls += it },
             onMainFrameFailure = { failure = it },
         )
     }
@@ -52,12 +56,12 @@ class ReauthWebViewClientFailureTest {
 
     private fun webView(): WebView = WebView(RuntimeEnvironment.getApplication())
 
-    private fun fakeRequest(url: String, mainFrame: Boolean): WebResourceRequest =
+    private fun fakeRequest(url: String, mainFrame: Boolean, gesture: Boolean = false): WebResourceRequest =
         object : WebResourceRequest {
             override fun getUrl(): Uri = Uri.parse(url)
             override fun isForMainFrame(): Boolean = mainFrame
             override fun isRedirect(): Boolean = false
-            override fun hasGesture(): Boolean = false
+            override fun hasGesture(): Boolean = gesture
             override fun getMethod(): String = "GET"
             override fun getRequestHeaders(): Map<String, String> = emptyMap()
         }
@@ -203,5 +207,43 @@ class ReauthWebViewClientFailureTest {
         assertFalse(h.client.claimPasswordContinuation("https://host.example/login"))
         h.client.beginInteractiveAuth()
         assertTrue(h.client.claimPasswordContinuation("https://host.example/login"))
+    }
+
+    @Test fun ending_interactive_auth_returns_to_headless_and_rearms_reauth_and_external_links() {
+        val h = Harness()
+        val view = webView()
+        h.client.beginInteractiveAuth()
+        assertEquals(ReauthWebViewClient.AuthMode.INTERACTIVE_PENDING, h.client.authMode())
+        h.client.endInteractiveAuth()
+        assertEquals(ReauthWebViewClient.AuthMode.HEADLESS, h.client.authMode())
+        assertFalse(h.client.isInteractiveAuth())
+
+        // External links tapped by the user now open externally again.
+        assertTrue(h.client.shouldOverrideUrlLoading(view, fakeRequest("https://docs.example/", true, gesture = true)))
+        assertEquals(1, h.externalUrls.size)
+
+        // Headless login redirect triggers re-auth again.
+        assertTrue(h.client.shouldOverrideUrlLoading(view, fakeRequest("https://host.example/login", true)))
+        assertEquals(1, h.reauthCount)
+    }
+
+    @Test fun internal_browser_schemes_stay_inside_webview_and_ssh_loopback_is_blocked_for_remote_url() {
+        val h = Harness()
+        val view = webView()
+        for (internal in listOf("about:blank", "blob:https://host.example/123", "data:text/plain,hello")) {
+            assertFalse(internal, h.client.shouldOverrideUrlLoading(view, fakeRequest(internal, false)))
+        }
+        assertTrue(h.externalUrls.isEmpty())
+
+        // 127.0.0.2 is blocked in both navigation and subresource interception for REMOTE_URL fronts.
+        assertTrue(h.client.shouldOverrideUrlLoading(view, fakeRequest("http://127.0.0.2:41234/api", true)))
+        val blocked = h.client.shouldInterceptRequest(view, fakeRequest("http://127.0.0.2:41234/api", false))
+        assertEquals(403, blocked?.statusCode)
+    }
+
+    @Test fun fatal_reauth_settlement_exhausts_immediately() {
+        val h = Harness()
+        h.client.reauthSettled(succeeded = false, fatal = true)
+        assertEquals(1, h.exhaustedCount)
     }
 }

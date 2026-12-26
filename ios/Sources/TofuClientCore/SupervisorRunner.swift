@@ -127,25 +127,27 @@ public func executeSupervisorCall(
                 handOff: completion.handOff
             )
         case .failed(let code, let message):
+            let derivedPort = SupervisorUrl.fromServerUrl(profile.baseUrl)?.port ?? SupervisorUrl.supervisorPort
             // An AUTO probe stays silent: "couldn't reach it just now" is not
             // worth painting the card red when nobody asked.
             return RunOutcome(
                 failed: plan.reportFailure,
                 message: plan.reportFailure
-                    ? SupervisorUrl.explainFailure(code: code, rawMessage: message)
+                    ? SupervisorUrl.explainFailure(code: code, rawMessage: message, port: derivedPort)
                     : nil
             )
         }
     } catch is CancellationError {
         throw CancellationError()
     } catch {
+        let derivedPort = SupervisorUrl.fromServerUrl(profile.baseUrl)?.port ?? SupervisorUrl.supervisorPort
         // A real transport failure. Without this the error escaped and the
         // card silently reverted to its previous state — the user tapped
         // Start and nothing visibly happened.
         return RunOutcome(
             failed: plan.reportFailure,
             message: plan.reportFailure
-                ? SupervisorUrl.explainFailure(code: 0, rawMessage: error.localizedDescription)
+                ? SupervisorUrl.explainFailure(code: 0, rawMessage: error.localizedDescription, port: derivedPort)
                 : nil
         )
     }

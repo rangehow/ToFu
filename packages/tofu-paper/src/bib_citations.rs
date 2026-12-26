@@ -130,6 +130,21 @@ fn citation_groups(
         .filter_map(|command| Some((command, citation_group(&text[command.end()..])?)))
 }
 
+/// Require a printed citation, not a bibliography-only `\nocite` or an
+/// empty/macro argument. Bibliography resolution belongs to the citation audit.
+pub(crate) fn has_printed_citation(text: &str) -> bool {
+    citation_groups(text, 0..text.len()).any(|(command, group)| {
+        command.as_str() != r"\nocite"
+            && group.split(',').map(str::trim).any(|key| {
+                !key.is_empty()
+                    && key != "*"
+                    && key.chars().count() <= 256
+                    && !key.contains(['\\', '{', '#'])
+                    && !key.contains(char::is_whitespace)
+            })
+    })
+}
+
 /// Literal citation keys and their command's one-based line in comment-stripped TeX.
 pub(crate) fn citation_keys(text: &str) -> impl Iterator<Item = (&str, usize)> {
     let mut line = 1;

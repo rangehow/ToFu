@@ -538,3 +538,21 @@ unbiased multi-model CCF-A acceptance or non-linear rollback / restart-from-scra
 ## Verification
 
 `cargo test --locked --offline -p tofu-research proof_audit`, `cargo test --locked --offline -p tofu-research pre_writing_gate`, `cargo test --locked --offline -p tofu-research metric_reconcile`, `cargo test --locked --offline -p tofu-research iteration`, `cargo test --locked --offline -p tofu-core-rs --lib paper_audit`, `cargo test --locked --offline -p tofu-paper` and `cargo test --locked --offline -p tofu-front-host --test paper_project_overview_route` cover every source rule, graphics resolution, poppler parsing and absence, report shape, dossier budget/content, scaffold slugs, paper-project auto-detection (single/multi-manuscript and non-paper code repo suppression), ETag/304 conditional reads, authz fail-closed 401, confined Range asset serving, and the submission-readiness projection (green/amber/red/unknown from real gates, simulated-review pass-through, override persists without changing red, override route auth/validation/clear). Frontend specs: `frontend/src/features/paper/project-paper-showcase.test.ts` covers readiness pills/panels, unknown-not-green, the force-submit confirm/reason flow, and cancelled/empty-reason no-op. Regression neighbors: `packages/tofu-paper/` and `packages/tofu-front-rs/host/tests/`.
+
+## Shared legends and table-local attribution
+
+Center a shared horizontal key over the **complete panel group**, including
+outer tick labels and titles. The PGFPlots multipanel renderer anchors it to
+`current bounding box.north` after the group, not to an individual axis.
+HTML line, bar and Pareto blueprints share identical keys across panels and
+center each wrapped row using the rendered widths. Different encodings keep
+panel-local keys. The visual jury checks horizontal drift on the final crop;
+intentional side legends are not horizontal keys.
+
+Give each borrowed baseline a verified `rows[].citation` in `paper_table`
+(or a printed citation next to the method in hand-written TeX), even if cited
+in prose. Cite the underlying method and label adaptations and reruns; a
+citation does not imply the scores came from that publication. The booktabs
+audit blocks recognizable venue/year method rows without a printed citation
+in that row (`table_missing_row_citation`). It cannot infer authorship from a
+bare name; reviewers must check unstamped methods and source correspondence.

@@ -1007,14 +1007,14 @@ async fn handle_mint_user_key(
     request_id: &str,
 ) -> Response<BoxBody> {
     let sqlite = routes.store.bound_sqlite_owner().is_some();
-    let sqlite_actor = if sqlite {
+    let admin_actor = {
         let Some(actor) = principal else {
             return v4_unauthorized(method, path, request_id);
         };
         let Some(owner) = require_owner_id(principal) else {
             return v4_unauthorized(method, path, request_id);
         };
-        if actor.tenant_id.is_some() || actor.via_open_mode {
+        if sqlite && (actor.tenant_id.is_some() || actor.via_open_mode) {
             return v4_forbidden(
                 method,
                 "User key issuance requires an administrator in the supported tenant",
@@ -1022,21 +1022,23 @@ async fn handle_mint_user_key(
                 request_id,
             );
         }
-        Some((
-            owner,
-            AccountPatchActor::Credential {
-                owner_user_id: owner as u64,
-                credential_id: actor.key_id.clone(),
-                tenant_id: String::new(),
-            },
-        ))
-    } else {
-        None
+        if !actor.via_open_mode && actor.tenant_id.is_none() {
+            Some((
+                owner,
+                AccountPatchActor::Credential {
+                    owner_user_id: owner as u64,
+                    credential_id: actor.key_id.clone(),
+                    tenant_id: String::new(),
+                },
+            ))
+        } else {
+            None
+        }
     };
-    let lookup = sqlite_actor.as_ref().map_or_else(
-        || Map::from_iter([("user_id".into(), Value::String(user_id.into()))]),
-        |(owner, _)| admin_user_lookup_payload(routes, *owner, user_id),
-    );
+    let lookup = match (sqlite, admin_actor.as_ref()) {
+        (true, Some((owner, _))) => admin_user_lookup_payload(routes, *owner, user_id),
+        _ => Map::from_iter([("user_id".into(), Value::String(user_id.into()))]),
+    };
     let user_row = match routes.query(ADMIN_USER_GET, lookup).await {
         Ok(Value::Null) => return v4_not_found(method, "user not found", path, request_id),
         Ok(row) => row,
@@ -1158,7 +1160,7 @@ async fn handle_mint_user_key(
         rate_limit_tpd: tpd,
         created_at: now_seconds(),
     };
-    let (operation, request) = if let Some((owner, actor)) = sqlite_actor {
+    let (operation, request) = if let Some((owner, actor)) = admin_actor {
         let mint = AdminUserKeyMint {
             requester_owner_user_id: owner as u64,
             target_owner_user_id: owner_user_id as u64,
@@ -1179,9 +1181,7 @@ async fn handle_mint_user_key(
         .command(operation, payload, Some(format!("{operation}:{key_id}")))
         .await
     {
-        Ok(Value::Null) if sqlite => {
-            return v4_not_found(method, "user not found", path, request_id)
-        }
+        Ok(Value::Null) => return v4_not_found(method, "user not found", path, request_id),
         Ok(row) if !row.is_null() => row,
         Ok(_) => {
             let err = RouteStorageError::new(

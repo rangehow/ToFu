@@ -550,6 +550,11 @@ pub enum TransactionIrStep {
         request: crate::credential::CreateRequest,
         slot: usize,
     },
+    CredentialAdminMint {
+        request: tofu_contracts::account_patch::AdminUserKeyMint,
+        authority_now_ms: u64,
+        slot: usize,
+    },
     CredentialCreateIfOwnerEmpty {
         request: crate::credential::CreateRequest,
         slot: usize,

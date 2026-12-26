@@ -239,6 +239,7 @@ fn step_mutates_state(step: &TransactionIrStep) -> bool {
                 | TransactionIrStep::DesktopTokenDetach { .. }
                 | TransactionIrStep::DesktopPairingRedemption { .. }
                 | TransactionIrStep::CredentialCreate { .. }
+                | TransactionIrStep::CredentialAdminMint { .. }
                 | TransactionIrStep::CredentialCreateIfOwnerEmpty { .. }
                 | TransactionIrStep::CredentialAuthenticate { .. }
                 | TransactionIrStep::CredentialTouch { .. }

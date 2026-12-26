@@ -680,6 +680,7 @@ impl ProviderCircuitBreaker {
                             | FailureClass::ModelUnsupported
                     )
                 ) || (is_loopback_base_url(&target.base_url)
+                    && matches!(failure_class, Some(FailureClass::TransportOrUpstream))
                     && earliest_wake_at_ms.is_some_and(|wake| wake > now))
             }
             _ => false,

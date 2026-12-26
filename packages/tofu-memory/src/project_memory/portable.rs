@@ -16,7 +16,7 @@ use super::{
 };
 use crate::frontmatter::parse_frontmatter;
 use crate::fs_util::{atomic_write_text, read_regular_nofollow_to_string_bounded};
-use crate::redact::{refusal_message, secret_findings};
+use crate::redact::refusal_message;
 use crate::storage::{now_iso_utc, PROJECT_MEMORY_SUBDIR};
 
 pub const AGENTS_MD_LINK_START: &str = "<!-- tofu-project-memory:start -->";
@@ -94,16 +94,20 @@ impl ProjectMemoryStore {
         let tombstones = self.read_tombstones_unlocked()?;
 
         // Fail-closed secret check before exporting anything off-host.
-        let mut scan_map = serde_json::Map::new();
-        scan_map.insert("state_objective".into(), json!(state.objective));
-        scan_map.insert("state_compaction".into(), json!(state.compaction_snapshot));
-        for rule in &rules {
-            scan_map.insert(format!("rule:{}", rule.key), json!(rule.value));
+        let mut scan_slices: Vec<(&str, &str)> = vec![
+            ("state_objective", state.objective.as_str()),
+            ("state_compaction", state.compaction_snapshot.as_str()),
+        ];
+        let rule_keys: Vec<String> = rules.iter().map(|r| format!("rule:{}", r.key)).collect();
+        for (k, r) in rule_keys.iter().zip(rules.iter()) {
+            scan_slices.push((k.as_str(), r.value.as_str()));
         }
-        for item in &items {
-            scan_map.insert(format!("item:{}", item.id), json!(item.body));
+        let item_keys: Vec<String> = items.iter().map(|i| format!("item:{}", i.id)).collect();
+        for (k, item) in item_keys.iter().zip(items.iter()) {
+            scan_slices.push((k.as_str(), item.title.as_str()));
+            scan_slices.push((k.as_str(), item.body.as_str()));
         }
-        let findings = secret_findings(&scan_map);
+        let findings = crate::redact::all_secret_findings_slices(&scan_slices);
         if !findings.is_empty() {
             return Err(ProjectMemoryError::SecretRefused(refusal_message(
                 &findings,
@@ -166,6 +170,91 @@ impl ProjectMemoryStore {
             ));
         }
 
+        // Pre-validate every incoming ID, rule key, related path, and secret
+        // surface BEFORE touching the filesystem so path traversal, symlink
+        // escapes, or credential leaks fail closed atomically.
+        for incoming in &bundle.items {
+            let valid_id = super::validation::validate_memory_item_id(&incoming.id)?;
+            if valid_id != incoming.id {
+                return Err(ProjectMemoryError::BadRequest(format!(
+                    "imported memory id {:?} is not in canonical form",
+                    incoming.id
+                )));
+            }
+            for rel in &incoming.related_paths {
+                let _ = super::validation::normalize_relative_repo_path(rel)?;
+            }
+            let findings = crate::redact::all_secret_findings_slices(&[
+                ("title", incoming.title.as_str()),
+                ("summary", incoming.summary.as_str()),
+                ("body", incoming.body.as_str()),
+            ]);
+            if !findings.is_empty() {
+                return Err(ProjectMemoryError::SecretRefused(format!(
+                    "imported memory {:?} contains credential shapes and was refused: {}",
+                    incoming.id,
+                    findings.join("; ")
+                )));
+            }
+        }
+        for incoming_tomb in &bundle.tombstones {
+            let valid_id = super::validation::validate_memory_item_id(&incoming_tomb.id)?;
+            if valid_id != incoming_tomb.id {
+                return Err(ProjectMemoryError::BadRequest(format!(
+                    "imported tombstone id {:?} is not in canonical form",
+                    incoming_tomb.id
+                )));
+            }
+        }
+        for rule in &bundle.rules {
+            let valid_key = super::validation::validate_rule_key(&rule.key)?;
+            if valid_key != rule.key {
+                return Err(ProjectMemoryError::BadRequest(format!(
+                    "imported rule key {:?} is not in canonical form",
+                    rule.key
+                )));
+            }
+            let findings = crate::redact::all_secret_findings_slices(&[
+                ("rule_key", rule.key.as_str()),
+                ("rule_value", rule.value.as_str()),
+            ]);
+            if !findings.is_empty() {
+                return Err(ProjectMemoryError::SecretRefused(format!(
+                    "imported rule {:?} contains credential shapes and was refused: {}",
+                    rule.key,
+                    findings.join("; ")
+                )));
+            }
+        }
+        {
+            let mut state_slices: Vec<(&str, &str)> = vec![
+                ("state.objective", bundle.state.objective.as_str()),
+                (
+                    "state.compaction_snapshot",
+                    bundle.state.compaction_snapshot.as_str(),
+                ),
+            ];
+            for s in &bundle.state.active_focus {
+                state_slices.push(("state.active_focus", s.as_str()));
+            }
+            for s in &bundle.state.open_threads {
+                state_slices.push(("state.open_threads", s.as_str()));
+            }
+            for s in &bundle.state.blockers {
+                state_slices.push(("state.blockers", s.as_str()));
+            }
+            for s in &bundle.state.recent_milestones {
+                state_slices.push(("state.recent_milestones", s.as_str()));
+            }
+            let findings = crate::redact::all_secret_findings_slices(&state_slices);
+            if !findings.is_empty() {
+                return Err(ProjectMemoryError::SecretRefused(format!(
+                    "imported STATE.md contains credential shapes and was refused: {}",
+                    findings.join("; ")
+                )));
+            }
+        }
+
         let _guard = lock_shard_for(&self.workspace_root)
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -183,6 +272,37 @@ impl ProjectMemoryStore {
             project_uid: manifest.project_uid.clone(),
             ..Default::default()
         };
+
+        // Resolve & verify confined card path inside `self.memory_root/<subdir>` without symlinks.
+        let confined_card_path =
+            |kind: MemoryKind, id: &str| -> Result<std::path::PathBuf, ProjectMemoryError> {
+                let valid_id = super::validation::validate_memory_item_id(id)?;
+                let subdir = self.memory_root.join(kind.subdir());
+                fs::create_dir_all(&subdir).map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
+                let canon_root = fs::canonicalize(&self.memory_root)
+                    .map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
+                let canon_subdir =
+                    fs::canonicalize(&subdir).map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
+                if !canon_subdir.starts_with(&canon_root) {
+                    return Err(ProjectMemoryError::BadRequest(
+                        "memory kind directory escapes memory root".into(),
+                    ));
+                }
+                let target = canon_subdir.join(format!("{valid_id}.md"));
+                if target.parent() != Some(canon_subdir.as_path()) {
+                    return Err(ProjectMemoryError::BadRequest(format!(
+                        "imported memory id {id:?} escapes kind directory"
+                    )));
+                }
+                if let Ok(meta) = fs::symlink_metadata(&target) {
+                    if meta.file_type().is_symlink() {
+                        return Err(ProjectMemoryError::BadRequest(format!(
+                            "refusing to follow symlink at memory card {id:?}"
+                        )));
+                    }
+                }
+                Ok(target)
+            };
 
         // 1. Merge tombstones first so deleted items on either server are honored.
         let mut local_tombstones = self.read_tombstones_unlocked()?;
@@ -224,19 +344,17 @@ impl ProjectMemoryStore {
                 report.items_skipped_tombstoned += 1;
                 continue;
             }
-            // Secret check every imported card before writing to disk.
-            let mut scan_map = serde_json::Map::new();
-            scan_map.insert("title".into(), json!(incoming.title));
-            scan_map.insert("body".into(), json!(incoming.body));
-            if !secret_findings(&scan_map).is_empty() {
-                return Err(ProjectMemoryError::SecretRefused(format!(
-                    "imported memory {:?} contains credential shapes and was refused",
-                    incoming.id
-                )));
+            // Enforce actor privilege boundary on owner_locked / OwnerStated trust.
+            let mut sanitized = incoming.clone();
+            if !actor.is_owner() {
+                sanitized.owner_locked = false;
+                if sanitized.trust == TrustClass::OwnerStated {
+                    sanitized.trust = TrustClass::Inferred;
+                }
             }
 
-            if let Some(local) = existing_map.get(&incoming.id) {
-                if local.content_sha256() == incoming.content_sha256() {
+            if let Some(local) = existing_map.get(&sanitized.id) {
+                if local.content_sha256() == sanitized.content_sha256() {
                     report.items_skipped_unchanged += 1;
                     continue;
                 }
@@ -244,51 +362,70 @@ impl ProjectMemoryStore {
                     report.items_skipped_owner_locked += 1;
                     continue;
                 }
-                if incoming.revision > local.revision || incoming.updated_at > local.updated_at {
-                    let target = self.item_path(incoming.kind, &incoming.id);
-                    atomic_write_text(&target, &render_memory_card_markdown(incoming), None, true)
-                        .map_err(ProjectMemoryError::Io)?;
+                if sanitized.revision > local.revision || sanitized.updated_at > local.updated_at {
+                    let target = confined_card_path(sanitized.kind, &sanitized.id)?;
+                    atomic_write_text(
+                        &target,
+                        &render_memory_card_markdown(&sanitized),
+                        None,
+                        true,
+                    )
+                    .map_err(ProjectMemoryError::Io)?;
                     report.items_updated += 1;
                 } else {
                     report.items_skipped_unchanged += 1;
                 }
             } else {
-                let target = self.item_path(incoming.kind, &incoming.id);
-                atomic_write_text(&target, &render_memory_card_markdown(incoming), None, true)
-                    .map_err(ProjectMemoryError::Io)?;
+                let target = confined_card_path(sanitized.kind, &sanitized.id)?;
+                atomic_write_text(
+                    &target,
+                    &render_memory_card_markdown(&sanitized),
+                    None,
+                    true,
+                )
+                .map_err(ProjectMemoryError::Io)?;
                 report.items_imported += 1;
             }
         }
 
         // Remove any local non-owner-locked item whose id was tombstoned in the incoming bundle.
         for incoming_tomb in &bundle.tombstones {
-            if let Some((kind, path)) = self.find_item_path_unlocked(&incoming_tomb.id) {
-                let raw = read_regular_nofollow_to_string_bounded(&path, MAX_PAYLOAD_BYTES)
+            let valid_id = super::validation::validate_memory_item_id(&incoming_tomb.id)?;
+            if let Some((kind, path)) = self.find_item_path_unlocked(&valid_id) {
+                let confined = confined_card_path(kind, &valid_id)?;
+                if fs::canonicalize(&path).ok().as_deref() != Some(confined.as_path()) {
+                    continue;
+                }
+                let raw = read_regular_nofollow_to_string_bounded(&confined, MAX_PAYLOAD_BYTES)
                     .unwrap_or_default();
-                let local = super::parse_memory_card_markdown(&incoming_tomb.id, kind, &raw);
+                let local = super::parse_memory_card_markdown(&valid_id, kind, &raw);
                 if !local.owner_locked || actor.is_owner() {
-                    let _ = fs::remove_file(&path);
+                    let _ = fs::remove_file(&confined);
                 }
             }
         }
         self.write_tombstones_unlocked(&merged_tombstones)?;
 
-        // 3. Import rules (owner-locked local rules are preserved).
+        // 3. Import rules (owner-locked local rules are preserved; non-owners cannot mint owner_locked).
         let mut local_rules = self.read_rules_unlocked()?;
         for rule in &bundle.rules {
-            if let Some(pos) = local_rules.iter().position(|r| r.key == rule.key) {
+            let mut sanitized_rule = rule.clone();
+            if !actor.is_owner() {
+                sanitized_rule.owner_locked = false;
+            }
+            if let Some(pos) = local_rules.iter().position(|r| r.key == sanitized_rule.key) {
                 if local_rules[pos].owner_locked && !actor.is_owner() {
                     continue;
                 }
-                if rule.revision > local_rules[pos].revision
-                    || (local_rules[pos].value != rule.value
-                        && rule.updated_at > local_rules[pos].updated_at)
+                if sanitized_rule.revision > local_rules[pos].revision
+                    || (local_rules[pos].value != sanitized_rule.value
+                        && sanitized_rule.updated_at > local_rules[pos].updated_at)
                 {
-                    local_rules[pos] = rule.clone();
+                    local_rules[pos] = sanitized_rule;
                     report.rules_imported += 1;
                 }
             } else {
-                local_rules.push(rule.clone());
+                local_rules.push(sanitized_rule);
                 report.rules_imported += 1;
             }
         }
@@ -374,6 +511,38 @@ impl ProjectMemoryStore {
                 continue;
             };
             let (meta, body) = parse_frontmatter(&raw);
+            // Respect legacy disabled, sensitive, or inactive (disproved/superseded/deleted) metadata.
+            let enabled = meta
+                .get("enabled")
+                .and_then(|v| match v {
+                    serde_json::Value::Bool(b) => Some(*b),
+                    serde_json::Value::String(s) => Some(!matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "false" | "0" | "no"
+                    )),
+                    _ => None,
+                })
+                .unwrap_or(true);
+            let sensitive = meta
+                .get("sensitive")
+                .and_then(|v| match v {
+                    serde_json::Value::Bool(b) => Some(*b),
+                    serde_json::Value::String(s) => Some(matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "true" | "1" | "yes"
+                    )),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            let status_inactive = meta
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .is_some_and(|s| !s.is_empty() && s != "active");
+            if !enabled || sensitive || status_inactive {
+                report.skipped += 1;
+                continue;
+            }
             let title = meta
                 .get("name")
                 .or_else(|| meta.get("title"))
@@ -432,8 +601,8 @@ impl ProjectMemoryStore {
                 tags,
                 related_paths: Vec::new(),
                 evidence: Vec::new(),
-                trust: Some(TrustClass::Verified),
-                review_state: Some(ReviewState::Confirmed),
+                trust: Some(TrustClass::Inferred),
+                review_state: Some(ReviewState::Pending),
                 visibility: Some(Visibility::RepoShared),
                 supersedes_id: None,
                 source_fingerprint: Some(fp),
@@ -629,6 +798,132 @@ mod tests {
             Err(ProjectMemoryError::Io(_))
         ));
         assert_eq!(fs::read_to_string(&outside_agents).unwrap(), "# Outside\n");
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn import_bundle_blocks_path_traversal_bare_secrets_and_enforces_legacy_status() {
+        let base = temp_workspace("sec-import");
+        let ws_src = base.join("src");
+        let ws_dst = base.join("dst");
+        fs::create_dir_all(&ws_src).unwrap();
+        fs::create_dir_all(&ws_dst).unwrap();
+
+        let src_store = ProjectMemoryStore::new(&ws_src);
+        src_store
+            .create_item(crate::project_memory::CreateMemoryRequest {
+                id: Some("les-clean".into()),
+                kind: MemoryKind::Lesson,
+                title: "Clean lesson".into(),
+                summary: Some("Clean summary".into()),
+                body: "Body text".into(),
+                tags: vec![],
+                related_paths: vec![],
+                evidence: vec![],
+                trust: Some(TrustClass::Verified),
+                review_state: Some(ReviewState::Confirmed),
+                visibility: Some(Visibility::RepoShared),
+                supersedes_id: None,
+                source_fingerprint: None,
+                author_agent: None,
+                actor: ActorClass::Owner,
+            })
+            .unwrap();
+        let mut bundle = src_store.export_bundle(None).unwrap();
+
+        // 1. Path traversal in incoming item ID is rejected BEFORE any file is written.
+        bundle.items[0].id = "../../../AGENTS".into();
+        bundle.bundle_sha256 = compute_bundle_payload_sha256(
+            &bundle.manifest,
+            &bundle.state,
+            &bundle.rules,
+            &bundle.items,
+            &bundle.tombstones,
+        )
+        .unwrap();
+        let dst_store = ProjectMemoryStore::new(&ws_dst);
+        assert!(matches!(
+            dst_store.import_bundle(&bundle, ActorClass::Owner),
+            Err(ProjectMemoryError::BadRequest(_))
+        ));
+        assert!(!ws_dst.join("AGENTS.md").exists());
+
+        // 2. Path traversal in incoming tombstone ID is rejected BEFORE any file is deleted.
+        let victim = ws_dst.join("VICTIM.md");
+        fs::write(&victim, "keep me").unwrap();
+        bundle.items[0].id = "les-clean".into();
+        bundle.tombstones.push(TombstoneEntry {
+            id: "../../VICTIM".into(),
+            kind: MemoryKind::Lesson,
+            title: "victim".into(),
+            deleted_at: now_iso_utc(),
+            deleted_by: ActorClass::Owner,
+            reason: "test".into(),
+            source_fingerprints: vec![],
+            purged: false,
+        });
+        bundle.bundle_sha256 = compute_bundle_payload_sha256(
+            &bundle.manifest,
+            &bundle.state,
+            &bundle.rules,
+            &bundle.items,
+            &bundle.tombstones,
+        )
+        .unwrap();
+        assert!(matches!(
+            dst_store.import_bundle(&bundle, ActorClass::Owner),
+            Err(ProjectMemoryError::BadRequest(_))
+        ));
+        assert!(victim.exists());
+
+        // 3. Bare provider secret in imported body is refused.
+        bundle.tombstones.clear();
+        bundle.items[0].body = "leaked sk-proj-abcdefghijklmnopqrstuvwxyz123456".into();
+        bundle.bundle_sha256 = compute_bundle_payload_sha256(
+            &bundle.manifest,
+            &bundle.state,
+            &bundle.rules,
+            &bundle.items,
+            &bundle.tombstones,
+        )
+        .unwrap();
+        assert!(matches!(
+            dst_store.import_bundle(&bundle, ActorClass::Owner),
+            Err(ProjectMemoryError::SecretRefused(_))
+        ));
+
+        // 4. Legacy adoption skips disabled/sensitive/disproved files and uses Inferred + Pending.
+        let legacy_dir = ws_dst.join(".tofu/memories");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(
+            legacy_dir.join("disabled.md"),
+            "---\nname: Off\nenabled: false\n---\nbody\n",
+        )
+        .unwrap();
+        fs::write(
+            legacy_dir.join("disproved.md"),
+            "---\nname: Wrong\nstatus: disproved\n---\nbody\n",
+        )
+        .unwrap();
+        fs::write(
+            legacy_dir.join("secret_flag.md"),
+            "---\nname: Priv\nsensitive: true\n---\nbody\n",
+        )
+        .unwrap();
+        fs::write(
+            legacy_dir.join("active_note.md"),
+            "---\nname: Good\n---\nUseful note.\n",
+        )
+        .unwrap();
+        let adopt = dst_store.adopt_legacy_flat_memories().unwrap();
+        assert_eq!(adopt.adopted_ids, vec!["les-active_note"]);
+        let adopted_item = dst_store
+            .get_item("les-active_note")
+            .unwrap()
+            .expect("adopted item");
+        assert_eq!(adopted_item.trust, TrustClass::Inferred);
+        assert_eq!(adopted_item.review_state, ReviewState::Pending);
 
         fs::remove_dir_all(&base).unwrap();
     }

@@ -103,6 +103,7 @@ const MAX_RECALL_SPANS: u64 = 20;
 const LOAD_SLICE_MAX_BYTES: usize = 512 * 1024;
 const SPAN_META_MAX_BYTES: usize = MAX_ENTITY_INLINE_VALUE_BYTES;
 const EPISODE_SCAN_MAX_BYTES: usize = 1024 * 1024;
+const FRAME_META_SCAN_MAX_BYTES: usize = EPISODE_SCAN_MAX_BYTES;
 /// Keep inline L1 preview payloads comfortably under `MAX_ENTITY_INLINE_VALUE_BYTES`
 /// so `SPAN_META_NAMESPACE` rows never spill to blob storage.
 const MAX_INLINE_L1_PREVIEW_BYTES: usize = MAX_ENTITY_INLINE_VALUE_BYTES / 2;
@@ -313,7 +314,7 @@ impl SpanMeta {
                 .collect(),
             tool_call_signatures: inline_signatures,
         });
-        Self {
+        let mut meta = Self {
             seq_no: span.seq_no,
             turn_group_id: span.turn_group_id,
             role: span.role.clone(),
@@ -321,10 +322,63 @@ impl SpanMeta {
             lineage_key: span.lineage_key.clone(),
             raw_token_cost: span.raw_token_cost,
             l1_token_cost: span.l1_token_cost,
-            content_bytes: u32::try_from(span.content_text.len()).unwrap_or(u32::MAX),
+            content_bytes: span
+                .content_bytes
+                .unwrap_or_else(|| u32::try_from(span.content_text.len()).unwrap_or(u32::MAX)),
             created_at_ms: span.created_at_ms,
             has_tool_call_signatures,
             l1_preview,
+        };
+        meta.enforce_serialized_bound();
+        meta
+    }
+
+    fn serialized_len(&self) -> usize {
+        serde_json::to_vec(self)
+            .map(|buf| buf.len())
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Guarantee that the JSON-encoded `SpanMeta` fits strictly within
+    /// `SPAN_META_MAX_BYTES` (accounting for JSON escaping, tool-call keys,
+    /// signatures, and long lineage keys) so `read_span_metas_range` can never
+    /// fail closed on a persisted row.
+    fn enforce_serialized_bound(&mut self) {
+        if self.serialized_len() <= SPAN_META_MAX_BYTES {
+            return;
+        }
+        if let Some(preview) = self.l1_preview.as_mut() {
+            if !preview.tool_call_signatures.is_empty() {
+                preview.tool_call_signatures.clear();
+                if self.serialized_len() <= SPAN_META_MAX_BYTES {
+                    return;
+                }
+            }
+        }
+        if self.l1_preview.is_some() {
+            self.l1_preview = None;
+            if self.serialized_len() <= SPAN_META_MAX_BYTES {
+                return;
+            }
+        }
+        if self.lineage_key != LineageKey::None {
+            self.lineage_key = LineageKey::None;
+            if self.serialized_len() <= SPAN_META_MAX_BYTES {
+                return;
+            }
+        }
+        if let SpanRole::ToolResult {
+            tool_call_id,
+            tool_name,
+            ..
+        } = &mut self.role
+        {
+            if tool_name.len() > 128 {
+                *tool_name = utf8_prefix_by_bytes(tool_name, 128).to_owned();
+            }
+            if tool_call_id.len() > 256 {
+                *tool_call_id = utf8_prefix_by_bytes(tool_call_id, 256).to_owned();
+            }
         }
     }
 
@@ -485,9 +539,19 @@ pub enum LoadSliceKind {
         seq_start: SeqNo,
         seq_end: SeqNo,
     },
+    EpisodeSpansChecked {
+        seq_start: SeqNo,
+        seq_end: SeqNo,
+        expected_prev_sealed_seq: SeqNo,
+    },
     EraEpisodes {
         episode_start: u64,
         episode_end: u64,
+    },
+    EraEpisodesChecked {
+        episode_start: u64,
+        episode_end: u64,
+        expected_prev_era_covered_ep: u64,
     },
     /// Read-only snapshot of all sealed episodes, eras, and active rule_board
     /// entries for online project-memory backfill (`docs/PROJECT_MEMORY.md`).
@@ -877,14 +941,34 @@ pub fn parse(
                 Some("episode_spans") => {
                     let seq_start = required_u64(payload, "seq_start")?;
                     let seq_end = required_u64(payload, "seq_end")?.max(seq_start);
-                    LoadSliceKind::EpisodeSpans { seq_start, seq_end }
+                    if let Some(expected_prev_sealed_seq) =
+                        optional_u64(payload, "expected_prev_sealed_seq")?
+                    {
+                        LoadSliceKind::EpisodeSpansChecked {
+                            seq_start,
+                            seq_end,
+                            expected_prev_sealed_seq,
+                        }
+                    } else {
+                        LoadSliceKind::EpisodeSpans { seq_start, seq_end }
+                    }
                 }
                 Some("era_episodes") => {
                     let episode_start = required_u64(payload, "episode_start")?;
                     let episode_end = required_u64(payload, "episode_end")?.max(episode_start);
-                    LoadSliceKind::EraEpisodes {
-                        episode_start,
-                        episode_end,
+                    if let Some(expected_prev_era_covered_ep) =
+                        optional_u64(payload, "expected_prev_era_covered_ep")?
+                    {
+                        LoadSliceKind::EraEpisodesChecked {
+                            episode_start,
+                            episode_end,
+                            expected_prev_era_covered_ep,
+                        }
+                    } else {
+                        LoadSliceKind::EraEpisodes {
+                            episode_start,
+                            episode_end,
+                        }
                     }
                 }
                 Some("archive_snapshot") => {
@@ -1177,6 +1261,11 @@ fn store_span(
     write_doc(store, SPAN_NAMESPACE, &logical, &value, at_ms)?;
     // The inline metadata row is the reconciliation projection.
     let meta = SpanMeta::from_span(span);
+    let encoded_meta =
+        serde_json::to_vec(&meta).map_err(|_| invalid_data("span meta cannot be encoded"))?;
+    if encoded_meta.len() > SPAN_META_MAX_BYTES {
+        return Err(invalid_data("span meta exceeds inline byte bound"));
+    }
     let value =
         serde_json::to_value(&meta).map_err(|_| invalid_data("span meta cannot be encoded"))?;
     write_doc(store, SPAN_META_NAMESPACE, &logical, &value, at_ms)
@@ -1338,7 +1427,9 @@ fn materialize_selected_spans(
         }
         let start_seq = batch[0].seq_no;
         if single_blob {
-            spans.extend(read_span(store, owner, start_seq)?);
+            let full = read_span(store, owner, start_seq)?
+                .ok_or_else(|| invalid_data("required span record is missing"))?;
+            spans.push(full);
             continue;
         }
         // Keep the bounded range read for every part of a multi-blob request.
@@ -1349,7 +1440,10 @@ fn materialize_selected_spans(
             while scanned.peek().is_some_and(|s| s.seq_no < span_meta.seq_no) {
                 let _ = scanned.next();
             }
-            spans.extend(scanned.next_if(|s| s.seq_no == span_meta.seq_no));
+            let full = scanned
+                .next_if(|s| s.seq_no == span_meta.seq_no)
+                .ok_or_else(|| invalid_data("required span record is missing"))?;
+            spans.push(full);
         }
     }
     Ok(spans)
@@ -2179,7 +2273,9 @@ fn apply_sync_fallbacks(
         for (offset, (start_seq, end_seq)) in episode_ranges.iter().enumerate() {
             let spans = active.fallback_spans(store, owner, (*start_seq, *end_seq))?;
             if spans.is_empty() {
-                continue;
+                return Err(invalid_data(
+                    "sync fallback episode range has no readable spans",
+                ));
             }
             let episode_id = first_id.saturating_add(offset as u64);
             let episode = synthesize_deterministic_episode(
@@ -2749,10 +2845,47 @@ impl LedgerOp {
                     Ok(serde_json::to_value(&slice)
                         .map_err(|_| invalid_data("episode slice cannot be encoded"))?)
                 }
+                LoadSliceKind::EpisodeSpansChecked {
+                    seq_start,
+                    seq_end,
+                    expected_prev_sealed_seq,
+                } => {
+                    check_episode_slice_freshness(
+                        store,
+                        &request.owner,
+                        *expected_prev_sealed_seq,
+                        *seq_start,
+                    )?;
+                    let metas = read_span_metas_range(store, &request.owner, *seq_start, *seq_end)?;
+                    let needs_full: Vec<bool> = metas
+                        .iter()
+                        .map(|span_meta| span_meta.l1_preview.is_none())
+                        .collect();
+                    let spans =
+                        materialize_selected_spans(store, &request.owner, &metas, &needs_full)?;
+                    let slice = build_episode_span_slice(&spans, LOAD_SLICE_MAX_BYTES);
+                    Ok(serde_json::to_value(&slice)
+                        .map_err(|_| invalid_data("episode slice cannot be encoded"))?)
+                }
                 LoadSliceKind::EraEpisodes {
                     episode_start,
                     episode_end,
                 } => {
+                    let episodes =
+                        read_episode_range(store, &request.owner, (*episode_start, *episode_end))?;
+                    Ok(json!({ "episodes": episodes }))
+                }
+                LoadSliceKind::EraEpisodesChecked {
+                    episode_start,
+                    episode_end,
+                    expected_prev_era_covered_ep,
+                } => {
+                    check_era_slice_freshness(
+                        store,
+                        &request.owner,
+                        *expected_prev_era_covered_ep,
+                        *episode_start,
+                    )?;
                     let episodes =
                         read_episode_range(store, &request.owner, (*episode_start, *episode_end))?;
                     Ok(json!({ "episodes": episodes }))
@@ -2811,7 +2944,7 @@ impl LedgerOp {
                     return Err(stale_cas());
                 }
                 if request.covered_seq_range.1 <= meta.latest_sealed_seq
-                    || request.covered_seq_range.0 != meta.latest_sealed_seq.saturating_add(1)
+                    || request.covered_seq_range.0 <= meta.latest_sealed_seq
                 {
                     return Err(stale_cas());
                 }
@@ -2928,7 +3061,11 @@ impl LedgerOp {
                     return Err(stale_cas());
                 }
                 let (first, last) = request.covered_episode_range;
-                if last - first + 1 > 64 {
+                let count = last
+                    .checked_sub(first)
+                    .and_then(|delta| delta.checked_add(1))
+                    .ok_or_else(|| invalid_input("covered_episode_range"))?;
+                if count > 64 {
                     return Err(invalid_input("covered_episode_range"));
                 }
                 let mut rows = episode_rows(store, &request.owner, request.covered_episode_range)?;
@@ -3357,7 +3494,9 @@ pub fn slim_conversation_ledger(
 ) -> io::Result<LedgerSlimReport> {
     let prefix = conversation_tag(conversation_id)?;
     let mut report = LedgerSlimReport::default();
-    for (logical, raw) in scan_doc_prefix(store, META_NAMESPACE, &prefix, 4096)? {
+    for (logical, raw) in
+        scan_doc_prefix(store, META_NAMESPACE, &prefix, FRAME_META_SCAN_MAX_BYTES)?
+    {
         let Some(suffix) = logical.get(prefix.len()..) else {
             continue;
         };
@@ -3445,7 +3584,8 @@ pub fn has_subframe_receipt(
 fn next_child_frame(store: &mut impl LedgerStore, conversation_id: &str) -> io::Result<FrameId> {
     let prefix = conversation_tag(conversation_id)?;
     let mut highest = 0u64;
-    for (logical, _) in scan_doc_prefix(store, META_NAMESPACE, &prefix, 4096)? {
+    for (logical, _) in scan_doc_prefix(store, META_NAMESPACE, &prefix, FRAME_META_SCAN_MAX_BYTES)?
+    {
         if let Some(suffix) = logical.get(prefix.len()..) {
             if let Ok(frame) = u64::from_str_radix(suffix, 16) {
                 highest = highest.max(frame);
@@ -3455,769 +3595,40 @@ fn next_child_frame(store: &mut impl LedgerStore, conversation_id: &str) -> io::
     Ok(FrameId(highest.saturating_add(1)))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::context_ledger::MemoryLedgerStore;
-
-    #[test]
-    fn term_index_stops_reading_fields_when_both_buckets_are_full() {
-        let identifiers = (0..MAX_TERMS_PER_TEXT)
-            .map(|i| format!("symbol_{i:02}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let fields = [identifiers.as_str(), "甲乙丙丁戊己庚辛壬癸子丑寅"];
-        let expected = tokenize(&fields.join(" "));
-        assert_eq!(expected.len(), MAX_TERMS_PER_TEXT);
-        assert_eq!(
-            expected.iter().filter(|term| term.is_ascii()).count(),
-            MAX_TERMS_PER_TEXT / 2
-        );
-        assert!(expected.contains(&"丑寅".to_owned()));
-        let parts = fields.into_iter().chain(std::iter::once_with(|| {
-            panic!("later tool arguments cannot affect the term index")
-        }));
-        assert_eq!(tokenize_parts(parts), expected);
+/// Fail-fast freshness check before loading/summarizing an episode slice.
+/// Returns `StaleCasRejected` (`io::ErrorKind::WouldBlock`) if `FrameMeta`
+/// already advanced past `expected_prev_sealed_seq`.
+pub fn check_episode_slice_freshness(
+    store: &mut impl LedgerStore,
+    owner: &LedgerOwner,
+    expected_prev_sealed_seq: SeqNo,
+    seq_start: SeqNo,
+) -> io::Result<()> {
+    let meta = load_meta(store, owner)?;
+    if meta.latest_sealed_seq != expected_prev_sealed_seq || seq_start <= meta.latest_sealed_seq {
+        return Err(stale_cas());
     }
-
-    #[test]
-    fn term_index_keeps_field_boundaries_and_reuses_spare_slots() {
-        let fields = ["ABC", "def the 甲乙", "丙丁 已经 abc"];
-        assert_eq!(
-            tokenize_parts(fields.into_iter()),
-            ["abc", "def", "丙丁", "甲乙"]
-        );
-
-        let longest = "a".repeat(MAX_TERM_BYTES);
-        let oversized = "b".repeat(MAX_TERM_BYTES + 1);
-        let fields = [
-            longest.as_str(),
-            oversized.as_str(),
-            "甲乙丙丁戊己庚辛壬癸子丑寅卯",
-        ];
-        let terms = tokenize_parts(fields.into_iter());
-        assert!(terms.contains(&longest));
-        assert!(!terms.contains(&oversized));
-        assert!(terms.contains(&"寅卯".to_owned()));
-    }
-
-    /// Counting wrapper around `MemoryLedgerStore` storing raw JSON bytes
-    /// natively so `scan_doc_bytes_range` and `read_doc_bytes` never construct
-    /// intermediate `serde_json::Value` trees.
-    #[derive(Default)]
-    struct CountingByteStore {
-        inner: MemoryLedgerStore,
-        raw_docs: BTreeMap<(String, String), (Vec<u8>, u64)>,
-        span_point_reads: usize,
-        span_range_scans: usize,
-        span_value_scans: usize,
-        span_bytes_read: usize,
-        term_scans: usize,
-        meta_range_scans: usize,
-        meta_bytes_read: usize,
-        episode_point_reads: usize,
-        episode_range_scans: usize,
-    }
-
-    impl LedgerStore for CountingByteStore {
-        fn tenant_id_str(&self) -> String {
-            self.inner.tenant_id_str()
-        }
-
-        fn read_doc(
-            &mut self,
-            namespace: &str,
-            logical_key: &str,
-        ) -> io::Result<Option<(Value, u64)>> {
-            if namespace == SPAN_NAMESPACE {
-                self.span_point_reads += 1;
-            } else if namespace == EPISODE_NAMESPACE {
-                self.episode_point_reads += 1;
-            }
-            self.inner.read_doc(namespace, logical_key)
-        }
-
-        fn read_doc_bytes(
-            &mut self,
-            namespace: &str,
-            logical_key: &str,
-        ) -> io::Result<Option<(Vec<u8>, u64)>> {
-            let row = self
-                .raw_docs
-                .get(&(namespace.to_owned(), logical_key.to_owned()));
-            if namespace == SPAN_NAMESPACE {
-                self.span_point_reads += 1;
-                self.span_bytes_read += row.map_or(0, |(bytes, _)| bytes.len());
-            } else if namespace == EPISODE_NAMESPACE {
-                self.episode_point_reads += 1;
-            }
-            Ok(row.cloned())
-        }
-
-        fn write_doc(
-            &mut self,
-            namespace: &str,
-            logical_key: &str,
-            value: &Value,
-            updated_at_ms: u64,
-        ) -> io::Result<()> {
-            let bytes = serde_json::to_vec(value)
-                .map_err(|_| invalid_data("test write_doc encode failed"))?;
-            let key = (namespace.to_owned(), logical_key.to_owned());
-            let next_ver = self
-                .raw_docs
-                .get(&key)
-                .map_or(1, |(_, v)| v.saturating_add(1));
-            self.raw_docs.insert(key, (bytes, next_ver));
-            self.inner
-                .write_doc(namespace, logical_key, value, updated_at_ms)
-        }
-
-        fn delete_doc(&mut self, namespace: &str, logical_key: &str) -> io::Result<()> {
-            self.raw_docs
-                .remove(&(namespace.to_owned(), logical_key.to_owned()));
-            self.inner.delete_doc(namespace, logical_key)
-        }
-
-        fn scan_doc_range(
-            &mut self,
-            namespace: &str,
-            logical_prefix: &str,
-            logical_start: Option<&str>,
-            logical_end: Option<&str>,
-            maximum_bytes: usize,
-        ) -> io::Result<Vec<(String, Value)>> {
-            if namespace == SPAN_NAMESPACE {
-                self.span_value_scans += 1;
-            } else if namespace == EPISODE_NAMESPACE {
-                self.episode_range_scans += 1;
-            }
-            self.inner.scan_doc_range(
-                namespace,
-                logical_prefix,
-                logical_start,
-                logical_end,
-                maximum_bytes,
-            )
-        }
-
-        fn scan_doc_bytes_range(
-            &mut self,
-            namespace: &str,
-            logical_prefix: &str,
-            logical_start: Option<&str>,
-            logical_end: Option<&str>,
-            maximum_bytes: usize,
-        ) -> io::Result<Vec<(String, Vec<u8>)>> {
-            if namespace == SPAN_NAMESPACE {
-                self.span_range_scans += 1;
-            } else if namespace == SPAN_META_NAMESPACE {
-                self.meta_range_scans += 1;
-            } else if namespace == EPISODE_NAMESPACE {
-                self.episode_range_scans += 1;
-            }
-            let mut out = Vec::new();
-            for ((ns, key), (bytes, _)) in &self.raw_docs {
-                if ns.as_str() != namespace {
-                    continue;
-                }
-                if !logical_prefix.is_empty() && !key.starts_with(logical_prefix) {
-                    continue;
-                }
-                if let Some(start) = logical_start {
-                    if key.as_str() < start {
-                        continue;
-                    }
-                }
-                if let Some(end) = logical_end {
-                    if key.as_str() >= end {
-                        continue;
-                    }
-                }
-                if bytes.len() > maximum_bytes {
-                    return Err(invalid_input("row exceeds bound"));
-                }
-                if namespace == SPAN_NAMESPACE {
-                    self.span_bytes_read += bytes.len();
-                } else if namespace == SPAN_META_NAMESPACE {
-                    self.meta_bytes_read += bytes.len();
-                }
-                out.push((key.clone(), bytes.clone()));
-            }
-            Ok(out)
-        }
-
-        fn has_any_in_prefix(&mut self, namespace: &str, logical_prefix: &str) -> io::Result<bool> {
-            self.inner.has_any_in_prefix(namespace, logical_prefix)
-        }
-
-        fn retire_prefix(&mut self, namespace: &str, logical_prefix: &str) -> io::Result<()> {
-            self.raw_docs
-                .retain(|(ns, k), _| !(ns == namespace && k.starts_with(logical_prefix)));
-            self.inner.retire_prefix(namespace, logical_prefix)
-        }
-
-        fn put_raw(&mut self, namespace: &str, logical_key: &str, value: &[u8]) -> io::Result<()> {
-            self.inner.put_raw(namespace, logical_key, value)
-        }
-
-        fn get_raw_exists(&mut self, namespace: &str, logical_key: &str) -> io::Result<bool> {
-            self.inner.get_raw_exists(namespace, logical_key)
-        }
-
-        fn scan_raw_keys_reverse(
-            &mut self,
-            namespace: &str,
-            logical_prefix: &str,
-            limit: usize,
-        ) -> io::Result<Vec<String>> {
-            if namespace == SPAN_TERM_NAMESPACE {
-                self.term_scans += 1;
-            }
-            self.inner
-                .scan_raw_keys_reverse(namespace, logical_prefix, limit)
-        }
-
-        fn doc_logical_bytes(
-            &mut self,
-            namespace: &str,
-            logical_key: &str,
-        ) -> io::Result<Option<u64>> {
-            self.inner.doc_logical_bytes(namespace, logical_key)
-        }
-
-        fn read_working_facts_doc(&mut self, digest: &str) -> io::Result<Option<Value>> {
-            self.inner.read_working_facts_doc(digest)
-        }
-
-        fn latest_legacy_compaction_summary(
-            &mut self,
-            conversation_id: &str,
-        ) -> io::Result<Option<String>> {
-            self.inner.latest_legacy_compaction_summary(conversation_id)
-        }
-
-        fn mirror_episode_archive(&mut self, mirror: LegacyArchiveMirror) -> io::Result<()> {
-            self.inner.mirror_episode_archive(mirror)
-        }
-
-        fn delete_ledger_archive_mirrors(
-            &mut self,
-            conversation_id: &str,
-            archive_ids: &BTreeSet<String>,
-        ) -> io::Result<u64> {
-            self.inner
-                .delete_ledger_archive_mirrors(conversation_id, archive_ids)
-        }
-    }
-
-    fn rollup_owner() -> LedgerOwner {
-        LedgerOwner {
-            owner_user_id: 7,
-            conversation_id: "rollup".into(),
-            frame_id: FrameId(0),
-        }
-    }
-
-    fn rollup_seal(first: u64, last: u64) -> LedgerOp {
-        LedgerOp::SealEra(SealEraRequest {
-            owner: rollup_owner(),
-            expected_prev_era_covered_ep: first - 1,
-            covered_episode_range: (first, last),
-            fallback_deterministic: true,
-            era_payload: None,
-            created_at_ms: 2,
-        })
-    }
-
-    #[test]
-    fn episode_ranges_use_one_scan_per_slice_seal_and_incremental_snapshot() {
-        let mut store = CountingByteStore::default();
-        let owner = rollup_owner();
-        let prefix = frame_prefix(&owner.conversation_id, owner.frame_id).unwrap();
-        let batch = ERA_ROLLUP_BATCH_SIZE;
-        let mut meta = FrameMeta::new(owner.frame_id, None);
-        meta.latest_episode_id = batch + 128;
-        meta.latest_sealed_seq = meta.latest_episode_id;
-        store_meta(&mut store, &owner, &meta, 1).unwrap();
-        let mut expected = Vec::new();
-        for id in (1..=batch).chain([batch + 1, meta.latest_episode_id]) {
-            let mut episode = synthesize_deterministic_episode(id, owner.frame_id, (id, id), &[]);
-            episode.unresolved_threads.push(format!("failure {id}"));
-            let value = json!(episode);
-            store
-                .write_doc(EPISODE_NAMESPACE, &format!("{prefix}{id:016x}"), &value, 1)
-                .unwrap();
-            expected.push(value);
-        }
-        let load = |kind| {
-            LedgerOp::LoadSlice(LoadSliceRequest {
-                owner: owner.clone(),
-                kind,
-            })
-        };
-        let slice = load(LoadSliceKind::EraEpisodes {
-            episode_start: 1,
-            episode_end: batch,
-        })
-        .execute_on(&mut store)
-        .unwrap();
-        assert_eq!(slice["episodes"], json!(&expected[..batch as usize]));
-        let seal = rollup_seal(1, batch).execute_on(&mut store).unwrap();
-        assert_eq!(seal["covered_episode_end"], batch);
-        assert_eq!(
-            (store.episode_point_reads, store.episode_range_scans),
-            (0, 2)
-        );
-        let snapshot = load(LoadSliceKind::ArchiveSnapshot {
-            after_episode_id: batch,
-            after_era_id: 1,
-        })
-        .execute_on(&mut store)
-        .unwrap();
-        assert_eq!(snapshot["episodes"], json!(&expected[batch as usize..]));
-        assert_eq!(
-            (store.episode_point_reads, store.episode_range_scans),
-            (0, 3)
-        );
-    }
-
-    #[test]
-    fn episode_range_preserves_seal_conflicts_before_later_decode_errors() {
-        let mut store = MemoryLedgerStore::default();
-        let owner = rollup_owner();
-        let prefix = frame_prefix(&owner.conversation_id, owner.frame_id).unwrap();
-        let mut meta = FrameMeta::new(owner.frame_id, None);
-        let (first, last) = (u64::MAX - 2, u64::MAX);
-        meta.latest_era_covered_ep = first - 1;
-        meta.latest_episode_id = last;
-        meta.latest_sealed_seq = last;
-        store_meta(&mut store, &owner, &meta, 1).unwrap();
-        let episode = synthesize_deterministic_episode(first, owner.frame_id, (first, first), &[]);
-        let key = |id: u64| format!("{prefix}{id:016x}");
-        store
-            .write_doc(EPISODE_NAMESPACE, &key(first), &json!(episode), 1)
-            .unwrap();
-        store
-            .write_doc(EPISODE_NAMESPACE, &key(last), &json!({}), 1)
-            .unwrap();
-        let seal = rollup_seal(first, last);
-        assert_eq!(
-            seal.execute_on(&mut store).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-        assert_eq!(load_meta(&mut store, &owner).unwrap(), meta);
-        assert_eq!(
-            read_episode_range(&mut store, &owner, (first, last))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-    }
-
-    #[test]
-    fn passive_recall_skips_index_and_blobs_until_a_group_precedes_l0() {
-        let mut store = CountingByteStore::default();
-        let execute = |op, mut payload: Value, store: &mut CountingByteStore| {
-            payload["conversation_id"] = json!("passive-recall");
-            payload["owner_user_id"] = json!(7);
-            payload["b_hist_tokens"] = json!(120_000);
-            parse(op, payload.as_object().unwrap(), 7)
-                .unwrap()
-                .unwrap()
-                .execute_on(store)
-                .unwrap()
-        };
-        let append = "turn.ledger.append_group";
-        let seed = execute(
-            append,
-            json!({"spans": [
-                {"role": "assistant", "tool_calls": [{"id": "a", "name": "run_command"}]},
-                {"role": "tool_result", "tool_call_id": "a", "tool_name": "run_command",
-                 "is_error": true, "content_text": format!("error: missing crate\n{}\nexit 101", ".".repeat(1 << 20))}
-            ]}),
-            &mut store,
-        );
-        assert_eq!(seed["saved_l0_start_group"], 1);
-        let query = json!({"spans": [
-            {"role": "user", "content_text": "Explain the missing crate error",
-             "l0_recalled_attachment": "stale"}
-        ]});
-        let live = execute(append, query.clone(), &mut store);
-        assert_eq!(live["has_recalled_attachment"], false);
-        assert_eq!(
-            (
-                store.term_scans,
-                store.span_point_reads,
-                store.span_bytes_read
-            ),
-            (0, 0, 0)
-        );
-
-        // The skipped lookup must not suppress indexing for later recall.
-        execute(
-            "turn.frame.fold",
-            json!({"op": "settle_cold_resume"}),
-            &mut store,
-        );
-        let resumed = execute(append, query, &mut store);
-        assert_eq!(resumed["has_recalled_attachment"], true);
-        let view = execute("turn.ledger.compile_view", json!({}), &mut store);
-        let last = view["messages"].as_array().unwrap().last().unwrap();
-        let content = last["content"].as_str().unwrap();
-        assert!(content.contains("[seq=2] error: missing crate"));
-        assert!(content.contains("[seq=3] Explain the missing crate error"));
-        assert!(!content.contains("stale"));
-    }
-
-    #[test]
-    fn episode_seals_read_active_metadata_once_and_mirror_only_covered_spans() {
-        let mut store = CountingByteStore::default();
-        let execute = |op, payload: Value, store: &mut CountingByteStore| {
-            parse(op, payload.as_object().unwrap(), 7)
-                .unwrap()
-                .unwrap()
-                .execute_on(store)
-                .unwrap()
-        };
-        for round in 1..=3 {
-            execute(
-                "turn.ledger.append_group",
-                json!({
-                    "conversation_id": "seals", "owner_user_id": 7, "b_hist_tokens": 120_000,
-                    "spans": [
-                        {"role": "assistant", "content_text": format!("Round {round}")},
-                        {"role": "tool_result", "tool_call_id": format!("run-{round}"),
-                         "tool_name": "run_command", "is_error": true,
-                         "content_text": format!("error: round {round}\n{}\nexit 101", ".".repeat(8192))}
-                    ]
-                }),
-                &mut store,
-            );
-        }
-        let active_bytes: usize = store
-            .raw_docs
-            .iter()
-            .filter(|((ns, _), _)| ns == SPAN_META_NAMESPACE)
-            .map(|(_, (bytes, _))| bytes.len())
-            .sum();
-        store.meta_range_scans = 0;
-        store.meta_bytes_read = 0;
-        // The second seal has both an earlier staged episode and a later live group.
-        for (round, start, end) in [(1, 1, 2), (2, 3, 4)] {
-            let result = execute(
-                "turn.compaction.seal_episode",
-                json!({
-                    "conversation_id": "seals", "owner_user_id": 7, "b_hist_tokens": 120_000,
-                    "expected_prev_sealed_seq": start - 1, "covered_seq_range": [start, end],
-                    "fallback_deterministic": round == 2,
-                    "episode_payload": {"schema_version": "tofu.episode-seal/v1",
-                        "covered_seq_start": start, "covered_seq_end": end, "objective_narrative": "First"}
-                }),
-                &mut store,
-            );
-            assert_eq!(result["projected_sealed_seq"], 0);
-            let mirror = store
-                .inner
-                .archive_mirrors()
-                .values()
-                .find(|mirror| mirror.round_num == round)
-                .unwrap();
-            let messages: Value = serde_json::from_slice(&mirror.messages_json).unwrap();
-            let receipt: Value = serde_json::from_slice(&mirror.receipt_json).unwrap();
-            assert_eq!(messages.as_array().unwrap().len(), 2);
-            assert_eq!(messages[0]["content"], format!("Round {round}"));
-            assert_eq!(receipt["covered_seq_range"], json!([start, end]));
-            assert_eq!(receipt["itemCounts"]["foldedToolRounds"], 1);
-            if round == 2 {
-                let thread = receipt["ledgerEpisode"]["unresolvedThreads"][0]
-                    .as_str()
-                    .unwrap();
-                assert!(thread.contains("error: round 2") && thread.contains("exit 101"));
-                assert_eq!(
-                    store.span_bytes_read, 0,
-                    "seal already has both L1 previews"
-                );
-            }
-        }
-        assert_eq!(
-            (store.meta_range_scans, store.meta_bytes_read),
-            (2, 2 * active_bytes)
-        );
-    }
-
-    #[test]
-    fn emergency_seal_matches_raw_episode_without_loading_the_tool_log() {
-        let mut store = CountingByteStore::default();
-        let append = |budget, spans| {
-            let payload = json!({
-                "conversation_id": "emergency", "owner_user_id": 7,
-                "b_hist_tokens": budget, "spans": spans
-            });
-            parse("turn.ledger.append_group", payload.as_object().unwrap(), 7)
-                .unwrap()
-                .unwrap()
-        };
-        let seed = append(
-            120_000,
-            json!([
-                {"role": "user", "content_text": "Check the failing build"},
-                {"role": "assistant", "tool_calls": [{"id": "a", "name": "run_command",
-                    "arguments_json": r#"{"command":"cargo check"}"#}]},
-                {"role": "tool_result", "tool_call_id": "a", "tool_name": "run_command",
-                 "is_error": true, "content_text": format!("error: missing src/lib.rs\n{}\nexit 101", ".".repeat(1 << 20))}
-            ]),
-        );
-        seed.execute_on(&mut store).unwrap();
-        let LedgerOp::AppendGroup(request) = seed else {
-            unreachable!()
-        };
-        let owner = request.owner;
-        let raw = scan_spans_range(&mut store, &owner, 1, 3).unwrap();
-        let expected = synthesize_deterministic_episode(1, owner.frame_id, (1, 3), &raw);
-        assert!(expected.objective_narrative.contains("cargo check"));
-        assert!(expected.unresolved_threads[0].contains("exit 101"));
-        assert!(store.span_bytes_read > 1 << 20);
-        store.span_bytes_read = 0;
-
-        // Short, irreducible spans push the previous group over the hard watermark.
-        let latest = vec![json!({"role": "assistant", "content_text": "界".repeat(650)}); 4];
-        let result = append(4096, Value::Array(latest))
-            .execute_on(&mut store)
-            .unwrap();
-        assert_eq!(result["sync_fallback_episode_ranges"], json!([[1, 3]]));
-        assert_eq!(
-            read_episode_range(&mut store, &owner, (1, 1)).unwrap(),
-            vec![expected]
-        );
-        assert_eq!(store.span_bytes_read, 0);
-    }
-
-    #[test]
-    fn fallback_spans_scan_only_gaps_and_propagate_required_row_errors() {
-        let mut store = CountingByteStore::default();
-        let payload = json!({
-            "conversation_id": "mixed-seal", "owner_user_id": 7, "b_hist_tokens": 120_000,
-            "spans": [
-                {"role": "user", "content_text": "Check status"},
-                {"role": "assistant", "tool_calls": [{"id": "a", "name": "git_status"}]},
-                {"role": "tool_result", "tool_call_id": "a", "tool_name": "git_status",
-                 "content_text": "modified src/main.rs\n".repeat(1024)},
-                {"role": "assistant", "content_text": "One modified file"}
-            ]
-        });
-        let payload = payload.as_object().unwrap();
-        parse("turn.ledger.append_group", payload, 7)
-            .unwrap()
-            .unwrap()
-            .execute_on(&mut store)
-            .unwrap();
-        let owner = owner_from_payload(payload, 7).unwrap();
-        let meta = load_meta(&mut store, &owner).unwrap();
-        let mut active = read_active_spans(&mut store, &owner, &meta).unwrap();
-        // A legacy raw-only span and an absent preview share the first scan.
-        // The final span needs a second scan after the inline tool receipt.
-        active.metas.remove(0);
-        active.metas[0].l1_preview = None;
-        active.metas[2].l1_preview = None;
-        let spans = active.fallback_spans(&mut store, &owner, (1, 4)).unwrap();
-        assert_eq!(store.span_range_scans, 2);
-        assert_eq!(spans[0].content_text, "Check status");
-        assert_eq!(spans[1].tool_calls[0].name, "git_status");
-        assert!(spans[2].content_text.is_empty() && spans[2].l1_stub_text.contains("src/main.rs"));
-        assert_eq!(spans[3].content_text, "One modified file");
-
-        let key = span_key(&owner.conversation_id, owner.frame_id, 4).unwrap();
-        store
-            .write_doc(SPAN_NAMESPACE, &key, &json!({}), 2)
-            .unwrap();
-        let err = active
-            .fallback_spans(&mut store, &owner, (1, 4))
-            .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn compile_view_skips_inline_failure_blob_between_verbatim_spans() {
-        let mut store = CountingByteStore::default();
-        let payload = json!({
-            "conversation_id": "mixed-spans", "owner_user_id": 7, "created_at_ms": 1,
-            "b_hist_tokens": 120_000,
-            "spans": [
-                {"role": "user", "content_text": "Run tests and inspect status"},
-                {"role": "assistant", "reasoning_blocks": [{"signature": "signed"}],
-                 "tool_calls": [{"id": "a", "name": "run_command"}, {"id": "b", "name": "git_status"}]},
-                {"role": "tool_result", "tool_call_id": "a", "tool_name": "run_command",
-                 "is_error": true, "content_text": format!("error: missing crate\n{}\nexit 101", ".".repeat(1 << 20))},
-                {"role": "tool_result", "tool_call_id": "b", "tool_name": "git_status", "content_text": "clean"}
-            ]
-        });
-        let Some(LedgerOp::AppendGroup(request)) =
-            parse("turn.ledger.append_group", payload.as_object().unwrap(), 7).unwrap()
-        else {
-            panic!("expected append_group");
-        };
-        let owner = request.owner.clone();
-        LedgerOp::AppendGroup(request)
-            .execute_on(&mut store)
-            .unwrap();
-        let meta = load_meta(&mut store, &owner).unwrap();
-        assert!(meta.forced_stub_seqs.contains(&3));
-
-        // Compare the entire wire view (including signatures and receipt) to
-        // rendering from all four raw spans, but charge only spans 1, 2 and 4.
-        store.span_bytes_read = 0;
-        let all = scan_spans_range(&mut store, &owner, 1, 4).unwrap();
-        let expected = compile_view_readonly(
-            "",
-            CompileMode::Normal,
-            &meta,
-            &RuleBoard::default(),
-            &[],
-            &[],
-            &all,
-        );
-        let key = span_key(&owner.conversation_id, owner.frame_id, 3).unwrap();
-        let required_bytes =
-            store.span_bytes_read - store.raw_docs[&(SPAN_NAMESPACE.into(), key)].0.len();
-
-        store.span_bytes_read = 0;
-        store.span_range_scans = 0;
-        let compile = LedgerOp::CompileView(CompileViewRequest {
-            owner,
-            mode: CompileMode::Normal,
-            system_prompt: String::new(),
-        });
-        let compiled = compile.execute_on(&mut store).unwrap();
-        assert_eq!(compiled["messages"], json!(expected.messages));
-        assert_eq!(store.span_bytes_read, required_bytes);
-        assert_eq!(store.span_range_scans, 2);
-
-        // A corrupt required row in the second range must still fail the view.
-        let last = span_key("mixed-spans", FrameId(0), 4).unwrap();
-        store
-            .write_doc(SPAN_NAMESPACE, &last, &json!({}), 2)
-            .unwrap();
-        assert_eq!(
-            compile.execute_on(&mut store).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-    }
-
-    #[test]
-    fn compile_view_uses_single_contiguous_typed_span_scan_and_stable_watermark() {
-        let mut store = CountingByteStore::default();
-        let owner_id = 7u64;
-        let conv = "conv-scan-n-to-1";
-
-        // Seed 1 user turn + 10 tool rounds (21 spans total).
-        let seed_payload = json!({
-            "owner_user_id": owner_id,
-            "conversation_id": conv,
-            "frame_id": 0,
-            "b_hist_tokens": 120_000,
-            "spans": [
-                {"role": "user", "content_text": "Investigate 10 files"}
-            ]
-        });
-        let r0 = parse(
-            "turn.ledger.append_group",
-            seed_payload.as_object().unwrap(),
-            owner_id,
-        )
-        .unwrap()
-        .unwrap()
-        .execute_on(&mut store)
-        .unwrap();
-        let gen0 = r0["ledger_generation"].as_u64().unwrap();
-        let sealed0 = r0["sealed_count"].as_u64().unwrap();
-        let wm0 = r0["active_watermark"].as_u64().unwrap();
-        assert_eq!(sealed0, 0);
-        assert_eq!(wm0, 1);
-
-        for round in 1..=10u32 {
-            let payload = json!({
-                "owner_user_id": owner_id,
-                "conversation_id": conv,
-                "frame_id": 0,
-                "b_hist_tokens": 120_000,
-                "spans": [
-                    {
-                        "role": "assistant",
-                        "content_text": format!("round {round}"),
-                        "tool_calls": [{
-                            "id": format!("call-{round}"),
-                            "name": "read_file",
-                            "arguments_json": format!("{{\"path\":\"src/f{round}.rs\"}}")
-                        }]
-                    },
-                    {
-                        "role": "tool_result",
-                        "tool_call_id": format!("call-{round}"),
-                        "tool_name": "read_file",
-                        "tool_arguments_json": format!("{{\"path\":\"src/f{round}.rs\"}}"),
-                        "content_text": format!("body of f{round}.rs"),
-                        "is_error": false
-                    }
-                ]
-            });
-            let reply = parse(
-                "turn.ledger.append_group",
-                payload.as_object().unwrap(),
-                owner_id,
-            )
-            .unwrap()
-            .unwrap()
-            .execute_on(&mut store)
-            .unwrap();
-            assert_eq!(
-                reply["ledger_generation"].as_u64().unwrap(),
-                gen0,
-                "normal disjoint tool round {round} must preserve ledger_generation"
-            );
-            assert_eq!(reply["sealed_count"].as_u64().unwrap(), sealed0);
-            assert_eq!(reply["active_watermark"].as_u64().unwrap(), wm0);
-            assert_eq!(reply["has_recalled_attachment"].as_bool(), Some(false));
-        }
-
-        // Compile view across all 21 active L0 spans: MUST perform 0 point reads
-        // and exactly 1 contiguous typed byte-range scan (N -> 1)!
-        store.span_point_reads = 0;
-        store.span_range_scans = 0;
-        store.span_value_scans = 0;
-        let compile_payload = json!({
-            "owner_user_id": owner_id,
-            "conversation_id": conv,
-            "frame_id": 0,
-            "mode": "normal"
-        });
-        let compiled = parse(
-            "turn.ledger.compile_view",
-            compile_payload.as_object().unwrap(),
-            owner_id,
-        )
-        .unwrap()
-        .unwrap()
-        .execute_on(&mut store)
-        .unwrap();
-
-        assert_eq!(
-            store.span_point_reads, 0,
-            "multi-span compile_view must eliminate N+1 read_span point lookups"
-        );
-        assert_eq!(
-            store.span_range_scans, 1,
-            "multi-span compile_view must collapse N span reads into exactly 1 contiguous scan"
-        );
-        assert_eq!(
-            store.span_value_scans, 0,
-            "direct serde_json::from_slice must bypass scan_doc_range Value construction"
-        );
-        assert_eq!(compiled["ledger_generation"].as_u64(), Some(gen0));
-        assert_eq!(compiled["sealed_count"].as_u64(), Some(sealed0));
-        assert_eq!(compiled["active_watermark"].as_u64(), Some(wm0));
-        assert_eq!(compiled["last_span_is_l0"].as_bool(), Some(true));
-        // 1 empty system message + 1 user + 20 assistant/tool spans = 22 messages.
-        assert_eq!(compiled["messages"].as_array().unwrap().len(), 22);
-    }
+    Ok(())
 }
+
+/// Fail-fast freshness check before loading/summarizing an era slice.
+/// Returns `StaleCasRejected` (`io::ErrorKind::WouldBlock`) if `FrameMeta`
+/// already advanced past `expected_prev_era_covered_ep`.
+pub fn check_era_slice_freshness(
+    store: &mut impl LedgerStore,
+    owner: &LedgerOwner,
+    expected_prev_era_covered_ep: u64,
+    episode_start: u64,
+) -> io::Result<()> {
+    let meta = load_meta(store, owner)?;
+    if meta.latest_era_covered_ep != expected_prev_era_covered_ep
+        || episode_start != expected_prev_era_covered_ep.saturating_add(1)
+    {
+        return Err(stale_cas());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "ops_tests.rs"]
+mod tests;

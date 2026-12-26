@@ -359,9 +359,13 @@ fn normalize_pricing(
     info: Option<&Map<String, Value>>,
 ) -> Map<String, Value> {
     let mut row = info.cloned().unwrap_or_default();
+    let has_flat_price = row.contains_key("input") || row.contains_key("output");
     let raw_tiers: Vec<Value> = match row.get("contextTiers").and_then(Value::as_array) {
         Some(arr) if !arr.is_empty() => arr.clone(),
-        _ => legacy_context_tiers(tables, model_id),
+        // Never overwrite a matched canonical flat `model_pricing` / `provider_pricing`
+        // row with legacy CNY context tiers (`qwen_pricing_cny`).
+        _ if !has_flat_price => legacy_context_tiers(tables, model_id),
+        _ => Vec::new(),
     };
     let row_currency = row
         .get("currency")
@@ -373,6 +377,7 @@ fn normalize_pricing(
         .get("cacheWriteMul")
         .and_then(Value::as_f64)
         .unwrap_or(1.25);
+    let row_cw_1h = row.get("cacheWrite1hMul").and_then(Value::as_f64);
     let row_cr = row
         .get("cacheReadMul")
         .and_then(Value::as_f64)
@@ -412,6 +417,10 @@ fn normalize_pricing(
             .get("cacheWriteMul")
             .and_then(Value::as_f64)
             .unwrap_or(row_cw);
+        let cw_1h = obj
+            .get("cacheWrite1hMul")
+            .and_then(Value::as_f64)
+            .or(row_cw_1h);
         let cr = obj
             .get("cacheReadMul")
             .and_then(Value::as_f64)
@@ -423,6 +432,9 @@ fn normalize_pricing(
         t.insert("output".to_owned(), json!(out));
         t.insert("currency".to_owned(), Value::String(currency));
         t.insert("cacheWriteMul".to_owned(), json!(cw));
+        if let Some(v) = cw_1h {
+            t.insert("cacheWrite1hMul".to_owned(), json!(v));
+        }
         t.insert("cacheReadMul".to_owned(), json!(cr));
         t.insert("order".to_owned(), Value::from(index as i64));
         normalized.push((limit, Value::Object(t)));
@@ -574,16 +586,21 @@ pub fn lookup_pricing(
         .unwrap_or_else(|e| e.into_inner());
     let tables = &*guard.tables;
     if let Some(pid) = provider_id.filter(|s| !s.is_empty()) {
-        if let Some(row) = tables
+        if let Some(pm) = tables
             .get("provider_pricing")
             .and_then(Value::as_object)
             .and_then(|pt| pt.get(pid))
             .and_then(Value::as_object)
-            .and_then(|pm| pm.get(model_id))
-            .and_then(Value::as_object)
         {
-            info = Some(row.clone());
-            source = "provider_override";
+            let matched = pm.get(model_id).and_then(Value::as_object).or_else(|| {
+                model_lookup_keys(model_id)
+                    .into_iter()
+                    .find_map(|k| pm.get(&k).and_then(Value::as_object))
+            });
+            if let Some(row) = matched {
+                info = Some(row.clone());
+                source = "provider_override";
+            }
         }
     }
     if info.is_none() {
@@ -634,6 +651,7 @@ pub fn lookup_pricing(
                         "input",
                         "output",
                         "cacheWriteMul",
+                        "cacheWrite1hMul",
                         "cacheReadMul",
                         "currency",
                     ] {
@@ -976,5 +994,32 @@ mod tests {
         assert_eq!(build_rate_card(), before_card);
         assert!(pricing_for_model_owned("gpt-99-cloud-test").is_none());
         assert_eq!(effective_pricing_tables_digest(), before_digest);
+    }
+
+    #[test]
+    fn canonical_flat_qwen_model_pricing_is_not_clobbered_by_legacy_cny_tiers() {
+        let pdata = default_pricing_data();
+        let usage: Map<String, Value> = serde_json::from_value(json!({
+            "input_tokens": 1_000_000,
+            "output_tokens": 100_000,
+        }))
+        .unwrap();
+        // `qwen3.5-plus` has a flat USD row in `model_pricing` and must NOT be
+        // overwritten by `qwen_pricing_cny._default` CNY tiers.
+        let resolved =
+            lookup_pricing("qwen3.5-plus", None, 100_000, 0.0).expect("qwen3.5-plus must resolve");
+        assert_eq!(
+            resolved
+                .get("currency")
+                .and_then(Value::as_str)
+                .unwrap_or("USD"),
+            "USD"
+        );
+        assert_eq!(resolved["_pricingSource"], json!("model_table"));
+
+        let cost = compute_model_cost(&usage, "qwen3.5-plus", None, &pdata, 0.0, false)
+            .expect("qwen3.5-plus cost");
+        assert_eq!(cost["pricingSource"], json!("model_table"));
+        assert_eq!(cost["pricingSnapshot"]["currency"], json!("USD"));
     }
 }

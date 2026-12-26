@@ -166,6 +166,19 @@ impl CompiledAuthority {
                     if !credit_pid.is_empty() {
                         accounts_by_credential.insert((credit_pid, cred_id), row.clone());
                     }
+                } else if matches!(method, "oauth" | "browser" | "device" | "local_cli")
+                    && !provider.is_empty()
+                {
+                    let oauth_pid =
+                        if provider.starts_with("oauth_") || provider.starts_with("local_cli_") {
+                            provider.clone()
+                        } else if method == "local_cli" {
+                            format!("local_cli_{provider}")
+                        } else {
+                            format!("oauth_{provider}")
+                        };
+                    accounts_by_credential.insert((oauth_pid, cred_id.clone()), row.clone());
+                    accounts_by_credential.insert((provider, cred_id), row.clone());
                 }
             }
         }

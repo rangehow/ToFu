@@ -26,7 +26,7 @@ use crate::json_store::{
 };
 
 use super::platform::HostPlatform;
-use super::version::parse_semver;
+use super::version::{parse_semver, parse_semver_full};
 
 pub const RELEASE_MANIFEST_SCHEMA: &str = "tofu.release-manifest/v1";
 pub const RELEASE_SIGNATURE_FORMAT: &str = "tofu.release-signature/v1";
@@ -305,6 +305,17 @@ impl PlatformArtifact {
             }
         }
         for (bin, digest) in &self.binaries {
+            let valid_bin = !bin.is_empty()
+                && !bin.starts_with('.')
+                && !bin.contains('/')
+                && !bin.contains('\\')
+                && !bin.contains("..")
+                && !bin.chars().any(char::is_control);
+            if !valid_bin {
+                return Err(ReleaseError::InvalidManifest(format!(
+                    "platform {key} binary {bin:?}: must be a single safe filename component"
+                )));
+            }
             validate_sha256(&digest.sha256, bin)?;
             if digest.size == 0 {
                 return Err(ReleaseError::InvalidManifest(format!(
@@ -459,8 +470,10 @@ impl ReleaseManifest {
     /// True if `current_version` is strictly below `min_supported_version`.
     pub fn requires_minimum_upgrade(&self, current_version: &str) -> bool {
         match (
-            parse_semver(current_version),
-            self.min_supported_version.as_deref().and_then(parse_semver),
+            parse_semver_full(current_version),
+            self.min_supported_version
+                .as_deref()
+                .and_then(parse_semver_full),
         ) {
             (Some(current), Some(min_ver)) => current < min_ver,
             _ => false,
@@ -526,6 +539,14 @@ struct SecretKeyDoc {
 pub struct ReleaseSigningKeypair {
     pkcs8_bytes: Vec<u8>,
     keypair: Ed25519KeyPair,
+}
+
+impl Drop for ReleaseSigningKeypair {
+    fn drop(&mut self) {
+        self.pkcs8_bytes.fill(0);
+        std::hint::black_box(&self.pkcs8_bytes);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl ReleaseSigningKeypair {
@@ -1186,5 +1207,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn manifest_rejects_traversal_binary_keys_and_orders_prerelease_minimum_upgrade() {
+        let valid_sha = "a".repeat(64);
+        for bad_bin in ["../evil", "sub/bin", "a\\b", ".hidden", "", "bad\nname"] {
+            let artifact = PlatformArtifact {
+                file: "tofu-1.0.0.tar.zst".into(),
+                sha256: valid_sha.clone(),
+                size: 1024,
+                compression: ArchiveCompression::Zstd,
+                fallback_file: None,
+                fallback_sha256: None,
+                fallback_size: None,
+                fallback_compression: None,
+                min_glibc: None,
+                binaries: BTreeMap::from([(
+                    bad_bin.into(),
+                    BinaryDigest {
+                        sha256: valid_sha.clone(),
+                        size: 512,
+                    },
+                )]),
+            };
+            assert!(
+                artifact.validate("linux-x86_64").is_err(),
+                "expected traversal/unsafe binary key {bad_bin:?} to be rejected"
+            );
+        }
+
+        let manifest = ReleaseManifest {
+            schema: RELEASE_MANIFEST_SCHEMA.into(),
+            version: "0.20.0".into(),
+            tag: "v0.20.0".into(),
+            channel: ReleaseChannel::Stable,
+            published_at: "2026-12-26T00:00:00Z".into(),
+            git_commit: None,
+            min_supported_version: Some("0.20.0".into()),
+            rollout_percent: 100,
+            notes_url: None,
+            mirrors: vec!["https://example.invalid/releases".into()],
+            components: BTreeMap::new(),
+            platforms: BTreeMap::from([(
+                "linux-x86_64".into(),
+                PlatformArtifact {
+                    file: "tofu-0.20.0.tar.zst".into(),
+                    sha256: valid_sha.clone(),
+                    size: 1024,
+                    compression: ArchiveCompression::Zstd,
+                    fallback_file: None,
+                    fallback_sha256: None,
+                    fallback_size: None,
+                    fallback_compression: None,
+                    min_glibc: None,
+                    binaries: BTreeMap::new(),
+                },
+            )]),
+        };
+        assert!(manifest.requires_minimum_upgrade("0.20.0-rc1"));
+        assert!(!manifest.requires_minimum_upgrade("0.20.0"));
     }
 }

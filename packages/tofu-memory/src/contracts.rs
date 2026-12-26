@@ -547,6 +547,8 @@ pub fn validate_memory_id(memory_id: &Value, field: &str) -> Result<String, Cont
     if value.contains('\0')
         || value.contains('/')
         || value.contains('\\')
+        || value.starts_with('.')
+        || value.chars().any(char::is_control)
         || value == "."
         || value == ".."
     {

@@ -174,7 +174,7 @@ pub fn redact_url_credentials(text: &str, marker: &str, keep_username: bool) -> 
         let url_rest = &tail[..tok_end];
         let authority_end = url_rest.find('/').unwrap_or(url_rest.len());
         let authority = &url_rest[..authority_end];
-        if let Some(at_idx) = authority.find('@') {
+        if let Some(at_idx) = authority.rfind('@') {
             if at_idx > 0 {
                 let userinfo = &authority[..at_idx];
                 if keep_username {
@@ -296,13 +296,25 @@ pub fn redact_auth_headers_and_named(text: &str, marker: &str) -> String {
                         j += 1;
                     }
                     if *name == "authorization" || *name == "proxy-authorization" {
-                        for scheme in ["bearer ", "basic "] {
-                            if lower[j..].starts_with(scheme) {
-                                j += scheme.len();
-                                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                                    j += 1;
-                                }
-                                break;
+                        // Advance past ANY single-token auth scheme (Bearer, Basic,
+                        // Token, ApiKey, Digest, AWS4-HMAC-SHA256, etc.) followed
+                        // by horizontal whitespace so non-Bearer credentials are
+                        // redacted too.
+                        let scheme_start = j;
+                        let mut scheme_end = j;
+                        while scheme_end < bytes.len()
+                            && (bytes[scheme_end].is_ascii_alphanumeric()
+                                || matches!(bytes[scheme_end], b'-' | b'_'))
+                        {
+                            scheme_end += 1;
+                        }
+                        if scheme_end > scheme_start
+                            && scheme_end < bytes.len()
+                            && matches!(bytes[scheme_end], b' ' | b'\t')
+                        {
+                            j = scheme_end;
+                            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                                j += 1;
                             }
                         }
                     }
@@ -318,6 +330,10 @@ pub fn redact_auth_headers_and_named(text: &str, marker: &str) -> String {
                     while val_end < bytes.len() {
                         let b = bytes[val_end];
                         if let Some(q) = open_quote {
+                            if b == b'\\' && val_end + 1 < bytes.len() {
+                                val_end += 2;
+                                continue;
+                            }
                             if b == q {
                                 break;
                             }
@@ -366,7 +382,10 @@ pub fn redact_raw_secret_tokens(text: &str, marker: &str) -> String {
         ("xoxr-", 12, true),
         ("xoxs-", 12, true),
         ("AKIA", 16, false),
+        ("ASIA", 16, false),
         ("AIza", 20, false),
+        ("ya29.", 20, false),
+        ("1//0", 20, false),
         ("eyJ", 28, false),
     ];
     let lower = text.to_ascii_lowercase();
@@ -395,7 +414,7 @@ pub fn redact_raw_secret_tokens(text: &str, marker: &str) -> String {
                             && parts[0].len() >= 12
                             && parts[1].len() >= 8
                             && parts[2].len() >= 8
-                    } else if prefix == "AKIA" {
+                    } else if prefix == "AKIA" || prefix == "ASIA" {
                         tail.len() == 16
                             && tail
                                 .bytes()
@@ -499,5 +518,31 @@ mod tests {
         assert!(is_sensitive_key("OPENAI_API_KEY"));
         assert!(is_sensitive_key("clientSecret"));
         assert!(is_sensitive_key("Set-Cookie-Value"));
+    }
+
+    #[test]
+    fn redacts_at_in_password_non_bearer_schemes_escaped_quotes_and_google_aws_tokens() {
+        let url = "https://alice:p@ss@word@proxy.example.com:8080/v1";
+        let redacted_url = redact_url_credentials(url, REDACTED_ANGLE, true);
+        assert_eq!(
+            redacted_url,
+            "https://alice:<redacted>@proxy.example.com:8080/v1"
+        );
+        assert!(!redacted_url.contains("p@ss"));
+
+        let hdrs = "Authorization: Token my_secret_tok_123\nAuthorization: ApiKey key_987654321\n{\"api_key\": \"abc\\\"def_tail\"}";
+        let redacted_hdrs = redact_auth_headers_and_named(hdrs, REDACTED_ANGLE);
+        assert!(!redacted_hdrs.contains("my_secret_tok_123"));
+        assert!(!redacted_hdrs.contains("key_987654321"));
+        assert!(!redacted_hdrs.contains("def_tail"));
+        assert!(redacted_hdrs.contains("Authorization: Token <redacted>"));
+        assert!(redacted_hdrs.contains("Authorization: ApiKey <redacted>"));
+        assert!(redacted_hdrs.contains("\"api_key\": \"<redacted>\""));
+
+        let raw = "sts=ASIAIOSFODNN7EXAMPLE oauth=ya29.a0AfH6SMC_1234567890abcdef ref=1//0g_abcdefghijklmnopqrstuvwxyz";
+        let redacted_raw = redact_raw_secret_tokens(raw, REDACTED_ANGLE);
+        assert!(!redacted_raw.contains("ASIAIOSFODNN7EXAMPLE"));
+        assert!(!redacted_raw.contains("ya29.a0AfH6SMC"));
+        assert!(!redacted_raw.contains("1//0g_abcdef"));
     }
 }

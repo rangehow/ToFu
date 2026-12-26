@@ -406,6 +406,9 @@ pub fn build_discovered_provider_bundle(
     let mut reconcile_doc = bundle.clone();
     if let Some(dobj) = reconcile_doc.as_object_mut() {
         dobj.insert("models".into(), Value::Array(official_directory.to_vec()));
+        if let Some(pa) = bundle.get("provider_access").cloned() {
+            dobj.insert("provider_accesses".into(), Value::Array(vec![pa]));
+        }
     }
     reconcile_catalog_identities(&mut reconcile_doc, Some(&access_id))?;
 
@@ -1076,6 +1079,19 @@ pub fn preserve_user_configuration(document: &Value, provider_id: &str, bundle: 
                 .collect()
         })
         .unwrap_or_default();
+    let available_offerings: BTreeSet<String> = pobj
+        .get("offerings")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| {
+                    r.get("offering_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     if had_confirmed {
         if let Some(creds) = pobj.get_mut("credentials").and_then(Value::as_array_mut) {
             for cred in creds.iter_mut() {
@@ -1099,6 +1115,16 @@ pub fn preserve_user_configuration(document: &Value, provider_id: &str, bundle: 
                             })
                             .unwrap_or_default();
                         auth.insert("connection_ids".into(), Value::Array(filtered));
+                        if let Some(old_oids) = auth.get("offering_ids").and_then(Value::as_array) {
+                            let filtered_oids: Vec<Value> = old_oids
+                                .iter()
+                                .filter(|v| {
+                                    v.as_str().is_some_and(|s| available_offerings.contains(s))
+                                })
+                                .cloned()
+                                .collect();
+                            auth.insert("offering_ids".into(), Value::Array(filtered_oids));
+                        }
                         cobj.insert("authorization".into(), Value::Object(auth));
                     }
                 }

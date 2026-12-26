@@ -308,17 +308,61 @@ pub fn py_json_dumps(value: &Value, sort_keys: bool, compact: bool) -> String {
     tofu_contracts::py_compat::py_json_dumps(value, sort_keys, false, compact)
 }
 
-/// One-line JSON object whose inner values escape `{` and `}` as `\u007b`/`\u007d`.
+fn escape_braces_in_json_strings(raw_json: &str) -> String {
+    let mut out = String::with_capacity(raw_json.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in raw_json.chars() {
+        if in_string {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                out.push(ch);
+                escaped = true;
+            } else if ch == '"' {
+                out.push(ch);
+                in_string = false;
+            } else if ch == '{' {
+                out.push_str("\\u007b");
+            } else if ch == '}' {
+                out.push_str("\\u007d");
+            } else {
+                out.push(ch);
+            }
+        } else {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// One-line JSON object escaping `{` and `}` ONLY inside string literals so
+/// nested JSON objects stay valid JSON while line-oriented parsers stay safe.
 pub fn json_object_line(value: &Map<String, Value>) -> String {
     let mut parts = Vec::with_capacity(value.len());
     for (key, item) in value {
-        let key_json = serde_json::to_string(key).expect("key json");
-        let item_json = py_json_dumps(item, false, false)
-            .replace('{', "\\u007b")
-            .replace('}', "\\u007d");
+        let key_json = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_owned());
+        let item_json = escape_braces_in_json_strings(&py_json_dumps(item, false, false));
         parts.push(format!("{key_json}: {item_json}"));
     }
     format!("{{{}}}", parts.join(", "))
+}
+
+fn format_frontmatter_scalar(raw: &str) -> String {
+    let needs_quote = raw.contains('\n')
+        || raw.contains('\r')
+        || raw.starts_with([' ', '\t', '-', '[', '{', '"', '\''])
+        || raw.ends_with([' ', '\t'])
+        || raw == "---";
+    if needs_quote {
+        serde_json::to_string(raw).unwrap_or_else(|_| "\"\"".to_owned())
+    } else {
+        raw.to_owned()
+    }
 }
 
 /// Build YAML-like frontmatter string from an ordered metadata map.
@@ -334,11 +378,22 @@ pub fn build_frontmatter(meta: &Map<String, Value>) -> String {
                 lines.push(format!("{key}: {}", json_object_line(obj)));
             }
             Value::Array(arr) => {
-                let inner: Vec<String> = arr.iter().map(value_to_py_str).collect();
+                let inner: Vec<String> = arr
+                    .iter()
+                    .map(|item| {
+                        let s = value_to_py_str(item);
+                        if s.contains([',', '[', ']', '\n', '\r']) {
+                            serde_json::to_string(&s).unwrap_or_else(|_| "\"\"".to_owned())
+                        } else {
+                            s
+                        }
+                    })
+                    .collect();
                 lines.push(format!("{key}: [{}]", inner.join(", ")));
             }
             other => {
-                lines.push(format!("{key}: {}", value_to_py_str(other)));
+                let rendered = value_to_py_str(other);
+                lines.push(format!("{key}: {}", format_frontmatter_scalar(&rendered)));
             }
         }
     }

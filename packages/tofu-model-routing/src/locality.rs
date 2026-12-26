@@ -84,13 +84,16 @@ pub fn is_local_inference(
     base_url: &str,
     local_cidrs: &[String],
 ) -> bool {
-    if protocol == "local" || credential_kind == "local_identity" || brand == "local" {
+    if matches!(protocol, "local" | "local_serve")
+        || credential_kind == "local_identity"
+        || brand == "local"
+    {
         return true;
     }
     if !brand.is_empty() || matches!(credential_kind, "oauth" | "subscription") {
         return false;
     }
-    !base_url.is_empty() && (is_local_endpoint(base_url, local_cidrs) || is_raw_ip_host(base_url))
+    !base_url.is_empty() && is_local_endpoint(base_url, local_cidrs)
 }
 
 #[cfg(test)]
@@ -135,11 +138,33 @@ mod tests {
             &[]
         ));
         assert!(is_local_inference(
+            "local_serve",
+            "api_key",
+            "",
+            "https://example.com",
+            &[]
+        ));
+        assert!(is_local_inference(
+            "openai",
+            "api_key",
+            "",
+            "http://192.168.1.10:8080/v1",
+            &[]
+        ));
+        // Public raw IPs must NOT be treated as local inference unless explicitly in local_cidrs.
+        assert!(!is_local_inference(
             "openai",
             "api_key",
             "",
             "http://33.1.2.3:8080/v1",
             &[]
+        ));
+        assert!(is_local_inference(
+            "openai",
+            "api_key",
+            "",
+            "http://33.1.2.3:8080/v1",
+            &["33.1.2.0/24".to_owned()]
         ));
         assert!(!is_local_inference(
             "openai",

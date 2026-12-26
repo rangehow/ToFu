@@ -428,7 +428,8 @@ pub fn settle_cold_resume_meta(
     if next_group_id > meta.saved_l0_start_group {
         meta.saved_l0_start_group = next_group_id;
     }
-    freeze_tombstones_before(meta, remaining, meta.saved_l0_start_group);
+    let unsealed_remaining = groups_after(remaining, meta.projected_sealed_seq);
+    freeze_tombstones_before(meta, unsealed_remaining, meta.saved_l0_start_group);
 }
 
 /// Reconciles every write-time watermark after one committed append or seal.
@@ -486,7 +487,8 @@ pub fn reconcile_watermarks_on_commit(
                 .iter()
                 .filter(|span| {
                     span.raw_token_cost > span.l1_token_cost
-                        && !meta.forced_stub_seqs.contains(&span.seq_no)
+                        && resolve_span_render_mode(meta, last_group.group_id, span.seq_no)
+                            == SpanRenderMode::L0Verbatim
                 })
                 .collect();
             candidates.sort_by_key(|span| {
@@ -643,7 +645,8 @@ pub fn reconcile_watermarks_on_commit(
                     if compiled_tokens <= b_hist {
                         break;
                     }
-                    if !meta.forced_stub_seqs.contains(&span.seq_no)
+                    if resolve_span_render_mode(meta, last_group.group_id, span.seq_no)
+                        == SpanRenderMode::L0Verbatim
                         && span.raw_token_cost > span.l1_token_cost
                     {
                         meta.forced_stub_seqs.insert(span.seq_no);

@@ -462,7 +462,7 @@ pub fn codex_read_file_login(
     let mut resolved_root: Option<PathBuf> = None;
     let config_path = root.join("config.toml");
     let mut settings = Map::new();
-    if config_path.exists() {
+    if config_path.symlink_metadata().is_ok() {
         let target =
             match resolve_target(&root, "config.toml", command_verified, &mut resolved_root) {
                 Ok(p) => p,
@@ -944,6 +944,9 @@ pub fn codex_shared_validate_reference(reference: &Value, local_owner_id: Option
     let Some(resolved_owner) = local_owner_id else {
         return json!({"ok": false, "issue": "owner_unavailable"});
     };
+    if owner != resolved_owner {
+        return json!({"ok": false, "issue": "owner_mismatch"});
+    }
     let Some(account) = obj
         .get("account_id")
         .and_then(Value::as_str)
@@ -1396,6 +1399,12 @@ mod tests {
         );
         assert_eq!(valid_desk["ok"], true);
         assert_eq!(valid_desk["agent_id"], "ag-1");
+        let mismatch = codex_shared_validate_reference(
+            &json!({"owner_user_id": 2, "account_id": "a1", "kind": "local"}),
+            Some(1),
+        );
+        assert_eq!(mismatch["ok"], false);
+        assert_eq!(mismatch["issue"], "owner_mismatch");
 
         // Native source validation rejects cross-owner/cross-tenant bindings.
         let cross_tenant = validate_native_codex_source(

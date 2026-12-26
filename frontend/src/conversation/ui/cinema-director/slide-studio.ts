@@ -631,7 +631,10 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
       const rawSrc = modal.querySelector<HTMLInputElement>("[data-studio-img-src]")?.value.trim()
         || String(sel?.image?.src || "").trim();
       if (!rawSrc) return;
-      const assetUrl = /^(?:https?:|blob:|\/|data:)/i.test(rawSrc)
+      if (/^(?:javascript:|vbscript:|data:(?!image\/(?:png|jpe?g|webp|gif|avif|bmp);base64,)|\/\/)/i.test(rawSrc)) {
+        return;
+      }
+      const assetUrl = /^(?:https?:|blob:|\/(?!\/)|data:image\/(?:png|jpe?g|webp|gif|avif|bmp);base64,)/i.test(rawSrc)
         ? rawSrc
         : api.cinemaFileUrl(convId, rawSrc);
       const handoff = {

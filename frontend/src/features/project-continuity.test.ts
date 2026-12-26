@@ -130,3 +130,36 @@ it('pins every page before enabling Stop and refuses an incomplete target set', 
   expect(button(partial, 'Stop project').disabled).toBe(true);
   expect(partial.textContent).toContain('requires a complete target set');
 });
+
+it('clears pending command on 4xx/pre-transport error, isolates projects, and offers Discard for uncertain writes', async () => {
+  const { createProjectScopeChanges } = await import('./project-scope-changes');
+  const err409 = Object.assign(new Error('revision mismatch'), { status: 409 });
+  const ports = {
+    list: vi.fn(async () => []),
+    apply: vi.fn()
+      .mockRejectedValueOnce(err409)
+      .mockRejectedValueOnce(new Error('network drop')),
+    retry: vi.fn(),
+  };
+  const rootA = createProjectScopeChanges(ports, dispatch(), scope()); await settle();
+  value(rootA, 'scopeSource', 'human'); check(rootA, 'scopeTarget'); check(rootA, 'scopeConsent');
+  // 409 rejection must clear pending immediately (never brick the form)
+  button(rootA, 'Revoke selected').click(); await settle();
+  expect(rootA.textContent).not.toContain('Retry the exact');
+  expect(rootA.querySelector<HTMLInputElement>('[name="scopeNote"]')!.disabled).toBe(false);
+
+  // Uncertain network drop retains command ONLY for /p, NOT /other
+  button(rootA, 'Revoke selected').click(); await settle();
+  expect(rootA.textContent).toContain('Retry the exact');
+  expect(rootA.textContent).toContain('Discard');
+  const otherBinding = { ...binding, projectPath: '/other' };
+  const otherScope = { path: '/other', conversationId: 'coord', binding: otherBinding, valid: () => true, readBinding: vi.fn(async () => otherBinding) };
+  const rootB = createProjectScopeChanges(ports, dispatch(), otherScope); await settle();
+  expect(rootB.textContent).not.toContain('Retry the exact');
+  expect(rootB.querySelector<HTMLInputElement>('[name="scopeNote"]')!.disabled).toBe(false);
+
+  // Discard clears uncertain write cleanly
+  button(rootA, 'Discard').click();
+  expect(rootA.textContent).not.toContain('Retry the exact');
+  expect(rootA.querySelector<HTMLInputElement>('[name="scopeNote"]')!.disabled).toBe(false);
+});

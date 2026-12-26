@@ -33,31 +33,46 @@ function preprocessCjkEmphasis(text: string): string {
 }
 
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function choosePlaceholderDelimiters(text: string): { start: string; end: string } {
+  if (!text.includes('\x02') && !text.includes('\x03')) {
+    return { start: '\x02', end: '\x03' };
+  }
+  let suffix = 0;
+  for (;;) {
+    const start = `\uE000TFM${suffix}S`;
+    const end = `E${suffix}\uE001`;
+    if (!text.includes(start) && !text.includes(end)) {
+      return { start, end };
+    }
+    suffix += 1;
+  }
+}
+
 export function prepareMarkdownSource(text: string, escapeRawHtml: boolean) {
+  const { start: phStart, end: phEnd } = choosePlaceholderDelimiters(text);
   const codeStore: string[] = [];
-  let p = extractFencedBlocks(text, codeStore);
+  let p = extractFencedBlocks(text, codeStore, phStart, phEnd);
   const mathStore: MarkdownMathFragment[] = [];
   /* NOTE: Backtick spans are intentionally NOT inspected for "LaTeX-looking"
    * content.  In Markdown a backtick span is always code — full stop.  Code
-   * is extracted to \x02CODE\x03 placeholders HERE, before any $…$ / \(…\) /
+   * is extracted to placeholders HERE, before any $…$ / \(…\) /
    * $$…$$ / \[…\] math detection runs below, so a `$` (or `\d`, `_foo`, `^{`)
-   * inside backticks can never be mis-parsed as math.  An earlier override
-   * reached into backticks to re-route "math-shaped" spans to KaTeX; it
-   * corrupted ordinary code/regex (e.g. `r'\d+ : \d+'`, `_RG_MATCH_LINE`)
-   * into garbled subscripts and was removed.  Models that want typeset math
-   * must emit $…$ / \(…\), not backticks.
-   * See frontend/src. */
+   * inside backticks can never be mis-parsed as math. */
   p = p.replace(/(`[^`\n]+`)/g, (m) => {
     codeStore.push(m);
-    return "\x02CODE" + (codeStore.length - 1) + "\x03";
+    return phStart + "CODE" + (codeStore.length - 1) + phEnd;
   });
   p = p.replace(/\$\$([\s\S]*?)\$\$/g, (_, t) => {
     mathStore.push({ tex: t.trim(), display: true });
-    return "\x02MATH" + (mathStore.length - 1) + "\x03";
+    return phStart + "MATH" + (mathStore.length - 1) + phEnd;
   });
   p = p.replace(/\\\[([\s\S]*?)\\\]/g, (_, t) => {
     mathStore.push({ tex: t.trim(), display: true });
-    return "\x02MATH" + (mathStore.length - 1) + "\x03";
+    return phStart + "MATH" + (mathStore.length - 1) + phEnd;
   });
   // No lookbehind (Safari <16.4 compat) — safe because $$ blocks
   //   are already extracted above, so no $$ sequences remain.
@@ -66,16 +81,16 @@ export function prepareMarkdownSource(text: string, escapeRawHtml: boolean) {
   //   destroying table structure.  For | in math, use \vert or \mid.
   p = p.replace(/\$(?!\$)((?:[^$\\\n|]|\\.)+?)\$(?!\$)/g, (_, t) => {
     mathStore.push({ tex: t.trim(), display: false });
-    return "\x02MATH" + (mathStore.length - 1) + "\x03";
+    return phStart + "MATH" + (mathStore.length - 1) + phEnd;
   });
   p = p.replace(/\\\((.*?)\\\)/g, (_, t) => {
     mathStore.push({ tex: t.trim(), display: false });
-    return "\x02MATH" + (mathStore.length - 1) + "\x03";
+    return phStart + "MATH" + (mathStore.length - 1) + phEnd;
   });
   /* Human-authored input is plain text, not HTML: escape every '<' so marked
    * can no longer treat '<tag>' sequences as raw inline HTML (they would be
    * swallowed — DOMPurify strips unknown tags — or worse, render as markup).
-   * Runs while code spans/fences and math are still \x02 placeholders, so
+   * Runs while code spans/fences and math are still placeholders, so
    * code content keeps its literal '<' (marked escapes it once inside <code>).
    * Only '<' is escaped: a bare '>' is harmless text in HTML, and escaping it
    * would kill the '> quote' blockquote syntax. Pre-typed '&lt;' entities
@@ -87,33 +102,28 @@ export function prepareMarkdownSource(text: string, escapeRawHtml: boolean) {
    * adjacent CJK punctuation so marked's stock flanking rules detect emphasis.
    * Runs while code/math are still placeholders → code blocks are untouched. */
   p = preprocessCjkEmphasis(p);
+
+  /* FIX: Normalize missing spaces in Markdown structural markers.
+   * CommonMark requires a space after #/##/### and after list markers (- * +).
+   * Runs BEFORE code blocks are restored so C/Rust/Bash/CLI code (`#include`,
+   * `#!/bin/bash`, `#[derive]`, `*ptr`, `-Wall`, `0.5`) is never mutated.
+   * Ordered-list regex excludes following digits so prose decimals like `0.5`
+   * stay intact. */
+  p = p.replace(/^(\s{0,3}#{1,6})([^\s#])/gm, '$1 $2');
+  p = p.replace(/^(\s*[-*+])([^\s\-*+\d])/gm, '$1 $2');
+  p = p.replace(/^(\s*\d+\.)([^\s\d])/gm, '$1 $2');
+
+  /* FIX: Repair Markdown table rows with extra unescaped pipes while fenced
+   * and inline code remain protected as placeholders so pipes inside code
+   * blocks never have `&#124;` injected. */
+  p = repairTablePipes(p);
+
   if (codeStore.length > 0) {
-    // eslint-disable-next-line no-control-regex
-    p = p.replace(/\x02CODE(\d+)\x03/g, (match, index: string) => {
+    const codePlaceholderRe = new RegExp(`${escapeRegExp(phStart)}CODE(\\d+)${escapeRegExp(phEnd)}`, 'g');
+    p = p.replace(codePlaceholderRe, (match, index: string) => {
       const idx = Number(index);
       return idx >= 0 && idx < codeStore.length ? upgradeFenceIfNeeded(codeStore[idx]) : match;
     });
   }
-
-  /* FIX: Normalize missing spaces in Markdown structural markers.
-   * CommonMark requires a space after #/##/### and after list markers (- * +).
-   * LLMs (especially with CJK output) often omit the space:
-   *   "###标题"  → should be "### 标题"
-   *   "-项目一"  → should be "- 项目一"
-   * Without the space, marked.js treats them as plain text.
-   * Only applied to line-start patterns to avoid false positives in mid-line text. */
-  p = p.replace(/^(\s{0,3}#{1,6})([^\s#])/gm, '$1 $2');
-  p = p.replace(/^(\s*[-*+])([^\s\-*+\d])/gm, '$1 $2');
-  p = p.replace(/^(\s*\d+\.)([^\s])/gm, '$1 $2');
-
-  /* FIX: Repair Markdown table rows with extra unescaped pipes.
-   * LLMs sometimes generate cell content like "82|181" where the pipe is
-   * literal, not a column separator.  marked.js interprets it as an extra
-   * column, causing misaligned ("串列") rendering.
-   *
-   * Strategy: detect the separator row (| --- | --- |) to learn the expected
-   * column count, then for data rows with too many pipes, merge the excess
-   * cells back together using the escaped pipe "&#124;".  */
-  p = repairTablePipes(p);
-  return { source: p, math: mathStore };
+  return { source: p, math: mathStore, mathTokenStart: phStart, mathTokenEnd: phEnd };
 }

@@ -11,14 +11,33 @@ import { markSurface } from './surfaces/provenance';
 export const CONNECTIVITY_HOST_ID = 'tofu-connectivity-host';
 export const AUTH_EXPIRED_BANNER_ID = 'auth-expired-banner';
 
+function promoteConnectivityTopLayer(doc: Document, host: HTMLElement): void {
+  host.setAttribute('popover', 'manual');
+  const popoverEl = host as HTMLElement & {
+    showPopover?: () => void;
+    hidePopover?: () => void;
+  };
+  if (typeof popoverEl.showPopover !== 'function') return;
+  try {
+    if (doc.querySelector('dialog[open]') && typeof popoverEl.hidePopover === 'function') {
+      try { popoverEl.hidePopover(); } catch { /* not open yet */ }
+    }
+    popoverEl.showPopover();
+  } catch {
+    // Already open or unsupported in headless test DOM.
+  }
+}
+
 export function ensureConnectivityHost(doc: Document): HTMLElement {
   let host = doc.getElementById(CONNECTIVITY_HOST_ID);
-  if (host) return host;
-  host = doc.createElement('div');
-  host.id = CONNECTIVITY_HOST_ID;
-  host.className = 'tofu-connectivity-host';
-  markSurface(host, 'connectivity-status', 'frontend/src/connectivity-banner-host.ts');
-  doc.body.prepend(host);
+  if (!host) {
+    host = doc.createElement('div');
+    host.id = CONNECTIVITY_HOST_ID;
+    host.className = 'tofu-connectivity-host';
+    markSurface(host, 'connectivity-status', 'frontend/src/connectivity-banner-host.ts');
+    doc.body.prepend(host);
+  }
+  promoteConnectivityTopLayer(doc, host);
   return host;
 }
 

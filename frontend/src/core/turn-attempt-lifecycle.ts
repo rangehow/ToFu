@@ -22,7 +22,7 @@ interface TurnAttemptLifecycleOptions {
 }
 
 export function createTurnAttemptLifecycle(store: TurnStore, options: TurnAttemptLifecycleOptions) {
-  const callbacks = new Map<string, AttemptConnection>();
+  const callbacks = new Map<string, Set<AttemptConnection>>();
   const automaticConnections = new Map<string, AttemptConnection>();
   const observedLiveAttempts = new Map<string, string>();
   let disposed = false;
@@ -43,8 +43,10 @@ export function createTurnAttemptLifecycle(store: TurnStore, options: TurnAttemp
         entry.connection.close();
       }
     };
-    for (const [id, entry] of callbacks) retireMissing(id, entry);
-    for (const [id, entry] of automaticConnections) retireMissing(id, entry);
+    for (const [id, entries] of [...callbacks.entries()]) {
+      for (const entry of [...entries]) retireMissing(id, entry);
+    }
+    for (const [id, entry] of [...automaticConnections.entries()]) retireMissing(id, entry);
     for (const [attemptId, turnId] of observedLiveAttempts) {
       if (state.turnsById[turnId]?.currentAttemptId !== attemptId) observedLiveAttempts.delete(attemptId);
     }
@@ -58,14 +60,25 @@ export function createTurnAttemptLifecycle(store: TurnStore, options: TurnAttemp
       close() {
         if (closed) return;
         closed = true;
-        if (callbacks.get(attemptId) === entry) callbacks.delete(attemptId);
+        const set = callbacks.get(attemptId);
+        if (set) {
+          set.delete(entry);
+          if (set.size === 0) callbacks.delete(attemptId);
+        }
         if (automaticConnections.get(attemptId) === entry) automaticConnections.delete(attemptId);
         entry.hooks = undefined;
       },
       get cursor() { return options.coordinator.cursor; },
     };
     const entry: AttemptConnection = { turnId: findTurnId(store.getState(), attemptId), hooks, connection };
-    if (attemptId) callbacks.set(attemptId, entry);
+    if (attemptId) {
+      let set = callbacks.get(attemptId);
+      if (!set) {
+        set = new Set();
+        callbacks.set(attemptId, set);
+      }
+      set.add(entry);
+    }
     return entry;
   };
   const resume = (): void => { void options.coordinator.resume().catch(options.onProtocolError); };
@@ -87,13 +100,25 @@ export function createTurnAttemptLifecycle(store: TurnStore, options: TurnAttemp
       return entry.connection;
     },
     deliverTerminal(event: TurnEvent): void {
-      const entry = callbacks.get(event.attemptId);
-      const hooks = entry?.hooks;
+      const entries = [...(callbacks.get(event.attemptId) ?? [])];
+      const hooksList: Array<TurnConnectionHooks | undefined> = entries.map(entry => entry.hooks);
       // Consume before invoking required user code. Throwing or registering a
-      // replacement must not retain this callback or erase the replacement.
-      entry?.connection.close();
+      // replacement must not retain these callbacks or erase the replacement.
+      for (const entry of entries) entry.connection.close();
       automaticConnections.get(event.attemptId)?.connection.close();
-      hooks?.onTerminal?.(event);
+      let firstError: unknown = null;
+      let hasError = false;
+      for (const hooks of hooksList) {
+        try {
+          hooks?.onTerminal?.(event);
+        } catch (error) {
+          if (!hasError) {
+            firstError = error;
+            hasError = true;
+          }
+        }
+      }
+      if (hasError) throw firstError;
     },
     observe(state: TurnState, settled: (turn: NonNullable<TurnState['turnsById'][string]>) => void): void {
       if (disposed || state !== store.getState()) return;
@@ -112,8 +137,10 @@ export function createTurnAttemptLifecycle(store: TurnStore, options: TurnAttemp
       if (disposed) return;
       disposed = true;
       unsubscribe();
-      for (const entry of callbacks.values()) entry.connection.close();
-      for (const entry of automaticConnections.values()) entry.connection.close();
+      for (const entries of [...callbacks.values()]) {
+        for (const entry of [...entries]) entry.connection.close();
+      }
+      for (const entry of [...automaticConnections.values()]) entry.connection.close();
       callbacks.clear();
       automaticConnections.clear();
       observedLiveAttempts.clear();

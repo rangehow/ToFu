@@ -471,18 +471,82 @@ export async function setLanguage(language: string): Promise<void> {
   }));
 }
 
+const ALLOWED_I18N_INLINE_TAGS = new Set([
+  'STRONG', 'B', 'EM', 'I', 'CODE', 'KBD', 'BR', 'SPAN', 'SMALL', 'SUB', 'SUP', 'A',
+]);
+const DROPPED_I18N_SUBTREE_TAGS = new Set([
+  'SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED', 'SVG', 'MATH', 'TEMPLATE', 'NOSCRIPT',
+]);
+
+function safeI18nHref(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return parsed.href;
+  } catch { /* reject invalid or disallowed scheme */ }
+  return null;
+}
+
+function cloneSafeI18nNodes(source: Node, target: Node, doc: Document): void {
+  for (const child of Array.from(source.childNodes)) {
+    if (child.nodeType === 3) {
+      target.appendChild(doc.createTextNode(child.textContent ?? ''));
+      continue;
+    }
+    if (child.nodeType !== 1) continue;
+    const el = child as Element;
+    const tag = el.tagName.toUpperCase();
+    if (DROPPED_I18N_SUBTREE_TAGS.has(tag)) continue;
+    if (!ALLOWED_I18N_INLINE_TAGS.has(tag)) {
+      cloneSafeI18nNodes(el, target, doc);
+      continue;
+    }
+    const clean = doc.createElement(tag.toLowerCase());
+    const className = el.getAttribute('class')?.trim();
+    if (className && /^[a-zA-Z0-9 _-]+$/.test(className)) {
+      clean.setAttribute('class', className);
+    }
+    if (tag === 'A') {
+      const href = safeI18nHref(el.getAttribute('href') ?? '');
+      if (href) {
+        clean.setAttribute('href', href);
+        if (el.getAttribute('target') === '_blank') {
+          clean.setAttribute('target', '_blank');
+          clean.setAttribute('rel', 'noopener noreferrer');
+        }
+      }
+    }
+    if (tag !== 'BR') {
+      cloneSafeI18nNodes(el, clean, doc);
+    }
+    target.appendChild(clean);
+  }
+}
+
+function renderSafeI18nHtml(element: HTMLElement, rawHtml: string): void {
+  const doc = element.ownerDocument;
+  const tpl = doc.createElement('template');
+  tpl.innerHTML = rawHtml;
+  const frag = doc.createDocumentFragment();
+  cloneSafeI18nNodes(tpl.content, frag, doc);
+  element.replaceChildren(frag);
+}
+
 export function _applyI18n(root: ParentNode = document): void {
   root.querySelectorAll<HTMLElement>('[data-i18n]').forEach((element) => {
     const key = element.dataset.i18n;
+    const resolved = key ? lookupMessage(key) !== undefined : false;
     if (key) element.textContent = translateMessage(key);
-    if (element.hasAttribute('data-i18n-once')) {
+    if (resolved && element.hasAttribute('data-i18n-once')) {
       element.removeAttribute('data-i18n');
       element.removeAttribute('data-i18n-once');
     }
   });
   root.querySelectorAll<HTMLElement>('[data-i18n-html]').forEach((element) => {
     const key = element.dataset.i18nHtml;
-    if (key) element.innerHTML = translateMessage(key);
+    if (key) renderSafeI18nHtml(element, translateMessage(key));
   });
   root.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-i18n-placeholder]')
     .forEach((element) => {
@@ -515,11 +579,18 @@ const renderedLanguageSelects = new WeakMap<HTMLSelectElement, UiLanguage>();
 function renderLanguageSelect(select: HTMLSelectElement): void {
   if (renderedLanguageSelects.get(select) !== _i18nLang) {
     const active = descriptors.get(_i18nLang)!;
-    const names = new Intl.DisplayNames([active.tag], { type: 'language', fallback: 'none' });
+    let names: Intl.DisplayNames | null = null;
+    if (typeof Intl !== 'undefined' && typeof Intl.DisplayNames === 'function') {
+      try {
+        names = new Intl.DisplayNames([active.tag], { type: 'language', fallback: 'none' });
+      } catch {
+        names = null;
+      }
+    }
     select.replaceChildren(...UI_LANGUAGES.map((language) => {
       const option = select.ownerDocument.createElement('option');
       option.value = language.code;
-      const localized = language.code === active.code ? undefined : names.of(language.code);
+      const localized = language.code === active.code ? undefined : names?.of(language.code);
       option.textContent = localized && localized !== language.name
         ? `${language.name} — ${capitalizeLabel(localized, active.tag)}`
         : language.name;

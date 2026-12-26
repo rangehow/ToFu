@@ -23,7 +23,7 @@
   .paper-body{position:relative;flex-direction:row;padding-bottom:var(--paper-switch-h)}
   /* Both panes overlay the same area. !important clears stale widths left by
    * a desktop divider drag before a viewport/orientation transition. */
-  .paper-left,.paper-right{position:absolute!important;inset:0;width:auto!important;max-width:none!important;min-width:0!important;flex:none!important;border:none!important}
+  .paper-left,.paper-right{position:absolute!important;top:0;left:0;right:0;bottom:var(--paper-switch-h);width:auto!important;max-width:none!important;min-width:0!important;flex:none!important;border:none!important}
   .paper-body[data-paper-view="pdf"] .paper-left{display:flex;z-index:2}
   .paper-body[data-paper-view="pdf"] .paper-right{display:none}
   .paper-body[data-paper-view="reader"] .paper-right{display:flex;z-index:2}

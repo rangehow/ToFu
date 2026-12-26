@@ -7,6 +7,8 @@
  * fire in the same turn) into one microtask pass per subscriber.
  */
 
+import { isDocumentEffectivelyHidden } from './native-bridge';
+
 export type PageWakeReason = 'visible' | 'hidden' | 'online';
 
 export interface PageWakeEvent {
@@ -66,9 +68,7 @@ export function createPageWakeCoordinator(
 
   const isVisible = (): boolean => {
     if (!doc) return true;
-    if (doc.visibilityState === 'visible') return true;
-    if (doc.visibilityState === 'hidden') return false;
-    return !doc.hidden;
+    return !isDocumentEffectivelyHidden(doc);
   };
 
   const isOnline = (): boolean => (nav?.onLine !== false);

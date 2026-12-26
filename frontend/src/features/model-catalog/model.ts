@@ -27,8 +27,7 @@ function unique(values: readonly string[]): string[] {
 }
 
 function priceAmount(value: unknown): number | null {
-  const number = typeof value === 'number' ? value : Number(value);
-  return Number.isFinite(number) && number >= 0 ? number : null;
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
 /**

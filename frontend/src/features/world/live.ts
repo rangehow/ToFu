@@ -42,6 +42,7 @@ import type { RouterProjectSummary } from '../../api/router.generated';
 import type { BackgroundActivitySnapshot } from '../../background-activity-presentation';
 import { CONVERSATION_DOM_WINDOW_BATCH_TURNS } from '../../conversation/ui/surface-windowing';
 import { CONVERSATION_CATALOG_REFRESH_DELAY_MS } from '../../conversation/application/conversation-catalog-revision-gate';
+import { isDocumentEffectivelyHidden } from '../../core/native-bridge';
 import { getSharedPageWakeCoordinator } from '../../core/page-wake-coordinator';
 import { openQuestions, type OpenQuestion } from './attention';
 import { changedFacts, createFactStore, factsReplaceHints, type Fact, type FactFrame, type FactsView } from './facts';
@@ -1287,7 +1288,7 @@ export function createWorldLive(initialOnChange: () => void, push: PushPort | nu
           route(frame.convId);
           schedulePayrollHint();
           scheduleActivityHint();
-          if (conversationsLoaded && (parked || !document.hidden)) scheduleConversationsHint();
+          if (conversationsLoaded && (parked || !isDocumentEffectivelyHidden(document))) scheduleConversationsHint();
         }
       }));
       releases.push(push.subscribe('project', frame => {
@@ -1300,11 +1301,15 @@ export function createWorldLive(initialOnChange: () => void, push: PushPort | nu
         }
         const source: SourceName | null = frame?.kind === 'coordinator_report' ? 'reports'
           : frame?.kind === 'coordinator_progress' ? 'progress' : null;
-        const team = source && typeof frame.projectKey === 'string'
-          ? state.teams.find(each => trimPath(each.key) === trimPath(frame.projectKey as string)) : null;
+        const team = !source ? null
+          : typeof frame.projectKey === 'string'
+            ? state.teams.find(each => trimPath(each.key) === trimPath(frame.projectKey as string))
+            : typeof frame.conversationId === 'string'
+              ? state.teams.find(each => each.leadId === frame.conversationId)
+              : null;
         if (!team || !source) return;
         if (parked) { markSourceDirty(team, source); return; }
-        if (document.hidden) { missed = true; return; }
+        if (isDocumentEffectivelyHidden(document)) { missed = true; return; }
         refresh(team, source);
       }));
       releases.push(push.subscribe('office', frame => {

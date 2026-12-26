@@ -400,4 +400,54 @@ describe('attention-center surface', () => {
     store.dispose();
     host.remove();
   });
+
+  it('renders Leads tab cleanly without crashing when lead.projectPath is null or empty', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const base = buildFixtureSnapshot();
+    const snapshotWithNullPath: AttentionSnapshot = {
+      ...base,
+      items: [],
+      operations: {
+        leads: [
+          {
+            conversationId: 'global-router-1',
+            title: 'Global Router',
+            role: 'global_router',
+            projectPath: null as unknown as string,
+            phase: 'idle_clean',
+            phaseReason: '',
+            queueDepth: 0,
+            queueBreakdown: [],
+            openQuestions: 0,
+            inboxUnreadCount: 0,
+            activeWorkers: 0,
+            failedWorkers: 0,
+            dirtyCheckout: false,
+            integrationAhead: 0,
+            availableActions: [],
+          },
+        ],
+        workerFailures: [],
+        queueBacklogs: [],
+      },
+    };
+    const store = createAttentionStore({
+      read: vi.fn(async () => snapshotWithNullPath),
+      act: vi.fn(async () => ({ ok: true })),
+      resolvePush: () => null,
+      wakeCoordinator: null,
+    });
+    const ctrl = mountAttentionCenter(host, {
+      store,
+      variant: 'embedded',
+      translate: (key) => key,
+    });
+    await vi.waitFor(() => expect(host.querySelector('[data-attention-tab="leads"]')).not.toBeNull());
+    host.querySelector<HTMLButtonElement>('[data-attention-tab="leads"]')!.click();
+    expect(host.querySelector('[data-lead-id="global-router-1"]')).not.toBeNull();
+    ctrl.dispose();
+    store.dispose();
+    host.remove();
+  });
 });

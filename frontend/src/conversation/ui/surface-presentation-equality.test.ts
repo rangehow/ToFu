@@ -143,6 +143,11 @@ it('tracks turn settlement, guidance resume options, swarm siblings and same-rou
     markdown: 'hi', displayMarkdown: 'hi', displayMode: 'original',
     terminal: true, deliverable: false, resumable: false,
   } as unknown as TextBlockViewModel;
+  const narrationBlock = {
+    kind: 'text', blockId: 'text:narration:0', identitySource: 'contract', source: {},
+    markdown: 'thinking aloud', displayMarkdown: 'thinking aloud', displayMode: 'original',
+    terminal: false, deliverable: false, resumable: false,
+  } as unknown as TextBlockViewModel;
 
   const runningTurn = makeTurn('running', [execBlock.round!, guidanceBlock.round!, swarmBlock.round!]);
   const settledTurn = makeTurn('interrupted', [execBlock.round!, guidanceBlock.round!, swarmBlock.round!], [
@@ -154,10 +159,13 @@ it('tracks turn settlement, guidance resume options, swarm siblings and same-rou
   const settledCtx = createBlockTurnContext(settledTurn);
   const withdrawnCtx = createBlockTurnContext(withdrawnTurn);
 
-  // Settlement changes context for tool and program blocks, not text blocks.
+  // Settlement changes context for tool, program, and streaming terminal text
+  // blocks (so hljs/KaTeX upgrade runs even for non-deliverable settled prose),
+  // while leaving already-completed pre-tool narration blocks untouched.
   expect(runningCtx(execBlock)).not.toBe(settledCtx(execBlock));
   expect(runningCtx(programBlock)).not.toBe(settledCtx(programBlock));
-  expect(runningCtx(textBlock)).toBe(settledCtx(textBlock));
+  expect(runningCtx(textBlock)).not.toBe(settledCtx(textBlock));
+  expect(runningCtx(narrationBlock)).toBe(settledCtx(narrationBlock));
   // Withdrawing answer_guidance invalidates ask_human without invalidating unrelated execBlock.
   expect(settledCtx(guidanceBlock)).not.toBe(withdrawnCtx(guidanceBlock));
   expect(settledCtx(execBlock)).toBe(withdrawnCtx(execBlock));

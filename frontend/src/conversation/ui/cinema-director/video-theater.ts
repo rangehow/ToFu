@@ -46,12 +46,22 @@ export function closeMediaLightbox(doc: Document): void {
   }
 }
 
+function safeTheaterMediaUrl(raw: string | undefined): string {
+  if (!raw) return "";
+  const trimmed = raw.trim();
+  if (/^(?:https?:|blob:)/i.test(trimmed)) return trimmed;
+  if (/^\/(?!\/)/.test(trimmed)) return trimmed;
+  if (/^data:image\/(?:png|jpe?g|webp|gif|avif|bmp);base64,/i.test(trimmed)) return trimmed;
+  return "";
+}
+
 export function openMediaLightbox(opts: LightboxOptions): void {
-  const { doc, src, caption } = opts;
+  const { doc, caption } = opts;
+  const src = safeTheaterMediaUrl(opts.src);
   if (!src) return;
   closeMediaLightbox(doc);
   const isVideo = opts.kind === "video";
-  let vttUrl = opts.vttUrl || "";
+  let vttUrl = safeTheaterMediaUrl(opts.vttUrl);
   let mediaRev = 1;
   let cues: VideoSubtitleCue[] = [];
   let canRedub = false;

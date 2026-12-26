@@ -307,9 +307,18 @@ export function paperXpDistribute(article: Element, view: XPView): void {
       markdown.push(`### ${labels.connections}`, '');
       endConnections.forEach((item) => {
         const reference = item.paper;
+        let safeAbsUrl = '';
+        if (reference?.abs_url) {
+          try {
+            const parsed = new URL(reference.abs_url);
+            if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+              safeAbsUrl = parsed.href;
+            }
+          } catch { /* fallback to canonical arXiv URL */ }
+        }
         const suffix = reference?.arxiv_id
           ? ` ([${reference.title || reference.arxiv_id}](`
-            + `${reference.abs_url || `https://arxiv.org/abs/${reference.arxiv_id}`}))`
+            + `${safeAbsUrl || `https://arxiv.org/abs/${encodeURIComponent(reference.arxiv_id)}`}))`
           : '';
         markdown.push(`- ${(item.text || '').trim()}${suffix}`);
       });

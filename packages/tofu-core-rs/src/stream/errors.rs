@@ -945,9 +945,12 @@ pub(crate) fn handle_sse_error(error: &Value, ctx: &ErrorContext) -> Stop {
 
 fn classify_sse_error(error: &Value, ctx: &ErrorContext) -> Flow<Raised> {
     // Unwrap Google/Vertex JSON-array error wrappers `[{"error": {...}}]` or `[{...}]`.
+    // Preserve non-object arrays (e.g. `["boom", 2, {"k": 1e-07}]`) intact so
+    // non-dict error lists never drop tail elements.
     let effective = match error {
         Value::Array(arr) => arr
             .first()
+            .filter(|v| v.is_object())
             .map(|first| {
                 first
                     .get("error")
@@ -1136,5 +1139,29 @@ mod tests {
         assert_eq!(param("input.3"), json!("input[3]"));
         assert_eq!(param("input"), json!("input"));
         assert_eq!(param("input[1]x"), Value::Null);
+    }
+
+    #[test]
+    fn sse_error_unwraps_object_arrays_without_truncating_non_object_lists() {
+        let ctx = ErrorContext {
+            model: "gemini-2.5-pro",
+            trace_id: "t-arr",
+            max_tokens: 0,
+            produced_output: false,
+        };
+        let wrapped = json!([{"error": {"code": 503, "message": "Service overloaded"}}]);
+        let raised = classify_sse_error(&wrapped, &ctx).expect("vertex wrapped object");
+        assert_eq!(raised.class, "RateLimitError");
+        assert_eq!(raised.is_gateway, Some(true));
+
+        let direct_obj = json!([{"message": "temporarily unavailable", "http_code": 503}]);
+        let raised_obj = classify_sse_error(&direct_obj, &ctx).expect("array of object");
+        assert_eq!(raised_obj.class, "RateLimitError");
+        assert_eq!(raised_obj.is_gateway, Some(true));
+
+        let non_object_list = json!(["boom", 2, {"k": 1e-07}]);
+        let raised_list = classify_sse_error(&non_object_list, &ctx).expect("non-dict list");
+        assert_eq!(raised_list.class, "ProviderStreamError");
+        assert_eq!(raised_list.message, "SSE error: ['boom', 2, {'k': 1e-07}]");
     }
 }

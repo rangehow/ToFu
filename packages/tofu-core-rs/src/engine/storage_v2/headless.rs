@@ -328,27 +328,6 @@ impl HeadlessTaskStore {
         else {
             return Err(protocol("Storage did not confirm the headless checkpoint."));
         };
-        if terminal {
-            // The terminal record is published inline above, so this
-            // binding's segment rows are orphaned. Delete them now;
-            // deterministic delete command ids make a settle retry after
-            // a mid-cleanup failure converge instead of conflicting.
-            for version in std::mem::take(&mut state.segment_versions) {
-                let command_id = headless_command_id(
-                    self.client.owner_id(),
-                    &self.task_id,
-                    HeadlessCommandOp::SegmentDelete { version },
-                );
-                self.command(
-                    "record.delete",
-                    &json!({
-                        "namespace": "task_results_segments",
-                        "key": format!("{}:{version:06}", self.task_id),
-                    }),
-                    Some(&command_id),
-                )?;
-            }
-        }
         if !terminal {
             let array_len = |key: &str| record[key].as_array().map_or(0, Vec::len);
             state.written = [
@@ -359,6 +338,35 @@ impl HeadlessTaskStore {
         }
         state.record = record;
         state.version = next;
+        if terminal {
+            // The terminal record is published inline above and committed, so
+            // segment GC is best-effort: preserve any un-deleted segment
+            // versions on failure instead of failing an already-committed
+            // terminal checkpoint.
+            let versions = std::mem::take(&mut state.segment_versions);
+            let mut remaining = Vec::new();
+            for version in versions {
+                let command_id = headless_command_id(
+                    self.client.owner_id(),
+                    &self.task_id,
+                    HeadlessCommandOp::SegmentDelete { version },
+                );
+                if self
+                    .command(
+                        "record.delete",
+                        &json!({
+                            "namespace": "task_results_segments",
+                            "key": format!("{}:{version:06}", self.task_id),
+                        }),
+                        Some(&command_id),
+                    )
+                    .is_err()
+                {
+                    remaining.push(version);
+                }
+            }
+            state.segment_versions = remaining;
+        }
         Ok(())
     }
 

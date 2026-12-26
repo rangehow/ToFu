@@ -373,10 +373,10 @@ impl TurnUsageTotals {
 
                 let tag = row_obj.get("tag").and_then(Value::as_str).unwrap_or("");
                 let kind = row_obj.get("kind").and_then(Value::as_str).unwrap_or("");
-                if tag.eq_ignore_ascii_case("SUMMARY") {
+                let compaction = kind.eq_ignore_ascii_case("compaction") || is_compaction_tag(tag);
+                if compaction {
                     totals.compaction.record(counts, round_cost_usd);
                 }
-                let compaction = kind.eq_ignore_ascii_case("compaction") || is_compaction_tag(tag);
                 let discarded = is_discarded_tag(tag);
                 if !compaction && !discarded {
                     if let Some(model) = non_empty_str(row_obj, "model") {
@@ -697,7 +697,18 @@ impl TurnUsageTotals {
             })
             .unwrap_or(0.0);
 
-        self.rounds = self.rounds.saturating_add(1);
+        let compaction = is_compaction_tag(tag);
+        let discarded = is_discarded_tag(tag);
+        let has_measured_usage = counts.input_tokens > 0
+            || counts.output_tokens > 0
+            || counts.cache_read_tokens > 0
+            || counts.cache_write_tokens > 0
+            || counts.thinking_tokens > 0
+            || round_cost_obj.is_some();
+
+        if has_measured_usage {
+            self.rounds = self.rounds.saturating_add(1);
+        }
         if usage_map.get("estimated") == Some(&Value::Bool(true)) {
             self.estimated = true;
         }
@@ -711,20 +722,11 @@ impl TurnUsageTotals {
             .saturating_add(counts.cache_write_tokens);
         self.thinking_tokens = self.thinking_tokens.saturating_add(counts.thinking_tokens);
         self.estimated_cost_usd = py_round(self.estimated_cost_usd + round_cost_usd, 6);
-        if tag.eq_ignore_ascii_case("SUMMARY") {
+        if compaction && has_measured_usage {
             self.compaction.record(counts, round_cost_usd);
         }
 
         usage_map.insert("estimated_cost_usd".into(), json!(round_cost_usd));
-
-        let compaction = is_compaction_tag(tag);
-        let discarded = is_discarded_tag(tag);
-        let has_measured_usage = counts.input_tokens > 0
-            || counts.output_tokens > 0
-            || counts.cache_read_tokens > 0
-            || counts.cache_write_tokens > 0
-            || counts.thinking_tokens > 0
-            || round_cost_obj.is_some();
 
         if has_measured_usage {
             let mut round_row = Map::new();
@@ -754,9 +756,9 @@ impl TurnUsageTotals {
             self.api_rounds.push(Value::Object(round_row));
         }
 
-        // Only response-authoring agent rounds update the serving route and
-        // live context gauge (`TurnLastRoundUsage`, strict schema).
-        if !compaction && !discarded {
+        // Only response-authoring agent rounds with measured usage update the
+        // serving route and live context gauge (`TurnLastRoundUsage`, strict schema).
+        if has_measured_usage && !compaction && !discarded {
             if !pricing_model.is_empty() {
                 self.last_model = Some(pricing_model.to_owned());
             } else if !resolved_model.is_empty() {

@@ -275,10 +275,21 @@ impl CommandControlClient {
                 detail: "command_control_v1 client connects to loopback only".into(),
             });
         }
-        if method == "browser_poll" && encoded.len().saturating_sub(4) > MAX_CONTROL_FRAME_BYTES {
+        if encoded.len().saturating_sub(4) > MAX_CONTROL_FRAME_BYTES {
+            let (code, detail) = if method == "browser_poll" {
+                (
+                    "browser_poll_too_large",
+                    "browser poll exceeds the private frame limit",
+                )
+            } else {
+                (
+                    "control_refused",
+                    "control request frame exceeds the private frame limit",
+                )
+            };
             return Err(ControlClientError {
-                code: "browser_poll_too_large".into(),
-                detail: "browser poll exceeds the private frame limit".into(),
+                code: code.into(),
+                detail: detail.into(),
             });
         }
         let timeout = Duration::from_millis(ACKNOWLEDGEMENT_MS);

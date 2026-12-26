@@ -365,13 +365,36 @@ impl SwarmSessionRegistry {
         if map.contains_key(&exact) {
             return map.get_mut(&exact);
         }
-        let mut candidates = map.values_mut().filter(|s| {
-            s.owner_user_id == owner_user_id
-                && !s.terminated
-                && (s.swarm_run_id == key || s.task_aliases.iter().any(|alias| alias == key))
-        });
-        let session = candidates.next()?;
-        candidates.next().is_none().then_some(session)
+        // Match `swarm_run_id` / `task_aliases` with the same termination
+        // semantics as `swarm_id`: prefer a unique active match when present,
+        // and fall back to a unique terminated match so terminated sessions
+        // remain consistently inspectable by run ID or alias.
+        let mut active_key: Option<(u64, String)> = None;
+        let mut active_count = 0usize;
+        let mut any_key: Option<(u64, String)> = None;
+        let mut any_count = 0usize;
+        for (map_key, session) in map.iter() {
+            if session.owner_user_id != owner_user_id {
+                continue;
+            }
+            if session.swarm_run_id == key || session.task_aliases.iter().any(|alias| alias == key)
+            {
+                any_count += 1;
+                any_key = Some(map_key.clone());
+                if !session.terminated {
+                    active_count += 1;
+                    active_key = Some(map_key.clone());
+                }
+            }
+        }
+        let chosen = if active_count == 1 {
+            active_key
+        } else if active_count == 0 && any_count == 1 {
+            any_key
+        } else {
+            None
+        }?;
+        map.get_mut(&chosen)
     }
 
     fn project_status(
@@ -551,5 +574,39 @@ impl SwarmSessionRegistry {
         for token in tokens {
             token.cancel(reason);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_owned_mut_matches_terminated_session_consistently_by_run_id_and_alias() {
+        let reg = SwarmSessionRegistry::new();
+        reg.register(SwarmSessionState {
+            owner_user_id: 7,
+            swarm_id: "swarm-1".into(),
+            swarm_run_id: "run-1".into(),
+            active: true,
+            task_aliases: vec!["alias-task-1".into()],
+            terminated: false,
+            awaiting_continue: false,
+            cancel: CancelToken::new(),
+            agents: Vec::new(),
+        });
+        assert!(reg.abort_owned(7, "swarm-1").is_some());
+        let by_id = reg.status_owned(7, "swarm-1").unwrap();
+        let by_run = reg
+            .status_owned(7, "run-1")
+            .expect("terminated session must remain visible by swarm_run_id");
+        let by_alias = reg
+            .status_owned(7, "alias-task-1")
+            .expect("terminated session must remain visible by task_alias");
+        assert_eq!(by_id["terminated"], true);
+        assert_eq!(by_run["terminated"], true);
+        assert_eq!(by_alias["terminated"], true);
+        assert_eq!(by_id["swarm_id"], by_run["swarm_id"]);
+        assert_eq!(by_id["swarm_id"], by_alias["swarm_id"]);
     }
 }

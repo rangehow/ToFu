@@ -120,9 +120,6 @@ fn nontrivial_edit(edit: &Map<String, Value>, tool: &str) -> bool {
         return false;
     }
     if operation == "replace" {
-        if anchor_s.contains('\\') {
-            return false;
-        }
         let norm_a: String = anchor_s.split_whitespace().collect();
         let norm_c: String = content_s.split_whitespace().collect();
         return norm_a != norm_c;
@@ -166,16 +163,22 @@ fn verified_state_change(entry: &Value, name: &str) -> bool {
     }
     let args = entry_arguments(obj);
     if name == "write_file" {
-        let created = obj
+        let written_receipt = obj
             .get("toolContent")
             .and_then(Value::as_str)
-            .is_some_and(|s| s.starts_with("File created:"));
-        return created
-            || (args.get("append").and_then(Value::as_bool) == Some(true)
-                && args
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty()));
+            .is_some_and(|s| {
+                s.starts_with("File created:")
+                    || s.starts_with("File written:")
+                    || s.starts_with("File updated:")
+                    || s.starts_with("Overwrote ")
+            });
+        let has_content = args
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        let overwrote = args.get("overwrite").and_then(Value::as_bool) == Some(true);
+        let appended = args.get("append").and_then(Value::as_bool) == Some(true);
+        return written_receipt || (has_content && (overwrote || appended));
     }
     if !matches!(
         name,
@@ -188,12 +191,9 @@ fn verified_state_change(entry: &Value, name: &str) -> bool {
             matches!(name, "apply_diff" | "insert_content") && nontrivial_edit(&args, name)
         }
         Some(Value::Array(edits)) => {
-            if edits.len() != 1 {
+            if edits.is_empty() {
                 return false;
             }
-            let Some(first_edit) = edits[0].as_object() else {
-                return false;
-            };
             let Some(summaries) = meta.get("editSummaries").and_then(Value::as_array) else {
                 return false;
             };
@@ -208,7 +208,9 @@ fn verified_state_change(entry: &Value, name: &str) -> bool {
             }) {
                 return false;
             }
-            nontrivial_edit(first_edit, name)
+            edits
+                .iter()
+                .any(|e| e.as_object().is_some_and(|eo| nontrivial_edit(eo, name)))
         }
         _ => false,
     }
@@ -762,10 +764,19 @@ pub fn build_replan_payload(
 and produce a minimal DELTA to the existing plan — do not rewrite or grow it."
         )),
     );
-    let keep = ["objective", "tier", "isolation", "emits", "name"];
+    let keep = [
+        "objective",
+        "tier",
+        "isolation",
+        "emits",
+        "name",
+        "tools",
+        "model_override",
+        "io",
+    ];
     let mut filtered_params = Map::new();
     for (k, v) in params {
-        if keep.contains(&k.as_str()) {
+        if keep.contains(&k.as_str()) || crate::specs::ROLE_EXECUTION_KEYS.contains(&k.as_str()) {
             filtered_params.insert(k, v);
         }
     }

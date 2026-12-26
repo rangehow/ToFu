@@ -18,6 +18,10 @@ fn declaration<'a>(state: &'a State, name: &str) -> Option<(&'a Value, &'a Value
     if parse_namespaced_name(name)?.0 != server
         || config.get("enabled").is_some_and(|value| value != true)
         || disabled_tools(&state.configs, server).contains(tool)
+        || state
+            .quarantined_tools
+            .get(server)
+            .is_some_and(|map| map.contains_key(tool))
         || info["openai_def"]["function"]["name"] != name
     {
         return None;

@@ -682,18 +682,32 @@ pub fn commit_diff(payload: &Value) -> Value {
 
     let mut changes: Vec<Value> = Vec::new();
     if let Some(inc) = incoming_groups {
+        // Apply deletions across all incoming groups before upserts so migrating a
+        // fact key (e.g. `board:{path}`) from an old group to a new group in the
+        // same batch can never delete the newly upserted fact.
+        let mut parsed_groups: Vec<(&String, &Map<String, Value>, BTreeSet<String>)> = Vec::new();
+        let mut all_new_keys: BTreeSet<String> = BTreeSet::new();
         for (group, group_facts_val) in inc {
             let Some(group_facts) = group_facts_val.as_object() else {
                 continue;
             };
-            let prev_keys = state_groups.get(group).cloned().unwrap_or_default();
             let new_keys: BTreeSet<String> = group_facts.keys().cloned().collect();
+            all_new_keys.extend(new_keys.iter().cloned());
+            parsed_groups.push((group, group_facts, new_keys));
+        }
 
-            for key in prev_keys.difference(&new_keys) {
-                if let Some(old_fact) = state_facts.remove(key) {
-                    changes.push(json!(["cleared", old_fact]));
+        for (group, _, new_keys) in &parsed_groups {
+            let prev_keys = state_groups.get(*group).cloned().unwrap_or_default();
+            for key in prev_keys.difference(new_keys) {
+                if !all_new_keys.contains(key) {
+                    if let Some(old_fact) = state_facts.remove(key) {
+                        changes.push(json!(["cleared", old_fact]));
+                    }
                 }
             }
+        }
+
+        for (group, group_facts, new_keys) in parsed_groups {
             for key in &new_keys {
                 let new_fact = &group_facts[key];
                 if state_facts.get(key) != Some(new_fact) {

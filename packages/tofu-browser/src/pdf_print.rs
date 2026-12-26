@@ -22,6 +22,62 @@ pub(crate) const SLIDE_MAX_EDGE: u32 = 4096;
 pub(crate) const SLIDE_MAX_DEVICE_PIXELS: u64 = 9_000_000;
 pub(crate) const SLIDE_MAX_PNG_BYTES: usize = 32 * 1024 * 1024;
 
+/// Validate viewport edges and device scale factor against `SLIDE_MAX_EDGE`
+/// and `SLIDE_MAX_DEVICE_PIXELS` without float-to-u64 saturation or wrap.
+pub(crate) fn validate_viewport_bounds(width: u32, height: u32, raw_scale: f64) -> io::Result<f64> {
+    if !(1..=SLIDE_MAX_EDGE).contains(&width) || !(1..=SLIDE_MAX_EDGE).contains(&height) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("viewport {width}x{height} exceeds safe edge bounds"),
+        ));
+    }
+    if !raw_scale.is_finite() || raw_scale <= 0.0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("viewport scale {raw_scale} must be finite and positive"),
+        ));
+    }
+    // For any width, height >= 1, device pixel count is at least scale^2, so
+    // any scale exceeding sqrt(SLIDE_MAX_DEVICE_PIXELS) necessarily exceeds
+    // the device-pixel limit and must be rejected before float-to-u64 casts.
+    let max_scale = (SLIDE_MAX_DEVICE_PIXELS as f64).sqrt();
+    if raw_scale > max_scale {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "viewport {width}x{height} (scale {raw_scale}) exceeds safe device pixel bounds"
+            ),
+        ));
+    }
+    let scaled_w = (f64::from(width) * raw_scale).ceil();
+    let scaled_h = (f64::from(height) * raw_scale).ceil();
+    if !scaled_w.is_finite()
+        || !scaled_h.is_finite()
+        || scaled_w <= 0.0
+        || scaled_h <= 0.0
+        || scaled_w > SLIDE_MAX_DEVICE_PIXELS as f64
+        || scaled_h > SLIDE_MAX_DEVICE_PIXELS as f64
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "viewport {width}x{height} (scale {raw_scale}) exceeds safe device pixel bounds"
+            ),
+        ));
+    }
+    let dw = scaled_w as u64;
+    let dh = scaled_h as u64;
+    if dw == 0 || dh == 0 || dw.saturating_mul(dh) > SLIDE_MAX_DEVICE_PIXELS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "viewport {width}x{height} (scale {raw_scale}) exceeds safe device pixel bounds"
+            ),
+        ));
+    }
+    Ok(raw_scale)
+}
+
 pub struct SlideCapture {
     pub png_base64: String,
     pub links: Value,
@@ -200,22 +256,15 @@ impl PdfPrint {
         if items.is_empty() {
             return Ok(Vec::new());
         }
+        let mut scales = Vec::with_capacity(items.len());
         for item in items {
-            let scale = if item.scale.is_finite() && item.scale > 0.0 {
-                item.scale
-            } else {
-                1.0
-            };
-            let dw = (f64::from(item.width) * scale).ceil() as u64;
-            let dh = (f64::from(item.height) * scale).ceil() as u64;
-            if !(1..=SLIDE_MAX_EDGE).contains(&item.width)
-                || !(1..=SLIDE_MAX_EDGE).contains(&item.height)
-                || dw * dh > SLIDE_MAX_DEVICE_PIXELS
-            {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
+            scales.push(validate_viewport_bounds(
+                item.width,
+                item.height,
+                item.scale,
+            )?);
         }
-        let budget = PRINT_TIMEOUT + Duration::from_secs(5 * items.len() as u64);
+        let budget = PRINT_TIMEOUT + Duration::from_secs((items.len() as u64).saturating_mul(5));
         self.run(
             executable,
             Instant::now() + budget,
@@ -224,12 +273,7 @@ impl PdfPrint {
             |mut browser| {
                 let session = browser.isolated_page()?;
                 let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    let scale = if item.scale.is_finite() && item.scale > 0.0 {
-                        item.scale
-                    } else {
-                        1.0
-                    };
+                for (item, scale) in items.iter().zip(scales) {
                     browser.call(
                         Some(&session),
                         "Emulation.setDeviceMetricsOverride",
@@ -274,14 +318,7 @@ impl PdfPrint {
         scale: f64,
         require_decodable_images: bool,
     ) -> io::Result<SlideCapture> {
-        let device_width = (f64::from(width) * scale).ceil() as u64;
-        let device_height = (f64::from(height) * scale).ceil() as u64;
-        if !(1..=SLIDE_MAX_EDGE).contains(&width)
-            || !(1..=SLIDE_MAX_EDGE).contains(&height)
-            || device_width * device_height > SLIDE_MAX_DEVICE_PIXELS
-        {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
+        let scale = validate_viewport_bounds(width, height, scale)?;
         self.run(
             executable,
             Instant::now() + PRINT_TIMEOUT,
@@ -1240,5 +1277,41 @@ while IFS= read -r -d '' _; do :; done
             .unwrap_err();
         assert_eq!(timeout_err.kind(), io::ErrorKind::TimedOut);
         assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn capture_html_batch_rejects_huge_non_finite_and_non_positive_scales_without_overflow() {
+        for bad_scale in [
+            f64::MAX,
+            1e30,
+            1e15,
+            3001.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            0.0,
+            -2.0,
+        ] {
+            let (p, _c) = pdf_print();
+            let err = p
+                .capture_html_batch(
+                    Path::new("/nonexistent"),
+                    &[HtmlCaptureItem {
+                        html: "<p>x</p>".into(),
+                        width: 100,
+                        height: 100,
+                        scale: bad_scale,
+                        omit_background: false,
+                    }],
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "bad_scale={bad_scale:?}"
+            );
+        }
+        assert!(validate_viewport_bounds(1000, 1000, 3.0).is_ok());
+        assert!(validate_viewport_bounds(1000, 1000, 3.1).is_err());
     }
 }

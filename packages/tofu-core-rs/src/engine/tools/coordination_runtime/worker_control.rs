@@ -634,12 +634,34 @@ pub(in crate::engine::tools) fn tool_cancel_project_work(
             }
         }
     };
+    let no_live_turn = was_parked
+        || (cancel_res["cancelled_local"].as_u64() == Some(0)
+            && cancel_res["cancelled_jobs"]
+                .as_array()
+                .is_none_or(Vec::is_empty));
     doc["status"] = json!("cancelled");
     if let Some(obj) = doc.as_object_mut() {
         obj.remove("pending_launch");
         obj.remove("waiting_on");
-        obj.remove("settled_attempt_id");
         obj.remove("settled_empty");
+        if no_live_turn {
+            if let Some(active_attempt) = obj
+                .get("attempt_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            {
+                obj.insert("settled_attempt_id".into(), json!(active_attempt));
+                obj.insert("parent_notified_status".into(), json!("cancelled"));
+                obj.insert("parent_notified_attempt_id".into(), json!(active_attempt));
+                obj.insert("parent_notified".into(), json!(true));
+            } else {
+                obj.remove("settled_attempt_id");
+            }
+        } else {
+            obj.remove("settled_attempt_id");
+        }
     }
     // Additive: the rendered structured reason keeps the existing `cancel_reason`
     // key readable, while `cancel_cause`/`cancel_actor`/`cancel_note` make the
@@ -676,7 +698,7 @@ pub(in crate::engine::tools) fn tool_cancel_project_work(
         );
     }
     let worktree_cleanup = if !was_parked
-        && cancel_res["cancelled_local"].as_u64() == Some(0)
+        && no_live_turn
         && !proj_for_cleanup.is_empty()
         && !ws_for_cleanup.is_empty()
     {

@@ -154,6 +154,21 @@ fn devtools_classification_precheck_site_scope_and_param_redaction() {
         Some(&json!({"action": "evaluate"}))
     ));
     assert!(browser_tool_requires_write("browser_click", None));
+    for write_tool in [
+        "browser_batch",
+        "browser_check",
+        "browser_drag",
+        "browser_eval",
+        "browser_fill",
+        "browser_scroll",
+        "browser_select_option",
+        "browser_upload",
+    ] {
+        assert!(
+            browser_tool_requires_write(write_tool, None),
+            "expected {write_tool} to require a browser write grant"
+        );
+    }
     assert!(!browser_tool_requires_write("browser_read_page", None));
 
     assert_eq!(

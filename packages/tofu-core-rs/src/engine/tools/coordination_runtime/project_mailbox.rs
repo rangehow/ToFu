@@ -106,6 +106,33 @@ pub(in crate::engine::tools) fn default_mailbox_head(binding: &Value) -> Value {
     })
 }
 
+fn same_message_id_sequence(a: &[Value], b: &[Value]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(lhs, rhs)| {
+        let lid = lhs.get("id").and_then(Value::as_str).unwrap_or("");
+        let rid = rhs.get("id").and_then(Value::as_str).unwrap_or("");
+        !lid.is_empty() && lid == rid
+    })
+}
+
+fn mark_message_input_confirmed(msg: &mut Value) -> bool {
+    if msg.get("state").and_then(Value::as_str) != Some("submitted") {
+        return false;
+    }
+    let rev = msg.get("revision").and_then(Value::as_i64).unwrap_or(1);
+    if let Some(obj) = msg.as_object_mut() {
+        obj.insert("state".into(), json!("input_confirmed"));
+        obj.insert("decision".into(), json!("accepted"));
+        obj.insert("decisionAuto".into(), json!(true));
+        obj.insert("deliveredRevision".into(), json!(rev));
+        obj.insert("revision".into(), json!(rev + 1));
+        return true;
+    }
+    false
+}
+
 /// Absorb any unabsorbed arrival tickets (`{mailbox}:arrival:{t}`) into the
 /// mailbox head's `open` segment (sealing when `messagesPerSegment` is reached)
 /// so readers, `consider_project_message`, and `drain_pending_project_mailbox`
@@ -163,6 +190,7 @@ pub(in crate::engine::tools) fn absorb_mailbox_arrivals(
             .collect();
         let mut next_tickets = absorbed;
         let mut changed = false;
+        let mut retry_from_head = false;
 
         for ticket in (absorbed + 1)..=max_ticket {
             let arrival_row =
@@ -189,7 +217,7 @@ pub(in crate::engine::tools) fn absorb_mailbox_arrivals(
                         "segment": sealed,
                         "messages": open,
                     });
-                    record_put(
+                    match record_put(
                         client,
                         owner,
                         ns,
@@ -197,12 +225,41 @@ pub(in crate::engine::tools) fn absorb_mailbox_arrivals(
                         seg_doc,
                         Some(0),
                         &format!("mbox-seal:{mailbox}:{sealed}"),
-                    )
-                    .map_err(|err| {
-                        format!(
-                            "mailbox segment seal persistence failed mailbox={mailbox} segment={sealed}: {err}"
-                        )
-                    })?;
+                    ) {
+                        Ok(_) => {}
+                        Err(err) if err.contains("database_conflict") => {
+                            // Segment seal is idempotent: if a previous attempt
+                            // already wrote this exact segment (e.g., before its
+                            // `head` CAS conflicted), accept it and finish
+                            // advancing `head`; if another writer sealed a
+                            // different batch, reload `head` cleanly.
+                            let existing_same = record_get(client, owner, ns, &seg_key)
+                                .ok()
+                                .and_then(|r| {
+                                    r.get("value")
+                                        .and_then(|v| v.get("messages"))
+                                        .and_then(Value::as_array)
+                                        .cloned()
+                                })
+                                .is_some_and(|existing_msgs| {
+                                    same_message_id_sequence(&existing_msgs, &open)
+                                });
+                            if !existing_same {
+                                if attempt + 1 < cas_attempts {
+                                    retry_from_head = true;
+                                    break;
+                                }
+                                return Err(format!(
+                                    "mailbox segment seal persistence failed mailbox={mailbox} segment={sealed}: {err}"
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            return Err(format!(
+                                "mailbox segment seal persistence failed mailbox={mailbox} segment={sealed}: {err}"
+                            ));
+                        }
+                    }
                     open = Vec::new();
                     seen_ids.clear();
                     sealed += 1;
@@ -230,6 +287,10 @@ pub(in crate::engine::tools) fn absorb_mailbox_arrivals(
             }
             next_tickets = ticket;
             changed = true;
+        }
+
+        if retry_from_head {
+            continue;
         }
 
         if !changed {
@@ -371,7 +432,9 @@ pub(crate) fn record_non_waking_mailbox_note(
 }
 
 /// Drain unread (`state == "submitted"`) project mailbox messages for a
-/// Coordinator/Router conversation, marking them `input_confirmed` and
+/// Coordinator/Router conversation across both sealed segments (tracked by
+/// `head.drainedSealed` watermark so burst arrivals sealed into segments are
+/// never lost) and the open segment, marking them `input_confirmed` and
 /// auto-accepted on delivery per `contracts/project_messages_v1.json`, and
 /// returning rendered `<project-message ...>` blocks ready for prompt injection.
 pub fn drain_pending_project_mailbox(
@@ -385,57 +448,156 @@ pub fn drain_pending_project_mailbox(
     let cas_attempts = tofu_turn_lifecycle::project_mailbox_write::limit("casAttempts").max(2);
     let norm_project = normalize_project_path(project_path);
 
-    for attempt in 0..cas_attempts {
-        let Ok((mailbox, mut head, head_ver)) =
-            absorb_mailbox_arrivals(client, owner, &norm_project, recipient_conv_id)
-        else {
-            return Vec::new();
-        };
-        let Some(open) = head.get_mut("open").and_then(Value::as_array_mut) else {
-            return Vec::new();
-        };
-        let mut delivered = Vec::new();
-        for msg in open.iter_mut() {
-            if delivered.len() >= batch_size {
+    let Ok((mailbox, initial_head, initial_head_ver)) =
+        absorb_mailbox_arrivals(client, owner, &norm_project, recipient_conv_id)
+    else {
+        return Vec::new();
+    };
+    let sealed = initial_head
+        .get("sealed")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let initial_drained_sealed = initial_head
+        .get("drainedSealed")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(sealed);
+
+    let mut committed_delivered: Vec<Value> = Vec::new();
+    let mut new_drained_sealed = initial_drained_sealed;
+
+    // 1. Drain unread `"submitted"` messages from sealed segments starting at
+    //    `drainedSealed`, advancing the watermark monotonically once a segment
+    //    has zero remaining `"submitted"` messages.
+    for seg_idx in initial_drained_sealed..sealed {
+        if committed_delivered.len() >= batch_size {
+            break;
+        }
+        let seg_key = format!("{mailbox}:segment:{seg_idx}");
+        for seg_attempt in 0..cas_attempts {
+            let Ok(seg_row) = record_get(client, owner, ns, &seg_key) else {
+                break;
+            };
+            if seg_row.is_null() || !seg_row.get("value").is_some_and(Value::is_object) {
+                if seg_idx == new_drained_sealed {
+                    new_drained_sealed = seg_idx + 1;
+                }
                 break;
             }
-            if msg.get("state").and_then(Value::as_str) != Some("submitted") {
-                continue;
+            let seg_ver = seg_row.get("version").and_then(Value::as_u64);
+            let mut seg_doc = seg_row["value"].clone();
+            let Some(msgs) = seg_doc.get_mut("messages").and_then(Value::as_array_mut) else {
+                if seg_idx == new_drained_sealed {
+                    new_drained_sealed = seg_idx + 1;
+                }
+                break;
+            };
+            let remaining_cap = batch_size.saturating_sub(committed_delivered.len());
+            let mut seg_delivered = Vec::new();
+            for msg in msgs.iter_mut() {
+                if seg_delivered.len() >= remaining_cap {
+                    break;
+                }
+                if mark_message_input_confirmed(msg) {
+                    seg_delivered.push(msg.clone());
+                }
             }
-            let rev = msg.get("revision").and_then(Value::as_i64).unwrap_or(1);
-            if let Some(obj) = msg.as_object_mut() {
-                obj.insert("state".into(), json!("input_confirmed"));
-                obj.insert("decision".into(), json!("accepted"));
-                obj.insert("decisionAuto".into(), json!(true));
-                obj.insert("deliveredRevision".into(), json!(rev));
-                obj.insert("revision".into(), json!(rev + 1));
+            let any_remaining = msgs
+                .iter()
+                .any(|m| m.get("state").and_then(Value::as_str) == Some("submitted"));
+            if seg_delivered.is_empty() {
+                if !any_remaining && seg_idx == new_drained_sealed {
+                    new_drained_sealed = seg_idx + 1;
+                }
+                break;
             }
-            delivered.push(msg.clone());
-        }
-        if delivered.is_empty() {
-            return Vec::new();
-        }
-        let cmd = format!("mbox-drain:{mailbox}:{}:{attempt}", now_unix_ms());
-        match record_put(client, owner, ns, &mailbox, head, Some(head_ver), &cmd) {
-            Ok(_) => {
-                return delivered
-                    .iter()
-                    .map(|msg| {
-                        tofu_turn_lifecycle::project_domain::render_project_message_block(
-                            msg,
-                            CROSS_PROJECT_MAILBOX_LABEL,
-                            None,
-                        )
-                    })
-                    .collect();
+            let cmd = format!(
+                "mbox-drain-seg:{mailbox}:{seg_idx}:v{}:{seg_attempt}",
+                seg_ver.unwrap_or(0)
+            );
+            match record_put(client, owner, ns, &seg_key, seg_doc, seg_ver, &cmd) {
+                Ok(_) => {
+                    committed_delivered.extend(seg_delivered);
+                    if !any_remaining && seg_idx == new_drained_sealed {
+                        new_drained_sealed = seg_idx + 1;
+                    }
+                    break;
+                }
+                Err(err) if err.contains("database_conflict") && seg_attempt + 1 < cas_attempts => {
+                    continue;
+                }
+                Err(_) => break,
             }
-            Err(err) if err.contains("database_conflict") && attempt + 1 < cas_attempts => {
-                continue;
-            }
-            Err(_) => return Vec::new(),
         }
     }
-    Vec::new()
+
+    // 2. Drain remaining batch capacity from `head.open` and persist the
+    //    updated `drainedSealed` watermark.
+    let need_open_or_watermark =
+        committed_delivered.len() < batch_size || new_drained_sealed > initial_drained_sealed;
+    if need_open_or_watermark {
+        let mut head_opt = Some((initial_head, initial_head_ver));
+        for attempt in 0..cas_attempts {
+            let (mut head, head_ver) = match head_opt.take() {
+                Some(pair) if attempt == 0 => pair,
+                _ => match record_get(client, owner, ns, &mailbox) {
+                    Ok(row) if row.get("value").is_some_and(Value::is_object) => (
+                        row["value"].clone(),
+                        row.get("version").and_then(Value::as_u64).unwrap_or(0),
+                    ),
+                    _ => break,
+                },
+            };
+            let prev_watermark = head
+                .get("drainedSealed")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let target_watermark = prev_watermark.max(new_drained_sealed);
+            let watermark_changed = target_watermark > prev_watermark;
+            if watermark_changed {
+                head["drainedSealed"] = json!(target_watermark);
+            }
+            let remaining_cap = batch_size.saturating_sub(committed_delivered.len());
+            let mut open_delivered = Vec::new();
+            if remaining_cap > 0 {
+                if let Some(open) = head.get_mut("open").and_then(Value::as_array_mut) {
+                    for msg in open.iter_mut() {
+                        if open_delivered.len() >= remaining_cap {
+                            break;
+                        }
+                        if mark_message_input_confirmed(msg) {
+                            open_delivered.push(msg.clone());
+                        }
+                    }
+                }
+            }
+            if open_delivered.is_empty() && !watermark_changed {
+                break;
+            }
+            let cmd = format!("mbox-drain:{mailbox}:v{head_ver}:{attempt}");
+            match record_put(client, owner, ns, &mailbox, head, Some(head_ver), &cmd) {
+                Ok(_) => {
+                    committed_delivered.extend(open_delivered);
+                    break;
+                }
+                Err(err) if err.contains("database_conflict") && attempt + 1 < cas_attempts => {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    committed_delivered
+        .iter()
+        .map(|msg| {
+            tofu_turn_lifecycle::project_domain::render_project_message_block(
+                msg,
+                CROSS_PROJECT_MAILBOX_LABEL,
+                None,
+            )
+        })
+        .collect()
 }
 
 pub(in crate::engine::tools) fn tool_send_project_message(
@@ -1200,26 +1362,39 @@ pub(in crate::engine::tools) fn verify_reviewer_facts_in_storage(
         sha256_hex,
     );
     let req = scoped.request();
-    let Ok(row) = client.query("record.get", Some(&req), None, None) else {
-        return Ok(());
-    };
-    let Ok(Some(view)) = scoped.view(&row) else {
-        return Ok(());
-    };
-    let stored_facts = view.document.get("facts").and_then(Value::as_object);
-    let Some(stored_facts) = stored_facts else {
-        return Ok(());
-    };
-    let certified = facts.iter().any(|(id, rev)| {
+    let row = client
+        .query("record.get", Some(&req), None, None)
+        .map_err(|err| {
+            format!(
+                "failed to read reviewer working facts for REVIEW_FACT verification: {}",
+                err.diagnostic()
+            )
+        })?;
+    let view = scoped
+        .view(&row)
+        .map_err(|err| format!("reviewer working facts record is unreadable: {err:?}"))?
+        .ok_or_else(|| {
+            "reviewer conversation has no recorded working facts to back cited REVIEW_FACT entries"
+                .to_owned()
+        })?;
+    let stored_facts = view
+        .document
+        .get("facts")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            "reviewer working facts record is missing its `facts` map for REVIEW_FACT verification"
+                .to_owned()
+        })?;
+    let all_certified = facts.iter().all(|(id, rev)| {
         stored_facts.get(id).is_some_and(|fact| {
             let matches_rev = fact.get("revision").and_then(Value::as_i64) == Some(*rev);
             let is_observation = fact.get("kind").and_then(Value::as_str) != Some("derived");
             matches_rev && is_observation
         })
     });
-    if !certified {
+    if !all_certified {
         return Err(
-            "cited REVIEW_FACT id@revision does not match a current observed working fact in the reviewer conversation".to_owned(),
+            "every cited REVIEW_FACT id@revision must match a current observed working fact in the reviewer conversation".to_owned(),
         );
     }
     Ok(())

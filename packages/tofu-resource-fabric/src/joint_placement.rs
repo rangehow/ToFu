@@ -182,18 +182,21 @@ pub fn place_joint(
                             .iter()
                             .any(|label| node.labels.contains(label));
                     if forbidden || missing_allowed {
-                        let had_model = node
-                            .resources
-                            .iter()
-                            .any(|r| r.kind == crate::domain::ResourceKind::ModelService);
+                        let is_infer_resource = |r: &crate::domain::Resource| {
+                            matches!(
+                                r.kind,
+                                crate::domain::ResourceKind::ModelService
+                                    | crate::domain::ResourceKind::Service
+                            )
+                        };
+                        let had_model = node.resources.iter().any(is_infer_resource);
                         if had_model {
                             denied_reasons.push(format!(
                                 "model node {} excluded by data residency ({:?})",
                                 node.id, residency.data_classification
                             ));
                         }
-                        node.resources
-                            .retain(|r| r.kind != crate::domain::ResourceKind::ModelService);
+                        node.resources.retain(|r| !is_infer_resource(r));
                     }
                 }
                 match place(&filtered, req, now) {
@@ -630,5 +633,56 @@ mod tests {
             .code,
             codes::NODE_OFFLINE
         );
+    }
+
+    #[test]
+    fn model_residency_also_excludes_service_kind_inference_resources() {
+        let mut inv = fixture_inventory();
+        // Change the external GPU model resource kind from ModelService to Service while keeping
+        // MODEL_INVOKE capability — `OperationKind::Infer` matches both ModelService and Service.
+        for node in &mut inv.nodes {
+            if node.id.as_str() == "gpu-server" {
+                node.labels.insert("external_cloud".into());
+                for res in &mut node.resources {
+                    if res.kind == crate::domain::ResourceKind::ModelService {
+                        res.kind = crate::domain::ResourceKind::Service;
+                    }
+                }
+            }
+        }
+        let err = place_joint(
+            &inv,
+            &JointPlacementRequest {
+                storage: None,
+                execution: None,
+                required_runtimes: BTreeSet::new(),
+                min_accelerator_free_gib: None,
+                model: Some(PlacementRequest {
+                    policy: PlacementPolicy {
+                        mode: PlacementMode::AnyEligible,
+                        node_id: None,
+                        capability: None,
+                    },
+                    operation: OperationKind::Infer,
+                    required_capabilities: BTreeSet::new(),
+                    workspace_id: None,
+                    path: None,
+                    resource_id: None,
+                    preferred_nodes: Vec::new(),
+                    required_labels: BTreeSet::new(),
+                    signals: BTreeMap::new(),
+                }),
+                model_residency: Some(ModelResidencyConstraint {
+                    data_classification: DataClassification::Restricted,
+                    allowed_node_labels: BTreeSet::from(["internal_only".into()]),
+                    forbidden_node_labels: BTreeSet::from(["external_cloud".into()]),
+                }),
+                network: None,
+                service_id: None,
+            },
+            now(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, codes::DATA_RESIDENCY_DENIED);
     }
 }

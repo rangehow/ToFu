@@ -1,11 +1,16 @@
 use super::helpers::*;
 use super::types::*;
 use super::QUARK_UA;
+use base64::Engine as _;
 use serde_json::{json, Value};
 use url::Url;
 
 const QUARK_REFERER: &str = "https://pan.quark.cn/";
 const QUARK_ORIGIN: &str = "https://pan.quark.cn";
+const QUARK_ALLOWED_DOWNLOAD_HOSTS: &[&str] = &["quark.cn", "uc.cn", "aliyuncs.com"];
+const QUARK_COOKIE_HOSTS: &[&str] = &["quark.cn", "uc.cn"];
+const QUARK_ALLOWED_OSS_HOSTS: &[&str] = &["aliyuncs.com", "quark.cn"];
+const QUARK_OSS_UA: &str = "aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 2. Quark Drive (夸克网盘) — Native PC Cloud Drive API (Cookie)
@@ -358,8 +363,21 @@ pub(super) async fn quark_read(
         .and_then(|row| row["download_url"].as_str())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| CloudDriveError::NotFound("Quark Drive returned no download_url.".into()))?;
+    let validated_dl = validate_upstream_transfer_url(
+        download_url,
+        QUARK_ALLOWED_DOWNLOAD_HOSTS,
+        "Quark Drive download",
+    )?;
+    let send_cookie = validated_dl
+        .host_str()
+        .is_some_and(|h| QUARK_COOKIE_HOSTS.iter().any(|s| host_matches_suffix(h, s)));
+    let dl_req = if send_cookie {
+        quark_request("GET", validated_dl.as_str(), &cookie)
+    } else {
+        HttpRequest::get(validated_dl.as_str()).with_header("user-agent", QUARK_UA)
+    };
     let bytes_rep = transport
-        .send(quark_request("GET", download_url, &cookie))
+        .send(dl_req)
         .await
         .map_err(|e| CloudDriveError::Upstream {
             status: None,
@@ -527,26 +545,43 @@ pub(super) async fn quark_write(
         });
     }
 
-    // 3. Direct upload auth + OSS PUT + finish
-    let obj_key = pre_json["data"]["obj_key"].as_str().unwrap_or("");
-    let bucket = pre_json["data"]["bucket"].as_str().unwrap_or("");
+    // 3. Direct upload auth + OSS PUT + OSS CompleteMultipartUpload + Quark finish
+    let obj_key = pre_json["data"]["obj_key"]
+        .as_str()
+        .unwrap_or("")
+        .trim_start_matches('/');
+    let bucket = pre_json["data"]["bucket"].as_str().unwrap_or("").trim();
     let upload_url_host = pre_json["data"]["upload_url"]
         .as_str()
         .unwrap_or("")
+        .trim()
         .trim_start_matches("https://")
-        .trim_start_matches("http://");
-    let upload_id = pre_json["data"]["upload_id"].as_str().unwrap_or("");
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    let upload_id = pre_json["data"]["upload_id"].as_str().unwrap_or("").trim();
     let auth_info = pre_json["data"]["auth_info"].as_str().unwrap_or("");
-    if obj_key.is_empty() || bucket.is_empty() || upload_url_host.is_empty() || upload_id.is_empty()
-    {
+    let valid_bucket = !bucket.is_empty()
+        && bucket
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let valid_key =
+        !obj_key.is_empty() && !obj_key.contains("..") && !obj_key.contains(['?', '#', '\r', '\n']);
+    let valid_upload_id =
+        !upload_id.is_empty() && !upload_id.contains(['/', '?', '#', '&', '\r', '\n']);
+    if !valid_bucket || !valid_key || upload_url_host.is_empty() || !valid_upload_id {
         return Err(CloudDriveError::Upstream {
             status: None,
-            message: "Quark upload/pre returned incomplete OSS upload coordinates.".into(),
+            message: "Quark upload/pre returned incomplete or invalid OSS upload coordinates."
+                .into(),
         });
     }
-    let oss_date = "Thu, 01 Jan 1970 00:00:00 GMT";
+    let put_url_raw =
+        format!("https://{bucket}.{upload_url_host}/{obj_key}?partNumber=1&uploadId={upload_id}");
+    let put_url =
+        validate_upstream_transfer_url(&put_url_raw, QUARK_ALLOWED_OSS_HOSTS, "Quark OSS upload")?;
+    let oss_date = format_http_date_rfc1123(now_secs);
     let auth_meta = format!(
-        "PUT\n\napplication/octet-stream\n{oss_date}\nx-oss-date:{oss_date}\nx-oss-user-agent:aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit\n/{bucket}/{obj_key}?partNumber=1&uploadId={upload_id}"
+        "PUT\n\napplication/octet-stream\n{oss_date}\nx-oss-date:{oss_date}\nx-oss-user-agent:{QUARK_OSS_UA}\n/{bucket}/{obj_key}?partNumber=1&uploadId={upload_id}"
     );
     let auth_rep = transport
         .send(
@@ -567,21 +602,22 @@ pub(super) async fn quark_write(
             message: format!("Quark upload/auth failed: {e}"),
         })?;
     let auth_json = quark_check_reply(&auth_rep, "upload/auth")?;
-    let auth_key = auth_json["data"]["auth_key"].as_str().unwrap_or("");
-    let put_url =
-        format!("https://{bucket}.{upload_url_host}/{obj_key}?partNumber=1&uploadId={upload_id}");
+    let auth_key = auth_json["data"]["auth_key"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CloudDriveError::Upstream {
+            status: None,
+            message: "Quark upload/auth did not return auth_key.".into(),
+        })?;
     let put_rep = transport
         .send(HttpRequest {
             method: "PUT".into(),
-            url: put_url,
+            url: put_url.as_str().to_owned(),
             headers: vec![
                 ("authorization".into(), auth_key.to_owned()),
                 ("content-type".into(), "application/octet-stream".into()),
-                ("x-oss-date".into(), oss_date.into()),
-                (
-                    "x-oss-user-agent".into(),
-                    "aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit".into(),
-                ),
+                ("x-oss-date".into(), oss_date.clone()),
+                ("x-oss-user-agent".into(), QUARK_OSS_UA.into()),
             ],
             body: content.to_vec(),
         })
@@ -594,6 +630,100 @@ pub(super) async fn quark_write(
         return Err(CloudDriveError::Upstream {
             status: Some(put_rep.status),
             message: format!("Quark OSS part upload returned HTTP {}.", put_rep.status),
+        });
+    }
+
+    // Complete OSS multipart upload before notifying Quark's finish endpoint.
+    let raw_etag = put_rep
+        .header("etag")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("\"{}\"", md5.to_ascii_uppercase()));
+    let etag_quoted = if raw_etag.starts_with('"') && raw_etag.ends_with('"') {
+        raw_etag
+    } else {
+        format!("\"{raw_etag}\"")
+    };
+    let complete_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag_quoted}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let complete_md5 = md5_base64(complete_xml.as_bytes());
+    let callback_b64 = pre_json["data"]["callback"]
+        .as_object()
+        .and_then(|cb| serde_json::to_vec(cb).ok())
+        .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes));
+    let complete_auth_meta = if let Some(ref cb) = callback_b64 {
+        format!(
+            "POST\n{complete_md5}\napplication/xml\n{oss_date}\nx-oss-callback:{cb}\nx-oss-date:{oss_date}\nx-oss-user-agent:{QUARK_OSS_UA}\n/{bucket}/{obj_key}?uploadId={upload_id}"
+        )
+    } else {
+        format!(
+            "POST\n{complete_md5}\napplication/xml\n{oss_date}\nx-oss-date:{oss_date}\nx-oss-user-agent:{QUARK_OSS_UA}\n/{bucket}/{obj_key}?uploadId={upload_id}"
+        )
+    };
+    let comp_auth_rep = transport
+        .send(
+            quark_request(
+                "POST",
+                "https://drive-pc.quark.cn/1/clouddrive/file/upload/auth?pr=ucpro&fr=pc",
+                &cookie,
+            )
+            .with_json(&json!({
+                "auth_info": auth_info,
+                "auth_meta": complete_auth_meta,
+                "task_id": task_id,
+            })),
+        )
+        .await
+        .map_err(|e| CloudDriveError::Upstream {
+            status: None,
+            message: format!("Quark upload/auth (complete) failed: {e}"),
+        })?;
+    let comp_auth_json = quark_check_reply(&comp_auth_rep, "upload/auth (complete)")?;
+    let comp_auth_key = comp_auth_json["data"]["auth_key"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CloudDriveError::Upstream {
+            status: None,
+            message: "Quark upload/auth (complete) did not return auth_key.".into(),
+        })?;
+    let complete_url_raw =
+        format!("https://{bucket}.{upload_url_host}/{obj_key}?uploadId={upload_id}");
+    let complete_url = validate_upstream_transfer_url(
+        &complete_url_raw,
+        QUARK_ALLOWED_OSS_HOSTS,
+        "Quark OSS complete",
+    )?;
+    let mut comp_headers = vec![
+        ("authorization".into(), comp_auth_key.to_owned()),
+        ("content-md5".into(), complete_md5),
+        ("content-type".into(), "application/xml".into()),
+        ("x-oss-date".into(), oss_date),
+        ("x-oss-user-agent".into(), QUARK_OSS_UA.into()),
+    ];
+    if let Some(cb) = callback_b64 {
+        comp_headers.push(("x-oss-callback".into(), cb));
+    }
+    let comp_rep = transport
+        .send(HttpRequest {
+            method: "POST".into(),
+            url: complete_url.as_str().to_owned(),
+            headers: comp_headers,
+            body: complete_xml.into_bytes(),
+        })
+        .await
+        .map_err(|e| CloudDriveError::Upstream {
+            status: None,
+            message: format!("Quark OSS multipart complete failed: {e}"),
+        })?;
+    if !comp_rep.is_success() {
+        return Err(CloudDriveError::Upstream {
+            status: Some(comp_rep.status),
+            message: format!(
+                "Quark OSS multipart complete returned HTTP {}.",
+                comp_rep.status
+            ),
         });
     }
 

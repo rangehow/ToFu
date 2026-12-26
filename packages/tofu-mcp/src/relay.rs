@@ -516,6 +516,7 @@ pub fn call_options(
         cancel,
         retry_on_disconnect,
         meta,
+        request_id: None,
     })
 }
 

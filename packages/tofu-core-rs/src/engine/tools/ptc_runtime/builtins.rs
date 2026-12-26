@@ -37,6 +37,7 @@ pub(super) fn to_fixed(n: f64, precision: Option<&JsValue>) -> EvalResult<JsValu
 pub(super) fn construct(
     kind: &str,
     args: Vec<JsValue>,
+    max_bytes: usize,
     tick: &mut dyn FnMut() -> EvalResult<()>,
 ) -> EvalResult<JsValue> {
     match kind {
@@ -61,25 +62,30 @@ pub(super) fn construct(
             Ok(JsValue::Date(Rc::new(std::cell::Cell::new(date))))
         }
         "Set" => {
-            let mut items = IndexSet::new();
+            let mut inner = JsSetInner {
+                items: IndexSet::new(),
+                bytes: 0,
+            };
             match args.into_iter().next() {
                 None | Some(JsValue::Null | JsValue::Undefined) => {}
-                Some(JsValue::Array(values)) => {
+                Some(JsValue::Array(arr)) => {
+                    let values = arr.borrow().clone();
                     for value in values {
                         tick()?;
-                        items.insert(Key::from_js(value)?);
+                        inner.insert_bounded(Key::from_js(value)?, max_bytes, "Set")?;
                     }
                 }
                 Some(JsValue::Set(set)) => {
-                    for key in set.0.borrow().iter() {
+                    let keys: Vec<Key> = set.0.borrow().items.iter().cloned().collect();
+                    for key in keys {
                         tick()?;
-                        items.insert(key.clone());
+                        inner.insert_bounded(key, max_bytes, "Set")?;
                     }
                 }
                 Some(JsValue::String(s)) => {
                     for ch in s.chars() {
                         tick()?;
-                        items.insert(Key::String(ch.into()));
+                        inner.insert_bounded(Key::String(ch.into()), max_bytes, "Set")?;
                     }
                 }
                 _ => {
@@ -88,7 +94,7 @@ pub(super) fn construct(
                     ))
                 }
             }
-            Ok(JsValue::Set(JsSet(Rc::new(RefCell::new(items)))))
+            Ok(JsValue::Set(JsSet(Rc::new(RefCell::new(inner)))))
         }
         other => Err(EvalSignal::Fatal(format!(
             "unsupported constructor: {other}"
@@ -267,26 +273,65 @@ impl Key {
             Self::String(v) => JsValue::String(v.clone()),
         }
     }
+
+    fn byte_size(&self) -> usize {
+        let base = std::mem::size_of::<Self>();
+        match self {
+            Self::String(s) => base.saturating_add(s.len()),
+            _ => base,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct JsSetInner {
+    items: IndexSet<Key>,
+    bytes: usize,
+}
+
+impl JsSetInner {
+    fn insert_bounded(&mut self, key: Key, max_bytes: usize, op: &str) -> EvalResult<()> {
+        if self.items.contains(&key) {
+            return Ok(());
+        }
+        let Some(next_bytes) = self
+            .bytes
+            .checked_add(key.byte_size())
+            .filter(|&n| n <= max_bytes)
+        else {
+            return Err(EvalSignal::Throw(JsValue::String(format!(
+                "RangeError: {op} exceeds PTC sandbox size limit ({max_bytes} bytes)"
+            ))));
+        };
+        self.bytes = next_bytes;
+        self.items.insert(key);
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct JsSet(Rc<RefCell<IndexSet<Key>>>);
+pub(super) struct JsSet(Rc<RefCell<JsSetInner>>);
 
 impl JsSet {
+    pub(super) fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
     pub(super) fn len(&self) -> usize {
-        self.0.borrow().len()
+        self.0.borrow().items.len()
     }
 
     pub(super) fn values(&self) -> Vec<JsValue> {
-        self.0.borrow().iter().map(Key::to_js).collect()
+        self.0.borrow().items.iter().map(Key::to_js).collect()
     }
 
     pub(super) fn for_each_value(
         &self,
         mut f: impl FnMut(JsValue) -> EvalResult<()>,
     ) -> EvalResult<()> {
-        for key in self.0.borrow().iter() {
-            f(key.to_js())?;
+        let snapshot = self.values();
+        for value in snapshot {
+            f(value)?;
         }
         Ok(())
     }
@@ -296,45 +341,44 @@ impl JsSet {
             return false;
         }
         let guard = self.0.borrow();
-        let key_size = std::mem::size_of::<Key>();
-        if guard
-            .len()
-            .checked_mul(key_size)
-            .is_none_or(|n| n > limit - *total)
-        {
-            return false;
-        }
-        for key in guard.iter() {
-            let Some(next) = total.checked_add(key_size) else {
-                return false;
-            };
-            let next = if let Key::String(s) = key {
-                let Some(with_str) = next.checked_add(s.len()) else {
-                    return false;
-                };
-                with_str
-            } else {
-                next
-            };
-            if next > limit {
-                return false;
+        match total.checked_add(guard.bytes) {
+            Some(next) if next <= limit => {
+                *total = next;
+                true
             }
-            *total = next;
+            _ => false,
         }
-        true
     }
 
-    pub(super) fn method(self, method: &str, args: Vec<JsValue>) -> EvalResult<JsValue> {
+    pub(super) fn method(
+        self,
+        method: &str,
+        args: Vec<JsValue>,
+        max_bytes: usize,
+    ) -> EvalResult<JsValue> {
         let key = || Key::from_js(args.into_iter().next().unwrap_or(JsValue::Undefined));
         match method {
-            "has" => Ok(JsValue::Bool(self.0.borrow().contains(&key()?))),
-            "delete" => Ok(JsValue::Bool(self.0.borrow_mut().shift_remove(&key()?))),
+            "has" => Ok(JsValue::Bool(self.0.borrow().items.contains(&key()?))),
+            "delete" => {
+                let k = key()?;
+                let mut guard = self.0.borrow_mut();
+                let removed = guard.items.shift_remove(&k);
+                if removed {
+                    guard.bytes = guard.bytes.saturating_sub(k.byte_size());
+                }
+                Ok(JsValue::Bool(removed))
+            }
             "add" => {
-                self.0.borrow_mut().insert(key()?);
+                let k = key()?;
+                self.0
+                    .borrow_mut()
+                    .insert_bounded(k, max_bytes, "Set.add")?;
                 Ok(JsValue::Set(self))
             }
             "clear" => {
-                self.0.borrow_mut().clear();
+                let mut guard = self.0.borrow_mut();
+                guard.items.clear();
+                guard.bytes = 0;
                 Ok(JsValue::Undefined)
             }
             _ => Err(EvalSignal::Fatal(format!("Set.{method} is not supported"))),

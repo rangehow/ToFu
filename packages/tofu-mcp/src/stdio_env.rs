@@ -74,7 +74,7 @@ fn sensitive_suffix() -> &'static Regex {
     })
 }
 
-fn is_sensitive_inherited(name: &str) -> bool {
+pub(crate) fn is_sensitive_inherited(name: &str) -> bool {
     let upper = name.to_uppercase();
     SENSITIVE_EXACT.contains(&upper.as_str())
         || SERVER_PRIVATE_STORAGE_ENV.contains(&upper.as_str())

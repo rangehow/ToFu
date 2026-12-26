@@ -870,7 +870,11 @@ pub fn program_views(words: &[String], depth: usize) -> ProgramViews {
         } else if head == "env" {
             env_operand(&literal, 0)
         } else if head == "builtin" {
-            Some(1)
+            let mut pos = 1usize;
+            if literal.get(pos).map(String::as_str) == Some("--") {
+                pos += 1;
+            }
+            Some(pos)
         } else if head == "xargs" {
             xargs_operand(&literal)
         } else if PROCESS_WRAPPERS.contains(&head) {
@@ -933,14 +937,15 @@ pub struct ShellSource {
 }
 
 pub fn reads_shell_stdin(item: &ShellItem) -> bool {
-    let ShellItem::SimpleCommand { words, .. } = item else {
-        return false;
-    };
-    match program_views(words, 0) {
-        ProgramViews::Unknown => false,
-        ProgramViews::Known(views) => views
-            .iter()
-            .any(|(lit, _)| shell_input_source(lit) == Some(("stdin", None))),
+    match item {
+        ShellItem::SimpleCommand { words, .. } => match program_views(words, 0) {
+            ProgramViews::Unknown => false,
+            ProgramViews::Known(views) => views
+                .iter()
+                .any(|(lit, _)| shell_input_source(lit) == Some(("stdin", None))),
+        },
+        ShellItem::Subshell { body, .. } => body.iter().any(reads_shell_stdin),
+        ShellItem::CaseClause { .. } | ShellItem::CaseEnd { .. } => false,
     }
 }
 
@@ -1119,9 +1124,30 @@ fn dangerous_program_rule(literal: &[String], raw: &[String]) -> Option<String> 
     None
 }
 
+fn normalize_redirect_device_target(raw: &str) -> String {
+    let lit = literal_command_word(raw);
+    if !lit.starts_with('/') {
+        return lit;
+    }
+    let mut collapsed = String::with_capacity(lit.len());
+    let mut prev_slash = false;
+    for ch in lit.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    crate::shlex_compat::posix_normpath(&collapsed)
+}
+
 fn dangerous_redirect_rule(redirects: &[(String, String)]) -> Option<String> {
     for (op, target) in redirects {
-        if op.contains('>') && literal_command_word(target).starts_with("/dev/sd") {
+        if op.contains('>') && normalize_redirect_device_target(target).starts_with("/dev/sd") {
             return Some("> /dev/sd".into());
         }
     }

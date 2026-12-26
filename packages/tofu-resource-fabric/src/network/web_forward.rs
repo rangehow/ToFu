@@ -76,11 +76,18 @@ fn named_path() -> io::Result<String> {
 }
 
 type Connections = Arc<Mutex<Option<HashMap<usize, Arc<TcpStream>>>>>;
+type Workers = Arc<Mutex<Vec<JoinHandle<()>>>>;
 
 fn lock_connections(
     connections: &Connections,
 ) -> std::sync::MutexGuard<'_, Option<HashMap<usize, Arc<TcpStream>>>> {
     connections
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_workers(workers: &Workers) -> std::sync::MutexGuard<'_, Vec<JoinHandle<()>>> {
+    workers
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -92,6 +99,7 @@ pub struct WebForward {
     listener: TcpListener,
     accept: Option<JoinHandle<io::Result<()>>>,
     connections: Connections,
+    workers: Workers,
 }
 
 impl WebForward {
@@ -105,15 +113,17 @@ impl WebForward {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         let authority = listener.local_addr()?.to_string();
         let connections = Arc::new(Mutex::new(Some(HashMap::new())));
+        let workers = Arc::new(Mutex::new(Vec::new()));
         let accept = {
             let listener = listener.try_clone()?;
             let authority = authority.clone();
             let connections = connections.clone();
+            let workers = workers.clone();
             let scope = scope.clone();
             thread::Builder::new()
                 .name("tofu-web-accept".into())
                 .spawn(move || {
-                    accept_connections(listener, scope, &authority, reader, connections)
+                    accept_connections(listener, scope, &authority, reader, connections, workers)
                 })?
         };
         Ok(Self {
@@ -122,6 +132,7 @@ impl WebForward {
             listener,
             accept: Some(accept),
             connections,
+            workers,
         })
     }
 
@@ -163,6 +174,10 @@ impl Drop for WebForward {
             }
         }
         let _ = self.join_accept();
+        let handles: Vec<JoinHandle<()>> = std::mem::take(&mut *lock_workers(&self.workers));
+        for handle in handles {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -199,10 +214,33 @@ fn accept_connections(
     authority: &str,
     reader: PageReader,
     connections: Connections,
+    workers: Workers,
 ) -> io::Result<()> {
     let authority: Arc<str> = Arc::from(authority);
     for socket in listener.incoming() {
-        let socket = Arc::new(socket?);
+        let socket = match socket {
+            Ok(sock) => Arc::new(sock),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                if lock_connections(&connections).is_none() {
+                    break;
+                }
+                continue;
+            }
+            Err(err) => {
+                if lock_connections(&connections).is_none() {
+                    break;
+                }
+                return Err(err);
+            }
+        };
         // Keep the allocation live until deregistration, regardless of reuse
         // of the application's local port.
         let key = Arc::as_ptr(&socket) as usize;
@@ -218,11 +256,14 @@ fn accept_connections(
             connections: connections.clone(),
         };
         let (pinned, authority, reader) = (pinned.clone(), authority.clone(), reader.clone());
-        thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("tofu-web-consumer".into())
             .spawn(move || {
                 let _ = serve(&socket, &pinned, &authority, &reader, &registration);
             })?;
+        let mut guard = lock_workers(&workers);
+        guard.retain(|h| !h.is_finished());
+        guard.push(handle);
     }
     Ok(())
 }

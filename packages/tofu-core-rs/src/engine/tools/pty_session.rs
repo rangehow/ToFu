@@ -32,8 +32,8 @@ use crate::engine::types::ToolRun;
 
 use super::command::{
     apply_project_toolchains_with_tmp_roots, default_toolchain_tmp_roots,
-    evaluate_static_command_guards_with_roots, requested_command, requested_timeout,
-    MAX_CAPTURE_BYTES,
+    evaluate_static_command_guards_with_roots, extract_caller_extra_env, requested_command,
+    requested_timeout, MAX_CAPTURE_BYTES,
 };
 use super::fs_ops::resolve_confined_path;
 use super::os_sandbox::{PreparedSandbox, SandboxPolicy};
@@ -111,10 +111,11 @@ mod unix_impl {
     use std::collections::VecDeque;
     use std::ffi::{CStr, CString};
     use std::fs::File;
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::{Command, ExitStatus};
+    use std::sync::atomic::AtomicBool;
     use std::sync::Condvar;
     use std::thread::{self, JoinHandle};
     use std::time::Instant;
@@ -122,15 +123,16 @@ mod unix_impl {
     use crate::engine::tools::command::{
         apply_child_work_process_isolation_with_pdeathsig, normalize_command_stream,
         scrubbed_child_environment, spawn_with_process_lifetime, ProcessGroupReaperGuard,
+        REAP_GRACE_MS,
     };
 
     #[derive(Default)]
-    struct PtyBufferState {
-        unread: VecDeque<u8>,
-        dropped_bytes: usize,
-        seq: u64,
-        eof: bool,
-        last_activity: Option<Instant>,
+    pub(super) struct PtyBufferState {
+        pub(super) unread: VecDeque<u8>,
+        pub(super) dropped_bytes: usize,
+        pub(super) seq: u64,
+        pub(super) eof: bool,
+        pub(super) last_activity: Option<Instant>,
     }
 
     pub struct PtySession {
@@ -138,10 +140,90 @@ mod unix_impl {
         pid: u32,
         cwd: PathBuf,
         master_write: Mutex<Option<File>>,
+        close_signal: Arc<OwnedFd>,
+        close_wake: Mutex<Option<OwnedFd>>,
+        closing: AtomicBool,
         buffer: Arc<(Mutex<PtyBufferState>, Condvar)>,
         reader: Mutex<Option<JoinHandle<()>>>,
         reaper: Mutex<ProcessGroupReaperGuard>,
         exit_info: Mutex<Option<PtyExitInfo>>,
+    }
+
+    /// Return the length (0..=3) of any incomplete valid multi-byte UTF-8
+    /// sequence at the end of `bytes`. Invalid bytes that can never become valid
+    /// UTF-8 with additional trailing bytes return `0` so they are never held
+    /// back indefinitely.
+    pub(super) fn incomplete_utf8_tail_len(bytes: &[u8]) -> usize {
+        let start = bytes.len().saturating_sub(3);
+        let tail = &bytes[start..];
+        let mut pos = 0usize;
+        while pos < tail.len() {
+            match std::str::from_utf8(&tail[pos..]) {
+                Ok(_) => return 0,
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    match err.error_len() {
+                        Some(invalid_len) => {
+                            pos += valid + invalid_len;
+                        }
+                        None => return tail.len() - (pos + valid),
+                    }
+                }
+            }
+        }
+        0
+    }
+
+    fn incomplete_utf8_tail_len_deque(unread: &VecDeque<u8>) -> usize {
+        let len = unread.len();
+        if len == 0 {
+            return 0;
+        }
+        let take = len.min(3);
+        let mut tail = [0u8; 3];
+        for (dst, idx) in tail.iter_mut().zip((len - take)..len) {
+            if let Some(&b) = unread.get(idx) {
+                *dst = b;
+            }
+        }
+        incomplete_utf8_tail_len(&tail[..take])
+    }
+
+    fn has_drainable_output(state: &PtyBufferState) -> bool {
+        state.dropped_bytes > 0
+            || state.unread.len() > incomplete_utf8_tail_len_deque(&state.unread)
+    }
+
+    fn open_close_signal_pipe() -> std::io::Result<(Arc<OwnedFd>, OwnedFd)> {
+        let mut fds = [0 as libc::c_int; 2];
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `fds` is a valid 2-element output buffer for `pipe2`.
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // SAFETY: `fds` is a valid 2-element output buffer for `pipe`.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            for fd in fds {
+                // SAFETY: newly allocated pipe fds.
+                unsafe {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    let flags = libc::fcntl(fd, libc::F_GETFL);
+                    if flags >= 0 {
+                        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                    }
+                }
+            }
+        }
+        // SAFETY: both fds were freshly allocated and are exclusively owned here.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        Ok((Arc::new(read_fd), write_fd))
     }
 
     fn exit_info_from_status(status: ExitStatus) -> PtyExitInfo {
@@ -203,6 +285,25 @@ mod unix_impl {
         // SAFETY: setting window dimensions via standard `TIOCSWINSZ` ioctl.
         let _ = unsafe { libc::ioctl(master_owned.as_raw_fd(), libc::TIOCSWINSZ as _, &ws) };
 
+        // Put the master file description into `O_NONBLOCK` mode so both `write_input`
+        // (via `poll(POLLOUT)`) and the reader thread (via `poll(POLLIN)`) are
+        // strictly non-blocking and can never deadlock on a full PTY buffer.
+        // SAFETY: `F_GETFL`/`F_SETFL` on valid owned master fd.
+        let flags = unsafe { libc::fcntl(master_owned.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if unsafe {
+            libc::fcntl(
+                master_owned.as_raw_fd(),
+                libc::F_SETFL,
+                flags | libc::O_NONBLOCK,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+
         // Duplicate master fd with CLOEXEC so the reader thread owns an independent
         // descriptor while the session holds `master_write` for input & resize.
         // SAFETY: `F_DUPFD_CLOEXEC` atomically duplicates with close-on-exec set.
@@ -242,45 +343,93 @@ mod unix_impl {
 
     fn spawn_pty_reader(
         mut master_read: File,
+        close_signal: Arc<OwnedFd>,
         buffer: Arc<(Mutex<PtyBufferState>, Condvar)>,
-    ) -> JoinHandle<()> {
+    ) -> std::io::Result<JoinHandle<()>> {
         thread::Builder::new()
             .name("tofu-pty-reader".to_owned())
             .spawn(move || {
+                let master_fd = master_read.as_raw_fd();
+                let close_fd = close_signal.as_raw_fd();
                 let mut chunk = [0u8; 4096];
-                loop {
-                    match master_read.read(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let (lock, cv) = &*buffer;
-                            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            let data = &chunk[..n];
-                            if n >= MAX_CAPTURE_BYTES {
-                                state.dropped_bytes = state
-                                    .dropped_bytes
-                                    .saturating_add(state.unread.len() + (n - MAX_CAPTURE_BYTES));
-                                state.unread.clear();
-                                state.unread.extend(&data[n - MAX_CAPTURE_BYTES..]);
-                            } else {
-                                let overflow = state
-                                    .unread
-                                    .len()
-                                    .saturating_add(n)
-                                    .saturating_sub(MAX_CAPTURE_BYTES);
-                                if overflow > 0 {
-                                    state.unread.drain(..overflow);
-                                    state.dropped_bytes =
-                                        state.dropped_bytes.saturating_add(overflow);
-                                }
-                                state.unread.extend(data);
-                            }
-                            state.last_activity = Some(Instant::now());
-                            state.seq = state.seq.wrapping_add(1);
-                            cv.notify_all();
+                let mut should_exit = false;
+                while !should_exit {
+                    let mut fds = [
+                        libc::pollfd {
+                            fd: master_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: close_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    // SAFETY: both fds are owned by this thread for the duration of the loop.
+                    let prc =
+                        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+                    if prc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                        // On Linux, once all slave PTY fds close, `read(master)` returns `EIO`.
-                        Err(_) => break,
+                        break;
+                    }
+                    // Always drain any already-buffered master PTY bytes before honoring
+                    // close/HUP so final output emitted right before exit is never lost.
+                    if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+                        || fds[1].revents != 0
+                    {
+                        loop {
+                            match master_read.read(&mut chunk) {
+                                Ok(0) => {
+                                    should_exit = true;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    let (lock, cv) = &*buffer;
+                                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                    let data = &chunk[..n];
+                                    if n >= MAX_CAPTURE_BYTES {
+                                        state.dropped_bytes = state.dropped_bytes.saturating_add(
+                                            state.unread.len() + (n - MAX_CAPTURE_BYTES),
+                                        );
+                                        state.unread.clear();
+                                        state.unread.extend(&data[n - MAX_CAPTURE_BYTES..]);
+                                    } else {
+                                        let overflow = state
+                                            .unread
+                                            .len()
+                                            .saturating_add(n)
+                                            .saturating_sub(MAX_CAPTURE_BYTES);
+                                        if overflow > 0 {
+                                            state.unread.drain(..overflow);
+                                            state.dropped_bytes =
+                                                state.dropped_bytes.saturating_add(overflow);
+                                        }
+                                        state.unread.extend(data);
+                                    }
+                                    state.last_activity = Some(Instant::now());
+                                    state.seq = state.seq.wrapping_add(1);
+                                    cv.notify_all();
+                                }
+                                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                                    continue
+                                }
+                                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                                // On Linux, once all slave PTY fds close, `read(master)` returns `EIO`.
+                                Err(_) => {
+                                    should_exit = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if fds[1].revents != 0
+                        || (fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+                    {
+                        should_exit = true;
                     }
                 }
                 let (lock, cv) = &*buffer;
@@ -289,7 +438,6 @@ mod unix_impl {
                 state.seq = state.seq.wrapping_add(1);
                 cv.notify_all();
             })
-            .expect("failed to spawn tofu-pty-reader thread")
     }
 
     impl PtySession {
@@ -425,17 +573,25 @@ mod unix_impl {
             drop(slave_owned);
 
             let pid = child.id();
+            let reaper = ProcessGroupReaperGuard::for_child(child);
+            let (close_signal, close_wake) = open_close_signal_pipe()
+                .map_err(|err| format!("failed to allocate PTY close pipe: {err}"))?;
             let buffer = Arc::new((Mutex::new(PtyBufferState::default()), Condvar::new()));
-            let reader = spawn_pty_reader(master_read, Arc::clone(&buffer));
+            let reader =
+                spawn_pty_reader(master_read, Arc::clone(&close_signal), Arc::clone(&buffer))
+                    .map_err(|err| format!("failed to spawn PTY reader thread: {err}"))?;
 
             let session = Arc::new(Self {
                 id,
                 pid,
                 cwd: opts.cwd,
                 master_write: Mutex::new(Some(master_write)),
+                close_signal,
+                close_wake: Mutex::new(Some(close_wake)),
+                closing: AtomicBool::new(false),
                 buffer,
                 reader: Mutex::new(Some(reader)),
-                reaper: Mutex::new(ProcessGroupReaperGuard::for_child(child)),
+                reaper: Mutex::new(reaper),
                 exit_info: Mutex::new(None),
             });
 
@@ -465,13 +621,119 @@ mod unix_impl {
         }
 
         pub fn write_input(&self, data: &[u8]) -> Result<(), String> {
-            let mut guard = self.master_write.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(file) = guard.as_mut() else {
+            self.write_input_with_timeout(data, PTY_DEFAULT_WAIT)
+        }
+
+        pub(super) fn write_input_with_timeout(
+            &self,
+            data: &[u8],
+            timeout: Duration,
+        ) -> Result<(), String> {
+            if data.is_empty() {
+                return Ok(());
+            }
+            if self.closing.load(Ordering::Acquire) {
+                return Err(format!("PTY session {:?} is closed", self.id));
+            }
+            let guard = self.master_write.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(file) = guard.as_ref() else {
                 return Err(format!("PTY session {:?} is closed", self.id));
             };
-            file.write_all(data)
-                .and_then(|_| file.flush())
-                .map_err(|err| format!("failed writing to PTY session {:?}: {err}", self.id))
+            let master_fd = file.as_raw_fd();
+            let close_fd = self.close_signal.as_raw_fd();
+            let deadline = Instant::now() + timeout;
+            let mut written = 0usize;
+            while written < data.len() {
+                if self.closing.load(Ordering::Acquire) {
+                    return Err(format!("PTY session {:?} is closed", self.id));
+                }
+                // SAFETY: `master_fd` is a valid non-blocking PTY master fd owned by `guard`,
+                // and `data[written..]` is a valid readable slice.
+                let rc = unsafe {
+                    libc::write(
+                        master_fd,
+                        data[written..].as_ptr().cast(),
+                        data.len() - written,
+                    )
+                };
+                if rc > 0 {
+                    written += rc as usize;
+                    continue;
+                }
+                if rc == 0 {
+                    return Err(format!(
+                        "failed writing to PTY session {:?}: zero-byte write",
+                        self.id
+                    ));
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(format!(
+                            "timed out writing to PTY session {:?} (PTY input buffer full after {written}/{} bytes)",
+                            self.id,
+                            data.len()
+                        ));
+                    }
+                    let rem_ms = deadline
+                        .saturating_duration_since(now)
+                        .as_millis()
+                        .clamp(1, i32::MAX as u128) as libc::c_int;
+                    let mut fds = [
+                        libc::pollfd {
+                            fd: master_fd,
+                            events: libc::POLLOUT,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: close_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    // SAFETY: valid open fds and properly sized `pollfd` array.
+                    let prc =
+                        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, rem_ms) };
+                    if prc < 0 {
+                        let perr = std::io::Error::last_os_error();
+                        if perr.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(format!(
+                            "failed polling PTY session {:?} for write: {perr}",
+                            self.id
+                        ));
+                    }
+                    if prc == 0 {
+                        return Err(format!(
+                            "timed out writing to PTY session {:?} (PTY input buffer full after {written}/{} bytes)",
+                            self.id,
+                            data.len()
+                        ));
+                    }
+                    if fds[1].revents != 0 {
+                        return Err(format!("PTY session {:?} is closed", self.id));
+                    }
+                    if (fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                        && (fds[0].revents & libc::POLLOUT) == 0
+                    {
+                        return Err(format!(
+                            "failed writing to PTY session {:?}: PTY master closed",
+                            self.id
+                        ));
+                    }
+                    continue;
+                }
+                return Err(format!(
+                    "failed writing to PTY session {:?}: {err}",
+                    self.id
+                ));
+            }
+            Ok(())
         }
 
         pub fn resize(&self, rows: u16, cols: u16) -> Result<(), String> {
@@ -497,8 +759,12 @@ mod unix_impl {
             Ok(())
         }
 
-        fn foreground_pgrp(&self) -> Option<libc::pid_t> {
-            let guard = self.master_write.lock().unwrap_or_else(|e| e.into_inner());
+        fn try_foreground_pgrp(&self) -> Option<libc::pid_t> {
+            let guard = match self.master_write.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+            };
             let file = guard.as_ref()?;
             // SAFETY: `tcgetpgrp` on an open PTY master fd returns the active foreground pgrp.
             let fg = unsafe { libc::tcgetpgrp(file.as_raw_fd()) };
@@ -534,7 +800,7 @@ mod unix_impl {
             !state.eof
         }
 
-        fn drain_clean_output(state: &mut PtyBufferState) -> String {
+        pub(super) fn drain_clean_output(state: &mut PtyBufferState, flush_eof: bool) -> String {
             let dropped = std::mem::take(&mut state.dropped_bytes);
             if dropped > 0 {
                 while let Some(&b) = state.unread.front() {
@@ -545,7 +811,13 @@ mod unix_impl {
                     }
                 }
             }
-            let bytes: Vec<u8> = state.unread.drain(..).collect();
+            let hold_back = if flush_eof {
+                0
+            } else {
+                incomplete_utf8_tail_len_deque(&state.unread)
+            };
+            let drain_len = state.unread.len().saturating_sub(hold_back);
+            let bytes: Vec<u8> = state.unread.drain(..drain_len).collect();
             let raw = String::from_utf8_lossy(&bytes);
             let cleaned = normalize_command_stream(&raw);
             if dropped > 0 {
@@ -574,7 +846,7 @@ mod unix_impl {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if cancel.is_cancelled() {
-                    let output = Self::drain_clean_output(&mut guard);
+                    let output = Self::drain_clean_output(&mut guard, false);
                     drop(guard);
                     let exit = self.poll_child_exit();
                     return PtyReadOutput {
@@ -585,7 +857,7 @@ mod unix_impl {
                     };
                 }
                 if guard.eof {
-                    let output = Self::drain_clean_output(&mut guard);
+                    let output = Self::drain_clean_output(&mut guard, true);
                     drop(guard);
                     let exit = self.wait_child_after_eof();
                     return PtyReadOutput {
@@ -596,11 +868,11 @@ mod unix_impl {
                     };
                 }
                 let now = Instant::now();
-                if !guard.unread.is_empty() {
+                if has_drainable_output(&guard) {
                     if let Some(last) = guard.last_activity {
                         let quiet = now.saturating_duration_since(last);
                         if quiet >= idle_settle || now >= deadline {
-                            let output = Self::drain_clean_output(&mut guard);
+                            let output = Self::drain_clean_output(&mut guard, false);
                             drop(guard);
                             let exit = self.poll_child_exit();
                             return PtyReadOutput {
@@ -620,7 +892,7 @@ mod unix_impl {
                     }
                 }
                 if now >= deadline {
-                    let output = Self::drain_clean_output(&mut guard);
+                    let output = Self::drain_clean_output(&mut guard, false);
                     drop(guard);
                     let exit = self.poll_child_exit();
                     return PtyReadOutput {
@@ -656,7 +928,8 @@ mod unix_impl {
         }
 
         pub fn close(&self) -> PtyCloseOutput {
-            let fg_pgrp = self.foreground_pgrp();
+            self.closing.store(true, Ordering::Release);
+            let fg_pgrp = self.try_foreground_pgrp();
             let exit = {
                 let mut reaper = self.reaper.lock().unwrap_or_else(|e| e.into_inner());
                 reaper.set_extra_pgrp(fg_pgrp);
@@ -670,19 +943,48 @@ mod unix_impl {
                     .clone()
                     .or(status)
             };
-            // Drop writer fd after reaping the child tree so all slave fds are closed
-            // and the reader thread unblocks with EIO immediately.
+            // Signal the reader thread (and any stalled `write_input`) to wake
+            // immediately even if a detached grandchild kept the slave PTY open.
+            let _ = self
+                .close_wake
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             let _ = self
                 .master_write
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
             if let Some(handle) = self.reader.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                let _ = handle.join();
+                let deadline = Instant::now() + Duration::from_millis(REAP_GRACE_MS);
+                let (lock, cv) = &*self.buffer;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !state.eof && !handle.is_finished() {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (next, _) = cv
+                        .wait_timeout(state, deadline.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = next;
+                }
+                let finished = state.eof || handle.is_finished();
+                drop(state);
+                if finished {
+                    let _ = handle.join();
+                } else {
+                    eprintln!(
+                        "tofu-core-rs pty: detached reader thread for session {:?} pid={} after {REAP_GRACE_MS}ms",
+                        self.id, self.pid
+                    );
+                    drop(handle);
+                }
             }
             let (lock, _) = &*self.buffer;
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let output = Self::drain_clean_output(&mut state);
+            state.eof = true;
+            let output = Self::drain_clean_output(&mut state, true);
             PtyCloseOutput {
                 session_id: self.id.clone(),
                 pid: self.pid,
@@ -1092,14 +1394,7 @@ pub(super) fn tool_run_pty_command(
         }
     }
 
-    let mut extra_env = BTreeMap::new();
-    if let Some(env_obj) = args.get("env").and_then(Value::as_object) {
-        for (k, v) in env_obj {
-            if let Some(vs) = v.as_str() {
-                extra_env.insert(k.clone(), vs.to_owned());
-            }
-        }
-    }
+    let mut extra_env = extract_caller_extra_env(args);
     if let Some(env) = scratch_env {
         for (key, value) in env {
             extra_env.insert(key.to_owned(), value);
@@ -1183,5 +1478,151 @@ pub(super) fn tool_run_pty_command(
         let _ = session.close();
         let (output, is_error) = format_pty_response(&session_id, pid, &read, false);
         ToolRun::Finished { output, is_error }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod w3a_tests {
+    use super::unix_impl::{incomplete_utf8_tail_len, PtyBufferState};
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn incomplete_utf8_tail_preserved_across_drains_and_flushed_on_eof() {
+        // Unit check on tail-length classifier.
+        assert_eq!(incomplete_utf8_tail_len(b"hello"), 0);
+        assert_eq!(incomplete_utf8_tail_len("中".as_bytes()), 0);
+        assert_eq!(incomplete_utf8_tail_len("🦀".as_bytes()), 0);
+        assert_eq!(incomplete_utf8_tail_len(&[0xC3]), 1);
+        assert_eq!(incomplete_utf8_tail_len(&[b'a', 0xE4, 0xB8]), 2);
+        assert_eq!(incomplete_utf8_tail_len(&[0xF0, 0x9F, 0xA6]), 3);
+        // Invalid overlong / surrogate / stray continuation bytes must NOT stall forever.
+        assert_eq!(incomplete_utf8_tail_len(&[0xC0]), 0);
+        assert_eq!(incomplete_utf8_tail_len(&[0xED, 0xA0]), 0);
+        assert_eq!(incomplete_utf8_tail_len(&[0x80]), 0);
+
+        // Multi-byte 3-byte (`中` = E4 B8 AD) and 4-byte (`🦀` = F0 9F A6 80) split across reads.
+        let mut state = PtyBufferState::default();
+        state.unread.extend([b'h', b'i', 0xE4, 0xB8]);
+        let part1 = PtySession::drain_clean_output(&mut state, false);
+        assert_eq!(part1, "hi");
+        assert_eq!(state.unread.len(), 2);
+
+        state.unread.extend([0xAD, b'-', 0xF0, 0x9F]);
+        let part2 = PtySession::drain_clean_output(&mut state, false);
+        assert_eq!(part2, "中-");
+        assert_eq!(state.unread.len(), 2);
+
+        state.unread.extend([0xA6, 0x80, b'!']);
+        let part3 = PtySession::drain_clean_output(&mut state, false);
+        assert_eq!(part3, "🦀!");
+        assert!(state.unread.is_empty());
+
+        // Genuinely truncated sequence at EOF flushes replacement character.
+        state.unread.extend([b'x', 0xE4, 0xB8]);
+        let part_before_eof = PtySession::drain_clean_output(&mut state, false);
+        assert_eq!(part_before_eof, "x");
+        assert_eq!(state.unread.len(), 2);
+        let at_eof = PtySession::drain_clean_output(&mut state, true);
+        assert_eq!(at_eof, "\u{FFFD}");
+        assert!(state.unread.is_empty());
+    }
+
+    #[test]
+    fn write_input_is_non_blocking_and_bounded_when_pty_buffer_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = PtySession::spawn(
+            "pty-w3a-full".into(),
+            PtySpawnOptions {
+                command: Some("stty raw -echo && printf 'RAW_READY\\n' && exec sleep 30"),
+                persistent_shell: false,
+                cwd: dir.path().to_path_buf(),
+                extra_env: BTreeMap::new(),
+                rows: DEFAULT_PTY_ROWS,
+                cols: DEFAULT_PTY_COLS,
+                sandbox: None,
+            },
+        )
+        .expect("spawn pty");
+
+        // Wait until the child switches the slave PTY into raw mode so Linux `n_tty`
+        // buffers bytes instead of discarding beyond 4095 in canonical `IMAXBEL` mode.
+        let ready_out = session
+            .read_incremental(
+                Duration::from_secs(2),
+                Duration::from_millis(200),
+                &CancelToken::new(),
+            )
+            .output;
+        assert!(
+            ready_out.contains("RAW_READY"),
+            "pty did not enter raw mode: {ready_out:?}"
+        );
+
+        // Write a large chunk while `sleep 30` never reads stdin; must return a bounded
+        // timeout error instead of deadlocking inside `master_write.lock()`.
+        let payload = vec![b'A'; 256 * 1024];
+        let started = Instant::now();
+        let res = session.write_input_with_timeout(&payload, Duration::from_millis(150));
+        let elapsed = started.elapsed();
+        let _ = session.close();
+
+        assert!(
+            res.is_err(),
+            "writing 256 KiB to an unread PTY should time out instead of blocking forever"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "non-blocking write_input took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn close_does_not_block_when_detached_grandchild_keeps_slave_pty_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("detached_pty.pid");
+        let cmd = format!(
+            "setsid sh -c 'echo $$ > \"{}\"; exec sleep 30' & printf 'ready\\n'; sleep 30",
+            pid_file.display()
+        );
+        let session = PtySession::spawn(
+            "pty-w3a-close".into(),
+            PtySpawnOptions {
+                command: Some(&cmd),
+                persistent_shell: false,
+                cwd: dir.path().to_path_buf(),
+                extra_env: BTreeMap::new(),
+                rows: DEFAULT_PTY_ROWS,
+                cols: DEFAULT_PTY_COLS,
+                sandbox: None,
+            },
+        )
+        .expect("spawn pty");
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !pid_file.is_file() && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let started = Instant::now();
+        let _closed = session.close();
+        let elapsed = started.elapsed();
+
+        // Clean up the detached test grandchild explicitly.
+        if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+            if let Ok(detached_pid) = raw.trim().parse::<libc::pid_t>() {
+                if detached_pid > 1 {
+                    unsafe {
+                        libc::kill(-detached_pid, libc::SIGKILL);
+                        libc::kill(detached_pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "PtySession::close() blocked waiting on detached grandchild holding slave PTY: {elapsed:?}"
+        );
     }
 }

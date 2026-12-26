@@ -416,8 +416,12 @@ fn grow_around<F>(count: usize, anchor: usize, mut fits: F, cap: Option<usize>) 
 where
     F: FnMut(usize, usize) -> bool,
 {
-    let mut lo = anchor;
-    let mut hi = anchor + 1;
+    if count == 0 {
+        return (0, 0);
+    }
+    let clamped_anchor = anchor.min(count - 1);
+    let mut lo = clamped_anchor;
+    let mut hi = clamped_anchor + 1;
     let mut open_newer = true;
     let mut open_older = true;
     while (open_newer || open_older) && cap.is_none_or(|c| hi - lo < c) {
@@ -466,16 +470,24 @@ fn clamp_value(v: &Value, budget: usize, max_items: Option<usize>) -> Value {
         Value::Array(arr) => {
             if let Some(mi) = max_items {
                 if arr.len() > mi {
-                    let keep_head = 1.max(mi / 2);
-                    let keep_tail = 1.max(mi.saturating_sub(keep_head));
-                    let omitted = arr.len() - keep_head - keep_tail;
+                    if mi == 0 {
+                        return Value::Array(vec![json!({"omittedItems": arr.len()})]);
+                    }
+                    let keep_head = (mi / 2).max(1).min(mi);
+                    let keep_tail = mi.saturating_sub(keep_head);
+                    let omitted = arr
+                        .len()
+                        .saturating_sub(keep_head)
+                        .saturating_sub(keep_tail);
                     let mut out = Vec::with_capacity(keep_head + 1 + keep_tail);
                     for x in &arr[..keep_head] {
                         out.push(clamp_value(x, budget, max_items));
                     }
                     out.push(json!({"omittedItems": omitted}));
-                    for x in &arr[arr.len() - keep_tail..] {
-                        out.push(clamp_value(x, budget, max_items));
+                    if keep_tail > 0 {
+                        for x in &arr[arr.len() - keep_tail..] {
+                            out.push(clamp_value(x, budget, max_items));
+                        }
                     }
                     return Value::Array(out);
                 }
@@ -597,7 +609,7 @@ fn render_raw(payload: &Value) -> RpcResult<Value> {
     } else {
         let end = match before {
             None => total,
-            Some(b) => (b - 1).clamp(0, total as i64) as usize,
+            Some(b) => b.saturating_sub(1).clamp(0, total as i64) as usize,
         };
         let head_n = transcript_head.min(end);
         let hb: Vec<(usize, Value)> = (0..head_n).map(|i| (i, all_msgs[i].clone())).collect();
@@ -1010,7 +1022,7 @@ pub fn dispatch(op: &str, payload: &Value) -> RpcResult<Value> {
                 None => total,
                 Some(b) => b.clamp(0, total as i64) as usize,
             };
-            if end <= head + tail {
+            if end <= head.saturating_add(tail) {
                 let kept: Vec<Value> = (0..end).map(|i| json!([i, messages[i]])).collect();
                 return Ok(json!({"kept": kept, "omitted": 0, "total": total}));
             }
@@ -1046,7 +1058,7 @@ pub fn dispatch(op: &str, payload: &Value) -> RpcResult<Value> {
                 (Vec::new(), 0usize)
             } else {
                 let tail_end = tail_end_i as usize;
-                if tail_end < head + tail {
+                if tail_end < head.saturating_add(tail) {
                     let k = (0..=tail_end).map(|i| json!([i, messages[i]])).collect();
                     (k, 0)
                 } else {
@@ -1246,8 +1258,6 @@ pub fn dispatch(op: &str, payload: &Value) -> RpcResult<Value> {
                 |low, high| block_lens[low..high].iter().sum::<usize>() <= budget,
                 limit,
             );
-            let first = pairs[lo].0 + 1;
-            let last = pairs[hi - 1].0 + 1;
             let mut header = vec![
                 "═".repeat(60),
                 format!("Referenced Conversation: \"{title}\""),
@@ -1257,6 +1267,17 @@ pub fn dispatch(op: &str, payload: &Value) -> RpcResult<Value> {
                 header.push(format!("   {CURRENT_CONVERSATION_NOTE}"));
             }
             header.push(format!("   Messages: {total}"));
+            if pairs.is_empty() || lo >= hi {
+                header.push(format!(
+                    "   Showing 0 of {total} around Turn {turn_id} (message #{})",
+                    anchor_seq + 1
+                ));
+                header.push("═".repeat(60));
+                let result = header.join("\n").trim_end().to_owned();
+                return Ok(Value::String(clamp_prose(&result, max_chars)));
+            }
+            let first = pairs[lo].0 + 1;
+            let last = pairs[hi - 1].0 + 1;
             header.push(format!(
                 "   Showing #{first}–#{last} of {total} around Turn {turn_id} (message #{})",
                 anchor_seq + 1

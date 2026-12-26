@@ -3753,6 +3753,43 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
       security:
       - bearerAuth: []
+  /api/desktop/ws:
+    get:
+      operationId: desktop_ws_get
+      tags:
+      - devices
+      summary: Paired desktop node bridge WebSocket
+      description: Full-duplex command transport for a paired tofu-node desktop host (subprotocol tofu.desktop.v3).
+      parameters: []
+      responses:
+        '101':
+          description: WebSocket upgrade
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Service unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      security:
+      - bearerAuth: []
   /mcp:
     post:
       operationId: mcp_streamable_http_post

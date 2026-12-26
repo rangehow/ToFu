@@ -359,15 +359,19 @@ fn get_workspace_ast_cache(canonical_root: &Path) -> Arc<Mutex<WorkspaceAstCache
     )
 }
 
+fn prune_ast_caches_locked(map: &mut HashMap<PathBuf, Arc<Mutex<WorkspaceAstCache>>>) -> usize {
+    let before = map.len();
+    map.retain(|root, _| root.is_dir());
+    before.saturating_sub(map.len())
+}
+
 /// `ResourceClass::Retention` cleanup: evict AST & symbol caches belonging to
 /// workspace/worktree directories that no longer exist on disk.
 pub fn prune_ast_caches() -> usize {
     let mut map = workspace_ast_caches()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let before = map.len();
-    map.retain(|root, _| root.is_dir());
-    before.saturating_sub(map.len())
+    prune_ast_caches_locked(&mut map)
 }
 
 /// Cumulative count of per-file AST parses performed for `workspace` in the
@@ -1225,7 +1229,40 @@ mod tests {
                 .unwrap();
         assert!(after_del.is_empty());
 
+        assert!(
+            workspace_ast_caches()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&canon),
+            "indexed workspace must be resident before removal"
+        );
         let _ = fs::remove_dir_all(&ws);
-        assert!(prune_ast_caches() >= 1);
+        // Evict deleted workspace from the process-global cache. Under parallel
+        // `cargo test --lib`, a sibling test's `get_workspace_ast_cache` may
+        // have opportunistically evicted `canon` first, so assert absence from
+        // the global map and exercise `prune_ast_caches_locked` directly for
+        // the exact eviction count and live-entry retention contract.
+        let _ = prune_ast_caches();
+        assert!(
+            !workspace_ast_caches()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&canon),
+            "deleted workspace must not remain in the AST cache after pruning"
+        );
+
+        let live_dir = std::env::temp_dir();
+        let mut isolated = HashMap::new();
+        isolated.insert(
+            canon.clone(),
+            Arc::new(Mutex::new(WorkspaceAstCache::new())),
+        );
+        isolated.insert(
+            live_dir.clone(),
+            Arc::new(Mutex::new(WorkspaceAstCache::new())),
+        );
+        assert_eq!(prune_ast_caches_locked(&mut isolated), 1);
+        assert!(!isolated.contains_key(&canon));
+        assert!(isolated.contains_key(&live_dir));
     }
 }

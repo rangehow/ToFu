@@ -161,7 +161,19 @@ connection. The argument test exercises reuse in an isolated directory.
 Refreshing an SSH node collects OS, compute and toolchain facts and checks
 its registered workspace directories in the same pinned SSH session.
 Storage evidence reports the roots that answered and filesystem capacity
-when they share one reported filesystem. Disk measurements are observational.
+when they share one reported filesystem, only when the reported total is
+positive and free does not exceed it. Disk measurements are observational.
+Accelerator facts require explicit GPU probe rows with a positive total or
+positive free measurement: the `nvidia-smi` executable alone reports only its
+toolchain and never synthesizes a GPU. Failed, malformed, or all-zero GPU rows
+are ignored instead of reporting zero memory, unknown memory stays omitted,
+and aggregate free VRAM is emitted only when every reported GPU row carries a
+valid free measurement (an explicit measured zero is retained). The probe
+timestamp is taken when the pinned SSH session completes, so a slow probe does
+not backdate freshness. Recognized keys whose values are all empty (the script
+header lines can be empty when every local command fails), as well as output
+with no recognized probe facts, fail closed instead of producing a fresh empty
+manifest; a successful probe reporting zero GPU cards remains fresh.
 The SSH probe stores one latest observation per owner and node. Its digest
 binds the observation to the registered connection and roots. Discovery
 refreshes leave the reviewed configuration revision available for approval.

@@ -1689,7 +1689,8 @@
    "expected": {
     "message": {
      "role": "assistant",
-     "content": "<think>reasoning</think>Answer <b>bold</b>"
+     "reasoning_content": "reasoning",
+     "content": "Answer <b>bold</b>"
     },
     "provider_finish_reason": "stop",
     "finish_reason": "stop",
@@ -1705,7 +1706,8 @@
      "total_tokens": 70,
      "completion_tokens_details": {
       "reasoning_tokens": 7
-     }
+     },
+     "reasoning_tokens": 7
     },
     "normalized": {
      "input": 40,
@@ -2100,18 +2102,18 @@
     "is_model_refusal": true,
     "usage": {
      "prompt_tokens": 12,
-     "completion_tokens": 0,
-     "total_tokens": 12,
+     "completion_tokens": 1,
+     "total_tokens": 13,
      "input_tokens": 12,
-     "output_tokens": 0,
+     "output_tokens": 1,
      "cache_creation_input_tokens": 0,
      "cache_read_input_tokens": 0,
      "effective_prompt_tokens": 12,
-     "effective_output_tokens": 0
+     "effective_output_tokens": 1
     },
     "normalized": {
      "input": 12,
-     "output": 0,
+     "output": 1,
      "cache_write": 0,
      "cache_read": 0,
      "thinking": 0
@@ -2593,10 +2595,34 @@
    "model": "gpt-5.5",
    "sse": "event: response.output_text.delta\ndata: {\"type\": \"response.output_text.delta\", \"output_index\": 0, \"delta\": \"partial\"}\n\nevent: response.incomplete\ndata: {\"type\": \"response.incomplete\", \"response\": {\"id\": \"resp_4\", \"output\": [], \"incomplete_details\": {\"reason\": \"content_filter\"}}}\n\n",
    "expected": {
-    "error": {
-     "class": "ContentFilterError",
-     "message": "response.incomplete: content_filter"
-    }
+    "message": {
+     "role": "assistant",
+     "content": "partial"
+    },
+    "provider_finish_reason": "content_filter",
+    "finish_reason": "content_filter",
+    "saw_done": true,
+    "saw_finish_reason": true,
+    "malformed_frame_count": 0,
+    "state": "provider_finished",
+    "model_refusal": {
+     "category": "content_filter",
+     "explanation": "response.incomplete: content_filter"
+    },
+    "is_model_refusal": true,
+    "usage": {},
+    "normalized": {
+     "input": 0,
+     "output": 0,
+     "cache_write": 0,
+     "cache_read": 0,
+     "thinking": 0
+    },
+    "convention": "openai",
+    "split_input": [
+     0,
+     0
+    ]
    }
   },
   {

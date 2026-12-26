@@ -6,9 +6,9 @@ use super::watchdog_snapshot::{
 use super::{
     auto_resolve_conversation_fault_signals, drain_pending_watchdog_messages,
     emit_watchdog_fault_signal, record_watchdog_review_watermark, tool_channel_threads,
-    tool_router_instruction_cancel, tool_router_instruction_create, tool_router_instruction_list,
-    tool_router_portfolio, tool_watchdog_message, tool_watchdog_notify_router,
-    tool_watchdog_snapshot,
+    tool_get_router_projects, tool_router_instruction_cancel, tool_router_instruction_create,
+    tool_router_instruction_list, tool_router_portfolio, tool_watchdog_message,
+    tool_watchdog_notify_router, tool_watchdog_snapshot,
 };
 use crate::engine::tools::coordination_runtime::{
     binding_key, record_put, router_home_path, CoordinationContext, COORDINATION_BINDING_NAMESPACE,
@@ -1806,4 +1806,129 @@ fn wave2_coalesces_busy_lead_wakes_into_lead_inbox_and_owner_scopes_watchdog_sig
     assert_eq!(rows[0]["value"]["owner"], json!(owner));
     let resolved = auto_resolve_conversation_fault_signals(&client, owner, "conv-sig-w2", "ok");
     assert_eq!(resolved, 1);
+}
+
+#[test]
+fn get_router_projects_includes_semantic_summaries_and_owner_workspace_roots() {
+    let db = RcwDb::start("router-atlas", 7);
+    let client = db.client();
+    let owner = db.owner_id;
+
+    let umbrella = db.root.join("portfolio-umbrella");
+    let knowledge = umbrella.join("knowledge-restored");
+    let acl_dir = umbrella.join("acl2027-papers");
+    std::fs::create_dir_all(knowledge.join(".tofu/memory")).unwrap();
+    std::fs::create_dir_all(&acl_dir).unwrap();
+    std::fs::write(
+        knowledge.join(".tofu/memory/STATE.md"),
+        "# Knowledge Track\nOwns 3 RAG papers in knowledge-restored.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        umbrella.join("README.md"),
+        "# Research Portfolio\nUmbrella workspace across all ACL 2027 repositories.\n",
+    )
+    .unwrap();
+    std::fs::write(umbrella.join("PAPER_PORTFOLIO.md"), "# Master Index\n").unwrap();
+
+    let data_root = db.root.join("data");
+    std::fs::create_dir_all(data_root.join("config")).unwrap();
+    std::fs::write(
+        data_root.join("config").join("folders.json"),
+        json!([
+            {"ownerUserId": owner, "name": "recover", "projectPath": umbrella.to_string_lossy()},
+            {"ownerUserId": owner, "name": "knowledge", "projectPath": knowledge.to_string_lossy()},
+            {"ownerUserId": 99, "name": "other-owner", "projectPath": acl_dir.to_string_lossy()},
+        ])
+        .to_string(),
+    )
+    .unwrap();
+
+    let k_norm = crate::engine::tools::coordination_runtime::normalize_project_path(
+        &knowledge.to_string_lossy(),
+    );
+    let bind_key = binding_key(owner, &k_norm);
+    client
+        .command(
+            "record.put",
+            json!({
+                "namespace": COORDINATION_BINDING_NAMESPACE,
+                "key": bind_key,
+                "user_id": owner,
+                "value": {
+                    "projectPath": k_norm,
+                    "conversationId": "coord-knowledge",
+                    "lifecycleState": "active",
+                },
+            })
+            .as_object(),
+            Some("bind-knowledge-atlas"),
+            None,
+        )
+        .unwrap();
+
+    let st = StorageToolContext {
+        client: &client,
+        owner_user_id: owner,
+        conversation_id: "router-home-conv",
+        task_id: "task-atlas",
+        turn_id: "turn-atlas",
+        call_id: "call-atlas",
+        frame_id: 0,
+        pending_subframe_folds: None,
+    };
+    let cc = CoordinationContext {
+        storage: &st,
+        role: SessionRole::GlobalRouterL0,
+        workspace: &data_root,
+        data_root: Some(&data_root),
+        bound_project_path: None,
+        registry: None,
+        human_gates: None,
+        channel_outbox_wake: None,
+    };
+
+    let ToolRun::Finished {
+        output,
+        is_error: false,
+    } = tool_get_router_projects(&cc, &json!({}))
+    else {
+        panic!("get_router_projects must succeed");
+    };
+    let parsed: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(parsed["count"], json!(1), "{parsed}");
+    let summary = parsed["projects"][0]["summary"].as_str().unwrap_or("");
+    assert!(
+        summary.contains("Knowledge Track") && summary.contains("RAG papers"),
+        "{parsed}"
+    );
+
+    let ws_roots = parsed["workspace_roots"]
+        .as_array()
+        .expect("workspace_roots");
+    assert_eq!(
+        ws_roots.len(),
+        2,
+        "must exclude other owner roots: {ws_roots:?}"
+    );
+    let recover = ws_roots
+        .iter()
+        .find(|r| r["name"] == "recover")
+        .expect("recover umbrella root");
+    assert_eq!(recover["bound"], json!(false));
+    assert!(
+        recover["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Research Portfolio"),
+        "{recover}"
+    );
+    let entries: Vec<&str> = recover["entries"]
+        .as_array()
+        .expect("umbrella top-level entries")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(entries.contains(&"acl2027-papers/"), "{entries:?}");
+    assert!(entries.contains(&"PAPER_PORTFOLIO.md"), "{entries:?}");
 }

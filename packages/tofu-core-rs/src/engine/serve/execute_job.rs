@@ -3467,36 +3467,17 @@ fn execute_conversation_attempt(
         .map(|publication| publication.path.clone())
         .or(explicit_workspace_path)
         .unwrap_or_else(|| ctx.data_root.clone());
-    let mut extra_workspace_roots: Vec<PathBuf> = attempt_config
-        .get("projectPaths")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-                .collect()
-        })
-        .unwrap_or_default();
-    let read_only_roots: Vec<PathBuf> = attempt_config
-        .get("readOnlyPaths")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-                .collect()
-        })
-        .unwrap_or_default();
+    let (configured_extra_roots, configured_read_only_roots) =
+        super::super::tools::coordination_runtime::extract_configured_workspace_roots(
+            &attempt_config,
+        );
     let t_surface_ms = surface_start.elapsed().as_millis() as u64;
     let provider_start = std::time::Instant::now();
 
     let discover_hooks_needed = has_project_workspace
         && standard_turn_tools_allowed
         && session_role != super::super::tools::SessionRole::Watchdog;
-    let need_global_router_roots = session_role == super::super::tools::SessionRole::GlobalRouterL0;
-    let (provider_result, discovered_declarative_hook, router_extra_roots) =
+    let (provider_result, discovered_declarative_hook, (extra_workspace_roots, read_only_roots)) =
         std::thread::scope(|scope| {
             let provider_h = scope.spawn(|| {
                 build_provider_with_routing_store_and_health(
@@ -3518,19 +3499,27 @@ fn execute_conversation_attempt(
                 }
             });
             let mcp_roots_h = scope.spawn(|| {
-                let router_roots = if need_global_router_roots {
-                    super::super::tools::coordination_runtime::owner_project_workspace_roots(
-                        ctx.client.as_ref(),
-                        &ctx.data_root,
+                let (extra_roots, ro_roots) =
+                    super::super::tools::coordination_runtime::resolve_role_workspace_roots(
+                        session_role,
+                        &workspace_dir,
+                        configured_extra_roots,
+                        configured_read_only_roots,
+                        Some(ctx.client.as_ref()),
+                        Some(ctx.data_root.as_path()),
                         ctx.owner_user_id,
-                    )
-                } else {
-                    Vec::new()
-                };
+                    );
                 if let Some(mcp_client) = ctx.mcp_client.as_ref() {
                     if !mcp_client.is_unspawned_without_enabled_servers(ctx.owner_user_id) {
                         let mut roots = vec![workspace_dir.clone()];
-                        for extra in extra_workspace_roots.iter().chain(router_roots.iter()) {
+                        let extra_iter = extra_roots.iter();
+                        let ro_iter =
+                            if session_role == super::super::tools::SessionRole::GlobalRouterL0 {
+                                ro_roots.as_slice()
+                            } else {
+                                &[]
+                            };
+                        for extra in extra_iter.chain(ro_iter.iter()) {
                             if !roots.contains(extra) {
                                 roots.push(extra.clone());
                             }
@@ -3538,7 +3527,7 @@ fn execute_conversation_attempt(
                         let _ = mcp_client.set_workspace_roots(ctx.owner_user_id, &roots);
                     }
                 }
-                router_roots
+                (extra_roots, ro_roots)
             });
             let hooks_h = scope.spawn(|| {
                 discover_hooks_needed
@@ -3560,14 +3549,6 @@ fn execute_conversation_attempt(
                 mcp_roots_h.join().unwrap_or_default(),
             )
         });
-    for root in router_extra_roots {
-        if !extra_workspace_roots
-            .iter()
-            .any(|existing| existing == &root)
-        {
-            extra_workspace_roots.push(root);
-        }
-    }
     let t_provider_ms = provider_start.elapsed().as_millis() as u64;
     let tools_setup_start = std::time::Instant::now();
     let (mut provider, route_context) = match provider_result {

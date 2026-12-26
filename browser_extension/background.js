@@ -15,6 +15,7 @@
 importScripts(
   'worker/command-timeouts.generated.js',
   'worker/server-url.js',
+  'worker/security-guards.js',
   'worker/main-document.js',
   'worker/result-outbox.js',
   'worker/command-execution.js',
@@ -180,7 +181,6 @@ function bridgeConnection() {
 const bridgeOutbox = new BrowserResultOutbox({
   sessionStorage: typeof chrome !== 'undefined' && chrome.storage ? chrome.storage.session : null,
 });
-void bridgeOutbox.restore();
 const bridgeCommands = new BrowserCommandExecutor({
   outbox: bridgeOutbox,
   createResources: () => _createTemporaryTabScope(),
@@ -348,8 +348,26 @@ chrome.runtime.onStartup.addListener(() => {
   init();
 });
 
-// Keep-alive: restart poll if Service Worker was killed and restarted
-chrome.alarms.create('keepAlive', { periodInMinutes: 0.4 });
+// Keep-alive: restart poll if Service Worker was killed and restarted.
+// Register idempotently respecting Chrome MV3's >= 0.5 min alarm contract.
+(function ensureKeepAliveAlarm() {
+  if (!chrome.alarms || typeof chrome.alarms.create !== 'function') return;
+  const createAlarm = () => {
+    try { chrome.alarms.create('keepAlive', { periodInMinutes: 0.5 }); } catch (_) {}
+  };
+  if (typeof chrome.alarms.get === 'function') {
+    try {
+      const maybePromise = chrome.alarms.get('keepAlive', (existing) => {
+        if (!existing) createAlarm();
+      });
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise.then((existing) => { if (!existing) createAlarm(); }).catch(() => {});
+      }
+      return;
+    } catch (_) {}
+  }
+  createAlarm();
+})();
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name !== 'keepAlive') return;
@@ -411,19 +429,30 @@ function adoptBridgePreseed(storageData, generation) {
     .catch(() => { /* no preseed in this package — manual pairing still works */ });
 }
 
+let _initInFlight = null;
+
 function init() {
+  if (_initInFlight) return _initInFlight;
   const generation = ++serverConfigurationGeneration;
   _reapOrphanedRepairTab();
   _recoverTemporaryTabs().catch((error) => {
     console.warn('[TemporaryTabs] recovery failed:', _textForDiagnostic(error));
   });
   _restoreAutomationTabs();
+  const outboxRestore = bridgeOutbox.restore();
   // Generate or restore a stable client ID for per-device command routing.
   // Then adopt the download-time preseed (if any) BEFORE server detection,
   // so a freshly-installed package pairs with zero user input.
   // v4 base keys: ['clientId', 'bridgeSecret', 'serverUrl']; profileName is
   // optional v5 identity metadata and never changes preseed adoption.
+  let resolveInit;
+  _initInFlight = new Promise((resolve) => { resolveInit = resolve; });
+  const completeInit = () => {
+    _initInFlight = null;
+    if (resolveInit) resolveInit();
+  };
   chrome.storage.local.get(['clientId', 'bridgeSecret', 'serverUrl', 'profileName'], (data) => {
+    data = data || {};
     if (data.clientId) {
       CLIENT_ID = data.clientId;
     } else {
@@ -456,21 +485,27 @@ function init() {
       if (storedServerNorm.ok && !SAVED_SERVERS.includes(storedServerNorm.url)) {
         _rememberSavedServer(storedServerNorm.url, false);
       }
-      identityHydrated = true;
-      if (pollingAfterIdentity) startPolling();
-      console.log('[Bridge] Client ID:', CLIENT_ID,
-                  BRIDGE_SECRET ? '(bridge secret configured)' : '');
-      if (generation !== serverConfigurationGeneration) return;
-      if (data.serverUrl !== undefined && typeof data.serverUrl !== 'string') {
-        console.warn('[Bridge] Stored server address rejected: expected a string.');
-        return;
-      }
-      adoptBridgePreseed(data, generation).then(adopted => {
-        if (!adopted && generation === serverConfigurationGeneration) autoDetectServer(generation);
+      // Wait for outbox restoration from chrome.storage.session before polling
+      // so cold-wake empty polls can never wipe pre-crash receipts.
+      Promise.resolve(outboxRestore).catch(() => 0).then(() => {
+        identityHydrated = true;
+        completeInit();
+        if (pollingAfterIdentity) startPolling();
+        console.log('[Bridge] Client ID:', CLIENT_ID,
+                    BRIDGE_SECRET ? '(bridge secret configured)' : '');
+        if (generation !== serverConfigurationGeneration) return;
+        if (data.serverUrl !== undefined && typeof data.serverUrl !== 'string') {
+          console.warn('[Bridge] Stored server address rejected: expected a string.');
+          return;
+        }
+        adoptBridgePreseed(data, generation).then(adopted => {
+          if (!adopted && generation === serverConfigurationGeneration) autoDetectServer(generation);
+        });
       });
     };
     chrome.storage.local.get(['bridgeSecretsByOrigin', 'savedServers'], finishInit);
   });
+  return _initInFlight;
 }
 
 function setBridgeSecret(secret, originOverride) {
@@ -626,22 +661,44 @@ function setServer(input) {
 /* The web app pins browser automation to THIS machine by reading the DOM
  * stamp left by origin_marker.js — without it the server sees an anonymous
  * fleet of polling devices (two computers, one account) and any can win a
- * given call. Registration must be dynamic: the paired origin is only known
- * at runtime. Same-id re-registration is a cheap replace. */
-function registerOriginMarker(serverUrl) {
+ * given call. Registration must be dynamic: the paired origin + mount path
+ * prefix is only known at runtime. In MV3, registerContentScripts rejects
+ * with "Duplicate script ID" when updating an existing registration, so we
+ * update in place (or unregister first) whenever the user switches servers. */
+async function registerOriginMarker(serverUrl) {
   if (!chrome.scripting || !chrome.scripting.registerContentScripts) return;
-  let origin;
-  try {
-    origin = new URL(serverUrl).origin;
-  } catch (e) {
-    return;
-  }
-  chrome.scripting.registerContentScripts([{
+  const match = originMarkerMatchPattern(serverUrl);
+  if (!match) return;
+  const script = {
     id: 'tofu-origin-marker',
     js: ['origin_marker.js'],
-    matches: [origin + '/*'],
+    matches: [match],
     runAt: 'document_start',
-  }]).catch((e) => console.warn('[Bridge] origin marker registration failed:', e));
+  };
+  try {
+    let existing = [];
+    if (typeof chrome.scripting.getRegisteredContentScripts === 'function') {
+      existing = await chrome.scripting.getRegisteredContentScripts({ ids: ['tofu-origin-marker'] });
+    }
+    if (Array.isArray(existing) && existing.length > 0) {
+      if (typeof chrome.scripting.updateContentScripts === 'function') {
+        await chrome.scripting.updateContentScripts([script]);
+        return;
+      }
+      if (typeof chrome.scripting.unregisterContentScripts === 'function') {
+        await chrome.scripting.unregisterContentScripts({ ids: ['tofu-origin-marker'] });
+      }
+    }
+    await chrome.scripting.registerContentScripts([script]);
+  } catch (e) {
+    if (typeof chrome.scripting.updateContentScripts === 'function') {
+      try {
+        await chrome.scripting.updateContentScripts([script]);
+        return;
+      } catch (_) {}
+    }
+    console.warn('[Bridge] origin marker registration failed:', e);
+  }
 }
 
 // ══════════════════════════════════════════
@@ -866,10 +923,93 @@ function withTimeout(promise, ms, timeoutMsg) {
 }
 
 // ══════════════════════════════════════════
-//  Command Router
+//  Command Router & Centralized Pre-Execution Security Gate
 // ══════════════════════════════════════════
 
+const _TAB_READ_COMMANDS = new Set([
+  'read_tab', 'screenshot_tab', 'get_interactive_elements', 'summarize_page',
+  'get_app_state', 'page_state', 'page_snapshot', 'page_som_overlay',
+  'form_inspect', 'resolve_download_url', 'devtools', 'network_capture_start',
+]);
+
+const _TAB_MUTATE_COMMANDS = new Set([
+  'execute_js', 'page_execute', 'click_element', 'page_click',
+  'set_checked', 'page_check', 'select_option', 'page_select',
+  'hover_element', 'keyboard_input', 'page_press', 'type_text',
+  'page_fill', 'page_drag', 'page_upload', 'page_dialog',
+  'page_batch', 'scroll_page', 'wait_for_element', 'go_back', 'go_forward',
+]);
+
+const _AUTHORIZED_TAB_SYMBOL = Symbol('tofu.authorizedTab');
+
+async function _enforceCommandSecurity(type, params) {
+  const p = params && typeof params === 'object' ? params : {};
+  const isRead = _TAB_READ_COMMANDS.has(type);
+  const isMutate = _TAB_MUTATE_COMMANDS.has(type);
+
+  if (isRead || isMutate) {
+    if (p.tabId == null) {
+      if (type === 'screenshot_tab') return null; // cmdScreenshotTab resolves active tab and validates it
+      return null; // Let command throw its canonical missing-tabId error
+    }
+    let tab;
+    try {
+      tab = await chrome.tabs.get(Number(p.tabId));
+    } catch (e) {
+      throw _tofuError(`Tab ${p.tabId} not found: ${e.message}`, 'precheck', { code: 'tab_not_found' });
+    }
+    if (tab && tab.url && isProtectedUrl(tab.url)) {
+      throw _tofuError(`Cannot access protected page: ${tab.url}`, 'precheck', { code: 'protected_url' });
+    }
+    if (isMutate && _isOwnServerTab(tab)) {
+      throw _tofuError(
+        `Cannot execute mutating command '${type}' on the Tofu client tab`,
+        'precheck',
+        { code: 'own_server_tab_protected' },
+      );
+    }
+    await _assertExpectedDomain(p, tab);
+    return tab;
+  }
+
+  if (type === 'navigate' || type === 'update_tab') {
+    if (p.url != null && String(p.url).trim()) {
+      const targetUrl = String(p.url).trim();
+      if (!/^https?:\/\//i.test(targetUrl) || isProtectedUrl(targetUrl)) {
+        throw _tofuError(`Cannot navigate to protected or non-HTTP(S) URL: ${_urlForDiagnostic(targetUrl)}`, 'precheck', { code: 'protected_url' });
+      }
+      if (isBinaryAssetUrl(targetUrl)) {
+        throw _tofuError(`Refusing to navigate tab to binary asset URL: ${_urlForDiagnostic(targetUrl)}`, 'precheck', { code: 'binary_asset_url' });
+      }
+    }
+    if (p.tabId != null) {
+      const tab = await chrome.tabs.get(Number(p.tabId));
+      if (type === 'update_tab' && p.url != null && _isOwnServerTab(tab)) {
+        throw _tofuError('Cannot navigate the Tofu client tab via update_tab', 'precheck', { code: 'own_server_tab_protected' });
+      }
+      await _assertExpectedDomain(p, tab);
+      return tab;
+    }
+    return null;
+  }
+
+  if (type === 'create_tab') {
+    const requestedUrl = String(p.url || '').trim();
+    if (requestedUrl && requestedUrl !== 'about:blank') {
+      if (!/^https?:\/\//i.test(requestedUrl) || isProtectedUrl(requestedUrl)) {
+        throw _tofuError(`Cannot open protected or non-HTTP(S) URL: ${_urlForDiagnostic(requestedUrl)}`, 'precheck', { code: 'protected_url' });
+      }
+    }
+  }
+  return null;
+}
+
 async function executeCommand(type, params, temporaryTabs, connection = bridgeConnection()) {
+  const authorizedTab = await _enforceCommandSecurity(type, params);
+  if (authorizedTab && params && typeof params === 'object') {
+    params = Object.assign({}, params);
+    params[_AUTHORIZED_TAB_SYMBOL] = authorizedTab;
+  }
   switch (type) {
     case 'list_tabs':      return cmdListTabs(params);
     case 'read_tab':       return cmdReadTab(params);
@@ -1236,6 +1376,10 @@ async function cmdExecuteJs(params) {
   if (tab.url && isProtectedUrl(tab.url)) {
     throw new Error(`Cannot execute JS in protected page: ${tab.url}`);
   }
+  if (_isOwnServerTab(tab)) {
+    throw _tofuError('Cannot execute JS in the Tofu client tab', 'precheck', { code: 'own_server_tab_protected' });
+  }
+  await _assertExpectedDomain(params, tab);
 
   // Try MAIN world first (full page context), fall back to ISOLATED
   for (const world of ['MAIN', 'ISOLATED']) {
@@ -2055,9 +2199,10 @@ async function cmdGetAppState(params) {
   if (tab.url && isProtectedUrl(tab.url)) {
     throw new Error(`Cannot read protected page: ${tab.url}`);
   }
+  await _assertExpectedDomain(params, tab);
 
   const results = await chrome.scripting.executeScript({
-    target: { tabId },
+    target: _pageTarget(params),
     world: 'MAIN',
     func: _getAppState,
     args: [params.depth || 'shallow'],
@@ -2069,8 +2214,8 @@ async function cmdGetAppState(params) {
   return { error: 'Failed to get app state' };
 }
 
-function _getAppState(深度) {
-  const result = { framework: null, data: {}, chartData: null, globalVars: {} };
+function _getAppState(depth) {
+  const result = { framework: null, depth: String(depth || 'shallow'), data: {}, chartData: null, globalVars: {} };
 
   // Detect Vue
   if (window.__VUE_DEVTOOLS_GLOBAL_HOOK__ || window.Vue) {
@@ -2080,10 +2225,11 @@ function _getAppState(深度) {
       for (const appEl of apps) {
         if (appEl.__vue_app__?._instance) {
           const vm = appEl.__vue_app__._instance;
+          const gp = vm.appContext?.config?.globalProperties || {};
           result.vueInstance = {
-            globalProperties: vm.appContext?.config?.globalProperties || {},
-            hasRouter: !!(vm.appContext?.config?.globalProperties?.$router),
-            hasStore: !!(vm.appContext?.config?.globalProperties?.$store),
+            globalPropertyKeys: Object.keys(gp).slice(0, 50),
+            hasRouter: !!gp.$router,
+            hasStore: !!gp.$store,
           };
           // Try to extract component tree (simplified)
           try {
@@ -2183,9 +2329,23 @@ async function _acquireCdp(tabId, purpose) {
         session.closing.catch(() => {}),
         new Promise((resolve) => setTimeout(resolve, CDP_SETTLE_TIMEOUT_MS)),
       ]);
-      if (session.closing && _cdpSessions.get(normalizedTabId) === session) {
-        // The previous detach never settled — drop the wedged session record
-        // so a fresh attach attempt reports Chrome's real state.
+      if (session.closing && !session.detached && _cdpSessions.get(normalizedTabId) === session) {
+        // Reconcile against Chrome's real debugger targets instead of blindly
+        // deleting a still-attached session and colliding on attach.
+        let stillAttached = true;
+        if (chrome.debugger && typeof chrome.debugger.getTargets === 'function') {
+          try {
+            const targets = await chrome.debugger.getTargets();
+            stillAttached = Array.isArray(targets) && targets.some(
+              (t) => Number(t && t.tabId) === normalizedTabId && t.attached,
+            );
+          } catch (_) {}
+        }
+        if (stillAttached) {
+          throw new Error('Previous DevTools detach is still pending for this tab');
+        }
+        session.attached = false;
+        session.detached = true;
         _cdpSessions.delete(normalizedTabId);
       }
       continue;
@@ -2196,6 +2356,7 @@ async function _acquireCdp(tabId, purpose) {
         tabId: normalizedTabId,
         target,
         holders: new Map(),
+        domains: new Map(), // domain -> Set<leaseId>
         tail: Promise.resolve(),
         attached: false,
         detached: false,
@@ -2225,12 +2386,77 @@ async function _acquireCdp(tabId, purpose) {
   }
 }
 
+async function _enableCdpDomain(lease, domain, params) {
+  const session = lease && lease.session;
+  if (!session || session.detached) {
+    throw new Error('DevTools session is no longer attached');
+  }
+  if (!session.domains) session.domains = new Map();
+  let holders = session.domains.get(domain);
+  const firstHolder = !holders || holders.size === 0;
+  if (!holders) {
+    holders = new Set();
+    session.domains.set(domain, holders);
+  }
+  holders.add(lease.leaseId);
+  if (firstHolder || params !== undefined) {
+    try {
+      await chrome.debugger.sendCommand(
+        lease.target,
+        `${domain}.enable`,
+        ...(params !== undefined ? [params] : []),
+      );
+    } catch (error) {
+      holders.delete(lease.leaseId);
+      if (holders.size === 0) session.domains.delete(domain);
+      throw error;
+    }
+  }
+}
+
+async function _disableCdpDomain(lease, domain) {
+  const session = lease && lease.session;
+  if (!session || !session.domains) return;
+  const holders = session.domains.get(domain);
+  if (!holders) return;
+  holders.delete(lease.leaseId);
+  if (holders.size > 0) return;
+  session.domains.delete(domain);
+  if (session.detached || session.closing) return;
+  try {
+    await chrome.debugger.sendCommand(lease.target, `${domain}.disable`);
+  } catch (_) {}
+}
+
 async function _releaseCdp(lease) {
   if (!lease || lease.released) return;
   lease.released = true;
   const session = lease.session;
   if (!session) return;
   session.holders.delete(lease.leaseId);
+  // Release any CDP domains held exclusively by this lease when other leases
+  // still share the physical debugger attachment.
+  if (session.domains && session.holders.size > 0 && !session.detached && !session.closing) {
+    const domainsToDisable = [];
+    for (const [domain, holders] of session.domains.entries()) {
+      if (holders.delete(lease.leaseId) && holders.size === 0) {
+        session.domains.delete(domain);
+        domainsToDisable.push(domain);
+      }
+    }
+    if (domainsToDisable.length > 0) {
+      await _runWithCdpLease(lease, async (target) => {
+        for (const domain of domainsToDisable) {
+          await chrome.debugger.sendCommand(target, `${domain}.disable`).catch(() => {});
+        }
+      }).catch(() => {});
+    }
+  } else if (session.domains) {
+    for (const [domain, holders] of session.domains.entries()) {
+      holders.delete(lease.leaseId);
+      if (holders.size === 0) session.domains.delete(domain);
+    }
+  }
   if (session.holders.size || session.closing || session.detached ||
       _cdpSessions.get(lease.tabId) !== session) return;
   session.closing = (async () => {
@@ -2327,7 +2553,7 @@ function _pageInteraction(operation, args) {
   function _checkableProxy(input) {
     let node = input;
     for (let depth = 0; node && depth < 5; depth++) {
-      const p = node.parentElement;
+      const p = node.parentElement || (node.parentNode && node.parentNode.host) || null;
       if (!p || p === document.body || p === document.documentElement) break;
       const role = (p.getAttribute && p.getAttribute('role')) || '';
       const cls = (p.className && p.className.baseVal !== undefined)
@@ -2340,7 +2566,9 @@ function _pageInteraction(operation, args) {
       node = p;
     }
     if (input.id) {
-      const lab = document.querySelector(`label[for="${CSS.escape(input.id)}"]`);
+      const rootNode = typeof input.getRootNode === 'function' ? input.getRootNode() : document;
+      const scope = rootNode && typeof rootNode.querySelector === 'function' ? rootNode : document;
+      const lab = scope.querySelector(`label[for="${CSS.escape(input.id)}"]`) || _deepQuery(`label[for="${CSS.escape(input.id)}"]`);
       if (lab && _rendered(lab)) return lab;
     }
     // Wrapping <label> ancestor even without a recognised class.
@@ -2454,6 +2682,38 @@ function _pageInteraction(operation, args) {
     return selector ? _deepQuery(selector) : null;
   }
 
+  function _deepElementFromPoint(x, y) {
+    let root = document;
+    let hit = null;
+    const seen = new Set();
+    for (let depth = 0; depth < 32 && root && typeof root.elementFromPoint === 'function'; depth++) {
+      const next = root.elementFromPoint(x, y);
+      if (!next || next === hit || seen.has(next)) break;
+      seen.add(next);
+      hit = next;
+      if (hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function') {
+        root = hit.shadowRoot;
+      } else {
+        break;
+      }
+    }
+    return hit;
+  }
+
+  function _composedContains(ancestor, node) {
+    if (!ancestor || !node) return false;
+    if (ancestor === node) return true;
+    if (typeof ancestor.contains === 'function' && ancestor.contains(node)) return true;
+    let cur = node;
+    let steps = 0;
+    while (cur && steps < 128) {
+      steps += 1;
+      if (cur === ancestor) return true;
+      cur = cur.parentNode || cur.host || null;
+    }
+    return false;
+  }
+
   function _actionablePoint(selector, scrollTo, forwardTarget, ref) {
     const el = _queryTarget(selector, ref);
     if (!el) {
@@ -2469,7 +2729,7 @@ function _pageInteraction(operation, args) {
     let target = el;
     let forwarded = false;
     if (forwardTarget) {
-      const real = document.querySelector(forwardTarget);
+      const real = _deepQuery(forwardTarget);
       if (real) { target = real; forwarded = true; }
     }
     if (target.disabled || (target.closest && target.closest('[disabled],fieldset[disabled]'))) {
@@ -2489,9 +2749,16 @@ function _pageInteraction(operation, args) {
     const r = pointEl.getBoundingClientRect();
     const x = r.left + r.width / 2;
     const y = r.top + r.height / 2;
-    // Obscured check: another element sits on top of the click point.
-    const top = document.elementFromPoint(x, y);
-    if (top && top !== pointEl && !pointEl.contains(top) && !(target.contains && target.contains(top))) {
+    // Obscured check: descend through open shadow roots via _deepElementFromPoint
+    // and check composed-tree ancestry so a shadow host never falsely obscures
+    // its own shadow-DOM target.
+    const top = _deepElementFromPoint(x, y);
+    const topIsOwnShadowHostWithoutDeepHit = !!(
+      top && top.shadowRoot && typeof top.shadowRoot.elementFromPoint !== 'function'
+      && (_composedContains(top, pointEl) || _composedContains(top, target))
+    );
+    if (top && top !== pointEl && !_composedContains(pointEl, top) && !_composedContains(target, top)
+        && !topIsOwnShadowHostWithoutDeepHit) {
       const cs = window.getComputedStyle(top);
       if (cs.pointerEvents !== 'none' && cs.visibility !== 'hidden' && cs.display !== 'none') {
         return { error: 'Element is obscured by another element',
@@ -2520,10 +2787,12 @@ function _pageInteraction(operation, args) {
     return { x: res.x, y: res.y, tag: res.tag, text: res.text, forwarded: res.forwarded };
   }
 
-  function _clickElement(selector, rightClick, scrollTo, forwardTarget) {
-    const el = document.querySelector(selector);
-    if (!el) return { clicked: false, error: `Element not found: ${selector}`,
-                      targetCode: TARGET.NOT_FOUND };
+  function _clickElement(selector, rightClick, scrollTo, forwardTarget, ref) {
+    const el = _queryTarget(selector, ref);
+    if (!el) return { clicked: false, error: ref
+                      ? `Element ref "${ref}" is no longer in the document. Take a fresh browser_snapshot.`
+                      : `Element not found: ${selector}`,
+                      targetCode: ref ? TARGET.DETACHED : TARGET.NOT_FOUND };
     // Forward custom controls to their real (possibly hidden) input: dispatch
     // the trusted-equivalent event sequence at the visible point element but
     // call .click() on the control so native checked toggling + framework
@@ -2531,7 +2800,7 @@ function _pageInteraction(operation, args) {
     let control = el;
     let forwarded = false;
     if (forwardTarget) {
-      const real = document.querySelector(forwardTarget);
+      const real = _deepQuery(forwardTarget);
       if (real) { control = real; forwarded = true; }
     }
     if (control.disabled || (control.closest && control.closest('[disabled],fieldset[disabled]'))) {
@@ -2586,11 +2855,13 @@ function _pageInteraction(operation, args) {
     };
   }
 
-  function _setChecked(selector, forwardTarget, wantChecked, scrollTo) {
-    const start = document.querySelector(selector);
-    if (!start) return { applied: false, error: `Element not found: ${selector}`,
-                         targetCode: TARGET.NOT_FOUND };
-    const forwardEl = forwardTarget ? document.querySelector(forwardTarget) : null;
+  function _setChecked(selector, forwardTarget, wantChecked, scrollTo, ref) {
+    const start = _queryTarget(selector, ref);
+    if (!start) return { applied: false, error: ref
+                         ? `Element ref "${ref}" is no longer in the document. Take a fresh browser_snapshot.`
+                         : `Element not found: ${selector}`,
+                         targetCode: ref ? TARGET.DETACHED : TARGET.NOT_FOUND };
+    const forwardEl = forwardTarget ? _deepQuery(forwardTarget) : null;
     const res = _resolveCheckable(forwardEl || start) || _resolveCheckable(start);
     if (!res) return { applied: false, error: 'Target is not a checkable control',
                        targetCode: TARGET.NOT_CHECKABLE,
@@ -2721,7 +2992,7 @@ function _pageInteraction(operation, args) {
       const r = trigger.getBoundingClientRect();
       const x = r.left + r.width / 2, y = r.top + r.height / 2;
       for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-        const Ev = type.startsWith('pointer') ? PointerEvent : MouseEvent;
+        const Ev = (type.startsWith('pointer') && typeof PointerEvent === 'function') ? PointerEvent : MouseEvent;
         trigger.dispatchEvent(new Ev(type, {
           bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0 }));
       }
@@ -2797,7 +3068,7 @@ function _pageInteraction(operation, args) {
     const r = chosen.getBoundingClientRect();
     const x = r.left + r.width / 2, y = r.top + r.height / 2;
     for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-      const Ev = type.startsWith('pointer') ? PointerEvent : MouseEvent;
+      const Ev = (type.startsWith('pointer') && typeof PointerEvent === 'function') ? PointerEvent : MouseEvent;
       chosen.dispatchEvent(new Ev(type, {
         bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0 }));
     }
@@ -2955,19 +3226,61 @@ function _cdpKeyDescriptor(keys) {
   return { descriptor, modifiers };
 }
 
-async function _cdpKeyboard(tabId, keys, selector) {
-  if (selector) {
-    // Trusted key events go to the focused element — focus the target first.
+async function _cdpKeyboard(tabId, keys, selector, ref = null) {
+  if (selector || ref) {
+    // Trusted key events go to the focused element — focus the target first
+    // (piercing Shadow DOM and isolated-world ref registry).
     const results = await chrome.scripting.executeScript({
       target: { tabId },
-      world: 'MAIN',
-      func: (sel) => {
-        const el = document.querySelector(sel);
-        if (!el) return { error: `Element not found: ${sel}` };
+      func: (sel, targetRef) => {
+        const deepQuery = (rawSel, root = document) => {
+          if (!rawSel) return null;
+          const raw = String(rawSel).trim();
+          if (!raw) return null;
+          if (raw.includes('>>>')) {
+            const parts = raw.split('>>>').map(s => s.trim()).filter(Boolean);
+            let cur = root;
+            for (let i = 0; i < parts.length; i++) {
+              if (!cur) return null;
+              const hit = deepQuery(parts[i], cur);
+              if (!hit) return null;
+              cur = (i < parts.length - 1 && hit.shadowRoot) ? hit.shadowRoot : hit;
+            }
+            return cur;
+          }
+          try {
+            const direct = root.querySelector(raw);
+            if (direct) return direct;
+          } catch (_) { return null; }
+          const q = [root];
+          const visited = new Set([root]);
+          let shadows = 0;
+          while (q.length && shadows < 256) {
+            const sc = q.shift();
+            for (const n of (sc.querySelectorAll ? sc.querySelectorAll('*') : [])) {
+              if (n.shadowRoot && !visited.has(n.shadowRoot)) {
+                visited.add(n.shadowRoot);
+                shadows += 1;
+                try { const hit = n.shadowRoot.querySelector(raw); if (hit) return hit; } catch (_) {}
+                q.push(n.shadowRoot);
+              }
+            }
+          }
+          return null;
+        };
+        let el = null;
+        if (targetRef) {
+          const reg = document[Symbol.for('tofu.pageRefRegistry')];
+          const entry = reg && reg.byRef ? reg.byRef.get(targetRef) : null;
+          const resolved = entry && typeof entry.deref === 'function' ? entry.deref() : entry;
+          if (resolved && resolved.isConnected !== false) el = resolved;
+        }
+        if (!el && sel) el = deepQuery(sel);
+        if (!el) return { error: `Element not found: ${targetRef || sel}` };
         el.focus();
         return { ok: true, tag: el.tagName.toLowerCase() };
       },
-      args: [selector],
+      args: [selector || null, ref || null],
     });
     const r = results && results[0] && results[0].result;
     if (!r) throw new Error('No result from focus script');
@@ -2988,7 +3301,7 @@ async function _cdpKeyboard(tabId, keys, selector) {
     await chrome.debugger.sendCommand(target, 'Input.dispatchKeyEvent',
       { type: 'keyUp', ...base });
   });
-  return { success: true, keys, trusted: true, target: selector || 'activeElement' };
+  return { success: true, keys, trusted: true, target: ref || selector || 'activeElement' };
 }
 
 // ══════════════════════════════════════════
@@ -3012,6 +3325,10 @@ async function cmdClickElement(params) {
   if (tab.url && isProtectedUrl(tab.url)) {
     throw _tofuError(`Cannot interact with protected page: ${tab.url}`, 'precheck', { code: 'protected_url' });
   }
+  if (_isOwnServerTab(tab)) {
+    throw _tofuError('Cannot interact with the Tofu client tab', 'precheck', { code: 'own_server_tab_protected' });
+  }
+  await _assertExpectedDomain(params, tab);
 
   const forwardTarget = params.forwardTarget || null;
   // CDP coordinates are top-frame coordinates. For an explicitly targeted
@@ -3032,17 +3349,16 @@ async function cmdClickElement(params) {
     }
   }
 
-  const resolved = await _resolvePageSelector(params);
-  if (resolved.error) {
-    return { clicked: false, error: resolved.error, targetCode: resolved.targetCode || 'TARGET_DETACHED' };
-  }
-
+  // When a ref is provided, run directly in ISOLATED world against the
+  // ref registry without a lossy MAIN-world CSS selector round-trip.
+  const useIsolatedRef = !!params.ref;
+  const targetSelector = useIsolatedRef ? null : String(params.selector);
   const results = await chrome.scripting.executeScript({
     target: _pageTarget(params),
-    world: 'MAIN',
+    ...(useIsolatedRef ? {} : { world: 'MAIN' }),
     func: _pageInteraction,
-    args: ['_clickElement', [resolved.selector, params.rightClick || false, params.scrollTo !== false,
-           forwardTarget]],
+    args: ['_clickElement', [targetSelector, params.rightClick || false, params.scrollTo !== false,
+           forwardTarget, params.ref || null]],
   });
 
   if (results && results[0] && results[0].result) {
@@ -3110,6 +3426,56 @@ async function cmdHoverElement(params) {
 }
 
 function _hoverElement(selector, ref, px, py) {
+  const deepQuery = (rawSel, root = document) => {
+    if (!rawSel) return null;
+    const raw = String(rawSel).trim();
+    if (!raw) return null;
+    if (raw.includes('>>>')) {
+      const parts = raw.split('>>>').map(s => s.trim()).filter(Boolean);
+      let cur = root;
+      for (let i = 0; i < parts.length; i++) {
+        if (!cur) return null;
+        const hit = deepQuery(parts[i], cur);
+        if (!hit) return null;
+        cur = (i < parts.length - 1 && hit.shadowRoot) ? hit.shadowRoot : hit;
+      }
+      return cur;
+    }
+    try {
+      const direct = root.querySelector(raw);
+      if (direct) return direct;
+    } catch (_) { return null; }
+    const queue = [root];
+    const visited = new Set([root]);
+    let shadows = 0;
+    while (queue.length && shadows < 256) {
+      const sc = queue.shift();
+      for (const n of (sc.querySelectorAll ? sc.querySelectorAll('*') : [])) {
+        if (n.shadowRoot && !visited.has(n.shadowRoot)) {
+          visited.add(n.shadowRoot);
+          shadows += 1;
+          try { const hit = n.shadowRoot.querySelector(raw); if (hit) return hit; } catch (_) {}
+          queue.push(n.shadowRoot);
+        }
+      }
+    }
+    return null;
+  };
+  const deepElementFromPoint = (x, y) => {
+    let root = document;
+    let hit = null;
+    const seen = new Set();
+    for (let d = 0; d < 32 && root && typeof root.elementFromPoint === 'function'; d++) {
+      const next = root.elementFromPoint(x, y);
+      if (!next || next === hit || seen.has(next)) break;
+      seen.add(next);
+      hit = next;
+      if (hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function') {
+        root = hit.shadowRoot;
+      } else break;
+    }
+    return hit;
+  };
   let el = null;
   if (ref) {
     const reg = document[Symbol.for('tofu.pageRefRegistry')];
@@ -3117,24 +3483,9 @@ function _hoverElement(selector, ref, px, py) {
     const resolved = entry && typeof entry.deref === 'function' ? entry.deref() : entry;
     if (resolved && resolved.isConnected !== false) el = resolved;
   } else if (selector) {
-    el = document.querySelector(selector);
-    if (!el) {
-      const queue = [document];
-      let shadows = 0;
-      while (queue.length && !el && shadows < 256) {
-        const sc = queue.shift();
-        for (const n of sc.querySelectorAll('*')) {
-          if (n.shadowRoot) {
-            shadows += 1;
-            try { el = n.shadowRoot.querySelector(selector); } catch (_) {}
-            if (el) break;
-            queue.push(n.shadowRoot);
-          }
-        }
-      }
-    }
+    el = deepQuery(selector);
   } else if (typeof px === 'number' && typeof py === 'number') {
-    el = document.elementFromPoint(px, py);
+    el = deepElementFromPoint(px, py);
   }
   if (!el) return { hovered: false, error: `Element not found: ${ref || selector || `(${px},${py})`}`, targetCode: ref ? 'TARGET_DETACHED' : 'TARGET_NOT_FOUND' };
 
@@ -3144,7 +3495,7 @@ function _hoverElement(selector, ref, px, py) {
   const y = typeof py === 'number' ? py : (rect.top + rect.height / 2);
 
   for (const eventType of ['pointerover', 'pointerenter', 'mouseenter', 'mouseover', 'mousemove']) {
-    const Ev = eventType.startsWith('pointer') ? PointerEvent : MouseEvent;
+    const Ev = (eventType.startsWith('pointer') && typeof PointerEvent === 'function') ? PointerEvent : MouseEvent;
     el.dispatchEvent(new Ev(eventType, {
       bubbles: true, cancelable: true, view: window,
       clientX: x, clientY: y, button: 0,
@@ -3177,21 +3528,26 @@ async function cmdKeyboardInput(params) {
   if (tab.url && isProtectedUrl(tab.url)) {
     throw new Error(`Cannot interact with protected page: ${tab.url}`);
   }
+  if (_isOwnServerTab(tab)) {
+    throw _tofuError('Cannot interact with the Tofu client tab', 'precheck', { code: 'own_server_tab_protected' });
+  }
+  await _assertExpectedDomain(params, tab);
 
   if (params.frameId == null) {
     try {
-      return await _cdpKeyboard(tabId, params.keys, params.selector || null);
+      return await _cdpKeyboard(tabId, params.keys, params.selector || null, params.ref || null);
     } catch (err) {
       console.warn('[Bridge] CDP keyboard failed, falling back to synthetic events:',
                    err && err.message);
     }
   }
 
+  const useIsolatedRef = !!params.ref;
   const results = await chrome.scripting.executeScript({
     target: _pageTarget(params),
-    world: 'MAIN',
+    ...(useIsolatedRef ? {} : { world: 'MAIN' }),
     func: _keyboardInput,
-    args: [params.keys, params.selector || null],
+    args: [params.keys, useIsolatedRef ? null : (params.selector || null), params.ref || null],
   });
 
   if (results && results[0] && results[0].result) {
@@ -3205,7 +3561,51 @@ async function cmdKeyboardInput(params) {
   return { success: false, error: 'No result from script' };
 }
 
-function _keyboardInput(keys, selector) {
+function _keyboardInput(keys, selector, ref) {
+  const deepQuery = (rawSel, root = document) => {
+    if (!rawSel) return null;
+    const raw = String(rawSel).trim();
+    if (!raw) return null;
+    if (raw.includes('>>>')) {
+      const parts = raw.split('>>>').map(s => s.trim()).filter(Boolean);
+      let cur = root;
+      for (let i = 0; i < parts.length; i++) {
+        if (!cur) return null;
+        const hit = deepQuery(parts[i], cur);
+        if (!hit) return null;
+        cur = (i < parts.length - 1 && hit.shadowRoot) ? hit.shadowRoot : hit;
+      }
+      return cur;
+    }
+    try {
+      const direct = root.querySelector(raw);
+      if (direct) return direct;
+    } catch (_) { return null; }
+    const q = [root];
+    const visited = new Set([root]);
+    let shadows = 0;
+    while (q.length && shadows < 256) {
+      const sc = q.shift();
+      for (const n of (sc.querySelectorAll ? sc.querySelectorAll('*') : [])) {
+        if (n.shadowRoot && !visited.has(n.shadowRoot)) {
+          visited.add(n.shadowRoot);
+          shadows += 1;
+          try { const hit = n.shadowRoot.querySelector(raw); if (hit) return hit; } catch (_) {}
+          q.push(n.shadowRoot);
+        }
+      }
+    }
+    return null;
+  };
+  const deepActive = () => {
+    let el = document.activeElement;
+    let guard = 0;
+    while (el && el.shadowRoot && el.shadowRoot.activeElement && guard++ < 32) {
+      el = el.shadowRoot.activeElement;
+    }
+    return el;
+  };
+
   // Key mapping for special keys
   const keyMap = {
     'Enter': 'Enter', 'Return': 'Enter',
@@ -3227,8 +3627,15 @@ function _keyboardInput(keys, selector) {
   if (keys.includes('Shift')) modifiers.push('Shift');
   if (keys.includes('Meta') || keys.includes('Command') || keys.includes('Cmd')) modifiers.push('Meta');
 
-  // Find target element
-  let target = selector ? document.querySelector(selector) : document.activeElement;
+  // Find target element (piercing Shadow DOM and ref registry)
+  let target = null;
+  if (ref) {
+    const reg = document[Symbol.for('tofu.pageRefRegistry')];
+    const entry = reg && reg.byRef ? reg.byRef.get(ref) : null;
+    const resolved = entry && typeof entry.deref === 'function' ? entry.deref() : entry;
+    if (resolved && resolved.isConnected !== false) target = resolved;
+  }
+  if (!target) target = selector ? deepQuery(selector) : deepActive();
   if (!target) target = document.body;
 
   target.focus();
@@ -3523,28 +3930,90 @@ function _waitConditionInPage(selector, condition, ref, textNeedle, urlNeedle, t
 
 async function cmdTypeText(params) {
   const tabId = params.tabId;
-  if (tabId == null) throw new Error('No tabId specified');
-  if (!params.selector && !params.index) throw new Error('No selector or index specified');
-  if (params.text === undefined && params.text === null) throw new Error('No text specified');
+  if (tabId == null) throw _tofuError('No tabId specified', 'precheck', { code: 'missing_tab_id' });
+  if (!params.selector && !params.ref) {
+    throw _tofuError(
+      params.index != null
+        ? 'selector or ref is required (numeric index is not supported for type_text)'
+        : 'No selector or ref specified',
+      'precheck',
+      { code: 'missing_target' },
+    );
+  }
+  if (params.text == null) {
+    throw _tofuError('No text specified', 'precheck', { code: 'missing_text' });
+  }
 
   let tab;
-  try { tab = await chrome.tabs.get(tabId); } catch (e) { throw new Error(`Tab ${tabId} not found: ${e.message}`); }
-  if (tab.url && isProtectedUrl(tab.url)) throw new Error(`Cannot interact with protected page: ${tab.url}`);
+  try { tab = await chrome.tabs.get(tabId); } catch (e) { throw _tofuError(`Tab ${tabId} not found: ${e.message}`, 'precheck', { code: 'tab_not_found' }); }
+  if (tab.url && isProtectedUrl(tab.url)) throw _tofuError(`Cannot interact with protected page: ${tab.url}`, 'precheck', { code: 'protected_url' });
+  if (_isOwnServerTab(tab)) throw _tofuError('Cannot interact with the Tofu client tab', 'precheck', { code: 'own_server_tab_protected' });
+  await _assertExpectedDomain(params, tab);
 
+  const useIsolatedRef = !!params.ref;
   const results = await chrome.scripting.executeScript({
     target: _pageTarget(params),
-    world: 'MAIN',
+    ...(useIsolatedRef ? {} : { world: 'MAIN' }),
     func: _typeText,
-    args: [params.selector || null, params.text, params.clearFirst !== false, params.pressEnter || false],
+    args: [useIsolatedRef ? null : (params.selector || null), String(params.text), params.clearFirst !== false, params.pressEnter || false, params.ref || null],
   });
 
   if (results && results[0] && results[0].result) return results[0].result;
   return { success: false, error: 'No result from script' };
 }
 
-function _typeText(selector, text, clearFirst, pressEnter) {
-  const el = selector ? document.querySelector(selector) : document.activeElement;
-  if (!el) return { success: false, error: `Element not found: ${selector}` };
+function _typeText(selector, text, clearFirst, pressEnter, ref) {
+  const deepQuery = (rawSel, root = document) => {
+    if (!rawSel) return null;
+    const raw = String(rawSel).trim();
+    if (!raw) return null;
+    if (raw.includes('>>>')) {
+      const parts = raw.split('>>>').map(s => s.trim()).filter(Boolean);
+      let cur = root;
+      for (let i = 0; i < parts.length; i++) {
+        if (!cur) return null;
+        const hit = deepQuery(parts[i], cur);
+        if (!hit) return null;
+        cur = (i < parts.length - 1 && hit.shadowRoot) ? hit.shadowRoot : hit;
+      }
+      return cur;
+    }
+    try {
+      const direct = root.querySelector(raw);
+      if (direct) return direct;
+    } catch (_) { return null; }
+    const q = [root];
+    const visited = new Set([root]);
+    let shadows = 0;
+    while (q.length && shadows < 256) {
+      const sc = q.shift();
+      for (const n of (sc.querySelectorAll ? sc.querySelectorAll('*') : [])) {
+        if (n.shadowRoot && !visited.has(n.shadowRoot)) {
+          visited.add(n.shadowRoot);
+          shadows += 1;
+          try { const hit = n.shadowRoot.querySelector(raw); if (hit) return hit; } catch (_) {}
+          q.push(n.shadowRoot);
+        }
+      }
+    }
+    return null;
+  };
+  let el = null;
+  if (ref) {
+    const reg = document[Symbol.for('tofu.pageRefRegistry')];
+    const entry = reg && reg.byRef ? reg.byRef.get(ref) : null;
+    const resolved = entry && typeof entry.deref === 'function' ? entry.deref() : entry;
+    if (resolved && resolved.isConnected !== false) el = resolved;
+  } else if (selector) {
+    el = deepQuery(selector);
+  } else {
+    el = document.activeElement;
+    let guard = 0;
+    while (el && el.shadowRoot && el.shadowRoot.activeElement && guard++ < 32) {
+      el = el.shadowRoot.activeElement;
+    }
+  }
+  if (!el) return { success: false, error: `Element not found: ${ref || selector}` };
 
   // Scroll into view and focus
   el.scrollIntoView({ behavior: 'instant', block: 'center' });
@@ -3610,16 +4079,19 @@ function _typeText(selector, text, clearFirst, pressEnter) {
 async function cmdSetChecked(params) {
   const tabId = params.tabId;
   if (tabId == null) throw new Error('No tabId specified');
-  if (!params.selector) throw new Error('No selector specified');
+  if (!params.selector && !params.ref) throw new Error('No selector specified');
   let tab;
   try { tab = await chrome.tabs.get(tabId); } catch (e) { throw new Error(`Tab ${tabId} not found: ${e.message}`); }
   if (tab.url && isProtectedUrl(tab.url)) throw new Error(`Cannot interact with protected page: ${tab.url}`);
+  if (_isOwnServerTab(tab)) throw _tofuError('Cannot interact with the Tofu client tab', 'precheck', { code: 'own_server_tab_protected' });
+  await _assertExpectedDomain(params, tab);
+  const useIsolatedRef = !!params.ref;
   const results = await chrome.scripting.executeScript({
     target: _pageTarget(params),
-    world: 'MAIN',
+    ...(useIsolatedRef ? {} : { world: 'MAIN' }),
     func: _pageInteraction,
-    args: ['_setChecked', [params.selector, params.forwardTarget || null,
-           params.checked !== false, params.scrollTo !== false]],
+    args: ['_setChecked', [useIsolatedRef ? null : params.selector, params.forwardTarget || null,
+           params.checked !== false, params.scrollTo !== false, params.ref || null]],
   });
   const r = results && results[0] && results[0].result;
   return r || { checked: false, applied: false, error: 'No result from script' };
@@ -3640,22 +4112,25 @@ async function cmdSetChecked(params) {
 async function cmdSelectOption(params) {
   const tabId = params.tabId;
   if (tabId == null) throw new Error('No tabId specified');
-  if (!params.selector) throw new Error('No selector specified');
+  if (!params.selector && !params.ref) throw new Error('No selector specified');
   if (params.option == null && params.optionText == null) {
     throw new Error('No option specified');
   }
   let tab;
   try { tab = await chrome.tabs.get(tabId); } catch (e) { throw new Error(`Tab ${tabId} not found: ${e.message}`); }
   if (tab.url && isProtectedUrl(tab.url)) throw new Error(`Cannot interact with protected page: ${tab.url}`);
+  if (_isOwnServerTab(tab)) throw _tofuError('Cannot interact with the Tofu client tab', 'precheck', { code: 'own_server_tab_protected' });
+  await _assertExpectedDomain(params, tab);
   const timeoutMs = Math.max(500, Math.min(10000, Number(params.timeoutMs) || 3000));
+  const useIsolatedRef = !!params.ref;
   const results = await chrome.scripting.executeScript({
     target: _pageTarget(params),
-    world: 'MAIN',
+    ...(useIsolatedRef ? {} : { world: 'MAIN' }),
     awaitPromise: true,
     func: _pageInteraction,
-    args: ['_selectOptionAsync', [params.selector, params.forwardTarget || null,
+    args: ['_selectOptionAsync', [useIsolatedRef ? null : params.selector, params.forwardTarget || null,
            String(params.option != null ? params.option : params.optionText),
-           params.exact !== false, timeoutMs]],
+           params.exact !== false, timeoutMs, params.ref || null]],
   });
   const r = results && results[0] && results[0].result;
   return r || { selected: false, error: 'No result from script' };
@@ -3690,9 +4165,44 @@ async function cmdScrollPage(params) {
 }
 
 function _scrollPage(direction, amount, selector) {
-  // If a selector is given, scroll that element into view
+  const deepQuery = (rawSel, root = document) => {
+    if (!rawSel) return null;
+    const raw = String(rawSel).trim();
+    if (!raw) return null;
+    if (raw.includes('>>>')) {
+      const parts = raw.split('>>>').map(s => s.trim()).filter(Boolean);
+      let cur = root;
+      for (let i = 0; i < parts.length; i++) {
+        if (!cur) return null;
+        const hit = deepQuery(parts[i], cur);
+        if (!hit) return null;
+        cur = (i < parts.length - 1 && hit.shadowRoot) ? hit.shadowRoot : hit;
+      }
+      return cur;
+    }
+    try {
+      const direct = root.querySelector(raw);
+      if (direct) return direct;
+    } catch (_) { return null; }
+    const q = [root];
+    const visited = new Set([root]);
+    let shadows = 0;
+    while (q.length && shadows < 256) {
+      const sc = q.shift();
+      for (const n of (sc.querySelectorAll ? sc.querySelectorAll('*') : [])) {
+        if (n.shadowRoot && !visited.has(n.shadowRoot)) {
+          visited.add(n.shadowRoot);
+          shadows += 1;
+          try { const hit = n.shadowRoot.querySelector(raw); if (hit) return hit; } catch (_) {}
+          q.push(n.shadowRoot);
+        }
+      }
+    }
+    return null;
+  };
+  // If a selector is given, scroll that element into view (piercing Shadow DOM)
   if (selector) {
-    const el = document.querySelector(selector);
+    const el = deepQuery(selector);
     if (!el) return { scrolled: false, error: `Element not found: ${selector}` };
     el.scrollIntoView({ behavior: 'instant', block: 'center' });
     const rect = el.getBoundingClientRect();
@@ -3740,7 +4250,15 @@ function _scrollPage(direction, amount, selector) {
 
 async function cmdGoBack(params) {
   const tabId = params.tabId;
-  if (tabId == null) throw new Error('No tabId specified');
+  if (tabId == null) throw _tofuError('No tabId specified', 'precheck', { code: 'missing_tab_id' });
+  const before = await chrome.tabs.get(tabId);
+  if (before.url && isProtectedUrl(before.url)) {
+    throw _tofuError(`Cannot navigate protected page: ${before.url}`, 'precheck', { code: 'protected_url' });
+  }
+  if (_isOwnServerTab(before)) {
+    throw _tofuError('Cannot navigate the Tofu client tab back', 'precheck', { code: 'own_server_tab_protected' });
+  }
+  await _assertExpectedDomain(params, before);
 
   await chrome.scripting.executeScript({
     target: { tabId },
@@ -3757,7 +4275,15 @@ async function cmdGoBack(params) {
 
 async function cmdGoForward(params) {
   const tabId = params.tabId;
-  if (tabId == null) throw new Error('No tabId specified');
+  if (tabId == null) throw _tofuError('No tabId specified', 'precheck', { code: 'missing_tab_id' });
+  const before = await chrome.tabs.get(tabId);
+  if (before.url && isProtectedUrl(before.url)) {
+    throw _tofuError(`Cannot navigate protected page: ${before.url}`, 'precheck', { code: 'protected_url' });
+  }
+  if (_isOwnServerTab(before)) {
+    throw _tofuError('Cannot navigate the Tofu client tab forward', 'precheck', { code: 'own_server_tab_protected' });
+  }
+  await _assertExpectedDomain(params, before);
 
   await chrome.scripting.executeScript({
     target: { tabId },
@@ -3776,21 +4302,48 @@ async function cmdGoForward(params) {
 // ══════════════════════════════════════════
 
 async function cmdGetCookies(params) {
+  const rawUrl = typeof params.url === 'string' ? params.url.trim() : '';
+  const rawDomain = typeof params.domain === 'string' ? params.domain.trim() : '';
+  const expectedDomain = typeof params.expectedDomain === 'string' ? params.expectedDomain.trim() : '';
+  if (!rawUrl && !rawDomain && !expectedDomain) {
+    throw _tofuError(
+      'get_cookies requires an explicit domain, url, or expectedDomain scope',
+      'precheck',
+      { code: 'missing_cookie_scope' },
+    );
+  }
+  if (rawUrl) {
+    if (!/^https?:\/\//i.test(rawUrl) || isProtectedUrl(rawUrl)) {
+      throw _tofuError(`Cannot read cookies for protected or non-HTTP(S) URL: ${_urlForDiagnostic(rawUrl)}`, 'precheck', { code: 'protected_url' });
+    }
+    if (_isOwnServerTab({ url: rawUrl })) {
+      throw _tofuError('Cannot read cookies for the Tofu server origin', 'precheck', { code: 'own_server_tab_protected' });
+    }
+    if (expectedDomain && !hostnameMatchesExpectedDomain(rawUrl, expectedDomain)) {
+      throw _tofuError('Cookie URL does not match expectedDomain', 'precheck', { code: 'domain_mismatch' });
+    }
+  }
+  const effectiveDomain = normalizeDomainHost(rawDomain || rawUrl || expectedDomain);
+  if (!effectiveDomain) {
+    throw _tofuError('Invalid cookie domain scope', 'precheck', { code: 'invalid_cookie_scope' });
+  }
+  if (expectedDomain && !hostnameMatchesExpectedDomain(effectiveDomain, expectedDomain)) {
+    throw _tofuError('Cookie domain does not match expectedDomain', 'precheck', { code: 'domain_mismatch' });
+  }
+  if (SERVER_URL && hostnameMatchesExpectedDomain(effectiveDomain, SERVER_URL)) {
+    throw _tofuError('Cannot read cookies for the Tofu server origin', 'precheck', { code: 'own_server_tab_protected' });
+  }
+
   const details = {};
-  if (params.url) details.url = params.url;
-  if (params.domain) details.domain = params.domain;
+  if (rawUrl) details.url = rawUrl;
+  else details.domain = effectiveDomain;
   if (params.name) details.name = params.name;
 
   const cookies = await chrome.cookies.getAll(details);
-  return cookies.map(c => ({
-    name: c.name,
-    value: c.value,
-    domain: c.domain,
-    path: c.path,
-    secure: c.secure,
-    httpOnly: c.httpOnly,
-    expirationDate: c.expirationDate,
-  }));
+  const authorizedDomain = expectedDomain ? normalizeDomainHost(expectedDomain) : effectiveDomain;
+  return cookies
+    .filter((c) => hostnameMatchesExpectedDomain(c.domain, authorizedDomain))
+    .map(redactCookieRecord);
 }
 
 async function cmdCookiePresence(params) {
@@ -3809,7 +4362,20 @@ async function cmdCookiePresence(params) {
 }
 
 async function cmdSetCookie(params) {
-  const details = { url: params.url };
+  const rawUrl = typeof params.url === 'string' ? params.url.trim() : '';
+  if (!/^https?:\/\//i.test(rawUrl) || isProtectedUrl(rawUrl)) {
+    throw _tofuError('set_cookie requires an http:// or https:// URL', 'precheck', { code: 'invalid_url' });
+  }
+  if (_isOwnServerTab({ url: rawUrl })) {
+    throw _tofuError('Cannot modify cookies for the Tofu server origin', 'precheck', { code: 'own_server_tab_protected' });
+  }
+  if (params.expectedDomain && !hostnameMatchesExpectedDomain(rawUrl, params.expectedDomain)) {
+    throw _tofuError('Cookie URL does not match expectedDomain', 'precheck', { code: 'domain_mismatch' });
+  }
+  if (params.domain && params.expectedDomain && !hostnameMatchesExpectedDomain(params.domain, params.expectedDomain)) {
+    throw _tofuError('Cookie domain does not match expectedDomain', 'precheck', { code: 'domain_mismatch' });
+  }
+  const details = { url: rawUrl };
   if (params.name) details.name = params.name;
   if (params.value !== undefined) details.value = params.value;
   if (params.domain) details.domain = params.domain;
@@ -3818,11 +4384,21 @@ async function cmdSetCookie(params) {
   if (params.expirationDate) details.expirationDate = params.expirationDate;
 
   const cookie = await chrome.cookies.set(details);
-  return cookie;
+  return cookie ? redactCookieRecord(cookie) : null;
 }
 
 async function cmdRemoveCookie(params) {
-  await chrome.cookies.remove({ url: params.url, name: params.name });
+  const rawUrl = typeof params.url === 'string' ? params.url.trim() : '';
+  if (!/^https?:\/\//i.test(rawUrl) || isProtectedUrl(rawUrl)) {
+    throw _tofuError('remove_cookie requires an http:// or https:// URL', 'precheck', { code: 'invalid_url' });
+  }
+  if (_isOwnServerTab({ url: rawUrl })) {
+    throw _tofuError('Cannot remove cookies for the Tofu server origin', 'precheck', { code: 'own_server_tab_protected' });
+  }
+  if (params.expectedDomain && !hostnameMatchesExpectedDomain(rawUrl, params.expectedDomain)) {
+    throw _tofuError('Cookie URL does not match expectedDomain', 'precheck', { code: 'domain_mismatch' });
+  }
+  await chrome.cookies.remove({ url: rawUrl, name: params.name });
   return { removed: true };
 }
 
@@ -3961,6 +4537,22 @@ async function cmdCloseTab(params) {
 }
 
 async function cmdUpdateTab(params) {
+  if (params.tabId == null) throw _tofuError('No tabId specified', 'precheck', { code: 'missing_tab_id' });
+  const existing = await chrome.tabs.get(params.tabId);
+  if (params.url != null) {
+    const targetUrl = String(params.url).trim();
+    if (!/^https?:\/\//i.test(targetUrl) || isProtectedUrl(targetUrl)) {
+      throw _tofuError(`Cannot navigate tab to protected or non-HTTP(S) URL: ${_urlForDiagnostic(targetUrl)}`, 'precheck', { code: 'protected_url' });
+    }
+    if (isBinaryAssetUrl(targetUrl)) {
+      throw _tofuError(`Refusing to navigate tab to binary asset URL: ${_urlForDiagnostic(targetUrl)}`, 'precheck', { code: 'binary_asset_url' });
+    }
+    if (_isOwnServerTab(existing)) {
+      throw _tofuError('Cannot navigate the Tofu client tab via update_tab', 'precheck', { code: 'own_server_tab_protected' });
+    }
+  }
+  await _assertExpectedDomain(params, existing);
+
   const updateProps = {};
   if (params.url) updateProps.url = params.url;
   if (params.active !== undefined) updateProps.active = params.active;
@@ -5023,11 +5615,18 @@ async function cmdResearchUrl(params, temporaryTabs = _createTemporaryTabScope()
 
 async function cmdNavigate(params) {
   const tabId = params.tabId;
-  const url = params.url;
-  if (!tabId) throw new Error('No tabId specified');
-  if (!url) throw new Error('No url specified');
+  const url = String(params.url || '').trim();
+  if (!tabId) throw _tofuError('No tabId specified', 'precheck', { code: 'missing_tab_id' });
+  if (!url) throw _tofuError('No url specified', 'precheck', { code: 'missing_url' });
+  if (!/^https?:\/\//i.test(url) || isProtectedUrl(url)) {
+    throw _tofuError(`Cannot navigate to protected or non-HTTP(S) URL: ${_urlForDiagnostic(url)}`, 'precheck', { code: 'protected_url' });
+  }
+  if (isBinaryAssetUrl(url)) {
+    throw _tofuError(`Refusing to navigate tab to binary asset URL: ${_urlForDiagnostic(url)}`, 'precheck', { code: 'binary_asset_url' });
+  }
 
   const target = await chrome.tabs.get(tabId);
+  await _assertExpectedDomain(params, target);
   if (_isOwnServerTab(target)) {
     // The Tofu client tab is never navigated — open the destination in a new
     // tab (same capture-before-navigation flow) and tell the server, which
@@ -5137,6 +5736,27 @@ function _resolveRefInPage(ref) {
   const esc = (s) => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
     ? CSS.escape(s)
     : String(s).replace(/([^\w-])/g, '\\$1');
+  const deepQueryAttr = (selector, root = document) => {
+    try {
+      const direct = root.querySelector ? root.querySelector(selector) : null;
+      if (direct) return direct;
+    } catch (_) {}
+    const q = [root];
+    const visited = new Set([root]);
+    let shadows = 0;
+    while (q.length && shadows < 256) {
+      const sc = q.shift();
+      for (const n of (sc.querySelectorAll ? sc.querySelectorAll('*') : [])) {
+        if (n.shadowRoot && !visited.has(n.shadowRoot)) {
+          visited.add(n.shadowRoot);
+          shadows += 1;
+          try { const hit = n.shadowRoot.querySelector(selector); if (hit) return hit; } catch (_) {}
+          q.push(n.shadowRoot);
+        }
+      }
+    }
+    return null;
+  };
   const reg = document[Symbol.for('tofu.pageRefRegistry')];
   let el = null;
   if (reg && reg.byRef) {
@@ -5146,7 +5766,7 @@ function _resolveRefInPage(ref) {
   }
   if (!el) {
     const escaped = String(ref).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-    const legacy = document.querySelector(`[data-tofu-ref="${escaped}"]`);
+    const legacy = deepQueryAttr(`[data-tofu-ref="${escaped}"]`);
     if (legacy && legacy.isConnected !== false) el = legacy;
   }
   if (!el) {
@@ -5155,44 +5775,72 @@ function _resolveRefInPage(ref) {
       targetCode: 'TARGET_DETACHED',
     };
   }
-  const unique = (sel) => {
-    try {
-      const list = document.querySelectorAll(sel);
-      return list.length === 1 && list[0] === el;
-    } catch (_) {
-      return false;
+  const selectorInRoot = (target, rootNode) => {
+    const scope = rootNode && typeof rootNode.querySelectorAll === 'function' ? rootNode : document;
+    const unique = (sel) => {
+      try {
+        const list = scope.querySelectorAll(sel);
+        return list.length === 1 && list[0] === target;
+      } catch (_) {
+        return false;
+      }
+    };
+    if (target.id) {
+      const byId = '#' + esc(target.id);
+      if (unique(byId)) return byId;
     }
+    const parts = [];
+    let node = target;
+    while (node && node.nodeType === 1 && node !== document.documentElement) {
+      const tag = node.tagName.toLowerCase();
+      if (node.id) {
+        const anchor = '#' + esc(node.id);
+        const candidate = [anchor, ...parts].join(' > ');
+        if (unique(candidate)) return candidate;
+      }
+      let idx = 1;
+      let sib = node.previousElementSibling;
+      while (sib) {
+        if (sib.tagName === node.tagName) idx += 1;
+        sib = sib.previousElementSibling;
+      }
+      parts.unshift(`${tag}:nth-of-type(${idx})`);
+      const candidate = parts.join(' > ');
+      if (unique(candidate)) return candidate;
+      node = node.parentElement;
+    }
+    if (scope === document) {
+      const full = ['html', ...parts].join(' > ');
+      if (unique(full)) return full;
+    }
+    const fallback = parts.join(' > ');
+    return unique(fallback) ? fallback : null;
   };
-  if (el.id) {
-    const byId = '#' + esc(el.id);
-    if (unique(byId)) return { selector: byId };
-  }
-  const parts = [];
-  let node = el;
-  while (node && node.nodeType === 1 && node !== document.documentElement) {
-    const tag = node.tagName.toLowerCase();
-    if (node.id) {
-      const anchor = '#' + esc(node.id);
-      const candidate = [anchor, ...parts].join(' > ');
-      if (unique(candidate)) return { selector: candidate };
+  // Build a composed shadow-piercing selector chain (`host >>> inner`) when
+  // the element lives inside one or more ShadowRoots.
+  const segments = [];
+  let current = el;
+  let depth = 0;
+  while (current && depth++ < 32) {
+    const rootNode = typeof current.getRootNode === 'function' ? current.getRootNode() : document;
+    const isShadow = !!(rootNode && rootNode !== document && rootNode.host);
+    const seg = selectorInRoot(current, isShadow ? rootNode : document);
+    if (!seg) {
+      return {
+        error: `Could not derive a unique CSS selector for ref "${ref}" without mutating the page DOM.`,
+        targetCode: 'TARGET_NOT_FOUND',
+      };
     }
-    let idx = 1;
-    let sib = node.previousElementSibling;
-    while (sib) {
-      if (sib.tagName === node.tagName) idx += 1;
-      sib = sib.previousElementSibling;
+    segments.unshift(seg);
+    if (isShadow) {
+      current = rootNode.host;
+    } else {
+      break;
     }
-    parts.unshift(`${tag}:nth-of-type(${idx})`);
-    const candidate = parts.join(' > ');
-    if (unique(candidate)) return { selector: candidate };
-    node = node.parentElement;
   }
-  const full = ['html', ...parts].join(' > ');
-  if (unique(full)) return { selector: full };
-  return {
-    error: `Could not derive a unique CSS selector for ref "${ref}" without mutating the page DOM.`,
-    targetCode: 'TARGET_NOT_FOUND',
-  };
+  return segments.length > 1
+    ? { selector: segments.join(' >>> '), shadowDom: true }
+    : { selector: segments[0] };
 }
 
 async function _resolvePageSelector(params) {
@@ -5433,9 +6081,9 @@ async function cmdPageSnapshot(params) {
   if (!['viewport', 'document'].includes(scope)) throw new Error('Invalid snapshot scope');
 
   const tabId = Number(params.tabId);
-  const tab = await chrome.tabs.get(tabId);
+  const tab = (params && params[_AUTHORIZED_TAB_SYMBOL]) || await chrome.tabs.get(tabId);
   if (tab.url && isProtectedUrl(tab.url)) throw new Error('Cannot snapshot protected page');
-  await _assertExpectedDomain(params, tab);
+  if (!params || !params[_AUTHORIZED_TAB_SYMBOL]) await _assertExpectedDomain(params, tab);
   const frameId = Number(params.frameId ?? 0);
   const expectedOrigin = params.frameId == null && tab.url ? new URL(tab.url).origin : null;
   const results = await chrome.scripting.executeScript({
@@ -5460,34 +6108,66 @@ async function cmdPageSnapshot(params) {
 }
 
 function _clickAtPoint(x, y) {
-  const el = document.elementFromPoint(x, y);
+  const deepElementFromPoint = (px, py) => {
+    let root = document;
+    let hit = null;
+    const seen = new Set();
+    for (let d = 0; d < 32 && root && typeof root.elementFromPoint === 'function'; d++) {
+      const next = root.elementFromPoint(px, py);
+      if (!next || next === hit || seen.has(next)) break;
+      seen.add(next);
+      hit = next;
+      if (hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function') {
+        root = hit.shadowRoot;
+      } else break;
+    }
+    return hit;
+  };
+  const el = deepElementFromPoint(x, y);
   if (!el) return {clicked: false, error: `No element at (${x}, ${y})`};
   const opts = {bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0};
-  el.dispatchEvent(new PointerEvent('pointerdown', {...opts, pointerId: 1, pointerType: 'mouse', buttons: 1}));
+  const PtrEv = typeof PointerEvent === 'function' ? PointerEvent : MouseEvent;
+  el.dispatchEvent(new PtrEv('pointerdown', {...opts, pointerId: 1, pointerType: 'mouse', buttons: 1}));
   el.dispatchEvent(new MouseEvent('mousedown', {...opts, buttons: 1}));
   if (typeof el.focus === 'function') { try { el.focus(); } catch (_) {} }
-  el.dispatchEvent(new PointerEvent('pointerup', {...opts, pointerId: 1, pointerType: 'mouse', buttons: 0}));
+  el.dispatchEvent(new PtrEv('pointerup', {...opts, pointerId: 1, pointerType: 'mouse', buttons: 0}));
   el.dispatchEvent(new MouseEvent('mouseup', {...opts, buttons: 0}));
   el.dispatchEvent(new MouseEvent('click', {...opts, buttons: 0}));
   return {clicked: true, x, y, tag: el.tagName ? el.tagName.toLowerCase() : '', text: (el.innerText || '').trim().slice(0, 120)};
 }
 
 function _dragBetweenPoints(fromX, fromY, toX, toY, steps) {
-  const startEl = document.elementFromPoint(fromX, fromY);
+  const deepElementFromPoint = (px, py) => {
+    let root = document;
+    let hit = null;
+    const seen = new Set();
+    for (let d = 0; d < 32 && root && typeof root.elementFromPoint === 'function'; d++) {
+      const next = root.elementFromPoint(px, py);
+      if (!next || next === hit || seen.has(next)) break;
+      seen.add(next);
+      hit = next;
+      if (hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function') {
+        root = hit.shadowRoot;
+      } else break;
+    }
+    return hit;
+  };
+  const startEl = deepElementFromPoint(fromX, fromY);
   if (!startEl) return {dragged: false, error: `No element at start (${fromX}, ${fromY})`};
   const n = Math.max(1, Math.min(30, Number(steps) || 10));
   const base = {bubbles: true, cancelable: true, view: window, button: 0};
-  startEl.dispatchEvent(new PointerEvent('pointerdown', {...base, clientX: fromX, clientY: fromY, pointerId: 1, pointerType: 'mouse', buttons: 1}));
+  const PtrEv = typeof PointerEvent === 'function' ? PointerEvent : MouseEvent;
+  startEl.dispatchEvent(new PtrEv('pointerdown', {...base, clientX: fromX, clientY: fromY, pointerId: 1, pointerType: 'mouse', buttons: 1}));
   startEl.dispatchEvent(new MouseEvent('mousedown', {...base, clientX: fromX, clientY: fromY, buttons: 1}));
   let target = startEl;
   for (let i = 1; i <= n; i += 1) {
     const cx = fromX + ((toX - fromX) * i) / n;
     const cy = fromY + ((toY - fromY) * i) / n;
-    target = document.elementFromPoint(cx, cy) || target;
-    target.dispatchEvent(new PointerEvent('pointermove', {...base, clientX: cx, clientY: cy, pointerId: 1, pointerType: 'mouse', buttons: 1}));
+    target = deepElementFromPoint(cx, cy) || target;
+    target.dispatchEvent(new PtrEv('pointermove', {...base, clientX: cx, clientY: cy, pointerId: 1, pointerType: 'mouse', buttons: 1}));
     target.dispatchEvent(new MouseEvent('mousemove', {...base, clientX: cx, clientY: cy, buttons: 1}));
   }
-  target.dispatchEvent(new PointerEvent('pointerup', {...base, clientX: toX, clientY: toY, pointerId: 1, pointerType: 'mouse', buttons: 0}));
+  target.dispatchEvent(new PtrEv('pointerup', {...base, clientX: toX, clientY: toY, pointerId: 1, pointerType: 'mouse', buttons: 0}));
   target.dispatchEvent(new MouseEvent('mouseup', {...base, clientX: toX, clientY: toY, buttons: 0}));
   return {dragged: true, from: {x: fromX, y: fromY}, to: {x: toX, y: toY}, steps: n};
 }
@@ -5633,19 +6313,20 @@ function _findCheckableSelectorInPage(textQuery) {
   const esc = (s) => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
     ? CSS.escape(s)
     : String(s).replace(/([^\w-])/g, '\\$1');
-  const uniqueSelectorFor = (el) => {
+  const selectorInRoot = (target, rootNode) => {
+    const scope = rootNode && typeof rootNode.querySelectorAll === 'function' ? rootNode : document;
     const unique = (sel) => {
       try {
-        const list = document.querySelectorAll(sel);
-        return list.length === 1 && list[0] === el;
+        const list = scope.querySelectorAll(sel);
+        return list.length === 1 && list[0] === target;
       } catch (_) { return false; }
     };
-    if (el.id) {
-      const byId = '#' + esc(el.id);
+    if (target.id) {
+      const byId = '#' + esc(target.id);
       if (unique(byId)) return byId;
     }
     const parts = [];
-    let node = el;
+    let node = target;
     while (node && node.nodeType === 1 && node !== document.documentElement) {
       const tag = node.tagName.toLowerCase();
       if (node.id) {
@@ -5663,14 +6344,29 @@ function _findCheckableSelectorInPage(textQuery) {
       if (unique(cand)) return cand;
       node = node.parentElement;
     }
-    return ['html', ...parts].join(' > ');
+    return scope === document ? ['html', ...parts].join(' > ') : parts.join(' > ');
+  };
+  const uniqueSelectorFor = (el) => {
+    const segments = [];
+    let cur = el;
+    let depth = 0;
+    while (cur && depth++ < 32) {
+      const rootNode = typeof cur.getRootNode === 'function' ? cur.getRootNode() : document;
+      const isShadow = !!(rootNode && rootNode !== document && rootNode.host);
+      segments.unshift(selectorInRoot(cur, isShadow ? rootNode : document));
+      if (isShadow) cur = rootNode.host;
+      else break;
+    }
+    return segments.join(' >>> ');
   };
   const labelFor = (el) => {
     const parts = [];
     if (el.getAttribute('aria-label')) parts.push(el.getAttribute('aria-label'));
+    const rootNode = typeof el.getRootNode === 'function' ? el.getRootNode() : document;
     const lb = (el.getAttribute('aria-labelledby') || '').match(/\S+/g) || [];
     for (const id of lb) {
-      const n = document.getElementById(id);
+      const n = (rootNode && typeof rootNode.getElementById === 'function' && rootNode.getElementById(id))
+        || (document.getElementById && document.getElementById(id));
       if (n) parts.push(n.innerText || n.textContent || '');
     }
     if (el.labels && el.labels.length) {
@@ -5681,9 +6377,29 @@ function _findCheckableSelectorInPage(textQuery) {
     parts.push(el.innerText || el.textContent || '');
     return norm(parts.join(' '));
   };
-  const candidates = Array.from(document.querySelectorAll(
-    'input[type="checkbox"],input[type="radio"],[role="checkbox"],[role="radio"],[role="switch"],label'
-  ));
+  const sel = 'input[type="checkbox"],input[type="radio"],[role="checkbox"],[role="radio"],[role="switch"],label';
+  const candidates = [];
+  const seen = new Set();
+  const queue = [document];
+  const visited = new Set([document]);
+  let shadows = 0;
+  while (queue.length && shadows < 256) {
+    const scope = queue.shift();
+    try {
+      for (const el of scope.querySelectorAll(sel)) {
+        if (!seen.has(el)) { seen.add(el); candidates.push(el); }
+      }
+    } catch (_) {}
+    try {
+      for (const node of scope.querySelectorAll('*')) {
+        if (node.shadowRoot && !visited.has(node.shadowRoot)) {
+          visited.add(node.shadowRoot);
+          shadows += 1;
+          queue.push(node.shadowRoot);
+        }
+      }
+    } catch (_) {}
+  }
   let partial = null;
   for (const el of candidates) {
     const text = labelFor(el);
@@ -5702,11 +6418,28 @@ async function cmdPageCheck(params) {
   if (tab.url && isProtectedUrl(tab.url)) {
     throw _tofuError(`Cannot interact with protected page: ${tab.url}`, 'precheck', { code: 'protected_url' });
   }
+  if (_isOwnServerTab(tab)) {
+    throw _tofuError('Cannot interact with the Tofu client tab', 'precheck', { code: 'own_server_tab_protected' });
+  }
   await _assertExpectedDomain(params, tab);
 
+  if (params.ref) {
+    // Execute ref-based check directly in ISOLATED world against the ref registry.
+    const results = await chrome.scripting.executeScript({
+      target: _pageTarget(params),
+      func: _pageInteraction,
+      args: ['_setChecked', [null, params.forwardTarget || null,
+             params.checked !== false, params.scrollTo !== false, String(params.ref)]],
+    });
+    const value = (results && results[0] && results[0].result) || {
+      applied: false, checked: false, error: 'No result from script',
+    };
+    return { value, page: await cmdPageState(params) };
+  }
+
   let resolved;
-  if (params.ref || params.selector) {
-    resolved = await _resolvePageSelector(params);
+  if (params.selector) {
+    resolved = { selector: String(params.selector) };
   } else if (params.text) {
     const found = await chrome.scripting.executeScript({
       target: _pageTarget(params),
@@ -5733,7 +6466,7 @@ async function cmdPageCheck(params) {
     world: 'MAIN',
     func: _pageInteraction,
     args: ['_setChecked', [resolved.selector, params.forwardTarget || null,
-           params.checked !== false, params.scrollTo !== false]],
+           params.checked !== false, params.scrollTo !== false, null]],
   });
   const value = (results && results[0] && results[0].result) || {
     applied: false, checked: false, error: 'No result from script',
@@ -5919,11 +6652,25 @@ async function cmdPageFill(params) {
       return { value: { success: false, error: prep.error, targetCode: prep.targetCode }, page: await cmdPageState(params) };
     }
     let cdpOk = false;
+    let textInserted = false;
+    const dispatchShadowChange = () => chrome.scripting.executeScript({
+      target: _pageTarget(params),
+      func: () => {
+        // Resolve deep focused leaf across open ShadowRoots before dispatching 'change'.
+        let el = document.activeElement;
+        let guard = 0;
+        while (el && el.shadowRoot && el.shadowRoot.activeElement && guard++ < 32) {
+          el = el.shadowRoot.activeElement;
+        }
+        if (el) el.dispatchEvent(new Event('change', { bubbles: true }));
+      },
+    });
     try {
       await _cdpRun(tabId, async (target) => {
         if (text.length > 0) {
           await chrome.debugger.sendCommand(target, 'Input.insertText', { text });
         }
+        textInserted = true;
         if (pressEnter) {
           await chrome.debugger.sendCommand(target, 'Input.dispatchKeyEvent',
             { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
@@ -5931,16 +6678,20 @@ async function cmdPageFill(params) {
             { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
         }
       });
-      await chrome.scripting.executeScript({
-        target: _pageTarget(params),
-        func: () => {
-          const el = document.activeElement;
-          if (el) el.dispatchEvent(new Event('change', { bubbles: true }));
-        },
-      });
+      await dispatchShadowChange().catch(() => {});
       cdpOk = true;
     } catch (cdpErr) {
-      console.warn('[Bridge] CDP insertText failed, falling back to direct DOM fill:', cdpErr && cdpErr.message);
+      if (textInserted) {
+        // Input.insertText already mutated the control; never run direct DOM
+        // fill fallback (which would duplicate text when append=true).
+        if (pressEnter) {
+          await cmdKeyboardInput({ tabId, frameId: params.frameId, keys: 'Enter' }).catch(() => {});
+        }
+        await dispatchShadowChange().catch(() => {});
+        cdpOk = true;
+      } else {
+        console.warn('[Bridge] CDP insertText failed, falling back to direct DOM fill:', cdpErr && cdpErr.message);
+      }
     }
     if (cdpOk) {
       return {
@@ -5974,44 +6725,8 @@ async function cmdPageFill(params) {
 
 async function cmdPagePress(params) {
   await _assertExpectedDomain(params);
-  const p = Object.assign({}, params);
-  if (params.ref || params.selector) {
-    const resolved = await _resolvePageSelector(params);
-    if (resolved.error) {
-      return { value: { success: false, error: resolved.error, targetCode: resolved.targetCode }, page: await cmdPageState(params) };
-    }
-    p.selector = resolved.selector;
-  }
-  const result = await cmdKeyboardInput(p);
+  const result = await cmdKeyboardInput(Object.assign({}, params));
   return {value: result, page: await cmdPageState(params)};
-}
-
-function _selectPageOption(selector, value, ref) {
-  let el = null;
-  if (ref) {
-    const reg = document[Symbol.for('tofu.pageRefRegistry')];
-    const entry = reg && reg.byRef ? reg.byRef.get(ref) : null;
-    const resolved = entry && typeof entry.deref === 'function' ? entry.deref() : entry;
-    if (resolved && resolved.isConnected !== false) {
-      el = resolved;
-    } else {
-      const escaped = String(ref).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-      el = document.querySelector(`[data-tofu-ref="${escaped}"]`);
-    }
-  } else if (selector) {
-    el = document.querySelector(selector);
-  }
-  if (!el) {
-    return ref
-      ? { error: `Element ref "${ref}" is no longer in the document. Take a fresh browser_snapshot.`, targetCode: 'TARGET_DETACHED' }
-      : { error: `Element not found: ${selector}`, targetCode: 'TARGET_NOT_FOUND' };
-  }
-  if (!(el instanceof HTMLSelectElement)) return {error: 'Target is not a select element', targetCode: 'TARGET_NOT_SELECTABLE'};
-  const wanted = Array.isArray(value) ? value.map(String) : [String(value)];
-  for (const option of el.options) option.selected = wanted.includes(option.value);
-  el.dispatchEvent(new Event('input', {bubbles: true}));
-  el.dispatchEvent(new Event('change', {bubbles: true}));
-  return {selected: Array.from(el.selectedOptions).map(o => o.value)};
 }
 
 async function cmdPageSelect(params) {
@@ -6060,8 +6775,11 @@ async function cmdPageSelect(params) {
 async function _cdpPageExecute(tabId, rawScript, execArgs) {
   const argsJson = JSON.stringify(JSON.stringify(execArgs));
   const serializer = `((v)=>{const s=new WeakSet();const f=(x,d)=>{if(x===undefined)return null;if(x===null||typeof x==='boolean'||typeof x==='string')return typeof x==='string'&&x.length>200000?x.slice(0,200000)+'…[truncated]':x;if(typeof x==='number')return Number.isFinite(x)?x:String(x);if(typeof x==='bigint')return x.toString();if(typeof x==='function')return '[Function'+(x.name?' '+x.name:'')+']';if(x instanceof Error)return{name:x.name,message:x.message,stack:String(x.stack||'').slice(0,1200)};if(x instanceof Date)return x.toISOString();if(x instanceof RegExp)return String(x);if(typeof Node!=='undefined'&&x instanceof Node)return{__node:(x.tagName||x.nodeName||'node').toLowerCase(),id:x.id||undefined,text:String(x.innerText||x.textContent||'').trim().slice(0,200)};if(d>=8)return String(x);if(typeof x==='object'){if(s.has(x))return '[Circular]';s.add(x);if(Array.isArray(x))return x.slice(0,500).map(i=>f(i,d+1));if(x instanceof Set)return Array.from(x).slice(0,500).map(i=>f(i,d+1));if(x instanceof Map)return Object.fromEntries(Array.from(x.entries()).slice(0,200).map(([k,val])=>[String(k),f(val,d+1)]));const o={};let n=0;for(const k of Object.keys(x)){if(++n>200)break;try{o[k]=f(x[k],d+1);}catch{o[k]='[Unreadable]';}}return o;}return String(x);};return f(v,0);})`;
-  const exprSource = `((async (args) => { "use strict"; const __r = await (\n${rawScript}\n); return ${serializer}(__r); })(JSON.parse(${argsJson})))`;
-  const bodySource = `((async (args) => { "use strict"; const __r = await (async () => {\n${rawScript}\n})(); return ${serializer}(__r); })(JSON.parse(${argsJson})))`;
+  // Wrap execution inside try/catch so runtime SyntaxErrors (e.g. JSON.parse)
+  // return `{ __runtimeErr: true }` instead of surfacing as exceptionDetails —
+  // guaranteeing compile-time syntax fallback NEVER re-executes side effects.
+  const exprSource = `((async (args) => { "use strict"; try { const __r = await (\n${rawScript}\n); return { __ok: true, value: ${serializer}(__r) }; } catch (__e) { return { __runtimeErr: true, code: (__e && __e.name) || 'Error', message: (__e && __e.message) || String(__e), stack: String((__e && __e.stack) || __e || '').slice(0, 1500) }; } })(JSON.parse(${argsJson})))`;
+  const bodySource = `((async (args) => { "use strict"; try { const __r = await (async () => {\n${rawScript}\n})(); return { __ok: true, value: ${serializer}(__r) }; } catch (__e) { return { __runtimeErr: true, code: (__e && __e.name) || 'Error', message: (__e && __e.message) || String(__e), stack: String((__e && __e.stack) || __e || '').slice(0, 1500) }; } })(JSON.parse(${argsJson})))`;
 
   return _cdpRun(tabId, async (target) => {
     const evalOnce = async (expression) => chrome.debugger.sendCommand(target, 'Runtime.evaluate', {
@@ -6083,10 +6801,27 @@ async function _cdpPageExecute(tabId, rawScript, execArgs) {
       };
     };
 
-    let resp = await evalOnce(exprSource);
-    if (resp && resp.exceptionDetails) {
+    // Compile-only probe via Runtime.compileScript separates parse failures from
+    // execution cleanly on real Chrome before invoking any user code.
+    let useBodyForm = false;
+    try {
+      const compiled = await chrome.debugger.sendCommand(target, 'Runtime.compileScript', {
+        expression: exprSource,
+        sourceURL: '',
+        persistScript: false,
+      });
+      if (compiled && compiled.exceptionDetails) {
+        useBodyForm = true;
+      }
+    } catch (_) {
+      // Fall back to in-expression compile vs runtime separation below.
+    }
+
+    let resp = await evalOnce(useBodyForm ? bodySource : exprSource);
+    if (!useBodyForm && resp && resp.exceptionDetails) {
       const info = describeException(resp.exceptionDetails);
       if (info.isSyntax) {
+        // Compile-time syntax failure in expression form: zero statements ran.
         resp = await evalOnce(bodySource);
         if (resp && resp.exceptionDetails) {
           const info2 = describeException(resp.exceptionDetails);
@@ -6107,11 +6842,31 @@ async function _cdpPageExecute(tabId, rawScript, execArgs) {
           stack: info.stack,
         };
       }
+    } else if (resp && resp.exceptionDetails) {
+      const info = describeException(resp.exceptionDetails);
+      return {
+        __error: true,
+        phase: info.isSyntax ? 'compile' : 'runtime',
+        code: info.code,
+        message: info.message,
+        stack: info.stack,
+      };
     }
+
     const r = resp && resp.result;
-    const val = (r && Object.prototype.hasOwnProperty.call(r, 'value'))
+    const rawVal = (r && Object.prototype.hasOwnProperty.call(r, 'value'))
       ? r.value
       : (r && r.unserializableValue != null ? String(r.unserializableValue) : null);
+    if (rawVal && typeof rawVal === 'object' && rawVal.__runtimeErr) {
+      return {
+        __error: true,
+        phase: 'runtime',
+        code: rawVal.code || 'Error',
+        message: rawVal.message || 'Uncaught exception',
+        stack: rawVal.stack || '',
+      };
+    }
+    const val = (rawVal && typeof rawVal === 'object' && rawVal.__ok) ? rawVal.value : rawVal;
     return { __ok: true, value: val, world: 'MAIN_CDP' };
   }, 'page_execute');
 }
@@ -6581,6 +7336,14 @@ async function cmdFormInspect(params) {
 async function cmdPageBatch(params) {
   const tabId = Number(params.tabId);
   if (!tabId) throw _tofuError('No tabId specified', 'precheck', { code: 'missing_tab_id' });
+  const tab = await chrome.tabs.get(tabId);
+  if (tab.url && isProtectedUrl(tab.url)) {
+    throw _tofuError(`Cannot interact with protected page: ${tab.url}`, 'precheck', { code: 'protected_url' });
+  }
+  if (_isOwnServerTab(tab)) {
+    throw _tofuError('Cannot run page_batch on the Tofu client tab', 'precheck', { code: 'own_server_tab_protected' });
+  }
+  await _assertExpectedDomain(params, tab);
   const steps = Array.isArray(params.steps) ? params.steps : [];
   if (!steps.length || steps.length > 40) {
     throw _tofuError('page_batch requires 1..40 steps', 'precheck', { code: 'invalid_batch_steps' });
@@ -6599,8 +7362,10 @@ async function cmdPageBatch(params) {
   for (let idx = 0; idx < steps.length; idx += 1) {
     const step = steps[idx] || {};
     const op = String(step.action || step.op || '').trim().toLowerCase();
-    const merged = Object.assign({}, baseTarget, step);
+    // Enforce baseTarget LAST so no step can override tabId/frameId/expectedDocumentId/expectedDomain.
+    const merged = mergePageBatchStepParams(baseTarget, step);
     try {
+      await _assertExpectedDomain(merged);
       let out;
       if (op === 'fill' || op === 'type') out = await cmdPageFill(merged);
       else if (op === 'select') out = await cmdPageSelect(merged);
@@ -6667,12 +7432,17 @@ async function cmdPageDialog(params) {
   await _assertExpectedDomain(params, tab);
   const accept = params.accept !== false;
   const promptText = params.promptText != null ? String(params.promptText) : undefined;
-  await _cdpRun(tabId, async (target) => {
-    await chrome.debugger.sendCommand(target, 'Page.enable').catch(() => {});
-    const args = { accept };
-    if (promptText !== undefined) args.promptText = promptText;
-    await chrome.debugger.sendCommand(target, 'Page.handleJavaScriptDialog', args);
-  }, 'page_dialog');
+  const lease = await _acquireCdp(tabId, 'page_dialog');
+  try {
+    await _runWithCdpLease(lease, async (target) => {
+      await _enableCdpDomain(lease, 'Page').catch(() => {});
+      const args = { accept };
+      if (promptText !== undefined) args.promptText = promptText;
+      await chrome.debugger.sendCommand(target, 'Page.handleJavaScriptDialog', args);
+    });
+  } finally {
+    await _releaseCdp(lease).catch(() => {});
+  }
   return { value: { handled: true, accept }, page: await cmdPageState(params).catch(() => null) };
 }
 
@@ -6682,6 +7452,66 @@ async function cmdPageDialog(params) {
 
 function _resolveDownloadUrlInPage(ref, selector, textQuery) {
   const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  const deepQuery = (rawSel, root = document) => {
+    if (!rawSel) return null;
+    const raw = String(rawSel).trim();
+    if (!raw) return null;
+    if (raw.includes('>>>')) {
+      const parts = raw.split('>>>').map(s => s.trim()).filter(Boolean);
+      let cur = root;
+      for (let i = 0; i < parts.length; i++) {
+        if (!cur) return null;
+        const hit = deepQuery(parts[i], cur);
+        if (!hit) return null;
+        cur = (i < parts.length - 1 && hit.shadowRoot) ? hit.shadowRoot : hit;
+      }
+      return cur;
+    }
+    try {
+      const direct = root.querySelector(raw);
+      if (direct) return direct;
+    } catch (_) { return null; }
+    const q = [root];
+    const visited = new Set([root]);
+    let shadows = 0;
+    while (q.length && shadows < 256) {
+      const sc = q.shift();
+      for (const n of (sc.querySelectorAll ? sc.querySelectorAll('*') : [])) {
+        if (n.shadowRoot && !visited.has(n.shadowRoot)) {
+          visited.add(n.shadowRoot);
+          shadows += 1;
+          try { const hit = n.shadowRoot.querySelector(raw); if (hit) return hit; } catch (_) {}
+          q.push(n.shadowRoot);
+        }
+      }
+    }
+    return null;
+  };
+  const deepQueryAll = (rawSel, root = document) => {
+    const out = [];
+    const seen = new Set();
+    const q = [root];
+    const visited = new Set([root]);
+    let shadows = 0;
+    while (q.length && shadows < 256) {
+      const sc = q.shift();
+      try {
+        for (const el of sc.querySelectorAll(rawSel)) {
+          if (!seen.has(el)) { seen.add(el); out.push(el); }
+        }
+      } catch (_) {}
+      try {
+        for (const n of sc.querySelectorAll('*')) {
+          if (n.shadowRoot && !visited.has(n.shadowRoot)) {
+            visited.add(n.shadowRoot);
+            shadows += 1;
+            q.push(n.shadowRoot);
+          }
+        }
+      } catch (_) {}
+    }
+    return out;
+  };
   const extractUrl = (el) => {
     if (!el) return '';
     const direct = el.getAttribute && (
@@ -6709,13 +7539,13 @@ function _resolveDownloadUrlInPage(ref, selector, textQuery) {
     if (resolved && resolved.isConnected !== false) el = resolved;
   }
   if (!el && selector) {
-    el = document.querySelector(selector);
+    el = deepQuery(selector);
   }
   if (!el && textQuery) {
     const needle = norm(textQuery).toLowerCase();
-    const candidates = Array.from(document.querySelectorAll(
+    const candidates = deepQueryAll(
       'a[href],button,[role="link"],[role="button"],[data-download-url],[data-url],[data-href]'
-    ));
+    );
     let partial = null;
     for (const node of candidates) {
       const label = norm(
@@ -6796,17 +7626,55 @@ async function cmdDownloadUrl(params) {
     throw _tofuError('download_url requires an http:// or https:// URL', 'precheck', { code: 'invalid_url' });
   }
   if (isProtectedUrl(rawUrl)) {
-    throw _tofuError(`Cannot download protected URL: ${rawUrl}`, 'precheck', { code: 'protected_url' });
+    throw _tofuError(`Cannot download protected URL: ${_urlForDiagnostic(rawUrl)}`, 'precheck', { code: 'protected_url' });
   }
+  if (_isOwnServerTab({ url: rawUrl })) {
+    throw _tofuError('Cannot download from the Tofu server origin', 'precheck', { code: 'own_server_tab_protected' });
+  }
+  const expectedDomain = typeof params.expectedDomain === 'string' ? params.expectedDomain.trim() : '';
+  if (expectedDomain && !hostnameMatchesExpectedDomain(rawUrl, expectedDomain)) {
+    throw _tofuError(
+      `Download URL host does not match expectedDomain (${normalizeDomainHost(expectedDomain)})`,
+      'precheck',
+      { code: 'domain_mismatch' },
+    );
+  }
+  const initialOrigin = (() => { try { return new URL(rawUrl).origin; } catch (_) { return ''; } })();
   const resp = await fetch(rawUrl, { credentials: 'include', redirect: 'follow' });
   const finalUrl = resp.url || rawUrl;
-  if (isProtectedUrl(finalUrl)) {
+  const cancelBody = async () => {
     if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel().catch(() => {});
-    throw _tofuError(`Download redirected to protected URL: ${finalUrl}`, 'precheck', { code: 'protected_url' });
+  };
+  if (isProtectedUrl(finalUrl) || !/^https?:\/\//i.test(finalUrl)) {
+    await cancelBody();
+    throw _tofuError(`Download redirected to protected URL: ${_urlForDiagnostic(finalUrl)}`, 'precheck', { code: 'protected_url' });
+  }
+  if (_isOwnServerTab({ url: finalUrl })) {
+    await cancelBody();
+    throw _tofuError('Download redirected to the Tofu server origin', 'precheck', { code: 'own_server_tab_protected' });
+  }
+  if (expectedDomain && !hostnameMatchesExpectedDomain(finalUrl, expectedDomain)) {
+    await cancelBody();
+    throw _tofuError(
+      `Download redirected outside expectedDomain (${normalizeDomainHost(expectedDomain)}): ${_urlForDiagnostic(finalUrl)}`,
+      'precheck',
+      { code: 'redirect_domain_mismatch' },
+    );
+  }
+  const finalOrigin = (() => { try { return new URL(finalUrl).origin; } catch (_) { return ''; } })();
+  const sameScopeRedirect = (initialOrigin && finalOrigin === initialOrigin)
+    || (expectedDomain && hostnameMatchesExpectedDomain(finalUrl, expectedDomain));
+  if (!sameScopeRedirect && params.allowCrossOriginRedirect !== true) {
+    await cancelBody();
+    throw _tofuError(
+      `Download redirected across origins (${_urlForDiagnostic(rawUrl)} -> ${_urlForDiagnostic(finalUrl)}); pass allowCrossOriginRedirect or expectedDomain to authorize`,
+      'precheck',
+      { code: 'cross_origin_redirect_blocked' },
+    );
   }
   if (!resp.ok) {
-    if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel().catch(() => {});
-    throw _tofuError(`Download failed with HTTP ${resp.status} for ${finalUrl}`, 'runtime', { code: `http_${resp.status}` });
+    await cancelBody();
+    throw _tofuError(`Download failed with HTTP ${resp.status} for ${_urlForDiagnostic(finalUrl)}`, 'runtime', { code: `http_${resp.status}` });
   }
   let bytes;
   if (resp.body && typeof resp.body.getReader === 'function') {
@@ -7096,8 +7964,9 @@ async function cmdSiteCapability(params, temporaryTabs = _createTemporaryTabScop
 // ══════════════════════════════════════════
 
 function _devtoolsText(value, limit = 4000) {
-  const text = String(value == null ? '' : value);
-  return text.length > limit ? text.slice(0, limit) + '…' : text;
+  const raw = String(value == null ? '' : value);
+  const redacted = redactSensitiveText(raw);
+  return redacted.length > limit ? redacted.slice(0, limit) + '…' : redacted;
 }
 
 function _remoteObjectPreview(remote) {
@@ -7149,14 +8018,17 @@ function _devtoolsEventEntry(source, method, params) {
   if (method === 'Runtime.consoleAPICalled') {
     const stack = params.stackTrace && params.stackTrace.callFrames || [];
     const top = stack[0] || {};
+    const argsPreview = (params.args || []).slice(0, 20).map(_remoteObjectPreview);
     return {
       kind: 'console', level: String(params.type || 'log'),
-      text: (params.args || []).map(_remoteObjectPreview)
-        .map((value) => typeof value === 'string' ? value : JSON.stringify(value))
-        .join(' ').slice(0, 12000),
-      args: (params.args || []).slice(0, 20).map(_remoteObjectPreview),
+      text: redactSensitiveText(
+        (params.args || []).map(_remoteObjectPreview)
+          .map((value) => typeof value === 'string' ? value : JSON.stringify(value))
+          .join(' '),
+      ).slice(0, 12000),
+      args: argsPreview,
       timestamp: Number(params.timestamp) || Date.now(),
-      url: String(top.url || ''), line: Number(top.lineNumber) || 0,
+      url: redactUrlSecrets(String(top.url || '')), line: Number(top.lineNumber) || 0,
       column: Number(top.columnNumber) || 0,
       executionContextId: Number(params.executionContextId) || 0,
       ...(sessionId ? {sessionId} : {}),
@@ -7172,7 +8044,7 @@ function _devtoolsEventEntry(source, method, params) {
         (detail.exception && detail.exception.description) || detail.text || 'Exception',
         12000),
       timestamp: Number(params.timestamp) || Date.now(),
-      url: String(detail.url || top.url || ''),
+      url: redactUrlSecrets(String(detail.url || top.url || '')),
       line: Number(detail.lineNumber != null ? detail.lineNumber : top.lineNumber) || 0,
       column: Number(detail.columnNumber != null ? detail.columnNumber : top.columnNumber) || 0,
       ...(sessionId ? {sessionId} : {}),
@@ -7183,8 +8055,8 @@ function _devtoolsEventEntry(source, method, params) {
     return {
       kind: 'log', level: String(row.level || 'info'),
       source: String(row.source || ''), text: _devtoolsText(row.text, 12000),
-      timestamp: Number(row.timestamp) || Date.now(),
-      url: String(row.url || ''), line: Number(row.lineNumber) || 0,
+      timestamp: Number(params.timestamp) || Date.now(),
+      url: redactUrlSecrets(String(row.url || '')), line: Number(row.lineNumber) || 0,
       ...(sessionId ? {sessionId} : {}),
     };
   }
@@ -7412,9 +8284,9 @@ async function _startDebugSession(tab, ttlMs) {
   session.initializing = (async () => {
     try {
       await _runWithCdpLease(lease, async (target) => {
-        await chrome.debugger.sendCommand(target, 'Runtime.enable');
-        await chrome.debugger.sendCommand(target, 'Log.enable');
-        await chrome.debugger.sendCommand(target, 'Debugger.enable', {
+        await _enableCdpDomain(lease, 'Runtime');
+        await _enableCdpDomain(lease, 'Log');
+        await _enableCdpDomain(lease, 'Debugger', {
           maxScriptsCacheSize: 2 * 1024 * 1024,
         });
         await chrome.debugger.sendCommand(target, 'Target.setAutoAttach', {
@@ -7479,7 +8351,7 @@ async function _stopDebugSession(tabId, reason = 'requested') {
       });
     } catch (_) {}
     try {
-      await chrome.debugger.sendCommand(session.lease.target, 'Debugger.disable');
+      await _disableCdpDomain(session.lease, 'Debugger');
     } catch (_) {}
   }).catch(() => {});
   _rememberDevtoolsSnapshot(key, {
@@ -7656,9 +8528,9 @@ async function _observeDevtools(tabId, observeMs, includeContexts = false) {
   const lease = await _acquireCdp(tabId, `console-observer:${observerId}`);
   _devtoolsObservers.set(observerId, observer);
   try {
-    await _runWithCdpLease(lease, async (target) => {
-      await chrome.debugger.sendCommand(target, 'Runtime.enable');
-      await chrome.debugger.sendCommand(target, 'Log.enable');
+    await _runWithCdpLease(lease, async () => {
+      await _enableCdpDomain(lease, 'Runtime');
+      await _enableCdpDomain(lease, 'Log');
     });
     await new Promise((resolve) => setTimeout(
       resolve, Math.max(50, Math.min(5000, Number(observeMs) || 250))));
@@ -7738,10 +8610,17 @@ async function cmdDevtools(params) {
       ? await _runWithCdpLease(active.lease, () =>
           _evaluateWithTarget(
             _debugContextTarget(active, evalParams), expression, evalParams))
-      : await _cdpRun(tabId, async (target) => {
-          await chrome.debugger.sendCommand(target, 'Runtime.enable');
-          return _evaluateWithTarget(target, expression, evalParams);
-        }, `devtools-${action}`);
+      : await (async () => {
+          const lease = await _acquireCdp(tabId, `devtools-${action}`);
+          try {
+            return await _runWithCdpLease(lease, async (target) => {
+              await _enableCdpDomain(lease, 'Runtime');
+              return _evaluateWithTarget(target, expression, evalParams);
+            });
+          } finally {
+            await _releaseCdp(lease).catch(() => {});
+          }
+        })();
     return {...result, ...evaluation};
   }
   if (action === 'debug_start') {
@@ -7952,6 +8831,7 @@ async function _captureResponseBody(capture, row, encodedDataLength) {
     // A missing MIME type may still be a JSON API.  Refuse obvious binary
     // content before it enters the transient result envelope.
     if (!text || text.includes('\u0000')) return;
+    text = redactSensitiveText(text);
     const allowed = Math.max(0, Math.min(
       NETWORK_CAPTURE_MAX_BODY_CHARS, remaining));
     const fullSize = text.length;
@@ -8009,6 +8889,7 @@ function _onNetworkDebuggerEvent(source, method, params) {
     }
     let text = String(frame.payloadData || '');
     if (!text || text.includes('\u0000')) return;
+    text = redactSensitiveText(text);
     // WebSocket frames are unhinted evidence, so they cannot consume the
     // response-body reserve held for previously observed HTTP endpoints.
     const remaining = NETWORK_CAPTURE_MAX_TOTAL_BODY_CHARS -
@@ -8025,7 +8906,7 @@ function _onNetworkDebuggerEvent(source, method, params) {
       capture.droppedBodies++;
     }
     capture.responses.push({
-      url, method: 'WS', status: 101, responseStatus: 101,
+      url: redactUrlSecrets(url), method: 'WS', status: 101, responseStatus: 101,
       contentType: 'application/websocket+json',
       responseContentType: 'application/websocket+json', type: 'WebSocket',
       responsePreview: text, responseBodyTruncated: truncated,
@@ -8121,6 +9002,7 @@ function _publicNetworkSnapshot(capture) {
   return {
     responses: capture.responses.map((row) => {
       const clean = Object.assign({}, row);
+      if (clean.url) clean.url = redactUrlSecrets(clean.url);
       delete clean.requestId;
       delete clean.bodyError;
       return clean;
@@ -8204,8 +9086,8 @@ async function _startNetworkCapture(params, { allowInertBlank = false } = {}) {
       capture.target = capture.cdpLease.target;
       capture.cdpAttached = true;
       capture.everCdpAttached = true;
-      await _runWithCdpLease(capture.cdpLease, async (target) => {
-        await chrome.debugger.sendCommand(target, 'Network.enable', {
+      await _runWithCdpLease(capture.cdpLease, async () => {
+        await _enableCdpDomain(capture.cdpLease, 'Network', {
           maxTotalBufferSize: 2 * 1024 * 1024,
           maxResourceBufferSize: 512 * 1024,
           maxPostDataSize: 0,
@@ -8213,8 +9095,8 @@ async function _startNetworkCapture(params, { allowInertBlank = false } = {}) {
         // Capture console/errors over the same pre-navigation lifetime. These
         // entries are bounded separately and exposed only on explicit
         // DevTools reads; normal network rendering ignores them.
-        await chrome.debugger.sendCommand(target, 'Runtime.enable');
-        await chrome.debugger.sendCommand(target, 'Log.enable');
+        await _enableCdpDomain(capture.cdpLease, 'Runtime');
+        await _enableCdpDomain(capture.cdpLease, 'Log');
       });
     } catch (error) {
       capture.attachError = String(
@@ -8262,8 +9144,8 @@ async function _stopNetworkCaptureInternal(captureId, { remember = true } = {}) 
   }
   if (capture.cdpAttached) {
     try {
-      await _runWithCdpLease(capture.cdpLease, (target) =>
-        chrome.debugger.sendCommand(target, 'Network.disable'));
+      await _runWithCdpLease(capture.cdpLease, () =>
+        _disableCdpDomain(capture.cdpLease, 'Network'));
     } catch (_) {}
   }
   if (capture.cdpLease) {
@@ -8386,13 +9268,8 @@ async function cmdNotify(params) {
 }
 
 // ══════════════════════════════════════════
-//  Utility
+//  Utility (isProtectedUrl & isBinaryAssetUrl live in worker/security-guards.js)
 // ══════════════════════════════════════════
-
-function isProtectedUrl(url) {
-  return /^(chrome|edge|chrome-extension|moz-extension|about|file|view-source|chrome-search|devtools):/i
-    .test(String(url || '').trim());
-}
 
 function _monotonicNowMs() {
   if (typeof performance !== 'undefined' && performance
@@ -8422,17 +9299,6 @@ function _textForDiagnostic(value) {
     .replace(/https?:\/\/[^\s'"<>\\]+/gi, (url) => _urlForDiagnostic(url))
     .replace(/[\r\n\t]+/g, ' ')
     .slice(0, 240);
-}
-
-// Binary assets that Chrome downloads (instead of rendering) when a tab
-// navigates to them, and which yield no scrapable text. Mirrors the
-// server-side BROWSER_UNRENDERABLE_EXTS list in packages/tofu-search/rust/src/host_search.rs.
-// `.svg` is intentionally excluded (it renders as text/markup).
-function isBinaryAssetUrl(url) {
-  let path;
-  try { path = new URL(url).pathname.toLowerCase().replace(/\/+$/, ''); }
-  catch { return false; }
-  return /\.(pdf|zip|tar|gz|tgz|rar|7z|bz2|xz|jpg|jpeg|png|gif|webp|bmp|ico|mp4|mp3|wav|avi|mov|webm|mkv|flac|ogg|docx?|xlsx?|pptx?|exe|dmg|iso|apk|bin|woff2?|ttf|otf|eot)$/.test(path);
 }
 
 function updateBadge(state) {
@@ -8496,8 +9362,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;   // async sendResponse
   }
   if (msg.type === 'toggle') {
-    if (bridgeTransport.isRunning()) { stopPolling(); updateBadge('off'); }
-    else { startPolling(); }
+    if (bridgeTransport.isRunning()) {
+      stopPolling();
+      updateBadge('off');
+      sendResponse({ pollActive: false });
+      return true;
+    }
+    if (!SERVER_URL) {
+      sendResponse({
+        pollActive: false,
+        error: 'Save a Tofu server address before resuming.',
+      });
+      return true;
+    }
+    startPolling();
     sendResponse({ pollActive: bridgeTransport.isRunning() });
     return true;
   }

@@ -71,7 +71,19 @@ pub fn append<M: MailboxStore>(
     while remaining > 0 {
         remaining -= 1;
         let locator = read_locator(&mut remaining)?;
-        let version = locator["version"].as_u64().unwrap_or_default();
+        let version = if locator.is_null() {
+            0
+        } else {
+            locator["version"]
+                .as_u64()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| {
+                    store.error(
+                        "database_integrity",
+                        "Invalid observation mailbox locator version",
+                    )
+                })?
+        };
         if !locator.is_null() {
             let (kind, number) = claim_locator(&locator["value"]).map_err(|_| {
                 store.error("database_integrity", "Invalid observation mailbox locator")
@@ -122,7 +134,15 @@ pub fn append<M: MailboxStore>(
             result => result?,
         };
         if claimed.is_none() && read_locator(&mut remaining)?["value"] != claim {
-            fill(store, mailbox, ticket, &void)?;
+            loop {
+                match fill(store, mailbox, ticket, &void) {
+                    Ok(_) => break,
+                    Err(error) if remaining > 0 && M::retryable(&error) => {
+                        remaining -= 1;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             continue;
         }
         let Some(value) = try_fill_claim(ticket, remaining)? else {

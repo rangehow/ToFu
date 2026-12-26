@@ -269,6 +269,12 @@ pub(in crate::engine) enum AlpnDialOutcome {
     Http1(PooledTransportStream),
 }
 
+enum H2RouteAttempt {
+    Opened(StreamingHttpBody),
+    FallbackHttp1(Option<PooledTransportStream>),
+    AdvanceRoute(TransportFailure),
+}
+
 #[derive(Debug)]
 pub(in crate::engine) enum H2SendError {
     StaleBeforeSend(String),
@@ -442,6 +448,39 @@ pub(in crate::engine) async fn race_cancel<F: Future>(
     .await
 }
 
+enum RaceOutcome<T> {
+    Ready(T),
+    Cancelled,
+    TimedOut,
+}
+
+async fn race_cancel_timeout<F: Future>(
+    notify: &tokio::sync::Notify,
+    cancel: &CancelToken,
+    timeout: Option<Duration>,
+    fut: F,
+) -> RaceOutcome<F::Output> {
+    match timeout {
+        Some(dur) if dur.is_zero() => {
+            if cancel.is_cancelled() {
+                RaceOutcome::Cancelled
+            } else {
+                RaceOutcome::TimedOut
+            }
+        }
+        Some(dur) => match race_cancel(notify, cancel, tokio::time::timeout(dur, fut)).await {
+            None => RaceOutcome::Cancelled,
+            Some(Ok(val)) => RaceOutcome::Ready(val),
+            Some(Err(_)) => RaceOutcome::TimedOut,
+        },
+        None => match race_cancel(notify, cancel, fut).await {
+            None => RaceOutcome::Cancelled,
+            Some(val) => RaceOutcome::Ready(val),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(in crate::engine) fn send_on_h2(
     send: h2::client::SendRequest<Bytes>,
     target: &ParsedHttpUrl,
@@ -451,6 +490,7 @@ pub(in crate::engine) fn send_on_h2(
     h2_pool: &Arc<H2Pool>,
     pool_key: &KeepAliveKey,
     conn_id: u64,
+    io_timeout: Option<Duration>,
 ) -> Result<StreamingHttpBody, H2SendError> {
     if cancel.is_cancelled() {
         return Err(H2SendError::Cancelled);
@@ -481,11 +521,22 @@ pub(in crate::engine) fn send_on_h2(
     let evict_pool = Arc::clone(h2_pool);
     let evict_key = pool_key.clone();
     h2_io_handle().spawn(async move {
-        let Some(ready_res) = race_cancel(&cancel_task, &cancel_token_task, send.ready()).await
-        else {
-            let _ = head_tx.send(Err(H2SendError::Cancelled));
-            return;
-        };
+        let ready_res =
+            match race_cancel_timeout(&cancel_task, &cancel_token_task, io_timeout, send.ready())
+                .await
+            {
+                RaceOutcome::Ready(res) => res,
+                RaceOutcome::Cancelled => {
+                    let _ = head_tx.send(Err(H2SendError::Cancelled));
+                    return;
+                }
+                RaceOutcome::TimedOut => {
+                    let _ = head_tx.send(Err(H2SendError::StaleBeforeSend(
+                        "h2 send ready timed out".into(),
+                    )));
+                    return;
+                }
+            };
         let mut ready_send = match ready_res {
             Ok(s) => s,
             Err(err) => {
@@ -508,9 +559,10 @@ pub(in crate::engine) fn send_on_h2(
             let mut remaining = payload;
             while !remaining.is_empty() {
                 send_stream.reserve_capacity(remaining.len());
-                let step = race_cancel(
+                let step = match race_cancel_timeout(
                     &cancel_task,
                     &cancel_token_task,
+                    io_timeout,
                     poll_fn(|cx| {
                         // A peer may answer before the request body finishes —
                         // e.g. a gateway rejecting an oversized or rate-limited
@@ -530,11 +582,21 @@ pub(in crate::engine) fn send_on_h2(
                         }
                     }),
                 )
-                .await;
-                let Some(step) = step else {
-                    send_stream.send_reset(h2::Reason::CANCEL);
-                    let _ = head_tx.send(Err(H2SendError::Cancelled));
-                    return;
+                .await
+                {
+                    RaceOutcome::Ready(step) => step,
+                    RaceOutcome::Cancelled => {
+                        send_stream.send_reset(h2::Reason::CANCEL);
+                        let _ = head_tx.send(Err(H2SendError::Cancelled));
+                        return;
+                    }
+                    RaceOutcome::TimedOut => {
+                        send_stream.send_reset(h2::Reason::CANCEL);
+                        let _ = head_tx.send(Err(H2SendError::ClosedBeforeBodyComplete(
+                            "h2 request body write timed out".into(),
+                        )));
+                        return;
+                    }
                 };
                 let cap = match step {
                     H2SendStep::Response(resp) => {
@@ -579,16 +641,28 @@ pub(in crate::engine) fn send_on_h2(
         }
         let resp_res = match early_response {
             Some(resp_res) => resp_res,
-            None => {
-                let Some(resp_res) =
-                    race_cancel(&cancel_task, &cancel_token_task, response_fut.as_mut()).await
-                else {
+            None => match race_cancel_timeout(
+                &cancel_task,
+                &cancel_token_task,
+                io_timeout,
+                response_fut.as_mut(),
+            )
+            .await
+            {
+                RaceOutcome::Ready(resp_res) => resp_res,
+                RaceOutcome::Cancelled => {
                     send_stream.send_reset(h2::Reason::CANCEL);
                     let _ = head_tx.send(Err(H2SendError::Cancelled));
                     return;
-                };
-                resp_res
-            }
+                }
+                RaceOutcome::TimedOut => {
+                    send_stream.send_reset(h2::Reason::CANCEL);
+                    let _ = head_tx.send(Err(H2SendError::Dropped(
+                        "h2 response head timed out".into(),
+                    )));
+                    return;
+                }
+            },
         };
         let response = match resp_res {
             Ok(resp) => resp,
@@ -643,13 +717,29 @@ pub(in crate::engine) fn send_on_h2(
         tokio::spawn(async move {
             while pull_rx.recv().await.is_some() {
                 loop {
-                    let Some(next) =
-                        race_cancel(&cancel_body, &cancel_token_body, recv_stream.data()).await
-                    else {
-                        drop(recv_stream);
-                        let _ = chunk_tx
-                            .send(Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")));
-                        return;
+                    let next = match race_cancel_timeout(
+                        &cancel_body,
+                        &cancel_token_body,
+                        io_timeout,
+                        recv_stream.data(),
+                    )
+                    .await
+                    {
+                        RaceOutcome::Ready(next) => next,
+                        RaceOutcome::Cancelled => {
+                            drop(recv_stream);
+                            let _ = chunk_tx
+                                .send(Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")));
+                            return;
+                        }
+                        RaceOutcome::TimedOut => {
+                            drop(recv_stream);
+                            let _ = chunk_tx.send(Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "h2 body read timed out",
+                            )));
+                            return;
+                        }
                     };
                     match next {
                         Some(Ok(bytes)) if bytes.is_empty() => continue,
@@ -733,6 +823,8 @@ pub struct HttpStreamingTransport {
     healed_proxies: Arc<Mutex<HashMap<String, ParsedProxy>>>,
     pool: Arc<Mutex<KeepAlivePool>>,
     h2_pool: Arc<H2Pool>,
+    connect_timeout: Duration,
+    io_timeout: Option<Duration>,
 }
 
 impl HttpStreamingTransport {
@@ -800,7 +892,19 @@ impl HttpStreamingTransport {
             healed_proxies: Arc::new(Mutex::new(HashMap::new())),
             pool: Arc::new(Mutex::new(KeepAlivePool::default())),
             h2_pool: Arc::new(H2Pool::default()),
+            connect_timeout: crate::engine::tools::web::DEFAULT_HTTP_TIMEOUT,
+            io_timeout: None,
         }
+    }
+
+    pub(in crate::engine) fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    pub(in crate::engine) fn with_io_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeout = Some(timeout);
+        self
     }
 
     /// Route outbound connections through an explicitly injected HTTP proxy
@@ -838,20 +942,17 @@ impl HttpStreamingTransport {
         self
     }
 
+    #[cfg(test)]
     pub(in crate::engine) fn connect_tcp_and_proxy_tunnel(
         &self,
         target: &ParsedHttpUrl,
         proxy: Option<&ParsedProxy>,
         cancel: &CancelToken,
     ) -> Result<(TcpStream, CancelGuard), DialFailure> {
-        self.connect_tcp_and_proxy_tunnel_with_timeout(
-            target,
-            proxy,
-            crate::engine::tools::web::DEFAULT_HTTP_TIMEOUT,
-            cancel,
-        )
+        self.connect_tcp_and_proxy_tunnel_with_timeout(target, proxy, self.connect_timeout, cancel)
     }
 
+    #[cfg(test)]
     pub(in crate::engine) fn connect_tcp_and_proxy_tunnel_with_timeout(
         &self,
         target: &ParsedHttpUrl,
@@ -859,16 +960,38 @@ impl HttpStreamingTransport {
         connect_timeout: Duration,
         cancel: &CancelToken,
     ) -> Result<(TcpStream, CancelGuard), DialFailure> {
+        let (stream, guard) = self.connect_tcp_and_proxy_tunnel_until(
+            target,
+            proxy,
+            Instant::now() + connect_timeout,
+            cancel,
+        )?;
+        let _ = stream.set_read_timeout(self.io_timeout);
+        let _ = stream.set_write_timeout(self.io_timeout);
+        Ok((stream, guard))
+    }
+
+    fn connect_tcp_and_proxy_tunnel_until(
+        &self,
+        target: &ParsedHttpUrl,
+        proxy: Option<&ParsedProxy>,
+        deadline: Instant,
+        cancel: &CancelToken,
+    ) -> Result<(TcpStream, CancelGuard), DialFailure> {
         if cancel.is_cancelled() {
             return Err(DialFailure::Cancelled);
         }
-        let deadline = Instant::now() + connect_timeout;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(DialFailure::Network(TransportFailure::not_delivered(
+                "connect failed: timed out before TCP dial".into(),
+            )));
+        }
         let (connect_host, connect_port) = match proxy {
             Some(proxy) => (proxy.host.as_str(), proxy.port),
             None => (target.host.as_str(), target.port),
         };
-        let mut stream =
-            connect_tcp_with_cancel(connect_host, connect_port, connect_timeout, cancel)?;
+        let mut stream = connect_tcp_with_cancel(connect_host, connect_port, remaining, cancel)?;
         let _ = stream.set_nodelay(true);
         enable_tcp_keepalive(&stream);
         let cancel_socket = stream.try_clone().map_err(|err| {
@@ -900,7 +1023,7 @@ impl HttpStreamingTransport {
                 }
                 let _ = stream.set_read_timeout(Some(tunnel_timeout));
                 let _ = stream.set_write_timeout(Some(tunnel_timeout));
-                let tunnel_res = match &proxy.protocol {
+                match &proxy.protocol {
                     ProxyProtocol::Http { authorization } => establish_http_connect_tunnel(
                         &mut stream,
                         &target.authority(),
@@ -915,10 +1038,7 @@ impl HttpStreamingTransport {
                         password.as_deref(),
                         cancel,
                     ),
-                };
-                let _ = stream.set_read_timeout(None);
-                let _ = stream.set_write_timeout(None);
-                tunnel_res?;
+                }?;
             }
         }
         if cancel.is_cancelled() {
@@ -935,7 +1055,9 @@ impl HttpStreamingTransport {
         conn_id: u64,
         cancel: &CancelToken,
     ) -> Result<AlpnDialOutcome, DialFailure> {
-        let (std_tcp, _tcp_guard) = self.connect_tcp_and_proxy_tunnel(target, proxy, cancel)?;
+        let deadline = Instant::now() + self.connect_timeout;
+        let (std_tcp, _tcp_guard) =
+            self.connect_tcp_and_proxy_tunnel_until(target, proxy, deadline, cancel)?;
         let server_name = ServerName::try_from(target.host.clone()).map_err(|err| {
             DialFailure::Internal(TransportFailure::Internal(format!(
                 "invalid TLS server name: {err}"
@@ -948,6 +1070,7 @@ impl HttpStreamingTransport {
         })?;
         let tls = Arc::clone(&self.tls);
         let h2_pool = Arc::clone(&self.h2_pool);
+        let io_timeout = self.io_timeout;
         let key_owned = pool_key.clone();
         let cancel_notify = Arc::new(tokio::sync::Notify::new());
         let cancel_cb = Arc::clone(&cancel_notify);
@@ -968,15 +1091,26 @@ impl HttpStreamingTransport {
                 }
             };
             let connector = tokio_rustls::TlsConnector::from(tls);
-            let Some(tls_res) = race_cancel(
+            let tls_timeout = deadline.saturating_duration_since(Instant::now());
+            let tls_res = match race_cancel_timeout(
                 &cancel_notify,
                 &cancel_token_dial,
+                Some(tls_timeout),
                 connector.connect(server_name, tokio_tcp),
             )
             .await
-            else {
-                let _ = tx.send(Err(DialFailure::Cancelled));
-                return;
+            {
+                RaceOutcome::Ready(res) => res,
+                RaceOutcome::Cancelled => {
+                    let _ = tx.send(Err(DialFailure::Cancelled));
+                    return;
+                }
+                RaceOutcome::TimedOut => {
+                    let _ = tx.send(Err(DialFailure::Network(TransportFailure::not_delivered(
+                        "TLS handshake timed out".into(),
+                    ))));
+                    return;
+                }
             };
             let tls_stream = match tls_res {
                 Ok(s) => s,
@@ -989,17 +1123,28 @@ impl HttpStreamingTransport {
             };
             let negotiated_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
             if negotiated_h2 {
-                let Some(h2_res) = race_cancel(
+                let h2_timeout = deadline.saturating_duration_since(Instant::now());
+                let h2_res = match race_cancel_timeout(
                     &cancel_notify,
                     &cancel_token_dial,
+                    Some(h2_timeout),
                     h2::client::Builder::new()
                         .enable_push(false)
                         .handshake::<_, Bytes>(tls_stream),
                 )
                 .await
-                else {
-                    let _ = tx.send(Err(DialFailure::Cancelled));
-                    return;
+                {
+                    RaceOutcome::Ready(res) => res,
+                    RaceOutcome::Cancelled => {
+                        let _ = tx.send(Err(DialFailure::Cancelled));
+                        return;
+                    }
+                    RaceOutcome::TimedOut => {
+                        let _ = tx.send(Err(DialFailure::Network(
+                            TransportFailure::not_delivered("HTTP/2 handshake timed out".into()),
+                        )));
+                        return;
+                    }
                 };
                 match h2_res {
                     Ok((send_req, h2_conn)) => {
@@ -1038,6 +1183,8 @@ impl HttpStreamingTransport {
                     ))));
                     return;
                 }
+                let _ = std_tcp.set_read_timeout(io_timeout);
+                let _ = std_tcp.set_write_timeout(io_timeout);
                 let pooled = PooledTransportStream::Tls(Box::new(rustls::StreamOwned::new(
                     client_conn,
                     std_tcp,
@@ -1063,9 +1210,15 @@ impl HttpStreamingTransport {
         proxy: Option<&ParsedProxy>,
         cancel: &CancelToken,
     ) -> Result<(PooledTransportStream, CancelGuard), DialFailure> {
-        let (stream, guard) = self.connect_tcp_and_proxy_tunnel(target, proxy, cancel)?;
+        let deadline = Instant::now() + self.connect_timeout;
+        let (stream, guard) =
+            self.connect_tcp_and_proxy_tunnel_until(target, proxy, deadline, cancel)?;
         let pooled = match target.scheme {
-            HttpScheme::Http => PooledTransportStream::Plain(stream),
+            HttpScheme::Http => {
+                let _ = stream.set_read_timeout(self.io_timeout);
+                let _ = stream.set_write_timeout(self.io_timeout);
+                PooledTransportStream::Plain(stream)
+            }
             HttpScheme::Https => {
                 let server_name = ServerName::try_from(target.host.clone()).map_err(|err| {
                     DialFailure::Internal(TransportFailure::Internal(format!(
@@ -1080,6 +1233,18 @@ impl HttpStreamingTransport {
                     })?;
                 let mut tls_stream = rustls::StreamOwned::new(conn, stream);
                 while tls_stream.conn.is_handshaking() {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(if cancel.is_cancelled() {
+                            DialFailure::Cancelled
+                        } else {
+                            DialFailure::Network(TransportFailure::not_delivered(
+                                "TLS handshake timed out".into(),
+                            ))
+                        });
+                    }
+                    let _ = tls_stream.sock.set_read_timeout(Some(rem));
+                    let _ = tls_stream.sock.set_write_timeout(Some(rem));
                     if let Err(err) = tls_stream.conn.complete_io(&mut tls_stream.sock) {
                         return Err(if cancel.is_cancelled() {
                             DialFailure::Cancelled
@@ -1090,6 +1255,8 @@ impl HttpStreamingTransport {
                         });
                     }
                 }
+                let _ = tls_stream.sock.set_read_timeout(self.io_timeout);
+                let _ = tls_stream.sock.set_write_timeout(self.io_timeout);
                 PooledTransportStream::Tls(Box::new(tls_stream))
             }
         };
@@ -1125,6 +1292,8 @@ impl HttpStreamingTransport {
         pool_key: KeepAliveKey,
         reusable_route: bool,
     ) -> Result<StreamingHttpBody, TransportFailure> {
+        let _ = stream.socket().set_read_timeout(self.io_timeout);
+        let _ = stream.socket().set_write_timeout(self.io_timeout);
         if let Err(err) = write_all_vectored_pair(&mut stream, headers, body) {
             return Err(if cancel.is_cancelled() {
                 TransportFailure::Cancelled
@@ -1159,6 +1328,158 @@ impl HttpStreamingTransport {
         })
     }
 
+    fn attach_cancel_guard(
+        stream: &PooledTransportStream,
+        cancel: &CancelToken,
+    ) -> Result<CancelGuard, TransportFailure> {
+        let cancel_socket = stream
+            .socket()
+            .try_clone()
+            .map_err(|err| TransportFailure::Internal(format!("socket clone failed: {err}")))?;
+        let guard = cancel.on_cancel(move || {
+            let _ = cancel_socket.shutdown(Shutdown::Both);
+        });
+        if cancel.is_cancelled() {
+            return Err(TransportFailure::Cancelled);
+        }
+        Ok(guard)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_open_h2_route(
+        &self,
+        target: &ParsedHttpUrl,
+        proxy: Option<&ParsedProxy>,
+        pool_key: &KeepAliveKey,
+        request: &SealedRequest,
+        trace_id: &str,
+        cancel: &CancelToken,
+        report: Option<&dyn Fn(Option<&str>)>,
+    ) -> Result<H2RouteAttempt, TransportFailure> {
+        if target.scheme != HttpScheme::Https || !self.tls.alpn_protocols.iter().any(|p| p == b"h2")
+        {
+            return Ok(H2RouteAttempt::FallbackHttp1(None));
+        }
+        for attempt in 0..2 {
+            match self.h2_pool.acquire_or_claim_dial(pool_key, cancel)? {
+                H2Acquire::Http1Only => return Ok(H2RouteAttempt::FallbackHttp1(None)),
+                H2Acquire::Ready {
+                    conn_id,
+                    send,
+                    drop_reported,
+                } => match send_on_h2(
+                    send,
+                    target,
+                    request,
+                    trace_id,
+                    cancel,
+                    &self.h2_pool,
+                    pool_key,
+                    conn_id,
+                    self.io_timeout,
+                ) {
+                    Ok(body) => return Ok(H2RouteAttempt::Opened(body)),
+                    Err(H2SendError::StaleBeforeSend(_)) => {
+                        self.h2_pool.evict_if_conn(pool_key, conn_id);
+                        continue;
+                    }
+                    Err(H2SendError::ClosedBeforeBodyComplete(_)) => {
+                        self.h2_pool.evict_if_conn(pool_key, conn_id);
+                        if attempt == 0 {
+                            continue;
+                        }
+                        return Ok(H2RouteAttempt::FallbackHttp1(None));
+                    }
+                    Err(H2SendError::Cancelled) => return Err(TransportFailure::Cancelled),
+                    Err(H2SendError::Dropped(detail)) => {
+                        self.h2_pool.evict_if_conn(pool_key, conn_id);
+                        if let Some(rep) = report {
+                            if !drop_reported.swap(true, Ordering::AcqRel) {
+                                rep(Some("midstream"));
+                            }
+                        }
+                        return Err(TransportFailure::response_head_lost(detail));
+                    }
+                    Err(H2SendError::Internal(detail)) => {
+                        return Err(TransportFailure::Internal(detail));
+                    }
+                },
+                H2Acquire::ClaimedDial(dial_guard) => {
+                    let conn_id = dial_guard.dial_id();
+                    match self.dial_https_alpn_with_proxy(target, proxy, pool_key, conn_id, cancel)
+                    {
+                        Ok(AlpnDialOutcome::H2(send)) => {
+                            let (_cid, drop_reported) = dial_guard.finish_h2(send.clone());
+                            match send_on_h2(
+                                send,
+                                target,
+                                request,
+                                trace_id,
+                                cancel,
+                                &self.h2_pool,
+                                pool_key,
+                                conn_id,
+                                self.io_timeout,
+                            ) {
+                                Ok(body) => return Ok(H2RouteAttempt::Opened(body)),
+                                Err(H2SendError::StaleBeforeSend(detail)) => {
+                                    self.h2_pool.evict_if_conn(pool_key, conn_id);
+                                    if let Some(rep) = report {
+                                        rep(Some("network"));
+                                    }
+                                    return Ok(H2RouteAttempt::AdvanceRoute(
+                                        TransportFailure::not_delivered(detail),
+                                    ));
+                                }
+                                Err(H2SendError::ClosedBeforeBodyComplete(_)) => {
+                                    self.h2_pool.evict_if_conn(pool_key, conn_id);
+                                    if attempt == 0 {
+                                        continue;
+                                    }
+                                    return Ok(H2RouteAttempt::FallbackHttp1(None));
+                                }
+                                Err(H2SendError::Cancelled) => {
+                                    return Err(TransportFailure::Cancelled);
+                                }
+                                Err(H2SendError::Dropped(detail)) => {
+                                    self.h2_pool.evict_if_conn(pool_key, conn_id);
+                                    if let Some(rep) = report {
+                                        if !drop_reported.swap(true, Ordering::AcqRel) {
+                                            rep(Some("midstream"));
+                                        }
+                                    }
+                                    return Err(TransportFailure::response_head_lost(detail));
+                                }
+                                Err(H2SendError::Internal(detail)) => {
+                                    return Err(TransportFailure::Internal(detail));
+                                }
+                            }
+                        }
+                        Ok(AlpnDialOutcome::Http1(pooled_tls)) => {
+                            dial_guard.finish_http1();
+                            return Ok(H2RouteAttempt::FallbackHttp1(Some(pooled_tls)));
+                        }
+                        Err(DialFailure::Cancelled) => return Err(TransportFailure::Cancelled),
+                        Err(DialFailure::ProxyAuth(err)) => {
+                            if let Some(rep) = report {
+                                rep(Some("proxy_authentication"));
+                            }
+                            return Ok(H2RouteAttempt::AdvanceRoute(err));
+                        }
+                        Err(DialFailure::Network(err)) => {
+                            if let Some(rep) = report {
+                                rep(Some("network"));
+                            }
+                            return Ok(H2RouteAttempt::AdvanceRoute(err));
+                        }
+                        Err(DialFailure::Internal(err)) => return Err(err),
+                    }
+                }
+            }
+        }
+        Ok(H2RouteAttempt::FallbackHttp1(None))
+    }
+
     pub(in crate::engine) fn open_stream_with_proxy(
         &self,
         target: &ParsedHttpUrl,
@@ -1175,107 +1496,13 @@ impl HttpStreamingTransport {
         };
         let keep_alive = true;
 
-        // 0. For HTTPS origins when ALPN offers `h2`, prefer multiplexed HTTP/2
-        //    over a single shared TLS/proxy connection per `KeepAliveKey`.
-        //    Transparently falls back to HTTP/1.1 keep-alive if ALPN selects
-        //    `http/1.1` (or no ALPN) without redoing the TLS handshake.
-        let mut fallback_tls_stream: Option<PooledTransportStream> = None;
-        if target.scheme == HttpScheme::Https && self.tls.alpn_protocols.iter().any(|p| p == b"h2")
+        let fallback_tls_stream = match self
+            .try_open_h2_route(target, proxy, &pool_key, request, trace_id, cancel, None)?
         {
-            for attempt in 0..2 {
-                match self.h2_pool.acquire_or_claim_dial(&pool_key, cancel)? {
-                    H2Acquire::Http1Only => break,
-                    H2Acquire::Ready { conn_id, send, .. } => {
-                        match send_on_h2(
-                            send,
-                            target,
-                            request,
-                            trace_id,
-                            cancel,
-                            &self.h2_pool,
-                            &pool_key,
-                            conn_id,
-                        ) {
-                            Ok(body) => return Ok(body),
-                            Err(H2SendError::StaleBeforeSend(_)) => {
-                                self.h2_pool.evict_if_conn(&pool_key, conn_id);
-                                continue;
-                            }
-                            Err(H2SendError::ClosedBeforeBodyComplete(_)) => {
-                                self.h2_pool.evict_if_conn(&pool_key, conn_id);
-                                if attempt == 0 {
-                                    continue;
-                                }
-                                // Fall back to HTTP/1.1 on the same route instead
-                                // of failing when the peer/proxy closes H2 before
-                                // request body completion.
-                                break;
-                            }
-                            Err(H2SendError::Cancelled) => return Err(TransportFailure::Cancelled),
-                            Err(H2SendError::Dropped(detail)) => {
-                                self.h2_pool.evict_if_conn(&pool_key, conn_id);
-                                return Err(TransportFailure::response_head_lost(detail));
-                            }
-                            Err(H2SendError::Internal(detail)) => {
-                                return Err(TransportFailure::Internal(detail));
-                            }
-                        }
-                    }
-                    H2Acquire::ClaimedDial(dial_guard) => {
-                        let conn_id = dial_guard.dial_id();
-                        match self
-                            .dial_https_alpn_with_proxy(target, proxy, &pool_key, conn_id, cancel)
-                            .map_err(TransportFailure::from)?
-                        {
-                            AlpnDialOutcome::H2(send) => {
-                                let _ = dial_guard.finish_h2(send.clone());
-                                match send_on_h2(
-                                    send,
-                                    target,
-                                    request,
-                                    trace_id,
-                                    cancel,
-                                    &self.h2_pool,
-                                    &pool_key,
-                                    conn_id,
-                                ) {
-                                    Ok(body) => return Ok(body),
-                                    Err(H2SendError::StaleBeforeSend(detail)) => {
-                                        self.h2_pool.evict_if_conn(&pool_key, conn_id);
-                                        return Err(TransportFailure::not_delivered(detail));
-                                    }
-                                    Err(H2SendError::ClosedBeforeBodyComplete(_)) => {
-                                        self.h2_pool.evict_if_conn(&pool_key, conn_id);
-                                        if attempt == 0 {
-                                            continue;
-                                        }
-                                        // Both H2 attempts closed before body
-                                        // completion; fall back to HTTP/1.1 on
-                                        // the same route instead of failing.
-                                        break;
-                                    }
-                                    Err(H2SendError::Cancelled) => {
-                                        return Err(TransportFailure::Cancelled);
-                                    }
-                                    Err(H2SendError::Dropped(detail)) => {
-                                        self.h2_pool.evict_if_conn(&pool_key, conn_id);
-                                        return Err(TransportFailure::response_head_lost(detail));
-                                    }
-                                    Err(H2SendError::Internal(detail)) => {
-                                        return Err(TransportFailure::Internal(detail));
-                                    }
-                                }
-                            }
-                            AlpnDialOutcome::Http1(pooled_tls) => {
-                                dial_guard.finish_http1();
-                                fallback_tls_stream = Some(pooled_tls);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+            H2RouteAttempt::Opened(body) => return Ok(body),
+            H2RouteAttempt::AdvanceRoute(err) => return Err(err),
+            H2RouteAttempt::FallbackHttp1(stream) => stream,
+        };
 
         let is_http_proxy = proxy.is_some_and(ParsedProxy::is_http);
         let plain_via_http_proxy = target.scheme == HttpScheme::Http && is_http_proxy;
@@ -1300,16 +1527,7 @@ impl HttpStreamingTransport {
         )?;
 
         if let Some(stream) = fallback_tls_stream {
-            let cancel_socket = stream
-                .socket()
-                .try_clone()
-                .map_err(|err| TransportFailure::Internal(format!("socket clone failed: {err}")))?;
-            let guard = cancel.on_cancel(move || {
-                let _ = cancel_socket.shutdown(Shutdown::Both);
-            });
-            if cancel.is_cancelled() {
-                return Err(TransportFailure::Cancelled);
-            }
+            let guard = Self::attach_cancel_guard(&stream, cancel)?;
             return self.send_on_stream(
                 stream,
                 &headers,
@@ -1321,16 +1539,8 @@ impl HttpStreamingTransport {
             );
         }
 
-        // 1. Try reusing a warm keep-alive TCP/TLS (or proxied tunnel) connection from the pool.
         if let Some(stream) = self.take_idle_http1(&pool_key) {
-            if let Ok(cancel_socket) = stream.socket().try_clone() {
-                let guard = cancel.on_cancel(move || {
-                    let _ = cancel_socket.shutdown(Shutdown::Both);
-                });
-                if cancel.is_cancelled() {
-                    return Err(TransportFailure::Cancelled);
-                }
-                // Once a pooled POST enters write_all, a lost response is ambiguous.
+            if let Ok(guard) = Self::attach_cancel_guard(&stream, cancel) {
                 return self.send_on_stream(
                     stream,
                     &headers,
@@ -1340,10 +1550,11 @@ impl HttpStreamingTransport {
                     pool_key,
                     true,
                 );
+            } else if cancel.is_cancelled() {
+                return Err(TransportFailure::Cancelled);
             }
         }
 
-        // 2. Dial a fresh TCP (+ optional proxy tunnel + TLS) connection.
         let (stream, guard) = self
             .dial_fresh_with_proxy(target, proxy, cancel)
             .map_err(TransportFailure::from)?;
@@ -1589,169 +1800,31 @@ impl StreamingTransportPort for HttpStreamingTransport {
 
             // 0. Prefer multiplexed HTTP/2 over ALPN on admitted HTTPS routes (direct
             //    or proxied) before falling back to HTTP/1.1 keep-alive.
-            let mut fallback_tls_stream: Option<PooledTransportStream> = None;
-            let mut route_failed_advance = false;
-            if target.scheme == HttpScheme::Https
-                && self.tls.alpn_protocols.iter().any(|p| p == b"h2")
-            {
-                for attempt in 0..2 {
-                    match self.h2_pool.acquire_or_claim_dial(&pool_key, cancel)? {
-                        H2Acquire::Http1Only => break,
-                        H2Acquire::Ready {
-                            conn_id,
-                            send,
-                            drop_reported,
-                        } => {
-                            match send_on_h2(
-                                send,
-                                &target,
-                                request,
-                                trace_id,
-                                cancel,
-                                &self.h2_pool,
-                                &pool_key,
-                                conn_id,
-                            ) {
-                                Ok(body) => {
-                                    received(&body);
-                                    return Ok(body);
-                                }
-                                Err(H2SendError::StaleBeforeSend(_)) => {
-                                    self.h2_pool.evict_if_conn(&pool_key, conn_id);
-                                    continue;
-                                }
-                                Err(H2SendError::ClosedBeforeBodyComplete(_)) => {
-                                    self.h2_pool.evict_if_conn(&pool_key, conn_id);
-                                    if attempt == 0 {
-                                        continue;
-                                    }
-                                    // Fall back cleanly to HTTP/1.1 on this same
-                                    // admitted route without advancing routes or
-                                    // penalizing route health.
-                                    break;
-                                }
-                                Err(H2SendError::Cancelled) => {
-                                    return Err(TransportFailure::Cancelled);
-                                }
-                                Err(H2SendError::Dropped(detail)) => {
-                                    self.h2_pool.evict_if_conn(&pool_key, conn_id);
-                                    // Request body was already uploaded over an
-                                    // established H2 tunnel; deduplicate per
-                                    // `conn_id` and classify as `midstream` so
-                                    // one long-thinking EOF on N multiplexed
-                                    // streams never trips global `AllUnhealthy`.
-                                    if !drop_reported.swap(true, Ordering::AcqRel) {
-                                        report(Some("midstream"));
-                                    }
-                                    return Err(TransportFailure::response_head_lost(detail));
-                                }
-                                Err(H2SendError::Internal(detail)) => {
-                                    return Err(TransportFailure::Internal(detail));
-                                }
-                            }
-                        }
-                        H2Acquire::ClaimedDial(dial_guard) => {
-                            let conn_id = dial_guard.dial_id();
-                            match self.dial_https_alpn_with_proxy(
-                                &target,
-                                proxy.as_ref(),
-                                &pool_key,
-                                conn_id,
-                                cancel,
-                            ) {
-                                Ok(AlpnDialOutcome::H2(send)) => {
-                                    let (_conn_id, drop_reported) =
-                                        dial_guard.finish_h2(send.clone());
-                                    match send_on_h2(
-                                        send,
-                                        &target,
-                                        request,
-                                        trace_id,
-                                        cancel,
-                                        &self.h2_pool,
-                                        &pool_key,
-                                        conn_id,
-                                    ) {
-                                        Ok(body) => {
-                                            received(&body);
-                                            return Ok(body);
-                                        }
-                                        Err(H2SendError::StaleBeforeSend(detail)) => {
-                                            self.h2_pool.evict_if_conn(&pool_key, conn_id);
-                                            report(Some("network"));
-                                            last_err =
-                                                Some(TransportFailure::not_delivered(detail));
-                                            route_failed_advance = true;
-                                            break;
-                                        }
-                                        Err(H2SendError::ClosedBeforeBodyComplete(_)) => {
-                                            self.h2_pool.evict_if_conn(&pool_key, conn_id);
-                                            if attempt == 0 {
-                                                continue;
-                                            }
-                                            // Both H2 attempts closed before body
-                                            // completion; fall back to HTTP/1.1 on
-                                            // this same admitted route.
-                                            break;
-                                        }
-                                        Err(H2SendError::Cancelled) => {
-                                            return Err(TransportFailure::Cancelled);
-                                        }
-                                        Err(H2SendError::Dropped(detail)) => {
-                                            self.h2_pool.evict_if_conn(&pool_key, conn_id);
-                                            if !drop_reported.swap(true, Ordering::AcqRel) {
-                                                report(Some("midstream"));
-                                            }
-                                            return Err(TransportFailure::response_head_lost(
-                                                detail,
-                                            ));
-                                        }
-                                        Err(H2SendError::Internal(detail)) => {
-                                            return Err(TransportFailure::Internal(detail));
-                                        }
-                                    }
-                                }
-                                Ok(AlpnDialOutcome::Http1(pooled_tls)) => {
-                                    dial_guard.finish_http1();
-                                    fallback_tls_stream = Some(pooled_tls);
-                                    break;
-                                }
-                                Err(DialFailure::Cancelled) => {
-                                    return Err(TransportFailure::Cancelled);
-                                }
-                                Err(DialFailure::ProxyAuth(err)) => {
-                                    report(Some("proxy_authentication"));
-                                    last_err = Some(err);
-                                    route_failed_advance = true;
-                                    break;
-                                }
-                                Err(DialFailure::Network(err)) => {
-                                    report(Some("network"));
-                                    last_err = Some(err);
-                                    route_failed_advance = true;
-                                    break;
-                                }
-                                Err(DialFailure::Internal(err)) => return Err(err),
-                            }
-                        }
-                    }
+            let fallback_tls_stream = match self.try_open_h2_route(
+                &target,
+                proxy.as_ref(),
+                &pool_key,
+                request,
+                trace_id,
+                cancel,
+                Some(&report),
+            )? {
+                H2RouteAttempt::Opened(body) => {
+                    received(&body);
+                    return Ok(body);
                 }
-            }
-            if route_failed_advance {
-                continue;
-            }
+                H2RouteAttempt::AdvanceRoute(err) => {
+                    last_err = Some(err);
+                    continue;
+                }
+                H2RouteAttempt::FallbackHttp1(stream) => stream,
+            };
 
             // Reuse keep-alive stream for direct and proxied routes keyed by
             // (scheme, host, port, proxy identity). Only redial before writing.
             if fallback_tls_stream.is_none() {
                 if let Some(stream) = self.take_idle_http1(&pool_key) {
-                    if let Ok(cancel_socket) = stream.socket().try_clone() {
-                        let guard = cancel.on_cancel(move || {
-                            let _ = cancel_socket.shutdown(Shutdown::Both);
-                        });
-                        if cancel.is_cancelled() {
-                            return Err(TransportFailure::Cancelled);
-                        }
+                    if let Ok(guard) = Self::attach_cancel_guard(&stream, cancel) {
                         match self.send_on_stream(
                             stream,
                             &headers,
@@ -1773,21 +1846,15 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                 return Err(error);
                             }
                         }
+                    } else if cancel.is_cancelled() {
+                        return Err(TransportFailure::Cancelled);
                     }
                 }
             }
 
             // Only proven pre-write connection-setup failures advance to another route.
             let (stream, guard) = if let Some(stream) = fallback_tls_stream {
-                let cancel_socket = stream.socket().try_clone().map_err(|err| {
-                    TransportFailure::Internal(format!("socket clone failed: {err}"))
-                })?;
-                let guard = cancel.on_cancel(move || {
-                    let _ = cancel_socket.shutdown(Shutdown::Both);
-                });
-                if cancel.is_cancelled() {
-                    return Err(TransportFailure::Cancelled);
-                }
+                let guard = Self::attach_cancel_guard(&stream, cancel)?;
                 (stream, guard)
             } else {
                 match self.dial_fresh_with_proxy(&target, proxy.as_ref(), cancel) {

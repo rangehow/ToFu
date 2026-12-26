@@ -53,6 +53,7 @@ fn restart_from_scratch_archives_generation_writes_post_mortem_and_advances_ledg
     let web_cfg = WebToolConfig::default();
     let cancel = CancelToken::new();
     let ctx = PaperPanelContext {
+        visual_memo: None,
         workspace: tmp.path(),
         owner_user_id: 1,
         tenant_id: "default",
@@ -422,6 +423,7 @@ fn triage_ledger_and_pivot_archive_and_reset_stale_issue_ledgers() {
     let web_cfg = WebToolConfig::default();
     let cancel = CancelToken::new();
     let ctx = PaperPanelContext {
+        visual_memo: None,
         workspace: tmp.path(),
         owner_user_id: 1,
         tenant_id: "default",

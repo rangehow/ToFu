@@ -15,6 +15,8 @@ use serde_json::{json, Map, Value};
 
 const EDIT_FAILURE_TOOLS: &[&str] = &[
     "edit_file",
+    "multi_edit",
+    "apply_patch",
     "apply_diff",
     "apply_diffs",
     "insert_content",
@@ -993,17 +995,7 @@ pub fn enrich_turn_projection(turn: &mut Value) {
             classify_wake_event(turn)
         }
     };
-    let control_outcome = {
-        let has_ctrl = turn
-            .get("projection")
-            .and_then(|p| p.get("controlOutcome"))
-            .is_some_and(Value::is_object);
-        if has_ctrl {
-            None
-        } else {
-            classify_control_outcome(turn)
-        }
-    };
+    let control_outcome = classify_control_outcome(turn);
 
     let Some(projection) = turn.get_mut("projection").and_then(Value::as_object_mut) else {
         return;
@@ -1012,8 +1004,26 @@ pub fn enrich_turn_projection(turn: &mut Value) {
     if let Some(wake) = wake_event {
         projection.insert("wakeEvent".to_owned(), wake);
     }
-    if let Some(ctrl) = control_outcome {
-        projection.insert("controlOutcome".to_owned(), ctrl);
+    if let Some(Value::Object(classified)) = control_outcome {
+        match projection.get_mut("controlOutcome") {
+            Some(Value::Object(existing)) => {
+                // Merge missing fields (such as `idleWait`, `displayContent`, or
+                // `endTurnReason`) into partial `controlOutcome` objects persisted
+                // by upstream writers without clobbering existing fields.
+                for (key, value) in classified {
+                    let missing_or_null_idle = !existing.contains_key(&key)
+                        || (key == "idleWait"
+                            && value == Value::Bool(true)
+                            && existing.get("idleWait").is_none_or(Value::is_null));
+                    if missing_or_null_idle {
+                        existing.insert(key, value);
+                    }
+                }
+            }
+            _ => {
+                projection.insert("controlOutcome".to_owned(), Value::Object(classified));
+            }
+        }
     }
 
     // Populate structured `injectionPayload` on `_inboxInjects[].previews[]`.

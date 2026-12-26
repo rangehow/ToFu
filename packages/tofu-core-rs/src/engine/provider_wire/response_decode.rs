@@ -287,6 +287,13 @@ pub(in crate::engine) fn reasoning_from_finished_message(
         }
     }
     let from_gemini_extra = message_signature.is_none() && gemini_signature.is_some();
+    let single_extra_matches_folded = extra_calls.len() == 1
+        && first_call_has_extra
+        && gemini_signature.is_some()
+        && message_signature
+            .as_deref()
+            .is_none_or(|m| Some(m) == gemini_signature.as_deref())
+        && extra_calls[0].1.as_object().is_some_and(|m| m.len() == 1);
     let signature = message_signature.or(gemini_signature);
     let is_gemini_signature =
         signature.is_some() && (from_gemini_extra || protocol == Protocol::Gemini);
@@ -299,7 +306,7 @@ pub(in crate::engine) fn reasoning_from_finished_message(
             provider_hint: is_gemini_signature.then(|| GEMINI_SIGNATURE.to_owned()),
         });
     }
-    if extra_calls.len() > 1 || (extra_calls.len() == 1 && !first_call_has_extra) {
+    if !extra_calls.is_empty() && !single_extra_matches_folded {
         for (call_id, extra) in extra_calls {
             blocks.push(ReasoningBlock {
                 text: None,

@@ -758,3 +758,254 @@ fn cheap_compaction_prefers_owner_enabled_over_auto_admitted_local_endpoints() {
         "auto_admitted local endpoint must be omitted when an owner-enabled cheap model is healthy"
     );
 }
+
+#[test]
+fn codex_account_grants_filters_subscription_accounts_to_authorized_allowlist() {
+    let key = test_fernet_key();
+    let sec_a = seal_secret(
+        r#"{"access_token":"tok-a","account_id":"acct-a","expire":4102444800.0,"type":"codex"}"#,
+        7,
+        "sec-a",
+        &key,
+        [51u8; 16],
+        100,
+    )
+    .unwrap();
+    let sec_b = seal_secret(
+        r#"{"access_token":"tok-b","account_id":"acct-b","expire":4102444800.0,"type":"codex"}"#,
+        7,
+        "sec-b",
+        &key,
+        [52u8; 16],
+        100,
+    )
+    .unwrap();
+    let fp_a = tofu_oauth::jwt::account_fingerprint("acct-a");
+    let fp_b = tofu_oauth::jwt::account_fingerprint("acct-b");
+    let authority = json!({
+        "revision": 4,
+        "document": {
+            "contract_version": MODEL_ROUTING_CONTRACT_VERSION,
+            "revision": 4,
+            "creators": [{"creator_id": "openai", "name": "OpenAI"}],
+            "models": [
+                {"creator_id": "openai", "model_id": "gpt-5.4", "display_name": "GPT-5.4", "capabilities": ["text"], "context_window": 400000}
+            ],
+            "providers": [
+                {"provider_id": "oauth_codex", "name": "Codex", "scope": "owner"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa-codex", "provider_id": "oauth_codex", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "conn-codex", "provider_access_id": "pa-codex", "base_url": "https://chatgpt.com/backend-api/codex", "protocol": "openai_responses", "enabled": true, "priority": 10, "extra_headers": {}}
+            ],
+            "credentials": [{
+                "credential_id": "cred-codex",
+                "provider_access_id": "pa-codex",
+                "kind": "oauth",
+                "enabled": true,
+                "secret_reference": "sec-a",
+                "authorization": {
+                    "connection_ids": ["conn-codex"],
+                    "models": [],
+                    "codex_account_grants": {
+                        (fp_a.clone()): [{"creator_id": "openai", "model_id": "gpt-5.4", "wire_model_id": "gpt-5.4"}]
+                    }
+                }
+            }],
+            "subscription_accounts": [
+                {"provider": "codex", "account_id": "acct-a", "subject_fingerprint": fp_a, "secret_reference": "sec-a", "is_default": false},
+                {"provider": "codex", "account_id": "acct-b", "subject_fingerprint": fp_b, "secret_reference": "sec-b", "is_default": true}
+            ],
+            "offerings": [{
+                "offering_id": "off-codex",
+                "provider_access_id": "pa-codex",
+                "identity_state": "confirmed",
+                "model": {"creator_id": "openai", "model_id": "gpt-5.4"},
+                "capabilities": ["text"],
+                "enabled": true,
+                "stale": false,
+                "priority": 10
+            }],
+            "deployments": [{
+                "deployment_id": "dep-codex",
+                "offering_id": "off-codex",
+                "connection_id": "conn-codex",
+                "wire_model_id": "gpt-5.4",
+                "identity_confidence": "high",
+                "probe_status": "passed"
+            }],
+            "revocation_history": []
+        }
+    });
+
+    struct MapOAuthStore(HashMap<String, String>);
+    impl crate::engine::oauth::OAuthSecretStore for MapOAuthStore {
+        fn read_ciphertext(
+            &self,
+            _: u64,
+            _: &str,
+            secret_ref: &str,
+        ) -> Result<Option<String>, RouteResolveError> {
+            Ok(self.0.get(secret_ref).cloned())
+        }
+        fn write_ciphertext(
+            &self,
+            _: u64,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), RouteResolveError> {
+            Ok(())
+        }
+    }
+    struct NoopTransport;
+    impl crate::engine::oauth::OAuthRefreshTransport for NoopTransport {
+        fn post_refresh(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[u8],
+            _: &[(String, String)],
+        ) -> Result<crate::engine::oauth::OAuthHttpResponse, String> {
+            Err("unexpected refresh".into())
+        }
+    }
+    let oauth_store = Arc::new(MapOAuthStore(HashMap::from([
+        ("sec-a".into(), sec_a.clone()),
+        ("sec-b".into(), sec_b.clone()),
+    ])));
+    let oauth_mgr = crate::engine::oauth::OAuthTokenManager::new(
+        oauth_store,
+        Arc::new(NoopTransport),
+        SecretKeySource::Explicit(key.clone()),
+    );
+    let store =
+        MockModelRoutingStore::new(7, Some(authority), vec![("sec-a", sec_a), ("sec-b", sec_b)]);
+    let resolver = StorageProviderResolver::new(store, SecretKeySource::Explicit(key))
+        .with_oauth_manager(oauth_mgr);
+    let routes = resolver
+        .resolve_all(&RouteLookup {
+            owner_user_id: 7,
+            tenant_id: String::new(),
+            model_id: "gpt-5.4".into(),
+            creator_id: None,
+            preferred_provider_id: None,
+            offering_id: None,
+            deployment_id: None,
+        })
+        .expect("resolve authorized codex account");
+    let acct_ids: Vec<&str> = routes.iter().map(|r| r.account_id.as_str()).collect();
+    assert_eq!(
+        acct_ids,
+        vec!["acct-a"],
+        "unauthorized sibling account acct-b must never leak past codex_account_grants"
+    );
+}
+
+#[test]
+fn cached_model_routing_store_invalidates_secret_after_oauth_rotation() {
+    use std::sync::Mutex;
+
+    struct LiveStore(Mutex<HashMap<String, String>>);
+    impl ModelRoutingStore for Arc<LiveStore> {
+        fn get_authority(&self, _: u64, _: &str) -> Result<Option<Value>, RouteResolveError> {
+            Ok(None)
+        }
+        fn get_secret(
+            &self,
+            _: u64,
+            _: &str,
+            secret_ref: &str,
+        ) -> Result<Option<String>, RouteResolveError> {
+            Ok(self.0.lock().unwrap().get(secret_ref).cloned())
+        }
+    }
+    impl crate::engine::oauth::OAuthSecretStore for LiveStore {
+        fn read_ciphertext(
+            &self,
+            _: u64,
+            _: &str,
+            secret_ref: &str,
+        ) -> Result<Option<String>, RouteResolveError> {
+            Ok(self.0.lock().unwrap().get(secret_ref).cloned())
+        }
+        fn write_ciphertext(
+            &self,
+            _: u64,
+            _: &str,
+            secret_ref: &str,
+            ct: &str,
+        ) -> Result<(), RouteResolveError> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(secret_ref.to_owned(), ct.to_owned());
+            Ok(())
+        }
+    }
+    struct RotateTransport;
+    impl crate::engine::oauth::OAuthRefreshTransport for RotateTransport {
+        fn post_refresh(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[u8],
+            _: &[(String, String)],
+        ) -> Result<crate::engine::oauth::OAuthHttpResponse, String> {
+            Ok(crate::engine::oauth::OAuthHttpResponse {
+                status: 200,
+                body: r#"{"access_token":"rotated-at","refresh_token":"rotated-rt","expires_in":3600}"#
+                    .into(),
+            })
+        }
+    }
+
+    let key = test_fernet_key();
+    let now = 1_800_000_000.0;
+    let initial_ct = seal_secret(
+        &json!({"provider":"claude","access_token":"stale-at","refresh_token":"rt-1","expire":now - 10.0}).to_string(),
+        9,
+        "sec-rot",
+        &key,
+        [61u8; 16],
+        now as u64,
+    )
+    .unwrap();
+    let live = Arc::new(LiveStore(Mutex::new(HashMap::from([(
+        "sec-rot".into(),
+        initial_ct.clone(),
+    )]))));
+    let cached = CachedModelRoutingStore::new(Arc::clone(&live));
+    assert_eq!(
+        cached.get_secret(9, "", "sec-rot").unwrap().as_deref(),
+        Some(initial_ct.as_str())
+    );
+    let mgr = crate::engine::oauth::OAuthTokenManager::with_clock(
+        Arc::clone(&live) as Arc<dyn crate::engine::oauth::OAuthSecretStore>,
+        Arc::new(RotateTransport),
+        SecretKeySource::Explicit(key.clone()),
+        Arc::new(move || now),
+    );
+    let rotated = mgr
+        .resolve_access_token(
+            9,
+            "",
+            "sec-rot",
+            crate::engine::oauth::OAuthProviderKind::Claude,
+            None,
+        )
+        .unwrap();
+    assert_eq!(rotated.access_token, "rotated-at");
+    let after_ct = cached
+        .get_secret(9, "", "sec-rot")
+        .unwrap()
+        .expect("rotated secret");
+    assert_ne!(
+        after_ct, initial_ct,
+        "CachedModelRoutingStore must invalidate cached secret on OAuth rotation"
+    );
+    let after_pt = open_secret(&after_ct, 9, "sec-rot", &key).unwrap();
+    assert!(after_pt.contains("rotated-at"));
+}

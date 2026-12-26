@@ -201,7 +201,7 @@ pub(super) async fn sweep_due_router_scheduler_tasks_inner(
     let router_home_path = crate::routes::resolve_realpath_lexical(
         &routes.data_dir().join("router").join(user_id.to_string()),
     );
-    let _ = std::fs::create_dir_all(&router_home_path);
+    let _ = tokio::fs::create_dir_all(&router_home_path).await;
     let router_home = router_home_path.to_string_lossy().into_owned();
     let watchdog_home = crate::routes::resolve_realpath_lexical(
         &routes
@@ -744,7 +744,7 @@ pub(super) async fn execute_claimed_router_scheduler_task(
         // this sweep or the other due tasks behind it.
         let backups_dir =
             crate::routes::resolve_realpath_lexical(&routes.data_dir().join("backups"));
-        let _ = std::fs::create_dir_all(&backups_dir);
+        let _ = tokio::fs::create_dir_all(&backups_dir).await;
         let mut rpc_payload = Map::new();
         rpc_payload.insert(
             "destination_dir".to_owned(),

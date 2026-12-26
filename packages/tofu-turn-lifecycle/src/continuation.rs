@@ -42,12 +42,6 @@ const STALLED_IN_PROGRESS_PHASES: &[&str] =
     &["ready_to_dispatch", "ended", "delivered", "orphaned"];
 const SUMMARY_REFUSALS: &[&str] = &["summary_dispatch_failed", "summary_route_unavailable"];
 
-const NON_ACTION_WORDS: &[&str] = &[
-    "a", "an", "and", "as", "before", "continue", "follow", "handle", "it", "keep", "later",
-    "monitor", "more", "need", "needs", "on", "ongoing", "proceed", "review", "same", "still",
-    "stay", "the", "then", "this", "to", "up", "wait", "waiting", "work",
-];
-
 pub fn phase_line(phase: &str) -> Option<&'static str> {
     match phase {
         "running" => Some("running"),
@@ -67,11 +61,6 @@ pub fn phase_line(phase: &str) -> Option<&'static str> {
         "ended" => Some("ended"),
         _ => None,
     }
-}
-
-fn re_ascii_words() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[a-z']+").expect("valid"))
 }
 
 fn re_task_key_suffix() -> &'static Regex {
@@ -306,12 +295,7 @@ pub fn blocker_wait(blocker: &Value) -> Option<String> {
 }
 
 pub fn generic_action(action: &str) -> bool {
-    let lower = action.to_lowercase();
-    let words: Vec<&str> = re_ascii_words()
-        .find_iter(&lower)
-        .map(|m| m.as_str())
-        .collect();
-    words.is_empty() || words.iter().all(|w| NON_ACTION_WORDS.contains(w))
+    crate::progress::generic_action(action)
 }
 
 pub fn row_is_idle(

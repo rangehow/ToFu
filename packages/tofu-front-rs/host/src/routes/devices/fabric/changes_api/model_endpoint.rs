@@ -93,13 +93,11 @@ async fn authority(
     owner: u64,
     tenant: &str,
 ) -> Result<(i64, Value), Failure> {
-    let payload = json!({"owner_user_id":owner,"tenant_id":tenant});
-    let row = routes
-        .query(
-            "model_routing.get",
-            payload.as_object().expect("object").clone(),
-        )
-        .await?;
+    let payload = Map::from_iter([
+        ("owner_user_id".to_owned(), json!(owner)),
+        ("tenant_id".to_owned(), json!(tenant)),
+    ]);
+    let row = routes.query("model_routing.get", payload).await?;
     let revision = row["revision"]
         .as_i64()
         .filter(|revision| *revision >= 0)
@@ -295,16 +293,15 @@ async fn settle(
             }
         }
         let command = format!("resource-model-cutover:{}:{}", record.owner, record.id);
-        let args = json!({
-            "owner_user_id":record.owner, "tenant_id":tenant, "expected_revision":routing_revision,
-            "document":document, "updated_at":updated_at,
-        });
+        let args = Map::from_iter([
+            ("owner_user_id".to_owned(), json!(record.owner)),
+            ("tenant_id".to_owned(), json!(tenant)),
+            ("expected_revision".to_owned(), json!(routing_revision)),
+            ("document".to_owned(), document),
+            ("updated_at".to_owned(), json!(updated_at)),
+        ]);
         let result = routes
-            .command(
-                "model_routing.commit",
-                args.as_object().expect("object").clone(),
-                Some(command),
-            )
+            .command("model_routing.commit", args, Some(command))
             .await;
         let change = match result {
             Ok(reply) => ModelEndpointChange::Applied {

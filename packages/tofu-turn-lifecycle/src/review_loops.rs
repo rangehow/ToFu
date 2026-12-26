@@ -99,6 +99,14 @@ pub fn has_author_impasse(content: &str) -> bool {
 }
 
 pub fn reviewer_label(reviewer: &Value, index: usize) -> String {
+    if let Some(label) = reviewer
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return label.to_owned();
+    }
     let role = reviewer.get("role").and_then(Value::as_str).unwrap_or("");
     if role == "custom" {
         format!("custom{}", index + 1)
@@ -113,8 +121,15 @@ pub fn validate_spec(review: &Value) -> Result<Value, RpcError> {
         .and_then(Value::as_array)
         .ok_or_else(|| crate::error::value("review.reviewers must be a list"))?;
     let mut reviewers = Vec::with_capacity(reviewers_raw.len());
-    for item in reviewers_raw {
-        let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+    let mut seen_role_focus: HashSet<(String, String)> = HashSet::new();
+    let mut seen_labels: HashSet<String> = HashSet::new();
+    for (idx, item) in reviewers_raw.iter().enumerate() {
+        let role = item
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
         let focus = item
             .get("focus")
             .and_then(Value::as_str)
@@ -126,15 +141,22 @@ pub fn validate_spec(review: &Value) -> Result<Value, RpcError> {
                 "review.reviewers: a custom reviewer needs focus, the audit it performs",
             ));
         }
-        reviewers.push(json!({"role": role, "focus": focus}));
-    }
-    let mut labels = HashSet::new();
-    for (idx, r) in reviewers.iter().enumerate() {
-        if !labels.insert(reviewer_label(r, idx)) {
+        let label = reviewer_label(item, idx);
+        if !seen_role_focus.insert((role.clone(), focus.clone()))
+            || !seen_labels.insert(label.clone())
+        {
             return Err(crate::error::value(
                 "review.reviewers lists the same role and focus more than once",
             ));
         }
+        let mut entry = serde_json::Map::new();
+        entry.insert("role".to_owned(), Value::String(role));
+        entry.insert("focus".to_owned(), Value::String(focus));
+        entry.insert("label".to_owned(), Value::String(label));
+        if let Some(scope_paths) = item.get("scopePaths").filter(|v| v.is_array()) {
+            entry.insert("scopePaths".to_owned(), scope_paths.clone());
+        }
+        reviewers.push(Value::Object(entry));
     }
     let subject = review
         .get("subject")

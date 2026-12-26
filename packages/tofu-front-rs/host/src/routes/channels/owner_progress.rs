@@ -194,15 +194,6 @@ pub(crate) struct OwnerFleetSnapshot {
     pub owner_actionable_faults: Vec<Value>,
 }
 
-/// Active conversation job kinds monitored for owner fleet liveness
-/// (matches `office_facts.rs`, `supervision.rs`, and
-/// `tofu_contracts::conversation_dispatch`).
-const OWNER_FLEET_ACTIVE_TASK_KINDS: &[&str] = &[
-    tofu_contracts::conversation_dispatch::CONVERSATION_JOB_KIND,
-    tofu_contracts::conversation_dispatch::PLANNER_JOB_KIND,
-    "conversation-plan",
-];
-
 pub(crate) async fn collect_owner_fleet_snapshot(
     routes: &NativeRoutes,
     owner: i64,
@@ -215,7 +206,7 @@ pub(crate) async fn collect_owner_fleet_snapshot(
     active_jobs_payload.insert("user_id".to_owned(), json!(owner));
     active_jobs_payload.insert(
         "task_kinds".to_owned(),
-        json!(OWNER_FLEET_ACTIVE_TASK_KINDS),
+        json!(tofu_contracts::worker_job::ALL_CONVERSATION_TASK_KINDS),
     );
     let active_jobs: Vec<Value> = match routes
         .query("worker_job.active.list", active_jobs_payload)

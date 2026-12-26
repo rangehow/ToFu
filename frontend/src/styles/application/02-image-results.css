@@ -447,39 +447,6 @@
   cursor: zoom-in;
 }
 
-.ig-result-footer {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-2-5) var(--space-3-5);
-  border-top: 1px solid var(--border);
-}
-
-.ig-result-prompt {
-  flex: 1;
-  font-size: var(--font-size-sm);
-  color: var(--text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ig-result-meta {
-  display: flex;
-  align-items: center;
-  gap: var(--space-1-5);
-  font-size: var(--font-size-xs);
-  color: var(--text-secondary);
-}
-
-.ig-meta-pill {
-  padding: var(--space-0-5) var(--space-1-5);
-  border-radius: var(--radius-xs);
-  background: var(--bg-tertiary);
-  font-family: var(--font-mono);
-  font-weight: var(--weight-semibold);
-}
-
 .ig-generating {
   display: flex;
   flex-direction: column;

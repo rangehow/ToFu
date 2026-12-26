@@ -1042,7 +1042,7 @@ fn deliverable_6_owner_prefixed_keys_proactive_questions_and_fail_closed_worktre
     .unwrap();
     assert_eq!(raw_opp["value"]["owner"], json!(owner));
 
-    // 3. `request_user_decision`: in `HUMAN_GATE_TOOLS`, refused for L1/L2/Watchdog, canonical `{owner}:{coord}:hg_{hex}` + relays to Global Router!
+    // 3. L1 cannot block on a human gate, but can relay non-blocking decisions.
     assert!(HUMAN_GATE_TOOLS.contains(&"request_user_decision"));
     let l1_port = make_port(
         Arc::clone(&client),
@@ -1055,12 +1055,20 @@ fn deliverable_6_owner_prefixed_keys_proactive_questions_and_fail_closed_worktre
     let (e, l1_ref) = call_tool(
         &l1_port,
         "request_user_decision",
-        json!({"question": "Drop table?"}),
+        json!({"question": "Drop table?", "blocking": true}),
     );
     assert!(
         e && l1_ref.get("refused").is_some(),
-        "L1 must be refused request_user_decision: {l1_ref}"
+        "L1 blocking decision must be refused: {l1_ref}"
     );
+    let (e, relay) = call_tool(
+        &l1_port,
+        "request_user_decision",
+        json!({"question": "Drop table?"}),
+    );
+    assert!(!e, "{relay}");
+    assert_eq!(relay["decision"]["blocking"], false);
+    assert_eq!(relay["relayed_to_router"], true);
 
     let att_port = make_port(
         Arc::clone(&client),

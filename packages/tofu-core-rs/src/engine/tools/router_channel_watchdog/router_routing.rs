@@ -196,19 +196,6 @@ pub(super) fn find_proactive_question_record(
     Ok(None)
 }
 
-#[allow(dead_code)]
-pub(super) fn find_proactive_question(
-    client: &tofu_storage_client::StorageV2Client,
-    owner: u64,
-    coordinator_id: &str,
-    guidance_id: &str,
-) -> Result<Option<Value>, String> {
-    Ok(
-        find_proactive_question_record(client, owner, coordinator_id, guidance_id)?
-            .map(|(_, val, _)| val),
-    )
-}
-
 pub(in crate::engine::tools) fn tool_route_to_project(
     cc: &CoordinationContext<'_>,
     args: &Value,

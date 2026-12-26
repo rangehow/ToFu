@@ -35,12 +35,6 @@
   overflow: hidden;
 }
 
-.ig-batch-slot .ig-generating {
-  margin: var(--space-0);
-  max-width: none;
-  padding: var(--space-6) var(--space-4);
-}
-
 .ig-batch-banner {
   display: flex;
   align-items: center;
@@ -105,7 +99,6 @@
   background: var(--bg-tertiary);
 }
 
-.ig-retry-btn,
 .ig-slot-retry-btn {
   margin-top: var(--space-1);
   padding: var(--space-1-5) var(--space-3-5);
@@ -120,7 +113,6 @@
   transition: background var(--motion-fast);
 }
 
-.ig-retry-btn:hover,
 .ig-slot-retry-btn:hover {
   background: var(--accent-hover);
   border-color: var(--accent-hover);

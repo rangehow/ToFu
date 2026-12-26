@@ -1578,6 +1578,17 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   modality labels and the media price and profile presentation. AA scores, the
   cost frontier and the context window describe chat Models only, and a media
   Model shows the reasoning editor only when it declares reasoning support.
+  **Cost frontier:** A token price cannot distinguish how much work each
+  reasoning effort did. `pareto-chart.ts` defaults to USD per AA task, pairing
+  each scored variant (or the single headline) with its own `cost_per_task`.
+  Never substitute the run total, another effort or token rates. Real zero
+  values use the separate $0 lane; missing costs appear in the exclusions.
+  The alternate 7:2:1 token-price view uses AA then catalog rates; switching
+  views recomputes the frontier and exclusions, not just the axis label.
+  The expandable frontier table lists the same optimal points by ascending
+  cost, including ties, without requiring pointer hover or SVG label space.
+  Agent Arena uses a different task population and index, so its median
+  cost is linked separately rather than plotted against AA scores.
   The Settings composition publishes `modelCapabilityLabel` and
   `modelMediaPriceSummary` to the retained supply matrix, which keeps no label
   map of its own. `frontend/src/features/media-studio/parameter-controls.ts`

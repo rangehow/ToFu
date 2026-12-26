@@ -12,7 +12,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
       - name: Fetch unified workspace dependencies
         run: cargo fetch --locked
       - name: Verify single root Cargo.lock
@@ -21,11 +24,25 @@ jobs:
         run: cargo run --locked --offline -p tofu-xtask -- architecture
       - name: Check formatting across all crates
         run: cargo fmt --all -- --check
+      - name: Check chassis guardrails
+        run: make guardrails-check
       - name: Check generated package map, docs paths and contracts
         run: |
           cargo run --locked --offline -p tofu-xtask -- package-map --check
           cargo run --locked --offline -p tofu-xtask -- docs-paths --check
           cargo run --locked --offline -p tofu-xtask -- contracts --check
+
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Fetch unified workspace dependencies
+        run: cargo fetch --locked
+      - name: Run clippy across all workspace crates and targets
+        run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 
   rust-core-and-domains:
     runs-on: ubuntu-latest
@@ -45,6 +62,9 @@ jobs:
           --exclude tofu-core-rs
           --exclude tofu-server
           --exclude tofu-front-host
+        env:
+          TOFU_CHROMIUM: /usr/bin/google-chrome
+          TOFU_CHROMIUM_PATH: /usr/bin/google-chrome
 
   rust-http-and-server:
     runs-on: ubuntu-latest

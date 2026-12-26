@@ -18,6 +18,7 @@ import {
   getCachedProjectPaperOverview,
   type PaperProjectSummary,
 } from './project-overview-client';
+import { teardownStalePaperPdfViewer } from './revision-cache';
 import {
   classifyProjectManuscripts,
   formatManuscriptDisplay,
@@ -606,7 +607,7 @@ export function bindProjectManuscript(ms: PaperManuscriptOverview | null): void 
   const shared = state();
   // Any binding replaces the displayed bytes: revisions may reuse the same
   // URL, and a refresh can remove the compiled PDF entirely.
-  shared._destroyPaperPdfViewer?.();
+  teardownStalePaperPdfViewer({ destroyViewer: shared._destroyPaperPdfViewer }, null, ms);
   shared._resetAllReportViews?.();
   setActivePaperId('');
   shared._paperQAHistory = [];

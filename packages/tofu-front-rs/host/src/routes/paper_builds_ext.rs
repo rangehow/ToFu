@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::auth::AuthContext;
 use crate::routes::execution::{PaperBuildControl, PaperBuildExecutionRequest};
@@ -136,22 +136,47 @@ enum BuildExecution {
 
 type PaperBuildKey = (i64, String);
 
+#[derive(Default)]
+struct ActivePaperBuildsInner {
+    builds: Mutex<BTreeMap<PaperBuildKey, Arc<PaperBuildControl>>>,
+}
+
+impl Drop for ActivePaperBuildsInner {
+    fn drop(&mut self) {
+        let controls: Vec<Arc<PaperBuildControl>> = {
+            let guard = self.builds.lock().unwrap_or_else(|e| e.into_inner());
+            guard.values().cloned().collect()
+        };
+        for control in controls {
+            control
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .detached = true;
+            control.changed.notify_all();
+        }
+    }
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct ActivePaperBuilds(Arc<Mutex<BTreeMap<PaperBuildKey, Arc<PaperBuildControl>>>>);
+pub(crate) struct ActivePaperBuilds(Arc<ActivePaperBuildsInner>);
 
 struct RegisteredPaperBuild {
-    registry: ActivePaperBuilds,
+    registry: Weak<ActivePaperBuildsInner>,
     key: PaperBuildKey,
     control: Arc<PaperBuildControl>,
 }
 
 impl Drop for RegisteredPaperBuild {
     fn drop(&mut self) {
-        self.registry
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
+        if let Some(inner) = self.registry.upgrade() {
+            inner
+                .builds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.key);
+        }
+        self.control.close_wait();
     }
 }
 
@@ -160,11 +185,12 @@ impl ActivePaperBuilds {
         let key = (owner, task_id.to_owned());
         let control = Arc::new(PaperBuildControl::new(task_id.to_owned(), expiry));
         self.0
+            .builds
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key.clone(), Arc::clone(&control));
         RegisteredPaperBuild {
-            registry: self.clone(),
+            registry: Arc::downgrade(&self.0),
             key,
             control,
         }
@@ -172,6 +198,7 @@ impl ActivePaperBuilds {
 
     fn control(&self, owner: i64, task_id: &str) -> Option<Arc<PaperBuildControl>> {
         self.0
+            .builds
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&(owner, task_id.to_owned()))
@@ -250,15 +277,51 @@ fn paper_task_storage_problem(method: &Method, path: &str, request_id: &str) -> 
 fn subscriber_expiry(now: i64) -> i64 {
     static SUBSCRIPTION_MS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     now.saturating_add(*SUBSCRIPTION_MS.get_or_init(|| {
-        let contract: Value = serde_json::from_str(include_str!(
+        serde_json::from_str::<Value>(include_str!(
             "../../../../../contracts/paper_build_v1.schema.json"
         ))
-        .expect("paper build contract");
-        contract["x-resource-limits"]["subscription_seconds"]
-            .as_i64()
-            .expect("paper preview subscription lifetime")
+        .ok()
+        .and_then(|contract| contract["x-resource-limits"]["subscription_seconds"].as_i64())
+        .unwrap_or(60)
             * 1000
     }))
+}
+
+struct PaperBuildSettlementGuard {
+    store: Arc<dyn ApiStoragePort>,
+    settlements: Arc<tokio::sync::Notify>,
+    owner: i64,
+    task_id: String,
+    settled: bool,
+}
+
+impl PaperBuildSettlementGuard {
+    fn mark_settled(&mut self) {
+        self.settled = true;
+    }
+}
+
+impl Drop for PaperBuildSettlementGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            if let Err(error) =
+                revise_task(self.store.as_ref(), self.owner, &self.task_id, |record| {
+                    if !matches!(record["status"].as_str(), Some("queued" | "running")) {
+                        return false;
+                    }
+                    record["status"] = json!("error");
+                    record["error"] = json!("Paper build execution terminated unexpectedly");
+                    true
+                })
+            {
+                eprintln!(
+                    "Paper build task {} could not settle on unwind: {}",
+                    self.task_id, error.code
+                );
+            }
+        }
+        self.settlements.notify_one();
+    }
 }
 
 async fn schedule_build(
@@ -315,25 +378,34 @@ async fn schedule_build(
     let store = routes.store_arc();
     let settlements = routes.paper_build_settlements();
     let task = task_id.clone();
-    let worker = std::thread::Builder::new().spawn(move || {
-        let control = &registered.control;
-        let result = match execution {
-            BuildExecution::Overleaf(request) => port.run_paper_build(&request, control),
-            BuildExecution::Local(request) => port.run_local_paper_build(&request, control),
+    drop(crate::spawn_blocking(move || {
+        let _registered = registered;
+        let mut settlement_guard = PaperBuildSettlementGuard {
+            store: Arc::clone(&store),
+            settlements,
+            owner,
+            task_id: task.clone(),
+            settled: false,
         };
-        if let Err(error) = revise_task(store.as_ref(), owner, &task, |record| {
+        let control = &_registered.control;
+        let run_result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match execution {
+                BuildExecution::Overleaf(request) => port.run_paper_build(&request, control),
+                BuildExecution::Local(request) => port.run_local_paper_build(&request, control),
+            }));
+        let settle_res = revise_task(store.as_ref(), owner, &task, |record| {
             if !matches!(record["status"].as_str(), Some("queued" | "running")) {
                 return false;
             }
-            match &result {
-                Ok(value) => {
+            match &run_result {
+                Ok(Ok(value)) => {
                     record["status"] = json!("done");
                     record["receipt"] = value["receipt"].clone();
                     record["document_id"] = value["document_id"].clone();
                     record["build_id"] = value["receipt"]["build_id"].clone();
                     record["published"] = value["published"].clone();
                 }
-                Err(failure) => {
+                Ok(Err(failure)) => {
                     record["status"] = if failure.code == "paper_build_cancelled" {
                         json!("aborted")
                     } else {
@@ -341,33 +413,18 @@ async fn schedule_build(
                     };
                     record["error"] = json!(failure.detail);
                 }
+                Err(_) => {
+                    record["status"] = json!("error");
+                    record["error"] = json!("Paper build execution panicked");
+                }
             }
             true
-        }) {
+        });
+        if let Err(error) = settle_res {
             eprintln!("Paper build task {task} could not settle: {}", error.code);
         }
-        settlements.notify_one();
-    });
-    if let Err(error) = worker {
-        let store = routes.store_arc();
-        let task = task_id.clone();
-        let _ = crate::spawn_blocking(move || {
-            revise_task(store.as_ref(), owner, &task, |record| {
-                record["status"] = json!("error");
-                record["error"] = json!(error.to_string());
-                true
-            })
-        })
-        .await;
-        return Err(v4_problem_with_code(
-            method,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "paper_runtime_unavailable",
-            "The paper compiler could not start",
-            path,
-            request_id,
-        ));
-    }
+        settlement_guard.mark_settled();
+    }));
     Ok(json!({
         "task_id": task_id,
         "subscriber_id": subscriber_id,
@@ -602,99 +659,17 @@ where
     Ok(None)
 }
 
-use super::paper::documents::{expand_user_path, tex_contains_documentclass};
+use super::paper::documents::{
+    paper_root_dir as shared_paper_root_dir, paper_safe_path as shared_paper_safe_path,
+    tex_contains_documentclass,
+};
 
 fn paper_root_dir(reference: &str) -> Result<PathBuf, PaperExtErr> {
-    if reference.starts_with("remote:") {
-        return Err(PaperExtErr::new(
-            "desktop_unavailable",
-            "Remote document discovery is unavailable; no host fallback",
-        ));
-    }
-    let expanded = expand_user_path(reference);
-    let abs = if expanded.is_absolute() {
-        expanded
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(expanded)
-    };
-    let mut norm = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                norm.pop();
-            }
-            other => norm.push(other.as_os_str()),
-        }
-    }
-    let mut probe = norm.as_path();
-    loop {
-        if let Ok(meta) = std::fs::symlink_metadata(probe) {
-            if meta.file_type().is_symlink() {
-                return Err(PaperExtErr::new(
-                    "source_path",
-                    "Paper discovery requires a regular project root",
-                ));
-            }
-        }
-        match probe.parent() {
-            Some(p) if p != probe => probe = p,
-            _ => break,
-        }
-    }
-    let resolved = std::fs::canonicalize(&norm)
-        .map_err(|_| PaperExtErr::new("project_root", "Paper project directory is unavailable"))?;
-    if !resolved.is_dir() {
-        return Err(PaperExtErr::new(
-            "project_root",
-            "Paper project directory is unavailable",
-        ));
-    }
-    Ok(resolved)
+    shared_paper_root_dir(reference).map_err(|err| PaperExtErr::new(err.code, err.message))
 }
 
 fn paper_safe_path(root: &Path, raw: &str) -> Result<PathBuf, PaperExtErr> {
-    let rel = Path::new(raw);
-    if rel.is_absolute() {
-        return Err(PaperExtErr::new(
-            "source_path",
-            "Choose a relative path inside the owned root",
-        ));
-    }
-    let mut candidate = root.to_path_buf();
-    for comp in rel.components() {
-        match comp {
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(PaperExtErr::new(
-                    "source_path",
-                    "Choose a relative path inside the owned root",
-                ));
-            }
-            Component::CurDir => continue,
-            Component::Normal(seg) => {
-                candidate.push(seg);
-                if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
-                    if meta.file_type().is_symlink() {
-                        return Err(PaperExtErr::new(
-                            "source_path",
-                            "Paper discovery does not follow symlinks",
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    let resolved = std::fs::canonicalize(&candidate)
-        .map_err(|_| PaperExtErr::new("source_path", "Paper source is unavailable"))?;
-    if !resolved.starts_with(root) {
-        return Err(PaperExtErr::new(
-            "source_path",
-            "Paper source is outside the owned root",
-        ));
-    }
-    Ok(candidate)
+    shared_paper_safe_path(root, raw).map_err(|err| PaperExtErr::new(err.code, err.message))
 }
 
 fn path_to_posix_rel(root: &Path, target: &Path) -> Result<String, PaperExtErr> {

@@ -39,7 +39,7 @@ const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_GREP_LINE_CHARS: usize = 300;
 const MAX_GREP_TOTAL_CHARS: usize = 16_000;
 const MAX_BATCH_SEARCHES: usize = 16;
-const MAX_BATCH_TOTAL_CHARS: usize = 28_000;
+pub(super) const MAX_BATCH_TOTAL_CHARS: usize = 28_000;
 const MAX_INDEX_CACHE_ROOTS: usize = 16;
 
 // ── In-memory + `.tfix` tree index cache (exact mtime validation) ────────────
@@ -110,7 +110,7 @@ fn get_compiled_gitignore(scope_root: &Path) -> Arc<CompiledGitignore> {
 /// every file under `search_target`. In that case, anchor `.gitignore` loading at
 /// the nearest enclosing nested Git checkout/worktree (or `search_target` itself)
 /// and report `target_ignored_by_root = true` so callers skip the root tree index.
-fn resolve_gitignore_scope(
+pub(super) fn resolve_gitignore_scope(
     canonical_root: &Path,
     search_target: &Path,
     include_ignored: bool,
@@ -592,6 +592,7 @@ pub(super) fn list_files_schema() -> Value {
                 "type": "string",
                 "description": "Project path, or a directory address returned by resource_query or list_files."
             },
+            "all_roots": {"type": "boolean"},
             "recursive": {"type": "boolean"},
             "include_ignored": {"type": "boolean"},
             "max_entries": {
@@ -603,33 +604,65 @@ pub(super) fn list_files_schema() -> Value {
 }
 
 pub(super) fn find_files_schema() -> Value {
+    find_files_schema_with_all_roots(true)
+}
+
+pub(super) fn find_files_schema_with_all_roots(include_all_roots: bool) -> Value {
+    let mut props = serde_json::Map::new();
+    props.insert("pattern".into(), json!({"type": "string"}));
+    props.insert("path".into(), json!({"type": "string"}));
+    if include_all_roots {
+        props.insert("all_roots".into(), json!({"type": "boolean"}));
+    }
+    props.insert("include_ignored".into(), json!({"type": "boolean"}));
+    props.insert(
+        "max_results".into(),
+        json!({"type": "integer", "minimum": 1}),
+    );
+    props.insert(
+        "searches".into(),
+        json!({"type": "array", "items": {"type": "object"}}),
+    );
     json!({
         "type": "object",
-        "properties": {
-            "pattern": {"type": "string"},
-            "path": {"type": "string"},
-            "include_ignored": {"type": "boolean"},
-            "max_results": {"type": "integer", "minimum": 1},
-            "searches": {"type": "array", "items": {"type": "object"}}
-        }
+        "properties": Value::Object(props)
     })
 }
 
 pub(super) fn search_files_schema() -> Value {
+    search_files_schema_with_all_roots(true)
+}
+
+pub(super) fn search_files_schema_with_all_roots(include_all_roots: bool) -> Value {
+    let mut props = serde_json::Map::new();
+    props.insert("query".into(), json!({"type": "string"}));
+    props.insert(
+        "mode".into(),
+        json!({"type": "string", "enum": ["regex", "symbol", "semantic"]}),
+    );
+    props.insert("path".into(), json!({"type": "string"}));
+    if include_all_roots {
+        props.insert("all_roots".into(), json!({"type": "boolean"}));
+    }
+    props.insert("glob".into(), json!({"type": "string"}));
+    props.insert("case_insensitive".into(), json!({"type": "boolean"}));
+    props.insert(
+        "context_lines".into(),
+        json!({"type": "integer", "minimum": 0}),
+    );
+    props.insert("from_line".into(), json!({"type": "integer", "minimum": 1}));
+    props.insert("count_only".into(), json!({"type": "boolean"}));
+    props.insert(
+        "max_results".into(),
+        json!({"type": "integer", "minimum": 1}),
+    );
+    props.insert(
+        "searches".into(),
+        json!({"type": "array", "items": {"type": "object"}}),
+    );
     json!({
         "type": "object",
-        "properties": {
-            "query": {"type": "string"},
-            "mode": {"type": "string", "enum": ["regex", "symbol", "semantic"]},
-            "path": {"type": "string"},
-            "glob": {"type": "string"},
-            "case_insensitive": {"type": "boolean"},
-            "context_lines": {"type": "integer", "minimum": 0},
-            "from_line": {"type": "integer", "minimum": 1},
-            "count_only": {"type": "boolean"},
-            "max_results": {"type": "integer", "minimum": 1},
-            "searches": {"type": "array", "items": {"type": "object"}}
-        }
+        "properties": Value::Object(props)
     })
 }
 

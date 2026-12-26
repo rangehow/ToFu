@@ -1812,7 +1812,15 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                     node_id.is_some_and(|id| !id.trim().is_empty()),
                 )
             });
-        tools = tools.with_session_role(role);
+        tools = tofu_core_rs::engine::tools::coordination_runtime::attach_role_workspace_roots(
+            tools.with_session_role(role),
+            role,
+            &self.workspace(task),
+            task.context.as_object(),
+            self.config.storage_client.as_deref(),
+            Some(self.config.data_root.as_path()),
+            task.identity.owner_user_id,
+        );
         if let Some(ctx_obj) = task.context.as_object() {
             tools = tofu_core_rs::engine::serve::attach_embedded_coordinator_report(
                 tools,

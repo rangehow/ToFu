@@ -358,7 +358,7 @@ describe('lazy connectivity-banner-host loading in availability monitors', () =>
     await flushTask();
     expect(loads).toBe(0);
 
-    // Import rejection is caught cleanly without latching the monitor broken.
+    // Import rejection degrades cleanly to inline fallback without latching the monitor broken.
     shouldFailFirst = true;
     const m1 = makeMonitor();
     m1.reportUnavailable('first_failure');
@@ -366,14 +366,19 @@ describe('lazy connectivity-banner-host loading in availability monitors', () =>
       expect(loads).toBe(1);
       expect(warn).toHaveBeenCalledTimes(1);
     });
+    expect(document.getElementById('storage-warning-banner')).not.toBeNull();
+    expect(document.getElementById('storage-warning-banner')?.textContent).toContain('first_failure');
+    m1.destroy();
     expect(document.getElementById('storage-warning-banner')).toBeNull();
+    expect(document.getElementById(CONNECTIVITY_HOST_ID)).toBeNull();
 
     // Coalescing updates pending detail; destroy racing an in-flight import suppresses mount.
-    m1.reportUnavailable('racing_failure');
-    m1.reportUnavailable('updated_cause');
+    const m1b = makeMonitor();
+    m1b.reportUnavailable('racing_failure');
+    m1b.reportUnavailable('updated_cause');
     await vi.waitFor(() => expect(loads).toBe(2));
     expect(document.getElementById('storage-warning-banner')).toBeNull();
-    m1.destroy();
+    m1b.destroy();
     gate.resolve({ mountConnectivityBanner: mountSpy, cleanupConnectivityHostIfEmpty: cleanupSpy });
     await flushTask();
     await flushMicrotasks();

@@ -473,6 +473,26 @@ fn guidance_checkpoint_carry_delivery_guards_and_recovery_edge_paths() {
         parse_dispatchable_attempt_row(&Value::Null),
         Err("Dispatchable attempt has an invalid shape".to_owned())
     );
+    assert!(parse_dispatchable_attempt_row(&json!({
+        "turn": {"turnId": "t1"},
+        "attempt": {"attemptId": "a1"},
+        "config": {"model": "m1"}
+    }))
+    .is_err());
+    assert!(parse_dispatchable_attempt_row(&json!({
+        "userId": 0,
+        "turn": {"turnId": "t1"},
+        "attempt": {"attemptId": "a1"},
+        "config": {"model": "m1"}
+    }))
+    .is_err());
+    assert!(parse_dispatchable_attempt_row(&json!({
+        "userId": -3,
+        "turn": {"turnId": "t1"},
+        "attempt": {"attemptId": "a1"},
+        "config": {"model": "m1"}
+    }))
+    .is_err());
     let parsed_row = parse_dispatchable_attempt_row(&json!({
         "userId": 7,
         "turn": {"turnId": "t1"},

@@ -3,13 +3,20 @@ package com.tofu.client.ssh
 import android.content.Context
 import com.tofu.client.data.Profile
 import com.tofu.client.data.ProfileDao
+import com.tofu.client.session.CookieBridge
+import com.tofu.client.session.CookieSink
 import com.tofu.client.session.KernelController
 import com.tofu.client.session.KernelEndpoint
 import com.tofu.client.session.KernelState
 import com.tofu.client.session.KernelUnavailableException
+import com.tofu.client.session.LocalKernelCookie
 import com.tofu.client.session.SecretLookup
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 
 /**
@@ -35,27 +42,41 @@ class SshKernelController(
     private val tunnels: SshTunnels,
     private val dao: ProfileDao,
     private val secrets: SecretLookup,
+    private val cookies: CookieSink = CookieBridge,
 ) : KernelController, SshSetup {
 
     override suspend fun ensureRunning(profile: Profile): KernelEndpoint {
-        val endpoint = checkNotNull(profile.ssh) { "SSH kernel ${profile.id} has no endpoint" }
-        val port = withContext(Dispatchers.IO) {
-            try {
-                tunnels.open(profile.id, endpoint, secrets.secretFor(profile.alias))
-            } catch (failure: SshFailure) {
-                throw KernelUnavailableException(failure.reason)
+        val endpoint = profile.ssh
+            ?: throw KernelUnavailableException("SSH kernel '${profile.alias}' has no endpoint configured.")
+        val port = try {
+            runInterruptible(Dispatchers.IO) {
+                try {
+                    tunnels.open(profile.id, endpoint, secrets.secretFor(profile.alias))
+                } catch (failure: SshFailure) {
+                    throw KernelUnavailableException(failure.reason)
+                }
             }
+        } catch (cancelled: CancellationException) {
+            tunnels.cancelPending(profile.id)
+            throw cancelled
         }
         return KernelEndpoint("http://$SSH_FORWARD_HOST:$port", SSH_FORWARD_HOST)
     }
 
     override suspend fun stop(profile: Profile) {
         val endpoint = profile.ssh ?: return
-        withContext(Dispatchers.IO) { tunnels.close(profile.id, endpoint) }
+        val closedPort = withContext(Dispatchers.IO) { tunnels.closeAndGetPort(profile.id, endpoint) }
+        if (closedPort != null) {
+            withContext(Dispatchers.IO) { LocalKernelCookie.withdrawSsh(cookies, closedPort) }
+        }
     }
 
-    override fun state(profile: Profile): StateFlow<KernelState> =
-        tunnels.state(profile.id, checkNotNull(profile.ssh) { "SSH kernel ${profile.id} has no endpoint" })
+    override fun state(profile: Profile): StateFlow<KernelState> {
+        val endpoint = profile.ssh ?: return MutableStateFlow<KernelState>(
+            KernelState.Failed("SSH kernel '${profile.alias}' has no endpoint configured."),
+        ).asStateFlow()
+        return tunnels.state(profile.id, endpoint)
+    }
 
     override suspend fun publicKeyLine(): String = withContext(Dispatchers.IO) { tunnels.publicKeyLine() }
 

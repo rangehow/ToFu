@@ -180,6 +180,7 @@ fn finalize_response_defaults_nosniff_preserves_existing_and_skips_101() {
         &Method::GET,
         "/healthz",
         None,
+        false,
     );
     assert_eq!(
         ok.headers().get(X_CONTENT_TYPE_OPTIONS),
@@ -204,6 +205,7 @@ fn finalize_response_defaults_nosniff_preserves_existing_and_skips_101() {
         &Method::GET,
         "/healthz",
         None,
+        false,
     );
     assert_eq!(
         preserved.headers().get(X_CONTENT_TYPE_OPTIONS),
@@ -229,6 +231,7 @@ fn finalize_response_defaults_nosniff_preserves_existing_and_skips_101() {
         &Method::GET,
         "/api/push",
         None,
+        false,
     );
     assert_eq!(upgraded.status(), StatusCode::SWITCHING_PROTOCOLS);
     assert_eq!(upgraded.headers().get(X_CONTENT_TYPE_OPTIONS), None);
@@ -258,7 +261,17 @@ fn finalize_for_test(
     path: &str,
     resp: Response<BoxBody>,
 ) -> (Response<BoxBody>, Vec<RequestErrorRecord>) {
-    let resp = finalize_response(resp, None, None, None, "rid-test", method, path, Some(log));
+    let resp = finalize_response(
+        resp,
+        None,
+        None,
+        None,
+        "rid-test",
+        method,
+        path,
+        Some(log),
+        false,
+    );
     let records = log.take();
     (resp, records)
 }

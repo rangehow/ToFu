@@ -139,4 +139,75 @@ final class ReauthCoordinatorTests: XCTestCase {
         XCTAssertFalse(ReauthCoordinator.looksLikeLogin("https://h/loginpage"))
         XCTAssertFalse(ReauthCoordinator.looksLikeLogin("https://h/api/login_stats"))
     }
+
+    func test_internal_browser_schemes_stay_inside_webview() {
+        let (c, _) = make()
+        for schemeURL in ["about:blank", "blob:https://h.example/1234", "data:text/plain;base64,SGk="] {
+            XCTAssertEqual(
+                c.navigationVerdict(url: schemeURL, isMainFrame: false, hasGesture: false, ownURL: "https://h.example/proxy/15000/"),
+                .allow,
+                schemeURL
+            )
+            XCTAssertEqual(
+                c.navigationVerdict(url: schemeURL, isMainFrame: true, hasGesture: false, ownURL: "https://h.example/proxy/15000/"),
+                .allow,
+                schemeURL
+            )
+        }
+    }
+
+    func test_subframe_or_ungestured_external_schemes_are_cancelled() {
+        let (c, _) = make()
+        XCTAssertEqual(
+            c.navigationVerdict(url: "mailto:dev@example.com", isMainFrame: false, hasGesture: true, ownURL: "https://h.example/proxy/15000/"),
+            .cancel
+        )
+        XCTAssertEqual(
+            c.navigationVerdict(url: "tel:+123", isMainFrame: true, hasGesture: false, ownURL: "https://h.example/proxy/15000/"),
+            .cancel
+        )
+        XCTAssertEqual(
+            c.navigationVerdict(url: "customapp://steal", isMainFrame: true, hasGesture: true, ownURL: "https://h.example/proxy/15000/"),
+            .cancel
+        )
+    }
+
+    func test_verified_sso_rearms_trigger_and_fatal_settle_exhausts_immediately() {
+        let (c, rec) = make(.interactiveSso)
+        XCTAssertEqual(c.authMode, .interactivePending)
+        XCTAssertTrue(c.needsInteractiveVerification)
+        c.trigger()
+        XCTAssertTrue(rec.actions.isEmpty)
+
+        c.noteVerifiedInteractiveSession()
+        XCTAssertEqual(c.authMode, .interactiveVerified)
+        XCTAssertFalse(c.needsInteractiveVerification)
+
+        // Gestured external links open externally once SSO is verified.
+        XCTAssertEqual(
+            c.navigationVerdict(url: "https://docs.example/guide", isMainFrame: true, hasGesture: true, ownURL: "https://h.example/proxy/15000/"),
+            .openExternally
+        )
+
+        // Subsequent 401/bridge trigger re-fires recovery.
+        c.trigger()
+        XCTAssertEqual(rec.actions, [.reauthStarted])
+        XCTAssertEqual(c.authMode, .interactivePending)
+
+        // Fatal bad credentials exhausts on first failure.
+        c.settle(succeeded: false, fatal: true)
+        XCTAssertEqual(rec.actions, [.reauthStarted, .exhausted])
+        XCTAssertFalse(c.inFlight)
+    }
+
+    func test_password_continuation_is_one_shot_and_endInteractiveAuth_returns_headless() {
+        let (c, _) = make(.codeServerPassword)
+        let own = "https://h.example/proxy/15000/"
+        c.handoffToBrowser()
+        XCTAssertTrue(c.claimPasswordContinuation(url: "https://h.example/login", ownURL: own))
+        XCTAssertFalse(c.claimPasswordContinuation(url: "https://h.example/login", ownURL: own))
+        c.endInteractiveAuth()
+        XCTAssertEqual(c.authMode, .headless)
+        XCTAssertFalse(c.isInteractiveAuth)
+    }
 }

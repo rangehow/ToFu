@@ -17,6 +17,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicReference
 
@@ -117,6 +119,7 @@ class LocalKernelController(
 
     /** The endpoint whose credential is in the jar; withdrawn once the kernel is no longer ready there. */
     private val installed = AtomicReference<KernelEndpoint?>(null)
+    private val ensureMutex = Mutex()
 
     init {
         if (unavailableReason == null) scope.launch {
@@ -127,7 +130,7 @@ class LocalKernelController(
         }
     }
 
-    override suspend fun ensureRunning(profile: Profile): KernelEndpoint {
+    override suspend fun ensureRunning(profile: Profile): KernelEndpoint = ensureMutex.withLock {
         unavailableReason?.let { throw KernelUnavailableException(it) }
         // The user is opening This phone: it is the kernel meant to be in front from
         // now on, or the lifecycle would stop it the moment it became ready.
@@ -161,7 +164,7 @@ class LocalKernelController(
         }
         val verdict = healthCheck(endpoint.baseUrl)
         if (verdict != TofuProbe.Verdict.TOFU) refuse(text.healthCheckFailed(verdict), ready)
-        return endpoint
+        endpoint
     }
 
     override suspend fun stop(profile: Profile) {

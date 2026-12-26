@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 
 use crate::commitments::due_ms;
 use crate::error::RpcError;
-use crate::progress::{board_from_plan, board_from_update, same_task_except_title};
+use crate::progress::{board_from_plan_for_replay, board_from_update, same_task_except_title};
 use crate::text::{collapse_ws, is_truthy, py_json_dumps, sha256_hex, strict_i64};
 
 const OPEN_STATUSES: &[&str] = &["pending", "in_progress"];
@@ -732,7 +732,7 @@ pub fn boards_from_rounds_candidates(rounds: &[Value]) -> Vec<Value> {
                 .get("explanation")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            match board_from_plan(&previous, &todos, explanation) {
+            match board_from_plan_for_replay(&previous, &todos, explanation) {
                 Ok(Some(r)) => r,
                 _ => continue,
             }

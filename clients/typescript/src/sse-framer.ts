@@ -13,6 +13,15 @@ export class SSELineFramer {
   private firstLine = true;
   private readonly decoder = new TextDecoder('utf-8', { ignoreBOM: true });
 
+  private decodePending(): string {
+    let line = this.decoder.decode(this.pending.subarray(0, this.length));
+    if (this.firstLine) {
+      this.firstLine = false;
+      line = line.replace(/^\uFEFF/, '');
+    }
+    return line;
+  }
+
   *feed(chunk: Uint8Array): Iterable<string> {
     let start = 0;
     if (this.skipLF && chunk.length) {
@@ -36,11 +45,7 @@ export class SSELineFramer {
       this.pending.set(chunk.subarray(start, end), this.length);
       this.length = required;
       if (end === chunk.length) return;
-      let line = this.decoder.decode(this.pending.subarray(0, this.length));
-      if (this.firstLine) {
-        this.firstLine = false;
-        line = line.replace(/^\uFEFF/, '');
-      }
+      const line = this.decodePending();
       if (this.length === 0) this.eventBytes = 0;
       this.length = 0;
       start = end + 1;
@@ -52,5 +57,15 @@ export class SSELineFramer {
       if (lf >= 0 && lf < start) lf = chunk.indexOf(10, start);
       yield line;
     }
+  }
+
+  /** Flush any trailing unterminated bytes buffered at stream EOF. */
+  *flush(): Iterable<string> {
+    this.skipLF = false;
+    if (this.length === 0) return;
+    const line = this.decodePending();
+    this.length = 0;
+    this.eventBytes = 0;
+    yield line;
   }
 }

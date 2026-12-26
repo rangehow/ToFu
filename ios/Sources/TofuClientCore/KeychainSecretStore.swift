@@ -41,11 +41,17 @@ public final class KeychainSecretStore: SecretStore, @unchecked Sendable {
         let source = readSecret(oldAlias), destination = readSecret(newAlias)
         guard source.succeeded, destination.succeeded,
               source.secret == expectedOldSecret, destination.secret == expectedNewSecret else { return false }
-        if let secret, secret != expectedNewSecret, !writeSecret(secret, for: newAlias) { return false }
+        guard let secret else {
+            // Removing password auth: clear stored secrets under both aliases.
+            if expectedNewSecret != nil, !deleteSecret(newAlias) { return false }
+            if oldAlias != newAlias, expectedOldSecret != nil, !deleteSecret(oldAlias) { return false }
+            return true
+        }
+        if secret != expectedNewSecret, !writeSecret(secret, for: newAlias) { return false }
         if oldAlias != newAlias, expectedOldSecret != nil {
             // A failed destination write must never destroy the only copy.
             let written = readSecret(newAlias)
-            guard let secret, written.succeeded, written.secret == secret else { return false }
+            guard written.succeeded, written.secret == secret else { return false }
             return deleteSecret(oldAlias)
         }
         return true

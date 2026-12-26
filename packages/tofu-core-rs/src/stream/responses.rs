@@ -73,8 +73,11 @@ pub(crate) struct ResponsesTranslator {
     reasoning: ReasoningReconciler,
     encrypted_reasoning_items: Vec<Value>,
     encrypted_reasoning_keys: HashSet<String>,
+    saw_refusal: bool,
+    refusal_text: String,
     pub(super) persistent_output: Option<Value>,
     pub response_id: Option<String>,
+    pub model_refusal: Option<Value>,
 }
 
 fn protocol_error(message: &str) -> Vec<Translated> {
@@ -411,6 +414,12 @@ impl ResponsesTranslator {
                     Some(Value::String(text)) => {
                         item_has_text = true;
                         any_part = true;
+                        if part_type == "refusal" {
+                            self.saw_refusal = true;
+                            if self.refusal_text.is_empty() && !text.trim().is_empty() {
+                                self.refusal_text = text.clone();
+                            }
+                        }
                         parts.push_str(text);
                     }
                     Some(_) => return Err("terminal message text must be text or null".into()),
@@ -640,7 +649,13 @@ impl ResponsesTranslator {
                 Some(Value::String(reason)) => reason.as_str(),
                 Some(_) => return Ok(protocol_error("response.incomplete reason must be text")),
             };
-            if reason != "max_output_tokens" {
+            if reason == "content_filter" {
+                self.model_refusal = Some(json!({
+                    "category": "content_filter",
+                    "explanation": "response.incomplete: content_filter",
+                }));
+                "content_filter"
+            } else if reason != "max_output_tokens" {
                 let label = if reason.is_empty() {
                     "missing reason"
                 } else {
@@ -652,13 +667,30 @@ impl ResponsesTranslator {
                 }})));
                 out.push(Translated::Done);
                 return Ok(out);
+            } else {
+                "length"
             }
-            "length"
         };
         match self.reconcile_terminal_text(&output) {
             Ok(chunks) => out.extend(chunks),
             Err(error) => return Ok(protocol_error(&error)),
         }
+        if self.saw_refusal && self.model_refusal.is_none() {
+            let explanation = if self.refusal_text.trim().is_empty() {
+                "Model declined the request".to_owned()
+            } else {
+                py::prefix(self.refusal_text.trim(), 500).to_owned()
+            };
+            self.model_refusal = Some(json!({
+                "category": "refusal",
+                "explanation": explanation,
+            }));
+        }
+        let finish = if self.saw_refusal && finish == "stop" {
+            "content_filter"
+        } else {
+            finish
+        };
         match self.reasoning.terminal(&output) {
             Ok(texts) => out.extend(self.reasoning_chunks(Ok(texts))),
             Err(error) => return Ok(protocol_error(&error)),
@@ -770,12 +802,23 @@ impl ResponsesTranslator {
                 let Some(delta) = text_or_null(event.get("delta")) else {
                     return Ok(protocol_error("refusal.delta delta must be text or null"));
                 };
+                self.saw_refusal = true;
+                self.refusal_text.push_str(&delta);
                 self.emitted_text.push_str(&delta);
                 if delta.is_empty() {
                     Ok(Vec::new())
                 } else {
                     Ok(vec![Translated::TextDelta(delta)])
                 }
+            }
+            "response.refusal.done" => {
+                self.saw_refusal = true;
+                if let Some(text) = event.get("refusal").and_then(Value::as_str) {
+                    if self.refusal_text.is_empty() && !text.trim().is_empty() {
+                        self.refusal_text = text.to_owned();
+                    }
+                }
+                Ok(Vec::new())
             }
             "response.output_item.added" => {
                 let Some(item) = event.get("item").and_then(Value::as_object) else {

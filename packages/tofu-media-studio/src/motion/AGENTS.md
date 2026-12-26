@@ -43,8 +43,11 @@ gates, and the deterministic Cinema Director engine (`cinema/`,
     resolution-aware SHA-256 first-frame binding), `cinema/compositor.rs`
     (multi-modality compositor & A/V muxing), `cinema/compare.rs` (stacked &
     side-by-side A/B comparison compositor with audio passthrough),
-    `cinema/showcase.rs` (streaming RGB24 frame pipe & Process-vs-Output
-    split-screen showcase compositor), `cinema/typography.rs`,
+    `cinema/showcase.rs` (streaming RGB24 frame pipe, living-backdrop compositor
+    & Process-vs-Output split-screen showcase), `cinema/finish.rs` (optical film
+    finish, living-backdrop Gaussian-approx blur/scrim, cinema trailer transitions
+    `zoom_dissolve`/`soft_wipe`, and pure-Rust `rustfft` per-frame spectrum
+    export), `cinema/typography.rs`,
     `cinema/narrated_deck.rs`, `cinema/score.rs` (`rustfft` stem analysis &
     `motion-audio-v2`), `cinema/budget.rs` (currency-aware pre-spend cost quotes
     & ledger gate).

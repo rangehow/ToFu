@@ -365,3 +365,87 @@ fn side_by_side_comparison_and_showcase_spec_validate_and_compose() {
     assert!(errs.iter().any(|e| e.contains("left_segments[0]")));
     assert!(errs.iter().any(|e| e.contains("audio_normalize_lufs")));
 }
+
+#[test]
+fn film_finish_living_backdrop_transitions_and_rust_fft_bands_work() {
+    use super::cutlist::ShotTransition;
+    use super::finish::{
+        apply_film_finish, apply_living_backdrop, blend_cinema_transition, extract_frame_fft_bands,
+        FilmFinishSpec,
+    };
+    use super::score::AudioBuffer;
+
+    // 1. Film finish darkens corners more than center and stays deterministic across identical calls.
+    let mut a = synthetic_parabola_plate(96, 64, 0.5, 0.0, 0.0, [0.8, 0.8, 0.8], [0.8, 0.8, 0.8]);
+    let mut b = a.clone();
+    let finish = FilmFinishSpec {
+        vignette_strength: 0.35,
+        grain_strength: 0.015,
+        warm_tint: [1.02, 1.0, 0.96],
+        seed: 42,
+    };
+    apply_film_finish(&mut a, &finish, 7);
+    apply_film_finish(&mut b, &finish, 7);
+    assert_eq!(
+        a.data, b.data,
+        "film finish must be deterministic per frame"
+    );
+    let center = a.get(48, 32)[0];
+    let corner = a.get(0, 0)[0];
+    assert!(
+        corner < center - 0.15,
+        "optical vignette must attenuate corners (center={center}, corner={corner})"
+    );
+
+    // 2. Living backdrop blurs high-frequency stripe and dims toward warm obsidian scrim.
+    let mut stripe = RgbF32::zeros(64, 48);
+    for y in 0..48 {
+        for x in 0..64 {
+            let v = if x % 2 == 0 { 1.0 } else { 0.0 };
+            stripe.set(x, y, [v, v, v]);
+        }
+    }
+    let velvet = apply_living_backdrop(&stripe, 8.0, 0.5, [0.04, 0.04, 0.03]);
+    let c0 = velvet.get(32, 24)[0];
+    let c1 = velvet.get(33, 24)[0];
+    assert!(
+        (c0 - c1).abs() < 0.08 && c0 < 0.35,
+        "living backdrop must blur & dim sharply (c0={c0}, c1={c1})"
+    );
+
+    // 3. ZoomDissolve and SoftWipe blend cleanly without out-of-range pixels.
+    let red = synthetic_parabola_plate(64, 48, 0.5, 0.0, 0.0, [0.9, 0.1, 0.1], [0.9, 0.1, 0.1]);
+    let blue = synthetic_parabola_plate(64, 48, 0.5, 0.0, 0.0, [0.1, 0.2, 0.9], [0.1, 0.2, 0.9]);
+    let zd = blend_cinema_transition(Some(&red), &blue, &ShotTransition::ZoomDissolve, 0.5);
+    assert!(zd.get(32, 24)[0] > 0.35 && zd.get(32, 24)[2] > 0.35);
+    let sw = blend_cinema_transition(Some(&red), &blue, &ShotTransition::SoftWipe, 0.5);
+    // Left side of soft wipe is incoming (blue); right side is outgoing (red).
+    assert!(sw.get(6, 24)[2] > sw.get(6, 24)[0]);
+    assert!(sw.get(58, 24)[0] > sw.get(58, 24)[2]);
+
+    // 4. Pure-Rust FFT band extractor returns exact frame count and elevated band at 440Hz tone.
+    let sr = 48_000u32;
+    let mut samples = Vec::with_capacity(sr as usize);
+    for i in 0..sr as usize {
+        let s = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin() * 0.4;
+        samples.push(s);
+    }
+    let buf = AudioBuffer {
+        sample_rate: sr,
+        channels: 1,
+        samples,
+    };
+    let fft_val = extract_frame_fft_bands(&buf, 24.0, 28, Some(24));
+    assert_eq!(fft_val["frames"], 24);
+    assert_eq!(fft_val["bands"], 28);
+    assert_eq!(fft_val["spec"].as_array().unwrap().len(), 24);
+    let mid_frame = fft_val["spec"][12].as_array().unwrap();
+    let max_band = mid_frame
+        .iter()
+        .filter_map(serde_json::Value::as_f64)
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_band > 0.5,
+        "440Hz sine wave must energize FFT spectrum (max_band={max_band})"
+    );
+}

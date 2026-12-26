@@ -1,7 +1,7 @@
 /** Background chip/sidebar presentation: snapshot counts and safe, copyable agent rows.
  * No transport, timers, durable state or canonical agent-address rewriting.
  */
-import { normalizeSwarmAgent, swarmAgentLogId, swarmAgentWaitLabel } from './conversation/presentation/swarm-agent-presentation';
+import { swarmAgentBrief, normalizeSwarmAgent, swarmAgentLogId, swarmAgentWaitLabel } from './conversation/presentation/swarm-agent-presentation';
 
 import { swarmOutcomeCounts } from './conversation/presentation/swarm-failure-presentation';
 type Row = Record<string, any>;
@@ -161,7 +161,7 @@ export function renderBackgroundActivityAgent(document: Document, input: Row, tt
   }
   const objective = document.createElement('span');
   objective.className = 'bg-act-agent-objective';
-  objective.textContent = agent.objective || agent.id || '';
+  objective.textContent = swarmAgentBrief(agent.objective) || agent.id || '';
   row.appendChild(objective);
   return row;
 }

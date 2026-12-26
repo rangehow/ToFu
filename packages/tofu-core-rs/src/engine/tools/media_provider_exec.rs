@@ -36,6 +36,10 @@ use tofu_media_studio::motion::cinema::{
     resolve_binary,
     score::{stitch_narration_segments, NarrationSegmentInput},
 };
+use tofu_media_studio::replay_policy::{
+    self, delivery_unknown_error, media_not_delivered_error, SubmitHttpDecision,
+    SubmitTransportDecision,
+};
 use tofu_model_routing::media_capabilities::{detect_provider_adapter, execution_protocol_for};
 use tofu_storage_client::StorageV2Client;
 
@@ -54,27 +58,6 @@ const VIDEO_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const AUDIO_RESPONSE_BYTES: usize = 48 * 1024 * 1024;
 // mirrors packages/tofu-front-rs/host/src/routes/media_generations.rs:92
 const MAX_MEDIA_ASSET_BYTES: usize = 128 * 1024 * 1024;
-
-const MEDIA_NOT_DELIVERED_PREFIX: &str = "media_provider_not_delivered:";
-const DELIVERY_UNKNOWN_PREFIX: &str = "delivery_unknown:";
-
-fn media_not_delivered_error(detail: impl AsRef<str>) -> String {
-    let trimmed = detail.as_ref().trim();
-    if trimmed.starts_with(MEDIA_NOT_DELIVERED_PREFIX) {
-        trimmed.to_owned()
-    } else {
-        format!("{MEDIA_NOT_DELIVERED_PREFIX} {trimmed}")
-    }
-}
-
-fn delivery_unknown_error(detail: impl AsRef<str>) -> String {
-    let trimmed = detail.as_ref().trim();
-    if trimmed.starts_with(DELIVERY_UNKNOWN_PREFIX) {
-        trimmed.to_owned()
-    } else {
-        format!("{DELIVERY_UNKNOWN_PREFIX} {trimmed}")
-    }
-}
 
 fn now_millis() -> i64 {
     SystemTime::now()
@@ -199,20 +182,6 @@ fn get_bytes_sync(
     Ok(resp.body)
 }
 
-fn is_overflowable_http_status(status: u16, body: &[u8]) -> bool {
-    match status {
-        401 | 402 => true,
-        403 => {
-            let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
-            lower.contains("quota")
-                || lower.contains("credit")
-                || lower.contains("balance")
-                || lower.contains("billing")
-        }
-        _ => false,
-    }
-}
-
 fn is_loopback_base(base_url: &str) -> bool {
     tofu_contracts::net::is_loopback_url(base_url)
 }
@@ -303,30 +272,42 @@ fn execute_unified_adapter_single(
     let (status, body) = match send_req(&submit_req, 180, max_download_bytes) {
         Ok(r) => r,
         Err(err) => {
-            if err.pre_send {
-                return SingleAttemptResult::Overflow(media_not_delivered_error(err.detail));
-            }
-            // The request may have reached the provider (post-POST EOF,
-            // timeout, or response-body failure): never replay another
-            // candidate under this single authorization.
-            return SingleAttemptResult::Fatal(delivery_unknown_error(err.detail));
+            return match replay_policy::decide_submit_transport_error(
+                err.pre_send,
+                false,
+                err.detail,
+            ) {
+                SubmitTransportDecision::Overflow { detail, .. } => {
+                    SingleAttemptResult::Overflow(media_not_delivered_error(detail))
+                }
+                SubmitTransportDecision::Fatal {
+                    detail,
+                    provably_not_delivered,
+                    ..
+                } => SingleAttemptResult::Fatal(if provably_not_delivered {
+                    media_not_delivered_error(detail)
+                } else {
+                    delivery_unknown_error(detail)
+                }),
+            };
         }
     };
-    if is_overflowable_http_status(status, &body) {
-        let preview = String::from_utf8_lossy(&body);
-        let snippet: String = preview.chars().take(240).collect();
-        return SingleAttemptResult::Overflow(media_not_delivered_error(format!(
-            "provider '{}' returned HTTP {status}: {snippet}",
-            route.provider_id
-        )));
-    }
-    // HTTP 429 is a provably unbilled rejection, but a single authorization
-    // must never replay a different candidate after it.
-    if status == 429 {
-        let preview = String::from_utf8_lossy(&body);
-        let snippet: String = preview.chars().take(240).collect();
-        let detail = format!("HTTP 429 without fallback/replay: {}", snippet.trim());
-        return SingleAttemptResult::Fatal(media_not_delivered_error(detail));
+    match replay_policy::decide_submit_http_status(status, &body, Some(&route.provider_id), false) {
+        SubmitHttpDecision::Proceed => {}
+        SubmitHttpDecision::Overflow { detail, .. } => {
+            return SingleAttemptResult::Overflow(media_not_delivered_error(detail));
+        }
+        SubmitHttpDecision::Fatal {
+            detail,
+            provably_not_delivered,
+            ..
+        } => {
+            return SingleAttemptResult::Fatal(if provably_not_delivered {
+                media_not_delivered_error(detail)
+            } else {
+                delivery_unknown_error(detail)
+            });
+        }
     }
     let outcome = match adapter.parse_submit(&ctx, &input, status, &body) {
         Ok(o) => o,
@@ -473,7 +454,7 @@ fn execute_unified_adapter_single(
         bytes: raw_bytes,
         mime: mime.to_owned(),
         duration_s,
-        cost_usd,
+        cost_usd: replay_policy::sanitize_provider_cost(cost_usd),
         task_id,
     }))
 }
@@ -861,52 +842,6 @@ fn generate_single_modality_with_candidates(
     Ok(Value::Object(receipt))
 }
 
-fn blank_speech_segment_error(idx: usize) -> String {
-    media_not_delivered_error(format!(
-        "generate_speech segment {} has empty text; refusing before send",
-        idx + 1
-    ))
-}
-
-fn speech_input_required_error() -> String {
-    media_not_delivered_error("generate_speech requires non-empty 'text' or 'segments'")
-}
-
-/// Whole-batch speech input precheck. Every request shape must be non-empty
-/// (including empty `segments: []`, missing text, and whitespace-only scalar
-/// input) before candidate or OAuth resolution, any provider request, output
-/// write, or job creation.
-fn precheck_speech_request(args: &Value) -> Result<(), String> {
-    if let Some(arr) = args.get("segments").and_then(Value::as_array) {
-        if arr.is_empty() {
-            return Err(speech_input_required_error());
-        }
-        for (idx, item) in arr.iter().enumerate() {
-            let text = item
-                .get("text")
-                .or_else(|| item.get("input"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if text.is_empty() {
-                return Err(blank_speech_segment_error(idx));
-            }
-        }
-        return Ok(());
-    }
-    let scalar = args
-        .get("text")
-        .or_else(|| args.get("prompt"))
-        .or_else(|| args.get("input"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    if scalar.is_empty() {
-        return Err(speech_input_required_error());
-    }
-    Ok(())
-}
-
 fn generate_speech_sync<S: ModelRoutingStore>(
     resolver: &StorageProviderResolver<S>,
     data_dir: &Path,
@@ -915,7 +850,7 @@ fn generate_speech_sync<S: ModelRoutingStore>(
     tenant_id: &str,
     args: &Value,
 ) -> Result<Value, String> {
-    precheck_speech_request(args)?;
+    replay_policy::precheck_speech_request(args)?;
     let requested_model = args
         .get("model_id")
         .or_else(|| args.get("model"))
@@ -954,7 +889,7 @@ fn generate_speech_with_candidates(
     tenant_id: &str,
     args: &Value,
 ) -> Result<Value, String> {
-    precheck_speech_request(args)?;
+    replay_policy::precheck_speech_request(args)?;
     let Some(primary) = candidates.first() else {
         return Err(media_not_delivered_error(
             "no TTS / speech provider candidates available",
@@ -995,7 +930,7 @@ fn generate_speech_with_candidates(
                 .map(str::trim)
                 .unwrap_or("");
             if text.is_empty() {
-                return Err(blank_speech_segment_error(idx));
+                return Err(replay_policy::blank_speech_segment_error(idx));
             }
             let id = item
                 .get("id")
@@ -1052,7 +987,7 @@ fn generate_speech_with_candidates(
     }
 
     if seg_reqs.is_empty() {
-        return Err(speech_input_required_error());
+        return Err(replay_policy::speech_input_required_error());
     }
 
     let out_str = args
@@ -1316,33 +1251,29 @@ mod tests {
         );
         // HTTP 429 and 5xx are never replays across candidates under one
         // authorization; only 401/402/403 credential/quota failures overflow.
-        assert!(!is_overflowable_http_status(429, b"rate limited"));
-        assert!(!is_overflowable_http_status(502, b"bad gateway"));
-        assert!(!is_overflowable_http_status(503, b"service unavailable"));
-        assert!(!is_overflowable_http_status(504, b"gateway timeout"));
-        assert!(is_overflowable_http_status(401, b"expired token"));
-        assert!(is_overflowable_http_status(402, b"insufficient credits"));
-        assert!(is_overflowable_http_status(
-            403,
-            b"{\"error\":\"quota exceeded\"}"
-        ));
-        assert!(!is_overflowable_http_status(
+        let overflowable =
+            |status, body| replay_policy::overflowable_http_status_kind(status, body).is_some();
+        assert!(!overflowable(429, b"rate limited"));
+        assert!(!overflowable(502, b"bad gateway"));
+        assert!(!overflowable(503, b"service unavailable"));
+        assert!(!overflowable(504, b"gateway timeout"));
+        assert!(overflowable(401, b"expired token"));
+        assert!(overflowable(402, b"insufficient credits"));
+        assert!(overflowable(403, b"{\"error\":\"quota exceeded\"}"));
+        assert!(!overflowable(
             403,
             b"{\"error\":\"safety policy violation\"}"
         ));
-        assert!(!is_overflowable_http_status(
+        assert!(!overflowable(
             403,
             b"{\"error\":\"insufficient permissions\"}"
         ));
-        assert!(!is_overflowable_http_status(
-            403,
-            b"{\"error\":\"rate limit exceeded\"}"
-        ));
-        assert!(is_overflowable_http_status(
+        assert!(!overflowable(403, b"{\"error\":\"rate limit exceeded\"}"));
+        assert!(overflowable(
             403,
             b"{\"error\":\"billing quota exhausted\"}"
         ));
-        assert!(!is_overflowable_http_status(400, b"bad request"));
+        assert!(!overflowable(400, b"bad request"));
     }
 
     #[test]
@@ -1418,8 +1349,8 @@ mod tests {
         );
     }
 
-    const NOT_DELIVERED_PREFIX: &str = "media_provider_not_delivered:";
-    const DELIVERY_UNKNOWN_PREFIX: &str = "delivery_unknown:";
+    use tofu_media_studio::replay_policy::{DELIVERY_UNKNOWN_PREFIX, MEDIA_NOT_DELIVERED_PREFIX};
+    const NOT_DELIVERED_PREFIX: &str = MEDIA_NOT_DELIVERED_PREFIX;
 
     fn test_web_cfg() -> WebToolConfig {
         WebToolConfig {

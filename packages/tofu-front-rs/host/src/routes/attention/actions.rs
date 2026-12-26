@@ -277,10 +277,7 @@ async fn handle_bulk_archive_failed_workers(
     busy_q.insert("user_id".to_owned(), Value::from(owner));
     busy_q.insert(
         "task_kinds".to_owned(),
-        json!([
-            "conversation-attempt",
-            tofu_contracts::conversation_dispatch::PLANNER_JOB_KIND
-        ]),
+        json!(tofu_contracts::worker_job::ALL_CONVERSATION_TASK_KINDS),
     );
 
     let (rows_res, busy_jobs_res) = tokio::join!(
@@ -293,22 +290,21 @@ async fn handle_bulk_archive_failed_workers(
     };
 
     let mut active_conv_ids: HashSet<String> = HashSet::new();
-    let mut live_assignment_ids: HashSet<String> = HashSet::new();
     let busy_jobs_available = busy_jobs_res.is_ok();
-    if let Ok(Value::Array(jobs)) = busy_jobs_res {
-        for job in &jobs {
-            if let Some(cid) = is_active_job_for_owner(job, owner) {
-                active_conv_ids.insert(cid);
+    match busy_jobs_res {
+        Ok(Value::Array(jobs)) => {
+            for job in &jobs {
+                if let Some(cid) = is_active_job_for_owner(job, owner) {
+                    active_conv_ids.insert(cid);
+                }
             }
-            if let Some(aid) = job
-                .get("assignmentId")
-                .or_else(|| job.get("assignment_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                live_assignment_ids.insert(aid.to_owned());
-            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            eprintln!(
+                "[attention] worker_job.active.list failed for owner={owner}: {} ({})",
+                err.code, err.message
+            );
         }
     }
 
@@ -368,8 +364,7 @@ async fn handle_bulk_archive_failed_workers(
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        let is_live = (!worker_conv.is_empty() && active_conv_ids.contains(worker_conv))
-            || live_assignment_ids.contains(&aid);
+        let is_live = !worker_conv.is_empty() && active_conv_ids.contains(worker_conv);
         if is_live {
             skipped_live_count += 1;
             continue;
@@ -1260,7 +1255,10 @@ pub(super) async fn handle_attention_act(
                 Ok(v) => v,
                 Err(msg) => return v4_bad_request(method, &msg, path, request_id),
             };
-            let fwd_path = format!("/api/v4/conversations/{conv_id}/intervene");
+            let fwd_path = format!(
+                "/api/v4/conversations/{}/intervene",
+                crate::routes::percent_encode_component(conv_id)
+            );
             let fwd_body = serde_json::to_vec(&json!({
                 "action": "answer",
                 "guidance_id": guidance_id,
@@ -1349,17 +1347,11 @@ pub(super) async fn handle_attention_act(
                 Ok(v) => v,
                 Err(msg) => return v4_bad_request(method, &msg, path, request_id),
             };
-            let conv_id = parsed
-                .get("conversationId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
             let input_text = parsed.get("input").and_then(Value::as_str).unwrap_or("");
             let fwd_body = serde_json::to_vec(&json!({
                 "stdinId": stdin_id,
                 "input": input_text,
                 "eof": action == "send_eof",
-                "convId": conv_id,
             }))
             .unwrap_or_default();
             conversations::handle(
@@ -1455,7 +1447,10 @@ pub(super) async fn handle_attention_act(
                 (Some(title), None) => format!("关于看板任务「{title}」：\n{message}"),
                 _ => message.to_owned(),
             };
-            let fwd_path = format!("/api/v4/conversations/{conv_id}/intervene");
+            let fwd_path = format!(
+                "/api/v4/conversations/{}/intervene",
+                crate::routes::percent_encode_component(conv_id)
+            );
             let fwd_body = serde_json::to_vec(&json!({
                 "action": "steer",
                 "message": formatted,
@@ -1496,7 +1491,10 @@ pub(super) async fn handle_attention_act(
                 Ok(v) => v,
                 Err(msg) => return v4_bad_request(method, &msg, path, request_id),
             };
-            let fwd_path = format!("/api/v4/projects/decisions/{decision_id}/resolve");
+            let fwd_path = format!(
+                "/api/v4/projects/decisions/{}/resolve",
+                crate::routes::percent_encode_component(decision_id)
+            );
             let query = format!(
                 "path={}",
                 crate::routes::percent_encode_component(project_path)
@@ -1526,7 +1524,10 @@ pub(super) async fn handle_attention_act(
                 Ok(v) => v,
                 Err(msg) => return v4_bad_request(method, &msg, path, request_id),
             };
-            let fwd_path = format!("/api/v4/update/lifecycle-approvals/{approval_id}/decide");
+            let fwd_path = format!(
+                "/api/v4/update/lifecycle-approvals/{}/decide",
+                crate::routes::percent_encode_component(approval_id)
+            );
             let fwd_body = serde_json::to_vec(&json!({
                 "decision": if action == "approve" { "approve" } else { "deny" },
             }))
@@ -1558,10 +1559,11 @@ pub(super) async fn handle_attention_act(
                 Ok(v) => v,
                 Err(msg) => return v4_bad_request(method, &msg, path, request_id),
             };
+            let enc_item = crate::routes::percent_encode_component(item_id);
             let fwd_path = if action == "approve" {
-                format!("/api/v4/channels/outbox/{item_id}/approve")
+                format!("/api/v4/channels/outbox/{enc_item}/approve")
             } else {
-                format!("/api/v4/channels/outbox/{item_id}/discard")
+                format!("/api/v4/channels/outbox/{enc_item}/discard")
             };
             channels::handle(
                 routes,

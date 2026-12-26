@@ -1,6 +1,7 @@
 //! Pure-Rust Turn lifecycle, projection, batch state machine, and conversation
 //! domain engine (`tofu_turn_lifecycle`).
 
+pub mod board_patch;
 pub mod commitments;
 pub mod continuation;
 pub mod deliverables;

@@ -41,17 +41,20 @@ public enum TofuProbe {
 
     private static let okFalse = #""ok"\s*:\s*false"#
     private static let errorObject = #""error"\s*:\s*\{"#
-    private static let bootId = #""bootId"\s*:\s*""#
+    private static let problemUrn = #""type"\s*:\s*"urn:tofu:problem:"#
+    private static let bootId = #""bootId"\s*:\s*"[^"]+""#
 
-    /// Tofu's api_error envelope: `{"ok":false,"error":{…}}` (error is an
-    /// OBJECT). The gateway's `{"error":"Unauthorized"}` (STRING) does NOT
-    /// match — that asymmetry is the whole discrimination.
+    /// Tofu's own auth/error envelopes:
+    /// - legacy api_error: `{"ok":false,"error":{…}}` (error is an OBJECT);
+    /// - API v4 RFC 9457 Problem Details: `{"type":"urn:tofu:problem:…",…}`.
+    /// The gateway's `{"error":"Unauthorized"}` (STRING) does NOT match.
     public static func isTofuErrorEnvelope(_ body: String?) -> Bool {
         guard let body else { return false }
-        return Rx.matches(okFalse, in: body) && Rx.matches(errorObject, in: body)
+        return (Rx.matches(okFalse, in: body) && Rx.matches(errorObject, in: body)) ||
+            Rx.matches(problemUrn, in: body)
     }
 
-    /// The positive Tofu signal from /api/health: a bootId field.
+    /// The positive Tofu signal from /api/health: a non-empty bootId field.
     public static func hasBootId(_ body: String?) -> Bool {
         guard let body else { return false }
         return Rx.matches(bootId, in: body)
@@ -59,14 +62,19 @@ public enum TofuProbe {
 
     /// Classify an /api/health response. [status] 0 is the caller's sentinel
     /// for "no HTTP response at all" (transport failure).
-    public static func classify(status: Int, body: String?) -> Verdict {
+    public static func classify(status: Int, body: String?, contentType: String? = nil) -> Verdict {
         if status == 0 { return .unreachable }
         if isWakingStatus(status) { return .waking }
         if (500...599).contains(status) { return .unreachable }
         if status == 401 || status == 403 {
             return isTofuErrorEnvelope(body) ? .tofuAuth : .gateway
         }
-        if status == 200 { return hasBootId(body) ? .tofu : .notTofu }
+        if status == 200 {
+            if let ct = contentType?.lowercased(), ct.contains("text/html") {
+                return .notTofu
+            }
+            return hasBootId(body) ? .tofu : .notTofu
+        }
         return .notTofu
     }
 

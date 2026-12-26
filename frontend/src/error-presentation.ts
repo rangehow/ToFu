@@ -57,6 +57,9 @@ export const ERROR_KIND_LABELS: Readonly<Record<string, string>> = Object.freeze
   tool_call_rejected: 'Tool call blocked',
   user_switch: 'Switched by you',
   oauth_reauth: 'Sign-in expired',
+  external_runtime_unavailable: 'External runtime unavailable',
+  external_runtime_model_unavailable: 'Runtime model unavailable',
+  external_runtime_unsupported: 'Unsupported by runtime',
 });
 
 export const FALLBACK_DETAIL_MAX = 160;

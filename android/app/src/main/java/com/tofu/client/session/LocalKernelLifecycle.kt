@@ -84,9 +84,11 @@ class LocalKernelLifecycle(
         var schedule: Boolean? = null
         while (true) {
             val work = activity.runningWork(ready.endpoint)
-            // Unknown is not idle: the kernel keeps running on an unknown answer
-            // (`LocalKernelPolicy`), so it keeps the wakelock too.
-            setHasRunningWork(work != false)
+            // Hold the partial CPU wakelock ONLY on a measured busy reading (`work == true`).
+            // On transient `unknown`/HTTP errors (`work == null`), the kernel still stays
+            // running (`LocalKernelPolicy.keepRunning`), without draining battery via an
+            // indefinite wakelock.
+            setHasRunningWork(work == true)
             if (!inputs.keepRunning && work == false) {
                 if (schedule == null || previousWork != false) schedule = activity.enabledSchedule(ready.endpoint)
                 if (!LocalKernelPolicy.keepRunning(inputs.keepRunning, inputs.inFront, inputs.appVisible, work, schedule)) {
@@ -138,7 +140,10 @@ class HttpLocalKernelActivity(
             .header("Authorization", "Bearer ${secret()}")
             .get().build()
         http.newCall(request).execute().use { response ->
-            if (response.code == 200) read(response.body?.string().orEmpty()) else null
+            if (response.code == 200) {
+                val body = response.readBoundedBody(NATIVE_HTTP_RESPONSE_MAX_BYTES) ?: return null
+                read(body)
+            } else null
         }
     } catch (unknown: Exception) {
         null // unreachable, or no secret to present: the kernel cannot tell, so nothing is decided on it

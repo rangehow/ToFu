@@ -9,13 +9,13 @@ public final class URLSessionHTTPClient: HTTPClient, @unchecked Sendable {
     private let session: URLSession
     private let exchanges: HTTPExchangeDelegate
 
-    public init(timeoutSeconds: TimeInterval = 40) {
+    public init(timeoutSeconds: TimeInterval = 40, trustStore: SessionTrustStore? = nil) {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = timeoutSeconds
         config.timeoutIntervalForResource = timeoutSeconds
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
-        exchanges = HTTPExchangeDelegate()
+        exchanges = HTTPExchangeDelegate(trustStore: trustStore)
         session = URLSession(configuration: config, delegate: exchanges, delegateQueue: nil)
     }
 
@@ -25,6 +25,9 @@ public final class URLSessionHTTPClient: HTTPClient, @unchecked Sendable {
         guard let server = ServerUrl.parseNavigation(request.url), let url = server.components.url else { throw URLError(.badURL) }
         var wire = URLRequest(url: url)
         wire.httpMethod = request.method
+        if let timeout = request.timeoutSeconds {
+            wire.timeoutInterval = timeout
+        }
         for (name, value) in request.headers { wire.setValue(value, forHTTPHeaderField: name) }
         switch request.body {
         case .form(let pairs):

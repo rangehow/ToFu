@@ -70,17 +70,12 @@ struct Flight {
 
 impl Flights {
     pub(super) fn projection(&self) -> Option<Value> {
-        self.0
-            .lock()
-            .ok()?
-            .as_ref()
-            .map(|flight| flight.projection.clone())
+        let guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        guard.as_ref().map(|flight| flight.projection.clone())
     }
 
     fn update(&self, generation: &Arc<()>, projection: Value) -> bool {
-        let Ok(mut current) = self.0.lock() else {
-            return false;
-        };
+        let mut current = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let Some(flight) = current.as_mut().filter(|flight| {
             Arc::ptr_eq(&flight.generation, generation) && flight.projection["active"] == true
         }) else {
@@ -94,8 +89,11 @@ impl Flights {
     }
 
     pub(super) fn cancel(&self) {
-        if let Ok(mut current) = self.0.lock() {
-            current.take();
+        let mut current = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(mut flight) = current.take() {
+            if let Some(cancel) = flight.cancel.take() {
+                let _ = cancel.send(());
+            }
         }
     }
 }
@@ -113,11 +111,19 @@ pub(super) async fn start(routes: &NativeRoutes, owner: i64) -> StartResult {
     let flights = routes.oauth_device.clone();
     let (cancel, cancelled) = oneshot::channel();
     let generation = Arc::new(());
-    *flights.0.lock().map_err(|_| SUPERSEDED)? = Some(Flight {
-        generation: generation.clone(),
-        cancel: Some(cancel),
-        projection: public_projection("started", true, Value::Null, None),
-    });
+    let prev = {
+        let mut guard = flights.0.lock().unwrap_or_else(|p| p.into_inner());
+        guard.replace(Flight {
+            generation: generation.clone(),
+            cancel: Some(cancel),
+            projection: public_projection("started", true, Value::Null, None),
+        })
+    };
+    if let Some(mut prev_flight) = prev {
+        if let Some(prev_cancel) = prev_flight.cancel.take() {
+            let _ = prev_cancel.send(());
+        }
+    }
     let (ready, response) = oneshot::channel();
     let config = routes.config_dir();
     let mode = routes.auth_mode_provider.clone();

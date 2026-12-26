@@ -217,6 +217,23 @@ pub(super) fn is_frontend_path(rel: &str) -> bool {
         || rel == "tsconfig.json"
         || rel.starts_with("vite.config.")
         || rel.starts_with("contracts/")
+        || rel.starts_with("static/settings_panels/")
+        || rel == "static/styles.css"
+        || rel == "static/project-integration.css"
+        || (rel.starts_with("scripts/compose_frontend_") && rel.ends_with(".mjs"))
+        || matches!(
+            rel,
+            "scripts/build_frontend.mjs"
+                | "scripts/gen_i18n_contract.mjs"
+                | "scripts/frontend_vendor_assets.mjs"
+                | "scripts/compose_settings_panels.mjs"
+                | "scripts/vite_asset_manifest.mjs"
+                | "scripts/vite_asset_publication.mjs"
+                | "scripts/gen_system_note_presentation.mjs"
+                | "scripts/check_note_presentation_parity.mjs"
+                | "scripts/frontend_bundle_canary.mjs"
+                | "scripts/check_frontend_tdz.mjs"
+        )
 }
 
 pub(super) fn is_doc_or_integration_test_only(rel: &str) -> bool {

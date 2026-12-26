@@ -12,6 +12,8 @@
  */
 import type { InternalWakePresentation, LocalizeFn } from './lead-signal-classification';
 
+import { isScriptRelay } from './swarm-launch-summary';
+
 export interface WakeHighlight {
   readonly label: string;
   readonly value: string;
@@ -429,6 +431,13 @@ export function parseWakeEnvelopePresentation(
   localize: LocalizeFn,
 ): WakeEnvelopePresentation {
   const trimmed = markdown.trim();
+  if (isScriptRelay(trimmed)) {
+    return {
+      isStructuredEnvelope: true,
+      executivePreview: localize('conversation.machineBrief.label', 'System task brief'),
+      headline: '', highlights: [], summaryMarkdown: '', technicalMetadata: [], rawPayload: markdown,
+    };
+  }
   const structured = parseJsonEnvelope(trimmed, localize)
     ?? parseXmlEnvelope(trimmed, localize)
     ?? parseProtocolTextEnvelope(markdown, localize);

@@ -428,7 +428,8 @@ mod tests {
             2,
             &rich_result,
             "wave1",
-        );
+        )
+        .unwrap();
         client
             .command(
                 "swarm.session.terminate",
@@ -543,7 +544,8 @@ mod tests {
             1,
             &rich_result,
             "wave2",
-        );
+        )
+        .unwrap();
 
         let mgmt_ctx = StorageToolContext {
             client: &client,

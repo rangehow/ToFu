@@ -113,7 +113,8 @@ pub fn builtin_actions_op(_payload: &Value) -> RpcResult<Value> {
 
 // ── Definition Compilation (`definitions`) ────────────────────────────────
 
-fn collect_sources<'a>(value: &'a Value, out: &mut Vec<&'a Value>) -> RpcResult<()> {
+/// Collect condition sources and every reference that argument resolution can visit.
+pub fn collect_sources<'a>(value: &'a Value, out: &mut Vec<&'a Value>) -> RpcResult<()> {
     match value {
         Value::Object(map) => {
             if let Some(src) = map.get("$source") {
@@ -125,9 +126,10 @@ fn collect_sources<'a>(value: &'a Value, out: &mut Vec<&'a Value>) -> RpcResult<
                     ));
                 }
                 out.push(src);
-            } else if let (Some(src), Some(_)) = (map.get("source"), map.get("operator")) {
-                out.push(src);
             } else {
+                if let (Some(src), Some(_)) = (map.get("source"), map.get("operator")) {
+                    out.push(src);
+                }
                 for child in map.values() {
                     collect_sources(child, out)?;
                 }
@@ -139,6 +141,25 @@ fn collect_sources<'a>(value: &'a Value, out: &mut Vec<&'a Value>) -> RpcResult<
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Publication and compilation must validate the same literal fields even
+/// when a sibling argument is a reference to a previous step.
+pub fn validate_action_template(
+    contract_doc: &Value,
+    step_args: &Value,
+    key: &str,
+) -> RpcResult<()> {
+    let source_def = &definition_schema()["$defs"]["source"];
+    let ref_schema = reference_schema(&contract_doc["input"], source_def);
+    if let Err(v) = validate_schema(&ref_schema, &ref_schema, step_args) {
+        return Err(RpcError::automation_error(
+            "invalid_action_arguments",
+            v.message,
+            Some(format!("/steps/{key}/arguments")),
+        ));
     }
     Ok(())
 }
@@ -404,14 +425,7 @@ pub fn prepare_definition_op(payload: &Value) -> RpcResult<Value> {
         contracts.insert(action_id.to_owned(), contract_doc.clone());
 
         let step_args = step.get("arguments").unwrap_or(&Value::Null);
-        let ref_schema = reference_schema(&contract_doc["input"], source_def);
-        if let Err(v) = validate_schema(&ref_schema, &ref_schema, step_args) {
-            return Err(RpcError::automation_error(
-                "invalid_action_arguments",
-                v.message,
-                Some(format!("/steps/{key}/arguments")),
-            ));
-        }
+        validate_action_template(contract_doc, step_args, key)?;
         let mut arg_sources = Vec::new();
         collect_sources(step_args, &mut arg_sources)?;
         for src in arg_sources {

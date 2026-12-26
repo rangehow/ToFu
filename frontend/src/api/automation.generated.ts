@@ -100,6 +100,12 @@ export interface AutomationActionInputs {
   readonly [key: string]: AutomationJsonValue;
 };
 };
+  readonly "condition.evaluate": {
+  readonly "input": AutomationJsonValue;
+  readonly "condition": (boolean) | ({
+  readonly [key: string]: AutomationJsonValue;
+});
+};
   readonly "result.verify": {
   readonly "checks": ReadonlyArray<{
   readonly "kind": "project_check" | "artifact" | "mcp_contract";
@@ -159,6 +165,9 @@ export interface AutomationActionOutputs {
   readonly "matches": boolean;
   readonly "reason": string;
   readonly "evidenceRefs": ReadonlyArray<string>;
+};
+  readonly "condition.evaluate": {
+  readonly "passed": boolean;
 };
   readonly "result.verify": {
   readonly "passed": boolean;

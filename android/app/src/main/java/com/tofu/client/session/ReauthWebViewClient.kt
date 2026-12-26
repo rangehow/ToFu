@@ -79,23 +79,45 @@ class ReauthWebViewClient(
     private val diagnostics: DiagLog? = null,
 ) : WebViewClient() {
 
-    @Volatile private var interactiveAuth = profile.authType == AuthType.INTERACTIVE_SSO
-    @Volatile private var interactiveSessionVerified = false
-    private var interactivePasswordAttempted = false
+    /** Explicit interactive-auth state machine: avoids the one-way boolean trap after password resume. */
+    enum class AuthMode {
+        /** Normal headless / code-server password mode. */
+        HEADLESS,
+        /** Browser-owned interactive SSO / IdP sign-in in progress; awaits verification. */
+        INTERACTIVE_PENDING,
+        /** Interactive SSO session verified against the server; reauth and external links are re-armed. */
+        INTERACTIVE_VERIFIED,
+    }
+
+    @Volatile private var authMode: AuthMode =
+        if (profile.authType == AuthType.INTERACTIVE_SSO) AuthMode.INTERACTIVE_PENDING else AuthMode.HEADLESS
+    @Volatile private var interactivePasswordAttempted = false
 
     fun beginInteractiveAuth() {
-        interactiveAuth = true
-        interactiveSessionVerified = false
+        authMode = AuthMode.INTERACTIVE_PENDING
         interactivePasswordAttempted = false
         reauthInFlight = false
     }
 
-    fun isInteractiveAuth(): Boolean = interactiveAuth
-    fun needsInteractiveVerification(): Boolean = interactiveAuth && !interactiveSessionVerified
-    fun noteVerifiedInteractiveSession() { interactiveSessionVerified = true }
+    /** Return to headless mode once [SessionManager.resumePasswordSignIn] succeeds. */
+    fun endInteractiveAuth() {
+        authMode = AuthMode.HEADLESS
+        interactivePasswordAttempted = false
+        reauthInFlight = false
+        consecutiveReauthFailures = 0
+    }
+
+    fun authMode(): AuthMode = authMode
+    fun isInteractiveAuth(): Boolean = authMode != AuthMode.HEADLESS
+    fun needsInteractiveVerification(): Boolean = authMode == AuthMode.INTERACTIVE_PENDING
+    fun noteVerifiedInteractiveSession() {
+        if (authMode == AuthMode.INTERACTIVE_PENDING) {
+            authMode = AuthMode.INTERACTIVE_VERIFIED
+        }
+    }
 
     fun claimPasswordContinuation(url: String): Boolean {
-        if (!interactiveAuth || interactivePasswordAttempted || !looksLikeLogin(url)) return false
+        if (authMode != AuthMode.INTERACTIVE_PENDING || interactivePasswordAttempted || !looksLikeLogin(url)) return false
         interactivePasswordAttempted = true
         return true
     }
@@ -104,7 +126,7 @@ class ReauthWebViewClient(
     @Volatile private var consecutiveReauthFailures = 0
 
     override fun onPageFinished(view: WebView, url: String) {
-        diagnostics?.record("I", "WebNavigation", "finished interactive=$interactiveAuth page=${ClientReport.safeUrl(url)}")
+        diagnostics?.record("I", "WebNavigation", "finished mode=$authMode page=${ClientReport.safeUrl(url)}")
         onPageDone?.invoke(view, url)
     }
 
@@ -117,15 +139,19 @@ class ReauthWebViewClient(
         if (!request.isForMainFrame) return
         if (errorResponse.statusCode == 401) {
             // Same reasoning as shouldOverrideUrlLoading: a headless re-login
-            // cannot resolve an SSO gate, so triggering here would just latch
-            // reauthInFlight and log noise while the user signs in.
-            if (interactiveAuth) {
-                requestReauth(view, "401 on previously verified gateway session")
-                return
+            // cannot resolve an SSO gate while interactive sign-in is pending.
+            when (authMode) {
+                AuthMode.INTERACTIVE_PENDING -> return
+                AuthMode.INTERACTIVE_VERIFIED -> {
+                    requestReauth(view, "401 on previously verified gateway session")
+                    return
+                }
+                AuthMode.HEADLESS -> {
+                    if (profile.authType == AuthType.NONE) return
+                    trigger(view, "401 on main frame")
+                    return
+                }
             }
-            if (profile.authType == AuthType.NONE) return
-            trigger(view, "401 on main frame")
-            return
         }
         if (errorResponse.statusCode >= 500) {
             onMainFrameFailure?.invoke(describeHttpFailure(errorResponse.statusCode))
@@ -197,11 +223,21 @@ class ReauthWebViewClient(
     ): Boolean {
         val uri = request.url
         val url = uri.toString()
-        if (request.isForMainFrame) diagnostics?.record("I", "WebNavigation", "navigate gesture=${request.hasGesture()} interactive=$interactiveAuth url=${ClientReport.safeUrl(url)}")
+        if (request.isForMainFrame) diagnostics?.record("I", "WebNavigation", "navigate gesture=${request.hasGesture()} mode=$authMode url=${ClientReport.safeUrl(url)}")
         if (!LocalKernelCookie.webViewMayLoad(profile, url)) {
             // A tapped link opens in the real browser, which holds no credential; nothing else loads.
             if (request.isForMainFrame && request.hasGesture()) onExternalUrl?.invoke(uri)
-            else diagnostics?.record("W", "WebNavigation", "blocked a load of the local kernel's host: ${ClientReport.safeUrl(url)}")
+            else diagnostics?.record("W", "WebNavigation", "blocked a load of a reserved loopback host: ${ClientReport.safeUrl(url)}")
+            return true
+        }
+        val scheme = uri.scheme?.lowercase()
+        if (scheme in INTERNAL_BROWSER_SCHEMES) {
+            // Internal browser schemes (about:blank, blob:, data:) stay inside the WebView.
+            return false
+        }
+        if (scheme != null && scheme != "http" && scheme != "https") {
+            // mailto:/tel:/intent: only open externally on main-frame user gesture.
+            if (request.isForMainFrame && request.hasGesture()) onExternalUrl?.invoke(uri)
             return true
         }
         if (request.isForMainFrame && isExternalOrigin(uri) && !request.hasGesture()) {
@@ -214,30 +250,23 @@ class ReauthWebViewClient(
             beginInteractiveAuth()
         }
         if (request.isForMainFrame && looksLikeLogin(url) && profile.authType != AuthType.NONE) {
-            // INTERACTIVE_SSO must NOT be intercepted. Its sign-in IS a sequence
-            // of main-frame navigations through login pages, and a headless
-            // re-login can never satisfy it (login() returns
-            // NeedsInteractiveSso, so onReauth's `is Success` reload never
-            // fires). Swallowing them leaves the WebView frozen on a blank
-            // surface — the user is handed into the WebView and still cannot
-            // sign in. Let the engine navigate; the user completes the flow.
-            if (interactiveAuth) return false
+            // INTERACTIVE_PENDING must NOT be intercepted: sign-in IS a sequence
+            // of main-frame navigations through login pages.
+            if (authMode == AuthMode.INTERACTIVE_PENDING) return false
+            if (authMode == AuthMode.INTERACTIVE_VERIFIED) {
+                authMode = AuthMode.INTERACTIVE_PENDING
+                interactivePasswordAttempted = false
+                return false
+            }
             trigger(view, "gateway login redirect")
             return true   // swallow the navigation; re-auth will reload
-        }
-        val scheme = uri.scheme?.lowercase()
-        if (scheme != null && scheme != "http" && scheme != "https") {
-            // mailto:/tel:/intent: can only be handled by another app; loading
-            // them in the WebView is a dead link with an error toast.
-            onExternalUrl?.invoke(uri)
-            return true
         }
         // A user-tapped link that leaves the server's own host belongs in the
         // real browser: the shell has no chrome (no address bar, no way back),
         // so loading it in place strands the user. Redirects (no gesture) and
-        // INTERACTIVE_SSO IdP hops stay in place.
+        // active INTERACTIVE_PENDING IdP hops stay in place.
         if (request.isForMainFrame && request.hasGesture()
-            && !interactiveAuth
+            && authMode != AuthMode.INTERACTIVE_PENDING
             && isExternalOrigin(uri)
         ) {
             onExternalUrl?.invoke(uri)
@@ -325,10 +354,15 @@ class ReauthWebViewClient(
      * in-WebView trigger; the JS side rate-limits bursts.
      */
     fun requestReauth(view: WebView, reason: String) {
-        if (profile.authType == AuthType.NONE && !interactiveAuth) return
-        if (interactiveAuth) {
-            if (!interactiveSessionVerified) return
-            interactiveSessionVerified = false
+        when (authMode) {
+            AuthMode.HEADLESS -> {
+                if (profile.authType == AuthType.NONE) return
+            }
+            AuthMode.INTERACTIVE_PENDING -> return
+            AuthMode.INTERACTIVE_VERIFIED -> {
+                authMode = AuthMode.INTERACTIVE_PENDING
+                interactivePasswordAttempted = false
+            }
         }
         trigger(view, "page-requested re-auth: $reason")
     }
@@ -338,15 +372,18 @@ class ReauthWebViewClient(
      * Only then is the trigger re-armed. Called from the host after
      * [SessionManager.login] resolves and any reload is issued.
      *
-     * [succeeded] feeds the consecutive-failure cap: an expired password (or
-     * a dead gateway) would otherwise retry forever behind the latch, burning
-     * the tunnel and, on some gates, marching toward account lockout. After
-     * [MAX_CONSECUTIVE_REAUTH_FAILURES] the host is told to give up.
+     * [succeeded] feeds the consecutive-failure cap; [fatal] exhausts
+     * immediately (e.g., definitive wrong password) instead of burning retries.
      */
-    fun reauthSettled(succeeded: Boolean) {
+    fun reauthSettled(succeeded: Boolean, fatal: Boolean = false) {
         reauthInFlight = false
         if (succeeded) {
             consecutiveReauthFailures = 0
+            return
+        }
+        if (fatal) {
+            consecutiveReauthFailures = 0
+            onReauthExhausted?.invoke()
             return
         }
         consecutiveReauthFailures += 1
@@ -364,5 +401,6 @@ class ReauthWebViewClient(
     private companion object {
         const val TAG = "ReauthWebViewClient"
         const val MAX_CONSECUTIVE_REAUTH_FAILURES = 3
+        val INTERNAL_BROWSER_SCHEMES = setOf("about", "blob", "data")
     }
 }

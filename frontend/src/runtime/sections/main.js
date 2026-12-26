@@ -1404,7 +1404,7 @@ function _resetToolsToDefaults() {
 /** WebView layout ownership is native; retained boot keeps only its ordered seam. */
 function _installViewportHeightGuard() {
   retainedCompositionLifecycle.add(installViewportHeightGuard(window, document, {
-    isMobileViewport,
+    isMobileViewport: () => (typeof isDrawerViewport === 'function' ? isDrawerViewport() : isMobileViewport()),
     maintainConversationFollow: () => scrollToBottom(),
   }));
 }

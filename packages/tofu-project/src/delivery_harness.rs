@@ -37,12 +37,15 @@ use tofu_contracts::generated_delivery_manifest::{
     ResolverPacketV1, SCHEMA_VERSION, SELF_REBUILD_ENV_SENTINEL, STATE_FILENAME,
 };
 
+use crate::candidate_worktree::{
+    build_candidate_command_env, run_shell_command, CandidateCommandEnv, CandidateWorktree,
+    ShellOutput,
+};
 use crate::delivery_manifest::load_manifest;
 use crate::error::{ProjectError, ProjectResult};
 use crate::git_landing_engine::{
     bl_common_dir, bl_is_ancestor, cl_git, cl_rev, publication,
     queue::{LandingQueue, QueueLease},
-    TempDirGuard,
 };
 use crate::git_lanes_engine::{
     git_output_with_input_bounded_opts, BoundedSubprocessOptions,
@@ -182,74 +185,6 @@ impl Drop for StateLease {
     fn drop(&mut self) {
         let _ = FileExt::unlock(&self.0);
     }
-}
-
-/// RAII temporary detached candidate worktree removed cleanly on drop.
-struct CandidateWorktree<'a> {
-    checkout: &'a Path,
-    env: &'a HashMap<String, String>,
-    _guard: TempDirGuard,
-    repo_dir: PathBuf,
-}
-
-impl<'a> CandidateWorktree<'a> {
-    fn create(
-        checkout: &'a Path,
-        source_tip: &str,
-        env: &'a HashMap<String, String>,
-    ) -> ProjectResult<Self> {
-        let guard = TempDirGuard::new("tofu-delivery-cand-")?;
-        let repo_dir = guard.path().join("repo");
-        let repo_str = repo_dir.to_string_lossy().into_owned();
-        cl_git(
-            checkout,
-            &[
-                "worktree", "add", "--quiet", "--detach", "--", &repo_str, source_tip,
-            ],
-            env,
-            &[],
-            None,
-            true,
-        )?;
-        Ok(Self {
-            checkout,
-            env,
-            _guard: guard,
-            repo_dir,
-        })
-    }
-
-    fn path(&self) -> &Path {
-        &self.repo_dir
-    }
-}
-
-impl Drop for CandidateWorktree<'_> {
-    fn drop(&mut self) {
-        let repo_str = self.repo_dir.to_string_lossy().into_owned();
-        let _ = cl_git(
-            self.checkout,
-            &["worktree", "remove", "--force", "--", &repo_str],
-            self.env,
-            &[],
-            None,
-            false,
-        );
-        let _ = cl_git(
-            self.checkout,
-            &["worktree", "prune"],
-            self.env,
-            &[],
-            None,
-            false,
-        );
-    }
-}
-
-struct ShellOutput {
-    exit_code: i32,
-    stdout: String,
-    stderr: String,
 }
 
 #[derive(Default)]
@@ -973,6 +908,7 @@ impl DeliveryHarness {
             target_ref,
             branch,
             &candidate_tip,
+            &target_head,
             &self.env,
         )?;
         match pub_result["status"].as_str() {
@@ -1831,14 +1767,20 @@ impl DeliveryHarness {
         source_tip: &str,
         target_head: &str,
     ) -> HashMap<String, String> {
-        let mut env = self.base_command_env(target_head);
-        env.insert(
-            "TOFU_DELIVERY_CANDIDATE".into(),
-            cand_path.to_string_lossy().into_owned(),
-        );
-        env.insert("TOFU_DELIVERY_BRANCH".into(), branch.to_owned());
-        env.insert("TOFU_DELIVERY_SOURCE_TIP".into(), source_tip.to_owned());
-        env
+        build_candidate_command_env(
+            &self.env,
+            &CandidateCommandEnv {
+                checkout: &self.checkout,
+                land_branch: &self.manifest.land_branch,
+                target_head,
+                candidate_dir: cand_path,
+                branch,
+                source_tip,
+                candidate_head: None,
+                manifest_path: Some(&self.manifest_path),
+                probes: Some(&self.manifest.probes),
+            },
+        )
     }
 }
 
@@ -1847,46 +1789,6 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-
-fn run_shell_command(
-    cwd: &Path,
-    command: &str,
-    env: &HashMap<String, String>,
-    stdin_bytes: Option<&[u8]>,
-) -> ProjectResult<ShellOutput> {
-    let mut cmd = Command::new("sh");
-    cmd.arg("-c").arg(command);
-    cmd.current_dir(cwd);
-    cmd.env_clear();
-    for (k, v) in env {
-        // Strip inherited GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE so nested
-        // commands inside temporary candidate worktrees operate on `cwd`.
-        let up = k.to_ascii_uppercase();
-        if matches!(
-            up.as_str(),
-            "GIT_DIR" | "GIT_WORK_TREE" | "GIT_INDEX_FILE" | "GIT_COMMON_DIR"
-        ) {
-            continue;
-        }
-        cmd.env(k, v);
-    }
-    let output = git_output_with_input_bounded_opts(
-        &mut cmd,
-        stdin_bytes,
-        BoundedSubprocessOptions {
-            timeout: Duration::MAX,
-            max_output_bytes: METADATA_SUBPROCESS_MAX_OUTPUT_BYTES,
-            fail_on_stdout_truncate: false,
-            discard_stdout: false,
-        },
-    )
-    .map_err(|err| ProjectError::os(format!("failed to run command {command:?}: {err}")))?;
-    Ok(ShellOutput {
-        exit_code: output.status.code().unwrap_or(1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    })
 }
 
 /// Extract a JSON object from stdout (full document first, then last non-empty

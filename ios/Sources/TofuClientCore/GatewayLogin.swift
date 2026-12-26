@@ -9,6 +9,7 @@ struct GatewayLogin: Sendable {
         case interactive
         case warming(Int)
         case rateLimited
+        case stale
     }
     enum Submission {
         case accepted
@@ -16,16 +17,27 @@ struct GatewayLogin: Sendable {
         case interactive
         case warming(Int)
         case rateLimited
+        case stale
     }
     let transport: GatewayHTTP
     private static let redirects: Set<Int> = [301, 302, 303, 307, 308]
     private static let maximumRedirects = 8
 
-    func discover(_ server: ServerUrl) async throws -> Discovery {
+    func discover(
+        _ server: ServerUrl,
+        enforceCurrencyWithoutCookies: Bool = false,
+        isCurrent: @escaping @Sendable () async -> Bool = { true }
+    ) async throws -> Discovery {
         var target = server.components.url!
         for hop in 0...Self.maximumRedirects {
             let response = try await transport.send(target.absoluteString)
-            _ = try await transport.receiveCookies(response, url: target)
+            let hasCookies = !response.headerValues("set-cookie").isEmpty
+            if enforceCurrencyWithoutCookies || hasCookies {
+                guard await isCurrent() else { return .stale }
+            }
+            if hasCookies {
+                _ = try await transport.receiveCookies(response, url: target)
+            }
             if LoginRetryPolicy.isWarmingStatus(response.status) { return .warming(response.status) }
             if response.status == 429 { return .rateLimited }
             if Self.redirects.contains(response.status) {
@@ -42,9 +54,15 @@ struct GatewayLogin: Sendable {
         return .interactive
     }
 
-    func submit(_ form: LoginForm.PasswordForm, secret: String, server: ServerUrl) async throws -> Submission {
+    func submit(
+        _ form: LoginForm.PasswordForm,
+        secret: String,
+        server: ServerUrl,
+        isCurrent: @escaping @Sendable () async -> Bool = { true }
+    ) async throws -> Submission {
         let fields = form.fields.sorted { $0.key < $1.key }.map { ($0.key, $0.value) } + [("password", secret)]
         let response = try await transport.send(form.target.absoluteString, method: "POST", body: .form(fields))
+        guard await isCurrent() else { return .stale }
         if LoginRetryPolicy.isWarmingStatus(response.status) { return .warming(response.status) }
         if response.status == 429 { return .rateLimited }
         let issued = try await transport.receiveCookies(response, url: form.target)

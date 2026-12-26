@@ -5,6 +5,7 @@ import com.tofu.client.session.KernelState
 import org.apache.sshd.client.SshClient
 import org.apache.sshd.client.channel.ChannelDirectTcpip
 import org.apache.sshd.client.config.hosts.HostConfigEntryResolver
+import org.apache.sshd.client.future.ConnectFuture
 import org.apache.sshd.client.keyverifier.ServerKeyVerifier
 import org.apache.sshd.client.session.ClientSession
 import org.apache.sshd.common.config.keys.KeyUtils
@@ -23,6 +24,7 @@ import java.security.KeyPair
 import java.security.PublicKey
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.locks.ReentrantLock
 
 /** OpenSSH's host-key fingerprint, `SHA256:` + unpadded base64, as `ssh-keygen -lf` prints it. */
 fun sshFingerprint(key: PublicKey): String = KeyUtils.getFingerPrint(BuiltinDigests.sha256, key)
@@ -60,10 +62,13 @@ internal class SshTunnel(
     /** The account password from the vault, or null for key-only sign-in. Read at every connect. */
     @Volatile var password: String? = null
 
-    private val lock = Any()
+    private val lock = ReentrantLock()
     @Volatile private var session: ClientSession? = null
     @Volatile private var listener: ServerSocket? = null
     @Volatile private var closed = false
+    @Volatile private var inFlightConnect: ConnectFuture? = null
+    @Volatile private var inFlightSession: ClientSession? = null
+    @Volatile private var inFlightProbe: ChannelDirectTcpip? = null
 
     /** Set by the host-key check of the connect in progress when it refuses the key. */
     @Volatile private var hostKeyRefusal: SshFailure? = null
@@ -81,10 +86,30 @@ internal class SshTunnel(
     /** The forward's port once the tunnel has been up; null before. */
     val port: Int? get() = listener?.localPort
 
+    /**
+     * Abort any in-flight TCP connect / SSH auth / forwarding probe WITHOUT
+     * blocking on [lock], so cancelling a coroutine wakes up immediately.
+     */
+    fun cancelConnect() {
+        runCatching { inFlightConnect?.cancel() }
+        runCatching { inFlightProbe?.close(true) }
+        runCatching { inFlightSession?.close(true) }
+    }
+
     /** Connect if no session is up, then return the forward's port. Blocking; throws [SshFailure]. */
-    fun open(): Int = synchronized(lock) {
-        liveSession()
-        (listener?.takeUnless { it.isClosed } ?: bind()).localPort
+    fun open(): Int {
+        try {
+            lock.lockInterruptibly()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw SshFailure(CANCELLED)
+        }
+        return try {
+            liveSession()
+            (listener?.takeUnless { it.isClosed } ?: bind()).localPort
+        } finally {
+            lock.unlock()
+        }
     }
 
     /** The device's network changed, so the session's socket is dead: replace the session now. */
@@ -92,10 +117,13 @@ internal class SshTunnel(
         if (listener == null || closed) return
         try {
             workers.execute {
-                synchronized(lock) {
+                lock.lock()
+                try {
                     session?.close(true)
                     session = null
                     try { liveSession() } catch (_: SshFailure) { /* published; the next connection retries */ }
+                } finally {
+                    lock.unlock()
                 }
             }
         } catch (_: RejectedExecutionException) {
@@ -105,7 +133,10 @@ internal class SshTunnel(
 
     override fun close() {
         closed = true
-        listener?.close()
+        cancelConnect()
+        runCatching { listener?.close() }
+        runCatching { session?.close(true) }
+        session = null
         client.stop()
         workers.shutdownNow()
     }
@@ -146,24 +177,35 @@ internal class SshTunnel(
     }
 
     private fun connect(): ClientSession {
+        if (closed || Thread.currentThread().isInterrupted) throw SshFailure(CANCELLED)
         val key = try {
             identity()
         } catch (error: Exception) {
             throw SshFailure("This phone's SSH key could not be read: ${describe(error)}")
         }
         hostKeyRefusal = null
-        val fresh = try {
-            client.connect(endpoint.user, endpoint.host, endpoint.port).verify().session
+        val connectFuture = try {
+            client.connect(endpoint.user, endpoint.host, endpoint.port)
         } catch (error: IOException) {
             throw hostKeyRefusal ?: SshFailure("Cannot reach ${place()}: ${describe(error)}")
         }
+        inFlightConnect = connectFuture
+        val fresh = try {
+            connectFuture.verify(CONNECT_TIMEOUT_MS).session
+        } catch (error: IOException) {
+            throw hostKeyRefusal ?: SshFailure("Cannot reach ${place()}: ${describe(error)}")
+        } finally {
+            inFlightConnect = null
+        }
+        inFlightSession = fresh
         try {
             fresh.addPublicKeyIdentity(key)
             password?.takeIf { it.isNotEmpty() }?.let(fresh::addPasswordIdentity)
-            fresh.auth().verify()
+            fresh.auth().verify(AUTH_TIMEOUT_MS)
         } catch (error: IOException) {
             val stillOpen = fresh.isOpen
             fresh.close(true)
+            inFlightSession = null
             throw hostKeyRefusal ?: if (stillOpen) {
                 SshFailure(
                     "${endpoint.user}@${place()} refused this phone's SSH sign-in. Add this phone's public key " +
@@ -178,6 +220,8 @@ internal class SshTunnel(
         } catch (failure: SshFailure) {
             fresh.close(true)
             throw failure
+        } finally {
+            inFlightSession = null
         }
         return fresh
     }
@@ -189,14 +233,16 @@ internal class SshTunnel(
      */
     private fun probe(session: ClientSession) {
         val channel = session.createDirectTcpipChannel(SshdSocketAddress(forwardHost, 0), remote)
+        inFlightProbe = channel
         try {
-            channel.open().verify()
+            channel.open().verify(OPEN_TIMEOUT_MS)
         } catch (error: IOException) {
             throw SshFailure(
                 "${place()} signed this phone in but could not open $REMOTE_HOST:${endpoint.remotePort} " +
                     "(${describe(error)}). Check that Tofu is running there and that sshd allows TCP forwarding.",
             )
         } finally {
+            inFlightProbe = null
             channel.close(true)
         }
     }
@@ -236,9 +282,10 @@ internal class SshTunnel(
     /** Carry one WebView connection over its own channel; either side closing ends both. */
     private fun forward(socket: Socket): Unit = socket.use {
         val channel = try {
-            val live = synchronized(lock) { liveSession() }
+            lock.lock()
+            val live = try { liveSession() } finally { lock.unlock() }
             live.createDirectTcpipChannel(SshdSocketAddress(socket.inetAddress.hostAddress, socket.port), remote)
-                .also { it.open().verify() }
+                .also { it.open().verify(OPEN_TIMEOUT_MS) }
         } catch (_: IOException) {
             // Closing the socket fails this one request; a failed connect is already published.
             return
@@ -275,6 +322,10 @@ internal class SshTunnel(
         /** Where the remote Tofu listens, on the SSH host's own loopback. */
         const val REMOTE_HOST = "127.0.0.1"
         const val CLOSED = "The SSH tunnel was stopped."
+        const val CANCELLED = "SSH connection cancelled."
+        const val CONNECT_TIMEOUT_MS = 15_000L
+        const val AUTH_TIMEOUT_MS = 15_000L
+        const val OPEN_TIMEOUT_MS = 10_000L
 
         fun describe(error: Throwable): String = error.message ?: error.javaClass.simpleName
 

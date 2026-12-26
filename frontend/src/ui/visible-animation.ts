@@ -8,6 +8,8 @@
  * Dependencies: none. No ambient globals assumed outside the passed Document.
  */
 
+import { isDocumentEffectivelyHidden } from '../core/native-bridge';
+
 interface ObservedEntry {
   readonly element: HTMLElement | SVGElement;
   intersecting: boolean;
@@ -26,7 +28,7 @@ const controllers = new WeakMap<Document, DocumentAnimationController>();
 function updateEntry(entry: ObservedEntry, doc: Document, reducedMotion: MediaQueryList | null): void {
   const running =
     entry.intersecting
-    && doc.visibilityState === 'visible'
+    && !isDocumentEffectivelyHidden(doc)
     && !reducedMotion?.matches;
   entry.element.style.setProperty('--tofu-anim-state', running ? 'running' : 'paused');
   entry.element.style.setProperty('--tofu-anim-will-change', running ? 'transform' : 'auto');
@@ -61,9 +63,15 @@ function getOrCreateController(doc: Document): DocumentAnimationController | nul
     for (const record of records) {
       const entry = entries.get(record.target);
       if (!entry) continue;
+      if (!record.target.isConnected) {
+        observer.unobserve(record.target);
+        entries.delete(record.target);
+        continue;
+      }
       entry.intersecting = record.isIntersecting;
       updateEntry(entry, doc, reducedMotion);
     }
+    if (entries.size === 0) teardownController(doc, controller);
   });
 
   const controller: DocumentAnimationController = {
@@ -142,7 +150,7 @@ export function installPageVisibilityAnimationGuard(doc: Document): () => void {
   const sync = (): void => {
     const root = doc.documentElement;
     if (!root) return;
-    if (doc.visibilityState === 'visible') {
+    if (!isDocumentEffectivelyHidden(doc)) {
       delete root.dataset.pageHidden;
     } else {
       root.dataset.pageHidden = 'true';

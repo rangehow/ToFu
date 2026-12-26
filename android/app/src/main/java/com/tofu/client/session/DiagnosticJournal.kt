@@ -14,7 +14,7 @@ import java.util.concurrent.TimeUnit
 class DiagnosticJournal(
     private val directory: File,
     private val capacity: Int = DiagLog.DEFAULT_CAPACITY,
-    private val segmentBytes: Int = 256 * 1024,
+    private val segmentBytes: Int = DEFAULT_SEGMENT_BYTES,
 ) : AutoCloseable {
     private val lock = Any()
     private val pending = ArrayDeque<DiagEvent>()
@@ -67,7 +67,7 @@ class DiagnosticJournal(
                 try {
                     for (event in batch) {
                         val bytes = encode(event).toByteArray(Charsets.UTF_8)
-                        if (current.length() + bytes.size > segmentBytes) {
+                        if (current.exists() && current.length() + bytes.size > segmentBytes) {
                             stream?.close(); stream = null
                             java.nio.file.Files.move(current.toPath(), previous.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
                         }
@@ -91,7 +91,21 @@ class DiagnosticJournal(
 
     override fun close() {
         synchronized(lock) { closed = true; writer.shutdown() }
-        check(writer.awaitTermination(5, TimeUnit.SECONDS)) { "Diagnostic writer did not settle" }
+        try {
+            if (!writer.awaitTermination(5, TimeUnit.SECONDS)) {
+                failure = "Diagnostic writer did not settle"
+                writer.shutdownNow()
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            failure = "Diagnostic writer interrupted during close"
+            writer.shutdownNow()
+        }
+    }
+
+    companion object {
+        /** Fixed hardware-independent evict-only segment retention bound (Principle 3). */
+        const val DEFAULT_SEGMENT_BYTES = 256 * 1024
     }
 
     private fun encode(e: DiagEvent): String {

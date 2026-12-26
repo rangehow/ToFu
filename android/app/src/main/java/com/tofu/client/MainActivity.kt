@@ -99,18 +99,24 @@ class MainActivity : ComponentActivity() {
                         appContext, ProfileDatabase::class.java, "tofu-profiles.db",
                     ).addMigrations(*ProfileDatabase.ALL_MIGRATIONS).build()
                     var sessionOwner: SessionManager? = null
+                    var supervisorOwner: SupervisorClient? = null
                     var updateOwner: UpdateProbe? = null
                     fun releaseGraph() {
                         try { updateOwner?.close() }
-                        finally { try { sessionOwner?.close() } finally { database.close() } }
+                        finally {
+                            try { supervisorOwner?.close() }
+                            finally { try { sessionOwner?.close() } finally { database.close() } }
+                        }
                     }
                     try {
-                        val secrets = SecretStore(appContext)
+                        val secrets = SecretStore(appContext, diagnostics)
                         val dao = database.profileDao()
                         val session = SessionManager(dao, secrets, appVersionCode = BuildConfig.VERSION_CODE, diagnostics = diagnostics)
                         sessionOwner = session
+                        val supervisor = SupervisorClient(diagnostics = diagnostics)
+                        supervisorOwner = supervisor
                         val kernels = KernelControllers(
-                            remoteUrl = UrlKernelController(SupervisorClient(diagnostics = diagnostics), login = session::login),
+                            remoteUrl = UrlKernelController(supervisor, login = session::login),
                             local = com.tofu.client.session.localKernelController(appContext, diagnostics),
                             ssh = com.tofu.client.ssh.SshKernelController.forApp(appContext, dao, secrets),
                         )
@@ -119,6 +125,7 @@ class MainActivity : ComponentActivity() {
                         val controller = SessionController(dao, secrets, session, kernels, report = { diagnostics.record("I", "Profiles", it) })
                         return ProfilesViewModel(
                             dao, secrets, controller, kernels, session = session,
+                            supervisorClient = supervisor,
                             updateChecker = UpdateChecker(BuildConfig.VERSION_NAME, probe::advertisedCancellable),
                             diagnostics = diagnostics, release = ::releaseGraph,
                         ) as T
@@ -135,7 +142,19 @@ class MainActivity : ComponentActivity() {
             if (savedInstanceState == null) handleDeepLink(intent)
         } catch (error: Exception) {
             diag.exception("Startup", error)
-            setContent { TofuTheme { StartupFailureScreen(diag) } }
+            setContent {
+                TofuTheme {
+                    StartupFailureScreen(
+                        log = diag,
+                        onResetVault = {
+                            lifecycleScope.launch {
+                                SecretStore(applicationContext, diag).resetVault()
+                                recreate()
+                            }
+                        },
+                    )
+                }
+            }
             return
         }
 
@@ -148,6 +167,7 @@ class MainActivity : ComponentActivity() {
                     val kernelList by vm.kernelList.collectAsState()
                     val activeKernel by vm.activeKernel.collectAsState()
                     val status by vm.status.collectAsState()
+                    val vaultState by vm.vaultState.collectAsState()
                     val update by vm.update.collectAsState()
                     val prefill by vm.addPrefill.collectAsState()
                     val pendingPrefill by vm.pendingPrefill.collectAsState()
@@ -184,6 +204,8 @@ class MainActivity : ComponentActivity() {
                     val onDelete = remember { vm::deleteProfile }
                     val onAdd = remember { { vm.startAdd() } }
                     val onAddSsh = remember { vm::startAddSsh }
+                    val onStopKernel = remember { vm::stopKernel }
+                    val onResetVault = remember { vm::resetPasswordVault }
                     val kernelState = remember { vm::kernelState }
 
                     when (val s = screen) {
@@ -213,6 +235,10 @@ class MainActivity : ComponentActivity() {
                                 update = update,
                                 onUpdate = { openUrl(context, it) },
                                 onCheckUpdate = vm::checkForUpdate,
+                                supervisorClient = vm.supervisorClient,
+                                vaultState = vaultState,
+                                onResetVault = onResetVault,
+                                onStopKernel = onStopKernel,
                             )
                         }
                         is Screen.AddEdit -> key(s.formId) {
@@ -257,13 +283,15 @@ class MainActivity : ComponentActivity() {
                                 kernelState = kernelState,
                             )
                         }
-                        is Screen.Web -> WebScreen(
-                            profile = s.profile,
-                            session = session,
-                            diag = diag,
-                            scope = lifecycleScope,
-                            onBack = vm::backToList,
-                        )
+                        is Screen.Web -> key(s.profile.id, s.profile.baseUrl, s.profile.authType) {
+                            WebScreen(
+                                profile = s.profile,
+                                session = session,
+                                diag = diag,
+                                scope = lifecycleScope,
+                                onBack = vm::backToList,
+                            )
+                        }
                     }
                     // A remote connect link cannot silently displace an SSH
                     // form or the live kernel. Keep it as metadata until the
@@ -294,9 +322,17 @@ class MainActivity : ComponentActivity() {
         vm.checkForUpdate()
         val manager = getSystemService(ConnectivityManager::class.java) ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
+            private var initialized = false
             private var validated = false
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
                 val available = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (!initialized) {
+                    // Ignore the immediate initial callback emitted upon registration
+                    // so every foreground resume does not fire a spurious onNetworkRestored().
+                    initialized = true
+                    validated = available
+                    return
+                }
                 val owner = this
                 if (available && !validated) lifecycleScope.launch {
                     if (networkCallback === owner && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
@@ -304,7 +340,10 @@ class MainActivity : ComponentActivity() {
                 }
                 validated = available
             }
-            override fun onLost(network: Network) { validated = false }
+            override fun onLost(network: Network) {
+                initialized = true
+                validated = false
+            }
         }
         try { manager.registerDefaultNetworkCallback(callback); networkCallback = callback }
         catch (error: Exception) { diag.record("W", "UpdateNetwork", "observer unavailable: ${error.javaClass.simpleName}") }

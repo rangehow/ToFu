@@ -363,4 +363,39 @@ describe('replacing tail-window snapshot keeps loaded history', () => {
     expect(next.laneOrder.main).toEqual(['live']);
     expect(next.historyByLane.main).toEqual({nextBeforeOrdinal: null, hasMore: false, totalTurns: 1});
   });
+
+  it('preserves terminal turnState.status on projection_updated frames', () => {
+    const base = reduceTurnState(createTurnState('c1'), {
+      type: 'snapshot',
+      snapshot: {
+        authoritativeFull: true,
+        conversationRevision: 1,
+        turns: [turn('live', 1, { status: 'running', currentAttemptId: 'attempt-1', projectionRevision: 1 })],
+        attempts: [{ attemptId: 'attempt-1', turnId: 'live', status: 'running', lastSeq: 1 }],
+      },
+    });
+    const next = reduceTurnState(base, {
+      type: 'event',
+      event: {
+        conversationId: 'c1',
+        turnId: 'live',
+        attemptId: 'attempt-1',
+        seq: 2,
+        projectionRevision: 2,
+        type: 'projection_updated',
+        payload: {
+          projection: { content: 'final' },
+          turnState: {
+            turnId: 'live',
+            status: 'completed',
+            currentAttemptId: 'attempt-1',
+            settlement: {},
+            updatedAt: 2,
+          },
+        },
+      },
+    });
+    expect(next.turnsById.live?.status).toBe('completed');
+    expect(next.attemptsById['attempt-1']?.status).toBe('completed');
+  });
 });

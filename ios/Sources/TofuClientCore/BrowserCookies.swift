@@ -24,8 +24,16 @@ enum BrowserCookies {
                 properties[.discard] = "FALSE"
             }
             #if canImport(Darwin)
-            // Apple exposes strict/lax; nil/unknown denotes unrestricted.
-            properties[.sameSitePolicy] = cookie.sameSite?.lowercased()
+            // Apple's HTTPCookieStringPolicy only defines strict/lax; SameSite=None
+            // maps to nil (unrestricted) rather than an invalid "none" string.
+            switch cookie.sameSite?.lowercased() {
+            case "strict":
+                properties[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteStrict
+            case "lax":
+                properties[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteLax
+            default:
+                properties[.sameSitePolicy] = nil
+            }
             #endif
             return HTTPCookie(properties: properties)
         }

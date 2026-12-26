@@ -480,12 +480,14 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
         sel.innerHTML = "";
         return;
       }
-      sel.innerHTML = chain.map(function (v) {
-        const sel_attr = v.id === meta.id ? " selected" : "";
-        return '<option value="' + v.id + '"' + sel_attr + '>' +
-          'v' + (v.version || 1) +
-          '</option>';
-      }).join("");
+      sel.replaceChildren();
+      for (const v of chain) {
+        const opt = document.createElement("option");
+        opt.value = String(v.id ?? "");
+        if (v.id === meta.id) opt.selected = true;
+        opt.textContent = "v" + (v.version || 1);
+        sel.appendChild(opt);
+      }
       sel.hidden = false;
     } catch (e) {
       if (!isCurrent()) return;
@@ -550,22 +552,24 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
   }
 
   function _renderMarkdown(bodyEl, content) {
-    // renderMarkdown (core.js:2906) already runs DOMPurify.sanitize on the
-    // marked.parse output, so it's safe to inject as HTML.
-    let html;
-    try {
-      html = (typeof renderMarkdown === "function")
-        ? renderMarkdown(content)
-        : (typeof escapeHtml === "function" ? "<pre>" + escapeHtml(content) + "</pre>"
-                                            : "<pre>" + content + "</pre>");
-    } catch (e) {
-      console.warn("[Artifacts] renderMarkdown failed, falling back to escapeHtml:", e);
-      html = (typeof escapeHtml === "function" ? "<pre>" + escapeHtml(content) + "</pre>"
-                                                : "<pre>" + content + "</pre>");
-    }
+    // renderMarkdown already runs DOMPurify.sanitize on marked output; when
+    // unavailable or throwing, fall back to a plain-text <pre> node (never raw HTML).
     const wrap = document.createElement("article");
     wrap.className = "artifact-md md-content";
-    wrap.innerHTML = html;
+    try {
+      if (typeof renderMarkdown === "function") {
+        wrap.innerHTML = renderMarkdown(content);
+      } else {
+        const pre = document.createElement("pre");
+        pre.textContent = content;
+        wrap.appendChild(pre);
+      }
+    } catch (e) {
+      console.warn("[Artifacts] renderMarkdown failed, falling back to plain pre:", e);
+      const pre = document.createElement("pre");
+      pre.textContent = content;
+      wrap.replaceChildren(pre);
+    }
     bodyEl.appendChild(wrap);
   }
 
@@ -623,7 +627,7 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
   }
 
   function _renderSvg(panel, banner, bodyEl, meta, content) {
-    const hasScripts = ["html", "svg"].includes(meta.format) || meta.meta?.responseFile?.scriptRisk || /<script[\s>]|\son\w+\s*=|javascript:/i.test(content);
+    const hasScripts = Boolean(meta.meta?.responseFile?.scriptRisk) || /<script[\s>]|\son\w+\s*=|javascript:/i.test(content);
     if (hasScripts) {
       // Reuse the HTML iframe path so the script-block consent flow
       // (and the trusted-KaTeX wrapper) handle the dynamic case.
@@ -819,12 +823,21 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
       _renderLibrary(bodyEl, (payload && payload.artifacts) || []);
     } catch (e) {
       console.warn("[Artifacts] library load failed:", e);
-      if (bodyEl) bodyEl.innerHTML =
-        '<div class="artifact-error">' + ICON.warn +
-        '<div><strong>Failed to load library.</strong>' +
-        '<div class="artifact-error-detail">' +
-        (typeof escapeHtml === "function" ? escapeHtml(String(e)) : String(e)) +
-        '</div></div></div>';
+      if (bodyEl) {
+        const errBox = document.createElement("div");
+        errBox.className = "artifact-error";
+        errBox.innerHTML = ICON.warn;
+        const inner = document.createElement("div");
+        const strong = document.createElement("strong");
+        strong.textContent = "Failed to load library.";
+        const detail = document.createElement("div");
+        detail.className = "artifact-error-detail";
+        detail.textContent = String(e);
+        inner.appendChild(strong);
+        inner.appendChild(detail);
+        errBox.appendChild(inner);
+        bodyEl.replaceChildren(errBox);
+      }
     }
   }
 
@@ -900,8 +913,7 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
         noResult.className = "artifact-lib-noresult";
         listEl.appendChild(noResult);
       }
-      const _esc = (typeof escapeHtml === "function") ? escapeHtml : function (s) { return String(s); };
-      noResult.textContent = "No artifacts match \u201c" + _esc(q) + "\u201d";
+      noResult.textContent = "No artifacts match \u201c" + q + "\u201d";
       noResult.style.display = "";
     } else if (noResult) {
       noResult.style.display = "none";

@@ -25,11 +25,11 @@
           <div class="mcp-category-bar" id="skillsCategoryBar"></div>
 
           <!-- Drag-and-drop zone (always visible, becomes prominent on dragover) -->
-          <div class="skills-drop-zone" id="skillsDropZone" data-tofu-action="document.getElementById('skillsZipInput').click()">
+          <div class="skills-drop-zone" id="skillsDropZone" role="button" tabindex="0" data-tofu-action="document.getElementById('skillsZipInput').click()">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
             <span class="skills-drop-zone-text" data-i18n="skills.dropZone">拖入 .zip 安装本地技能包，或点击选择文件</span>
-            <input type="file" id="skillsZipInput" accept=".zip,application/zip" style="display:none" data-tofu-action-change="_skillsInstallFromInput(this)">
           </div>
+          <input type="file" id="skillsZipInput" accept=".zip,application/zip" style="display:none" data-tofu-action-change="_skillsInstallFromInput(this)">
 
           <!-- Catalog grid -->
           <div id="skillsCatalogGrid" class="mcp-catalog-grid">

@@ -2528,6 +2528,7 @@ fn plan_and_verify_visuals(
     let mut workshop_artifacts = Vec::new();
     if enable_workshop && std::fs::create_dir_all(workdir.join("figures")).is_ok() {
         let panel_ctx = crate::engine::tools::paper_panel::PaperPanelContext {
+            visual_memo: None,
             workspace: workdir,
             owner_user_id: session.ctx.owner_user_id,
             tenant_id: "",

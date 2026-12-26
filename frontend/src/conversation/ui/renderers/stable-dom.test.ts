@@ -399,4 +399,30 @@ describe('setStreamingMarkdownHtml O(delta) fast paths', () => {
     expect(code.firstChild).toBe(textNode);
     expect(code.textContent).toBe('if (a < b && c > 0)');
   });
+
+  it('retains post-paint enriched prefix blocks and subsequent siblings across completion updates', () => {
+    const host = makeHost();
+    setStreamingMarkdownHtml(
+      host,
+      '<p>Intro with [S1]</p><pre class="code-long" data-collapsed="true"><code>const x = 1;</code></pre><p>Tail</p>',
+    );
+    const intro = host.children[0] as HTMLElement;
+    const pre = host.children[1] as HTMLElement;
+    // Simulate post-paint in-place DOM mutations (citation chip + user expanding code block + hljs span)
+    intro.innerHTML = 'Intro with <button class="cite-chip">1</button>';
+    pre.setAttribute('data-collapsed', 'false');
+    pre.querySelector('code')!.innerHTML = '<span class="hljs-keyword">const</span> x = 1;';
+
+    // Now final paragraph updates on completion; earlier enriched nodes MUST survive untouched!
+    setCompletedMarkdownHtml(
+      host,
+      '<p>Intro with [S1]</p><pre class="code-long" data-collapsed="true"><code>const x = 1;</code></pre><p>Tail settled.</p>',
+    );
+    expect(host.children[0]).toBe(intro);
+    expect(intro.querySelector('button.cite-chip')).not.toBeNull();
+    expect(host.children[1]).toBe(pre);
+    expect(pre.getAttribute('data-collapsed')).toBe('false');
+    expect(pre.querySelector('.hljs-keyword')).not.toBeNull();
+    expect(host.children[2].textContent).toBe('Tail settled.');
+  });
 });

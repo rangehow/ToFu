@@ -2,21 +2,18 @@ import SwiftUI
 import TofuClientCore
 
 /// Start / Stop / Check for the Tofu server behind [profile], driving the
-/// host-side supervisor. Port of SupervisorControls.kt — the same invariants:
+/// host-side supervisor (`tofu-manager`). Port of SupervisorControls.kt:
 ///
-///  1. Polls itself on first appearance when the profile is signed in, so the
-///     card shows Running/Stopped without the user hunting for Check.
+///  1. Polls itself on first appearance when the profile is signed in.
 ///  2. Legal actions come from the pure ``ServerLifecycle`` state machine.
-///  3. The card's identity is ``CardKey/of`` — an edit mid-poll flips
-///     `isCurrent` so a finished call can't yank the user around.
+///  3. Owns ONE cancellable Task fenced by monotonic `callGeneration` +
+///     ``CardKey`` so leaving the screen or editing the card cancels in-flight
+///     work and never allows a stale task to overwrite state or clear `busy`.
 struct SupervisorControlsView: View {
 
     let profile: Profile
-    /// Non-optional on purpose: controls do login-then-act, so a call site
-    /// that omitted the session would silently skip the handshake and 401 on
-    /// every supervisor call. Mandatory = a build failure, not a deadlock.
     let session: SessionManager
-    var client: SupervisorClient = SupervisorClient()
+    let client: SupervisorClient
     let onStateChange: (ServerState) -> Void
     let onServerReady: () -> Void
 
@@ -24,18 +21,15 @@ struct SupervisorControlsView: View {
     @State private var busy = false
     @State private var failed = false
     @State private var message: String?
-    /// The identity the RUNNING work belongs to — updated whenever the
-    /// profile's key fields change, so a mid-poll edit invalidates the poll.
+    /// Identity the running work belongs to — updated on card edits.
     @State private var currentKey: CardKey
-    /// Click timestamp of the in-flight Start; committed to UserDefaults as
-    /// the bounded start-pending marker on hand-off (see SupervisorBridge),
-    /// lapsed silently on any other outcome.
-    @State private var startArmedAtMs: Int64?
+    @State private var activeTask: Task<Void, Never>?
+    @State private var callGeneration: UInt64 = 0
 
     init(
         profile: Profile,
         session: SessionManager,
-        client: SupervisorClient = SupervisorClient(),
+        client: SupervisorClient,
         onStateChange: @escaping (ServerState) -> Void,
         onServerReady: @escaping () -> Void
     ) {
@@ -93,28 +87,22 @@ struct SupervisorControlsView: View {
             if let message {
                 Text(message)
                     .font(.caption)
-                    // Only a genuine failure is red; the start-timeout copy
-                    // ("accepted, probably still booting") must not read like
-                    // "login failed".
                     .foregroundStyle(failed ? Color.red : Color.secondary)
             }
         }
-        // Report upward only when the resolved state actually CHANGES.
         .onChange(of: state) { onStateChange($0) }
         .onAppear { onStateChange(state) }
-        // The card's identity changed (URL / projectPath edit): reset every
-        // piece of per-card state — a stale Running badge must not survive,
-        // and the auto-probe must re-fire to correct it.
+        .onDisappear { cancelActiveWork() }
+        // Card identity changed (URL / cookieHost / projectPath edit): cancel
+        // any in-flight poll and reset per-card state so stale badges never survive.
         .onChange(of: CardKey.of(profile)) { newKey in
+            cancelActiveWork()
             currentKey = newKey
             running = nil
             busy = false
             failed = false
             message = nil
         }
-        // Auto-probe on arrival so state is known without hunting for Check.
-        // .task is composition-scoped: leaving the screen cancels the poll,
-        // the exact lifetime the Android rememberCoroutineScope version has.
         .task(id: CardKey.of(profile)) {
             if running == nil && !busy {
                 run(.status, trigger: .auto)
@@ -122,65 +110,66 @@ struct SupervisorControlsView: View {
         }
     }
 
+    private func cancelActiveWork() {
+        callGeneration &+= 1
+        activeTask?.cancel()
+        activeTask = nil
+    }
+
     private func run(_ action: SupervisorAction, trigger: ProbeTrigger) {
         let plan = ServerLifecycle.probePlan(
             trigger: trigger, signedIn: ServerLifecycle.isSignedIn(profile)
         )
-        // An AUTO probe with no session doesn't run at all — and `busy` stays
-        // untouched, so the card never renders TRANSITIONING for a call we
-        // never make.
         guard plan.proceed else { return }
-        if action == .start {
-            startArmedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
-        }
+
+        cancelActiveWork()
+        let gen = callGeneration
         let startedFor = CardKey.of(profile)
+        let targetProfile = profile
+        let targetSession = session
+        let targetClient = client
+        let signedIn = ServerLifecycle.isSignedIn(targetProfile)
+
         busy = true
         failed = false
         message = nil
-        Task {
+
+        activeTask = Task {
+            let outcome: RunOutcome?
             do {
-                let outcome = try await executeSupervisorCall(
-                    profile: profile,
+                outcome = try await executeSupervisorCall(
+                    profile: targetProfile,
                     action: action,
                     plan: plan,
-                    signedIn: ServerLifecycle.isSignedIn(profile),
-                    login: { await session.login($0) },
+                    signedIn: signedIn,
+                    login: { await targetSession.login($0) },
                     call: { a, p in
                         switch a {
-                        case .start: return await client.start(p)
-                        case .stop: return await client.stop(p)
-                        case .status: return await client.status(p)
+                        case .start: return await targetClient.start(p)
+                        case .stop: return await targetClient.stop(p)
+                        case .status: return await targetClient.status(p)
                         }
                     },
-                    // Reads the CURRENT key, which a profile edit overwrites —
-                    // so a mid-poll edit really does flip this to false.
-                    isCurrent: { isStillCurrent(startedFor, currentKey) }
+                    isCurrent: { !Task.isCancelled }
                 )
-                await MainActor.run {
+            } catch {
+                outcome = nil
+            }
+            await MainActor.run {
+                guard !Task.isCancelled,
+                      callGeneration == gen,
+                      isStillCurrent(startedFor, currentKey) else { return }
+                activeTask = nil
+                busy = false
+                if let outcome {
                     if let r = outcome.running { running = r }
                     failed = outcome.failed
                     message = outcome.message
                     if outcome.handOff {
-                        // Commit the bounded forgiveness marker FIRST — the
-                        // hand-off opens the web screen, whose WebView stamps
-                        // it into the page at document start.
-                        if let armedAt = startArmedAtMs {
-                            UserDefaults.standard.set(
-                                String(armedAt + SupervisorBridge.ttlMs),
-                                forKey: SupervisorBridge.pendingDefaultsKey
-                            )
-                        }
                         onServerReady()
                     }
-                    startArmedAtMs = nil
                 }
-            } catch {
-                // Cancellation (leaving the screen) is not an error.
             }
-            // MUST be in a defer-equivalent position: any throw mid-poll
-            // leaving busy stuck true pins the card to TRANSITIONING for the
-            // rest of the process lifetime.
-            await MainActor.run { busy = false }
         }
     }
 }

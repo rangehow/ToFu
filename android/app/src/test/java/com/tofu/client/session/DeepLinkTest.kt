@@ -46,10 +46,15 @@ class DeepLinkTest {
     }
 
     @Test
-    fun http_url_validation_matches_server_parse() {
+    fun http_url_validation_matches_server_parse_and_blocks_reserved_loopback_hosts() {
         org.junit.Assert.assertTrue(DeepLink.isHttpUrl("https://a.test/"))
+        org.junit.Assert.assertTrue(DeepLink.isHttpUrl("http://localhost:15000/"))
         org.junit.Assert.assertFalse(DeepLink.isHttpUrl("mailto:a@b.test"))
         org.junit.Assert.assertFalse(DeepLink.isHttpUrl("https://"))
+        for (reserved in listOf("http://127.0.0.1:15000/", "http://127.1:15000/", "http://127.0.0.2:41234/", "http://127.2:41234/")) {
+            org.junit.Assert.assertFalse(reserved, DeepLink.isHttpUrl(reserved))
+            assertNull(reserved, DeepLink.parse(reserved))
+        }
     }
 
     @Test

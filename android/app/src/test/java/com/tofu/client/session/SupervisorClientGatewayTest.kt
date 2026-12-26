@@ -38,5 +38,39 @@ class SupervisorClientGatewayTest {
         assertEquals(profile.projectPath, request.url.queryParameter("projectPath"))
         assertEquals("gateway=test-only", request.header("Cookie"))
         assertEquals(listOf(request.url.toString()), cookieUrls)
+        client.close()
+    }
+
+    @Test fun supervisor_reads_tofu_manager_message_field_and_alreadyRunning_and_blocks_reserved_hosts() = kotlinx.coroutines.runBlocking {
+        val conflictHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(409).message("Conflict")
+                .body("""{"ok":false,"message":"storage lease held by another process"}""".toResponseBody("application/json".toMediaType()))
+                .build()
+        }.build()
+        val profile = Profile(id = 1, alias = "test", baseUrl = "https://host.example/proxy/15000/", authType = AuthType.NONE, projectPath = "/proj")
+        SupervisorClient(conflictHttp) { null }.use { client ->
+            val failed = client.startCancellable(profile) as SupervisorClient.Result.Failed
+            assertEquals(409, failed.code)
+            assertEquals("storage lease held by another process", failed.message)
+        }
+
+        val alreadyHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(200).message("OK")
+                .body("""{"ok":true,"alreadyRunning":true,"message":"already running"}""".toResponseBody("application/json".toMediaType()))
+                .build()
+        }.build()
+        SupervisorClient(alreadyHttp) { null }.use { client ->
+            val ok = client.startCancellable(profile) as SupervisorClient.Result.Ok
+            assertTrue(ok.running)
+        }
+
+        val sshProfile = profile.copy(baseUrl = "http://127.0.0.2:41234/")
+        SupervisorClient(alreadyHttp) { null }.use { client ->
+            val refused = client.statusCancellable(sshProfile) as SupervisorClient.Result.Failed
+            assertEquals(0, refused.code)
+            assertEquals(LocalKernelCookie.RESERVED_HOST_MESSAGE, refused.message)
+        }
     }
 }

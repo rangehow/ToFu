@@ -531,16 +531,17 @@ fn load_cached_project_memory_cards(
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
         .cloned();
-    let project_uid = match prev.as_ref() {
+    let (project_uid, manifest_read_ok) = match prev.as_ref() {
         Some(p) if p.manifest_stamp == manifest_stamp && manifest_stamp.exists => {
-            p.project_uid.clone()
+            (p.project_uid.clone(), true)
         }
-        _ => store
-            .read_manifest()
-            .ok()
-            .flatten()
-            .map(|m| m.project_uid)
-            .unwrap_or_default(),
+        _ => match store.read_manifest() {
+            Ok(Some(m)) => (m.project_uid, true),
+            // `read_manifest` maps non-strict I/O and syntax errors to `Ok(None)`;
+            // never cache `project_uid = ""` alongside an existing `manifest_stamp`.
+            Ok(None) => (String::new(), !manifest_stamp.exists),
+            Err(_) => (String::new(), false),
+        },
     };
 
     let mut current_files: Vec<(
@@ -657,10 +658,12 @@ fn load_cached_project_memory_cards(
         active_items_by_id,
         records_without_staleness,
     });
-    project_memory_records_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, Arc::clone(&built));
+    if manifest_read_ok {
+        project_memory_records_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, Arc::clone(&built));
+    }
     built
 }
 
@@ -940,8 +943,11 @@ pub fn load_and_sync_owner_memories(
                     "value": rec,
                     "expected_version": 0,
                 });
-                let (put_payload, cmd_id) =
-                    flat_memory_import_command_id(owner_user_id, &id, put_payload);
+                let Ok((put_payload, cmd_id)) =
+                    flat_memory_import_command_id(owner_user_id, &id, put_payload)
+                else {
+                    continue;
+                };
                 let ver = client
                     .command("record.put", put_payload.as_object(), Some(&cmd_id), None)
                     .ok()
@@ -961,7 +967,7 @@ fn flat_memory_import_command_id(
     owner_user_id: u64,
     id: &str,
     put_payload: Value,
-) -> (Value, String) {
+) -> Result<(Value, String), serde_json::Error> {
     let mut envelope = Map::with_capacity(3);
     envelope.insert(
         "operation".to_owned(),
@@ -971,7 +977,7 @@ fn flat_memory_import_command_id(
     envelope.insert("payload".to_owned(), put_payload);
     let mut envelope = Value::Object(envelope);
     envelope.sort_all_objects();
-    let digest = sha256_hex(&serde_json::to_vec(&envelope).unwrap_or_default());
+    let digest = sha256_hex(&serde_json::to_vec(&envelope)?);
     let put_payload = match envelope {
         Value::Object(mut map) => map.remove("payload").unwrap_or(Value::Null),
         _ => Value::Null,
@@ -984,7 +990,7 @@ fn flat_memory_import_command_id(
     } else {
         format!("mem-import-flat:{owner_user_id}:{digest}")
     };
-    (put_payload, cmd_id)
+    Ok((put_payload, cmd_id))
 }
 
 /// Imports any legacy flat `<data_root>/memories/global/*.md` files into
@@ -1023,7 +1029,11 @@ pub fn ensure_legacy_memories_imported(
             "value": rec,
             "expected_version": 0,
         });
-        let (put_payload, cmd_id) = flat_memory_import_command_id(owner_user_id, &id, put_payload);
+        let Ok((put_payload, cmd_id)) =
+            flat_memory_import_command_id(owner_user_id, &id, put_payload)
+        else {
+            continue;
+        };
         let _ = client.command("record.put", put_payload.as_object(), Some(&cmd_id), None);
     }
 }
@@ -3649,6 +3659,10 @@ pub fn build_turn_tail_injection_with_memories(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "memory_index_cache_tests.rs"]
+mod memory_index_cache_tests;
 
 #[cfg(test)]
 #[path = "memory_index_tests.rs"]

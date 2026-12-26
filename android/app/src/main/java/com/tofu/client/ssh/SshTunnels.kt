@@ -73,11 +73,24 @@ class SshTunnels(private val identity: SshIdentity, private val networkChanges: 
         return port
     }
 
-    /** Close [id]'s tunnel, if any, and publish Stopped. */
-    fun close(id: Long, endpoint: SshEndpoint) {
-        synchronized(this) { tunnels.remove(id) }?.close()
+    /** Abort an in-flight connect attempt for [id] without waiting for TCP timeout. */
+    fun cancelPending(id: Long) {
+        synchronized(this) { tunnels[id] }?.cancelConnect()
+    }
+
+    /** Close [id]'s tunnel, if any, publish Stopped, and return its previously bound local port. */
+    fun closeAndGetPort(id: Long, endpoint: SshEndpoint): Int? {
+        val removed = synchronized(this) { tunnels.remove(id) }
+        val boundPort = removed?.port
+        removed?.close()
         untrusted.remove(id)
         flow(Kernel(id, endpoint)).value = KernelState.Stopped
+        return boundPort
+    }
+
+    /** Close [id]'s tunnel, if any, and publish Stopped. */
+    fun close(id: Long, endpoint: SshEndpoint) {
+        closeAndGetPort(id, endpoint)
     }
 
     private fun discard(id: Long, tunnel: SshTunnel) {

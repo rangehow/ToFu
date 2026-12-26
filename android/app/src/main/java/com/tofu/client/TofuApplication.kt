@@ -24,9 +24,11 @@ class TofuApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        val heapBytes = Runtime.getRuntime().maxMemory()
-        val capacity = (heapBytes / (1024 * 1024)).toInt().coerceIn(DiagLog.DEFAULT_CAPACITY, ClientReport.MAX_EVENTS)
-        val segmentBytes = (heapBytes / 1024).coerceIn(64 * 1024L, 256 * 1024L).toInt()
+        // Fixed hardware-independent evict-only retention bounds (Standing Principle 3:
+        // hardware headroom never sizes or caps behavior, and journal segments must stay
+        // stable across OS updates rather than depending on Runtime.maxMemory()).
+        val capacity = ClientReport.MAX_EVENTS
+        val segmentBytes = DiagnosticJournal.DEFAULT_SEGMENT_BYTES
         journal = DiagnosticJournal(File(filesDir, "diagnostics"), capacity, segmentBytes)
         diagnostics = DiagLog(capacity = capacity, journal = journal)
         val prior = Thread.getDefaultUncaughtExceptionHandler()
@@ -45,7 +47,7 @@ class TofuApplication : Application() {
             }
         }
         Thread.setDefaultUncaughtExceptionHandler(crashHandler)
-        diagnostics.record("I", "App", "process start version=${BuildConfig.VERSION_NAME}/${BuildConfig.VERSION_CODE} buildId=${BuildConfig.DIAGNOSTIC_BUILD_ID} heapBytes=$heapBytes eventCapacity=$capacity journalSegmentBytes=$segmentBytes")
+        diagnostics.record("I", "App", "process start version=${BuildConfig.VERSION_NAME}/${BuildConfig.VERSION_CODE} buildId=${BuildConfig.DIAGNOSTIC_BUILD_ID} eventCapacity=$capacity journalSegmentBytes=$segmentBytes")
         recordDiagnosticEnvironment(this, diagnostics)
         if (Build.VERSION.SDK_INT >= 30) try {
             val exits = (getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager)

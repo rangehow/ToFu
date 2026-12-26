@@ -21,9 +21,9 @@ invariants live in `ios/README.md`; this file is the operational map.
 - Session rules are a port of `android/` (`session/`, `ui/WebScreen.kt`):
   change a rule on one platform, port it on the other, same release.
 - JS bridge wire names (`TofuNative.requestReauth`, `TofuDiag.deliver`,
-  `tofu:native-visibility`, `window.tofuStartPending`,
-  `SupervisorBridge.pendingDefaultsKey`) are shared with the SPA
-  (`frontend/` native bridge). A rename must land in all three places.
+  `tofu:native-visibility`) are shared with the SPA
+  (`frontend/` native bridge) and Android. A rename must land in all three
+  places, and bridges are gated on configured origin + base-path prefix.
 - The supervisor HTTP contract matches the host-side `packages/tofu-manager/`
   protocol (sibling proxied port, `projectPath` JSON body).
 

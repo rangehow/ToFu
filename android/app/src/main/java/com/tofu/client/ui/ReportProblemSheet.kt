@@ -34,6 +34,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -194,6 +195,8 @@ fun ReportProblemSheet(
     buildReport: (String) -> String,
     /** Best-effort upload; returns a user-facing status string. Never throws. */
     sendToServer: suspend (String) -> String,
+    /** Optional device self-check entry, kept inside support chrome rather than home chrome. */
+    onSelfCheck: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -320,6 +323,14 @@ fun ReportProblemSheet(
                         Spacer(Modifier.width(6.dp))
                         Text(stringResource(R.string.report_send))
                     }
+                }
+            }
+            if (onSelfCheck != null) {
+                TextButton(
+                    onClick = { onDismiss(); onSelfCheck() },
+                    modifier = Modifier.align(Alignment.End),
+                ) {
+                    Text(stringResource(R.string.selfcheck_title))
                 }
             }
             Spacer(Modifier.height(6.dp))

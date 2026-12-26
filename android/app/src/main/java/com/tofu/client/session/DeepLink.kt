@@ -43,7 +43,8 @@ object DeepLink {
 
     fun isHttpUrl(value: String): Boolean =
         (value.startsWith("http://", ignoreCase = true) || value.startsWith("https://", ignoreCase = true)) &&
-            ServerUrl.storageError(value) == null
+            ServerUrl.storageError(value) == null &&
+            !LocalKernelCookie.isReservedUrl(value)
 
     private fun parseConnect(raw: String): Connect? {
         val uri = try { URI(raw) } catch (_: Exception) { return null }

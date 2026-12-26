@@ -16,6 +16,9 @@ use crate::landing_source_pin::{self, SourcePin};
 #[path = "git_landing_publication/assignment.rs"]
 mod assignment;
 pub use assignment::{deliver_assignment_delta, AssignmentDelta};
+#[path = "git_landing_publication/candidate_verify.rs"]
+mod candidate_verify;
+pub use candidate_verify::LandOptions;
 #[path = "git_landing_publication/input_snapshot.rs"]
 mod input_snapshot;
 #[path = "git_landing_publication/managed_adoption.rs"]
@@ -1264,91 +1267,6 @@ fn match_recorded_index(
     matched
 }
 
-fn verify_generated_tree(
-    root: &Path,
-    tree: &str,
-    family: &str,
-    env: &HashMap<String, String>,
-) -> ProjectResult<()> {
-    let snapshot = TempDirGuard::new("tofu-landing-generated-")?;
-    let archive = snapshot.path().join("candidate.tar");
-    let archive_arg = format!("--output={}", archive.display());
-    let generator = gi_command(family, true, "")?;
-    let sources = match family {
-        "i18n" | "runtime" | "styles" => {
-            let mut roots = gi_family_roots(&[family.to_owned()])?;
-            if family == "i18n" && !roots.iter().any(|p| p == "frontend/src/i18n") {
-                roots.push("frontend/src/i18n".to_owned());
-            }
-            let mut ls_args = vec!["ls-tree", "--name-only", tree, "--"];
-            ls_args.extend(roots.iter().map(String::as_str));
-            let existing = cl_git(root, &ls_args, env, &[], None, true)?;
-            let matched: Vec<String> = String::from_utf8_lossy(&existing.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(ToOwned::to_owned)
-                .collect();
-            if matched.is_empty() {
-                roots
-            } else {
-                matched
-            }
-        }
-        _ => {
-            return Err(landing_err(format!(
-                "unsupported generated family: {family}"
-            )))
-        }
-    };
-    let mut archive_arguments = vec!["archive", &archive_arg, tree, "--"];
-    archive_arguments.extend(sources.iter().map(String::as_str));
-    cl_git(root, &archive_arguments, env, &[], None, true)?;
-    let mut tar_cmd = Command::new("tar");
-    tar_cmd
-        .args(["-xf"])
-        .arg(&archive)
-        .current_dir(snapshot.path());
-    let extracted = git_lanes_engine::git_output_with_input_bounded(
-        &mut tar_cmd,
-        None,
-        git_lanes_engine::METADATA_SUBPROCESS_TIMEOUT,
-        git_lanes_engine::METADATA_SUBPROCESS_MAX_OUTPUT_BYTES,
-    )
-    .map_err(|error| landing_err(format!("extracting merged {family} sources: {error}")))?;
-    if !extracted.status.success() {
-        return Err(landing_err(format!(
-            "could not extract merged {family} sources"
-        )));
-    }
-    if matches!(family, "runtime" | "styles") && root.join("node_modules").is_dir() {
-        crate::fs_compat::symlink_auto(
-            &root.join("node_modules"),
-            &snapshot.path().join("node_modules"),
-        )?;
-    }
-    let mut gen_cmd = Command::new(&generator[0]);
-    gen_cmd.args(&generator[1..]).current_dir(snapshot.path());
-    let verified = git_lanes_engine::git_output_with_input_bounded_opts(
-        &mut gen_cmd,
-        None,
-        git_lanes_engine::BoundedSubprocessOptions {
-            timeout: git_lanes_engine::METADATA_SUBPROCESS_TIMEOUT,
-            max_output_bytes: git_lanes_engine::METADATA_SUBPROCESS_MAX_OUTPUT_BYTES,
-            fail_on_stdout_truncate: false,
-            discard_stdout: true,
-        },
-    )
-    .map_err(|error| landing_err(format!("running the {family} generator: {error}")))?;
-    if !verified.status.success() {
-        return Err(landing_err(format!(
-            "merged {family} artifacts failed verification: {}",
-            truncate_chars(String::from_utf8_lossy(&verified.stderr).trim(), 800)
-        )));
-    }
-    Ok(())
-}
-
 const RESOLUTION_FORMAT: &str = "tofu.landing-resolution/v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1384,12 +1302,26 @@ enum PublicationMode<'a> {
         branch: &'a str,
         allow_local_edits: bool,
     },
+    Delivered {
+        target: &'a str,
+        branch: &'a str,
+        verified_head: &'a str,
+    },
     Prepare(&'a Path),
     Resolve(&'a Path),
 }
 
 pub fn land(start: &Path, branch: &str, env: &HashMap<String, String>) -> ProjectResult<Value> {
-    publish(start, branch, PublicationMode::Publish, env)
+    land_with_options(start, branch, &LandOptions::default(), env)
+}
+
+pub fn land_with_options(
+    start: &Path,
+    branch: &str,
+    options: &LandOptions,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    publish(start, branch, PublicationMode::Publish, options, env)
 }
 
 pub(crate) fn verify_queue_checkout(
@@ -1401,10 +1333,11 @@ pub(crate) fn verify_queue_checkout(
     Ok((top, index))
 }
 
-pub(super) fn land_verified(
+pub(super) fn land_verified_with_options(
     top: &str,
     index: &Path,
     branch: &str,
+    options: &LandOptions,
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
     if branch.is_empty() || branch.starts_with('-') {
@@ -1415,6 +1348,7 @@ pub(super) fn land_verified(
         index.to_path_buf(),
         branch,
         PublicationMode::Publish,
+        options,
         env,
     )
 }
@@ -1439,6 +1373,7 @@ pub(crate) fn land_queued_verified(
             branch,
             allow_local_edits: false,
         },
+        &LandOptions::default(),
         env,
     )
 }
@@ -1449,6 +1384,7 @@ pub(crate) fn land_delivered_verified(
     target: &str,
     branch: &str,
     source: &str,
+    verified_head: &str,
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
     if source.is_empty() || source.starts_with('-') {
@@ -1458,11 +1394,12 @@ pub(crate) fn land_delivered_verified(
         top.to_owned(),
         index.to_path_buf(),
         source,
-        PublicationMode::Queued {
+        PublicationMode::Delivered {
             target,
             branch,
-            allow_local_edits: true,
+            verified_head,
         },
+        &LandOptions::default(),
         env,
     )
 }
@@ -1473,7 +1410,13 @@ pub fn prepare_resolution(
     directory: &Path,
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
-    publish(start, branch, PublicationMode::Prepare(directory), env)
+    publish(
+        start,
+        branch,
+        PublicationMode::Prepare(directory),
+        &LandOptions::default(),
+        env,
+    )
 }
 
 pub fn land_resolved(
@@ -1482,7 +1425,23 @@ pub fn land_resolved(
     directory: &Path,
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
-    publish(start, branch, PublicationMode::Resolve(directory), env)
+    land_resolved_with_options(start, branch, directory, &LandOptions::default(), env)
+}
+
+pub fn land_resolved_with_options(
+    start: &Path,
+    branch: &str,
+    directory: &Path,
+    options: &LandOptions,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    publish(
+        start,
+        branch,
+        PublicationMode::Resolve(directory),
+        options,
+        env,
+    )
 }
 
 fn conflict_inputs(
@@ -1597,9 +1556,10 @@ fn publish(
     start: &Path,
     branch: &str,
     mode: PublicationMode<'_>,
+    options: &LandOptions,
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
-    publish_with_pin(start, branch, mode, env, &SourcePin::running())
+    publish_with_pin(start, branch, mode, options, env, &SourcePin::running())
 }
 
 /// Verify the running binary can contain the checkout's own landing fixes
@@ -1608,6 +1568,7 @@ fn publish_with_pin(
     start: &Path,
     branch: &str,
     mode: PublicationMode<'_>,
+    options: &LandOptions,
     env: &HashMap<String, String>,
     pin: &SourcePin,
 ) -> ProjectResult<Value> {
@@ -1616,7 +1577,7 @@ fn publish_with_pin(
     }
     let (top, index) = checkout(start, env)?;
     landing_source_pin::verify_for_operation(Path::new(&top), pin)?;
-    publish_verified(top, index, branch, mode, env)
+    publish_verified(top, index, branch, mode, options, env)
 }
 
 fn publish_verified(
@@ -1624,10 +1585,11 @@ fn publish_verified(
     index: PathBuf,
     branch: &str,
     mode: PublicationMode<'_>,
+    options: &LandOptions,
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
     let repo_root = top.clone();
-    let outcome = publish_verified_inner(top, index, branch, mode, env)?;
+    let outcome = publish_verified_inner(top, index, branch, mode, options, env)?;
     note_landed_green_spine_sweep(Path::new(&repo_root), &outcome);
     Ok(outcome)
 }
@@ -1657,6 +1619,7 @@ fn publish_verified_inner(
     index: PathBuf,
     branch: &str,
     mode: PublicationMode<'_>,
+    options: &LandOptions,
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
     let record_path = pending_path(&index);
@@ -1679,7 +1642,9 @@ fn publish_verified_inner(
         ));
     }
     let expected_target = match mode {
-        PublicationMode::Queued { target, .. } => Some(target),
+        PublicationMode::Queued { target, .. } | PublicationMode::Delivered { target, .. } => {
+            Some(target)
+        }
         _ => None,
     };
     let preflight = bl_land_now_preflight_and_validate_rust(&top, branch, expected_target, env)?;
@@ -1701,13 +1666,18 @@ fn publish_verified_inner(
     // The label every subsequent report names: the queued intent's branch, else
     // the source label the preflight resolved.
     let label = match mode {
-        PublicationMode::Queued { branch, .. } => branch.to_owned(),
+        PublicationMode::Queued { branch, .. } | PublicationMode::Delivered { branch, .. } => {
+            branch.to_owned()
+        }
         _ => string(&preflight, "label")?.to_owned(),
     };
     // `prepare` only plans; every other mode writes the target working tree.
     let publishes_tree = matches!(
         mode,
-        PublicationMode::Publish | PublicationMode::Queued { .. } | PublicationMode::Resolve(_)
+        PublicationMode::Publish
+            | PublicationMode::Queued { .. }
+            | PublicationMode::Delivered { .. }
+            | PublicationMode::Resolve(_)
     );
     let auto_replan = matches!(
         mode,
@@ -1719,6 +1689,11 @@ fn publish_verified_inner(
             return Ok(head_state);
         }
         let head = string(&head_state, "head")?;
+        if let PublicationMode::Delivered { verified_head, .. } = mode {
+            if head != verified_head {
+                return Ok(replan_json());
+            }
+        }
         let merge = bl_merge_tree_in_memory_rust(&top, head, source, env)?;
         if !ok(&merge) {
             return Ok(merge);
@@ -1766,73 +1741,13 @@ fn publish_verified_inner(
                 ));
             }
         }
-        let families = gi_affected_families(&changed_paths);
-        let verify_family = |family: &str| -> (ProjectResult<()>, &'static str) {
-            match family {
-                "i18n" => (
-                    verify_generated_tree(Path::new(&top), tree, family, env),
-                    "npm run generate:i18n",
-                ),
-                "runtime" => (
-                    verify_generated_tree(Path::new(&top), tree, family, env),
-                    "npm run generate:runtime",
-                ),
-                "styles" => (
-                    verify_generated_tree(Path::new(&top), tree, family, env),
-                    "npm run generate:styles",
-                ),
-                _ => (
-                    Err(landing_err(
-                        "landing requires generated-output reconciliation",
-                    )),
-                    "the owning generator",
-                ),
-            }
-        };
-        let family_results: Vec<(String, ProjectResult<()>, &'static str)> = if families.len() <= 1
-        {
-            families
-                .into_iter()
-                .map(|family| {
-                    let (verification, command) = verify_family(&family);
-                    (family, verification, command)
-                })
-                .collect()
-        } else {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = families
-                    .into_iter()
-                    .map(|family| {
-                        scope.spawn(move || {
-                            let (verification, command) = verify_family(&family);
-                            (family, verification, command)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or_else(|_| {
-                            (
-                                String::new(),
-                                Err(landing_err("generated verification worker panicked")),
-                                "the owning generator",
-                            )
-                        })
-                    })
-                    .collect()
-            })
-        };
-        for (family, verification, command) in family_results {
-            if let Err(error) = verification {
-                let mut outcome = refused_json(
-                    &error.to_string(),
-                    vec![family],
-                    &format!("Run {command} against the merged sources and retry."),
-                );
-                outcome["repair_kind"] = json!("generated_outputs");
-                return Ok(outcome);
-            }
+        if let Some(outcome) = candidate_verify::verify_affected_generated_families(
+            Path::new(&top),
+            tree,
+            &changed_paths,
+            env,
+        ) {
+            return Ok(outcome);
         }
         let mut plan = cl_plan_steps_rust(
             &top,
@@ -1851,7 +1766,9 @@ fn publish_verified_inner(
             .as_array()
             .ok_or_else(|| landing_err("Git did not return landing refusals"))?;
         match mode {
-            PublicationMode::Publish | PublicationMode::Queued { .. } => {
+            PublicationMode::Publish
+            | PublicationMode::Queued { .. }
+            | PublicationMode::Delivered { .. } => {
                 if matches!(
                     mode,
                     PublicationMode::Queued {
@@ -2004,6 +1921,23 @@ fn publish_verified_inner(
             &format!("Merge '{}' into '{}'", label, string(&preflight, "target")?),
             env,
         )?;
+        // Verify the materialized merged candidate commit before acquiring
+        // `IndexLock`. Re-runs on every `replan` iteration against the new
+        // combined tree so semantic merge regressions cannot advance `main`.
+        if publishes_tree && !matches!(mode, PublicationMode::Delivered { .. }) {
+            if let Some(refusal) = candidate_verify::verify_before_lock(
+                Path::new(&top),
+                target,
+                head,
+                source,
+                &label,
+                &commit,
+                options,
+                env,
+            )? {
+                return Ok(refusal);
+            }
+        }
 
         if matches!(
             mode,
@@ -3462,6 +3396,7 @@ mod tests {
             root,
             "topic",
             PublicationMode::Publish,
+            &LandOptions::default(),
             &env,
             &SourcePin::running(),
         )
@@ -3484,6 +3419,7 @@ mod tests {
             root,
             "topic",
             PublicationMode::Publish,
+            &LandOptions::default(),
             &env,
             &SourcePin::running(),
         )
@@ -3536,6 +3472,7 @@ mod tests {
             root,
             "topic",
             PublicationMode::Publish,
+            &LandOptions::default(),
             &env,
             &stale_pin(root),
         )

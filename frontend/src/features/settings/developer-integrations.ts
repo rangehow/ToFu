@@ -119,7 +119,7 @@ async function copyWithToast(text: string): Promise<void> {
     toast(t('settings.integrations.copied'), { variant: 'success' });
     return;
   }
-  toast(text, { variant: 'info' });
+  toast(t('convLifecycle.copyFailed'), { variant: 'warning' });
 }
 
 export function resolvePublicBaseUrl(remoteActive: boolean, remoteUrl: string, origin?: string): string {

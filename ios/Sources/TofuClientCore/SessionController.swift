@@ -38,6 +38,7 @@ public final class SessionController: Sendable {
     private let secrets: SecretStore
     private let session: SessionManager
     private let clock: @Sendable () -> Int64
+    private let mutationLock = AsyncMutationLock()
 
     public init(
         store: ProfileStore,
@@ -49,6 +50,13 @@ public final class SessionController: Sendable {
         self.secrets = secrets
         self.session = session
         self.clock = clock
+    }
+
+    private func withMutationLock<T>(_ operation: () async -> T) async -> T {
+        await mutationLock.lock()
+        let result = await operation()
+        await mutationLock.unlock()
+        return result
     }
 
     /// Reuse a password only within the same HTTP origin and code-server
@@ -68,7 +76,9 @@ public final class SessionController: Sendable {
         return nil
     }
 
-    /// Add a new server, store its secret, then attempt the first login.
+    /// Add a new server, commit its SQLite row first (never orphaning a
+    /// Keychain secret on failure/cancellation), store its secret, then
+    /// attempt the first login.
     public func addProfile(
         alias: String,
         baseUrl: String,
@@ -80,46 +90,54 @@ public final class SessionController: Sendable {
         guard !a.isEmpty, ServerUrl.parse(baseUrl) != nil else {
             return .invalidInput(message: "Use a named, credential-free http(s) server URL")
         }
-        guard !Task.isCancelled else { return .invalidInput(message: "Save cancelled") }
-        if await store.getByAlias(a) != nil { return .duplicateAlias }
-        guard !Task.isCancelled else { return .invalidInput(message: "Save cancelled") }
-        let profile = ProfileForm.toProfile(
-            id: 0, alias: a, baseUrl: baseUrl, authType: authType,
-            lastUsedAt: clock(), projectPath: projectPath
-        )
-        // Store the secret FIRST — login reads it via the vault. When the
-        // field is left blank, REUSE a password already stored for the same
-        // host (shared per-host code-server auth), so the user needn't
-        // re-type it.
-        if authType == .codeServerPassword {
-            let effective = secret.isEmpty
-                ? (await findSharedSecret(baseUrl, excludeAlias: a) ?? "")
-                : secret
-            guard !Task.isCancelled else { return .invalidInput(message: "Save cancelled") }
-            if !effective.isEmpty { secrets.putSecret(effective, for: a) }
+        let persisted: Result<Profile, AddResult> = await withMutationLock {
+            guard !Task.isCancelled else { return .failure(.invalidInput(message: "Save cancelled")) }
+            if await store.getByAlias(a) != nil { return .failure(.duplicateAlias) }
+            guard !Task.isCancelled else { return .failure(.invalidInput(message: "Save cancelled")) }
+            let effectiveSecret: String
+            if authType == .codeServerPassword {
+                effectiveSecret = secret.isEmpty
+                    ? (await findSharedSecret(baseUrl, excludeAlias: a) ?? "")
+                    : secret
+                guard !Task.isCancelled else { return .failure(.invalidInput(message: "Save cancelled")) }
+            } else {
+                effectiveSecret = ""
+            }
+            let profile = ProfileForm.toProfile(
+                id: 0, alias: a, baseUrl: baseUrl, authType: authType,
+                lastUsedAt: clock(), projectPath: projectPath
+            )
+            let id = await store.insert(profile)
+            guard id > 0 else {
+                return .failure(.invalidInput(message: "Could not save this server to storage."))
+            }
+            if authType == .codeServerPassword, !effectiveSecret.isEmpty {
+                secrets.putSecret(effectiveSecret, for: a)
+            }
+            var saved = profile
+            saved.id = id
+            return .success(saved)
         }
-        let id = await store.insert(profile)
-        var saved = profile
-        saved.id = id
-        // Nonthrowing persistence may finish after Cancel. Keep the committed
-        // row/vault coherent, but never start a new sign-in for that intent.
-        guard !Task.isCancelled else {
-            return .added(profile: saved, login: .error(message: "Save cancelled after persistence"))
+        switch persisted {
+        case .failure(let early):
+            return early
+        case .success(let saved):
+            // Nonthrowing persistence may finish after Cancel. Keep the committed
+            // row/vault coherent, but never start a new sign-in for that intent.
+            guard !Task.isCancelled else {
+                return .added(profile: saved, login: .error(message: "Save cancelled after persistence"))
+            }
+            let result = await session.login(saved)
+            return .added(profile: saved, login: result)
         }
-        let result = await session.login(saved)
-        return .added(profile: saved, login: result)
     }
 
     /// Edit an existing profile. Handles four cases in one entry point:
     ///  - rename (alias change) → move the secret key,
     ///  - new secret provided → overwrite it,
+    ///  - switching away from password auth → clear stored secret,
     ///  - URL origin change → purge + re-login (via updateUrlAndReauth),
-    ///  - plain field change → persist + re-login.
-    ///
-    /// Returns BOTH the login outcome and the row as actually PERSISTED. The
-    /// caller must not reconstruct the edited profile itself: the two branches
-    /// write different rows (the host-change path nils `cookieHost` and may
-    /// refresh `instanceUuid`).
+    ///  - metadata-only edit → preserve cookieHost so supervisor stays signed in.
     public func editProfile(
         current: Profile,
         newAlias: String,
@@ -132,58 +150,71 @@ public final class SessionController: Sendable {
         guard !a.isEmpty, let newServer = ServerUrl.parse(newUrl) else {
             return ProfileResult(login: .error(message: "Use a named, credential-free http(s) server URL"), persisted: current)
         }
-        guard !Task.isCancelled else {
-            return ProfileResult(login: .error(message: "Save cancelled"), persisted: current)
-        }
-        if let owner = await store.getByAlias(a), owner.id != current.id {
-            return ProfileResult(login: .error(message: "A server with this name already exists"), persisted: current)
-        }
-        guard !Task.isCancelled else {
-            return ProfileResult(login: .error(message: "Save cancelled"), persisted: current)
-        }
-        let oldSecret = secrets.secretFor(current.alias)
-        let targetSecret = a == current.alias ? oldSecret : secrets.secretFor(a)
-        let existingSecret = oldSecret ?? targetSecret
-        let shared = newAuthType == .codeServerPassword && newSecret.isEmpty && (existingSecret ?? "").isEmpty
-            ? await findSharedSecret(newServer.raw, excludeAlias: a) : nil
-        guard !Task.isCancelled else {
-            return ProfileResult(login: .error(message: "Save cancelled"), persisted: current)
-        }
-        let ppRaw = newProjectPath?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let pp = (ppRaw?.isEmpty == false) ? ppRaw : nil
+        let persistedResult: ProfileResult? = await withMutationLock {
+            guard !Task.isCancelled else {
+                return ProfileResult(login: .error(message: "Save cancelled"), persisted: current)
+            }
+            if let owner = await store.getByAlias(a), owner.id != current.id {
+                return ProfileResult(login: .error(message: "A server with this name already exists"), persisted: current)
+            }
+            guard !Task.isCancelled else {
+                return ProfileResult(login: .error(message: "Save cancelled"), persisted: current)
+            }
+            let oldSecret = secrets.secretFor(current.alias)
+            let targetSecret = a == current.alias ? oldSecret : secrets.secretFor(a)
+            let existingSecret = oldSecret ?? targetSecret
+            let shared = newAuthType == .codeServerPassword && newSecret.isEmpty && (existingSecret ?? "").isEmpty
+                ? await findSharedSecret(newServer.raw, excludeAlias: a) : nil
+            guard !Task.isCancelled else {
+                return ProfileResult(login: .error(message: "Save cancelled"), persisted: current)
+            }
+            let ppRaw = newProjectPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pp = (ppRaw?.isEmpty == false) ? ppRaw : nil
 
-        // Prepare, but do not mutate the vault before the row commits. Blank
-        // keeps this profile's credential or reuses a same-origin password.
-        let effectiveSecret = !newSecret.isEmpty ? newSecret
-            : ((existingSecret ?? "").isEmpty ? (shared ?? existingSecret) : existingSecret)
-        let reconcile: @Sendable (Profile) -> Bool = { [secrets] _ in
-            secrets.applyProfileEdit(from: current.alias, to: a,
-                expectedOldSecret: oldSecret, expectedNewSecret: targetSecret, secret: effectiveSecret)
-        }
+            // Prepare, but do not mutate the vault before the row commits.
+            // Switching away from password auth with a blank secret clears the
+            // stored credential instead of leaving it orphaned in Keychain.
+            let effectiveSecret: String?
+            if newAuthType != .codeServerPassword && newSecret.isEmpty {
+                effectiveSecret = nil
+            } else if !newSecret.isEmpty {
+                effectiveSecret = newSecret
+            } else {
+                effectiveSecret = (existingSecret ?? "").isEmpty ? (shared ?? existingSecret) : existingSecret
+            }
+            let reconcile: @Sendable (Profile) -> Bool = { [secrets] _ in
+                secrets.applyProfileEdit(from: current.alias, to: a,
+                    expectedOldSecret: oldSecret, expectedNewSecret: targetSecret, secret: effectiveSecret)
+            }
 
-        // Legacy sanitization is an explicit edit projection, never a saved
-        // auth migration. Retain the old safe authority for cookie purging.
-        let oldUrl = ServerUrl.sanitizeForStorage(current.baseUrl)
-        let oldOrigin = oldUrl.flatMap { ServerUrl.parse($0)?.origin }
-        let newOrigin = newServer.origin
-        var base = current
-        if let oldUrl { base.baseUrl = oldUrl }
-        base.alias = a
-        base.authType = newAuthType
-        base.projectPath = pp
+            // Legacy sanitization is an explicit edit projection, never a saved
+            // auth migration. Retain the old safe authority for cookie purging.
+            let oldUrl = ServerUrl.sanitizeForStorage(current.baseUrl)
+            let oldOrigin = oldUrl.flatMap { ServerUrl.parse($0)?.origin }
+            let newOrigin = newServer.origin
+            var base = current
+            if let oldUrl { base.baseUrl = oldUrl }
+            base.alias = a
+            base.authType = newAuthType
+            base.projectPath = pp
 
-        if let oldOrigin, oldOrigin != newOrigin {
-            // URL origin changed → the purge-and-relogin path owns persistence,
-            // so it also owns what the persisted row looks like.
-            let reauth = await session.updateUrlAndReauth(base, newUrl: newServer.raw, onPersisted: reconcile)
-            return ProfileResult(login: reauth.login, persisted: reauth.persisted)
+            if let oldOrigin, oldOrigin != newOrigin {
+                let reauth = await session.updateUrlAndReauth(base, newUrl: newServer.raw, onPersisted: reconcile)
+                return ProfileResult(login: reauth.login, persisted: reauth.persisted)
+            }
+            var updated = ProfileForm.toProfile(
+                id: current.id, alias: a, baseUrl: newServer.raw, authType: newAuthType,
+                lastUsedAt: current.lastUsedAt, projectPath: pp
+            )
+            // Metadata-only edits (alias / projectPath) keep cookieHost intact so
+            // signed-in SSO / managed servers are not falsely marked signed out.
+            if current.baseUrl == newServer.raw && current.authType == newAuthType {
+                updated.cookieHost = current.cookieHost
+            }
+            let saved = await session.persistEditAndLogin(updated, previous: current, onPersisted: reconcile)
+            return ProfileResult(login: saved.login, persisted: saved.persisted)
         }
-        let updated = ProfileForm.toProfile(
-            id: current.id, alias: a, baseUrl: newServer.raw, authType: newAuthType,
-            lastUsedAt: current.lastUsedAt, projectPath: pp
-        )
-        let saved = await session.persistEditAndLogin(updated, previous: current, onPersisted: reconcile)
-        return ProfileResult(login: saved.login, persisted: saved.persisted)
+        return persistedResult ?? ProfileResult(login: .error(message: "Edit failed"), persisted: current)
     }
 
     /// Activate a profile (make it current): bump recency, then log in.
@@ -217,10 +248,40 @@ public final class SessionController: Sendable {
         return ProfileResult(login: await session.login(current), persisted: current)
     }
 
-    /// Delete a profile and its stored secret (never orphan a credential).
+    /// Delete a profile row first, then remove its stored secret only once the
+    /// row is confirmed gone and no other row shares that alias.
     public func deleteProfile(_ profile: Profile) async {
-        guard !Task.isCancelled else { return }
-        secrets.removeSecret(profile.alias)
-        await store.deleteById(profile.id)
+        await withMutationLock {
+            guard !Task.isCancelled else { return }
+            await store.deleteById(profile.id)
+            guard await store.getById(profile.id) == nil else { return }
+            if await store.getByAlias(profile.alias) == nil {
+                secrets.removeSecret(profile.alias)
+            }
+        }
+    }
+}
+
+/// FIFO async mutex serializing SQLite + Keychain profile mutations.
+private actor AsyncMutationLock {
+    private var locked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func lock() async {
+        if !locked {
+            locked = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func unlock() {
+        if !waiters.isEmpty {
+            waiters.removeFirst().resume()
+        } else {
+            locked = false
+        }
     }
 }

@@ -25,6 +25,22 @@ type ManagedHtmlElement = HTMLElement & {
 
 const liOuterHtmlCache = new WeakMap<Element, string>();
 const tableNodeOuterHtmlCache = new WeakMap<Element, string>();
+/** Pre-enrichment HTML snapshot per mounted top-level block child, owned solely
+ * by stable-dom so post-paint enrichments (expanded code blocks, async hljs,
+ * KaTeX, inline citations) never break prefix matching and wipe siblings. */
+const childSourceHtml = new WeakMap<Element, string>();
+
+function recordAllChildrenSourceHtml(node: HTMLElement): void {
+  for (let child = node.firstElementChild; child; child = child.nextElementSibling) {
+    childSourceHtml.set(child, child.outerHTML);
+  }
+}
+
+function recordFragmentChildrenSourceHtml(fragment: DocumentFragment): void {
+  for (let child = fragment.firstElementChild; child; child = child.nextElementSibling) {
+    childSourceHtml.set(child, child.outerHTML);
+  }
+}
 
 function clearStreamingOffsets(node: ManagedHtmlElement): void {
   delete node._tofuTailOffset;
@@ -234,7 +250,7 @@ function updateTailOffset(
     // Only serialize the final block (or locate it within the small tail slice)
     // once when the tail element changes; steady-state in-place patches keep
     // their exact `knownTailOffset` in O(1) without calling `tail.outerHTML`.
-    const serialized = tail.outerHTML;
+    const serialized = childSourceHtml.get(tail) ?? tail.outerHTML;
     const found = html.lastIndexOf(serialized);
     if (found < searchFrom || html.slice(found + serialized.length).trim()) {
       clearStreamingOffsets(managedNode);
@@ -306,6 +322,7 @@ export function setManagedHtml(node: HTMLElement, html: string): boolean {
   const managedNode = node as ManagedHtmlElement;
   if (managedNode._tofuRenderedHtml === html) return false;
   node.innerHTML = html;
+  recordAllChildrenSourceHtml(node);
   managedNode._tofuRenderedHtml = html;
   updateTailOffset(managedNode, html, 0);
   return true;
@@ -334,7 +351,7 @@ function replaceChangedMarkdownSuffix(node: HTMLElement, html: string, previous?
       || tail.tagName === 'UL' || isStreamingTable(tail)))
       || children.some(isExpandedCodeBlock);
     for (const child of children) {
-      const serialized = child.outerHTML;
+      const serialized = childSourceHtml.get(child) ?? child.outerHTML;
       const start = previous.indexOf(serialized, boundary);
       const end = start + serialized.length;
       if (start < 0 || previous.slice(boundary, start).trim()
@@ -348,6 +365,7 @@ function replaceChangedMarkdownSuffix(node: HTMLElement, html: string, previous?
   // changed multi-block tail must not destroy an identical reading prefix.
   const template = node.ownerDocument.createElement('template');
   template.innerHTML = html.slice(boundary);
+  recordFragmentChildrenSourceHtml(template.content);
   const appendedSingleElement = template.content.children.length === 1;
   // The last tokens can arrive with highlighting. Keep expanded fences and
   // the reader's place in the final paragraph, list or table through settlement.
@@ -355,9 +373,11 @@ function replaceChangedMarkdownSuffix(node: HTMLElement, html: string, previous?
     let current = retained ? retained.nextElementSibling : node.firstElementChild;
     for (const next of Array.from(template.content.children)) {
       if (!current) break;
+      const nextSourceHtml = childSourceHtml.get(next) ?? next.outerHTML;
       if ((current === node.lastElementChild
         && (patchInlinePrefix(current, next) || patchStreamingList(current, next) || patchStreamingTable(current, next)))
         || (isExpandedCodeBlock(current) && patchStreamingPre(current, next))) {
+        childSourceHtml.set(current, nextSourceHtml);
         while (current.previousSibling && current.previousSibling !== retained) {
           current.previousSibling.remove();
         }
@@ -733,16 +753,23 @@ function patchStreamingTableFromOffsets(
     suffixIndex ? newSuffixRows[suffixIndex - 1].nextSibling : suffixBody.firstChild);
   while (tail.nextSibling) node.removeChild(tail.nextSibling);
   template.content.removeChild(parsedRoot);
+  recordFragmentChildrenSourceHtml(template.content);
+  const firstTrailing = template.content.firstElementChild;
   const hadTrailingSiblings = template.content.children.length > 0;
   node.appendChild(template.content);
   managedNode._tofuRenderedHtml = html;
   if (!hadTrailingSiblings && node.lastElementChild === tail) {
+    childSourceHtml.set(tail, html.slice(boundary).trimEnd());
     managedNode._tofuTailElement = tail;
     managedNode._tofuTailOffset = boundary;
     managedNode._tofuTableRowInfo = recordTableRowInfo(
       tail, html, boundary, rowInfo, Math.max(0, retainedCount - 1),
     );
   } else {
+    const firstTrailingHtml = firstTrailing ? childSourceHtml.get(firstTrailing) : undefined;
+    const tailEnd = firstTrailingHtml ? html.indexOf(firstTrailingHtml, resumeOffset) : -1;
+    if (tailEnd > boundary) childSourceHtml.set(tail, html.slice(boundary, tailEnd).trimEnd());
+    else childSourceHtml.delete(tail);
     updateTailOffset(managedNode, html, resumeOffset);
   }
   return true;
@@ -784,6 +811,9 @@ function patchStreamingPreFromOffsets(
   }
   managedNode._tofuRenderedHtml = html;
   managedNode._tofuPreCodeCloseOffset = html.length - closeTag.length;
+  if (managedNode._tofuTailOffset !== undefined && managedNode._tofuTailOffset <= html.length) {
+    childSourceHtml.set(tail, html.slice(managedNode._tofuTailOffset).trimEnd());
+  }
   return true;
 }
 
@@ -858,16 +888,23 @@ function patchStreamingListFromOffsets(
   }
   while (tail.nextSibling) node.removeChild(tail.nextSibling);
   template.content.removeChild(parsedList);
+  recordFragmentChildrenSourceHtml(template.content);
+  const firstTrailing = template.content.firstElementChild;
   const hadTrailingSiblings = template.content.children.length > 0;
   node.appendChild(template.content);
   managedNode._tofuRenderedHtml = html;
   if (!hadTrailingSiblings && node.lastElementChild === tail) {
+    childSourceHtml.set(tail, html.slice(boundary).trimEnd());
     managedNode._tofuTailElement = tail;
     managedNode._tofuTailOffset = boundary;
     managedNode._tofuListLiEnds = recordListLiEnds(
       tail, html, boundary, liEnds, Math.max(0, retainedCount - 1),
     );
   } else {
+    const firstTrailingHtml = firstTrailing ? childSourceHtml.get(firstTrailing) : undefined;
+    const tailEnd = firstTrailingHtml ? html.indexOf(firstTrailingHtml, resumeOffset) : -1;
+    if (tailEnd > boundary) childSourceHtml.set(tail, html.slice(boundary, tailEnd).trimEnd());
+    else childSourceHtml.delete(tail);
     updateTailOffset(managedNode, html, resumeOffset);
   }
   return true;
@@ -893,7 +930,7 @@ export function setStreamingMarkdownHtml(node: HTMLElement, html: string): boole
     boundary = trackedOffset;
   } else {
     // Fallback verifies canonical serialization when offsets were not seeded.
-    const oldTail = tail.outerHTML;
+    const oldTail = childSourceHtml.get(tail) ?? tail.outerHTML;
     const found = previous.lastIndexOf(oldTail);
     if (found < 0 || previous.slice(found + oldTail.length).trim()
         || !samePrefixSlice(previous, html, found)) {
@@ -923,7 +960,11 @@ export function setStreamingMarkdownHtml(node: HTMLElement, html: string): boole
 
   const template = node.ownerDocument.createElement('template');
   template.innerHTML = html.slice(boundary);
+  recordFragmentChildrenSourceHtml(template.content);
   const nextTail = template.content.firstChild;
+  const nextTailSourceHtml = nextTail?.nodeType === 1
+    ? childSourceHtml.get(nextTail as Element)
+    : undefined;
   const trailingSiblingCount = template.content.children.length - 1;
   // Patch growing blocks in place to preserve focus, scroll and native selection.
   const patchedInPlace = nextTail?.nodeType === 1
@@ -932,6 +973,7 @@ export function setStreamingMarkdownHtml(node: HTMLElement, html: string): boole
       || patchStreamingList(tail, nextTail as Element)
       || patchStreamingTable(tail, nextTail as Element));
   if (patchedInPlace && nextTail) {
+    if (nextTailSourceHtml !== undefined) childSourceHtml.set(tail, nextTailSourceHtml);
     while (tail.nextSibling) node.removeChild(tail.nextSibling);
     template.content.removeChild(nextTail);
     node.appendChild(template.content);
@@ -961,6 +1003,9 @@ export function resetManagedHtml(node: HTMLElement): void {
   const managedNode = node as ManagedHtmlElement;
   delete managedNode._tofuRenderedHtml;
   clearStreamingOffsets(managedNode);
+  for (let child = node.firstElementChild; child; child = child.nextElementSibling) {
+    childSourceHtml.delete(child);
+  }
 }
 
 /* Unified disclosure-state semantic for the replaceChildren-style blocks:

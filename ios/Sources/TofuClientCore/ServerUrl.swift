@@ -119,27 +119,116 @@ public struct ServerUrl: Equatable, Sendable {
         return retained.isEmpty ? nil : retained
     }
 
-    private static let percentEscapes = try! NSRegularExpression(pattern: #"(?:%[0-9a-fA-F]{2})+"#)
-    private static let browserUserinfo = #"(?i)(?:(?:https?|wss?|ftp):/*|/{2,})[^/?#]*@"#
+    private static let browserUserinfoRegex = try! NSRegularExpression(
+        pattern: #"(?:(?:https?|wss?|ftp):/*|/{2,})[^/?#]*@"#,
+        options: [.caseInsensitive]
+    )
 
-    /// Decode to a fixed point: every pass removes percent-escape bytes, so
-    /// deeply encoded credentials cannot hide beyond an arbitrary layer cap.
-    /// Decode escape runs independently so a legitimate literal percent does
-    /// not prevent inspecting another nested field.
+    /// Decode to a fixed point using linear UTF-8 byte passes without quadratic
+    /// regex rescans. Synchronized `%25` layer collapsing strips shared outer
+    /// encoding layers in O(N) while still inspecting every distinct authority
+    /// representation before any inner character decodes.
     private static func decoded(_ value: String) -> String? {
         var result = value
         while true {
-            // Decoding username escapes may turn an authority into a path;
-            // inspect every representation, not only the final fixed point.
-            let authority = result.replacingOccurrences(of: "\\", with: "/")
-            guard !hasControls(result), !Rx.matches(browserUserinfo, in: authority) else { return nil }
-            let matches = percentEscapes.matches(in: result, range: NSRange(result.startIndex..., in: result))
-            if matches.isEmpty { return result }
-            for match in matches.reversed() {
-                guard let range = Range(match.range, in: result),
-                      let replacement = String(result[range]).removingPercentEncoding else { return nil }
-                result.replaceSubrange(range, with: replacement)
+            guard !hasControls(result) else { return nil }
+            if result.contains("@") {
+                let authority = result.replacingOccurrences(of: "\\", with: "/")
+                let range = NSRange(authority.startIndex..., in: authority)
+                if browserUserinfoRegex.firstMatch(in: authority, range: range) != nil {
+                    return nil
+                }
             }
+            let bytes = Array(result.utf8)
+            guard let (nextBytes, changed) = decodePercentPass(bytes) else { return nil }
+            if !changed { return result }
+            guard let nextString = String(bytes: nextBytes, encoding: .utf8) else { return nil }
+            result = nextString
+        }
+    }
+
+    private static func decodePercentPass(_ bytes: [UInt8]) -> (decoded: [UInt8], changed: Bool)? {
+        let count = bytes.count
+        var hasAnyEscape = false
+        var hasNonPercentEscape = false
+        var minPercent25Chain = Int.max
+
+        var i = 0
+        while i + 2 < count {
+            if bytes[i] == 0x25, let hi = hexVal(bytes[i + 1]), let lo = hexVal(bytes[i + 2]) {
+                hasAnyEscape = true
+                let byteVal = (hi << 4) | lo
+                if byteVal == 0x25 {
+                    var chain = 1
+                    var j = i + 3
+                    while j + 1 < count && bytes[j] == 0x32 && bytes[j + 1] == 0x35 { // "25"
+                        chain += 1
+                        j += 2
+                    }
+                    if chain < minPercent25Chain { minPercent25Chain = chain }
+                    i = j
+                    continue
+                } else {
+                    hasNonPercentEscape = true
+                    i += 3
+                    continue
+                }
+            }
+            i += 1
+        }
+        guard hasAnyEscape else { return (bytes, false) }
+
+        // If every escape in this pass is `%25`, stripping `minPercent25Chain`
+        // consecutive "25" pairs from every `%25` run is mathematically
+        // identical to running `minPercent25Chain` full passes — turning
+        // adversarial O(N^2) `%2525...` payloads into a single linear scan.
+        if !hasNonPercentEscape && minPercent25Chain > 1 && minPercent25Chain < Int.max {
+            var out: [UInt8] = []
+            out.reserveCapacity(count)
+            var idx = 0
+            while idx < count {
+                if idx + 2 < count, bytes[idx] == 0x25,
+                   bytes[idx + 1] == 0x32, bytes[idx + 2] == 0x35 {
+                    out.append(0x25)
+                    idx += 1 + (minPercent25Chain * 2)
+                } else {
+                    out.append(bytes[idx])
+                    idx += 1
+                }
+            }
+            return (out, true)
+        }
+
+        // Normal single UTF-8 percent-decoding pass; validate UTF-8 per escape run
+        // just like String.removingPercentEncoding.
+        var out: [UInt8] = []
+        out.reserveCapacity(count)
+        var idx = 0
+        while idx < count {
+            if idx + 2 < count, bytes[idx] == 0x25,
+               let _ = hexVal(bytes[idx + 1]), let _ = hexVal(bytes[idx + 2]) {
+                var runBytes: [UInt8] = []
+                while idx + 2 < count, bytes[idx] == 0x25,
+                      let hi = hexVal(bytes[idx + 1]), let lo = hexVal(bytes[idx + 2]) {
+                    runBytes.append((hi << 4) | lo)
+                    idx += 3
+                }
+                guard String(bytes: runBytes, encoding: .utf8) != nil else { return nil }
+                out.append(contentsOf: runBytes)
+            } else {
+                out.append(bytes[idx])
+                idx += 1
+            }
+        }
+        return (out, true)
+    }
+
+    private static func hexVal(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: return byte - 0x30
+        case 0x41...0x46: return byte - 0x41 + 10
+        case 0x61...0x66: return byte - 0x61 + 10
+        default: return nil
         }
     }
 

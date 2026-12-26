@@ -564,7 +564,7 @@ export function openRemoteAccess(
   function copyWithToast(text: string): void {
     void copyTextToClipboard(text).then((ok) => {
       if (ok) toast(t('devicesPage.wizard.copied'), { variant: 'success' });
-      else toast(text, { variant: 'info' });
+      else toast(t('convLifecycle.copyFailed'), { variant: 'warning' });
     });
   }
 

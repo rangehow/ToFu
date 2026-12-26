@@ -79,7 +79,9 @@ pub fn auto_retry_turn(
     if disabled || recovery_blocked || attempt >= AUTO_TURN_RETRY_MAX {
         return None;
     }
-    if !AUTO_RETRY_KINDS.contains(&kind) {
+    if crate::engine::delivery_fence::is_delivery_unknown_error_kind(kind)
+        || !AUTO_RETRY_KINDS.contains(&kind)
+    {
         return None;
     }
     Some(auto_turn_backoff_seconds(attempt + 1))
@@ -709,14 +711,15 @@ impl FallbackState {
                 }
             }
             ProviderOutcome::Dropped { detail, .. }
-                if crate::engine::provider_wire::is_delivery_unknown_detail(detail) =>
+                if crate::engine::delivery_fence::is_delivery_unknown_detail(detail) =>
             {
                 // Delivery is unknown after the full request was accepted:
                 // switching models or resending could double-execute/bill.
                 self.empty_stop_retries = 0;
                 FallbackDecision::Fail {
                     kind: FailureKind::ProviderError {
-                        kind: "delivery_unknown".to_string(),
+                        kind: crate::engine::delivery_fence::DELIVERY_UNKNOWN_ERROR_KIND
+                            .to_string(),
                     },
                 }
             }

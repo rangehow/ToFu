@@ -1432,30 +1432,27 @@ function _ensurePaperPreviewChanges() {
   }
   return _paperPreviewChangesPromise;
 }
-function _stateHasPaperPreviewSignal(conversationId, state) {
+const _paperPreviewTurnChecked = new WeakMap();
+function _turnHasPaperPreviewSignal(turn) {
+  if (!turn || typeof turn !== 'object') return false;
+  const cached = _paperPreviewTurnChecked.get(turn);
+  if (cached !== undefined) return cached;
+  const proj = turn.projection;
+  const files = proj?.fileChanges?.files || proj?.modifiedFileList;
+  const found = (Array.isArray(files) && files.some((f) => f?.source === 'overleaf' || (typeof f?.path === 'string' && /\.(?:tex|ltx|bib|cls|sty|bst)$/i.test(f.path))))
+    || (Array.isArray(proj?.toolRounds) && proj.toolRounds.some((r) => typeof r?.toolName === 'string' && (r.toolName.startsWith('mcp__overleaf__') || r.toolName.startsWith('paper_'))));
+  _paperPreviewTurnChecked.set(turn, found);
+  return found;
+}
+function _stateHasPaperPreviewSignal(conversationId, state, update) {
   const conv = runtimeScope.ConversationTurnStore?.findConversation?.(conversationId);
   if (conv?.paperDocument || typeof featureRegistry._paperPreviewActivate === 'function') return true;
-  const turns = state?.turnsById ? Object.values(state.turnsById) : [];
-  for (let i = turns.length - 1; i >= 0; i -= 1) {
-    const proj = turns[i]?.projection;
-    if (!proj) continue;
-    const files = proj.fileChanges?.files || proj.modifiedFileList;
-    if (Array.isArray(files)) {
-      for (const f of files) {
-        if (f?.source === 'overleaf' || (typeof f?.path === 'string' && /\.(?:tex|ltx|bib|cls|sty|bst)$/i.test(f.path))) {
-          return true;
-        }
-      }
-    }
-    const rounds = proj.toolRounds;
-    if (Array.isArray(rounds)) {
-      for (const r of rounds) {
-        const tn = typeof r?.toolName === 'string' ? r.toolName : '';
-        if (tn.startsWith('mcp__overleaf__') || tn.startsWith('paper_')) return true;
-      }
-    }
+  const byId = state?.turnsById;
+  if (!byId) return false;
+  if (update?.changes && !update.changes.reset && Array.isArray(update.changes.turnIds)) {
+    return update.changes.turnIds.some((id) => _turnHasPaperPreviewSignal(byId[id]));
   }
-  return false;
+  return Object.values(byId).some(_turnHasPaperPreviewSignal);
 }
 runtimeScope.PaperPreviewPresentation = Object.freeze({
   activateConversation(conversationId) {
@@ -1473,7 +1470,7 @@ runtimeScope.PaperPreviewPresentation = Object.freeze({
       _paperPreviewChangesImpl.observe(conversationId, state, update);
       return;
     }
-    if (!_stateHasPaperPreviewSignal(conversationId, state)) return;
+    if (!_stateHasPaperPreviewSignal(conversationId, state, update)) return;
     void _ensurePaperPreviewChanges().then((impl) => {
       impl.activateConversation(activeConvId === conversationId ? conversationId : null);
       impl.observe(conversationId, state, update);

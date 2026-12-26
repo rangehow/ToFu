@@ -7,6 +7,7 @@
  * sends the owner's intent and validates the projection it gets back.
  */
 import type { Tofu } from './client.js';
+import type { RequestSignalOptions } from './types.js';
 import {
   PROJECT_TOPOLOGY_BOARD_PATH,
   parseProjectTopologyBoard,
@@ -28,10 +29,10 @@ import {
 export class ProjectDispatchAPI {
   constructor(private c: Tofu) {}
 
-  topologyBoard(projectPath: string): Promise<ProjectTopologyBoard> {
+  topologyBoard(projectPath: string, opts?: RequestSignalOptions): Promise<ProjectTopologyBoard> {
     const query = new URLSearchParams({ project_path: projectPath });
     return this.c
-      ._json('GET', `${PROJECT_TOPOLOGY_BOARD_PATH}?${query}`)
+      ._json('GET', `${PROJECT_TOPOLOGY_BOARD_PATH}?${query}`, { signal: opts?.signal })
       .then((data) => parseProjectTopologyBoard(data));
   }
 
@@ -39,11 +40,13 @@ export class ProjectDispatchAPI {
     projectPath: string,
     decisionId: string,
     chosenOptionId: string,
+    opts?: RequestSignalOptions,
   ): Promise<ResolveDecisionResult> {
     const query = new URLSearchParams({ project_path: projectPath });
     return this.c
       ._json('POST', `${projectDecisionResolvePath(decisionId)}?${query}`, {
         json: { chosenOptionId },
+        signal: opts?.signal,
       })
       .then((data) => parseResolveDecisionResult(data));
   }
@@ -53,12 +56,13 @@ export class ProjectDispatchAPI {
     memoId: string,
     chosenOptionId: string,
     sourceRouterConvId?: string,
+    opts?: RequestSignalOptions,
   ): Promise<ReworkMemoResult> {
     const query = new URLSearchParams({ project_path: projectPath });
     const json: Record<string, unknown> = { chosenOptionId };
     if (sourceRouterConvId) json.sourceRouterConvId = sourceRouterConvId;
     return this.c
-      ._json('POST', `${projectMemoReworkPath(memoId)}?${query}`, { json })
+      ._json('POST', `${projectMemoReworkPath(memoId)}?${query}`, { json, signal: opts?.signal })
       .then((data) => parseReworkMemoResult(data));
   }
 
@@ -66,11 +70,13 @@ export class ProjectDispatchAPI {
     projectPath: string,
     directiveId: string,
     reason: string,
+    opts?: RequestSignalOptions,
   ): Promise<RevokeDirectiveResult> {
     const query = new URLSearchParams({ project_path: projectPath });
     return this.c
       ._json('POST', `${projectDirectiveRevokePath(directiveId)}?${query}`, {
         json: { reason },
+        signal: opts?.signal,
       })
       .then((data) => parseRevokeDirectiveResult(data));
   }

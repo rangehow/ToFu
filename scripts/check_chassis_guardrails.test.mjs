@@ -10,6 +10,7 @@ import {
   DEFAULT_FILE_LINE_CAP,
   evaluateGuardrails,
   isCfgTestAttributeBody,
+  isHandwrittenSizeTrackedFile,
   isProductionRustFile,
   scanRustSource,
   stripNonProductionRust,
@@ -718,6 +719,103 @@ test("evaluateGuardrails ignores target-* and target_* build dirs in both git an
 
     const gitRes = evaluateGuardrails(root, baselinePath);
     assert.equal(gitRes.ok, true, JSON.stringify(gitRes.errors));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("guardrails exclude cargo alternate target-* directories while keeping target-*.ts source files tracked", () => {
+  assert.equal(
+    isProductionRustFile("packages/tofu-db/target-clippy/debug/build/out/src/gen.rs"),
+    false,
+  );
+  assert.equal(
+    isProductionRustFile("packages/tofu-db/target-differential/src/generated.rs"),
+    false,
+  );
+  assert.equal(
+    isHandwrittenSizeTrackedFile("packages/tofu-db/target-clippy/debug/huge.rs"),
+    false,
+  );
+  assert.equal(
+    isHandwrittenSizeTrackedFile("packages/tofu-db/target-differential/out.js"),
+    false,
+  );
+  // A source file whose basename starts with `target-` must remain tracked.
+  assert.equal(
+    isHandwrittenSizeTrackedFile("frontend/src/target-helper.ts"),
+    true,
+  );
+
+  const root = makeTempWorkspace();
+  try {
+    const baselinePath = path.join(root, "docs/chassis_guardrails_baseline.json");
+    fs.writeFileSync(
+      path.join(root, "packages/sample/src/lib.rs"),
+      "pub fn ok() -> u32 { 1 }\n",
+    );
+    writeBaseline(root, baselinePath);
+
+    // Populate alternate target-* dirs inside the crate and at workspace root
+    // with oversized Rust, unwraps, lock-poison panics, minified JSON, and Python.
+    const altDirs = [
+      path.join(root, "packages/sample/target-clippy/debug/build/src"),
+      path.join(root, "packages/sample/target-differential/debug"),
+      path.join(root, "target-clippy/debug"),
+    ];
+    for (const dir of altDirs) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const hugePanicRs =
+      Array.from({ length: DEFAULT_FILE_LINE_CAP + 50 }, (_, i) => `pub const X_${i}: usize = ${i};`).join("\n") +
+      "\npub fn bad(m: &std::sync::Mutex<u32>) -> u32 { *m.lock().unwrap() }\n";
+    fs.writeFileSync(
+      path.join(root, "packages/sample/target-clippy/debug/build/src/gen.rs"),
+      hugePanicRs,
+    );
+    fs.writeFileSync(
+      path.join(root, "packages/sample/target-differential/debug/huge.rs"),
+      hugePanicRs,
+    );
+    const bigObj = { entries: Array.from({ length: 200 }, (_, i) => ({ id: `k_${i}` })) };
+    fs.writeFileSync(
+      path.join(root, "packages/sample/target-clippy/debug/build/src/meta.json"),
+      JSON.stringify(bigObj),
+    );
+    fs.writeFileSync(
+      path.join(root, "target-clippy/debug/build_helper.py"),
+      "print('cargo artifact')\n",
+    );
+
+    const res = evaluateGuardrails(root, baselinePath);
+    assert.equal(res.ok, true, JSON.stringify(res.errors));
+    assert.equal(res.totalProductionUnwraps, 0);
+    assert.equal(res.totalProductionLockPoison, 0);
+    assert.equal(res.pythonFiles, 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("lock-poison regression diagnostic prioritizes typed error propagation over blind into_inner()", () => {
+  const root = makeTempWorkspace();
+  try {
+    const srcFile = path.join(root, "packages/sample/src/lib.rs");
+    const baselinePath = path.join(root, "docs/chassis_guardrails_baseline.json");
+    fs.writeFileSync(srcFile, "pub fn ok() -> u32 { 1 }\n");
+    writeBaseline(root, baselinePath);
+
+    fs.writeFileSync(
+      srcFile,
+      `pub fn bad(m: &std::sync::Mutex<u32>) -> u32 { *m.lock().expect("poison") }\n`,
+    );
+    const res = evaluateGuardrails(root, baselinePath);
+    assert.equal(res.ok, false);
+    const lockErr = res.errors.find((e) => e.includes("[lock-poison regression]"));
+    assert.ok(lockErr, JSON.stringify(res.errors));
+    assert.match(lockErr, /return a typed error/i);
+    assert.match(lockErr, /propagat/i);
+    assert.doesNotMatch(lockErr, /Use `\.unwrap_or_else\(\|p\| p\.into_inner\(\)\)` or return a typed error/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

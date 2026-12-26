@@ -1,5 +1,14 @@
 package com.tofu.client.session
 
+import kotlinx.coroutines.flow.StateFlow
+
+/** Lifecycle state of the encrypted password vault (pure Kotlin for all test tiers). */
+sealed interface VaultState {
+    data object Loading : VaultState
+    data object Ready : VaultState
+    data class Unavailable(val reason: String) : VaultState
+}
+
 /**
  * Read+write seam over the encrypted secret store, so credential-mutating
  * orchestration ([SessionController]) is unit-testable with a fake. The
@@ -18,6 +27,21 @@ interface SecretVault : SecretLookup {
     fun compareAndSetSecret(alias: String, expected: String?, value: String?): Boolean = synchronized(this) {
         replaceObservedSecret(alias, expected, value)
     }
+}
+
+/** Optional recovery seam for AndroidKeyStore-backed vaults ([SecretStore]). */
+interface RecoverableSecretVault : SecretVault {
+    val state: StateFlow<VaultState>
+
+    /** Warm the Keystore/Tink vault off the main thread; safe to call repeatedly. */
+    suspend fun initialize()
+
+    /**
+     * Explicit user-confirmed recovery: deletes ONLY the encrypted password
+     * store (`tofu_secrets`) and re-initializes the vault without touching
+     * Room profiles or local kernel data.
+     */
+    suspend fun resetVault(): Boolean
 }
 
 /**

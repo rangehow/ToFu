@@ -62,10 +62,11 @@ describe('lazy graph asset recovery', () => {
     }
     expect(offerReload).not.toHaveBeenCalled();
     for (const error of [cssFailure, new TypeError('Failed to fetch dynamically imported module'),
-      new TypeError('Importing a module script failed.')]) {
+      new TypeError('Importing a module script failed.'),
+      new Error('wrapped', { cause: new TypeError('Failed to fetch dynamically imported module') })]) {
       recovery.offerRecovery('openSettings', error);
     }
-    expect(offerReload).toHaveBeenCalledTimes(3);
+    expect(offerReload).toHaveBeenCalledTimes(4);
   });
 
   it('recovery remains available when storage cannot persist the feature intent', () => {

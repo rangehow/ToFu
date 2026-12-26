@@ -400,3 +400,21 @@ fn prepare_recovery_base_finalize_and_confirmed_recovery_enforce_gates() {
         .unwrap()
         .contains("complete task"));
 }
+
+#[test]
+fn spawn_subagent_and_delegate_project_work_require_operation_confirmation() {
+    for tool_name in ["spawn_subagent", "delegate_project_work"] {
+        let proj = json!({
+            "toolRounds": [{
+                "toolCallId": "tc-1",
+                "toolName": tool_name,
+                "status": "done"
+            }]
+        });
+        let scan = scan_operations_confirmed(proj.as_object().unwrap(), None);
+        assert_eq!(
+            scan["status"], "unconfirmed",
+            "{tool_name} must be treated as a spawn tool requiring operation confirmation"
+        );
+    }
+}

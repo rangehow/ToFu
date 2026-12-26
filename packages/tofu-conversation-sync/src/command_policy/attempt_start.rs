@@ -14,7 +14,13 @@ pub fn parse_dispatchable_attempt_row(row: &Value) -> Result<Value, String> {
     ) else {
         return Err("Dispatchable attempt has an invalid shape".to_owned());
     };
-    let user_id = obj.get("userId").and_then(Value::as_i64).unwrap_or(0);
+    let Some(user_id) = obj
+        .get("userId")
+        .and_then(Value::as_i64)
+        .filter(|&id| id >= 1)
+    else {
+        return Err("Dispatchable attempt requires a positive owner userId".to_owned());
+    };
     let mut runtime_config = config.clone();
     let req_started_ms = runtime_config.remove(ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY);
     let abort_after_ts = req_started_ms

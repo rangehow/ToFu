@@ -68,7 +68,14 @@ const NESTED_RECEIPT_KEYS: &[&str] = &[
     "childResults",
 ];
 
-const SPAWN_TOOL_NAMES: &[&str] = &["spawn_agents", "manage_agents", "task", "agent"];
+const SPAWN_TOOL_NAMES: &[&str] = &[
+    "spawn_agents",
+    "spawn_subagent",
+    "delegate_project_work",
+    "manage_agents",
+    "task",
+    "agent",
+];
 
 fn is_truthy(v: Option<&Value>) -> bool {
     tofu_contracts::py_compat::py_truthy_opt(v)

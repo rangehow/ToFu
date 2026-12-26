@@ -13,9 +13,10 @@ pub fn extract_turn_error(turn: &Value) -> Option<Value> {
         .and_then(Value::as_str)
         .unwrap_or_default();
     if let Some(err) = turn
-        .get("error")
-        .or_else(|| turn.pointer("/projection/error"))
+        .pointer("/settlement/error")
         .filter(|v| !v.is_null())
+        .or_else(|| turn.get("error").filter(|v| !v.is_null()))
+        .or_else(|| turn.pointer("/projection/error").filter(|v| !v.is_null()))
     {
         if err.is_object() {
             return Some(err.clone());
@@ -25,10 +26,14 @@ pub fn extract_turn_error(turn: &Value) -> Option<Value> {
         }
     }
     if matches!(status, "error" | "failed") {
-        let detail = turn
-            .get("settlementCause")
-            .or_else(|| turn.get("errorMessage"))
-            .and_then(Value::as_str)
+        let detail = tofu_contracts::conversation_supervision::extract_turn_settlement_cause(turn)
+            .or_else(|| {
+                turn.get("settlementCause")
+                    .or_else(|| turn.get("errorMessage"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or("turn failed");
         return Some(json!({"code": "turn_failed", "detail": detail}));
     }

@@ -20,6 +20,7 @@ pub const SEG_SYSTEM_NOTE: &str = "system_note";
 
 const RESUMABLE_FINISH_REASONS: &[&str] = &[
     "interrupted",
+    "truncated",
     "server_offline",
     "premature_close",
     "length",
@@ -64,11 +65,7 @@ fn is_superseded_provider_attempt_round(round_dict: &Value) -> bool {
     let Some(obj) = round_dict.as_object() else {
         return false;
     };
-    if obj
-        .get(SUPERSEDED_PROVIDER_ATTEMPT_FIELD)
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
+    if tofu_contracts::turn_segments::is_superseded_provider_attempt_round(obj) {
         return true;
     }
     let status = obj
@@ -80,7 +77,7 @@ fn is_superseded_provider_attempt_round(round_dict: &Value) -> bool {
     if status != "superseded" {
         return false;
     }
-    if obj.get("toolContent").is_some_and(Value::is_string) {
+    if obj.get("toolContent").is_some_and(|v| !v.is_null()) {
         return false;
     }
     let results = obj.get("results");
@@ -482,29 +479,39 @@ fn build_round_segments(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn place_terminal_tail(
     mut segments: Vec<Value>,
     term_content: &str,
     term_think: &str,
     finish_reason: &str,
+    thinking_signature: Option<&str>,
+    assistant_model_content: Option<&str>,
     trailing_first_tool_index: Option<usize>,
     trailing_batch_live: bool,
     trailing_batch_prose: bool,
 ) -> Vec<Value> {
     let mut terminal_segments: Vec<Value> = Vec::new();
     if !term_think.is_empty() {
-        terminal_segments.push(json!({
-            "type": SEG_THINKING,
-            "text": term_think,
-            "blockId": "thinking:terminal",
-            "deliverable": false,
-            "terminal": true,
-        }));
+        let mut m = Map::new();
+        m.insert("type".into(), Value::String(SEG_THINKING.into()));
+        m.insert("text".into(), Value::String(term_think.into()));
+        m.insert("blockId".into(), Value::String("thinking:terminal".into()));
+        m.insert("deliverable".into(), Value::Bool(false));
+        m.insert("terminal".into(), Value::Bool(true));
+        if let Some(sig) = thinking_signature.filter(|s| !s.is_empty()) {
+            m.insert("signature".into(), Value::String(sig.to_owned()));
+        }
+        terminal_segments.push(Value::Object(m));
     }
-    if !term_content.is_empty() {
+    let model_text = assistant_model_content.filter(|s| !s.is_empty());
+    if !term_content.is_empty() || model_text.is_some() {
         let mut m = Map::new();
         m.insert("type".into(), Value::String(SEG_TEXT.into()));
         m.insert("text".into(), Value::String(term_content.into()));
+        if let Some(mt) = model_text {
+            m.insert("modelText".into(), Value::String(mt.to_owned()));
+        }
         m.insert("blockId".into(), Value::String("text:terminal".into()));
         m.insert("deliverable".into(), Value::Bool(true));
         m.insert("terminal".into(), Value::Bool(true));
@@ -536,6 +543,38 @@ pub fn assemble_archived_rounds_and_tail(
     content: &str,
     thinking: &str,
 ) -> Vec<Value> {
+    assemble_archived_rounds_and_tail_with_finish_reason(rounds, content, thinking, "")
+}
+
+/// Assemble historical public blocks while threading terminal `finish_reason`
+/// so resumable terminal tails (`interrupted`, `truncated`, `length`, etc.)
+/// preserve `resumable: true`.
+pub fn assemble_archived_rounds_and_tail_with_finish_reason(
+    rounds: &[Value],
+    content: &str,
+    thinking: &str,
+    finish_reason: &str,
+) -> Vec<Value> {
+    assemble_archived_rounds_and_tail_with_metadata(
+        rounds,
+        content,
+        thinking,
+        finish_reason,
+        None,
+        None,
+    )
+}
+
+/// Assemble historical public blocks while preserving terminal `finish_reason`,
+/// `thinkingSignature`, and `assistantModelContent`.
+pub fn assemble_archived_rounds_and_tail_with_metadata(
+    rounds: &[Value],
+    content: &str,
+    thinking: &str,
+    finish_reason: &str,
+    thinking_signature: Option<&str>,
+    assistant_model_content: Option<&str>,
+) -> Vec<Value> {
     let mut segments_out: Vec<Value> = Vec::new();
     let mut previous_batch_key: Option<BatchKey> = None;
     let mut trailing_first_tool_index: Option<usize> = None;
@@ -564,12 +603,15 @@ pub fn assemble_archived_rounds_and_tail(
         }
     }
 
-    if !content.is_empty() || !thinking.is_empty() {
+    let has_model_content = assistant_model_content.is_some_and(|s| !s.is_empty());
+    if !content.is_empty() || !thinking.is_empty() || has_model_content {
         segments_out = place_terminal_tail(
             segments_out,
             content,
             thinking,
-            "",
+            finish_reason,
+            thinking_signature,
+            assistant_model_content,
             trailing_first_tool_index,
             trailing_batch_live,
             trailing_batch_prose,
@@ -839,5 +881,86 @@ mod tests {
         assert_eq!(merged[1]["reason"], "short");
         assert_eq!(merged[5]["noteKind"], "intent-stall");
         assert_eq!(merged[5]["action"], "prompt");
+    }
+
+    #[test]
+    fn superseded_round_matches_status_and_badge_and_preserves_signature_and_resumable_finish() {
+        let rounds = vec![
+            json!({
+                "toolCallId": "tc-status",
+                "toolName": "read_file",
+                "toolArgs": "{}",
+                "status": "superseded",
+                "llmRound": 0
+            }),
+            json!({
+                "toolCallId": "tc-badge",
+                "toolName": "read_file",
+                "toolArgs": "{}",
+                "status": "done",
+                "results": [{"badge": "superseded"}],
+                "llmRound": 1
+            }),
+            json!({
+                "toolCallId": "tc-real",
+                "toolName": "read_file",
+                "toolArgs": "{}",
+                "status": "done",
+                "toolContent": "actual output",
+                "results": [{"badge": "superseded"}],
+                "thinking": "round thought",
+                "thinkingSignature": "sig-round-1",
+                "assistantContent": "visible prose",
+                "assistantModelContent": "model prose",
+                "llmRound": 2
+            }),
+        ];
+        let segs = assemble_archived_rounds_and_tail_with_metadata(
+            &rounds,
+            "partial tail",
+            "final thought",
+            "interrupted",
+            Some("sig-terminal"),
+            Some("model tail"),
+        );
+        let tc_status = segs
+            .iter()
+            .find(|s| s["id"] == "tc-status")
+            .expect("tc-status");
+        let tc_badge = segs
+            .iter()
+            .find(|s| s["id"] == "tc-badge")
+            .expect("tc-badge");
+        let tc_real = segs.iter().find(|s| s["id"] == "tc-real").expect("tc-real");
+        assert_eq!(tc_status[SUPERSEDED_PROVIDER_ATTEMPT_FIELD], json!(true));
+        assert_eq!(tc_badge[SUPERSEDED_PROVIDER_ATTEMPT_FIELD], json!(true));
+        assert!(tc_real.get(SUPERSEDED_PROVIDER_ATTEMPT_FIELD).is_none());
+
+        let round_think = segs
+            .iter()
+            .find(|s| s["type"] == SEG_THINKING && s["blockId"] != "thinking:terminal")
+            .expect("round thinking");
+        assert_eq!(round_think["signature"], "sig-round-1");
+        let round_text = segs
+            .iter()
+            .find(|s| s["type"] == SEG_TEXT && s["blockId"] != "text:terminal")
+            .expect("round text");
+        assert_eq!(round_text["modelText"], "model prose");
+
+        let term_think = segs
+            .iter()
+            .find(|s| s["blockId"] == "thinking:terminal")
+            .expect("terminal thinking");
+        assert_eq!(term_think["signature"], "sig-terminal");
+        let term_text = segs
+            .iter()
+            .find(|s| s["blockId"] == "text:terminal")
+            .expect("terminal text");
+        assert_eq!(term_text["modelText"], "model tail");
+        assert_eq!(term_text["resumable"], json!(true));
+
+        let non_resumable =
+            assemble_archived_rounds_and_tail_with_finish_reason(&[], "finished", "", "stop");
+        assert!(non_resumable[0].get("resumable").is_none());
     }
 }

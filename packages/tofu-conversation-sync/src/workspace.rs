@@ -14,6 +14,12 @@ pub fn workspace_path(
     conversation_id: &str,
     owner_user_id: i64,
 ) -> Result<String, (String, String)> {
+    if owner_user_id < 1 {
+        return Err((
+            "ownerUserId".to_owned(),
+            "A positive owner identity is required for a workspace".to_owned(),
+        ));
+    }
     if conversation_id.is_empty() || conversation_id.chars().count() > 256 {
         return Err((
             "conversationId".to_owned(),
@@ -204,6 +210,29 @@ mod tests {
 
     #[test]
     fn workspace_path_enforces_identity_bounds_and_hashes_traversal_safely() {
+        assert_eq!(
+            workspace_path("/var/tofu", "conv-1", 0),
+            Err((
+                "ownerUserId".to_owned(),
+                "A positive owner identity is required for a workspace".to_owned(),
+            ))
+        );
+        assert_eq!(
+            workspace_path("/var/tofu", "conv-1", -5),
+            Err((
+                "ownerUserId".to_owned(),
+                "A positive owner identity is required for a workspace".to_owned(),
+            ))
+        );
+        assert!(!is_conversation_workspace(
+            Some("/var/tofu/data/conversation_workspaces/u0/deadbeef"),
+            "/var/tofu",
+            "conv-1",
+            0
+        ));
+        assert!(
+            resolve_workspace_config(&Map::new(), "conv-1", Some(0), "/var/tofu", true).is_err()
+        );
         assert_eq!(
             workspace_path("/var/tofu", "", 7),
             Err((

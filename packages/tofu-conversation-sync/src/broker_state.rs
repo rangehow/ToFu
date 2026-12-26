@@ -459,11 +459,32 @@ impl BrokerState {
             let Some(sub_id) = obj.get("subId").and_then(Value::as_u64) else {
                 continue;
             };
-            let uid = obj.get("userId").and_then(Value::as_str).unwrap_or("");
-            let cid = obj
+            let Some(uid) = (match obj.get("userId") {
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    let valid_non_zero = match trimmed.parse::<i64>() {
+                        Ok(n) => n >= 1,
+                        Err(_) => !trimmed.is_empty(),
+                    };
+                    valid_non_zero.then(|| trimmed.to_owned())
+                }
+                Some(Value::Number(n)) => n
+                    .as_i64()
+                    .filter(|&id| id >= 1)
+                    .map(|id| id.to_string())
+                    .or_else(|| n.as_u64().filter(|&id| id >= 1).map(|id| id.to_string())),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let Some(cid) = obj
                 .get("conversationId")
                 .and_then(Value::as_str)
-                .unwrap_or("");
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
             let pkey = obj
                 .get("principalKey")
                 .and_then(Value::as_str)
@@ -476,7 +497,7 @@ impl BrokerState {
                 .get("streamGeneration")
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
-            let _ = self.subscribe(uid, cid, pkey, scid, sgen, sub_id);
+            let _ = self.subscribe(&uid, cid, pkey, scid, sgen, sub_id);
         }
     }
 
@@ -790,5 +811,23 @@ mod tests {
         let q = build_repo_query_payload("turn.sync.snapshot", json!({"conversation_id": "c1", "user_id": 1, "turn_limit": 20, "include_artifact_hint": true, "max_projection_bytes": 0}).as_object().unwrap()).unwrap();
         assert_eq!(q["turn_limit"], 20);
         assert!(q.get("max_projection_bytes").is_none());
+    }
+
+    #[test]
+    fn resync_accepts_integer_and_string_user_id_and_fails_closed_on_invalid_owner() {
+        let mut b = BrokerState::new(4);
+        b.resync(&[
+            json!({"subId": 1, "userId": 42, "conversationId": "c1", "principalKey": "owner:42", "streamClientId": "cli-1", "streamGeneration": 1}),
+            json!({"subId": 2, "userId": "7", "conversationId": "c2", "principalKey": "owner:7", "streamClientId": "", "streamGeneration": 0}),
+            json!({"subId": 3, "userId": 0, "conversationId": "c3"}),
+            json!({"subId": 4, "userId": -1, "conversationId": "c4"}),
+            json!({"subId": 5, "userId": "", "conversationId": "c5"}),
+            json!({"subId": 6, "conversationId": "c6"}),
+        ]);
+        assert_eq!(b.snapshot()["active"], 2);
+        assert_eq!(b.wake_targets("42", "c1", Some(1)), vec![1]);
+        assert_eq!(b.wake_targets("7", "c2", Some(1)), vec![2]);
+        assert!(b.wake_targets("0", "c3", Some(1)).is_empty());
+        assert!(b.wake_targets("", "c5", Some(1)).is_empty());
     }
 }

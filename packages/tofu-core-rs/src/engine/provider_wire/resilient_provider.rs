@@ -273,8 +273,11 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                 ));
             }
             if let Some(ref cb) = self.circuit_breaker {
-                if let Some(turn_state) = cb.codex_turn_state(&self.lineage, &target.endpoint_key())
-                {
+                if let Some(turn_state) = cb.codex_turn_state_for_owner(
+                    self.owner_user_id,
+                    &self.lineage,
+                    &target.endpoint_key(),
+                ) {
                     codex_dynamic.push(("x-codex-turn-state".to_owned(), turn_state));
                 }
             }
@@ -286,6 +289,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         Ok(prepared)
     }
 
+    #[cfg(test)]
     pub(in crate::engine) fn maybe_apply_gemini_explicit_cache(
         &self,
         request: &ProviderRequest,
@@ -295,6 +299,26 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         cancel: &CancelToken,
         registry: &GeminiExplicitCacheRegistry,
     ) -> Option<String> {
+        self.maybe_apply_gemini_explicit_cache_partitioned(
+            request,
+            target,
+            prepared,
+            attempt_trace,
+            cancel,
+            registry,
+        )
+        .map(|k| k.cache_key)
+    }
+
+    pub(in crate::engine) fn maybe_apply_gemini_explicit_cache_partitioned(
+        &self,
+        request: &ProviderRequest,
+        target: &WireEndpointTarget,
+        prepared: &mut PreparedRequest,
+        attempt_trace: &str,
+        cancel: &CancelToken,
+        registry: &GeminiExplicitCacheRegistry,
+    ) -> Option<GeminiCachePartitionKey> {
         if target.protocol != Protocol::Gemini || !registry.allows_host(&target.base_url) {
             return None;
         }
@@ -314,24 +338,25 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             return None;
         }
 
+        let partition_key = GeminiCachePartitionKey::for_target(
+            self.owner_user_id,
+            target,
+            prefix.cache_key.clone(),
+        );
         let now = SystemTime::now();
-        let cache_name = match registry.get_live(&prefix.cache_key, now) {
+        let cache_name = match registry.get_live_partitioned(&partition_key, now) {
             Some(existing) => existing,
             None => {
-                let fail_key = (
-                    target.base_url.clone(),
-                    target.wire_model_id.clone(),
-                    prefix.cache_key.clone(),
-                );
-                if registry.is_create_failed(&fail_key.0, &fail_key.1, &fail_key.2) {
+                if registry.is_create_failed_partitioned(&partition_key, now) {
                     return None;
                 }
-                if !registry.try_begin_create(&fail_key) {
+                if !registry.try_begin_create_partitioned(&partition_key) {
                     // Single-flight: another request is already creating this
                     // exact cache prefix; proceed uncached without stampeding.
                     return None;
                 }
                 let create_body = std::mem::take(&mut prefix.create_body);
+                let mut create_status: Option<u16> = None;
                 let result = (|| -> Option<String> {
                     let create_url = wire::gemini_cached_contents_url(&target.base_url);
                     let create_req = SealedRequest {
@@ -345,6 +370,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         .transport
                         .open_stream(&create_req, &create_trace, cancel)
                         .ok()?;
+                    create_status = Some(stream.status);
                     if stream.status != 200 {
                         return None;
                     }
@@ -372,15 +398,20 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                     if SystemTime::now() >= expire_time {
                         return None;
                     }
-                    registry.insert(prefix.cache_key.clone(), name.clone(), expire_time);
+                    registry.insert_partitioned(partition_key.clone(), name.clone(), expire_time);
                     Some(name)
                 })();
-                registry.finish_create(&fail_key);
+                registry.finish_create_partitioned(&partition_key);
                 match result {
                     Some(name) => name,
                     None => {
-                        if !cancel.is_cancelled() {
-                            registry.record_create_failure(&fail_key.0, &fail_key.1, &fail_key.2);
+                        if !cancel.is_cancelled()
+                            && create_status.is_some_and(is_deterministic_gemini_cache_rejection)
+                        {
+                            registry.record_create_failure_partitioned(
+                                partition_key,
+                                SystemTime::now(),
+                            );
                         }
                         return None;
                     }
@@ -388,10 +419,9 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             }
         };
 
-        let cache_key = prefix.cache_key.clone();
         let rewritten = wire::gemini_apply_cached_content_from_prefix(prefix, &cache_name)?;
         prepared.sealed.payload = rewritten;
-        Some(cache_key)
+        Some(partition_key)
     }
 
     /// Execute one request across ranked endpoints with bounded transient retry,
@@ -771,23 +801,28 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             let mut had_rate_limit_or_overload = false;
             let mut pass_all_have_long_reset = true;
             let mut pass_saw_transient = false;
+            let eligible_targets: Vec<WireEndpointTarget> = targets
+                .iter()
+                .filter(|t| !skipped_endpoint_keys.contains(&t.endpoint_key()))
+                .cloned()
+                .collect();
+            if eligible_targets.is_empty() {
+                break;
+            }
             let candidate_targets: Vec<&WireEndpointTarget> = match &self.circuit_breaker {
                 Some(cb) => cb.select_available_for_lineage_for_owner(
                     self.owner_user_id,
-                    targets,
+                    &eligible_targets,
                     &lineage_model_key,
                 ),
-                None => targets.iter().collect(),
-            }
-            .into_iter()
-            .filter(|t| !skipped_endpoint_keys.contains(&t.endpoint_key()))
-            .collect();
+                None => eligible_targets.iter().collect(),
+            };
             if candidate_targets.is_empty() {
                 if let Some(ref cb) = self.circuit_breaker {
                     let now_ms = cb.now_ms();
                     if let Some(outcome) = build_all_unavailable_outcome(
                         &request.model,
-                        targets,
+                        &eligible_targets,
                         cb,
                         self.owner_user_id,
                         now_ms,
@@ -930,7 +965,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                     };
                     let active_gemini_cache_key =
                         if metered_protocol.is_none() && !skip_gemini_explicit_cache {
-                            self.maybe_apply_gemini_explicit_cache(
+                            self.maybe_apply_gemini_explicit_cache_partitioned(
                                 request,
                                 target,
                                 &mut prepared,
@@ -998,21 +1033,14 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             // replay on a fresh connection/route within the
                             // bounded budget.
                             if let Some(ref cb) = self.circuit_breaker {
-                                let state = cb.record_transient_failure_for_owner(
+                                cb.record_target_transient_failure_for_owner(
                                     self.owner_user_id,
-                                    &ep_key,
+                                    target,
+                                    &request.model,
+                                    None,
+                                    Some("endpoint_unreachable"),
+                                    &detail,
                                 );
-                                if state == CircuitState::Open {
-                                    cb.record_supply_failure_for_owner(
-                                        self.owner_user_id,
-                                        target,
-                                        &request.model,
-                                        None,
-                                        Some("endpoint_unreachable"),
-                                        &detail,
-                                        false,
-                                    );
-                                }
                             }
                             had_transient = true;
                             pass_saw_transient = true;
@@ -1195,15 +1223,20 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                     && target.oauth_context.is_some() =>
                                 {
                                     refreshed_401 = true;
-                                    let mgr = self.oauth_manager.as_ref().expect("checked");
-                                    let oauth_ctx = target.oauth_context.as_ref().expect("checked");
+                                    let (Some(mgr), Some(oauth_ctx)) = (
+                                        self.oauth_manager.as_ref(),
+                                        target.oauth_context.as_ref(),
+                                    ) else {
+                                        return (report.outcome, total_attempts);
+                                    };
                                     let failed_token = target.bearer_token();
-                                    match mgr.force_refresh_access_token(
+                                    match mgr.force_refresh_access_token_with_cancel(
                                         oauth_ctx.owner_user_id,
                                         &oauth_ctx.tenant_id,
                                         &oauth_ctx.secret_reference,
                                         oauth_ctx.provider_kind,
                                         &failed_token,
+                                        cancel,
                                     ) {
                                         Ok(fresh) => {
                                             refreshed_target =
@@ -1211,25 +1244,94 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                             continue;
                                         }
                                         Err(err) => {
-                                            if let Some(ref cb) = self.circuit_breaker {
-                                                cb.record_transient_failure_for_owner(
-                                                    self.owner_user_id,
-                                                    &ep_key,
+                                            if cancel.is_cancelled() {
+                                                return (
+                                                    ProviderOutcome::Cancelled {
+                                                        partial_text: String::new(),
+                                                    },
+                                                    total_attempts,
                                                 );
                                             }
-                                            let revoked_outcome = ProviderOutcome::HttpError {
+                                            let has_sibling = cand_idx + 1 < total_candidates;
+                                            let now_ms = self
+                                                .circuit_breaker
+                                                .as_ref()
+                                                .map(|cb| cb.now_ms())
+                                                .unwrap_or_else(current_unix_ms);
+                                            if err.kind == RouteResolveErrorKind::CredentialRevoked
+                                            {
+                                                if let Some(ref cb) = self.circuit_breaker {
+                                                    cb.record_supply_failure_for_owner(
+                                                        self.owner_user_id,
+                                                        target,
+                                                        &request.model,
+                                                        Some(401),
+                                                        Some("credential_revoked"),
+                                                        &err.detail,
+                                                        true,
+                                                    );
+                                                }
+                                                skipped_endpoint_keys.insert(ep_key);
+                                                failed_sources.push(build_failed_source_entry(
+                                                    target,
+                                                    401,
+                                                    "credential_revoked",
+                                                    now_ms,
+                                                    None,
+                                                ));
+                                                if first_failed_provider.is_none() {
+                                                    first_failed_provider = Some((
+                                                        target_source_label(target),
+                                                        "credential_revoked",
+                                                    ));
+                                                }
+                                                let revoked_outcome = ProviderOutcome::HttpError {
+                                                    status: 401,
+                                                    partial_text: String::new(),
+                                                    detail: err.detail,
+                                                };
+                                                if has_sibling {
+                                                    last_outcome = Some(revoked_outcome);
+                                                    break;
+                                                }
+                                                return (revoked_outcome, total_attempts);
+                                            }
+                                            if let Some(ref cb) = self.circuit_breaker {
+                                                cb.record_target_transient_failure_for_owner(
+                                                    self.owner_user_id,
+                                                    target,
+                                                    &request.model,
+                                                    Some(401),
+                                                    Some("oauth_refresh_failed"),
+                                                    &err.detail,
+                                                );
+                                            }
+                                            let refresh_outcome = ProviderOutcome::HttpError {
                                                 status: 401,
                                                 partial_text: String::new(),
                                                 detail: err.detail,
                                             };
-                                            let has_sibling = cand_idx + 1 < total_candidates;
-                                            if err.kind == RouteResolveErrorKind::CredentialRevoked
-                                                && has_sibling
-                                            {
-                                                last_outcome = Some(revoked_outcome);
+                                            if has_sibling {
+                                                failed_sources.push(build_failed_source_entry(
+                                                    target,
+                                                    401,
+                                                    "oauth_refresh_failed",
+                                                    now_ms,
+                                                    None,
+                                                ));
+                                                if first_failed_provider.is_none() {
+                                                    first_failed_provider = Some((
+                                                        target_source_label(target),
+                                                        "oauth_refresh_failed",
+                                                    ));
+                                                }
+                                                had_transient = true;
+                                                pass_saw_transient = true;
+                                                pass_all_have_long_reset = false;
+                                                last_outcome = Some(refresh_outcome);
                                                 break;
                                             }
-                                            return (revoked_outcome, total_attempts);
+                                            return (refresh_outcome, total_attempts);
                                         }
                                     }
                                 }
@@ -1257,11 +1359,11 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                     && self.transport.allows_response_retry()
                                     && !emitted_any
                                     && partial_text.is_empty()
-                                    && matches!(*status, 400 | 404)
+                                    && matches!(*status, 400 | 403 | 404)
                                     && active_gemini_cache_key.is_some() =>
                                 {
-                                    if let Some(cache_key) = active_gemini_cache_key.as_deref() {
-                                        gemini_cache.evict(cache_key);
+                                    if let Some(cache_key) = active_gemini_cache_key.as_ref() {
+                                        gemini_cache.evict_partitioned(cache_key);
                                     }
                                     skip_gemini_explicit_cache = true;
                                     continue;
@@ -1487,11 +1589,13 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                             now_ms,
                                         );
                                         if let Some(ref cb) = self.circuit_breaker {
-                                            cb.record_rate_limit_for_owner(
+                                            cb.record_target_rate_limit_for_owner(
                                                 self.owner_user_id,
-                                                &ep_key,
+                                                target,
+                                                &request.model,
                                                 exact_reset_ms,
                                                 response_meta.quota.clone(),
+                                                detail,
                                             );
                                         }
                                         let delta_secs = exact_reset_ms
@@ -1526,9 +1630,13 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                     } else {
                                         pass_all_have_long_reset = false;
                                         if let Some(ref cb) = self.circuit_breaker {
-                                            cb.record_transient_failure_for_owner(
+                                            cb.record_target_transient_failure_for_owner(
                                                 self.owner_user_id,
-                                                &ep_key,
+                                                target,
+                                                &request.model,
+                                                Some(*status),
+                                                Some("upstream_transient"),
+                                                detail,
                                             );
                                         }
                                         if let Some(secs) = header_retry_after {
@@ -1725,9 +1833,13 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                     // within the bounded budget.
                                     pass_all_have_long_reset = false;
                                     if let Some(ref cb) = self.circuit_breaker {
-                                        cb.record_transient_failure_for_owner(
+                                        cb.record_target_transient_failure_for_owner(
                                             self.owner_user_id,
-                                            &ep_key,
+                                            target,
+                                            &request.model,
+                                            None,
+                                            Some("stream_aborted"),
+                                            detail,
                                         );
                                     }
                                     had_transient = true;

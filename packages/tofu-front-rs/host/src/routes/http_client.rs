@@ -795,8 +795,8 @@ async fn send_request_with_client(
 
 /// Perform a bounded outbound request validating the initial URL AND every
 /// redirect hop (`301`/`302`/`303`/`307`/`308`) against the SSRF policy
-/// before connecting. Uses a dial-time [`PublicOnlyDnsResolver`] with
-/// `.no_proxy()` so neither DNS rebinding nor proxy DNS can bypass SSRF.
+/// before connecting. Direct dials use [`PublicOnlyDnsResolver`] with
+/// `.no_proxy()`; configured operator/managed proxies are honored per `docs/NETWORK.md`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn request_bytes_public_validated_redirects(
     method: &str,
@@ -821,7 +821,7 @@ pub(crate) async fn request_bytes_public_validated_redirects(
         https_only,
         allow_hosts_env,
         true,
-        false,
+        true,
         PUBLIC_FETCH_MAX_REDIRECTS,
     )
     .await

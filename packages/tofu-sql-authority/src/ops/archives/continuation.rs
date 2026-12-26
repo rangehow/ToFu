@@ -470,8 +470,8 @@ fn identity(session: &Session<'_>, payload: &Payload, lock: bool) -> OpResult<(i
     let conversation_id = required_text(payload, "conversation_id", 256)?;
     let lane_id = required_text(payload, "lane_id", 256)?;
     if lock {
-        session.lock_key("conversation", &format!("{user_id}:{conversation_id}"));
-        session.lock_key("turn_conversation", &format!("{user_id}:{conversation_id}"));
+        session.lock_key("conversation", &format!("{user_id}:{conversation_id}"))?;
+        session.lock_key("turn_conversation", &format!("{user_id}:{conversation_id}"))?;
     }
     let owned = session.fetch_one(
         "SELECT 1 AS present FROM storage_conversations WHERE id=? AND user_id=?",
@@ -509,7 +509,7 @@ pub(crate) fn continuation_put_for_lane(
         proj_map.get("turns").and_then(Value::as_array).and_then(|turns| turns.last()).cloned().unwrap_or(Value::Null);
     let witness_turn = witness[0].as_str().unwrap_or_default().to_owned();
     if lock_turn_attempt {
-        session.lock_key("turn_attempt", &witness_turn);
+        session.lock_key("turn_attempt", &witness_turn)?;
     }
     let row = session.fetch_one(
         "SELECT * FROM storage_conversation_turns WHERE conversation_id=? \

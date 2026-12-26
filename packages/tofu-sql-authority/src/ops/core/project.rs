@@ -72,7 +72,7 @@ pub fn project_recent_list(session: &Session<'_>, payload: &Payload) -> OpResult
 
 pub fn project_recent_touch(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let key = recent_project_key(payload)?;
-    session.lock_key(RECENT_PROJECT_NAMESPACE, &key);
+    session.lock_key(RECENT_PROJECT_NAMESPACE, &key)?;
     let current = record_get_value(session, RECENT_PROJECT_NAMESPACE, &key)?;
     let mut value = as_dict(get(&current, "value"))?;
     let path = required_text(payload, "project_path", 4096)?;
@@ -117,7 +117,7 @@ pub fn project_recent_touch_many(session: &Session<'_>, payload: &Payload) -> Op
 
 pub fn project_recent_clear(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let owner_prefix = recent_project_prefix(payload)?;
-    session.lock_key(RECENT_PROJECT_NAMESPACE, &owner_prefix);
+    session.lock_key(RECENT_PROJECT_NAMESPACE, &owner_prefix)?;
     let deleted = session.execute(
         "DELETE FROM storage_records WHERE namespace = ? AND record_key LIKE ?",
         &params![RECENT_PROJECT_NAMESPACE, owner_prefix + "%"],
@@ -233,7 +233,7 @@ pub fn project_relink(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     let new_key = format!("{user_id}:{new_path}");
     let locks: BTreeSet<&String> = [&old_key, &new_key].into_iter().collect();
     for key in locks {
-        session.lock_key(RECENT_PROJECT_NAMESPACE, key);
+        session.lock_key(RECENT_PROJECT_NAMESPACE, key)?;
     }
     let current = record_get_value(session, RECENT_PROJECT_NAMESPACE, &old_key)?;
     let Value::Object(value) = get(&current, "value") else {
@@ -608,7 +608,7 @@ fn project_brain_relink_scope(
     let mut keys = [old_project_key.clone(), new_project_key.clone()];
     keys.sort();
     for key in &keys {
-        session.lock_key("project_brain.project", &format!("{owner_user_id}:{key}"));
+        session.lock_key("project_brain.project", &format!("{owner_user_id}:{key}"))?;
     }
     let select = "SELECT projection_json,updated_at_ms \
                   FROM storage_project_brain_projects \

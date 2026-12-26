@@ -120,7 +120,7 @@ fn tenant_user_document(row: &Row) -> OpResult<Value> {
 
 fn allocate_owner_user_id(session: &Session<'_>) -> OpResult<i64> {
     let sequence_name = "owner_user_id";
-    session.lock_key("identity.owner.allocate", sequence_name);
+    session.lock_key("identity.owner.allocate", sequence_name)?;
     let sequence = session.fetch_one(
         "SELECT next_value FROM storage_identity_sequences WHERE sequence_name = ?",
         &params![sequence_name],
@@ -213,7 +213,7 @@ fn tenant_user_create(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     if !metadata.is_object() {
         return protocol("Invalid tenant user metadata");
     }
-    session.lock_key("tenant.user.email", &email);
+    session.lock_key("tenant.user.email", &email)?;
     if session.fetch_one("SELECT id FROM tenant_users WHERE email = ?", &params![&email])?.is_some() {
         return fail("database_conflict", "Tenant user email already exists");
     }
@@ -635,8 +635,8 @@ pub(super) fn credential_create(session: &Session<'_>, payload: &Payload) -> OpR
     if !account_user_id.is_empty() && account_rejected(session, &account_user_id, owner_user_id)? {
         return fail("database_conflict", "Credential account is missing, inactive, or owned by another principal");
     }
-    session.lock_key("identity.credential", &credential_id);
-    session.lock_key("identity.credential.secret", &secret_hash);
+    session.lock_key("identity.credential", &credential_id)?;
+    session.lock_key("identity.credential.secret", &secret_hash)?;
     if session
         .fetch_one(
             "SELECT id FROM auth_credentials WHERE id = ? OR secret_hash = ?",
@@ -685,7 +685,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, ?)",
 
 fn credential_create_if_owner_empty(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (owner_user_id, tenant_id) = owner_boundary(payload)?;
-    session.lock_key("identity.credential.bootstrap", &format!("{tenant_id}:{owner_user_id}"));
+    session.lock_key("identity.credential.bootstrap", &format!("{tenant_id}:{owner_user_id}"))?;
     let existing = session.fetch_one(
         "SELECT 1 AS present FROM auth_credentials \
 WHERE owner_user_id = ? AND tenant_id = ? \

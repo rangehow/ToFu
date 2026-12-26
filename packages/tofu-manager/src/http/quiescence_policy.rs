@@ -544,7 +544,7 @@ impl RestartTriggerDecision {
     ///   it deliberately did not wait for settlement (one observation taken, and
     ///   `observed:false` says so);
     /// * `planned_restart` — the engine was read: it reported zero (the restart
-    ///   had nothing to wait for) or a count the drain will force-settle.
+    ///   had nothing to wait for) or a last gate count, not a drain outcome.
     pub fn settlement(&self) -> &'static str {
         match self.outcome.as_str() {
             "not-serving" => "nothing_to_settle",
@@ -555,8 +555,8 @@ impl RestartTriggerDecision {
             "not-waited" => "planned_restart_without_waiting",
             // A deadline that fires while the engine still reports live attempts
             // is an explicit override, never the generic planned restart: the
-            // drain force-settles work that was still running, and the record
-            // names that fact next to the count.
+            // legacy label describes the gate decision, not a terminal drain
+            // outcome or a count of attempts actually cancelled.
             "deadline" if self.in_flight_at_release.is_some_and(|count| count > 0) => {
                 "live_attempts_force_settled"
             }

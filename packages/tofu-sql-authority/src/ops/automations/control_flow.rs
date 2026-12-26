@@ -17,7 +17,7 @@ pub(crate) fn authorize(
     payload: &Payload,
 ) -> OpResult<Identity> {
     let job = format!("automation-run:{:x}", Sha256::digest(admission.run_key.as_bytes()));
-    session.lock_key("automation_run", &admission.run_key);
+    session.lock_key("automation_run", &admission.run_key)?;
     let Some(parent) = super::runs::record(session, "run", &admission.run_key)? else {
         return fail("database_conflict", "Automation flow parent run is missing");
     };

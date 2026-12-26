@@ -687,3 +687,219 @@ fn worker_jobs_fencing_lease_reclaim_defer_cancel_and_terminal_immutability() {
 
     harness.close();
 }
+
+#[test]
+fn worker_job_active_list_projects_attempt_id_when_present() {
+    let harness = Harness::new();
+    let now = Harness::now_ms();
+
+    harness.command(
+        "worker_job.enqueue",
+        json!({
+            "user_id": 11,
+            "task_id": "conversation-attempt:att-42",
+            "task_kind": "conversation-attempt",
+            "idempotency_key": "active-idem-1",
+            "now_ms": now,
+            "available_at_ms": now,
+            "payload": {"conversationId": "conv-active-1", "attemptId": "att-42", "note": "with-attempt"},
+        }),
+    );
+    harness.command(
+        "worker_job.enqueue",
+        json!({
+            "user_id": 11,
+            "task_id": "conversation-plan:plan-9",
+            "task_kind": "conversation-plan",
+            "idempotency_key": "active-idem-2",
+            "now_ms": now + 1,
+            "available_at_ms": now + 1,
+            "payload": {"conversationId": "conv-active-2", "note": "without-attempt"},
+        }),
+    );
+
+    let active = harness.query(
+        "worker_job.active.list",
+        json!({"user_id": 11, "task_kinds": ["conversation-attempt", "conversation-plan"]}),
+    );
+    let rows = active.as_array().expect("active list array");
+    assert_eq!(rows.len(), 2);
+
+    let with_attempt = rows.iter().find(|r| r["taskId"] == "conversation-attempt:att-42").expect("attempt job");
+    assert_eq!(with_attempt["userId"], 11);
+    assert_eq!(with_attempt["taskKind"], "conversation-attempt");
+    assert_eq!(with_attempt["conversationId"], "conv-active-1");
+    assert_eq!(with_attempt["attemptId"], "att-42");
+
+    let without_attempt = rows.iter().find(|r| r["taskId"] == "conversation-plan:plan-9").expect("plan job");
+    assert_eq!(without_attempt["taskKind"], "conversation-plan");
+    assert_eq!(without_attempt["conversationId"], "conv-active-2");
+    assert!(without_attempt.get("attemptId").is_none(), "attemptId must be omitted when absent: {without_attempt}");
+
+    harness.close();
+}
+
+#[test]
+fn record_list_forbids_segmented_namespaces_uses_byte_order_and_sorts_segments_numerically() {
+    let harness = Harness::new();
+
+    // Generic `record.list` MUST fail closed on segmented/owner-sensitive namespaces.
+    for forbidden_ns in ["task_results", "swarm.run_results.v1"] {
+        let err = harness.query_err("record.list", json!({"namespace": forbidden_ns, "limit": 10}));
+        assert_eq!(
+            err.code, "database_unsupported",
+            "expected database_unsupported for generic record.list on {forbidden_ns}, got {err:?}"
+        );
+    }
+
+    // Byte-order collation (`COLLATE BINARY`): uppercase `'Z'` (0x5A) sorts before lowercase `'a'` (0x61).
+    for key in ["case/a", "case/Z", "case/b", "case/A"] {
+        harness.command(
+            "record.put",
+            json!({"namespace": "app.byteorder.v1", "key": key, "value": {"k": key}, "expected_version": 0}),
+        );
+    }
+    let page = harness.query("record.list", json!({"namespace": "app.byteorder.v1", "prefix": "case/", "limit": 10}));
+    let keys: Vec<&str> = page.as_array().unwrap().iter().map(|r| r["key"].as_str().unwrap()).collect();
+    assert_eq!(keys, vec!["case/A", "case/Z", "case/a", "case/b"]);
+
+    // Multibyte UTF-8 `task_id` and non-zero-padded numeric segment versions (`2` vs `10`)
+    // must assemble via indexed range scan and numeric version order (NOT lexicographic `"10" < "2"`).
+    let task_id = "任务-utf8";
+    harness.command(
+        "record.put",
+        json!({
+            "namespace": "task_results_segments",
+            "key": format!("{task_id}:2"),
+            "expected_version": 0,
+            "value": {"from": [0, 0, 0], "rounds": [{"r": 2}], "segments": [{"s": 2}], "messages": [{"m": 2}]},
+        }),
+    );
+    harness.command(
+        "record.put",
+        json!({
+            "namespace": "task_results_segments",
+            "key": format!("{task_id}:10"),
+            "expected_version": 0,
+            "value": {"from": [1, 1, 1], "rounds": [{"r": 10}], "segments": [{"s": 10}], "messages": [{"m": 10}]},
+        }),
+    );
+    // Unrelated key with a shared prefix + different separator must NOT leak into assembly.
+    harness.command(
+        "record.put",
+        json!({
+            "namespace": "task_results_segments",
+            "key": format!("{task_id}-other:1"),
+            "expected_version": 0,
+            "value": {"from": [0, 0, 0], "rounds": [{"r": 999}], "segments": [], "messages": []},
+        }),
+    );
+    harness.command(
+        "record.put",
+        json!({
+            "namespace": "task_results",
+            "key": task_id,
+            "expected_version": 0,
+            "value": {"status": "completed", "_segmented": {"upto": 10, "lens": [2, 2, 2]}},
+        }),
+    );
+    let assembled = harness.query("record.get", json!({"namespace": "task_results", "key": task_id}));
+    assert_eq!(assembled["value"]["toolRounds"], json!([{"r": 2}, {"r": 10}]));
+    assert_eq!(assembled["value"]["segments"], json!([{"s": 2}, {"s": 10}]));
+    assert_eq!(assembled["value"]["messages_snapshot"], json!([{"m": 2}, {"m": 10}]));
+
+    harness.close();
+}
+
+#[test]
+fn queue_autopilot_arm_returns_user_id_and_lease_ops_enforce_row_instance_id() {
+    let harness = Harness::new();
+    let now = Harness::now_ms();
+
+    harness.command(
+        "conversation.create",
+        json!({"conv_id": "conv-q-1", "user_id": 11, "title": "Queue Test", "created_at": now, "settings": {}}),
+    );
+
+    // `queue.autopilot.arm` returns `"userId"` both when newly armed (`armed: true`) and when already armed.
+    let armed = harness.command(
+        "queue.autopilot.arm",
+        json!({"conv_id": "conv-q-1", "user_id": 11, "queue_id": "auto-q-1", "config": {"mode": "test"}}),
+    );
+    assert_eq!(armed["armed"], true);
+    assert_eq!(armed["userId"], 11);
+    assert_eq!(armed["queueId"], "auto-q-1");
+
+    let already =
+        harness.command("queue.autopilot.arm", json!({"conv_id": "conv-q-1", "user_id": 11, "queue_id": "auto-q-2"}));
+    assert_eq!(already["armed"], false);
+    assert_eq!(already["userId"], 11);
+
+    // Enqueue and dequeue a row to observe its `rowInstanceId`.
+    let enq = harness.command(
+        "queue.enqueue",
+        json!({
+            "conv_id": "conv-q-1",
+            "user_id": 11,
+            "queue_id": "q-row-1",
+            "payload": {"text": "hello"},
+            "kind": "real",
+            "created_at_ms": now,
+        }),
+    );
+    let row_instance_id = enq["rowInstanceId"].as_str().expect("rowInstanceId on enqueue").to_owned();
+    assert!(!row_instance_id.is_empty());
+
+    let deq = harness
+        .command("queue.dequeue", json!({"conv_id": "conv-q-1", "user_id": 11, "now_ms": now, "lease_ms": 60_000}));
+    assert_eq!(deq["rowInstanceId"], row_instance_id);
+
+    // Mismatched `expected_row_instance_id` MUST refuse binding and releasing.
+    let stale_bind = harness.command(
+        "queue.lease.bind",
+        json!({
+            "queue_id": "q-row-1",
+            "user_id": 11,
+            "task_id": "task-1",
+            "now_ms": now,
+            "lease_ms": 60_000,
+            "expected_row_instance_id": "wrong-instance-id",
+        }),
+    );
+    assert_eq!(stale_bind["bound"], false);
+
+    let ok_bind = harness.command(
+        "queue.lease.bind",
+        json!({
+            "queue_id": "q-row-1",
+            "user_id": 11,
+            "task_id": "task-1",
+            "now_ms": now,
+            "lease_ms": 60_000,
+            "expected_row_instance_id": row_instance_id,
+        }),
+    );
+    assert_eq!(ok_bind["bound"], true);
+
+    let stale_release = harness.command(
+        "queue.lease.release",
+        json!({
+            "queue_id": "q-row-1",
+            "user_id": 11,
+            "expected_row_instance_id": "wrong-instance-id",
+        }),
+    );
+    assert_eq!(stale_release["released"], false);
+
+    let ok_release = harness.command(
+        "queue.lease.release",
+        json!({
+            "queue_id": "q-row-1",
+            "user_id": 11,
+            "expected_row_instance_id": row_instance_id,
+        }),
+    );
+    assert_eq!(ok_release["released"], true);
+
+    harness.close();
+}

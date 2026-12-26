@@ -137,7 +137,7 @@ pub(crate) fn cancelled_evaluation_frontier(
     timer: &str,
     count: i64,
 ) -> OpResult<bool> {
-    session.lock_key("timer", timer);
+    session.lock_key("timer", timer)?;
     let row = session.fetch_one_for_update(
         "SELECT id FROM storage_timers WHERE id=? AND user_id=? AND status='cancelled' AND poll_count=?",
         &params![timer, owner, count],
@@ -245,7 +245,7 @@ fn timer_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     if py_strip(&instruction).is_empty() && py_strip(&required_text(payload, "condition_command", 20000)?).is_empty() {
         return fail("database_protocol_error", "Missing readiness condition");
     }
-    session.lock_key("timer", &timer_id);
+    session.lock_key("timer", &timer_id)?;
     if session.fetch_one("SELECT 1 FROM storage_timers WHERE id = ?", &params![&timer_id])?.is_some() {
         return fail("database_conflict", "Timer already exists");
     }
@@ -352,7 +352,7 @@ fn timer_create_literal(session: &Session<'_>, payload: &Payload, creation: &Val
 fn timer_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let timer_id = timer_id(payload)?;
     let user_id = timer_owner(payload)?;
-    session.lock_key("timer", &timer_id);
+    session.lock_key("timer", &timer_id)?;
     let now = match payload.get("now") {
         None => SqlValue::Text(tofu_contracts::utc::format_utc_iso8601(crate::ops::core::records::now_ms() / 1000)),
         Some(value) if crate::json::truthy(value) => bind(value)?,
@@ -414,7 +414,7 @@ fn deliver_timer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     };
     let id = timer_id(payload)?;
     let owner = timer_owner(payload)?;
-    session.lock_key("timer", &id);
+    session.lock_key("timer", &id)?;
     let timer = timer_get(session, payload)?;
     if timer.is_null() {
         return Ok(json!({"outcome":"missing"}));
@@ -535,7 +535,7 @@ fn timer_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         }
         let timer_id = timer_id(payload)?;
         let owner = timer_owner(payload)?;
-        session.lock_key("timer", &timer_id);
+        session.lock_key("timer", &timer_id)?;
         let row = session.fetch_one_for_update(
             &format!("SELECT {} FROM storage_timers WHERE id=? AND user_id=?", columns()),
             &params![&timer_id, owner],
@@ -572,7 +572,7 @@ fn timer_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     if values.is_empty() {
         return fail("database_protocol_error", "Empty timer update");
     }
-    session.lock_key("timer", &timer_id);
+    session.lock_key("timer", &timer_id)?;
     let assignments: Vec<String> = values.iter().map(|(key, _)| format!("{key} = ?")).collect();
     let expected_status = match payload.get("expected_status") {
         None | Some(Value::Null) => None,
@@ -602,7 +602,7 @@ fn start_paid_check(session: &Session<'_>, payload: &Payload, value: &Value) -> 
     if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "paid_check")) {
         return fail("database_protocol_error", "Conflicting paid timer check fields");
     }
-    session.lock_key("timer", &timer_id);
+    session.lock_key("timer", &timer_id)?;
     let row = session.fetch_one_for_update(
         &format!("SELECT {} FROM storage_timers WHERE id=? AND user_id=?", columns()),
         &params![&timer_id, owner],
@@ -734,7 +734,7 @@ fn commit_immediate_check(
     };
     let id = timer_id(payload)?;
     let owner = timer_owner(payload)?;
-    session.lock_key("timer", &id);
+    session.lock_key("timer", &id)?;
     let row = session.fetch_one_for_update(
         &format!("SELECT {} FROM storage_timers WHERE id=? AND user_id=?", columns()),
         &params![&id, owner],
@@ -795,11 +795,11 @@ fn poll_append(session: &Session<'_>, payload: &Payload, require_active: bool) -
     let timer_id = timer_id(payload)?;
     let user_id = timer_owner(payload)?;
     let poll_id = text_or(payload, "poll_id", "", Some(80));
-    session.lock_key("timer", &timer_id);
+    session.lock_key("timer", &timer_id)?;
     let timer = session
         .fetch_one("SELECT status FROM storage_timers WHERE id=? AND user_id=?", &params![&timer_id, user_id])?;
     let Some(timer) = timer else { return fail("database_not_found", "Timer not found") };
-    session.lock_key("timer_poll_log", "global");
+    session.lock_key("timer_poll_log", "global")?;
     if !poll_id.is_empty() {
         let existing = session.fetch_one(
             "SELECT id FROM storage_timer_poll_log WHERE timer_id=? AND poll_id=?",
@@ -860,7 +860,7 @@ fn timer_poll_commit_inner(
 ) -> OpResult<Value> {
     let timer_id = timer_id(payload)?;
     let user_id = timer_owner(payload)?;
-    session.lock_key("timer", &timer_id);
+    session.lock_key("timer", &timer_id)?;
     let row = session.fetch_one_for_update(
         &format!("SELECT {} FROM storage_timers WHERE id=? AND user_id=?", columns()),
         &params![&timer_id, user_id],
@@ -938,7 +938,7 @@ fn timer_progress(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let timer_id = timer_id(payload)?;
     let user_id = timer_owner(payload)?;
     let now = required_text(payload, "poll_time", 64)?;
-    session.lock_key("timer", &timer_id);
+    session.lock_key("timer", &timer_id)?;
     let changed = session.execute(
         "UPDATE storage_timers SET poll_count=poll_count+1, \
          last_poll_at=?, last_poll_decision=?, last_poll_reason=?, updated_at=? \

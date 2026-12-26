@@ -172,8 +172,8 @@ pub(super) fn run_digest(run: &str) -> Vec<u8> {
     Sha256::digest(run.as_bytes()).to_vec()
 }
 
-pub(super) fn lock_run(session: &Session<'_>, run: &str) {
-    session.lock_key("swarm.run", &hex::encode(run_digest(run)));
+pub(super) fn lock_run(session: &Session<'_>, run: &str) -> OpResult<()> {
+    session.lock_key("swarm.run", &hex::encode(run_digest(run)))
 }
 
 #[derive(Clone, Debug)]
@@ -252,7 +252,7 @@ pub(super) fn parse_identity(payload: &Payload) -> OpResult<SwarmIdentity> {
 }
 
 pub(super) fn session_header(session: &Session<'_>, key: &str) -> OpResult<Option<Row>> {
-    session.lock_key("swarm.session", key);
+    session.lock_key("swarm.session", key)?;
     session.fetch_one(
         "SELECT conv_id, task_id, config_json, specs_json, status, updated_at FROM swarm_sessions WHERE swarm_key = ?",
         &params![key],
@@ -493,7 +493,7 @@ pub(crate) fn put_mailbox(session: &Session<'_>, payload: &Payload) -> OpResult<
     if !py_eq(&Value::from(epoch), &receipt_epoch) {
         return fail("database_conflict", "Mailbox writer epoch changed");
     }
-    session.lock_key("record", &format!("{SWARM_MAILBOX_NAMESPACE}:{key}"));
+    session.lock_key("record", &format!("{SWARM_MAILBOX_NAMESPACE}:{key}"))?;
     let current = record_get_owned(session, payload)?;
     if truthy(&current) {
         let valid = match current.get("value") {
@@ -637,7 +637,7 @@ pub(super) fn native_live_roster(session: &Session<'_>, identity: &Value) -> OpR
 pub(super) fn finish_native_member(session: &Session<'_>, identity: &Value) -> OpResult<bool> {
     let run = identity["run_id"].as_str().unwrap_or("");
     let owner = identity["owner_id"].as_i64().unwrap_or(0);
-    lock_run(session, run);
+    lock_run(session, run)?;
     let Some(mut receipt) = lifecycle_row(session, run, Some(owner))?.filter(|receipt| {
         receipt.get("identity") == Some(identity) && receipt.get("disposition").is_none_or(Value::is_null)
     }) else {
@@ -668,7 +668,7 @@ fn put_archive_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value
         return fail("database_conflict", "Swarm archive address or seal is invalid");
     }
     let run = value.and_then(|v| v.get("swarmRunId")).and_then(Value::as_str).unwrap_or("");
-    lock_run(session, run);
+    lock_run(session, run)?;
     let receipt = lifecycle_row(session, run, None)?;
     if let Some(ref receipt) = receipt {
         if !receipt.get("disposition").unwrap_or(&Value::Null).is_null() {
@@ -681,7 +681,7 @@ fn put_archive_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     if !py_eq(&Value::from(epoch), &receipt_epoch) {
         return fail("database_conflict", "Swarm archive requires its exact current swarm writer");
     }
-    session.lock_key("record", &format!("{SWARM_RUN_RESULT_NAMESPACE}:{key}"));
+    session.lock_key("record", &format!("{SWARM_RUN_RESULT_NAMESPACE}:{key}"))?;
     let current = record_get_owned(session, payload)?;
     if truthy(&current) && current["value"].get("sealedByTeardown") == Some(&Value::Bool(true)) {
         return fail("database_conflict", "Swarm archive is sealed");
@@ -758,7 +758,7 @@ fn verify_archives(session: &Session<'_>, identity: &SwarmIdentity) -> OpResult<
         }
         let agent_id = agent.text("agent_id");
         let key = swarm_run_result_key(identity.owner_id, &identity.run_id, &agent_id);
-        session.lock_key("record", &format!("{SWARM_RUN_RESULT_NAMESPACE}:{key}"));
+        session.lock_key("record", &format!("{SWARM_RUN_RESULT_NAMESPACE}:{key}"))?;
         let mut get_payload = Map::new();
         get_payload.insert("namespace".into(), Value::from(SWARM_RUN_RESULT_NAMESPACE));
         get_payload.insert("key".into(), Value::from(key.as_str()));
@@ -814,7 +814,7 @@ pub(super) fn delete_exact(session: &Session<'_>, payload: &Payload) -> OpResult
         return protocol("Invalid trusted swarm disposition");
     };
     let header = session_header(session, &identity.swarm_key)?;
-    lock_run(session, &identity.run_id);
+    lock_run(session, &identity.run_id)?;
     let mut receipt = lifecycle_row(session, &identity.run_id, None)?;
     let exact = matches_header(header.as_ref(), &identity)?;
     let unchanged = json!({"deleted": false, "mailboxes_changed": 0});

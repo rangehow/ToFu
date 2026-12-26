@@ -69,7 +69,7 @@ pub(super) fn recover_paid_check(session: &Session<'_>, payload: &Payload, value
     if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "paid_recover")) {
         return fail("database_protocol_error", "Conflicting paid timer recovery fields");
     }
-    session.lock_key("timer", &timer_id);
+    session.lock_key("timer", &timer_id)?;
     let row = session.fetch_one_for_update(
         &format!("SELECT {} FROM storage_timers WHERE id=? AND user_id=?", columns()),
         &params![&timer_id, owner],
@@ -111,7 +111,7 @@ fn execute_transport(
     let Some(payer) = evaluation.payer.as_ref() else {
         return fail("database_protocol_error", "Timer model transport requires a payer");
     };
-    session.lock_key("timer", timer_id);
+    session.lock_key("timer", timer_id)?;
     let (observation_key, observation) = read_observation(session, owner, request)?;
     let receipt = &observation["value"];
     let claim = &evaluation.worker_claim;

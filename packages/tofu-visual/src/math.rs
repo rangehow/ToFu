@@ -10,13 +10,19 @@
 
 use regex::Regex;
 use std::collections::HashMap;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MATH_COMPILE_TIMEOUT: Duration = Duration::from_secs(20);
+const TOOL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const KILL_WAIT_GRACE: Duration = Duration::from_millis(200);
+const KILL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const LATEX_BASE_PT: f64 = 12.0;
+
+static MATH_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 struct CachedMathSvg {
@@ -31,24 +37,36 @@ fn math_cache() -> &'static Mutex<HashMap<String, CachedMathSvg>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn is_valid_math_hex_color(t: &str) -> bool {
+    t.starts_with('#')
+        && (t.len() == 4 || t.len() == 7)
+        && t[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn sanitize_color(raw: Option<&str>) -> String {
     let Some(t) = raw.map(str::trim) else {
         return "currentColor".to_string();
     };
-    if t.starts_with('#')
-        && (t.len() == 4 || t.len() == 7)
-        && t[1..].chars().all(|c| c.is_ascii_hexdigit())
-    {
+    if is_valid_math_hex_color(t) {
         t.to_string()
     } else {
         "currentColor".to_string()
     }
 }
 
-/// Reject dangerous TeX file/shell primitives inside `{{MATH:...}}` expressions.
+/// Reject dangerous TeX file/shell primitives and `^^` escape sequences inside `{{MATH:...}}`.
 pub fn is_safe_math_expr(expr: &str) -> bool {
     let trimmed = expr.trim();
     if trimmed.is_empty() || trimmed.len() > 600 {
+        return false;
+    }
+    // Reject TeX `^^` character-code escapes (e.g. `\^^69nput` bypassing `\input`)
+    // and non-whitespace control characters.
+    if trimmed.contains("^^")
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
         return false;
     }
     let lc = trimmed.to_ascii_lowercase();
@@ -59,17 +77,28 @@ pub fn is_safe_math_expr(expr: &str) -> bool {
         "\\openin",
         "\\openout",
         "\\read",
+        "\\readline",
         "\\catcode",
         "\\def",
         "\\edef",
         "\\gdef",
         "\\xdef",
         "\\let",
+        "\\futurelet",
         "\\csname",
         "\\special",
         "\\immediate",
         "\\verbatim",
         "\\usepackage",
+        "\\scantokens",
+        "\\directlua",
+        "\\luaexec",
+        "\\pdfliteral",
+        "\\newwrite",
+        "\\newread",
+        "\\newcommand",
+        "\\renewcommand",
+        "\\expandafter",
     ] {
         if lc.contains(forbidden) {
             return false;
@@ -78,32 +107,200 @@ pub fn is_safe_math_expr(expr: &str) -> bool {
     true
 }
 
+#[cfg(unix)]
+fn configure_isolated_process_group(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_isolated_process_group(_cmd: &mut Command) {}
+
+#[cfg(any(unix, test))]
+fn should_signal_process_group(pid: u32, self_pid: u32, caller_pgid: Option<u32>) -> bool {
+    pid > 1
+        && pid <= i32::MAX as u32
+        && pid != self_pid
+        && matches!(caller_pgid, Some(pgid) if pgid != pid)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat_pgid(stat: &str) -> Option<u32> {
+    let after_comm = stat.rfind(')')?.checked_add(1)?;
+    stat.get(after_comm..)?
+        .split_whitespace()
+        .nth(2)?
+        .parse::<u32>()
+        .ok()
+}
+
+#[cfg(target_os = "linux")]
+fn current_process_group_id() -> Option<u32> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    parse_proc_stat_pgid(&stat)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn current_process_group_id() -> Option<u32> {
+    let output = Command::new("/bin/ps")
+        .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&output.stdout)
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()
+}
+
+#[cfg(unix)]
+fn unix_kill_program() -> Option<&'static str> {
+    if Path::new("/bin/kill").is_file() {
+        Some("/bin/kill")
+    } else if Path::new("/usr/bin/kill").is_file() {
+        Some("/usr/bin/kill")
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn wait_killer_bounded(child: &mut Child) {
+    let deadline = Instant::now() + KILL_WAIT_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                std::thread::sleep(remaining.min(KILL_POLL_INTERVAL));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_process_group_if_owned(pid: u32) {
+    if !should_signal_process_group(pid, std::process::id(), current_process_group_id()) {
+        return;
+    }
+    let Some(program) = unix_kill_program() else {
+        return;
+    };
+    let Ok(mut killer) = Command::new(program)
+        .args(["-s", "KILL", "--", &format!("-{pid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    wait_killer_bounded(&mut killer);
+}
+
+#[cfg(not(unix))]
+fn kill_process_group_if_owned(_pid: u32) {}
+
+struct ProcessGroupGuard {
+    child: Child,
+    reaped: bool,
+}
+
+impl ProcessGroupGuard {
+    fn new(child: Child) -> Self {
+        Self {
+            child,
+            reaped: false,
+        }
+    }
+
+    fn kill_group_and_reap(&mut self) {
+        kill_process_group_if_owned(self.child.id());
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_group_and_reap();
+    }
+}
+
 fn run_bounded_cmd(cmd: &mut Command, cwd: &Path, timeout: Duration) -> bool {
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let Ok(mut child) = cmd.spawn() else {
+    configure_isolated_process_group(cmd);
+    let Ok(child) = cmd.spawn() else {
         return false;
     };
+    let mut guard = ProcessGroupGuard::new(child);
     let start = Instant::now();
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+        match guard.child.try_wait() {
+            Ok(Some(status)) => {
+                guard.reaped = true;
+                kill_process_group_if_owned(guard.child.id());
+                return status.success();
+            }
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    guard.kill_group_and_reap();
                     return false;
                 }
                 std::thread::sleep(Duration::from_millis(12));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                guard.kill_group_and_reap();
                 return false;
             }
         }
+    }
+}
+
+struct MathTempDir {
+    path: PathBuf,
+}
+
+impl MathTempDir {
+    fn create() -> Option<Self> {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for _ in 0..64 {
+            let seq = MATH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = base.join(format!("tofu-figmath-{pid}-{stamp}-{seq}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => return Some(Self { path: candidate }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for MathTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -170,23 +367,14 @@ fn parse_dvisvgm_svg(raw_svg: &str, expr_key: &str) -> Option<CachedMathSvg> {
 }
 
 /// Compile a batch of distinct LaTeX math expressions in ONE `latex` + ONE `dvisvgm` call.
-fn compile_math_batch(exprs: &[String]) -> HashMap<String, CachedMathSvg> {
+fn compile_math_batch_once(exprs: &[String]) -> HashMap<String, CachedMathSvg> {
     let mut out = HashMap::new();
     if exprs.is_empty() {
         return out;
     }
-    let stamp = format!(
-        "tofu-figmath-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let tmp_dir = std::env::temp_dir().join(stamp);
-    if std::fs::create_dir_all(&tmp_dir).is_err() {
+    let Some(tmp_dir) = MathTempDir::create() else {
         return out;
-    }
+    };
 
     let mut tex = String::from(
         "\\documentclass[12pt]{article}\n\
@@ -205,9 +393,8 @@ fn compile_math_batch(exprs: &[String]) -> HashMap<String, CachedMathSvg> {
     }
     tex.push_str("\\end{document}\n");
 
-    let tex_path = tmp_dir.join("batch.tex");
+    let tex_path = tmp_dir.path.join("batch.tex");
     if std::fs::write(&tex_path, tex).is_err() {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return out;
     }
 
@@ -221,8 +408,7 @@ fn compile_math_batch(exprs: &[String]) -> HashMap<String, CachedMathSvg> {
             "-halt-on-error",
             "batch.tex",
         ]);
-    if !run_bounded_cmd(&mut latex_cmd, &tmp_dir, MATH_COMPILE_TIMEOUT) {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+    if !run_bounded_cmd(&mut latex_cmd, &tmp_dir.path, MATH_COMPILE_TIMEOUT) {
         return out;
     }
 
@@ -230,6 +416,7 @@ fn compile_math_batch(exprs: &[String]) -> HashMap<String, CachedMathSvg> {
     let mut dvi_cmd = Command::new("dvisvgm");
     dvi_cmd.args([
         "--no-fonts",
+        "--no-specials",
         "--exact-bbox",
         "--zoom=1",
         &page_arg,
@@ -237,16 +424,15 @@ fn compile_math_batch(exprs: &[String]) -> HashMap<String, CachedMathSvg> {
         "eq-%p.svg",
         "batch.dvi",
     ]);
-    if !run_bounded_cmd(&mut dvi_cmd, &tmp_dir, MATH_COMPILE_TIMEOUT) {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+    if !run_bounded_cmd(&mut dvi_cmd, &tmp_dir.path, MATH_COMPILE_TIMEOUT) {
         return out;
     }
 
     let digits = exprs.len().to_string().len();
     for (idx, expr) in exprs.iter().enumerate() {
         let pno = idx + 1;
-        let cand1 = tmp_dir.join(format!("eq-{pno}.svg"));
-        let cand2 = tmp_dir.join(format!("eq-{pno:0digits$}.svg"));
+        let cand1 = tmp_dir.path.join(format!("eq-{pno}.svg"));
+        let cand2 = tmp_dir.path.join(format!("eq-{pno:0digits$}.svg"));
         let svg_path = if cand1.is_file() { cand1 } else { cand2 };
         if let Ok(raw) = std::fs::read_to_string(&svg_path) {
             if let Some(parsed) = parse_dvisvgm_svg(&raw, expr) {
@@ -255,7 +441,20 @@ fn compile_math_batch(exprs: &[String]) -> HashMap<String, CachedMathSvg> {
         }
     }
 
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    out
+}
+
+/// Compile a batch of distinct LaTeX math expressions, falling back to isolated
+/// single-expression compilation when one malformed expression poisons the batch.
+fn compile_math_batch(exprs: &[String]) -> HashMap<String, CachedMathSvg> {
+    let mut out = compile_math_batch_once(exprs);
+    if out.is_empty() && exprs.len() > 1 {
+        for expr in exprs {
+            for (k, v) in compile_math_batch_once(std::slice::from_ref(expr)) {
+                out.insert(k, v);
+            }
+        }
+    }
     out
 }
 
@@ -281,7 +480,7 @@ fn render_cached_math_svg(
     }
 }
 
-fn fallback_styled_math_html(expr: &str, font_pt: f64, color: &str) -> String {
+fn fallback_styled_math(expr: &str, font_pt: f64, color: &str, is_raw_svg: bool) -> String {
     let cleaned = expr
         .replace("\\max", "max")
         .replace("\\min", "min")
@@ -305,13 +504,22 @@ fn fallback_styled_math_html(expr: &str, font_pt: f64, color: &str) -> String {
         .replace("\\mathrm{", "")
         .replace("\\text{", "")
         .replace(['{', '}'], "");
-    let escaped = cleaned
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    format!(
-        r#"<span class="fs-math-fb" style="font-family:'Latin Modern Roman','STIX Two Text','DejaVu Serif',serif;font-style:italic;font-size:{font_pt:.2}pt;color:{color};">{escaped}</span>"#
-    )
+    let escaped = tofu_bytes_util::html_escape(&cleaned);
+    let pt = if font_pt.is_finite() {
+        font_pt.clamp(5.0, 48.0)
+    } else {
+        8.5
+    };
+    let clean_color = sanitize_color(Some(color));
+    if is_raw_svg {
+        format!(
+            r#"<text class="fs-math-fb" font-family="Latin Modern Roman, STIX Two Text, DejaVu Serif, serif" font-style="italic" font-size="{pt:.2}pt" fill="{clean_color}">{escaped}</text>"#
+        )
+    } else {
+        format!(
+            r#"<span class="fs-math-fb" style="font-family:'Latin Modern Roman','STIX Two Text','DejaVu Serif',serif;font-style:italic;font-size:{pt:.2}pt;color:{clean_color};">{escaped}</span>"#
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -321,6 +529,70 @@ struct MathMacroSpan {
     expr: String,
     font_pt: f64,
     color: String,
+}
+
+fn rfind_unescaped_pipe(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == b'|' {
+            let mut backslashes = 0usize;
+            let mut j = i;
+            while j > 0 && bytes[j - 1] == b'\\' {
+                backslashes += 1;
+                j -= 1;
+            }
+            if backslashes % 2 == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn parse_font_pt_token(raw: &str) -> Option<f64> {
+    let t = raw.trim();
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let val = t.parse::<f64>().ok()?;
+    (val.is_finite() && val > 0.0).then_some(val)
+}
+
+/// Parse trailing optional `|<pt>` and `|#hex` options from the right so LaTeX
+/// expressions containing `|x|`, `P(y|x)`, or `\|v\|` are never truncated.
+fn parse_math_macro_payload(payload: &str, default_pt: f64) -> (String, f64, String) {
+    let mut rest = payload.trim();
+    let mut color = "currentColor".to_string();
+    let mut font_pt = default_pt;
+
+    if let Some(pipe_idx) = rfind_unescaped_pipe(rest) {
+        let prefix = &rest[..pipe_idx];
+        let tail = rest[pipe_idx + 1..].trim();
+        if !prefix.trim().is_empty() {
+            if is_valid_math_hex_color(tail) {
+                color = tail.to_string();
+                rest = prefix.trim_end();
+            } else if tail.eq_ignore_ascii_case("currentcolor") {
+                color = "currentColor".to_string();
+                rest = prefix.trim_end();
+            }
+        }
+    }
+
+    if let Some(pipe_idx) = rfind_unescaped_pipe(rest) {
+        let prefix = &rest[..pipe_idx];
+        let tail = rest[pipe_idx + 1..].trim();
+        if !prefix.trim().is_empty() {
+            if let Some(pt) = parse_font_pt_token(tail) {
+                font_pt = pt;
+                rest = prefix.trim_end();
+            }
+        }
+    }
+
+    (rest.trim().to_string(), font_pt, color)
 }
 
 fn find_math_macros(source: &str, default_pt: f64) -> Vec<MathMacroSpan> {
@@ -359,14 +631,7 @@ fn find_math_macros(source: &str, default_pt: f64) -> Vec<MathMacroSpan> {
             break;
         };
         let payload = &source[payload_start..payload_end];
-        let parts: Vec<&str> = payload.split('|').collect();
-        let expr = parts.first().copied().unwrap_or("").trim().to_string();
-        let font_pt = parts
-            .get(1)
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(default_pt);
-        let color = sanitize_color(parts.get(2).copied());
+        let (expr, font_pt, color) = parse_math_macro_payload(payload, default_pt);
         spans.push(MathMacroSpan {
             start,
             end: payload_end + 2,
@@ -429,13 +694,17 @@ pub fn expand_math_macros_with_default_pt(source: &str, default_pt: f64) -> Stri
     for sp in &spans {
         out.push_str(&source[last..sp.start]);
         if !is_safe_math_expr(&sp.expr) {
-            out.push_str(&fallback_styled_math_html(&sp.expr, sp.font_pt, &sp.color));
+            out.push_str(&fallback_styled_math(
+                &sp.expr, sp.font_pt, &sp.color, is_raw_svg,
+            ));
         } else if let Some(cached) = guard.get(&sp.expr) {
             out.push_str(&render_cached_math_svg(
                 cached, sp.font_pt, &sp.color, is_raw_svg,
             ));
         } else {
-            out.push_str(&fallback_styled_math_html(&sp.expr, sp.font_pt, &sp.color));
+            out.push_str(&fallback_styled_math(
+                &sp.expr, sp.font_pt, &sp.color, is_raw_svg,
+            ));
         }
         last = sp.end;
     }
@@ -469,20 +738,13 @@ pub fn render_math_to_standalone_svg(expr: &str, font_pt: f64, color: &str) -> O
 
 /// True when `latex` and `dvisvgm` are both available on `PATH`.
 pub fn dvisvgm_available() -> bool {
-    Command::new("dvisvgm")
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-        && Command::new("latex")
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+    let cwd = std::env::temp_dir();
+    let mut dvi_probe = Command::new("dvisvgm");
+    dvi_probe.arg("--version");
+    let mut tex_probe = Command::new("latex");
+    tex_probe.arg("--version");
+    run_bounded_cmd(&mut dvi_probe, &cwd, TOOL_PROBE_TIMEOUT)
+        && run_bounded_cmd(&mut tex_probe, &cwd, TOOL_PROBE_TIMEOUT)
 }
 
 #[cfg(test)]
@@ -522,8 +784,95 @@ mod tests {
     fn unsafe_latex_primitives_are_rejected_and_never_compiled() {
         assert!(!is_safe_math_expr(r"\input{/etc/passwd}"));
         assert!(!is_safe_math_expr(r"\write18{id}"));
+        assert!(!is_safe_math_expr(r"\^^69nput{/etc/passwd}"));
+        assert!(!is_safe_math_expr(r"x + ^^61"));
+        assert!(!is_safe_math_expr("x + \u{0000}"));
         assert!(is_safe_math_expr(
             r"\mathcal{L}_{\mathrm{SimPO}}(\pi_\theta)"
         ));
+    }
+
+    #[test]
+    fn find_math_macros_parses_trailing_options_from_right_preserving_pipes() {
+        let src = concat!(
+            "{{MATH:|x|}}",
+            " {{MATH:P(y|x)}}",
+            " {{MATH:P(y|x)|11.5|#1D4E6E}}",
+            " {{MATH:P(y|x)|#0F172A}}",
+            r" {{MATH:\|v\|_2 = \sqrt{x^2}|10}}",
+            r" {{MATH:\|v\|_2}}",
+        );
+        let spans = find_math_macros(src, 8.5);
+        assert_eq!(spans.len(), 6);
+
+        assert_eq!(spans[0].expr, "|x|");
+        assert!((spans[0].font_pt - 8.5).abs() < 1e-6);
+        assert_eq!(spans[0].color, "currentColor");
+
+        assert_eq!(spans[1].expr, "P(y|x)");
+        assert!((spans[1].font_pt - 8.5).abs() < 1e-6);
+        assert_eq!(spans[1].color, "currentColor");
+
+        assert_eq!(spans[2].expr, "P(y|x)");
+        assert!((spans[2].font_pt - 11.5).abs() < 1e-6);
+        assert_eq!(spans[2].color, "#1D4E6E");
+
+        assert_eq!(spans[3].expr, "P(y|x)");
+        assert!((spans[3].font_pt - 8.5).abs() < 1e-6);
+        assert_eq!(spans[3].color, "#0F172A");
+
+        assert_eq!(spans[4].expr, r"\|v\|_2 = \sqrt{x^2}");
+        assert!((spans[4].font_pt - 10.0).abs() < 1e-6);
+        assert_eq!(spans[4].color, "currentColor");
+
+        assert_eq!(spans[5].expr, r"\|v\|_2");
+        assert!((spans[5].font_pt - 8.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn raw_svg_mode_emits_svg_text_fallback_instead_of_html_span() {
+        let svg = r##"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><g>{{MATH:\input{x}|10|#1E293B}}</g></svg>"##;
+        let out = expand_math_macros(svg);
+        assert!(
+            !out.contains("<span"),
+            "raw SVG must not emit <span>: {out}"
+        );
+        assert!(
+            out.contains(r##"<text class="fs-math-fb""##),
+            "raw SVG must emit <text> fallback: {out}"
+        );
+        assert!(out.contains(r##"fill="#1E293B""##), "{out}");
+
+        let html = r##"<div>{{MATH:\input{x}|10|#1E293B}}</div>"##;
+        let html_out = expand_math_macros(html);
+        assert!(
+            html_out.contains(r##"<span class="fs-math-fb""##),
+            "HTML mode should emit <span> fallback: {html_out}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_cmd_isolates_and_reaps_process_group_on_timeout() {
+        let tmp = MathTempDir::create().expect("temp dir");
+        let pid_file = tmp.path.join("grandchild.pid");
+        let script = format!("sleep 30 & echo $! > \"{}\"; wait", pid_file.display());
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]);
+        let ok = run_bounded_cmd(&mut cmd, &tmp.path, Duration::from_millis(120));
+        assert!(!ok, "timed-out subprocess must return false");
+
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
+            if let Ok(gc_pid) = raw_pid.trim().parse::<u32>() {
+                std::thread::sleep(Duration::from_millis(60));
+                let proc_path = format!("/proc/{gc_pid}");
+                if Path::new("/proc").is_dir() {
+                    assert!(
+                        !Path::new(&proc_path).exists(),
+                        "grandchild {gc_pid} must be reaped with its process group"
+                    );
+                }
+            }
+        }
     }
 }

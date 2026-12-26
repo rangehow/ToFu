@@ -268,7 +268,7 @@ pub fn require_project(session: &Session<'_>, owner: i64, tenant: &str, identity
         return Ok(());
     }
     let key = concat(&owner_prefix(&Value::from(owner), tenant), identity).raise()?;
-    session.lock_key("automation_project", &key);
+    session.lock_key("automation_project", &key)?;
     let value = record(session, "target", &key)?.map(|row| row["value"].clone()).unwrap_or_else(|| json!({}));
     let available = (|| -> Py<bool> {
         let tenant_or_none = if tenant.is_empty() { Value::Null } else { Value::String(tenant.to_owned()) };
@@ -292,7 +292,7 @@ pub fn require_project(session: &Session<'_>, owner: i64, tenant: &str, identity
 /// `_automation_run_admit`.
 pub fn run_admit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let Envelope { owner, tenant, prefix, run, key, job_id, now } = envelope(payload, false)?;
-    session.lock_key("automation_run", &key);
+    session.lock_key("automation_run", &key)?;
     if let Some(existing) = record(session, "run", &key)? {
         let stored = get_or_none(&existing["value"], "triggerDigest").raise()?;
         if !py_eq(stored, get_or_none(&run, "triggerDigest").raise()?) {
@@ -317,7 +317,7 @@ pub fn run_admit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         return protocol("Automation definition key escaped its owner");
     }
     let revision = integer(payload, "definition_revision", None, Some(1), None)?;
-    session.lock_key("automation_definition", &definition_key);
+    session.lock_key("automation_definition", &definition_key)?;
     let definition = record(session, "definition", &definition_key)?;
     let digest = required_text(payload, "definition_digest", 64)?;
     let empty = json!({});
@@ -669,7 +669,7 @@ fn publish_presentations(session: &Session<'_>, prefix: &str, previous: &Value, 
 /// `_automation_run_advance`.
 pub fn run_advance(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let Envelope { owner, tenant, prefix, run, key, job_id, now } = envelope(payload, true)?;
-    session.lock_key("automation_run", &key);
+    session.lock_key("automation_run", &key)?;
     let existing = record(session, "run", &key)?;
     let version = integer(payload, "expected_version", None, Some(1), None)?;
     if let Some(existing) = &existing {
@@ -789,7 +789,7 @@ pub fn run_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     if !key.starts_with(&prefix) || clock_ahead(&json!(now), 86_400_000) {
         return protocol("Automation cancellation identity or clock is invalid");
     }
-    session.lock_key("automation_run", &key);
+    session.lock_key("automation_run", &key)?;
     let Some(current) = record(session, "run", &key)? else {
         return fail("database_not_found", "Automation run does not exist");
     };

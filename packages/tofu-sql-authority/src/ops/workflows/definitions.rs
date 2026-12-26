@@ -90,7 +90,7 @@ pub(super) fn create(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     let (user_id, tenant_id) = run_owner(payload)?;
     let definition = definition_payload(payload)?;
     let now_ms = integer(payload, "now_ms", None, Some(0), None)?;
-    session.lock_key("orchestration.definition", &orchestration_id);
+    session.lock_key("orchestration.definition", &orchestration_id)?;
     if session
         .fetch_one("SELECT 1 AS present FROM orchestration_definitions WHERE id = ?", &params![&orchestration_id])?
         .is_some()
@@ -144,7 +144,7 @@ pub(super) fn update(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     let (user_id, tenant_id) = run_owner(payload)?;
     let definition = definition_payload(payload)?;
     let expected = integer(payload, "expected_updated_at", None, Some(0), Some(MAX_DEFINITION_VERSION))?;
-    session.lock_key("orchestration.definition", &orchestration_id);
+    session.lock_key("orchestration.definition", &orchestration_id)?;
     let current_updated_at = match current_version(session, &orchestration_id, user_id, &tenant_id, expected)? {
         Ok(version) => version,
         Err(answer) => return Ok(answer),
@@ -172,7 +172,7 @@ pub(super) fn delete(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     let orchestration_id = required_text(payload, "orchestration_id", 200)?;
     let (user_id, tenant_id) = run_owner(payload)?;
     let expected = integer(payload, "expected_updated_at", None, Some(0), Some(MAX_DEFINITION_VERSION))?;
-    session.lock_key("orchestration.definition", &orchestration_id);
+    session.lock_key("orchestration.definition", &orchestration_id)?;
     let current_updated_at = match current_version(session, &orchestration_id, user_id, &tenant_id, expected)? {
         Ok(version) => version,
         Err(answer) => return Ok(answer),

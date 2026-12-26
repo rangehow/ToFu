@@ -30,6 +30,7 @@ pub struct SchemaContract {
     pub post_migration_indexes: Vec<String>,
     pub deferred_indexes: Vec<String>,
     pub retired_tables: Vec<String>,
+    retired_table_probes: Vec<(String, Regex)>,
 }
 
 fn strings(value: &Value) -> Vec<String> {
@@ -47,6 +48,15 @@ pub fn contract() -> &'static SchemaContract {
             .map(|(version, statements)| (version.parse().expect("version"), strings(statements)))
             .collect();
         migrations.sort_by_key(|(version, _)| *version);
+        let retired_tables = strings(&document["retiredTables"]);
+        let retired_table_probes = retired_tables
+            .iter()
+            .filter_map(|retired| {
+                Regex::new(&format!(r"(^|[^A-Za-z0-9_]){}([^A-Za-z0-9_]|$)", regex::escape(retired)))
+                    .ok()
+                    .map(|probe| (retired.clone(), probe))
+            })
+            .collect();
         SchemaContract {
             version: document["schemaVersion"].as_i64().expect("schemaVersion"),
             tables: strings(&document["tables"]),
@@ -54,7 +64,8 @@ pub fn contract() -> &'static SchemaContract {
             chunk_schema: strings(&document["chunkSchema"]),
             post_migration_indexes: strings(&document["postMigrationIndexes"]),
             deferred_indexes: strings(&document["deferredIndexes"]),
-            retired_tables: strings(&document["retiredTables"]),
+            retired_tables,
+            retired_table_probes,
         }
     })
 }
@@ -144,11 +155,7 @@ fn table_exists(session: &Session<'_>, table: &str) -> OpResult<bool> {
 }
 
 fn statement_already_applied(session: &Session<'_>, statement: &str) -> OpResult<bool> {
-    for retired in &contract().retired_tables {
-        let probe =
-            Regex::new(&format!(r"(^|[^A-Za-z0-9_]){}([^A-Za-z0-9_]|$)", regex::escape(retired))).map_err(|err| {
-                StorageError::new("database_internal", format!("invalid retired-table regex for {retired}: {err}"))
-            })?;
+    for (retired, probe) in &contract().retired_table_probes {
         if probe.is_match(statement) && !table_exists(session, retired)? {
             return Ok(true);
         }
@@ -164,13 +171,24 @@ fn statement_already_applied(session: &Session<'_>, statement: &str) -> OpResult
     }
 }
 
-fn all_have_user_id(session: &Session<'_>, tables: &[&str]) -> OpResult<bool> {
-    for table in tables {
+fn v32_table_statements(table: &str) -> Vec<&'static str> {
+    let temp = format!("{table}_v32");
+    migration(32)
+        .iter()
+        .map(String::as_str)
+        .filter(|stmt| stmt.contains(&temp) || stmt.ends_with(&format!(" {table}")))
+        .collect()
+}
+
+fn apply_v32_missing_user_id(session: &Session<'_>) -> OpResult<()> {
+    for table in ["paper_reports", "paper_translations", "paper_podcasts", "paper_notes"] {
         if !column_exists(session, table, "user_id")? {
-            return Ok(false);
+            for statement in v32_table_statements(table) {
+                session.execute(&render_for_backend(session.backend, statement), &[])?;
+            }
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 /// `schema.initialize_schema` for SQLite and PostgreSQL backends.
@@ -188,12 +206,8 @@ pub fn initialize_schema(session: &Session<'_>) -> OpResult<()> {
         },
         None => None,
     };
-    if current_version.is_none_or(|version| version >= 32)
-        && !all_have_user_id(session, &["paper_reports", "paper_translations", "paper_podcasts", "paper_notes"])?
-    {
-        for statement in migration(32) {
-            session.execute(&render_for_backend(session.backend, statement), &[])?;
-        }
+    if current_version.is_none_or(|version| version >= 32) {
+        apply_v32_missing_user_id(session)?;
     }
     if current_version.is_none() {
         for statement in migration(64) {
@@ -212,6 +226,10 @@ pub fn initialize_schema(session: &Session<'_>) -> OpResult<()> {
         Some(version) if version > schema.version => return internal("unsupported storage schema version"),
         Some(version) if version < schema.version => {
             for target in (version + 1)..=schema.version {
+                if target == 32 {
+                    apply_v32_missing_user_id(session)?;
+                    continue;
+                }
                 for statement in migration(target) {
                     if statement_already_applied(session, statement)? {
                         continue;
@@ -237,6 +255,11 @@ pub fn initialize_schema(session: &Session<'_>) -> OpResult<()> {
         }
     }
     if session.backend == "postgres" {
+        session.execute(
+            "CREATE INDEX IF NOT EXISTS idx_storage_records_key_c \
+             ON storage_records(namespace, record_key COLLATE \"C\")",
+            &[],
+        )?;
         session.execute(
             "CREATE INDEX IF NOT EXISTS idx_project_dispatch_record_range \
              ON storage_records(namespace, record_key COLLATE \"C\") \
@@ -282,9 +305,36 @@ pub fn validate_schema_version(session: &Session<'_>) -> Result<i64, StorageErro
     Ok(version)
 }
 
-/// `_deferred_index_name`: the sixth token of `CREATE INDEX IF NOT EXISTS <name>`.
+/// Parse the index name from `CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] <name> ...`.
 pub fn deferred_index_name(statement: &str) -> String {
-    statement.split_whitespace().nth(5).unwrap_or_default().to_owned()
+    let mut tokens = statement.split_whitespace();
+    let Some(first) = tokens.next() else { return String::new() };
+    if !first.eq_ignore_ascii_case("CREATE") {
+        return String::new();
+    }
+    let Some(mut next) = tokens.next() else { return String::new() };
+    if next.eq_ignore_ascii_case("UNIQUE") {
+        let Some(after_unique) = tokens.next() else { return String::new() };
+        next = after_unique;
+    }
+    if !next.eq_ignore_ascii_case("INDEX") {
+        return String::new();
+    }
+    let Some(mut candidate) = tokens.next() else { return String::new() };
+    if candidate.eq_ignore_ascii_case("CONCURRENTLY") {
+        let Some(after_conc) = tokens.next() else { return String::new() };
+        candidate = after_conc;
+    }
+    if candidate.eq_ignore_ascii_case("IF") {
+        let (Some(not_tok), Some(exists_tok), Some(name)) = (tokens.next(), tokens.next(), tokens.next()) else {
+            return String::new();
+        };
+        if not_tok.eq_ignore_ascii_case("NOT") && exists_tok.eq_ignore_ascii_case("EXISTS") {
+            return name.trim_matches('"').to_owned();
+        }
+        return String::new();
+    }
+    candidate.trim_matches('"').to_owned()
 }
 
 #[cfg(test)]
@@ -339,5 +389,78 @@ mod tests {
         assert!(column_exists(&session, "orchestration_runs", "resident_role_cursor").unwrap());
         assert!(session.index_exists("idx_swarm_lifecycle_key").unwrap());
         assert!(session.index_exists("idx_swarm_mailbox_disposed_key").unwrap());
+    }
+
+    #[test]
+    fn v32_migration_rebuilds_only_tables_missing_user_id() {
+        let connection = Connection::open_in_memory().unwrap();
+        let session = Session::new(&connection, "test", None, true);
+        initialize_schema(&session).unwrap();
+
+        // Simulate partial v32 state (schema_version already >= 32): `paper_reports`
+        // already has `user_id = 42`, while `paper_notes` is still on pre-v32 schema
+        // without `user_id`.
+        session
+            .execute(
+                "INSERT INTO paper_reports \
+                 (user_id, paper_hash, lang, report, model, meta, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                &params![42i64, "hash-42", "en", "Keep Owner", "m", "{}", 1_000i64],
+            )
+            .unwrap();
+        session.execute("DROP TABLE paper_notes", &[]).unwrap();
+        session
+            .execute(
+                "CREATE TABLE paper_notes (\
+                 id TEXT PRIMARY KEY, \
+                 paper_hash TEXT NOT NULL DEFAULT '', \
+                 lang TEXT NOT NULL DEFAULT '', \
+                 anchor TEXT NOT NULL DEFAULT '{}', \
+                 note TEXT NOT NULL DEFAULT '', \
+                 created_at BIGINT NOT NULL, \
+                 updated_at BIGINT NOT NULL\
+                 )",
+                &[],
+            )
+            .unwrap();
+        session
+            .execute(
+                "INSERT INTO paper_notes (id, paper_hash, lang, anchor, note, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                &params!["note-1", "paper-1", "en", "{}", "legacy note", 1_000i64, 2_000i64],
+            )
+            .unwrap();
+
+        initialize_schema(&session).unwrap();
+
+        assert!(column_exists(&session, "paper_notes", "user_id").unwrap());
+        let preserved = session
+            .fetch_one("SELECT user_id FROM paper_reports WHERE paper_hash = ?", &params!["hash-42"])
+            .unwrap()
+            .expect("paper_reports row must survive partial v32 migration");
+        assert_eq!(
+            preserved.int("user_id").unwrap(),
+            42,
+            "paper_reports already had user_id and must NOT be rebuilt back to user_id=1"
+        );
+        let migrated_note = session
+            .fetch_one("SELECT user_id, note FROM paper_notes WHERE id = ?", &params!["note-1"])
+            .unwrap()
+            .expect("paper_notes row must be preserved during v32 rebuild");
+        assert_eq!(migrated_note.int("user_id").unwrap(), 1);
+        assert_eq!(migrated_note.text("note"), "legacy note");
+    }
+
+    #[test]
+    fn deferred_index_name_parses_unique_concurrently_and_if_not_exists() {
+        assert_eq!(deferred_index_name("CREATE INDEX idx_plain ON t(a)"), "idx_plain");
+        assert_eq!(deferred_index_name("CREATE UNIQUE INDEX idx_uniq ON t(a)"), "idx_uniq");
+        assert_eq!(deferred_index_name("CREATE INDEX IF NOT EXISTS idx_ifne ON t(a)"), "idx_ifne");
+        assert_eq!(deferred_index_name("CREATE UNIQUE INDEX IF NOT EXISTS idx_u_ifne ON t(a)"), "idx_u_ifne");
+        assert_eq!(
+            deferred_index_name(r#"CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "idx_quoted" ON t(a)"#),
+            "idx_quoted"
+        );
+        assert_eq!(deferred_index_name("ALTER TABLE t ADD COLUMN x INT"), "");
     }
 }

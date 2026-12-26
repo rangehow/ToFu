@@ -33,11 +33,58 @@ fn is_numeric_ipv4_label(label: &str) -> bool {
     if label.is_empty() {
         return false;
     }
-    if let Some(hex) = label.strip_prefix("0x") {
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
         !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
     } else {
         label.bytes().all(|b| b.is_ascii_digit())
     }
+}
+
+fn is_numeric_ipv4_like(host: &str) -> bool {
+    let trimmed = host.trim_end_matches('.');
+    !trimmed.is_empty() && trimmed.split('.').all(is_numeric_ipv4_label)
+}
+
+/// Unconditionally reject ASCII control characters in URLs, ambiguous HTTP(S)
+/// scheme prefixes without `//`, and backslashes in URL authorities before any
+/// blocklist early-return or host check.
+pub(crate) fn validate_url_authority_and_controls(url: &str) -> Result<(), Indeterminate> {
+    let trimmed = url.trim_matches(' ');
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.chars().any(|c| (c as u32) < 32 || c == '\x7f') {
+        return Err(Indeterminate("control character in URL".to_string()));
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if (lowered.starts_with("http:") || lowered.starts_with("https:"))
+        && !(lowered.starts_with("http://") || lowered.starts_with("https://"))
+    {
+        return Err(Indeterminate("ambiguous HTTP URL".to_string()));
+    }
+    if let Some((_, after_scheme)) = trimmed.split_once("://") {
+        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('\\') {
+            return Err(Indeterminate("backslash in URL authority".to_string()));
+        }
+    } else if let Some(after_slashes) = trimmed.strip_prefix("//") {
+        let authority = after_slashes.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('\\') {
+            return Err(Indeterminate("backslash in URL authority".to_string()));
+        }
+    } else if !trimmed.starts_with('/')
+        && !trimmed.contains(':')
+        && trimmed
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|auth| auth.contains('\\'))
+    {
+        return Err(Indeterminate("backslash in URL authority".to_string()));
+    }
+    Ok(())
 }
 
 fn normalize_host(raw: &str) -> Result<String, Indeterminate> {
@@ -202,6 +249,7 @@ fn split_authority_and_port(
 type ParsedUrlParts = (String, Option<u16>, Vec<String>);
 
 fn parse_url_parts(url: &str) -> Result<Option<ParsedUrlParts>, Indeterminate> {
+    validate_url_authority_and_controls(url)?;
     let text = url.trim();
     if text.is_empty() {
         return Ok(None);
@@ -223,18 +271,6 @@ fn parse_url_parts(url: &str) -> Result<Option<ParsedUrlParts>, Indeterminate> {
         {
             return Ok(None);
         }
-    }
-    if text.chars().any(|c| (c as u32) < 32) {
-        return Err(Indeterminate("control character in URL".to_string()));
-    }
-    let after_scheme = match text.split_once("://") {
-        Some((_, rest)) => rest,
-        None => text,
-    };
-    let authority_text = after_scheme.strip_prefix("//").unwrap_or(after_scheme);
-    let authority = authority_text.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('\\') {
-        return Err(Indeterminate("backslash in URL authority".to_string()));
     }
     let for_split = if text.contains("://") || text.starts_with("//") {
         text.to_string()
@@ -431,6 +467,9 @@ fn path_matches(path: &str, prefix: &str, wildcard: bool) -> bool {
 
 /// Return the first matching ban entry or an explicit fail-closed indeterminate reason.
 pub fn blocked_url<S: AsRef<str>>(url: &str, entries: &[S]) -> Option<String> {
+    if let Err(Indeterminate(err)) = validate_url_authority_and_controls(url) {
+        return Some(format!("indeterminate URL policy: {err}"));
+    }
     let mut rules: Vec<(&str, Option<EntryParts>, Option<String>)> = Vec::new();
     for entry in entries {
         let raw = entry.as_ref();
@@ -677,23 +716,64 @@ fn resolved_ips_are_safe(ips: impl IntoIterator<Item = IpAddr>) -> bool {
     saw_any
 }
 
+/// True for hostnames reserved for loopback, link-local mDNS, or internal networks
+/// (`localhost`, `.localhost`, `.local`, `.internal`, `.localdomain`, `.home.arpa`).
+pub(crate) fn is_reserved_local_host(host: &str) -> bool {
+    let h = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    h == "localhost"
+        || h.ends_with(".localhost")
+        || h == "local"
+        || h.ends_with(".local")
+        || h == "internal"
+        || h.ends_with(".internal")
+        || h == "localdomain"
+        || h.ends_with(".localdomain")
+        || h == "home.arpa"
+        || h.ends_with(".home.arpa")
+}
+
+fn host_has_forbidden_chars(h: &str) -> bool {
+    h.is_empty()
+        || h.chars().any(|c| {
+            (c as u32) < 32
+                || c == '\x7f'
+                || c.is_whitespace()
+                || matches!(c, '\\' | '/' | '@' | '?' | '#')
+        })
+}
+
 /// Synchronous fail-closed SSRF check.
 ///
 /// Rejects empty or failed DNS resolution and applies the same `ip_is_blocked`
 /// rule to literal and resolved addresses. Callers that intentionally delegate
-/// DNS resolution to a trusted local proxy must skip this check explicitly.
+/// DNS resolution to a trusted local proxy must skip local DNS lookup only for
+/// non-literal external hostnames.
 pub fn check_host_safe_sync<S: AsRef<str>>(host: &str, allow_private_hosts: &[S]) -> bool {
     let h = host.trim().trim_matches(['[', ']']);
-    if h.is_empty() {
+    if host_has_forbidden_chars(h) {
         return false;
     }
-    if let Ok(ip) = h.parse::<IpAddr>() {
+    let h_nodot = h.trim_end_matches('.');
+    if h_nodot.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = h_nodot.parse::<IpAddr>() {
         return !ip_is_blocked(ip);
     }
-    if host_is_allowlisted(h, allow_private_hosts) {
+    if is_numeric_ipv4_like(h_nodot) {
+        return false;
+    }
+    if host_is_allowlisted(h_nodot, allow_private_hosts) {
         return true;
     }
-    match (h, 80u16).to_socket_addrs() {
+    if is_reserved_local_host(h_nodot) {
+        return false;
+    }
+    match (h_nodot, 80u16).to_socket_addrs() {
         Ok(iter) => resolved_ips_are_safe(iter.map(|sa| sa.ip())),
         Err(_) => false,
     }
@@ -703,20 +783,31 @@ pub fn check_host_safe_sync<S: AsRef<str>>(host: &str, allow_private_hosts: &[S]
 ///
 /// Rejects empty or failed DNS resolution and applies the same `ip_is_blocked`
 /// rule to literal and resolved addresses. Callers that intentionally delegate
-/// DNS resolution to a trusted local proxy must skip this check explicitly.
+/// DNS resolution to a trusted local proxy must skip local DNS lookup only for
+/// non-literal external hostnames.
 #[cfg(feature = "http-runtime")]
 pub async fn check_host_safe_async<S: AsRef<str>>(host: &str, allow_private_hosts: &[S]) -> bool {
     let h = host.trim().trim_matches(['[', ']']);
-    if h.is_empty() {
+    if host_has_forbidden_chars(h) {
         return false;
     }
-    if let Ok(ip) = h.parse::<IpAddr>() {
+    let h_nodot = h.trim_end_matches('.');
+    if h_nodot.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = h_nodot.parse::<IpAddr>() {
         return !ip_is_blocked(ip);
     }
-    if host_is_allowlisted(h, allow_private_hosts) {
+    if is_numeric_ipv4_like(h_nodot) {
+        return false;
+    }
+    if host_is_allowlisted(h_nodot, allow_private_hosts) {
         return true;
     }
-    match tokio::net::lookup_host((h, 80u16)).await {
+    if is_reserved_local_host(h_nodot) {
+        return false;
+    }
+    match tokio::net::lookup_host((h_nodot, 80u16)).await {
         Ok(iter) => resolved_ips_are_safe(iter.map(|sa| sa.ip())),
         Err(_) => false,
     }
@@ -1185,36 +1276,130 @@ pub struct FetchRefusal {
     pub detail: String,
 }
 
+/// Parse and validate an HTTP(S) target URL with the WHATWG `reqwest::Url` parser
+/// after unconditionally rejecting ASCII control characters and backslashes in the
+/// raw URL authority.
+#[cfg(feature = "http-runtime")]
+pub(crate) fn parse_http_url_strict(url: &str) -> Result<reqwest::Url, FetchRefusal> {
+    if let Err(Indeterminate(msg)) = validate_url_authority_and_controls(url) {
+        return Err(FetchRefusal {
+            reason: "bad_url".into(),
+            detail: format!("Invalid URL syntax ({msg})."),
+        });
+    }
+    let trimmed = url.trim_matches(' ');
+    if let Some((_, after_scheme)) = trimmed.split_once("://") {
+        let raw_authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        if raw_authority.is_empty() {
+            return Err(FetchRefusal {
+                reason: "bad_url".into(),
+                detail: "URL has no host component.".into(),
+            });
+        }
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| FetchRefusal {
+        reason: "bad_url".into(),
+        detail: "Invalid URL syntax.".into(),
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(FetchRefusal {
+            reason: "bad_scheme".into(),
+            detail: format!("Not an HTTP(S) URL (scheme={}).", parsed.scheme()),
+        });
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(FetchRefusal {
+            reason: "bad_url".into(),
+            detail: "URL has no host component.".into(),
+        });
+    }
+    Ok(parsed)
+}
+
+/// Validate a WHATWG-parsed `reqwest::Url`'s target host against SSRF rules.
+///
+/// When `trust_proxy_dns` is `true`, local DNS lookup is skipped ONLY for
+/// non-literal external hostnames; literal private/loopback/link-local/metadata IPs
+/// and reserved local hostnames (`localhost`, `.local`, `.internal`, etc.) are
+/// ALWAYS rejected unconditionally.
+#[cfg(feature = "http-runtime")]
+pub(crate) async fn check_url_host_safe_async<S: AsRef<str>>(
+    parsed: &reqwest::Url,
+    allow_private_hosts: &[S],
+    trust_proxy_dns: bool,
+) -> bool {
+    let Some(raw_host) = parsed.host_str() else {
+        return false;
+    };
+    let h = raw_host.trim().trim_matches(['[', ']']);
+    if host_has_forbidden_chars(h) {
+        return false;
+    }
+    let h_nodot = h.trim_end_matches('.');
+    if h_nodot.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = h_nodot.parse::<IpAddr>() {
+        return !ip_is_blocked(ip);
+    }
+    if is_numeric_ipv4_like(h_nodot) {
+        return false;
+    }
+    if trust_proxy_dns {
+        return !is_reserved_local_host(h_nodot);
+    }
+    if host_is_allowlisted(h_nodot, allow_private_hosts) {
+        return true;
+    }
+    if is_reserved_local_host(h_nodot) {
+        return false;
+    }
+    match tokio::net::lookup_host((h_nodot, 80u16)).await {
+        Ok(iter) => resolved_ips_are_safe(iter.map(|sa| sa.ip())),
+        Err(_) => false,
+    }
+}
+
+#[cfg(feature = "http-runtime")]
+fn host_is_immediately_ssrf_blocked<S: AsRef<str>>(
+    parsed: &reqwest::Url,
+    allow_private_hosts: &[S],
+    trust_proxy_dns: bool,
+) -> bool {
+    let Some(raw_host) = parsed.host_str() else {
+        return true;
+    };
+    let h = raw_host.trim().trim_matches(['[', ']']);
+    if host_has_forbidden_chars(h) {
+        return true;
+    }
+    let h_nodot = h.trim_end_matches('.');
+    if h_nodot.is_empty() {
+        return true;
+    }
+    if let Ok(ip) = h_nodot.parse::<IpAddr>() {
+        return ip_is_blocked(ip);
+    }
+    if is_numeric_ipv4_like(h_nodot) {
+        return true;
+    }
+    if trust_proxy_dns {
+        return is_reserved_local_host(h_nodot);
+    }
+    !host_is_allowlisted(h_nodot, allow_private_hosts) && is_reserved_local_host(h_nodot)
+}
+
 #[cfg(feature = "http-runtime")]
 pub async fn check_url_fetchable_async(
     url: &str,
     policy: &SafetyPolicy,
     trust_proxy_dns: bool,
 ) -> Result<(), FetchRefusal> {
-    let Ok(parsed) = pyurl::urlsplit(url, "") else {
-        return Err(FetchRefusal {
-            reason: "bad_url".into(),
-            detail: "Invalid URL syntax.".into(),
-        });
-    };
-    if !matches!(parsed.scheme.as_str(), "http" | "https") {
-        let sc = if parsed.scheme.is_empty() {
-            "none"
-        } else {
-            parsed.scheme.as_str()
-        };
-        return Err(FetchRefusal {
-            reason: "bad_scheme".into(),
-            detail: format!("Not an HTTP(S) URL (scheme={sc})."),
-        });
-    }
-    if parsed.netloc.is_empty() {
-        return Err(FetchRefusal {
-            reason: "bad_url".into(),
-            detail: "URL has no host component.".into(),
-        });
-    }
-    if let Some(entry) = blocked_url(url, &policy.skip_domains) {
+    let parsed = parse_http_url_strict(url)?;
+    let canonical_url = parsed.as_str();
+    if let Some(entry) = blocked_url(url, &policy.skip_domains)
+        .or_else(|| blocked_url(canonical_url, &policy.skip_domains))
+    {
         return Err(FetchRefusal {
             reason: "skip_domain".into(),
             detail: format!(
@@ -1222,7 +1407,20 @@ pub async fn check_url_fetchable_async(
             ),
         });
     }
-    if let Some(entry) = fetch_skip_entry(url, &policy.fetch_skip_domains) {
+    if policy.block_private_addresses
+        && host_is_immediately_ssrf_blocked(&parsed, &policy.allow_private_hosts, trust_proxy_dns)
+    {
+        let host = parsed.host_str().unwrap_or_default();
+        return Err(FetchRefusal {
+            reason: "ssrf_blocked".into(),
+            detail: format!(
+                "Blocked by the SSRF guard: host '{host}' resolves to a private / loopback / reserved address or could not be resolved."
+            ),
+        });
+    }
+    if let Some(entry) = fetch_skip_entry(url, &policy.fetch_skip_domains)
+        .or_else(|| fetch_skip_entry(canonical_url, &policy.fetch_skip_domains))
+    {
         return Err(FetchRefusal {
             reason: "fetch_skip".into(),
             detail: format!(
@@ -1230,18 +1428,18 @@ pub async fn check_url_fetchable_async(
             ),
         });
     }
-    if policy.block_private_addresses && !trust_proxy_dns {
-        let host = pyurl::hostname(&parsed.netloc).unwrap_or_default();
-        if !check_host_safe_async(&host, &policy.allow_private_hosts).await {
-            return Err(FetchRefusal {
-                reason: "ssrf_blocked".into(),
-                detail: format!(
-                    "Blocked by the SSRF guard: host '{host}' resolves to a private / loopback / reserved address or could not be resolved."
-                ),
-            });
-        }
+    if policy.block_private_addresses
+        && !check_url_host_safe_async(&parsed, &policy.allow_private_hosts, trust_proxy_dns).await
+    {
+        let host = parsed.host_str().unwrap_or_default();
+        return Err(FetchRefusal {
+            reason: "ssrf_blocked".into(),
+            detail: format!(
+                "Blocked by the SSRF guard: host '{host}' resolves to a private / loopback / reserved address or could not be resolved."
+            ),
+        });
     }
-    if is_binary_media_url(url) {
+    if is_binary_media_url(canonical_url) {
         return Err(FetchRefusal {
             reason: "binary_media".into(),
             detail: "URL points at binary media that carries no extractable text.".into(),
@@ -1549,6 +1747,90 @@ mod tests {
         assert_eq!(blocked.reason, "ssrf_blocked");
         assert!(
             check_url_fetchable_async("https://nonexistent.invalid/doc", &policy, true)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn blocked_url_unconditionally_rejects_backslash_and_control_chars_even_with_empty_rules() {
+        let empty: [&str; 0] = [];
+        for bad in [
+            "http://127.0.0.1\\@8.8.8.8/",
+            "https://169.254.169.254\\@example.com/latest/meta-data/",
+            "http://127.0.0.1\r\n@8.8.8.8/",
+            "http://127.0.0.1\t@8.8.8.8/",
+            "http://127.0.0.1\x00@8.8.8.8/",
+            "http://127.0.0.1\x7f@8.8.8.8/",
+            "http:\\\\127.0.0.1/",
+            "http:/\\127.0.0.1/",
+        ] {
+            let hit = blocked_url(bad, &empty);
+            assert!(
+                hit.as_deref().is_some_and(|s| s.contains("indeterminate")),
+                "expected indeterminate rejection for {bad:?} with empty rules, got {hit:?}"
+            );
+        }
+        assert_eq!(blocked_url("https://example.com/ok", &empty), None);
+        assert_eq!(blocked_url("http://127.0.0.1/", &empty), None);
+    }
+
+    #[cfg(feature = "http-runtime")]
+    #[tokio::test]
+    async fn trust_proxy_dns_still_rejects_literal_private_ips_local_hosts_and_backslash_urls() {
+        let policy = SafetyPolicy::default();
+        for ssrf_target in [
+            "http://127.0.0.1:15000/api",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/internal",
+            "http://192.168.1.1/admin",
+            "http://[::1]:8080/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[64:ff9b::127.0.0.1]/",
+            "http://0177.0.0.1/",
+            "http://2130706433/",
+            "http://localhost:15000/",
+            "http://sub.localhost/",
+            "http://localhost./",
+            "http://printer.local/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://service.internal/",
+            "http://router.home.arpa/",
+        ] {
+            let err = check_url_fetchable_async(ssrf_target, &policy, true)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.reason, "ssrf_blocked",
+                "expected ssrf_blocked under trust_proxy_dns for {ssrf_target}, got {err:?}"
+            );
+        }
+
+        // Backslash and control-char authority differentials must be rejected before host check
+        for bad_target in [
+            "http://127.0.0.1\\@8.8.8.8/",
+            "http://127.0.0.1\r\n@8.8.8.8/",
+            "http://127.0.0.1\t@8.8.8.8/",
+        ] {
+            for trust in [false, true] {
+                let err = check_url_fetchable_async(bad_target, &policy, trust)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    err.reason, "bad_url",
+                    "expected bad_url for {bad_target:?} (trust_proxy_dns={trust}), got {err:?}"
+                );
+            }
+        }
+
+        // Public literal IP and non-literal external hostname remain allowed under trust_proxy_dns
+        assert!(
+            check_url_fetchable_async("https://8.8.8.8/dns-query", &policy, true)
+                .await
+                .is_ok()
+        );
+        assert!(
+            check_url_fetchable_async("https://en.wikipedia.org/wiki/Rust", &policy, true)
                 .await
                 .is_ok()
         );

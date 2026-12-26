@@ -12,7 +12,7 @@
 //!      with zero magic threshold hyperparameters.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -36,19 +36,23 @@ impl DecimalToken {
         0.5 * 10_f64.powi(-(self.decimals as i32)) + 1e-12
     }
 
-    /// True if `candidate` rounds to `self` either directly or under the `x100` proportion<->percent scaling.
+    /// True if `candidate` rounds to `self` either directly or under the `x100`
+    /// proportion<->percent scaling with matching signs.
     pub fn matches_value(&self, candidate: f64) -> bool {
+        if !self.value.is_finite() || !candidate.is_finite() {
+            return false;
+        }
         let eps = self.rounding_eps();
-        let v = self.value.abs();
-        let c = candidate.abs();
+        let v = self.value;
+        let c = candidate;
         if (v - c).abs() <= eps {
             return true;
         }
-        // Proportion (0.957) <-> Percentage (95.7%) exact unit conversion
+        // Proportion (0.957 / -0.64) <-> Percentage (95.7% / -64.0%) exact unit conversion preserving sign
         if self.is_percent && (v / 100.0 - c).abs() <= eps / 100.0 {
             return true;
         }
-        if !self.is_percent && v <= 1.0 && (v * 100.0 - c).abs() <= eps * 100.0 {
+        if !self.is_percent && v.abs() <= 1.0 && (v * 100.0 - c).abs() <= eps * 100.0 {
             return true;
         }
         false
@@ -194,6 +198,118 @@ fn format_metric_value(v: f64) -> String {
     }
 }
 
+enum ConfinedPathError {
+    NotFound,
+    Unsafe(String),
+}
+
+fn validate_relative_project_path(rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') || rel.starts_with('/') {
+        return Err(format!(
+            "unsafe path '{}': must be a relative POSIX path inside project_dir",
+            rel
+        ));
+    }
+    let bytes = rel.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(format!(
+            "unsafe path '{}': Windows drive prefixes are forbidden",
+            rel
+        ));
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "unsafe path '{}': path traversal outside project_dir is forbidden",
+                    rel
+                ));
+            }
+        }
+    }
+    if clean.components().next().is_none() {
+        return Err(format!(
+            "unsafe path '{}': must refer to a file inside project_dir",
+            rel
+        ));
+    }
+    Ok(clean)
+}
+
+fn ensure_ancestors_within_root(canon_root: &Path, clean_rel: &Path) -> Result<(), String> {
+    let mut cur = canon_root.to_path_buf();
+    for comp in clean_rel.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(_) => {
+                let resolved = std::fs::canonicalize(&cur).map_err(|e| {
+                    format!(
+                        "unsafe path '{}': cannot resolve existing component ({e})",
+                        clean_rel.display()
+                    )
+                })?;
+                if !resolved.starts_with(canon_root) {
+                    return Err(format!(
+                        "unsafe path '{}': escapes project_dir via symlink",
+                        clean_rel.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(format!(
+                    "unsafe path '{}': cannot inspect component ({e})",
+                    clean_rel.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_confined_existing_file(
+    canon_root: &Path,
+    rel: &str,
+) -> Result<PathBuf, ConfinedPathError> {
+    let clean_rel = validate_relative_project_path(rel).map_err(ConfinedPathError::Unsafe)?;
+    let candidate = canon_root.join(&clean_rel);
+    match std::fs::canonicalize(&candidate) {
+        Ok(canon_target) => {
+            if !canon_target.starts_with(canon_root) {
+                return Err(ConfinedPathError::Unsafe(format!(
+                    "path '{}' escapes project_dir via symlink",
+                    rel
+                )));
+            }
+            if !canon_target.is_file() {
+                return Err(ConfinedPathError::Unsafe(format!(
+                    "path '{}' is not a regular file",
+                    rel
+                )));
+            }
+            Ok(canon_target)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+                if meta.file_type().is_symlink() {
+                    return Err(ConfinedPathError::Unsafe(format!(
+                        "path '{}' is a dangling symlink",
+                        rel
+                    )));
+                }
+            }
+            Err(ConfinedPathError::NotFound)
+        }
+        Err(e) => Err(ConfinedPathError::Unsafe(format!(
+            "cannot resolve '{}': {e}",
+            rel
+        ))),
+    }
+}
+
 /// Build deterministic `generated_metrics.tex` content and a SHA-256-bound `MetricsLockReceipt`
 /// from one or more frozen JSON experiment summary files inside `project_dir`.
 pub fn build_metrics_lock(
@@ -201,12 +317,22 @@ pub fn build_metrics_lock(
     source_rel_paths: &[String],
     generated_tex_rel_path: &str,
 ) -> Result<(String, MetricsLockReceipt), String> {
+    let canon_root = std::fs::canonicalize(project_dir)
+        .map_err(|e| format!("failed to resolve project_dir: {e}"))?;
+    let clean_tex_rel = validate_relative_project_path(generated_tex_rel_path)?;
+    ensure_ancestors_within_root(&canon_root, &clean_tex_rel)?;
+
     let mut source_sha256 = BTreeMap::new();
     let mut metrics = Vec::new();
     let mut used_macros = BTreeSet::new();
 
     for rel in source_rel_paths {
-        let abs = project_dir.join(rel);
+        let abs = resolve_confined_existing_file(&canon_root, rel).map_err(|err| match err {
+            ConfinedPathError::NotFound => {
+                format!("failed to read metric source '{}': file not found", rel)
+            }
+            ConfinedPathError::Unsafe(msg) => format!("invalid metric source '{}': {msg}", rel),
+        })?;
         let bytes = std::fs::read(&abs)
             .map_err(|e| format!("failed to read metric source '{}': {e}", rel))?;
         source_sha256.insert(rel.clone(), sha256_hex(&bytes));
@@ -264,7 +390,22 @@ pub fn build_metrics_lock(
 
 /// Verify an existing `.tofu/metrics_lock.json` against the current on-disk source JSON SHA-256s.
 pub fn verify_metrics_lock(project_dir: &Path) -> MetricsLockVerification {
-    let lock_path = project_dir.join(".tofu/metrics_lock.json");
+    let Ok(canon_root) = std::fs::canonicalize(project_dir) else {
+        return MetricsLockVerification::default();
+    };
+    let lock_path = match resolve_confined_existing_file(&canon_root, ".tofu/metrics_lock.json") {
+        Ok(p) => p,
+        Err(ConfinedPathError::NotFound) => return MetricsLockVerification::default(),
+        Err(ConfinedPathError::Unsafe(msg)) => {
+            return MetricsLockVerification {
+                present: true,
+                fresh: false,
+                metric_count: 0,
+                stale_sources: vec![format!(".tofu/metrics_lock.json ({msg})")],
+                missing_sources: Vec::new(),
+            };
+        }
+    };
     let Ok(raw) = std::fs::read_to_string(&lock_path) else {
         return MetricsLockVerification::default();
     };
@@ -280,15 +421,21 @@ pub fn verify_metrics_lock(project_dir: &Path) -> MetricsLockVerification {
 
     let mut stale = Vec::new();
     let mut missing = Vec::new();
+    if let Err(msg) = validate_relative_project_path(&receipt.generated_tex_rel_path) {
+        stale.push(format!("{} ({msg})", receipt.generated_tex_rel_path));
+    }
     for (rel, expected_sha) in &receipt.source_sha256 {
-        let abs = project_dir.join(rel);
-        match std::fs::read(&abs) {
-            Ok(bytes) => {
-                if sha256_hex(&bytes) != *expected_sha {
-                    stale.push(rel.clone());
+        match resolve_confined_existing_file(&canon_root, rel) {
+            Ok(abs) => match std::fs::read(&abs) {
+                Ok(bytes) => {
+                    if sha256_hex(&bytes) != *expected_sha {
+                        stale.push(rel.clone());
+                    }
                 }
-            }
-            Err(_) => missing.push(rel.clone()),
+                Err(_) => missing.push(rel.clone()),
+            },
+            Err(ConfinedPathError::NotFound) => missing.push(rel.clone()),
+            Err(ConfinedPathError::Unsafe(msg)) => stale.push(format!("{rel} ({msg})")),
         }
     }
     let fresh = stale.is_empty() && missing.is_empty();
@@ -328,6 +475,70 @@ fn strip_style_dimensions_and_citations(tex: &str) -> String {
         .expect("valid static regex: style_strip")
     });
     re_style.replace_all(tex, " ").into_owned()
+}
+
+fn is_unit_boundary(rest: &str) -> bool {
+    rest.chars().next().is_none_or(|c| !c.is_ascii_alphabetic())
+}
+
+fn match_latex_wrapped_unit(s: &str, units: &[&str]) -> bool {
+    let inner_start = s
+        .strip_prefix("\\mathrm{")
+        .or_else(|| s.strip_prefix("\\text{"));
+    let Some(rest) = inner_start else {
+        return false;
+    };
+    let Some(close) = rest.find('}') else {
+        return false;
+    };
+    let unit = rest[..close].trim();
+    units.contains(&unit)
+}
+
+/// True only for genuine magnitude/storage unit suffixes (e.g. `0.6B`, `7.6B`, `1.5M`,
+/// `512K`, `16GB`, `2.5GiB`, `16.0 GB`, `7.6\mathrm{B}`, `7.6\,B`), never for metric
+/// or English words separated by space (`0.7812 BLEU`, `0.7812 Baseline`, `0.7812 Macro-F1`).
+fn has_magnitude_or_storage_unit_suffix(after: &str) -> bool {
+    const STORAGE_UNITS: &[&str] = &["GiB", "MiB", "KiB", "TiB", "GB", "MB", "KB", "TB"];
+    const ALL_UNITS: &[&str] = &[
+        "GiB", "MiB", "KiB", "TiB", "GB", "MB", "KB", "TB", "B", "M", "K",
+    ];
+
+    let has_leading_ws = after
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_whitespace());
+
+    if !has_leading_ws {
+        let attached = after
+            .strip_prefix("\\,")
+            .or_else(|| after.strip_prefix('~'))
+            .unwrap_or(after);
+        if match_latex_wrapped_unit(attached, ALL_UNITS) {
+            return true;
+        }
+        for unit in ALL_UNITS {
+            if let Some(rest) = attached.strip_prefix(unit) {
+                if is_unit_boundary(rest) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    let trimmed = after.trim_start();
+    if match_latex_wrapped_unit(trimmed, ALL_UNITS) {
+        return true;
+    }
+    for unit in STORAGE_UNITS {
+        if let Some(rest) = trimmed.strip_prefix(unit) {
+            if is_unit_boundary(rest) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Extract empirical decimal numbers (`min_decimals` fractional digits, e.g. `0.6367`, `.9444`, `+3.9`, `95.7%`).
@@ -382,16 +593,9 @@ pub fn extract_empirical_decimals(text: &str, min_decimals: u32) -> Vec<DecimalT
         {
             continue;
         }
-        // Skip parameter-count suffixes like 0.6B, 1.5B, 2.51B, 7.6B or wall-clock 2.11s/q
-        if after_trim.starts_with('B')
-            || after_trim.starts_with("\\mathrm{B}")
-            || after_trim.starts_with("\\,B")
-            || after_trim.starts_with("M")
-            || after_trim.starts_with("K")
-            || after_trim.starts_with("GiB")
-            || after_trim.starts_with("GB")
-            || after_trim.starts_with("MB")
-        {
+        // Skip parameter-count / storage suffixes like 0.6B, 7.6B, 1.5M, 512K, 16GB, 2.5GiB,
+        // 7.6\mathrm{B}, 7.6\,B — without skipping metrics like `0.7812 BLEU` or `0.7812 Baseline`.
+        if has_magnitude_or_storage_unit_suffix(after) {
             continue;
         }
         let frac = &cap["frac"];
@@ -644,7 +848,7 @@ pub fn collect_source_numeric_values(source_blobs: &[(String, String)]) -> Vec<f
             flatten_json_numbers(&parsed, "", &mut flat);
             for (_, v) in flat {
                 vals.push(v);
-                if v > 0.0 && v <= 1.0 {
+                if v != 0.0 && v.abs() <= 1.0 {
                     vals.push(v * 100.0);
                 }
             }
@@ -895,6 +1099,142 @@ Our method reaches 0.6367 EM on HotpotQA-2k.
         assert!(vals.iter().any(|&v| (v - 0.21805).abs() < 1e-6));
         assert!(vals.iter().any(|&v| (v - 21.805).abs() < 1e-4));
         assert!(vals.iter().any(|&v| (v - 41.52).abs() < 1e-4));
+    }
+
+    #[test]
+    fn matches_value_enforces_sign_equality_across_direct_and_percent_scales() {
+        let pos = DecimalToken {
+            raw: "0.64".into(),
+            value: 0.64,
+            decimals: 2,
+            is_percent: false,
+            is_signed_delta: false,
+        };
+        assert!(pos.matches_value(0.64));
+        assert!(pos.matches_value(64.0));
+        assert!(!pos.matches_value(-0.64), "+0.64 must NOT match -0.64");
+        assert!(!pos.matches_value(-64.0), "+0.64 must NOT match -64.0");
+
+        let neg = DecimalToken {
+            raw: "-0.64".into(),
+            value: -0.64,
+            decimals: 2,
+            is_percent: false,
+            is_signed_delta: true,
+        };
+        assert!(neg.matches_value(-0.64));
+        assert!(neg.matches_value(-64.0));
+        assert!(!neg.matches_value(0.64), "-0.64 must NOT match +0.64");
+
+        let neg_pct = DecimalToken {
+            raw: "-64.0%".into(),
+            value: -64.0,
+            decimals: 1,
+            is_percent: true,
+            is_signed_delta: true,
+        };
+        assert!(neg_pct.matches_value(-0.64));
+        assert!(neg_pct.matches_value(-64.0));
+        assert!(!neg_pct.matches_value(0.64));
+        assert!(!neg_pct.matches_value(64.0));
+    }
+
+    #[test]
+    fn unit_skipping_preserves_bleu_baseline_macro_f1_while_skipping_genuine_units() {
+        let text = "Our 7.6B model (1.5M tokens, 512.5K steps, 16.0GB VRAM, 2.5 GiB cache, \
+                    0.6\\mathrm{B} draft, 3.2\\,B router) reaches 0.7812 BLEU, beats \
+                    0.6150 Baseline, and achieves 0.8425 Macro-F1.";
+        let toks = extract_empirical_decimals(text, 1);
+        let raws: Vec<&str> = toks.iter().map(|t| t.raw.as_str()).collect();
+        assert!(raws.contains(&"0.7812"), "BLEU score dropped: {raws:?}");
+        assert!(raws.contains(&"0.6150"), "Baseline score dropped: {raws:?}");
+        assert!(raws.contains(&"0.8425"), "Macro-F1 score dropped: {raws:?}");
+        for unit_num in ["7.6", "1.5", "512.5", "16.0", "2.5", "0.6", "3.2"] {
+            assert!(
+                !raws.contains(&unit_num),
+                "unit-suffixed value {unit_num} should be skipped: {raws:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn metrics_lock_confines_paths_strictly_inside_project_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "tofu_metric_confinement_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let project = base.join("project");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(project.join("results")).unwrap();
+        std::fs::create_dir_all(project.join(".tofu")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let outside_json = outside.join("secret.json");
+        std::fs::write(&outside_json, r#"{"score": 0.9999}"#).unwrap();
+
+        // Absolute path, parent traversal, backslash, and Windows drive prefixes are all rejected.
+        for bad in [
+            outside_json.to_string_lossy().to_string(),
+            "../outside/secret.json".to_string(),
+            "results/../../outside/secret.json".to_string(),
+            "C:\\Windows\\win.ini".to_string(),
+            "C:results/summary.json".to_string(),
+        ] {
+            let err = build_metrics_lock(
+                &project,
+                std::slice::from_ref(&bad),
+                "generated_metrics.tex",
+            )
+            .expect_err("traversal path must be rejected");
+            assert!(
+                err.contains("unsafe") || err.contains("invalid"),
+                "bad={bad:?}, err={err}"
+            );
+        }
+
+        // Unsafe generated_tex_rel_path is also rejected.
+        std::fs::write(project.join("results/ok.json"), r#"{"em": 0.5}"#).unwrap();
+        assert!(
+            build_metrics_lock(&project, &["results/ok.json".to_string()], "../escape.tex")
+                .is_err()
+        );
+
+        // Symlink escape outside project_dir is rejected in both build_metrics_lock and verify_metrics_lock.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&outside_json, project.join("results/link.json")).unwrap();
+            let err = build_metrics_lock(
+                &project,
+                &["results/link.json".to_string()],
+                "generated_metrics.tex",
+            )
+            .expect_err("symlink escape must be rejected");
+            assert!(err.contains("escapes"), "{err}");
+
+            // Forged metrics_lock.json referencing traversal and symlink paths must fail verification.
+            let secret_sha = sha256_hex(br#"{"score": 0.9999}"#);
+            let forged = MetricsLockReceipt {
+                schema: "tofu.paper.metrics-lock/v1".to_string(),
+                generated_tex_rel_path: "generated_metrics.tex".to_string(),
+                source_sha256: BTreeMap::from([
+                    ("../outside/secret.json".to_string(), secret_sha.clone()),
+                    ("results/link.json".to_string(), secret_sha),
+                ]),
+                metrics: Vec::new(),
+            };
+            std::fs::write(
+                project.join(".tofu/metrics_lock.json"),
+                serde_json::to_string_pretty(&forged).unwrap(),
+            )
+            .unwrap();
+            let v = verify_metrics_lock(&project);
+            assert!(v.present && !v.fresh, "{v:?}");
+            assert_eq!(v.stale_sources.len(), 2, "{v:?}");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

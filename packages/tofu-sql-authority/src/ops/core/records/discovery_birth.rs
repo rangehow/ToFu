@@ -69,7 +69,7 @@ pub(super) fn transition(session: &Session<'_>, payload: &Payload) -> OpResult<V
     {
         return fail("database_forbidden", "Research discovery escaped its owner scope");
     }
-    session.lock_key("record", &format!("{RUNS}:{key}"));
+    session.lock_key("record", &format!("{RUNS}:{key}"))?;
     let existing = get(session, RUNS, &key)?;
     let now = now_ms().max(0) as u64;
     let mut id = birth::job_id(owner, task);
@@ -185,7 +185,7 @@ pub(super) fn commit_seeds(session: &Session<'_>, payload: &Payload) -> OpResult
     if job["taskKind"] != birth::SEARCH_JOB || job["payload"]["researchTaskId"] != task {
         return rejected("Worker claim cannot publish Research discovery seeds");
     }
-    session.lock_key("record", &format!("{RUNS}:{key}"));
+    session.lock_key("record", &format!("{RUNS}:{key}"))?;
     let Some((mut run, current_version)) = get(session, RUNS, &key)? else {
         return rejected("The Research run disappeared");
     };

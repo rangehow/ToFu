@@ -255,17 +255,11 @@ pub fn reflect_index(idx: isize, len: usize) -> usize {
     if len <= 1 {
         return 0;
     }
-    let max = (len - 1) as isize;
-    let mut v = idx;
-    while v < 0 || v > max {
-        if v < 0 {
-            v = -v;
-        }
-        if v > max {
-            v = 2 * max - v;
-        }
-    }
-    v as usize
+    let max = (len - 1) as u128;
+    let period = 2 * max;
+    let rem = (idx as i128).rem_euclid(period as i128) as u128;
+    let reflected = if rem <= max { rem } else { period - rem };
+    reflected as usize
 }
 
 #[inline]
@@ -1180,14 +1174,14 @@ pub fn normalize_figure_asset_raster(
     } else {
         img
     };
-    if let Some(parent) = output_path.parent() {
+    if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = output_path.with_extension("png.tmp");
+    let mut png_bytes = Vec::new();
     normalized
-        .save_with_format(&tmp, ImageFormat::Png)
-        .map_err(|e| io::Error::other(format!("failed to save normalized asset PNG: {e}")))?;
-    std::fs::rename(&tmp, output_path)?;
+        .write_to(&mut std::io::Cursor::new(&mut png_bytes), ImageFormat::Png)
+        .map_err(|e| io::Error::other(format!("failed to encode normalized asset PNG: {e}")))?;
+    tofu_bytes_util::fs_safe::write_file_atomic(output_path, &png_bytes)?;
     Ok(normalized.dimensions())
 }
 

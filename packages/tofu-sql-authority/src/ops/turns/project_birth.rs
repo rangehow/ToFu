@@ -26,7 +26,7 @@ const BINDINGS: &str = "project.coordination.binding.v1";
 const STOP_RECORDS: [&str; 2] = ["project.dispatch.stop.v1", "conversation.pending_abort.v1"];
 
 fn record(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Value> {
-    session.lock_key("record", &format!("{namespace}:{key}"));
+    session.lock_key("record", &format!("{namespace}:{key}"))?;
     record_get(session, namespace, key)
 }
 
@@ -71,7 +71,7 @@ pub(in crate::ops) fn settle_model_request(
     settlement: &ModelSettlement,
 ) -> OpResult<Value> {
     use super::read::{attempt_get, turn_get};
-    session.lock_key("turn_conversation", &format!("{owner}:{}", settlement.conversation_id));
+    session.lock_key("turn_conversation", &format!("{owner}:{}", settlement.conversation_id))?;
     let job =
         super::super::worker_jobs::claimed_job(session, &settlement.task_id, owner, &json!(settlement.worker_claim))?;
     if job["taskKind"] != "conversation-attempt" || job["payload"]["attemptId"] != settlement.attempt_id {
@@ -109,7 +109,7 @@ pub(in crate::ops) fn apply_file_grant_effect(
     effect: &FileGrantEffect,
 ) -> OpResult<Value> {
     use super::read::{attempt_get, turn_get};
-    session.lock_key("turn_conversation", &format!("{owner}:{}", effect.conversation_id));
+    session.lock_key("turn_conversation", &format!("{owner}:{}", effect.conversation_id))?;
     let job = super::super::worker_jobs::claimed_job(session, &effect.task_id, owner, &json!(effect.worker_claim))?;
     if job["taskKind"] != "conversation-attempt"
         || job["payload"]["attemptId"] != effect.attempt_id
@@ -231,7 +231,7 @@ fn check_dependencies(session: &Session<'_>, owner: i64, row: &Value, project_ke
                     let marker = if files { FILE_GRANT } else { CONSULTATION };
                     if attempt["config"][marker] == request_fingerprint(&assignment["request"]) {
                         if let Some(task) = attempt["taskId"].as_str().filter(|_| files) {
-                            session.lock_key("integration.workspace", &format!("{owner}|{project}|{task}"));
+                            session.lock_key("integration.workspace", &format!("{owner}|{project}|{task}"))?;
                             node.workspace = crate::ops::integration::owned_workspace(session, owner, project, task)?;
                         }
                         node.attempt = attempt;

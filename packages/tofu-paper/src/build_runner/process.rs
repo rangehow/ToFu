@@ -7,14 +7,16 @@
 //! (process group and subreaper on Linux, tree cookie on macOS, Job object
 //! on Windows). Output goes to the caller's log file, never to memory.
 
+use super::toolchain::SUBPROCESS_REAP_GRACE;
 use super::{check_cancelled, Cancel, Fault, Outcome};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// `process.run_command`'s wait slice and output-inspection cadence.
@@ -124,7 +126,21 @@ fn run_supervised(
     // EOF on its stdin is the supervisor's stop request; after a normal exit
     // it changes nothing.
     drop(liveness.take());
-    let status = reader.and_then(|reader| reader.join().ok()).flatten();
+    let status = if let Some(reader) = reader {
+        if failure.is_some() {
+            match finished.recv_timeout(SUBPROCESS_REAP_GRACE) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => reader.join().ok().flatten(),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    drop(reader);
+                    None
+                }
+            }
+        } else {
+            reader.join().ok().flatten()
+        }
+    } else {
+        None
+    };
     let supervisor = child.wait()?;
     if let Some(fault) = failure {
         let _ = truncate_log(log, bounds.log_bytes);
@@ -141,6 +157,113 @@ fn run_supervised(
     result
 }
 
+fn kill_process_group_if_unix(child_id: u32) {
+    #[cfg(unix)]
+    if let Ok(raw) = i32::try_from(child_id) {
+        if let Some(group) = rustix::process::Pid::from_raw(raw) {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = child_id;
+}
+
+/// RAII guard owning a child process placed in its own process group (`process_group(0)`
+/// on Unix). Ensures the entire process group is killed and the child is reaped with a
+/// bounded grace period on timeout, error, cancellation, unwind, or drop.
+struct ProcessGroupChild {
+    child: Child,
+    reaped: bool,
+}
+
+impl ProcessGroupChild {
+    fn new(child: Child) -> Self {
+        Self {
+            child,
+            reaped: false,
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.reaped = true;
+        }
+        Ok(status)
+    }
+
+    fn kill_group_and_reap(&mut self, grace: Duration) -> Option<ExitStatus> {
+        kill_process_group_if_unix(self.child.id());
+        if self.reaped {
+            return None;
+        }
+        let _ = self.child.kill();
+        let deadline = Instant::now() + grace;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    self.reaped = true;
+                    return Some(status);
+                }
+                Ok(None) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return None;
+                    }
+                    std::thread::sleep(remaining.min(WAIT_SLICE));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+impl Drop for ProcessGroupChild {
+    fn drop(&mut self) {
+        // Always terminate any straggler descendants in the process group and
+        // reap the child if it was not already collected.
+        let _ = self.kill_group_and_reap(SUBPROCESS_REAP_GRACE);
+    }
+}
+
+struct PumpTask {
+    handle: JoinHandle<()>,
+    done: mpsc::Receiver<()>,
+}
+
+impl PumpTask {
+    fn spawn<R: Read + Send + 'static>(
+        pipe: R,
+        output: Arc<Mutex<File>>,
+        written: Arc<AtomicU64>,
+        keep: Option<u64>,
+    ) -> Self {
+        let (tx, done) = mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            pump(pipe, output, written, keep);
+            let _ = tx.send(());
+        });
+        Self { handle, done }
+    }
+
+    fn join_until(self, deadline: Instant) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let finished = if remaining.is_zero() {
+            !matches!(self.done.try_recv(), Err(mpsc::TryRecvError::Empty))
+        } else {
+            !matches!(
+                self.done.recv_timeout(remaining),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            )
+        };
+        if finished {
+            let _ = self.handle.join();
+        } else {
+            drop(self.handle);
+        }
+    }
+}
+
 fn pump<R: Read + Send + 'static>(
     mut pipe: R,
     output: Arc<Mutex<File>>,
@@ -152,15 +275,15 @@ fn pump<R: Read + Send + 'static>(
         if count == 0 {
             break;
         }
+        if keep.is_some_and(|limit| written.load(Ordering::SeqCst) >= limit) {
+            continue;
+        }
+        let mut file = output.lock().unwrap_or_else(|e| e.into_inner());
         let so_far = written.load(Ordering::SeqCst);
         let room = keep.map_or(count as u64, |limit| limit.saturating_sub(so_far));
         let take = (count as u64).min(room) as usize;
-        if take > 0 {
-            if let Ok(mut file) = output.lock() {
-                if file.write_all(&buffer[..take]).is_ok() {
-                    written.fetch_add(take as u64, Ordering::SeqCst);
-                }
-            }
+        if take > 0 && file.write_all(&buffer[..take]).is_ok() {
+            written.fetch_add(take as u64, Ordering::SeqCst);
         }
     }
 }
@@ -181,6 +304,7 @@ fn run_direct(
     command
         .args(&argv[1..])
         .current_dir(&cwd)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (key, value) in envs {
@@ -197,18 +321,18 @@ fn run_direct(
             &format!("Cannot start {}: {error}", argv[0]),
         )
     })?;
-    let stdout = child.stdout.take().map(|pipe| {
-        let output = Arc::clone(&output);
-        let written = Arc::clone(&written);
-        std::thread::spawn(move || pump(pipe, output, written, keep))
-    });
-    let stderr = child.stderr.take().map(|pipe| {
-        let output = Arc::clone(&output);
-        let written = Arc::clone(&written);
-        std::thread::spawn(move || pump(pipe, output, written, keep))
-    });
+    let stdout = child
+        .stdout
+        .take()
+        .map(|pipe| PumpTask::spawn(pipe, Arc::clone(&output), Arc::clone(&written), keep));
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| PumpTask::spawn(pipe, Arc::clone(&output), Arc::clone(&written), keep));
+    let mut guarded = ProcessGroupChild::new(child);
     let deadline = bounds.timeout.map(|timeout| Instant::now() + timeout);
     let mut next_inspection = Instant::now();
+    let mut exit_status: Option<ExitStatus> = None;
     let failure = loop {
         if cancel() {
             break Some(Fault::build("cancelled", "Paper build cancelled"));
@@ -236,8 +360,11 @@ fn run_direct(
                 next_inspection = Instant::now() + INSPECT_INTERVAL;
             }
         }
-        match child.try_wait() {
-            Ok(Some(_)) => break None,
+        match guarded.try_wait() {
+            Ok(Some(status)) => {
+                exit_status = Some(status);
+                break None;
+            }
             Ok(None) => {}
             Err(error) => {
                 break Some(Fault::Runtime(format!(
@@ -248,23 +375,38 @@ fn run_direct(
         std::thread::sleep(WAIT_SLICE);
     };
     if failure.is_some() {
-        #[cfg(unix)]
-        if let Some(group) = rustix::process::Pid::from_raw(child.id() as i32) {
-            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        let _ = guarded.kill_group_and_reap(SUBPROCESS_REAP_GRACE);
+        let drain_deadline = Instant::now() + SUBPROCESS_REAP_GRACE;
+        if let Some(reader) = stdout {
+            reader.join_until(drain_deadline);
         }
-        let _ = child.kill();
+        if let Some(reader) = stderr {
+            reader.join_until(drain_deadline);
+        }
+        drop(guarded);
+        let _ = truncate_log(log, bounds.log_bytes);
+        return Err(failure.unwrap_or_else(|| {
+            Fault::Runtime("Paper process terminated unexpectedly".to_string())
+        }));
     }
-    let status = child.wait()?;
+    // Terminate any lingering descendants in the process group before draining
+    // pipes so detached grandchildren cannot wedge pipe joins indefinitely.
+    kill_process_group_if_unix(guarded.child.id());
+    let drain_deadline = Instant::now() + SUBPROCESS_REAP_GRACE;
     if let Some(reader) = stdout {
-        let _ = reader.join();
+        reader.join_until(drain_deadline);
     }
     if let Some(reader) = stderr {
-        let _ = reader.join();
+        reader.join_until(drain_deadline);
     }
-    if let Some(fault) = failure {
-        let _ = truncate_log(log, bounds.log_bytes);
-        return Err(fault);
-    }
+    let status = match exit_status {
+        Some(status) => status,
+        None => {
+            guarded.reaped = true;
+            guarded.child.wait()?
+        }
+    };
+    drop(guarded);
     check_cancelled(cancel)?;
     let returncode = supervisor_code(status);
     let result = interpret(returncode, bounds.log_bytes, written.load(Ordering::SeqCst));
@@ -674,5 +816,88 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(sup_mode, 0o600, "supervised log must be created 0o600");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_direct_sets_stdin_null_reaps_process_group_and_bounds_concurrent_pump() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let never = || false;
+
+        // 1. Stdin is /dev/null: `cat` reads EOF immediately and exits 0 without hanging.
+        let stdin_log = root.join("stdin.log");
+        let rc = run_direct(
+            &["/bin/cat".to_owned()],
+            root,
+            &[],
+            &stdin_log,
+            Bounds {
+                timeout: Some(Duration::from_secs(2)),
+                log_bytes: Some(1024),
+                inspect_output: None,
+            },
+            &never,
+        )
+        .expect("cat with Stdio::null must finish immediately");
+        assert_eq!(rc, 0);
+
+        // 2. Timeout kills process group (including child holding pipe open) and drains within reap grace.
+        let timeout_log = root.join("timeout.log");
+        let start = Instant::now();
+        let err = run_direct(
+            &[
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "/bin/sleep 5 & wait".to_owned(),
+            ],
+            root,
+            &[],
+            &timeout_log,
+            Bounds {
+                timeout: Some(Duration::from_millis(80)),
+                log_bytes: Some(4096),
+                inspect_output: None,
+            },
+            &never,
+        )
+        .expect_err("hung process group must time out");
+        assert_eq!(err.code(), Some("compile_timeout"));
+        assert!(
+            start.elapsed() < Duration::from_millis(1200),
+            "process group kill + bounded pipe drain took too long: {:?}",
+            start.elapsed()
+        );
+
+        // 3. Concurrent stdout + stderr pump enforces exact `keep` byte bound inside output.lock().
+        let cap = 256u64;
+        let race_log = root.join("race.log");
+        let file = Arc::new(Mutex::new(create_log_file(&race_log).expect("create log")));
+        let written = Arc::new(AtomicU64::new(0));
+        let keep = Some(cap + 1);
+        let a_data = vec![b'A'; 4096];
+        let b_data = vec![b'B'; 4096];
+        let t1 = PumpTask::spawn(
+            std::io::Cursor::new(a_data),
+            Arc::clone(&file),
+            Arc::clone(&written),
+            keep,
+        );
+        let t2 = PumpTask::spawn(
+            std::io::Cursor::new(b_data),
+            Arc::clone(&file),
+            Arc::clone(&written),
+            keep,
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        t1.join_until(deadline);
+        t2.join_until(deadline);
+        assert_eq!(written.load(Ordering::SeqCst), cap + 1);
+        let actual_len = std::fs::metadata(&race_log).expect("stat").len();
+        assert_eq!(
+            actual_len,
+            cap + 1,
+            "concurrent pumps must never write past keep limit"
+        );
     }
 }

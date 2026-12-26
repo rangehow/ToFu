@@ -57,6 +57,9 @@ pub(in crate::engine::tools) fn tool_delegate_project_work(
         };
     };
 
+    if let Some(refused) = crate::engine::tools::relay::refusal(objective) {
+        return refused;
+    }
     let project_path = effective_project_path(cc, args);
     let project_dir = PathBuf::from(&project_path);
     if !project_dir.is_dir() {

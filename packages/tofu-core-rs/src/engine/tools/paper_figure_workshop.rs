@@ -733,6 +733,28 @@ fn evaluate_dual_channel_visual_audit_for_figure(
         |cand: &VisualJudgeCandidate| -> Result<DualChannelJudgeVerdict, String> {
             match cand {
                 VisualJudgeCandidate::Http(m_id, fam, routes) => {
+                    if ctx.cancel.is_cancelled() {
+                        return Err("visual audit cancelled".into());
+                    }
+                    let memo = ctx.visual_memo.and_then(|cache| {
+                        super::paper_reuse::visual_key(
+                            &[
+                                &sha,
+                                m_id,
+                                fam,
+                                &blind_sys,
+                                &blind_user,
+                                &grounded_sys,
+                                &grounded_user,
+                            ],
+                            routes,
+                            std::iter::once(&blind_img).chain(&grounded_imgs),
+                        )
+                        .map(|key| (cache, key))
+                    });
+                    if let Some(hit) = memo.as_ref().and_then(|(cache, key)| cache.lookup(key)) {
+                        return Ok(hit);
+                    }
                     let (blind_v, used_v1) = call_resolved_model_json(
                         ctx.owner_user_id,
                         ctx.data_root,
@@ -775,7 +797,13 @@ fn evaluate_dual_channel_visual_audit_for_figure(
                     if !saw_detail {
                         return Err(format!("{m_id}: grounded audit dropped vision"));
                     }
-                    parse_dual_channel_verdict(m_id, fam, &blind_v, &grounded_v)
+                    let verdict = parse_dual_channel_verdict(m_id, fam, &blind_v, &grounded_v)?;
+                    if let Some((cache, key)) = memo {
+                        if !ctx.cancel.is_cancelled() {
+                            cache.remember(key, &verdict);
+                        }
+                    }
+                    Ok(verdict)
                 }
                 VisualJudgeCandidate::Cli(c) => {
                     let (blind_v, used_v1) = call_local_cli_model_json(

@@ -56,11 +56,13 @@ mod paper_domain;
 mod paper_figure_assets;
 pub mod paper_figure_workshop;
 pub mod paper_panel;
+mod paper_reuse;
 pub mod paper_studio;
 pub(crate) mod project_files;
 pub mod ptc_runtime;
 pub mod pty_session;
 pub mod registry;
+mod relay;
 pub mod repo_map;
 pub(super) mod research_discovery;
 pub(super) mod research_document;
@@ -292,6 +294,7 @@ pub struct ProductionToolPort {
     working_files: Option<working_fact_files::TaskSources>,
     gateway_child_round_seq: AtomicU64,
     program_round_seq: AtomicU64,
+    visual_memo: paper_reuse::VisualMemo,
     used_program_call_ids: Mutex<std::collections::HashSet<String>>,
     workflow: Mutex<workflow::Workflow>,
     pub surface_profile: SurfaceProfile,
@@ -415,6 +418,7 @@ impl ProductionToolPort {
             working_files: None,
             gateway_child_round_seq: AtomicU64::new(8_700_000),
             program_round_seq: AtomicU64::new(8_800_000),
+            visual_memo: Default::default(),
             used_program_call_ids: Mutex::new(std::collections::HashSet::new()),
             workflow: Mutex::default(),
             surface_profile: SurfaceProfile::Headless,
@@ -685,6 +689,7 @@ impl ProductionToolPort {
         cancel: &'a CancelToken,
     ) -> paper_panel::PaperPanelContext<'a> {
         paper_panel::PaperPanelContext {
+            visual_memo: Some(&self.visual_memo),
             workspace,
             owner_user_id: self.owner_user_id,
             tenant_id,
